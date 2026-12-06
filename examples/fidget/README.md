@@ -16,7 +16,7 @@ The widget gallery, built entirely on the `ui` module.
 - **Menu bar** with hover-to-switch, check marks and shortcuts; status bar with a frame-time sparkline
 - **Settings dialog** (View > Settings..., Ctrl+, or the palette): theme, zoom, status bar, animations
   (system / on / off), toast position (click a cell of a mini 3x3 screen), test toast, restore defaults.
-  Persisted to `%APPDATA%\gui_toolkit_fidget\settings.txt`
+  Persisted to `%APPDATA%\trame_fidget\settings.txt`
 - **About dialog** (Help > About or F1)
 - 19 cross-fading themes
 - Animations follow the Windows "show animations" setting by default (View menu: system / on / off)
@@ -26,9 +26,9 @@ Shortcuts: Ctrl+K, Ctrl+1..4, Ctrl+T theme, Ctrl+B status bar, Ctrl+J animations
 `--headless` draws offscreen with no window (what `tk screenshots` runs).
 Flags to look at one thing: `--page=N --theme=N --palette --modal --about --settings --toasts --toast_pos=N --anim=on|off --blending=srgb|linear --dump`.
 
-Files: `app.odin` (state, palettes, command table), `main.odin` (frame loop, settings), `shell.odin`
-(menu bar, tabs, status bar, palette, modal), `pages.odin` (Controls, Inputs), `pages_data.odin`,
-`pages_play.odin`, `files.odin` (the Files card).
+Files: `app.fm` (state, palettes, command table), `main.fm` (frame loop, settings), `shell.fm`
+(menu bar, tabs, status bar, palette, modal), `pages.fm` (Controls, Inputs), `pages_data.fm`,
+`pages_play.fm`, `files.fm` (the Files card).
 
 Note: the Controls page renders continuously (the indeterminate "Loading" bar), so it idles at a few percent
 CPU; the other pages idle at ~0 %.

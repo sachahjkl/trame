@@ -83,7 +83,7 @@ its writer): the thread that ran the interface calls it at the end and makes no 
 `<report_dir>/crash-<yyyymmdd>-<hhmmss>-<pid>.txt` (`unclean-...` and `exit-...` for the other kinds; the date is UTC):
 
 ```
-gt-crash-report: 1
+trame-crash-report: 1
 program: fidget
 version: 0.51.0
 commit: 1a2b3c4
