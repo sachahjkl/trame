@@ -5,6 +5,12 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.383.0] - 2026-12-06 13:40
+
+### Changed
+- **Formula 0.8.0 compiler and crash symbolization.** Upgrade the pinned Formula compiler to `v0.8.0` (segregated slab heap allocator, thread-local `context.temp_allocator`, 1.14x `clang -O2` SSA release codegen, and deterministic multi-threaded compilation) and migrate all Trame modules, tools, examples, and tests to Formula 0.8.0 standard library APIs and `{}` format templates; add PE COFF symbol-table fallback for Windows crash reports and fix Wayland cursor frame-time units and cursor image resampling.
+- **Trame branding in About dialogs, examples, file headers, and flake check.** `ui.about_modal` now displays `Trame <version>` in its Toolkit row, examples display `Trame` and `Formula` in window titles and labels, persisted file dialog and choice memory headers use `trame`, and the flake pin mismatch message points to `github:sachahjkl/trame`.
+
 ## [0.382.2] - 2026-12-05 22:42
 
 ### Changed
@@ -5687,6 +5693,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.383.0]: https://github.com/sachahjkl/trame/releases/tag/v0.383.0
 [0.382.2]: https://github.com/sachahjkl/trame/releases/tag/v0.382.2
 [0.382.1]: https://github.com/sachahjkl/gui_toolkit/releases/tag/v0.382.1
 [0.382.0]: https://github.com/sachahjkl/gui_toolkit/releases/tag/v0.382.0
