@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.383.1] - 2026-12-06 14:50
+
+### Fixed
+- **Draw scrollbar arrow buttons with antialiased vector triangles and keep Designer selection outlines out of layout.** `draw.triangle` and scrollbar arrow buttons now render smooth GPU-antialiased triangles instead of stair-stepped 1-pixel rows, and selecting a component in Trame Designer paints an overlay outline on top of the laid-out box without shifting sibling layout.
+
 ## [0.383.0] - 2026-12-06 13:40
 
 ### Changed
@@ -5693,6 +5698,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.383.1]: https://github.com/sachahjkl/trame/releases/tag/v0.383.1
 [0.383.0]: https://github.com/sachahjkl/trame/releases/tag/v0.383.0
 [0.382.2]: https://github.com/sachahjkl/trame/releases/tag/v0.382.2
 [0.382.1]: https://github.com/sachahjkl/gui_toolkit/releases/tag/v0.382.1
