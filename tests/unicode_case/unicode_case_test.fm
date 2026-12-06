@@ -7,7 +7,6 @@
 #module unicode_case_test
 
 fmt :: #import "std:format"
-vmem :: #import "std:os"
 #import "std:lang/lexer"
 #import "std:memory"
 #import "std:os"
@@ -41,58 +40,41 @@ Entry :: struct { path, code: string, used: bool }
 
 @(private = "file")
 read_file_bytes :: proc(allocator: Allocator, path: string) -> ([]u8, os.Error) {
-	file, opened := os.file_open_handle(path, {.Read})
-	if !opened { return nil, .IO_Error }
-	defer _ = os.file_close_handle(&file)
-	out := collections.array_alloc_make(allocator, u8)
-	chunk: [4096]u8
-	for {
-		n, read_ok := os.file_read_handle(&file, chunk[:])
-		if !read_ok {
-			collections.array_alloc_destroy(&out)
-			return nil, .IO_Error
-		}
-		if n == 0 { break }
-		if !collections.array_alloc_append_slice(&out, chunk[:n]) {
-			collections.array_alloc_destroy(&out)
-			return nil, .IO_Error
-		}
-	}
-	return collections.array_alloc_slice(&out), .None
+	return os.read_entire_file(path, allocator)
 }
 
 // Finds the tree holding `.fm` sources: `build/odin2fm_out` while staging, `.` once promoted.
 @(private = "file")
 source_root :: proc() -> string {
-	if os.path_exists("build/odin2fm_out/src") { return "build/odin2fm_out" }
+	if os.exists("build/odin2fm_out/src") { return "build/odin2fm_out" }
 	return "."
 }
 
 @(private = "file")
 list_path :: proc(root: string) -> string {
-	cand := fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(root), fmt.value(LIST))
-	if os.path_exists(cand) { return cand }
+	cand := fmt.temp("{}/{}", root, LIST)
+	if os.exists(cand) { return cand }
 	return LIST
 }
 
 @(private = "file")
 normalize_source_ext :: proc(path: string) -> string {
 	if strings.has_suffix(path, ".odin") {
-		return fmt.printf_alloc(context.allocator, "%s.fm", fmt.value(path[:len(path) - len(".odin")]))
+		return fmt.to_string("{}.fm", path[:len(path) - len(".odin")])
 	}
 	return path
 }
 
 @(private = "file")
 build_line_starts :: proc(allocator: Allocator, text: string) -> []int {
-	starts := collections.array_alloc_make(allocator, int, 64)
-	collections.array_alloc_append(&starts, 0)
+	starts := collections.array_make(int, 64, allocator)
+	collections.append(&starts, 0)
 	for i in 0 ..< len(text) {
 		if text[i] == '\n' {
-			collections.array_alloc_append(&starts, i + 1)
+			collections.append(&starts, i + 1)
 		}
 	}
-	return collections.array_alloc_slice(&starts)
+	return collections.to_slice(&starts)
 }
 
 // 1-based line number of a byte offset using binary search over `line_starts`.
@@ -113,14 +95,14 @@ line_of_offset :: proc(starts: []int, offset: int) -> int {
 
 // The lines of `src` (1 the first) that call one of CASE_PROCS of CASE_PACKAGES: in the code, not in a comment or a string.
 case_call_lines :: proc(src: string, lex_buf: ^[]u8, allocator: Allocator = context.allocator) -> []int {
-	out := collections.array_alloc_make(allocator, int, 0)
+	out := collections.array_make(int, allocator = allocator)
 	need := max(len(src) * 32 + 64 * 1024, 256 * 1024)
 	if len(lex_buf^) < need {
-		lex_buf^ = memory.allocator_make_slice(allocator, u8, need)
+		lex_buf^ = (memory.make_slice(u8, need, allocator) or_else nil)
 	}
 	lex_arena := memory.arena_make(lex_buf^)
 	toks, ok := lexer.tokenize(&lex_arena, src)
-	if !ok { return collections.array_alloc_slice(&out) }
+	if !ok { return collections.to_slice(&out) }
 	line_starts := build_line_starts(allocator, src)
 	pkgs, procs := CASE_PACKAGES, CASE_PROCS
 	for i := 0; i + 2 < toks.count; i += 1 {
@@ -131,22 +113,22 @@ case_call_lines :: proc(src: string, lex_buf: ^[]u8, allocator: Allocator = cont
 			if slice.contains(pkgs[:], lexer.token_text(src, a)) && slice.contains(procs[:], lexer.token_text(src, c)) {
 				line := line_of_offset(line_starts, int(a.start))
 				if out.count == 0 || out.data[out.count - 1] != line {
-					collections.array_alloc_append(&out, line)
+					collections.append(&out, line)
 				}
 			}
 		}
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 find_uses :: proc(root: string, found: ^collections.Array(Use), rel: string, lex_buf: ^[]u8) {
-	dir := rel == "" ? root : fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(root), fmt.value(rel))
-	entries, err := os.read_directory_entries_err(context.allocator, dir)
+	dir := rel == "" ? root : fmt.temp("{}/{}", root, rel)
+	entries, err := os.read_directory(dir, context.allocator)
 	if err != .None { return }
 	slice.sort_by(entries, proc(a, b: os.File_Info) -> bool { return a.name < b.name })
 	skip := SKIP_DIRS
 	for e in entries {
-		path := rel == "" ? e.name : (strings.concatenate(context.allocator, []string{rel, "/", e.name}) or_else "")
+		path := rel == "" ? e.name : (strings.concatenate([]string{rel, "/", e.name}, context.allocator) or_else "")
 		if e.type == .Directory {
 			if !strings.has_prefix(e.name, ".") && !(rel == "" && slice.contains(skip[:], e.name)) { find_uses(root, found, path, lex_buf) }
 			continue
@@ -157,9 +139,9 @@ find_uses :: proc(root: string, found: ^collections.Array(Use), rel: string, lex
 		data, rerr := read_file_bytes(context.allocator, e.fullpath)
 		if rerr != .None { continue }
 		text := string(data)
-		lines := strings.split_lines_alloc(context.allocator, text)
+		lines := (strings.split_lines(text, context.allocator) or_else nil)
 		for n in case_call_lines(text, lex_buf) {
-			collections.array_alloc_append(found, Use{path, n, strings.trim_space(lines[n - 1])})
+			collections.append(found, Use{path, n, strings.trim_space(lines[n - 1])})
 		}
 	}
 }
@@ -167,44 +149,43 @@ find_uses :: proc(root: string, found: ^collections.Array(Use), rel: string, lex
 // The entries of the list ('#' lines are comments), and the lines that are no "<path> <code>  # why" whose code calls one.
 parse_list :: proc(text: string, lex_buf: ^[]u8) -> (entries: collections.Array(Entry), bad: collections.Array(string)) {
 	rest := text
-	for raw in strings.split_lines_iterator(&rest) {
+	for raw in strings.lines_iterator(&rest) {
 		line := strings.trim_space(raw)
 		if line == "" || line[0] == '#' { continue }
 		sp := strings.index_byte(line, ' ')
 		why := strings.last_index_string(line, WHY)
 		if sp < 0 || why <= sp || strings.trim_space(line[why + len(WHY):]) == "" || len(case_call_lines(line[sp:why], lex_buf)) == 0 {
-			collections.array_alloc_append(&bad, line)
+			collections.append(&bad, line)
 			continue
 		}
-		collections.array_alloc_append(&entries, Entry{path = normalize_source_ext(line[:sp]), code = strings.trim_space(line[sp:why])})
+		collections.append(&entries, Entry{path = normalize_source_ext(line[:sp]), code = strings.trim_space(line[sp:why])})
 	}
 	return
 }
 
 @(test)
 unicode_case_calls_are_listed :: proc(t: ^testing.T) {
-	arena: vmem.Growing_Arena
-	_ = vmem.growing_arena_init(&arena)
-	defer vmem.growing_arena_destroy(&arena)
-	_ctx_0 := context; _ctx_0.allocator = vmem.growing_arena_allocator(&arena); context = _ctx_0
+	arena := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	_ctx_0 := context; _ctx_0.allocator = memory.growing_arena_allocator(&arena); context = _ctx_0
 	root := source_root()
 	lpath := list_path(root)
 	data, err := read_file_bytes(context.allocator, lpath)
-	if !testing.expectf(t, err == .None, "%s: %v", fmt.value(lpath), fmt.value(int(err))) { return }
+	if !testing.expectf(t, err == .None, "{}: {}", lpath, int(err)) { return }
 	lex_buf: []u8
 	entries, bad := parse_list(string(data), &lex_buf)
-	for b in collections.array_alloc_slice(&bad) { testing.expectf(t, false, "%s: '%s' is no \"<path> <code>  # why\" whose code calls a Unicode case procedure", fmt.value(LIST), fmt.value(b)) }
-	uses := collections.array_alloc_make(context.allocator, Use, 0)
+	for b in collections.to_slice(&bad) { testing.expectf(t, false, "{}: '{}' is no \"<path> <code>  # why\" whose code calls a Unicode case procedure", LIST, b) }
+	uses := collections.array_make(Use)
 	find_uses(root, &uses, "", &lex_buf)
 	testing.expect(t, uses.count > 0, "no call found: the sources were not read")
-	for u in collections.array_alloc_slice(&uses) {
+	for u in collections.to_slice(&uses) {
 		listed := false
-		for &e in collections.array_alloc_slice(&entries) {
+		for &e in collections.to_slice(&entries) {
 			if e.path == u.path && strings.contains(u.code, e.code) { e.used, listed = true, true }
 		}
-		testing.expectf(t, listed, "%s(%d): '%s' folds by Unicode; a name or a protocol wants ascii.lower, ascii.equal_fold...; user text goes in %s with why", fmt.value(u.path), fmt.value(u.line), fmt.value(u.code), fmt.value(LIST))
+		testing.expectf(t, listed, "{}({}): '{}' folds by Unicode; a name or a protocol wants ascii.lower, ascii.equal_fold...; user text goes in {} with why", u.path, u.line, u.code, LIST)
 	}
-	for e in collections.array_alloc_slice(&entries) { testing.expectf(t, e.used, "%s: '%s %s' matches no line of the code: drop it", fmt.value(LIST), fmt.value(e.path), fmt.value(e.code)) }
+	for e in collections.to_slice(&entries) { testing.expectf(t, e.used, "{}: '{} {}' matches no line of the code: drop it", LIST, e.path, e.code) }
 }
 
 // A call is found in the code, not in a comment or a string, nor a procedure of another package of the same name.
@@ -217,5 +198,5 @@ a_call_is_code_alone :: proc(t: ^testing.T) {
 		"if strings.equal_fold(a, b) && unicode.to_upper(r) == 'K' { /* strings.to_lower(x) */ }\n"
 	lex_buf: []u8
 	lines := case_call_lines(src, &lex_buf, context.temp_allocator)
-	testing.expect(t, slice.equal(lines, []int{1, 5}), fmt.printf_alloc(context.temp_allocator, "[len=%d]", fmt.value(len(lines))))
+	testing.expect(t, slice.equal(lines, []int{1, 5}), fmt.temp("[len={}]", len(lines)))
 }

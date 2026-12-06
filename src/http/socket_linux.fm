@@ -55,7 +55,7 @@ ws_connect_system :: proc(url, http_url: string, req: Request) -> (^Socket, Erro
 	h := c.easy_init()
 	if h == nil { return nil, .No_Client }
 	// (the scheme of the upgrade's request: curl connects, with TLS for https, and sends nothing)
-	c.easy_setopt(h, CURLOPT_URL, strings.clone_to_cstring(context.temp_allocator, http_url))
+	c.easy_setopt(h, CURLOPT_URL, (strings.clone_to_cstring(http_url, context.temp_allocator) or_else nil))
 	c.easy_setopt(h, CURLOPT_CONNECT_ONLY, i64(1))
 	c.easy_setopt(h, CURLOPT_PROTOCOLS_STR, cstring("http,https"))   // (7.85; an older libcurl refuses the option, harmless)
 	c.easy_setopt(h, CURLOPT_HTTP_VERSION, i64(CURL_HTTP_VERSION_1_1))   // (TLS's ALPN offers no HTTP/2: an upgrade is HTTP/1.1's)
@@ -71,15 +71,15 @@ ws_connect_system :: proc(url, http_url: string, req: Request) -> (^Socket, Erro
 // The socket over a connection made (libcurl's `h`, or nil: our own `fd`), once the upgrade is done.
 @(private = "file")
 socket_start :: proc(h: rawptr, fd: posix.FD, u: Url, req: Request) -> (^Socket, Error) {
-	s := memory.allocator_new(context.allocator, Socket)
+	s := (memory.new(Socket, context.allocator) or_else nil)
 	s.h, s.fd, s.max_bytes = h, fd, req.max_bytes
 	if posix.pipe(&s.wake) != 0 {
 		if h != nil { curl_lib.easy_cleanup(h) } else { posix.close(fd) }
-		memory.allocator_free_ptr(context.allocator, s)
+		memory.free(s, context.allocator)
 		return nil, .Unreachable
 	}
-	s.input = collections.array_alloc_make(context.allocator, u8, 0)
-	s.buf = collections.array_alloc_make(context.allocator, u8, 0)
+	s.input = collections.array_make(u8, 0, context.allocator)
+	s.buf = collections.array_make(u8, 0, context.allocator)
 	if err := handshake(s, u, req); err != .None {
 		socket_free(s)
 		return nil, err
@@ -126,7 +126,7 @@ direct_connect :: proc(u: Url, bound: time.Duration) -> (fd: posix.FD, ok: bool)
 	// sets it too)
 	one: c.int = 1
 	posix.setsockopt(fd, c.int(posix.Protocol.TCP), posix.Sock_Option(posix.TCP_NODELAY), &one, size_of(one))
-	chost := strings.clone_to_cstring(context.temp_allocator, host)
+	chost := (strings.clone_to_cstring(host, context.temp_allocator) or_else nil)
 	r: posix.result
 	if v6 {
 		addr := posix.sockaddr_in6{sin6_family = .INET6, sin6_port = posix.in_port_t(u.port)}
@@ -210,29 +210,29 @@ active_socket :: proc(h: rawptr) -> (posix.FD, bool) {
 handshake :: proc(s: ^Socket, u: Url, req: Request) -> Error {
 	nonce: [16]u8
 	crypto.rand_bytes(nonce[:])
-	key, _ := (proc(allocator: Allocator, src: []u8) -> (string, base64.Encoding_Error) { n := base64.base64_encoded_len(len(src), true); buf, ok := memory.allocator_allocate_bytes_non_zeroed(allocator, n, 1); if !ok do return "", .Buffer_Too_Small; written, err := base64.base64_encode(buf, src); if err != .None do return "", err; return transmute(string)written, .None })(context.temp_allocator, nonce[:])
+	key, _ := base64.base64_encode(nonce[:], true, context.temp_allocator)
 	host := u.host
-	if u.port != (u.secure ? 443 : 80) { host = fmt.printf_alloc(context.temp_allocator, "%s:%d", fmt.value(u.host), fmt.value(u.port)) }
-	b := strings.allocator_builder_make(context.temp_allocator)
-	fmt.printf_builder(&b, "GET %s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\nSec-WebSocket-Version: 13\r\n", fmt.value(u.path), fmt.value(host), fmt.value(key))
-	if req.user_agent != "" { fmt.printf_builder(&b, "User-Agent: %s\r\n", fmt.value(req.user_agent)) }
-	for hd in req.headers { fmt.printf_builder(&b, "%s: %s\r\n", fmt.value(hd.name), fmt.value(hd.value)) }
-	strings.allocator_builder_append_string(&b, "\r\n")
+	if u.port != (u.secure ? 443 : 80) { host = fmt.temp("{}:{}", u.host, u.port) }
+	b := strings.builder_make(0, context.temp_allocator)
+	fmt.write(&b, "GET {} HTTP/1.1\r\nHost: {}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {}\r\nSec-WebSocket-Version: 13\r\n", u.path, host, key)
+	if req.user_agent != "" { fmt.write(&b, "User-Agent: {}\r\n", req.user_agent) }
+	for hd in req.headers { fmt.write(&b, "{}: {}\r\n", hd.name, hd.value) }
+	strings.builder_write_string(&b, "\r\n")
 	deadline, bounded := deadline_of(req.timeout)
-	if send_all(s, transmute([]u8)strings.allocator_builder_to_string(&b), deadline, bounded) != .None { return .Unreachable }
+	if send_all(s, transmute([]u8)strings.to_string(&b), deadline, bounded) != .None { return .Unreachable }
 
 	end := -1
 	for {
-		end = strings.index_string(string(collections.array_alloc_slice(&s.input)), "\r\n\r\n")
+		end = strings.index_string(string(collections.to_slice(&s.input)), "\r\n\r\n")
 		if end >= 0 { break }
 		if s.input.count > HANDSHAKE_MAX { return .Refused }
 		if read_more(s, deadline, bounded) != .None { return .Unreachable }
 	}
-	head := strings.clone_or_empty(context.temp_allocator, string(collections.array_alloc_slice(&s.input)[:end]))
-	collections.array_alloc_remove_range(&s.input, 0, end + 4)
+	head := (strings.clone(string(collections.to_slice(&s.input)[:end]), context.temp_allocator) or_else "")
+	collections.remove_range(&s.input, 0, end + 4)
 	line_end := strings.index_string(head, "\r\n")
 	status_line := line_end < 0 ? head : head[:line_end]
-	fields := strings.fields_alloc(context.temp_allocator, status_line)
+	fields := (strings.fields(status_line, context.temp_allocator) or_else nil)
 	if len(fields) < 2 || fields[1] != "101" { return .Refused }
 	accept, has_accept := header_value(headers_parse(head, context.temp_allocator), "Sec-WebSocket-Accept")
 	if !has_accept || accept != accept_of(key) { return .Refused }
@@ -244,10 +244,10 @@ handshake :: proc(s: ^Socket, u: Url, req: Request) -> Error {
 accept_of :: proc(key: string) -> string {
 	ctx: sha1.Sha1_State
 	ctx = sha1.sha1_init()
-	sha1.sha1_update(&ctx, transmute([]u8)(strings.concatenate(context.temp_allocator, []string{key, SOCKET_GUID}) or_else ""))
+	sha1.sha1_update(&ctx, transmute([]u8)(strings.concatenate([]string{key, SOCKET_GUID}, context.temp_allocator) or_else ""))
 	digest: [sha1.SHA1_DIGEST_SIZE]u8
 	_digest_0 := sha1.sha1_final(&ctx); _ = memory.bytes_copy(digest[:], _digest_0[:])
-	out, _ := (proc(allocator: Allocator, src: []u8) -> (string, base64.Encoding_Error) { n := base64.base64_encoded_len(len(src), true); buf, ok := memory.allocator_allocate_bytes_non_zeroed(allocator, n, 1); if !ok do return "", .Buffer_Too_Small; written, err := base64.base64_encode(buf, src); if err != .None do return "", err; return transmute(string)written, .None })(context.temp_allocator, digest[:])
+	out, _ := base64.base64_encode(digest[:], true, context.temp_allocator)
 	return out
 }
 
@@ -267,9 +267,9 @@ Ready :: enum {
 
 // Until the socket can be read (or written), a stop, or the deadline.
 @(private = "file")
-wait_ready :: proc(s: ^Socket, write: bool, deadline: time.Tick, bounded: bool) -> Ready {
+wait_ready :: proc(s: ^Socket, write: bool, deadline: time.Monotonic_Instant, bounded: bool) -> Ready {
 	for {
-		if sync.atomic_load(&s.stopped) { return .Stopped }
+		if (^Atomic(bool))(rawptr(&s.stopped)).load(.Acquire) { return .Stopped }
 		fds := [2]posix.pollfd{
 			{fd = s.fd, events = write ? posix.POLLOUT : posix.POLLIN},
 			{fd = s.wake[0], events = posix.POLLIN},
@@ -287,7 +287,7 @@ wait_ready :: proc(s: ^Socket, write: bool, deadline: time.Tick, bounded: bool) 
 
 // Sends `bytes` whole. The caller holds the lock (or is the only thread: the handshake).
 @(private = "file")
-send_all :: proc(s: ^Socket, bytes: []u8, deadline: time.Tick, bounded: bool) -> Error {
+send_all :: proc(s: ^Socket, bytes: []u8, deadline: time.Monotonic_Instant, bounded: bool) -> Error {
 	at := 0
 	for at < len(bytes) {
 		sent, again, ok := transport_send(s, bytes[at:])
@@ -308,10 +308,10 @@ send_all :: proc(s: ^Socket, bytes: []u8, deadline: time.Tick, bounded: bool) ->
 // What comes next, into s.input. The connection is asked before any poll: libcurl's TLS may hold decrypted bytes the
 // socket no longer shows. `again` is the only "poll now".
 @(private = "file")
-read_more :: proc(s: ^Socket, deadline: time.Tick, bounded: bool) -> Error {
+read_more :: proc(s: ^Socket, deadline: time.Monotonic_Instant, bounded: bool) -> Error {
 	chunk: [RECV_CHUNK]u8
 	for {
-		if sync.atomic_load(&s.stopped) { return .Stopped }
+		if (^Atomic(bool))(rawptr(&s.stopped)).load(.Acquire) { return .Stopped }
 		sync.mutex_lock(&s.lock)
 		got, again, ok := transport_recv(s, chunk[:])
 		sync.mutex_unlock(&s.lock)
@@ -324,7 +324,7 @@ read_more :: proc(s: ^Socket, deadline: time.Tick, bounded: bool) -> Error {
 			continue
 		}
 		if !ok || got == 0 { return .Closed }   // (0 bytes: the server ended the connection)
-		collections.array_alloc_append_slice(&s.input, chunk[:got])
+		collections.append_slice(&s.input, chunk[:got])
 		return .None
 	}
 }
@@ -348,11 +348,11 @@ send_control :: proc(s: ^Socket, opcode: u8, payload: []u8, limit: time.Duration
 
 ws_recv_system :: proc(s: ^Socket, wait: time.Duration) -> (Message, Error) {
 	if s.closed { return {}, .Closed }
-	if !s.assembling { collections.array_alloc_clear(&s.buf) }
+	if !s.assembling { collections.clear(&s.buf) }
 	deadline, bounded := deadline_of(wait)
 	for {
-		if sync.atomic_load(&s.stopped) { return {}, .Stopped }
-		opcode, fin, payload, used, complete := ws_decode(collections.array_alloc_slice(&s.input))
+		if (^Atomic(bool))(rawptr(&s.stopped)).load(.Acquire) { return {}, .Stopped }
+		opcode, fin, payload, used, complete := ws_decode(collections.to_slice(&s.input))
 		if !complete {
 			if used > s.max_bytes + WS_HEAD_MAX { return ended(s, .Too_Large) }
 			#partial switch e := read_more(s, deadline, bounded); e {
@@ -367,26 +367,26 @@ ws_recv_system :: proc(s: ^Socket, wait: time.Duration) -> (Message, Error) {
 		switch opcode {
 		case WS_PING:
 			pong := ws_encode(WS_PONG, payload, mask_new(), context.temp_allocator)
-			collections.array_alloc_remove_range(&s.input, 0, used)
+			collections.remove_range(&s.input, 0, used)
 			sync.mutex_lock(&s.lock)
 			send_all(s, pong, {}, false)
 			sync.mutex_unlock(&s.lock)
 		case WS_PONG:
-			collections.array_alloc_remove_range(&s.input, 0, used)
+			collections.remove_range(&s.input, 0, used)
 		case WS_CLOSE:
 			s.closed, s.assembling = true, false
-			collections.array_alloc_clear(&s.buf)
+			collections.clear(&s.buf)
 			status := 1005   // (RFC 6455: a close with no code)
 			if len(payload) >= 2 {
 				status = int(payload[0]) << 8 | int(payload[1])
-				collections.array_alloc_append_slice(&s.buf, payload[2:])
+				collections.append_slice(&s.buf, payload[2:])
 			}
 			// (the closing handshake: the server's code goes back)
-			echo := memory.allocator_make_slice(context.temp_allocator, u8, min(len(payload), 2))
+			echo := (memory.make_slice(u8, min(len(payload), 2), context.temp_allocator) or_else nil)
 			copy(echo, payload)
-			collections.array_alloc_remove_range(&s.input, 0, used)
+			collections.remove_range(&s.input, 0, used)
 			send_control(s, WS_CLOSE, echo, CLOSE_LIMIT)
-			return Message{.Close, collections.array_alloc_slice(&s.buf), status}, .None
+			return Message{.Close, collections.to_slice(&s.buf), status}, .None
 		case WS_TEXT, WS_BINARY, WS_CONTINUATION:
 			// (a continuation with no message, or a message inside another: not this protocol)
 			if (opcode == WS_CONTINUATION) != s.assembling { return ended(s, .Closed) }
@@ -395,11 +395,11 @@ ws_recv_system :: proc(s: ^Socket, wait: time.Duration) -> (Message, Error) {
 				s.assembling = true
 			}
 			if s.buf.count + len(payload) > s.max_bytes { return ended(s, .Too_Large) }
-			collections.array_alloc_append_slice(&s.buf, payload)
-			collections.array_alloc_remove_range(&s.input, 0, used)
+			collections.append_slice(&s.buf, payload)
+			collections.remove_range(&s.input, 0, used)
 			if fin {
 				s.assembling = false
-				return Message{s.kind, collections.array_alloc_slice(&s.buf), 0}, .None
+				return Message{s.kind, collections.to_slice(&s.buf), 0}, .None
 			}
 		case:
 			return ended(s, .Closed)
@@ -408,16 +408,16 @@ ws_recv_system :: proc(s: ^Socket, wait: time.Duration) -> (Message, Error) {
 }
 
 ws_send_system :: proc(s: ^Socket, data: []u8, kind: Message_Kind) -> Error {
-	if sync.atomic_load(&s.stopped) { return .Stopped }
+	if (^Atomic(bool))(rawptr(&s.stopped)).load(.Acquire) { return .Stopped }
 	frame := ws_encode(kind == .Binary ? WS_BINARY : WS_TEXT, data, mask_new())
-	defer memory.allocator_free_slice(context.allocator, frame)
+	defer memory.free(frame, context.allocator)
 	sync.mutex_lock(&s.lock)
 	defer sync.mutex_unlock(&s.lock)
 	return send_all(s, frame, {}, false)
 }
 
 ws_stop_system :: proc(s: ^Socket) {
-	sync.atomic_store(&s.stopped, true)
+	(^Atomic(bool))(rawptr(&s.stopped)).store(true, .Release)
 	one := [1]u8{1}
 	posix.write(s.wake[1], raw_data(one[:]), len(one))
 }
@@ -433,7 +433,7 @@ socket_free :: proc(s: ^Socket) {
 	if s.h != nil { curl_lib.easy_cleanup(s.h) } else { posix.close(s.fd) }
 	posix.close(s.wake[0])
 	posix.close(s.wake[1])
-	collections.array_alloc_destroy(&s.input)
-	collections.array_alloc_destroy(&s.buf)
-	memory.allocator_free_ptr(context.allocator, s)
+	collections.destroy(&s.input)
+	collections.destroy(&s.buf)
+	memory.free(s, context.allocator)
 }

@@ -44,7 +44,7 @@ Color_Queue :: struct {
 	busy:     Font_Id,           // the face of the request being drawn (0: none)
 	stop:     bool,
 	worker:   ^thread.Thread,
-	ready:    u64,               // atomic: requests finished
+	ready:    Atomic(u64),       // atomic: requests finished
 	on_ready: proc(user: rawptr),
 	user:     rawptr,
 }
@@ -60,7 +60,7 @@ set_color_ready_callback :: proc(s: ^State, fn: proc(user: rawptr), user: rawptr
 }
 
 // Color glyph requests finished so far (a picture with pending glyphs is stale when this moves).
-color_ready_generation :: proc(s: ^State) -> u64 { return sync.atomic_load(&s.color_queue.ready) }
+color_ready_generation :: proc(s: ^State) -> u64 { return s.color_queue.ready.load(.Acquire) }
 
 // Color glyphs queued or being drawn.
 color_pending :: proc(s: ^State) -> int {
@@ -97,7 +97,7 @@ color_enqueue :: proc(s: ^State, job: Color_Job) -> bool {
 		job.failures = forced_failures
 		forced_failures = {}
 	}
-	collections.array_alloc_append(&q.jobs, job)
+	collections.append(&q.jobs, job)
 	sync.cond_broadcast(&q.cv)
 	return true
 }
@@ -125,16 +125,16 @@ color_worker :: proc(data: rawptr) {
 		for q.jobs.count == 0 && !q.stop { sync.cond_wait(&q.cv, &q.mu) }
 		if q.stop { sync.mutex_unlock(&q.mu); colr_thread_done(); return }
 		job := q.jobs.data[0]
-		collections.array_alloc_ordered_remove(&q.jobs, 0)
+		collections.ordered_remove(&q.jobs, 0)
 		q.busy = job.face
 		sync.mutex_unlock(&q.mu)
 
 		color_job_run(s, job)
-		memory.allocator_free_all(context.temp_allocator)
+		memory.free_all(context.temp_allocator)
 
 		sync.mutex_lock(&q.mu)
 		q.busy = 0
-		n := sync.atomic_add(&q.ready, 1) + 1
+		n := q.ready.add(1, .Acq_Rel) + 1
 		// one call when the queue drains, and every COLOR_READY_NOTIFY_EVERY requests of a long one; under the lock, so that once
 		// set_color_ready_callback returns the previous callback is never called again
 		if q.on_ready != nil && (q.jobs.count == 0 || n % COLOR_READY_NOTIFY_EVERY == 0) { q.on_ready(q.user) }
@@ -177,9 +177,9 @@ color_job_run :: proc(s: ^State, job: Color_Job) {
 	atlas_lock(a)
 	defer atlas_unlock(a)
 	fk := Fg_Key{job.key, job.fg}
-	if job.known_fg { collections.map_alloc_delete_key(&a.fg_pending, fk) } else { collections.map_alloc_delete_key(&a.pending, job.key) }
+	if job.known_fg { collections.remove(&a.fg_pending, fk) } else { collections.remove(&a.pending, job.key) }
 	if f == nil || job.settings != a.settings_generation {   // unloaded, or made with other settings
-		if built { memory.allocator_free_slice(os.heap_allocator(), bm.px) }
+		if built { memory.free(bm.px, os.heap_allocator()) }
 		return
 	}
 	g: Glyph_Image
@@ -200,10 +200,10 @@ color_job_run :: proc(s: ^State, job: Color_Job) {
 	}
 	if job.known_fg || uses_fg {
 		g.uses_fg = true
-		collections.map_alloc_set(&a.glyphs, job.key, Glyph_Image{page = -1, color = true, uses_fg = true})
-		collections.map_alloc_set(&a.fg_glyphs, fk, g)
+		collections.set(&a.glyphs, job.key, Glyph_Image{page = -1, color = true, uses_fg = true})
+		collections.set(&a.fg_glyphs, fk, g)
 	} else {
-		collections.map_alloc_set(&a.glyphs, job.key, g)
+		collections.set(&a.glyphs, job.key, g)
 	}
 }
 
@@ -213,7 +213,7 @@ color_forget_face :: proc(s: ^State, face: Font_Id) {
 	q := &s.color_queue
 	sync.mutex_lock(&q.mu)
 	defer sync.mutex_unlock(&q.mu)
-	for i := q.jobs.count - 1; i >= 0; i -= 1 { if q.jobs.data[i].face == face { collections.array_alloc_ordered_remove(&q.jobs, i) } }
+	for i := q.jobs.count - 1; i >= 0; i -= 1 { if q.jobs.data[i].face == face { collections.ordered_remove(&q.jobs, i) } }
 	for q.busy == face && face != 0 { sync.cond_wait(&q.cv, &q.mu) }
 }
 
@@ -230,6 +230,6 @@ color_queue_destroy :: proc(s: ^State) {
 		thread.join(w)
 		thread.destroy(w)
 	}
-	collections.array_alloc_destroy(&q.jobs)
+	collections.destroy(&q.jobs)
 	q^ = {}
 }

@@ -18,7 +18,6 @@ net :: #import "std:net/address"
 #import "std:slice"
 #import "std:text/strconv"
 #import "std:strings"
-#import "std:sync"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
 cdp :: #import "../cdp"
@@ -99,8 +98,8 @@ Site_Server :: struct {
 	listener: socket.Socket_Handle,
 	port:     int,
 	accepter: ^thread.Thread,
-	stop:     bool,   // (atomic)
-	serving:  int,    // connections being answered (atomic)
+	stop:     Atomic(bool),
+	serving:  Atomic(int), // connections being answered
 }
 
 @(private = "file")
@@ -127,22 +126,25 @@ Check :: struct {
 // backslash separates on Windows, a colon names a stream or a drive, and a name's trailing dots and spaces are dropped there:
 // ".. " would be "..".
 site_file :: proc(root, path: string) -> (file: string, ok: bool) {
-	whole := strings.has_suffix(path, "/") ? (strings.concatenate(context.temp_allocator, []string{path, "index.html"}) or_else "") : path
-	slashes, _ := strings.replace_all(context.temp_allocator, whole, "\\", "/")
-	parts := collections.array_alloc_make(context.temp_allocator, string, 0)
-	for part in strings.split_alloc(context.temp_allocator, slashes, "/") {
+	whole := path
+	if strings.has_suffix(path, "/") { whole, _ = strings.concatenate([]string{path, "index.html"}, context.temp_allocator) }
+	slashes, _ := strings.replace_all(whole, "\\", "/", context.temp_allocator)
+	parts := collections.array_make(string, 0, context.temp_allocator)
+	split_parts, _ := strings.split(slashes, "/", context.temp_allocator)
+	for part in split_parts {
 		switch part {
 		case "", ".":
 		case "..":
 			if parts.count == 0 { return "", false }
-			collections.array_alloc_pop_or_zero(&parts)
+			_, _ = collections.pop(&parts)
 		case:
 			if strings.contains_any(part, ":\x00") || part[len(part) - 1] == '.' || part[len(part) - 1] == ' ' { return "", false }
-			collections.array_alloc_append(&parts, part)
+			_ = collections.append(&parts, part)
 		}
 	}
 	if parts.count == 0 { return "", false }
-	return fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(root), fmt.value((strings.join(context.temp_allocator, collections.array_alloc_slice(&parts), "/") or_else ""))), true
+	joined, _ := strings.join(collections.to_slice(&parts), "/", context.temp_allocator)
+	return fmt.temp("{}/{}", root, joined), true
 }
 
 site_mime :: proc(path: string) -> string {
@@ -161,19 +163,19 @@ site_mime :: proc(path: string) -> string {
 // The path a request asks for, decoded, without its query.
 site_request_path :: proc(head: string) -> (path: string, ok: bool) {
 	line := head[:max(strings.index_string(head, "\r\n"), 0)]
-	fields := strings.fields_alloc(context.temp_allocator, line)
+	fields, _ := strings.fields(line, context.temp_allocator)
 	if len(fields) != 3 || !strings.has_prefix(fields[1], "/") { return "", false }
 	target := fields[1]
 	if at := strings.index_any(target, "?#"); at >= 0 { target = target[:at] }
-	return (proc(_s: string, _a: Allocator) -> (string, bool) { if len(_s) == 0 do return "", true; _buf := memory.allocator_make_slice(_a, u8, len(_s)); if len(_buf) == 0 do return "", false; _out, _err := net.percent_decode(_buf, _s); return _out, _err == .None })(target, context.temp_allocator)
+	return net.percent_decode_alloc(target, context.temp_allocator)
 }
 
 @(private = "file")
 site_answer :: proc(c: ^Site_Client) {
-	defer memory.allocator_free_ptr(context.allocator, c)
-	defer sync.atomic_sub(&c.server.serving, 1)
+	defer memory.free(c, context.allocator)
+	defer _ = c.server.serving.sub(1, .Seq_Cst)
 	defer (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(c.sock)
-	_ = socket.tcp_set_timeout_ms(socket.Tcp_Stream{handle = c.sock}, i32(i64(CHECK_READ_LIMIT) / 1_000_000))
+	_ = socket.tcp_set_timeout(socket.Tcp_Stream{handle = c.sock}, CHECK_READ_LIMIT)
 	head: [CHECK_HEAD_MAX]byte
 	got := 0
 	for !strings.contains(string(head[:got]), "\r\n\r\n") {
@@ -184,9 +186,9 @@ site_answer :: proc(c: ^Site_Client) {
 	}
 	path, asked := site_request_path(string(head[:got]))
 	file, inside := site_file(c.server.root, path)
-	if asked && inside && (proc(_p: string) -> bool { return os.path_exists(_p) && !os.is_directory(_p) })(file) {
-		if data, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, file); err == .None {
-			answer := fmt.printf_alloc(context.temp_allocator, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n", fmt.value(site_mime(file)), fmt.value(len(data)))
+	if asked && inside && os.exists(file) && !os.is_dir(file) {
+		if data, err := os.read_entire_file(file, context.temp_allocator); err == .None {
+			answer := fmt.temp("HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", site_mime(file), len(data))
 			if _, e := socket.tcp_write(socket.Tcp_Stream{handle = c.sock}, transmute([]byte)answer); e != .None { return }
 			_, _ = socket.tcp_write(socket.Tcp_Stream{handle = c.sock}, data)
 			return
@@ -201,14 +203,14 @@ site_answer :: proc(c: ^Site_Client) {
 site_accept :: proc(srv: ^Site_Server) {
 	for {
 		client, _, err := (proc(_h: socket.Socket_Handle) -> (socket.Socket_Handle, struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _s, _p, _err := socket.tcp_accept(socket.Tcp_Listener{handle = _h}); return _s.handle, {address = _p.address, port = int(_p.port)}, _err })(srv.listener)
-		if sync.atomic_load(&srv.stop) {
+		if srv.stop.load(.Seq_Cst) {
 			if err == .None { (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(client) }
 			return
 		}
 		if err != .None { return }
-		c := memory.allocator_new(context.allocator, Site_Client)
+		c, _ := memory.new(Site_Client, context.allocator)
 		c^ = {srv, client}
-		sync.atomic_add(&srv.serving, 1)
+		_ = srv.serving.add(1, .Seq_Cst)
 		thread.create_and_start_with_poly_data(c, site_answer, self_cleanup = true)
 	}
 }
@@ -218,7 +220,7 @@ site_serve :: proc(root: string) -> (srv: ^Site_Server, ok: bool) {
 	if err != .None { return nil, false }
 	at, bound := (proc(_h: socket.Socket_Handle) -> (struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _a, _err := socket.tcp_local_address(socket.Tcp_Listener{handle = _h}); return {address = _a.address, port = int(_a.port)}, _err })(listener)
 	if bound != .None { (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(listener); return nil, false }
-	srv = memory.allocator_new(context.allocator, Site_Server)
+	srv, _ = memory.new(Site_Server, context.allocator)
 	srv.root, srv.listener, srv.port = root, listener, at.port
 	srv.accepter = thread.create_and_start_with_poly_data(srv, site_accept)
 	return srv, true
@@ -226,70 +228,72 @@ site_serve :: proc(root: string) -> (srv: ^Site_Server, ok: bool) {
 
 // (accept may be waiting for someone, and closing the socket under it ends that on Windows only: someone comes)
 site_serve_end :: proc(srv: ^Site_Server) {
-	sync.atomic_store(&srv.stop, true)
+	srv.stop.store(true, .Seq_Cst)
 	if wake, err := (proc(_ep: struct { address: net.Ip_Address, port: int }) -> (socket.Socket_Handle, socket.Socket_Error) { _s, _err := socket.tcp_connect(net.Socket_Address{address = _ep.address, port = u16(_ep.port)}); return _s.handle, _err })(struct { address: net.Ip_Address, port: int }{address = net.IP4_LOOPBACK, port = srv.port}); err == .None { (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(wake) }
 	(proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(srv.listener)
 	thread.join(srv.accepter)
 	thread.destroy(srv.accepter)
-	begun := time.now()
-	for sync.atomic_load(&srv.serving) > 0 && time.time_diff(begun, time.now()) < CHECK_CLOSE_LIMIT { thread.sleep_milliseconds(i64(CHECK_POLL) / 1_000_000) }
+	begun := time.monotonic_now()
+	for srv.serving.load(.Seq_Cst) > 0 && time.monotonic_since(begun) < CHECK_CLOSE_LIMIT { thread.sleep(CHECK_POLL) }
 }
 
 // The site's pages under `dir`, as paths from `root`, in no order.
 @(private = "file")
 site_pages_in :: proc(root, dir: string, out: ^collections.Array(string)) -> bool {
-	at := dir == "" ? root : fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(root), fmt.value(dir))
-	entries, err := os.read_directory_entries_err(context.temp_allocator, at)
+	at := dir == "" ? root : fmt.temp("{}/{}", root, dir)
+	entries, err := os.read_directory(at, context.temp_allocator)
 	if err != .None { return false }
 	for e in entries {
-		path := dir == "" ? e.name : fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(dir), fmt.value(e.name))
+		path := dir == "" ? e.name : fmt.temp("{}/{}", dir, e.name)
 		if e.type == .Directory {
 			if !site_pages_in(root, path, out) { return false }
 		} else if strings.has_suffix(e.name, ".html") {
-			collections.array_alloc_append(out, path)
+			_ = collections.append(out, path)
 		}
 	}
 	return true
 }
 
 site_pages :: proc(root: string) -> (pages: []string, ok: bool) {
-	out := collections.array_alloc_make(context.temp_allocator, string, 0)
+	out := collections.array_make(string, 0, context.temp_allocator)
 	if !site_pages_in(root, "", &out) { return nil, false }
-	slice.sort(collections.array_alloc_slice(&out))
-	return collections.array_alloc_slice(&out), true
+	slice.sort(collections.to_slice(&out))
+	return collections.to_slice(&out), true
 }
 
 // What the page gives for CHECK_LINKS: [path, anchor] pairs.
 site_links :: proc(v: json.Value) -> []Site_Link {
 	list, _ := v.(json.Array)
-	out := memory.allocator_make_slice(context.temp_allocator, Site_Link, list.count)
-	for item, i in json.array_slice(&list) {
+	items := json.array_slice(&list)
+	out, _ := memory.make_slice(Site_Link, len(items), context.temp_allocator)
+	for item, i in items {
 		pair, _ := item.(json.Array)
-		if pair.count != 2 { continue }
-		path, _ := pair.data[0].(json.String)
-		anchor, _ := pair.data[1].(json.String)
+		pair_items := json.array_slice(&pair)
+		if len(pair_items) != 2 { continue }
+		path, _ := pair_items[0].(json.String)
+		anchor, _ := pair_items[1].(json.String)
 		out[i] = {path, anchor}
 	}
 	return out
 }
 
 site_anchor_in :: proc(html, anchor: string) -> bool {
-	return strings.contains(html, fmt.printf_alloc(context.temp_allocator, `id="%s"`, fmt.value(anchor)))
+	return strings.contains(html, fmt.temp(`id="{}"`, anchor))
 }
 
 site_link_resolves :: proc(root: string, link: Site_Link) -> bool {
 	file, inside := site_file(root, link.path)
-	if !inside || !os.path_exists(file) { return false }
+	if !inside || !os.exists(file) { return false }
 	return link.anchor == "" || site_anchor_in(read_text(file), link.anchor)
 }
 
 site_link_text :: proc(link: Site_Link) -> string {
-	return link.anchor == "" ? link.path : fmt.printf_alloc(context.temp_allocator, "%s#%s", fmt.value(link.path), fmt.value(link.anchor))
+	return link.anchor == "" ? link.path : fmt.temp("{}#{}", link.path, link.anchor)
 }
 
 // What a browser leaves in its profile about the port it chose: the port, then the path of its own socket.
 site_port_file :: proc(text: string) -> (port: int, path: string, ok: bool) {
-	lines := strings.split_lines_alloc(context.temp_allocator, text)
+	lines, _ := strings.split_lines(text, context.temp_allocator)
 	if len(lines) < 2 { return }
 	parsed, is_port := strconv.parse_int(strings.trim_space(lines[0]), 10)
 	path = strings.trim_space(lines[1])
@@ -300,7 +304,7 @@ site_port_file :: proc(text: string) -> (port: int, path: string, ok: bool) {
 @(private = "file")
 site_find_browser :: proc() -> string {
 	places := [8]string{
-		os.get_env(context.temp_allocator, "CHROME"),
+		os.get_env("CHROME", context.temp_allocator),
 		"C:/Program Files/Google/Chrome/Application/chrome.exe",
 		"C:/Program Files (x86)/Google/Chrome/Application/chrome.exe",
 		"C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe",
@@ -310,7 +314,7 @@ site_find_browser :: proc() -> string {
 		"/usr/bin/chromium-browser",
 	}
 	for place in places {
-		if place != "" && os.path_exists(place) { return place }
+		if place != "" && os.exists(place) { return place }
 	}
 	return ""
 }
@@ -319,29 +323,29 @@ site_find_browser :: proc() -> string {
 @(private = "file")
 site_gone :: proc(s: ^Check) -> bool {
 	if s.ended { return true }
-	state, err := (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if fm_target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(s.browser, 0)
-	s.ended = state.exited || (err != .None && err != os.General_Error.Timeout)
+	state, err := (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if fm_target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&s.browser, 0)
+	s.ended = state.exited || (err != .None && err != .Timeout)
 	return s.ended
 }
 
 @(private = "file")
 site_browser_start :: proc(s: ^Check, program, profile: string) -> bool {
-	cmd := []string{program, "--headless=new", "--remote-debugging-port=0", fmt.printf_alloc(context.temp_allocator, "--user-data-dir=%s", fmt.value(profile)), fmt.printf_alloc(context.temp_allocator, "--window-size=%d,%d", fmt.value(CHECK_DESKTOP.width), fmt.value(CHECK_DESKTOP.height)), "--no-first-run", "about:blank"}
+	cmd := []string{program, "--headless=new", "--remote-debugging-port=0", fmt.temp("--user-data-dir={}", profile), fmt.temp("--window-size={},{}", CHECK_DESKTOP.width, CHECK_DESKTOP.height), "--no-first-run", "about:blank"}
 	p, err := tk_process.start({command = cmd})
-	if err != .None { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "site check: %s: %v\n", fmt.value(program), fmt.value(int(err)))); return false }
+	if err != .None { _ = os.write_standard_error(fmt.to_string("site check: {}: {}\n", program, int(err), allocator = context.allocator)); return false }
 	s.browser, s.started = p, true
-	begun := time.now()
-	for time.time_diff(begun, time.now()) < CHECK_START_LIMIT {
-		if site_gone(s) { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "site check: the browser ended: %s\n", fmt.value(program))); return false }
-		if port, path, written := site_port_file(read_text(fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(profile), fmt.value(CHECK_PORT_FILE)))); written {
+	begun := time.monotonic_now()
+	for time.monotonic_since(begun) < CHECK_START_LIMIT {
+		if site_gone(s) { _ = os.write_standard_error(fmt.to_string("site check: the browser ended: {}\n", program, allocator = context.allocator)); return false }
+		if port, path, written := site_port_file(read_text(fmt.temp("{}/{}", profile, CHECK_PORT_FILE))); written {
 			if c, connected := cdp.open(port, path); connected {
 				s.client, s.connected = c, true
 				return true
 			}
 		}
-		thread.sleep_milliseconds(i64(CHECK_POLL) / 1_000_000)
+		thread.sleep(CHECK_POLL)
 	}
-	_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "site check: no devtools from %s\n", fmt.value(program)))
+	_ = os.write_standard_error(fmt.to_string("site check: no devtools from {}\n", program, allocator = context.allocator))
 	return false
 }
 
@@ -356,15 +360,15 @@ site_run_mark :: proc(profile: string) -> string {
 site_processes :: proc(profile: string) -> []int {
 	name := site_run_mark(profile)
 	if name == "" { return nil }
-	out := collections.array_alloc_make(context.temp_allocator, int, 0)
+	out := collections.array_make(int, 0, context.temp_allocator)
 	pids, err := os.process_list(context.temp_allocator)
 	if err != .None { return nil }
 	for pid in pids {
 		// (what may not be read is not ours: this user started ours)
 		info, info_err := os.process_info_by_pid(pid, {.Command_Line}, context.temp_allocator)
-		if info_err == .None && strings.contains(info.command_line, name) { collections.array_alloc_append(&out, pid) }
+		if info_err == .None && strings.contains(info.command_line, name) { _ = collections.append(&out, pid) }
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 // (site_kill(pid): a process ended by its number, the system's command: check_windows.odin, check_other.odin)
@@ -383,47 +387,47 @@ site_browser_end :: proc(s: ^Check, profile: string) {
 		cdp.close(&s.client)
 	}
 	if !s.ended {
-		state, err := (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if fm_target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(s.browser, CHECK_CLOSE_LIMIT)
-		s.ended = state.exited || (err != .None && err != os.General_Error.Timeout)
+		state, err := (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if fm_target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&s.browser, CHECK_CLOSE_LIMIT)
+		s.ended = state.exited || (err != .None && err != .Timeout)
 	}
 	if !s.ended {
 		_ = os.write_standard_error("site check: the browser did not leave: it is killed\n")
-		_ = os.process_kill(s.browser)
-		_, _ = (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if fm_target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(s.browser, CHECK_CLOSE_LIMIT)
+		_ = os.process_kill(&s.browser)
+		_, _ = (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if fm_target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&s.browser, CHECK_CLOSE_LIMIT)
 		s.ended = true
 	}
 	for pid in site_processes(profile) { site_kill(pid) }
 	// (killed is not gone: a process in the middle of a read of the disk ends when that read does)
-	begun := time.now()
+	begun := time.monotonic_now()
 	for {
 		left := site_processes(profile)
 		if len(left) == 0 { return }
-		if time.time_diff(begun, time.now()) > CHECK_GONE_LIMIT { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "left behind: the processes %v\n", fmt.value(fmt.printf_alloc(context.allocator, "[len=%d]", fmt.value(len(left)))))); s.left_behind = true; return }
-		thread.sleep_milliseconds(i64(CHECK_POLL) / 1_000_000)
+		if time.monotonic_since(begun) > CHECK_GONE_LIMIT { _ = os.write_standard_error(fmt.to_string("left behind: the processes [len={}]\n", len(left), allocator = context.allocator)); s.left_behind = true; return }
+		thread.sleep(CHECK_POLL)
 	}
 }
 
 @(private = "file")
 site_remove :: proc(s: ^Check, folder: string) {
-	begun := time.now()
+	begun := time.monotonic_now()
 	for {
-		if os.remove_tree(folder) && !os.path_exists(folder) { return }
-		if time.time_diff(begun, time.now()) > CHECK_REMOVE_LIMIT { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "left behind: %s\n", fmt.value(folder))); s.left_behind = true; return }
-		thread.sleep_milliseconds(i64(CHECK_POLL) / 1_000_000)
+		if os.remove_all(folder) == .None && !os.exists(folder) { return }
+		if time.monotonic_since(begun) > CHECK_REMOVE_LIMIT { _ = os.write_standard_error(fmt.to_string("left behind: {}\n", folder, allocator = context.allocator)); s.left_behind = true; return }
+		thread.sleep(CHECK_POLL)
 	}
 }
 
 check_expect :: proc(s: ^Check, ok: bool, what: string) {
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%s %s\n", fmt.value(ok ? "ok  " : "FAIL"), fmt.value(what)))
+	_ = os.write_standard_output(fmt.to_string("{} {}\n", ok ? "ok  " : "FAIL", what, allocator = context.allocator))
 	if ok { s.passed += 1 } else { s.failed += 1 }
-	if !ok && s.threw != "" { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "     %s\n", fmt.value(s.threw))) }
+	if !ok && s.threw != "" { _ = os.write_standard_error(fmt.to_string("     {}\n", s.threw, allocator = context.allocator)) }
 }
 
 // !ok: the expression threw, or the browser is gone. Either fails what asked.
 check_js :: proc(s: ^Check, expression: string) -> (value: json.Value, ok: bool) {
 	s.threw = ""
 	if site_gone(s) { s.threw = "the browser is gone"; return nil, false }
-	r, called := cdp.call(&s.client, "Runtime.evaluate", fmt.printf_alloc(context.temp_allocator, `{"expression":%s,"awaitPromise":true,"returnByValue":true}`, fmt.value(tk_json.quote(expression))))
+	r, called := cdp.call(&s.client, "Runtime.evaluate", fmt.temp(`{{"expression":{},"awaitPromise":true,"returnByValue":true}}`, tk_json.quote(expression)))
 	if !called { return nil, false }
 	o, _ := r.(json.Object)
 	if details, threw := (json.object_get(&o, "exceptionDetails") or_else nil).(json.Object); threw {
@@ -455,11 +459,11 @@ check_number :: proc(s: ^Check, expression: string) -> f64 {
 
 // Until the expression holds: it does at once when it can, the limit is for what never comes.
 check_wait :: proc(s: ^Check, expression: string, limit: time.Duration) -> bool {
-	begun := time.now()
+	begun := time.monotonic_now()
 	for {
 		if check_true(s, expression) { return true }
-		if s.ended || time.time_diff(begun, time.now()) > limit { return false }
-		thread.sleep_milliseconds(i64(CHECK_POLL) / 1_000_000)
+		if s.ended || time.monotonic_since(begun) > limit { return false }
+		thread.sleep(CHECK_POLL)
 	}
 }
 
@@ -467,7 +471,7 @@ check_wait :: proc(s: ^Check, expression: string, limit: time.Duration) -> bool 
 // nothing, and could pass.
 check_call :: proc(s: ^Check, method, params: string) -> (result: json.Value, ok: bool) {
 	result, ok = cdp.call(&s.client, method, params)
-	if !ok { check_expect(s, false, fmt.printf_alloc(context.temp_allocator, "%s goes through", fmt.value(method))) }
+	if !ok { check_expect(s, false, fmt.temp("{} goes through", method)) }
 	return
 }
 
@@ -481,39 +485,39 @@ check_key :: proc(s: ^Check, key: string) {
 	case "Tab":        code = 9
 	}
 	name := tk_json.quote(key)
-	check_call(s, "Input.dispatchKeyEvent", fmt.printf_alloc(context.temp_allocator, `{"type":"rawKeyDown","key":%s,"code":%s,"windowsVirtualKeyCode":%d}`, fmt.value(name), fmt.value(name), fmt.value(code)))
-	check_call(s, "Input.dispatchKeyEvent", fmt.printf_alloc(context.temp_allocator, `{"type":"keyUp","key":%s,"code":%s}`, fmt.value(name), fmt.value(name)))
+	check_call(s, "Input.dispatchKeyEvent", fmt.temp(`{{"type":"rawKeyDown","key":{},"code":{},"windowsVirtualKeyCode":{}}}`, name, name, code))
+	check_call(s, "Input.dispatchKeyEvent", fmt.temp(`{{"type":"keyUp","key":{},"code":{}}}`, name, name))
 }
 
 check_view :: proc(s: ^Check, view: Site_View) {
-	check_call(s, "Emulation.setDeviceMetricsOverride", fmt.printf_alloc(context.temp_allocator, `{"width":%d,"height":%d,"deviceScaleFactor":1,"mobile":%v}`, fmt.value(view.width), fmt.value(view.height), fmt.value(view.mobile)))
+	check_call(s, "Emulation.setDeviceMetricsOverride", fmt.temp(`{{"width":{},"height":{},"deviceScaleFactor":1,"mobile":{}}}`, view.width, view.height, view.mobile))
 }
 
 check_scheme :: proc(s: ^Check, value: string) {
-	check_call(s, "Emulation.setEmulatedMedia", fmt.printf_alloc(context.temp_allocator, `{"features":[{"name":"prefers-color-scheme","value":%s}]}`, fmt.value(tk_json.quote(value))))
+	check_call(s, "Emulation.setEmulatedMedia", fmt.temp(`{{"features":[{{"name":"prefers-color-scheme","value":{}}}]}}`, tk_json.quote(value)))
 }
 
 check_go :: proc(s: ^Check, path: string) -> bool {
-	url := fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(s.origin), fmt.value(path))
-	r, ok := check_call(s, "Page.navigate", fmt.printf_alloc(context.temp_allocator, `{"url":%s}`, fmt.value(tk_json.quote(url))))
+	url := fmt.temp("{}/{}", s.origin, path)
+	r, ok := check_call(s, "Page.navigate", fmt.temp(`{{"url":{}}}`, tk_json.quote(url)))
 	o, _ := r.(json.Object)
 	failure, _ := (json.object_get(&o, "errorText") or_else nil).(json.String)
-	if failure != "" { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "%s: %s\n", fmt.value(url), fmt.value(failure))) }
-	loaded := ok && failure == "" && check_wait(s, fmt.printf_alloc(context.temp_allocator, `location.href === %s && document.readyState === 'complete'`, fmt.value(tk_json.quote(url))), CHECK_PAGE_LIMIT)
-	if !loaded { check_expect(s, false, fmt.printf_alloc(context.temp_allocator, "%s: the page loads", fmt.value(path))) }
+	if failure != "" { _ = os.write_standard_error(fmt.to_string("{}: {}\n", url, failure, allocator = context.allocator)) }
+	loaded := ok && failure == "" && check_wait(s, fmt.temp(`location.href === {} && document.readyState === 'complete'`, tk_json.quote(url)), CHECK_PAGE_LIMIT)
+	if !loaded { check_expect(s, false, fmt.temp("{}: the page loads", path)) }
 	return loaded
 }
 
 @(private = "file")
 check_count_is :: proc(n, of: int) -> string {
-	return fmt.printf_alloc(context.temp_allocator, `%s === '%d / %d'`, fmt.value(CHECK_COUNT), fmt.value(n), fmt.value(of))
+	return fmt.temp(`{} === '{} / {}'`, CHECK_COUNT, n, of)
 }
 
 check_click :: proc(s: ^Check, x, y: f64) {
 	moves := [3]string{"mouseMoved", "mousePressed", "mouseReleased"}
 	for type in moves {
 		moved := type == "mouseMoved"
-		check_call(s, "Input.dispatchMouseEvent", fmt.printf_alloc(context.temp_allocator, `{"type":"%s","x":%f,"y":%f,"button":"%s","clickCount":%d}`, fmt.value(type), fmt.value(x), fmt.value(y), fmt.value(moved ? "none" : "left"), fmt.value(moved ? 0 : 1)))
+		check_call(s, "Input.dispatchMouseEvent", fmt.temp(`{{"type":"{}","x":{:f},"y":{:f},"button":"{}","clickCount":{}}}`, type, x, y, moved ? "none" : "left", moved ? 0 : 1))
 	}
 }
 
@@ -522,64 +526,65 @@ site_viewer :: proc(s: ^Check, path: string) {
 	if !check_go(s, path) { return }
 	count := int(check_number(s, `document.querySelectorAll('.shot a.frame').length`))
 	pictures := int(check_number(s, `document.querySelectorAll('.shot img').length`))
-	check_expect(s, count > 0 && count == pictures, fmt.printf_alloc(context.temp_allocator, "%s: every capture is a link (%d of %d)", fmt.value(path), fmt.value(count), fmt.value(pictures)))
+	check_expect(s, count > 0 && count == pictures, fmt.temp("{}: every capture is a link ({} of {})", path, count, pictures))
 
 	// a real click, on the third capture
 	at, rested := check_js(s, CHECK_REST)
 	spot, _ := at.(json.Array)
-	if !rested || spot.count != 2 { check_expect(s, false, fmt.printf_alloc(context.temp_allocator, "%s: the third capture comes to rest", fmt.value(path))); return }
+	spot_items := json.array_slice(&spot)
+	if !rested || len(spot_items) != 2 { check_expect(s, false, fmt.temp("{}: the third capture comes to rest", path)); return }
 	check_js(s, CHECK_CLICK_KEPT)
-	check_click(s, cdp.number(spot.data[0]), cdp.number(spot.data[1]))
-	check_expect(s, check_wait(s, CHECK_OPEN, CHECK_INPUT_LIMIT), fmt.printf_alloc(context.temp_allocator, "%s: a click opens the viewer", fmt.value(path)))
+	check_click(s, cdp.number(spot_items[0]), cdp.number(spot_items[1]))
+	check_expect(s, check_wait(s, CHECK_OPEN, CHECK_INPUT_LIMIT), fmt.temp("{}: a click opens the viewer", path))
 	// (that nothing follows cannot be awaited: what says so is the link's click, prevented, on a page that is still this one)
-	check_expect(s, check_true(s, fmt.printf_alloc(context.temp_allocator, `location.pathname === %s && !!window.tkSiteClick && window.tkSiteClick.defaultPrevented`, fmt.value(tk_json.quote(fmt.printf_alloc(context.temp_allocator, "/%s", fmt.value(path)))))), fmt.printf_alloc(context.temp_allocator, "%s: the page stays where it is", fmt.value(path)))
-	check_expect(s, check_wait(s, CHECK_LOADED, CHECK_PICTURE_LIMIT), fmt.printf_alloc(context.temp_allocator, "%s: the picture loads", fmt.value(path)))
-	check_expect(s, check_true(s, check_count_is(3, count)), fmt.printf_alloc(context.temp_allocator, "%s: it is the capture clicked", fmt.value(path)))
-	check_expect(s, check_number(s, `document.querySelector('.lightbox-caption').textContent.length`) > 0, fmt.printf_alloc(context.temp_allocator, "%s: its caption is shown", fmt.value(path)))
-	check_expect(s, check_true(s, CHECK_FILLS), fmt.printf_alloc(context.temp_allocator, "%s: the picture is large and within the window", fmt.value(path)))
-	check_expect(s, check_true(s, CHECK_NO_SIDEWAYS), fmt.printf_alloc(context.temp_allocator, "%s: no sideways scrolling", fmt.value(path)))
+	check_expect(s, check_true(s, fmt.temp(`location.pathname === {} && !!window.tkSiteClick && window.tkSiteClick.defaultPrevented`, tk_json.quote(fmt.temp("/{}", path)))), fmt.temp("{}: the page stays where it is", path))
+	check_expect(s, check_wait(s, CHECK_LOADED, CHECK_PICTURE_LIMIT), fmt.temp("{}: the picture loads", path))
+	check_expect(s, check_true(s, check_count_is(3, count)), fmt.temp("{}: it is the capture clicked", path))
+	check_expect(s, check_number(s, `document.querySelector('.lightbox-caption').textContent.length`) > 0, fmt.temp("{}: its caption is shown", path))
+	check_expect(s, check_true(s, CHECK_FILLS), fmt.temp("{}: the picture is large and within the window", path))
+	check_expect(s, check_true(s, CHECK_NO_SIDEWAYS), fmt.temp("{}: no sideways scrolling", path))
 	if s.shot != "" && path == "index.html" {
-		if cdp.shot(&s.client, s.shot) { _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "saved %s\n", fmt.value(s.shot))) } else { check_expect(s, false, fmt.printf_alloc(context.temp_allocator, "%s is written", fmt.value(s.shot))) }
+		if cdp.shot(&s.client, s.shot) { _ = os.write_standard_output(fmt.to_string("saved {}\n", s.shot, allocator = context.allocator)) } else { check_expect(s, false, fmt.temp("{} is written", s.shot)) }
 	}
 
 	check_key(s, "ArrowRight")
 	next := check_wait(s, check_count_is(4, count), CHECK_INPUT_LIMIT)
 	check_wait(s, CHECK_LOADED, CHECK_PICTURE_LIMIT)
-	check_expect(s, next, fmt.printf_alloc(context.temp_allocator, "%s: Right: the next one", fmt.value(path)))
+	check_expect(s, next, fmt.temp("{}: Right: the next one", path))
 	check_key(s, "ArrowLeft")
 	check_wait(s, check_count_is(3, count), CHECK_INPUT_LIMIT)
 	check_key(s, "ArrowLeft")
-	check_expect(s, check_wait(s, check_count_is(2, count), CHECK_INPUT_LIMIT), fmt.printf_alloc(context.temp_allocator, "%s: Left: the previous one", fmt.value(path)))
+	check_expect(s, check_wait(s, check_count_is(2, count), CHECK_INPUT_LIMIT), fmt.temp("{}: Left: the previous one", path))
 	check_key(s, "End")
-	check_expect(s, check_wait(s, check_count_is(count, count), CHECK_INPUT_LIMIT), fmt.printf_alloc(context.temp_allocator, "%s: End: the last one", fmt.value(path)))
+	check_expect(s, check_wait(s, check_count_is(count, count), CHECK_INPUT_LIMIT), fmt.temp("{}: End: the last one", path))
 	check_key(s, "ArrowRight")
-	check_expect(s, check_wait(s, check_count_is(1, count), CHECK_INPUT_LIMIT), fmt.printf_alloc(context.temp_allocator, "%s: Right from the last: the first one", fmt.value(path)))
+	check_expect(s, check_wait(s, check_count_is(1, count), CHECK_INPUT_LIMIT), fmt.temp("{}: Right from the last: the first one", path))
 	check_key(s, "Escape")
-	check_expect(s, check_wait(s, "!" + CHECK_OPEN, CHECK_INPUT_LIMIT), fmt.printf_alloc(context.temp_allocator, "%s: Esc closes", fmt.value(path)))
-	check_expect(s, check_true(s, CHECK_FOCUS_BACK), fmt.printf_alloc(context.temp_allocator, "%s: the keyboard is back on the link last shown", fmt.value(path)))
-	check_expect(s, check_true(s, CHECK_SCROLLS), fmt.printf_alloc(context.temp_allocator, "%s: the page scrolls again", fmt.value(path)))
+	check_expect(s, check_wait(s, "!" + CHECK_OPEN, CHECK_INPUT_LIMIT), fmt.temp("{}: Esc closes", path))
+	check_expect(s, check_true(s, CHECK_FOCUS_BACK), fmt.temp("{}: the keyboard is back on the link last shown", path))
+	check_expect(s, check_true(s, CHECK_SCROLLS), fmt.temp("{}: the page scrolls again", path))
 }
 
 @(private = "file")
 site_classic :: proc(s: ^Check, path: string) {
-	check_expect(s, check_true(s, CHECK_LANDMARKS), fmt.printf_alloc(context.temp_allocator, "%s: a main, a header, a nav and a footer", fmt.value(path)))
-	check_expect(s, check_true(s, CHECK_ALT_TEXTS), fmt.printf_alloc(context.temp_allocator, "%s: every picture shown has a text", fmt.value(path)))
+	check_expect(s, check_true(s, CHECK_LANDMARKS), fmt.temp("{}: a main, a header, a nav and a footer", path))
+	check_expect(s, check_true(s, CHECK_ALT_TEXTS), fmt.temp("{}: every picture shown has a text", path))
 	check_key(s, "Tab")
-	check_expect(s, check_wait(s, CHECK_SKIP_LINK, CHECK_INPUT_LIMIT), fmt.printf_alloc(context.temp_allocator, "%s: Tab reaches the skip link first, shown with its focus ring", fmt.value(path)))
+	check_expect(s, check_wait(s, CHECK_SKIP_LINK, CHECK_INPUT_LIMIT), fmt.temp("{}: Tab reaches the skip link first, shown with its focus ring", path))
 	for view in ([2]Site_View{CHECK_PHONE, CHECK_DESKTOP}) {
 		check_view(s, view)
-		check_expect(s, check_true(s, CHECK_NO_SIDEWAYS), fmt.printf_alloc(context.temp_allocator, "%s: no sideways scrolling at %d px", fmt.value(path), fmt.value(view.width)))
+		check_expect(s, check_true(s, CHECK_NO_SIDEWAYS), fmt.temp("{}: no sideways scrolling at {} px", path, view.width))
 	}
 	if path == CHECK_CLASSIC + "index.html" {
 		high := check_number(s, CHECK_HIGH)
-		check_expect(s, high > 0 && high <= CHECK_HOME_SCREENS, fmt.printf_alloc(context.temp_allocator, "%s: %.2f screens high (%v at most)", fmt.value(path), fmt.value(high), fmt.value(CHECK_HOME_SCREENS)))
+		check_expect(s, high > 0 && high <= CHECK_HOME_SCREENS, fmt.temp("{}: {:.2f} screens high ({} at most)", path, high, CHECK_HOME_SCREENS))
 	}
 	check_scheme(s, "light")
 	light := check_text(s, CHECK_COLORS)
 	check_scheme(s, "dark")
 	dark := check_text(s, CHECK_COLORS)
 	check_scheme(s, "")
-	check_expect(s, light != "" && dark != "" && light != dark, fmt.printf_alloc(context.temp_allocator, "%s: light and dark (%s / %s)", fmt.value(path), fmt.value(light), fmt.value(dark)))
+	check_expect(s, light != "" && dark != "" && light != dark, fmt.temp("{}: light and dark ({} / {})", path, light, dark))
 }
 
 // A page of build_docs (docs.odin). On a phone: nothing sticks out of the screen but inside the frame of a code block or a table,
@@ -589,17 +594,17 @@ site_classic :: proc(s: ^Check, path: string) {
 site_docs_page :: proc(s: ^Check, path: string) {
 	check_view(s, CHECK_DOCS_PHONE)
 	out := check_text(s, CHECK_DOCS_OUTSIDE)
-	check_expect(s, out == "", fmt.printf_alloc(context.temp_allocator, "%s: nothing sticks out at %d px%s%s", fmt.value(path), fmt.value(CHECK_DOCS_PHONE.width), fmt.value(out == "" ? "" : ": "), fmt.value(out)))
-	check_expect(s, check_true(s, "!" + CHECK_DOCS_MENU_SHOWN), fmt.printf_alloc(context.temp_allocator, "%s: the menu is closed at %d px", fmt.value(path), fmt.value(CHECK_DOCS_PHONE.width)))
+	check_expect(s, out == "", fmt.temp("{}: nothing sticks out at {} px{}{}", path, CHECK_DOCS_PHONE.width, out == "" ? "" : ": ", out))
+	check_expect(s, check_true(s, "!" + CHECK_DOCS_MENU_SHOWN), fmt.temp("{}: the menu is closed at {} px", path, CHECK_DOCS_PHONE.width))
 	if strings.has_suffix(path, "docs/index.html") {
 		check_js(s, `document.querySelector('.doc-nav-open').click()`)
-		check_expect(s, check_wait(s, CHECK_DOCS_MENU_SHOWN, CHECK_INPUT_LIMIT), fmt.printf_alloc(context.temp_allocator, "%s: the toggle opens the menu", fmt.value(path)))
+		check_expect(s, check_wait(s, CHECK_DOCS_MENU_SHOWN, CHECK_INPUT_LIMIT), fmt.temp("{}: the toggle opens the menu", path))
 		check_js(s, `document.querySelector('.doc-nav-open').click()`)
 		check_js(s, `(() => { const box = document.getElementById('doc-search-input'); box.value = 'the'; box.dispatchEvent(new Event('input')) })()`)
-		check_expect(s, check_wait(s, CHECK_DOCS_FOUND, CHECK_READ_LIMIT), fmt.printf_alloc(context.temp_allocator, "%s: the search finds pages", fmt.value(path)))
+		check_expect(s, check_wait(s, CHECK_DOCS_FOUND, CHECK_READ_LIMIT), fmt.temp("{}: the search finds pages", path))
 	}
 	check_view(s, CHECK_DESKTOP)
-	check_expect(s, check_true(s, CHECK_DOCS_MENU_SHOWN), fmt.printf_alloc(context.temp_allocator, "%s: the menu is beside the page at %d px", fmt.value(path), fmt.value(CHECK_DESKTOP.width)))
+	check_expect(s, check_true(s, CHECK_DOCS_MENU_SHOWN), fmt.temp("{}: the menu is beside the page at {} px", path, CHECK_DESKTOP.width))
 }
 
 @(private = "file")
@@ -608,28 +613,39 @@ site_page :: proc(s: ^Check, path: string, pages: []string) {
 	// what the page loads or links on this site, as paths with their anchor
 	v, read := check_js(s, CHECK_LINKS)
 	links := site_links(v)
-	broken := collections.array_alloc_make(context.temp_allocator, string, 0)
+	broken := collections.array_make(string, 0, context.temp_allocator)
 	for link in links {
-		if !site_link_resolves(s.root, link) { collections.array_alloc_append(&broken, site_link_text(link)) }
+		if !site_link_resolves(s.root, link) { _ = collections.append(&broken, site_link_text(link)) }
 	}
-	said := broken.count > 0 ? fmt.printf_alloc(context.temp_allocator, ": not %s", fmt.value((strings.join(context.temp_allocator, collections.array_alloc_slice(&broken), ", ") or_else ""))) : ""
-	check_expect(s, read && broken.count == 0, fmt.printf_alloc(context.temp_allocator, "%s: its %d links resolve%s", fmt.value(path), fmt.value(len(links)), fmt.value(said)))
+	said := ""
+	if broken.count > 0 {
+		joined_broken, _ := strings.join(collections.to_slice(&broken), ", ", context.temp_allocator)
+		said = fmt.temp(": not {}", joined_broken)
+	}
+	check_expect(s, read && broken.count == 0, fmt.temp("{}: its {} links resolve{}", path, len(links), said))
 
 	if check_true(s, CHECK_DOCS_PAGE) { site_docs_page(s, path) }
 	classic := strings.has_prefix(path, CHECK_CLASSIC)
 	// (only the pages the changelog step pairs have the other presentation: the docs pages and the 404 have none)
 	if !classic && path != HOME_PAGE && path != CHANGELOG_PAGE { return }
 	other := classic ? "Modern version" : "Classic version"
-	found, _ := check_js(s, fmt.printf_alloc(context.temp_allocator, `[...document.querySelectorAll('footer a')].filter((a) => a.textContent === %s).map((a) => new URL(a.href).pathname)`, fmt.value(tk_json.quote(other))))
+	found, _ := check_js(s, fmt.temp(`[...document.querySelectorAll('footer a')].filter((a) => a.textContent === {}).map((a) => new URL(a.href).pathname)`, tk_json.quote(other)))
 	list, _ := found.(json.Array)
-	to := memory.allocator_make_slice(context.temp_allocator, string, list.count)
-	for item, i in json.array_slice(&list) { to[i], _ = item.(json.String) }
-	same := classic ? path[len(CHECK_CLASSIC):] : (strings.concatenate(context.temp_allocator, []string{CHECK_CLASSIC, path}) or_else "")
-	want := fmt.printf_alloc(context.temp_allocator, "/%s", fmt.value(classic && !slice.contains(pages, same) ? "index.html" : same))
+	list_items := json.array_slice(&list)
+	to, _ := memory.make_slice(string, len(list_items), context.temp_allocator)
+	for item, i in list_items { to[i], _ = item.(json.String) }
+	same: string
+	if classic {
+		same = path[len(CHECK_CLASSIC):]
+	} else {
+		same, _ = strings.concatenate([]string{CHECK_CLASSIC, path}, context.temp_allocator)
+	}
+	want := fmt.temp("/{}", classic && !slice.contains(pages, same) ? "index.html" : same)
 	wanted, _ := site_file(s.root, want)
 	there := ""
 	if len(to) == 1 { there, _ = site_file(s.root, to[0]) }
-	check_expect(s, there != "" && there == wanted, fmt.printf_alloc(context.temp_allocator, `%s: "%s" is %s (%s)`, fmt.value(path), fmt.value(other), fmt.value(want), fmt.value((strings.join(context.temp_allocator, to, ", ") or_else ""))))
+	joined_to, _ := strings.join(to, ", ", context.temp_allocator)
+	check_expect(s, there != "" && there == wanted, fmt.temp(`{}: "{}" is {} ({})`, path, other, want, joined_to))
 	if classic { site_classic(s, path) }
 }
 
@@ -639,7 +655,7 @@ site_checks :: proc(s: ^Check, pages: []string) -> bool {
 	if !made { return false }
 	o, _ := r.(json.Object)
 	target, _ := (json.object_get(&o, "targetId") or_else nil).(json.String)
-	r, made = cdp.call(&s.client, "Target.attachToTarget", fmt.printf_alloc(context.temp_allocator, `{"targetId":%s,"flatten":true}`, fmt.value(tk_json.quote(target))))
+	r, made = cdp.call(&s.client, "Target.attachToTarget", fmt.temp(`{{"targetId":{},"flatten":true}}`, tk_json.quote(target)))
 	if !made { return false }
 	o, _ = r.(json.Object)
 	s.client.session, _ = (json.object_get(&o, "sessionId") or_else nil).(json.String)
@@ -649,7 +665,7 @@ site_checks :: proc(s: ^Check, pages: []string) -> bool {
 	for path in viewers { site_viewer(s, path) }
 	for path in pages {
 		// (a page left at an old address goes on to the new one while it is checked: check_links reads its one link)
-		if strings.contains(read_text(fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(s.root), fmt.value(path))), `http-equiv="refresh"`) { continue }
+		if strings.contains(read_text(fmt.temp("{}/{}", s.root, path)), `http-equiv="refresh"`) { continue }
 		site_page(s, path, pages)
 	}
 	if s.extra != nil { s.extra(s) }
@@ -660,19 +676,19 @@ site_checks :: proc(s: ^Check, pages: []string) -> bool {
 @(private = "file")
 check_all :: proc(s: ^Check, o: Check_Options, program: string) -> bool {
 	made, made_err := os.make_directory_temp("", CHECK_MADE_TEMP, context.allocator)
-	if made_err != .None { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "site check: %v\n", fmt.value(int(made_err)))); return false }
+	if made_err != .None { _ = os.write_standard_error(fmt.to_string("site check: {}\n", int(made_err), allocator = context.allocator)); return false }
 	defer site_remove(s, made)
-	s.root = fmt.printf_alloc(context.allocator, "%s/site", fmt.value(made))
+	s.root = fmt.to_string("{}/site", made, allocator = context.allocator)
 	if !o.generate(o.site, s.root, o.user) { return false }
 	pages, listed := site_pages(s.root)
-	if !listed { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "site check: no pages in %s\n", fmt.value(s.root))); return false }
+	if !listed { _ = os.write_standard_error(fmt.to_string("site check: no pages in {}\n", s.root, allocator = context.allocator)); return false }
 
 	server, served := site_serve(s.root)
 	if !served { _ = os.write_standard_error("site check: nothing can listen on this machine\n"); return false }
 	defer site_serve_end(server)
-	s.origin = fmt.printf_alloc(context.allocator, "http://127.0.0.1:%d", fmt.value(server.port))
+	s.origin = fmt.to_string("http://127.0.0.1:{}", server.port, allocator = context.allocator)
 	profile, profile_err := os.make_directory_temp("", CHECK_PROFILE_TEMP, context.allocator)
-	if profile_err != .None { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "site check: %v\n", fmt.value(int(profile_err)))); return false }
+	if profile_err != .None { _ = os.write_standard_error(fmt.to_string("site check: {}\n", int(profile_err), allocator = context.allocator)); return false }
 	defer site_remove(s, profile)
 	defer site_browser_end(s, profile)
 	if !site_browser_start(s, program, profile) { return false }
@@ -680,7 +696,7 @@ check_all :: proc(s: ^Check, o: Check_Options, program: string) -> bool {
 	whole := site_checks(s, pages)
 	gone := site_gone(s)
 	if gone { _ = os.write_standard_error("site check: the browser ended during the run\n") }
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "site check: %d of %d passed\n", fmt.value(s.passed), fmt.value(s.passed + s.failed)))
+	_ = os.write_standard_output(fmt.to_string("site check: {} of {} passed\n", s.passed, s.passed + s.failed, allocator = context.allocator))
 	return whole && s.failed == 0 && !gone
 }
 
@@ -707,7 +723,7 @@ check_arguments :: proc(args: []string, o: ^Check_Options) -> (why: string) {
 			i += 1
 			o.browser = args[i]
 		case:
-			return fmt.printf_alloc(context.temp_allocator, "what is %s?", fmt.value(args[i]))
+			return fmt.temp("what is {}?", args[i])
 		}
 	}
 	return ""
@@ -727,7 +743,7 @@ CHECK_POLL :: 50 * time.Millisecond
 
 @(private)
 read_text :: proc(path: string) -> string {
-	data, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, path)
+	data, err := os.read_entire_file(path, context.temp_allocator)
 	return err == .None ? string(data) : ""
 }
 

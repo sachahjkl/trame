@@ -50,12 +50,12 @@ Backend :: enum u8 {
 }
 
 // Process-wide backend chosen by backend_choose (0: not chosen yet, 1: D3D12, 2: Vulkan; atomic).
-@(private) active_backend_state: i32
+@(private) active_backend_state: Atomic(i32)
 
 @(private)
 active_backend_chosen :: proc() -> bool {
 	#if HAS_D3D12 && HAS_VULKAN {
-		return sync.atomic_load(&active_backend_state) != 0
+		return active_backend_state.load(.Acquire) != 0
 	} else {
 		return true
 	}
@@ -68,21 +68,21 @@ active_backend :: proc() -> Backend {
 	} else #if !HAS_VULKAN {
 		return .D3D12
 	} else {
-		return sync.atomic_load(&active_backend_state) == 2 ? .Vulkan : .D3D12
+		return active_backend_state.load(.Acquire) == 2 ? .Vulkan : .D3D12
 	}
 }
 
 @(private)
 active_backend_set :: proc(b: Backend) {
 	#if HAS_D3D12 && HAS_VULKAN {
-		sync.atomic_store(&active_backend_state, b == .Vulkan ? i32(2) : i32(1))
+		active_backend_state.store(b == .Vulkan ? i32(2) : i32(1), .Release)
 	}
 }
 
 @(private)
 active_backend_reset :: proc() {
 	#if HAS_D3D12 && HAS_VULKAN {
-		sync.atomic_store(&active_backend_state, 0)
+		active_backend_state.store(0, .Release)
 	}
 }
 
@@ -124,7 +124,7 @@ backend_choose :: proc(software: bool = false) -> (choice: Backend, why: string)
 		if vulkan_can_draw(software) {
 			active_backend_set(.Vulkan)
 			platform.set_gdi_presents(true)
-			return .Vulkan, fmt.printf_alloc(context.temp_allocator, "Direct3D 12 unavailable (%s): using Vulkan", fmt.value(reason))
+			return .Vulkan, fmt.temp("Direct3D 12 unavailable ({}): using Vulkan", reason)
 		}
 		// Neither backend can draw: keep D3D12 active so init reports the D3D12 Init_Error (Shader_Model / No_Driver).
 		active_backend_set(.D3D12)
@@ -134,7 +134,7 @@ backend_choose :: proc(software: bool = false) -> (choice: Backend, why: string)
 		ok, _, reason := d12_probe(software)
 		platform.set_gdi_presents(false)
 		if ok { return .D3D12, "" }
-		return .Vulkan, fmt.printf_alloc(context.temp_allocator, "Direct3D 12 cannot draw this program's shaders (%s): the Vulkan build draws here", fmt.value(reason))
+		return .Vulkan, fmt.temp("Direct3D 12 cannot draw this program's shaders ({}): the Vulkan build draws here", reason)
 	} else {
 		#if target.OS == .Windows { platform.set_gdi_presents(true) }
 		return .Vulkan, ""
@@ -159,10 +159,11 @@ Adapter_Info :: struct {
 // (Vulkan), or come from the device's own adapter object (Direct3D).
 adapter_info :: proc(r: ^Renderer) -> Adapter_Info {
 	#if HAS_VULKAN && HAS_D3D12 {
-		if is_vulkan(r) { return {name = strings.clone_or_empty(context.temp_allocator, vk_adapter_name(r)), api = "Vulkan", software = r.vk.cpu_adapter} }
+		if is_vulkan(r) { name, _ := strings.clone(vk_adapter_name(r), context.temp_allocator); return {name = name, api = "Vulkan", software = r.vk.cpu_adapter} }
 		return d12_adapter_info(r)
 	} else #if HAS_VULKAN {
-		return {name = strings.clone_or_empty(context.temp_allocator, vk_adapter_name(r)), api = "Vulkan", software = r.vk.cpu_adapter}
+		name, _ := strings.clone(vk_adapter_name(r), context.temp_allocator)
+		return {name = name, api = "Vulkan", software = r.vk.cpu_adapter}
 	} else {
 		return d12_adapter_info(r)
 	}
@@ -171,7 +172,7 @@ adapter_info :: proc(r: ^Renderer) -> Adapter_Info {
 // The adapter and the graphics API, for logs and reports ("NVIDIA GeForce RTX 4070 SUPER (Vulkan)"). Temp memory.
 adapter_description :: proc(r: ^Renderer) -> string {
 	a := adapter_info(r)
-	return fmt.printf_alloc(context.temp_allocator, "%s (%s)", fmt.value(a.name), fmt.value(a.api))
+	return fmt.temp("{} ({})", a.name, a.api)
 }
 
 // Opens the renderer on a window from the neutral native handles the platform package fills (platform.Surface_Handles,
@@ -258,7 +259,7 @@ set_under_children :: proc(r: ^Renderer, on: bool) {
 	r.under_children = on
 }
 
-@(private) renderer_ids: u64
+@(private) renderer_ids: Atomic(u64)
 
 // Live renderer ids: kept_release checks this before dereferencing a stored ^Renderer that may have been freed.
 @(private = "file")
@@ -271,12 +272,12 @@ Live_Renderers :: struct {
 
 @(private)
 renderer_live_alloc :: proc() -> u64 {
-	id := sync.atomic_add(&renderer_ids, 1) + 1
+	id := renderer_ids.add(1, .Acq_Rel) + 1
 	sync.mutex_lock(&live_renderers.lock); defer sync.mutex_unlock(&live_renderers.lock)
 	if live_renderers.ids.allocator.procedure == nil {
-		live_renderers.ids = collections.map_alloc_make(os.heap_allocator(), u64, bool, 0)
+		live_renderers.ids = collections.map_make(u64, bool, 0, os.heap_allocator())
 	}
-	collections.map_alloc_set(&live_renderers.ids, id, true)
+	_ = collections.set(&live_renderers.ids, id, true)
 	return id
 }
 
@@ -284,14 +285,14 @@ renderer_live_alloc :: proc() -> u64 {
 renderer_live_remove :: proc(id: u64) {
 	if id == 0 { return }
 	sync.mutex_lock(&live_renderers.lock); defer sync.mutex_unlock(&live_renderers.lock)
-	if (live_renderers.ids.entries != nil) { collections.map_alloc_delete_key(&live_renderers.ids, id) }
+	if (live_renderers.ids.entries != nil) { _ = collections.remove(&live_renderers.ids, id) }
 }
 
 @(private)
 renderer_live :: proc(id: u64) -> bool {
 	if id == 0 { return false }
 	sync.mutex_lock(&live_renderers.lock); defer sync.mutex_unlock(&live_renderers.lock)
-	return collections.map_alloc_has(&live_renderers.ids, id)
+	return collections.has(&live_renderers.ids, id)
 }
 
 // A number no other renderer of this process has had (a renderer destroyed and made again at the same address is another one):
@@ -376,9 +377,9 @@ frame_texel_bytes :: proc(r: ^Renderer) -> int { return frame_is_half(r) ? 8 : 4
 read_pixels :: proc(r: ^Renderer, allocator: Allocator = context.allocator) -> []u8 {
 	raw := read_frame_raw(r, context.allocator)
 	if raw == nil { return nil }
-	defer memory.allocator_free_slice(context.allocator, raw)
+	defer memory.free(raw, context.allocator)
 	n := r.size.x * r.size.y
-	out := memory.allocator_make_slice(allocator, u8, int(n * 4))
+	out, _ := memory.make_slice(u8, int(n * 4), allocator)
 	if frame_is_half(r) {
 		half_texels_to_rgba8(out, raw, n, r.space)
 	} else {
@@ -393,9 +394,9 @@ read_pixels :: proc(r: ^Renderer, allocator: Allocator = context.allocator) -> [
 read_pixels_bgra :: proc(r: ^Renderer, allocator: Allocator = context.allocator) -> []u8 {
 	raw := read_frame_raw(r, allocator)
 	if raw == nil || !frame_is_half(r) { return raw }
-	defer memory.allocator_free_slice(allocator, raw)
+	defer memory.free(raw, allocator)
 	n := r.size.x * r.size.y
-	out := memory.allocator_make_slice(allocator, u8, int(n * 4))
+	out, _ := memory.make_slice(u8, int(n * 4), allocator)
 	half_texels_to_rgba8(out, raw, n, r.space)
 	for i in 0 ..< n { out[i * 4], out[i * 4 + 2] = out[i * 4 + 2], out[i * 4] }
 	return out
@@ -406,9 +407,9 @@ read_pixels_bgra :: proc(r: ^Renderer, allocator: Allocator = context.allocator)
 read_pixels_float :: proc(r: ^Renderer, allocator: Allocator = context.allocator) -> [][4]f32 {
 	raw := read_frame_raw(r, context.allocator)
 	if raw == nil { return nil }
-	defer memory.allocator_free_slice(context.allocator, raw)
+	defer memory.free(raw, context.allocator)
 	n := r.size.x * r.size.y
-	out := memory.allocator_make_slice(allocator, [4]f32, int(n))
+	out, _ := memory.make_slice([4]f32, int(n), allocator)
 	if frame_is_half(r) {
 		h := ([^]u16)(raw_data(raw))
 		for i in 0 ..< n { for k in 0 ..< 4 { out[i][k] = math.f16_to_f32(transmute(math.Float16)h[i * 4 + k]) } }
@@ -701,9 +702,9 @@ frame_submit :: proc(r: ^Renderer, f: Frame_Data) {
 	#if CPU_FIRST {
 		if r.cpu.active {
 			if r.cpu.resting { return }
-			t0 := os.tick_now()
+			t0 := time.monotonic_now()
 			r.cpu.exact = cpu_raster_frame(r, f)
-			r.cpu.raster_ms = time.duration_milliseconds(os.tick_since(t0))
+			r.cpu.raster_ms = time.duration_milliseconds(time.monotonic_since(t0))
 			return
 		}
 		if r.cpu.shadow { r.cpu.exact = cpu_raster_frame(r, f) }
@@ -716,7 +717,7 @@ frame_submit :: proc(r: ^Renderer, f: Frame_Data) {
 }
 
 frame_end :: proc(r: ^Renderer, vsync: bool = true) {
-	r.present.drawn = os.tick_now()
+	r.present.drawn = time.monotonic_now()
 	#if CPU_FIRST {
 		if r.cpu.active {
 			if !r.cpu.resting { cpu_frame_end(r) }
@@ -739,7 +740,7 @@ frame_end :: proc(r: ^Renderer, vsync: bool = true) {
 		r.first_present_noted = true
 		first := base.start_mark("render: first frame shown")   // (the process's first: a later window prints no steps)
 		if render_trace() {
-			_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "render: first present %.0f ms after the process started (backend %s)\n", fmt.value(base.start_ms()), fmt.value(backend_name(r))))
+			fmt.eprint("render: first present {:.0f} ms after the process started (backend {})\n", base.start_ms(), backend_name(r))
 			if first { base.start_print() }
 		}
 	}
@@ -748,11 +749,11 @@ frame_end :: proc(r: ^Renderer, vsync: bool = true) {
 // TOOLKIT_RENDER_TRACE=1 in the environment: timings of the renderer on stderr.
 @(private)
 render_trace :: proc() -> bool {
-	@(static) state: int   // 0: unknown, 1: off, 2: on (the process's: atomic, every thread reads the same environment)
-	s := sync.atomic_load(&state)
+	@(static) state: Atomic(int)   // 0: unknown, 1: off, 2: on (the process's: atomic, every thread reads the same environment)
+	s := state.load(.Acquire)
 	if s == 0 {
-		s = os.get_env(context.temp_allocator, "TOOLKIT_RENDER_TRACE") != "" ? 2 : 1
-		sync.atomic_store(&state, s)
+		s = os.get_env("TOOLKIT_RENDER_TRACE", context.temp_allocator) != "" ? 2 : 1
+		state.store(s, .Release)
 	}
 	return s == 2
 }

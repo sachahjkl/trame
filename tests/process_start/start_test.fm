@@ -19,6 +19,7 @@ time :: #import "std:temporal"
 testkit :: #import "trame:testkit"
 #import "std:collections"
 #import "base:target"
+#import "base:intrinsics"
 
 @(private = "file") CHILD_ENV :: "GT_PROCESS_TEST_CHILD"
 @(private = "file") THREADS :: 12
@@ -32,32 +33,33 @@ testkit :: #import "trame:testkit"
 @(private = "file")
 child_main :: proc "contextless" () {
 	context = Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
-	mode, is_child := os.lookup_env(context.temp_allocator, CHILD_ENV)
+	mode, is_child := os.lookup_env(CHILD_ENV, context.temp_allocator)
 	if !is_child { return }
 	if strings.has_prefix(mode, "wait:") {
 		path := mode[len("wait:"):]
-		end := os.tick_now()
-		for !os.path_exists(path) {
-			if os.tick_since(end) > WAIT_BOUND { os.exit_process(9) }
-			thread.sleep_milliseconds(i64(10 * time.Millisecond) / 1_000_000)
+		end := time.monotonic_now()
+		for !os.exists(path) {
+			if time.monotonic_since(end) > WAIT_BOUND { os.exit(9) }
+			thread.sleep(10 * time.Millisecond)
 		}
-		os.exit_process(0)
+		os.exit(0)
 	}
-	arg := len(os.args) > 1 ? os.args[1] : ""
-	input, _ := (proc(allocator: Allocator, f: ^os.File) -> ([]u8, os.Error) { out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, rerr := os.read(f, chunk[:]); if rerr != .None { collections.array_alloc_destroy(&out); return nil, rerr }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, os.stdin)
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "out:%s:%s", fmt.value(arg), fmt.value(string(input))))
-	_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "err:%s", fmt.value(arg)))
+	cli_args, _ := os.command_line_arguments(context.temp_allocator)
+	arg := len(cli_args) > 1 ? cli_args[1] : ""
+	input, _ := (proc(allocator: Allocator, f: os.File) -> ([]u8, os.Error) { out := collections.array_make(u8, allocator = allocator); chunk: [4096]u8; for { n, rerr := os.read(f, chunk[:]); if rerr != .None && rerr != .EOF { collections.destroy(&out); return nil, rerr }; if n == 0 do break; if collections.append_slice(&out, chunk[:n]) != .None { collections.destroy(&out); return nil, .IO_Error } }; return collections.to_slice(&out), .None })(context.temp_allocator, os.stdin)
+	_ = os.write_standard_output(fmt.to_string("out:{}:{}", arg, string(input)))
+	_ = os.write_standard_error(fmt.to_string("err:{}", arg))
 	n, _ := strconv.parse_int(arg)
-	os.exit_process(n % 5)
+	os.exit(n % 5)
 }
 
 @(private = "file")
 child_env :: proc(mode: string) -> []string {
 	parent, _ := os.environ_list(context.temp_allocator)
-	env := collections.array_alloc_make(context.temp_allocator, string, 0)
-	for e in parent { if !strings.has_prefix(e, CHILD_ENV + "=") { collections.array_alloc_append(&env, e) } }
-	collections.array_alloc_append(&env, fmt.printf_alloc(context.temp_allocator, "%s=%s", fmt.value(CHILD_ENV), fmt.value(mode)))
-	return collections.array_alloc_slice(&env)
+	env := collections.array_make(string, allocator = context.temp_allocator)
+	for e in parent { if !strings.has_prefix(e, CHILD_ENV + "=") { collections.append(&env, e) } }
+	collections.append(&env, fmt.temp("{}={}", CHILD_ENV, mode))
+	return collections.to_slice(&env)
 }
 
 // Many threads run short children at once: each child's output, error and code are its own, and nothing is left
@@ -79,18 +81,18 @@ children_run_from_many_threads_at_once :: proc(t: ^testing.T) {
 			_ctx_0 := context; _ctx_0.allocator = testkit.tracking_allocator(&tracker); context = _ctx_0
 			for k in 0 ..< RUNS {
 				n := j.index * RUNS + k
-				arg := fmt.printf_alloc(context.temp_allocator, "%d", fmt.value(n))
-				input := k % 2 == 0 ? fmt.printf_alloc(context.temp_allocator, "input %d", fmt.value(n)) : ""
+				arg := fmt.temp("{}", n)
+				input := k % 2 == 0 ? fmt.temp("input {}", n) : ""
 				r := process.run({j.sh.exe, arg}, {env = j.sh.env, input = input})
-				want_out := fmt.printf_alloc(context.temp_allocator, "out:%s:%s", fmt.value(arg), fmt.value(input))
-				want_err := fmt.printf_alloc(context.temp_allocator, "err:%s", fmt.value(arg))
+				want_out := fmt.temp("out:{}:{}", arg, input)
+				want_err := fmt.temp("err:{}", arg)
 				if !r.started || r.stdout != want_out || r.stderr != want_err || r.code != n % 5 || r.ok != (n % 5 == 0) {
-					sync.atomic_add(&j.sh.wrong, 1)
+					intrinsics.atomic_add(&j.sh.wrong, 1)
 				}
 				process.ran_destroy(&r)
-				mem.allocator_free_all(context.temp_allocator)
+				mem.free_all(context.temp_allocator)
 			}
-			if tracker.allocation_map.count > 0 { sync.atomic_add(&j.sh.leaked, 1) }
+			if tracker.allocation_map.count > 0 { intrinsics.atomic_add(&j.sh.leaked, 1) }
 			testkit.tracking_allocator_destroy(&tracker)
 		})
 	}
@@ -110,12 +112,12 @@ a_running_child_holds_up_no_start :: proc(t: ^testing.T) {
 	testing.set_fail_timeout(t, BOUND)
 	dir, derr := os.make_directory_temp("", "gt-process-*", context.temp_allocator)
 	if !testing.expect(t, derr == .None, "a temporary folder") { return }
-	defer os.remove_tree(dir)
-	flag := fmt.printf_alloc(context.temp_allocator, "%s/go", fmt.value(dir))
+	defer os.remove_all(dir)
+	flag := fmt.temp("{}/go", dir)
 	exe := process.executable_path()
 
 	Long :: struct { exe: string, env: []string, r: process.Ran }
-	long := Long{exe = exe, env = child_env(fmt.printf_alloc(context.temp_allocator, "wait:%s", fmt.value(flag)))}
+	long := Long{exe = exe, env = child_env(fmt.temp("wait:{}", flag))}
 	th := thread.create_and_start_with_poly_data(&long, proc(l: ^Long) {
 		l.r = process.run({l.exe}, {env = l.env}, context.temp_allocator)
 	})
@@ -146,7 +148,7 @@ a_command_that_does_not_start_says_why :: proc(t: ^testing.T) {
 // environment's copy alone is kilobytes per start).
 @(test)
 a_start_keeps_no_temp_memory :: proc(t: ^testing.T) {
-	mem.allocator_free_all(context.temp_allocator)
+	mem.free_all(context.temp_allocator)
 	exe := process.executable_path()
 	before := 0
 	children: [20]os.Process
@@ -160,7 +162,7 @@ a_start_keeps_no_temp_memory :: proc(t: ^testing.T) {
 	}
 	testing.expect_value(t, 0, before)
 	// (after the count: os.process_wait with a limit keeps a few bytes of its own)
-	for child in children[:started] { _, _ = (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(child, WAIT_BOUND) }
+	for &child in children[:started] { _, _ = (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&child, WAIT_BOUND) }
 }
 
 // A handle that the program made inheritable reaches no child: its pipe's read end sees the end as soon as this
@@ -173,21 +175,21 @@ a_child_holds_no_handle_it_was_not_given :: proc(t: ^testing.T) {
 	for tree in ([]bool{false, true}) {
 		dir, derr := os.make_directory_temp("", "gt-inherit-*", context.temp_allocator)
 		if !testing.expect(t, derr == .None, "a folder") { return }
-		defer os.remove_tree(dir)
-		flag := fmt.printf_alloc(context.temp_allocator, "%s/end", fmt.value(dir))
+		defer os.remove_all(dir)
+		flag := fmt.temp("{}/end", dir)
 		r, w, perr := os.pipe()
 		if !testing.expect(t, perr == .None, "a pipe") { return }
 		if !make_inheritable(w) {
 			os.close(r); os.close(w)
 			return
 		}
-		desc := os.Process_Desc{command = {process.executable_path()}, env = child_env(fmt.printf_alloc(context.temp_allocator, "wait:%s", fmt.value(flag)))}
+		desc := os.Process_Desc{command = {process.executable_path()}, env = child_env(fmt.temp("wait:{}", flag))}
 		child: os.Process
 		t_: process.Tree
 		err: os.Error
 		if tree { t_, err = process.tree_start(desc); child = t_.process } else { child, err = process.start(desc) }
 		os.close(w)
-		if !testing.expect(t, err == .None, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value(int(err)))) { os.close(r); return }
+		if !testing.expect(t, err == .None, fmt.temp("{}", int(err))) { os.close(r); return }
 		buf: [16]u8
 		n, _ := os.read(r, buf[:])
 		os.close(r)
@@ -197,15 +199,15 @@ a_child_holds_no_handle_it_was_not_given :: proc(t: ^testing.T) {
 			_, ended := process.tree_wait(&t_, 0)
 			testing.expect(t, !ended, "the tree's child still runs at the end of the pipe")
 		} else {
-			_, werr := (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(child, 0)
-			testing.expect(t, werr == os.General_Error.Timeout, "the child still runs at the end of the pipe")
+			_, werr := (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&child, 0)
+			testing.expect(t, werr == os.Error.Timeout, "the child still runs at the end of the pipe")
 		}
 		_ = os.write_entire_file(flag, []u8{})
 		if tree {
 			_, _ = process.tree_wait(&t_, WAIT_BOUND)
 			process.tree_close(&t_)
 		} else {
-			_, _ = (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(child, WAIT_BOUND)
+			_, _ = (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&child, WAIT_BOUND)
 		}
 	}
 }

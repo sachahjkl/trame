@@ -12,7 +12,6 @@
 
 #import "base:runtime"
 #import "std:math"
-#import "std:sync"
 time :: #import "std:temporal"
 image :: #import "../image"
 i18n :: #import "../i18n"
@@ -86,7 +85,7 @@ Entry_Key :: struct { key: u64, side: int }
 @(private)
 Link :: struct {
 	cache: ^Cache,   // read and cleared on the interface's thread only
-	refs:  int,      // (atomic)
+	refs:  Atomic(int),
 }
 
 @(private)
@@ -136,28 +135,29 @@ cache_init :: proc(c: ^Cache, renderer: ^render.Renderer, state: ^ui.State, o: O
 		c.most = min(c.most, render.max_texture_size(renderer))
 		c.generation = renderer.device_generation
 	}
-	c.pictures = collections.map_alloc_make(c.allocator, Entry_Key, ^Picture, 0)
-	c.queue = collections.array_alloc_make(c.allocator, ^Job, 0)
-	c.uploads = collections.array_alloc_make(c.allocator, Entry_Key, 0)
-	c.dropped = collections.array_alloc_make(c.allocator, render.Texture, 0)
-	c.link = memory.allocator_new(os.heap_allocator(), Link)
-	c.link^ = {cache = c, refs = 1}
+	c.pictures = collections.map_make(Entry_Key, ^Picture, 0, c.allocator)
+	c.queue = collections.array_make(^Job, 0, c.allocator)
+	c.uploads = collections.array_make(Entry_Key, 0, c.allocator)
+	c.dropped = collections.array_make(render.Texture, 0, c.allocator)
+	c.link, _ = memory.new(Link, os.heap_allocator())
+	c.link.cache = c
+	c.link.refs.store(1)
 }
 
 // Every texture destroyed. Decodes still out end on their thread; their answers are dropped.
 cache_destroy :: proc(c: ^Cache) {
 	_ctx_0 := context; _ctx_0.allocator = c.allocator; context = _ctx_0
 	for _me0 in c.pictures.entries { if _me0.state != .Occupied do continue; p := _me0.value;
-		if p.texture != 0 { collections.array_alloc_append(&c.dropped, p.texture) }
-		memory.allocator_free_slice(os.heap_allocator(), p.upload.pixels)
-		memory.allocator_free_ptr(context.allocator, p)
+		if p.texture != 0 { collections.append(&c.dropped, p.texture) }
+		memory.free(p.upload.pixels, os.heap_allocator())
+		memory.free(p, context.allocator)
 	}
-	for j in collections.array_alloc_slice(&c.queue) { job_free(j) }
+	for j in collections.to_slice(&c.queue) { job_free(j) }
 	textures_destroy(c)
-	collections.map_alloc_destroy(&c.pictures)
-	collections.array_alloc_destroy(&c.queue)
-	collections.array_alloc_destroy(&c.uploads)
-	collections.array_alloc_destroy(&c.dropped)
+	collections.destroy(&c.pictures)
+	collections.destroy(&c.queue)
+	collections.destroy(&c.uploads)
+	collections.destroy(&c.dropped)
 	if c.link != nil {
 		c.link.cache = nil
 		link_release(c.link)
@@ -187,22 +187,22 @@ class_side :: proc(need_px: f32, most: int) -> int {
 // fails as Unknown_Format.
 get :: proc(c: ^Cache, key: u64, data: []u8, need_px: f32, prepare: Prepare = nil) -> ^Picture {
 	ek := Entry_Key{key, need_px <= 0 ? 0 : class_side(need_px, c.most)}
-	if p, ok := collections.map_alloc_get(&c.pictures, ek); ok {
+	if p, ok := collections.get(&c.pictures, ek); ok {
 		p.used = c.frame_no
 		return p
 	}
 	if len(data) == 0 { return nil }
 	_ctx_0 := context; _ctx_0.allocator = c.allocator; context = _ctx_0
 	c.serial += 1
-	p := memory.allocator_new(context.allocator, Picture)
+	p, _ := memory.new(Picture, context.allocator)
 	p^ = {state = .Pending, used = c.frame_no, serial = c.serial}
-	collections.map_alloc_set(&c.pictures, ek, p)
+	collections.set(&c.pictures, ek, p)
 	heap := os.heap_allocator()
-	j := memory.allocator_new(heap, Job)
+	j, _ := memory.new(Job, heap)
 	j^ = {link = c.link, entry = ek, serial = c.serial, side = ek.side == 0 ? c.most : ek.side, prepare = prepare}
-	j.data = memory.allocator_make_slice(heap, u8, len(data))
+	j.data, _ = memory.make_slice(u8, len(data), heap)
 	copy(j.data, data)
-	collections.array_alloc_append(&c.queue, j)
+	collections.append(&c.queue, j)
 	pump(c)
 	return p
 }
@@ -216,9 +216,9 @@ frame :: proc(c: ^Cache) {
 		// uploaded. The pictures shown are asked again at this frame and decoded again)
 		c.generation = c.renderer.device_generation
 		_ctx_0 := context; _ctx_0.allocator = c.allocator; context = _ctx_0
-		gone := collections.array_alloc_make(context.temp_allocator, Entry_Key, 0)
-		for _me0 in c.pictures.entries { if _me0.state != .Occupied do continue; ek := _me0.key; p := _me0.value; if p.state == .Ready { collections.array_alloc_append(&gone, ek) } }
-		for ek in collections.array_alloc_slice(&gone) { entry_drop(c, ek) }
+		gone := collections.array_make(Entry_Key, 0, context.temp_allocator)
+		for _me0 in c.pictures.entries { if _me0.state != .Occupied do continue; ek := _me0.key; p := _me0.value; if p.state == .Ready { collections.append(&gone, ek) } }
+		for ek in collections.to_slice(&gone) { entry_drop(c, ek) }
 	}
 	textures_destroy(c)
 	uploads_step(c)
@@ -230,20 +230,20 @@ frame :: proc(c: ^Cache) {
 @(private)
 uploads_step :: proc(c: ^Cache) {
 	if c.uploads.count == 0 { return }
-	began := os.tick_now()
+	began := time.monotonic_now()
 	stepped := false
 	for c.uploads.count > 0 {
 		// (a band at least each frame, whatever the budget: an upload always moves)
-		left := c.o.upload_budget - os.tick_since(began)
+		left := c.o.upload_budget - time.monotonic_since(began)
 		if stepped && left <= 0 { break }
 		stepped = true
 		ek := c.uploads.data[0]
-		p, ok := collections.map_alloc_get(&c.pictures, ek)
+		p, ok := collections.get(&c.pictures, ek)
 		// (dropped, or dropped and asked again: its new ask has no upload of this one's)
-		if !ok || p.upload.texture == 0 { collections.array_alloc_ordered_remove(&c.uploads, 0); continue }
+		if !ok || p.upload.texture == 0 { collections.ordered_remove(&c.uploads, 0); continue }
 		if !render.upload_step(c.renderer, &p.upload, left) { break }
-		collections.array_alloc_ordered_remove(&c.uploads, 0)
-		memory.allocator_free_slice(os.heap_allocator(), p.upload.pixels)
+		collections.ordered_remove(&c.uploads, 0)
+		memory.free(p.upload.pixels, os.heap_allocator())
 		p.upload = {}
 		p.state = .Ready
 		c.held += p.bytes
@@ -254,9 +254,9 @@ uploads_step :: proc(c: ^Cache) {
 // The picture of `key` is gone or changed: every size of it leaves the cache (its decodes' answers are dropped).
 forget :: proc(c: ^Cache, key: u64) {
 	_ctx_0 := context; _ctx_0.allocator = c.allocator; context = _ctx_0
-	gone := collections.array_alloc_make(context.temp_allocator, Entry_Key, 0)
-	for _me0 in c.pictures.entries { if _me0.state != .Occupied do continue; ek := _me0.key; if ek.key == key { collections.array_alloc_append(&gone, ek) } }
-	for ek in collections.array_alloc_slice(&gone) { entry_drop(c, ek) }
+	gone := collections.array_make(Entry_Key, 0, context.temp_allocator)
+	for _me0 in c.pictures.entries { if _me0.state != .Occupied do continue; ek := _me0.key; if ek.key == key { collections.append(&gone, ek) } }
+	for ek in collections.to_slice(&gone) { entry_drop(c, ek) }
 }
 
 // The bytes the textures hold now.
@@ -270,8 +270,8 @@ held_bytes :: proc(c: ^Cache) -> int { return c.held }
 @(private)
 pump :: proc(c: ^Cache) {
 	for c.decoding < c.o.decoders && c.queue.count > 0 {
-		j := collections.array_alloc_pop_or_zero(&c.queue)
-		p, ok := collections.map_alloc_get(&c.pictures, j.entry)
+		j, _ := collections.pop(&c.queue)
+		p, ok := collections.get(&c.pictures, j.entry)
 		if !ok || p.serial != j.serial {
 			job_free(j)
 			continue
@@ -282,7 +282,7 @@ pump :: proc(c: ^Cache) {
 			continue
 		}
 		c.decoding += 1
-		sync.atomic_add(&c.link.refs, 1)
+		c.link.refs.add(1)
 		ui.task(c.state, decode_run, decoded, j, decode_lost)
 	}
 }
@@ -294,7 +294,7 @@ decode_run :: proc(data: rawptr) {
 	heap := os.heap_allocator()
 	if j.prepare != nil {
 		file, ok := j.prepare(j.data, heap)
-		memory.allocator_free_slice(heap, j.data)
+		memory.free(j.data, heap)
 		j.data = file
 		if !ok { j.format, j.ok = .Unknown, false; return }
 	}
@@ -325,7 +325,7 @@ decoded :: proc(data: rawptr, _: u64) {
 	if c == nil { return }
 	c.decoding -= 1
 	defer pump(c)
-	p, ok := collections.map_alloc_get(&c.pictures, j.entry)
+	p, ok := collections.get(&c.pictures, j.entry)
 	if !ok || p.serial != j.serial { return }
 	switch {
 	case j.format == .Unknown:
@@ -351,7 +351,7 @@ decoded :: proc(data: rawptr, _: u64) {
 		j.img = {}   // (its pixels are the upload's now, freed when it ends)
 		// (its first band at this build's frame, with the others: an answer stepping its own would give each answer of a
 		// build a budget of its own, and five large answers in one build held the thread five budgets)
-		collections.array_alloc_append(&c.uploads, j.entry)
+		collections.append(&c.uploads, j.entry)
 		return
 	}
 	p.texture = render.create_texture_rgba(c.renderer, w, h, mips = mips)
@@ -409,21 +409,21 @@ trim :: proc(c: ^Cache) {
 // One picture out of the cache: its texture destroyed at the next frame.
 @(private)
 entry_drop :: proc(c: ^Cache, ek: Entry_Key) {
-	p, ok := collections.map_alloc_get(&c.pictures, ek)
+	p, ok := collections.get(&c.pictures, ek)
 	if !ok { return }
 	_ctx_0 := context; _ctx_0.allocator = c.allocator; context = _ctx_0
-	if p.texture != 0 { collections.array_alloc_append(&c.dropped, p.texture) }
+	if p.texture != 0 { collections.append(&c.dropped, p.texture) }
 	if p.state == .Ready { c.held -= p.bytes }
 	// (an upload in steps given up: its texture goes with the others, its pixels now)
-	memory.allocator_free_slice(os.heap_allocator(), p.upload.pixels)
-	collections.map_alloc_delete_key(&c.pictures, ek)
-	memory.allocator_free_ptr(context.allocator, p)
+	memory.free(p.upload.pixels, os.heap_allocator())
+	collections.remove(&c.pictures, ek)
+	memory.free(p, context.allocator)
 }
 
 @(private)
 textures_destroy :: proc(c: ^Cache) {
-	for t in collections.array_alloc_slice(&c.dropped) { render.destroy_texture(c.renderer, t) }
-	collections.array_alloc_clear(&c.dropped)
+	for t in collections.to_slice(&c.dropped) { render.destroy_texture(c.renderer, t) }
+	collections.clear(&c.dropped)
 }
 
 ////////////////////////////////
@@ -433,9 +433,9 @@ textures_destroy :: proc(c: ^Cache) {
 @(private)
 job_free :: proc(j: ^Job) {
 	heap := os.heap_allocator()
-	memory.allocator_free_slice(heap, j.data)
+	memory.free(j.data, heap)
 	image.destroy(&j.img, heap)
-	memory.allocator_free_ptr(heap, j)
+	memory.free(j, heap)
 }
 
 // A job back from the chores (or lost): its hold on the link let go.
@@ -448,5 +448,5 @@ job_end :: proc(j: ^Job) {
 
 @(private)
 link_release :: proc(l: ^Link) {
-	if sync.atomic_sub(&l.refs, 1) == 1 { memory.allocator_free_ptr(os.heap_allocator(), l) }
+	if l.refs.sub(1) == 1 { memory.free(l, os.heap_allocator()) }
 }

@@ -41,9 +41,9 @@ HOLD_POLL :: 10 * time.Millisecond     // (the child's look at it: the test wait
 @(init)
 child :: proc "contextless" () {
 	context = Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
-	mode, is_child := os.lookup_env(context.temp_allocator, CHILD_ENV)
+	mode, is_child := os.lookup_env(CHILD_ENV, context.temp_allocator)
 	if !is_child { return }
-	dir, _ := os.lookup_env(context.temp_allocator, DIR_ENV)
+	dir, _ := os.lookup_env(DIR_ENV, context.temp_allocator)
 	crash.install({
 		program = CHILD_PROGRAM, version = CHILD_VERSION, commit = CHILD_COMMIT, report_dir = dir,
 		log_tail = {child_log, nil}, settings = {child_settings, nil},
@@ -60,8 +60,8 @@ child :: proc "contextless" () {
 		sync.sema_wait(&forever)
 	case "hold":
 		// (runs until the test says, then ends cleanly: another instance of the program meanwhile)
-		go := fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(dir), fmt.value(GO_FILE))
-		for waited := time.Duration(0); !os.path_exists(go) && waited < CHILD_LIMIT; waited += HOLD_POLL { thread.sleep_milliseconds(i64(HOLD_POLL) / 1_000_000) }
+		go := fmt.temp("{}/{}", dir, GO_FILE)
+		for waited := time.Duration(0); !os.exists(go) && waited < CHILD_LIMIT; waited += HOLD_POLL { thread.sleep(HOLD_POLL) }
 		crash.end_session()
 	case "last":
 		path, ok := crash.last_report()
@@ -70,7 +70,7 @@ child :: proc "contextless" () {
 	case "clean":
 		crash.end_session()
 	}
-	os.exit_process(0)
+	os.exit(0)
 }
 
 // The child's Sources: constant text, as a program's snapshot would be.
@@ -79,41 +79,43 @@ child_settings :: proc "contextless" (user: rawptr, buf: []u8) -> int { return c
 
 // The child, its output and how it ended.
 run_child :: proc(t: ^testing.T, mode, dir: string) -> (out: string, state: os.Process_State) {
-	env := toolbox.env_with({CHILD_ENV, DIR_ENV}, fmt.printf_alloc(context.temp_allocator, "%s=%s", fmt.value(CHILD_ENV), fmt.value(mode)), fmt.printf_alloc(context.temp_allocator, "%s=%s", fmt.value(DIR_ENV), fmt.value(dir)))
-	st, stdout, _, err := (proc(_desc: os.Process_Desc, _alloc: Allocator) -> (os.Process_State, []u8, []u8, os.Error) { if len(_desc.command) == 0 do return {}, nil, nil, .Invalid_Command; _buf := memory.allocator_make_slice(_alloc, u8, 256 * 1024); defer memory.allocator_free_slice(_alloc, _buf); _arena := memory.arena_make(_buf); _res, _ok := os.run_process_capture_with_options(&_arena, _desc.command[0], _desc.command[1:], os.Process_Options{working_directory = _desc.working_dir, extra_environment = _desc.env}); if !_ok do return {}, nil, nil, .IO_Error; _out := memory.allocator_make_slice(_alloc, u8, len(_res.stdout_bytes)); if len(_res.stdout_bytes) > 0 do copy(_out, _res.stdout_bytes); _err := memory.allocator_make_slice(_alloc, u8, len(_res.stderr_bytes)); if len(_res.stderr_bytes) > 0 do copy(_err, _res.stderr_bytes); return os.Process_State{exited = true, exit_code = _res.exit_code, success = _res.exit_code == 0}, _out, _err, .None })({command = {os.args[0]}, env = env}, context.temp_allocator)
-	testing.expectf(t, err == .None, "the child (%s) runs: %v", fmt.value(mode), fmt.value(int(err)))
-	return string(stdout), st
+	env := toolbox.env_with({CHILD_ENV, DIR_ENV}, fmt.temp("{}={}", CHILD_ENV, mode), fmt.temp("{}={}", DIR_ENV, dir))
+	exe, _ := os.executable_path(context.temp_allocator)
+	res, err := os.process_run({command = {exe}, env = env}, context.temp_allocator)
+	testing.expectf(t, err == .None, "the child ({}) runs: {}", mode, int(err))
+	return string(res.stdout_bytes), os.Process_State{exited = true, exit_code = res.exit_code, success = res.exit_code == 0}
 }
 
 // The session files in `dir`.
 sessions :: proc(dir: string) -> []string {
-	out := collections.array_alloc_make(context.temp_allocator, string, 0)
-	entries, _ := os.read_directory_entries_err(context.temp_allocator, dir)
+	out := collections.array_make(string, allocator = context.temp_allocator)
+	entries, _ := os.read_directory(dir, context.temp_allocator)
 	for e in entries {
-		if strings.has_prefix(e.name, crash.SESSION_PREFIX) && strings.has_suffix(e.name, crash.REPORT_EXTENSION) { collections.array_alloc_append(&out, e.name) }
+		if strings.has_prefix(e.name, crash.SESSION_PREFIX) && strings.has_suffix(e.name, crash.REPORT_EXTENSION) { collections.append(&out, e.name) }
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 // A child started and left running ("hang", "hold"), its session begun.
 start_child :: proc(t: ^testing.T, mode, dir: string) -> (p: os.Process, ok: bool) {
-	env := toolbox.env_with({CHILD_ENV, DIR_ENV}, fmt.printf_alloc(context.temp_allocator, "%s=%s", fmt.value(CHILD_ENV), fmt.value(mode)), fmt.printf_alloc(context.temp_allocator, "%s=%s", fmt.value(DIR_ENV), fmt.value(dir)))
+	env := toolbox.env_with({CHILD_ENV, DIR_ENV}, fmt.temp("{}={}", CHILD_ENV, mode), fmt.temp("{}={}", DIR_ENV, dir))
 	err: os.Error
-	p, err = process.start({command = {os.args[0]}, env = env})
-	if !testing.expectf(t, err == .None, "the child (%s) starts: %v", fmt.value(mode), fmt.value(int(err))) { return }
-	session := fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(dir), fmt.value(crash.session_file(u64(int(p.pid)), context.temp_allocator)))
-	return p, testing.expect(t, testkit.await(&session, proc(s: ^string) -> bool { return os.path_exists(s^) }), "its session began")
+	exe, _ := os.executable_path(context.temp_allocator)
+	p, err = process.start({command = {exe}, env = env})
+	if !testing.expectf(t, err == .None, "the child ({}) starts: {}", mode, int(err)) { return }
+	session := fmt.temp("{}/{}", dir, crash.session_file(u64(int(p.pid)), context.temp_allocator))
+	return p, testing.expect(t, testkit.await(&session, proc(s: ^string) -> bool { return os.exists(s^) }), "its session began")
 }
 
 // The reports of `prefix` in `dir`.
 reports :: proc(dir, prefix: string) -> []string {
-	out := collections.array_alloc_make(context.temp_allocator, string, 0)
-	entries, _ := os.read_directory_entries_err(context.temp_allocator, dir)
+	out := collections.array_make(string, allocator = context.temp_allocator)
+	entries, _ := os.read_directory(dir, context.temp_allocator)
 	for e in entries {
 		n := e.name
-		if strings.has_prefix(n, prefix) && len(n) > len(prefix) && n[len(prefix)] == '-' && strings.has_suffix(n, crash.REPORT_EXTENSION) { collections.array_alloc_append(&out, e.fullpath) }
+		if strings.has_prefix(n, prefix) && len(n) > len(prefix) && n[len(prefix)] == '-' && strings.has_suffix(n, crash.REPORT_EXTENSION) { collections.append(&out, e.fullpath) }
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 ////////////////////////////////
@@ -126,15 +128,15 @@ sample :: proc() -> crash.Report {
 		system = "linux amd64", date = "2026-11-13T17:03:00Z", pid = 4242, kind = crash.KIND_SIGNAL, code = "SIGSEGV",
 		reason = "segmentation fault (an invalid memory access)", address = 0, pc = 0x55D0C0DE1234, thread = 4242, complete = true,
 	}
-	collections.array_alloc_append(&r.extra, crash.Field{"channel", "dev"})
-	main_frames := collections.array_alloc_make(context.temp_allocator, crash.Frame, 0)
-	collections.array_alloc_append_slice(&main_frames, []crash.Frame{crash.Frame{0x55D0C0DE1234, "fidget", 0x1234, ""}, crash.Frame{0x7F0012345678, "libc.so.6", 0x2A678, "abort+0x8F"}})
-	other := collections.array_alloc_make(context.temp_allocator, crash.Frame, 0)
-	collections.array_alloc_append(&other, crash.Frame{0x7F0012340000, "libc.so.6", 0x25000, "futex_wait+0x10"})
-	collections.array_alloc_append_slice(&r.threads, []crash.Thread{crash.Thread{id = 4242, name = "fidget", crashed = true, frames = main_frames}, crash.Thread{id = 4243, name = "store", frames = other}})
-	collections.array_alloc_append_slice(&r.modules, []crash.Module{crash.Module{0x55D0C0DE0000, 0x5000, "fidget", "/home/me/fidget"}, crash.Module{0x7F0012300000, 0x200000, "libc.so.6", "/nix/store/x-glibc/lib/libc.so.6"}})
-	collections.array_alloc_append_slice(&r.log, []string{"2026-11-13T17:02:59.120Z INFO  opened /home/me/a.txt", "[not a section] a line of the log"})
-	collections.array_alloc_append(&r.settings, "theme = dark")
+	collections.append(&r.extra, crash.Field{"channel", "dev"})
+	main_frames := collections.array_make(crash.Frame, allocator = context.temp_allocator)
+	collections.append_slice(&main_frames, []crash.Frame{crash.Frame{0x55D0C0DE1234, "fidget", 0x1234, ""}, crash.Frame{0x7F0012345678, "libc.so.6", 0x2A678, "abort+0x8F"}})
+	other := collections.array_make(crash.Frame, allocator = context.temp_allocator)
+	collections.append(&other, crash.Frame{0x7F0012340000, "libc.so.6", 0x25000, "futex_wait+0x10"})
+	collections.append_slice(&r.threads, []crash.Thread{crash.Thread{id = 4242, name = "fidget", crashed = true, frames = main_frames}, crash.Thread{id = 4243, name = "store", frames = other}})
+	collections.append_slice(&r.modules, []crash.Module{crash.Module{0x55D0C0DE0000, 0x5000, "fidget", "/home/me/fidget"}, crash.Module{0x7F0012300000, 0x200000, "libc.so.6", "/nix/store/x-glibc/lib/libc.so.6"}})
+	collections.append_slice(&r.log, []string{"2026-11-13T17:02:59.120Z INFO  opened /home/me/a.txt", "[not a section] a line of the log"})
+	collections.append(&r.settings, "theme = dark")
 	return r
 }
 
@@ -171,9 +173,9 @@ a_report_reads_back_as_it_was_written :: proc(t: ^testing.T) {
 		testing.expect_value(t, a.frames.count, b.frames.count)
 		for k in 0 ..< min(a.frames.count, b.frames.count) { testing.expect_value(t, a.frames.data[k], b.frames.data[k]) }
 	}
-	testing.expect(t, slice_equal(collections.array_alloc_slice(&got.modules), collections.array_alloc_slice(&r.modules)), "the modules")
-	testing.expect(t, slice_equal(collections.array_alloc_slice(&got.log), collections.array_alloc_slice(&r.log)), "the log, a line like a section's head too")
-	testing.expect(t, slice_equal(collections.array_alloc_slice(&got.settings), collections.array_alloc_slice(&r.settings)), "the settings")
+	testing.expect(t, slice_equal(collections.to_slice(&got.modules), collections.to_slice(&r.modules)), "the modules")
+	testing.expect(t, slice_equal(collections.to_slice(&got.log), collections.to_slice(&r.log)), "the log, a line like a section's head too")
+	testing.expect(t, slice_equal(collections.to_slice(&got.settings), collections.to_slice(&r.settings)), "the settings")
 	// written again, the same text
 	testing.expect_value(t, crash.report_text(got, context.temp_allocator), text)
 }
@@ -228,8 +230,8 @@ a_crash_leaves_a_report :: proc(t: ^testing.T) {
 	_, state := run_child(t, "crash", dir)
 	testing.expect(t, !toolbox.succeeded(state), "the child died of its crash")
 	found := reports(dir, crash.CRASH_PREFIX)
-	if !testing.expectf(t, len(found) == 1, "one report in %s", fmt.value(dir)) { return }
-	data, _ := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, found[0])
+	if !testing.expectf(t, len(found) == 1, "one report in {}", dir) { return }
+	data, _ := os.read_entire_file(found[0], context.temp_allocator)
 	r, ok := crash.report_parse(string(data), context.temp_allocator)
 	testing.expect(t, ok, string(data))
 	testing.expect_value(t, r.program, CHILD_PROGRAM)
@@ -239,17 +241,18 @@ a_crash_leaves_a_report :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.code, target.OS == .Windows ? "0xC0000005" : "SIGSEGV")
 	testing.expect(t, r.complete, "written to its end")
 	testing.expect(t, r.threads.count >= 2, "the faulting thread and the parked one")
-	exe := filepath.base_name(os.args[0])
+	exe_path, _ := os.executable_path(context.temp_allocator)
+	exe := filepath.base_name(exe_path)
 	if r.threads.count > 0 {
 		testing.expect(t, r.threads.data[0].crashed && r.threads.data[0].id == r.thread, "the faulting thread first")
 		testing.expect(t, r.threads.data[0].frames.count > 0 && r.threads.data[0].frames.data[0].module == exe, "its stack starts in the program")
 	}
-	for th, i in collections.array_alloc_slice(&r.threads) { if i > 0 { testing.expectf(t, th.frames.count > 0, "thread %d said its stack", fmt.value(th.id)) } }
+	for th, i in collections.to_slice(&r.threads) { if i > 0 { testing.expectf(t, th.frames.count > 0, "thread {} said its stack", th.id) } }
 	has_exe := false
-	for m in collections.array_alloc_slice(&r.modules) { if m.name == exe && m.base != 0 { has_exe = true } }
+	for m in collections.to_slice(&r.modules) { if m.name == exe && m.base != 0 { has_exe = true } }
 	testing.expect(t, has_exe, "the program among the modules")
-	testing.expect(t, slice_equal(collections.array_alloc_slice(&r.log), []string{"line one", "line two"}), "the log's last lines")
-	testing.expect(t, slice_equal(collections.array_alloc_slice(&r.settings), []string{"theme = dark"}), "the settings")
+	testing.expect(t, slice_equal(collections.to_slice(&r.log), []string{"line one", "line two"}), "the log's last lines")
+	testing.expect(t, slice_equal(collections.to_slice(&r.settings), []string{"theme = dark"}), "the settings")
 	testing.expect_value(t, len(sessions(dir)), 0)   // (the report closed the session)
 
 	// the next start learns of it; once it ended cleanly, the next one does not
@@ -266,14 +269,14 @@ a_killed_session_is_found_at_the_next_start :: proc(t: ^testing.T) {
 	_ctx_0 := context; _ctx_0.allocator = context.temp_allocator; context = _ctx_0   // (what the reports and the children's output hold: freed with the test)
 	p, started := start_child(t, "hang", dir)
 	if !started { return }
-	testing.expect(t, os.process_kill(p) == .None)
-	_, _ = (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(p, CHILD_LIMIT)
+	testing.expect(t, os.process_kill(&p) == .None)
+	_, _ = (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&p, CHILD_LIMIT)
 
 	out, _ := run_child(t, "last", dir)
 	found := reports(dir, crash.UNCLEAN_PREFIX)
 	if !testing.expect_value(t, len(found), 1) { return }
 	testing.expect_value(t, filepath.base_name(out), filepath.base_name(found[0]))
-	data, _ := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, found[0])
+	data, _ := os.read_entire_file(found[0], context.temp_allocator)
 	r, ok := crash.report_parse(string(data), context.temp_allocator)
 	testing.expect(t, ok)
 	testing.expect_value(t, r.kind, crash.KIND_UNCLEAN)
@@ -292,14 +295,14 @@ two_instances_keep_their_own_sessions :: proc(t: ^testing.T) {
 	if !started { return }
 	_, state := run_child(t, "clean", dir)
 	testing.expect(t, toolbox.succeeded(state))
-	testing.expect(t, os.path_exists(fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(dir), fmt.value(crash.session_file(u64(int(a.pid)), context.temp_allocator)))), "the other's session is still there")
-	testing.expect(t, os.process_kill(a) == .None)
-	_, _ = (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(a, CHILD_LIMIT)
+	testing.expect(t, os.exists(fmt.temp("{}/{}", dir, crash.session_file(u64(int(a.pid)), context.temp_allocator))), "the other's session is still there")
+	testing.expect(t, os.process_kill(&a) == .None)
+	_, _ = (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&a, CHILD_LIMIT)
 	out, _ := run_child(t, "last", dir)
 	found := reports(dir, crash.UNCLEAN_PREFIX)
 	if !testing.expect_value(t, len(found), 1) { return }
 	testing.expect_value(t, filepath.base_name(out), filepath.base_name(found[0]))
-	data, _ := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, found[0])
+	data, _ := os.read_entire_file(found[0], context.temp_allocator)
 	r, _ := crash.report_parse(string(data), context.temp_allocator)
 	testing.expect_value(t, r.pid, u64(int(a.pid)))
 	testing.expect_value(t, len(sessions(dir)), 0)
@@ -317,9 +320,9 @@ a_crash_while_another_runs_is_still_given :: proc(t: ^testing.T) {
 	_, crashed := run_child(t, "crash", dir)
 	testing.expect(t, !toolbox.succeeded(crashed), "the child died of its crash")
 	found := reports(dir, crash.CRASH_PREFIX)
-	if !testing.expect_value(t, len(found), 1) { _ = os.process_kill(b); return }
-	testing.expect(t, os.write_entire_file(fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(dir), fmt.value(GO_FILE)), transmute([]u8)string("go")))
-	held, _ := (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(b, CHILD_LIMIT)
+	if !testing.expect_value(t, len(found), 1) { _ = os.process_kill(&b); return }
+	testing.expect(t, os.write_entire_file(fmt.temp("{}/{}", dir, GO_FILE), transmute([]u8)string("go")) == .None)
+	held, _ := (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&b, CHILD_LIMIT)
 	testing.expect(t, held.exited && toolbox.succeeded(held), "the other ended cleanly")
 	out, _ := run_child(t, "last", dir)
 	testing.expect_value(t, filepath.base_name(out), filepath.base_name(found[0]))

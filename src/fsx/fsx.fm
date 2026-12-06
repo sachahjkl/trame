@@ -37,6 +37,7 @@ fmt :: #import "std:format"
 #import "std:os"
 filepath :: #import "std:path"
 #import "std:strings"
+#import "std:sync"
 #import "../ascii"
 base :: #import "../base"
 #import "std:memory"
@@ -69,8 +70,8 @@ Folder_Entry :: struct {
 
 // Frees what read_folder gave.
 folder_entries_delete :: proc(entries: []Folder_Entry, allocator: Allocator = context.allocator) {
-	for e in entries { memory.allocator_free_string(allocator, e.name) }
-	memory.allocator_free_slice(allocator, entries)
+	for e in entries { memory.free(e.name, allocator) }
+	memory.free(entries, allocator)
 }
 
 // What a path names, links never followed: a junction or a symbolic link to a directory is a Link (fsx_<os>.odin).
@@ -145,7 +146,7 @@ write_atomic :: proc(path: string, data: []byte, o: Write_Options = {}, report: 
 		ok: bool
 		if rep.target, ok = link_end(path); !ok { return false }
 	}
-	tmp := fmt.printf_alloc(context.temp_allocator, "%s.%d.%d.tmp", fmt.value(rep.target), fmt.value(os.get_pid()), fmt.value(os.get_current_thread_id()))
+	tmp := fmt.temp("{}.{}.{}.tmp", rep.target, os.pid(), sync.current_thread_id())
 	if !write_over(tmp, rep.target, data, o, &rep) { delete_file(tmp); return false }
 	return true
 }
@@ -178,7 +179,7 @@ temp_dir :: proc(allocator: Allocator = context.allocator, loc := #caller_locati
 // The temporary folder as the environment or the system names it (temp memory; "" when there is none).
 @(private)
 temp_named :: proc() -> string {
-	if t := os.get_env(context.temp_allocator, "TEMP"); t != "" { return t }
+	if t := os.get_env("TEMP", context.temp_allocator); t != "" { return t }
 	d, err := os.temp_directory(context.temp_allocator)
 	return err == .None ? d : ""
 }
@@ -190,28 +191,28 @@ temp_named :: proc() -> string {
 // may call it.
 path_join :: proc(dir, name: string, sep: u8 = os.Path_Separator, allocator: Allocator = context.temp_allocator) -> string {
 	n := name
-	if sep == '\\' { n, _ = strings.replace_all(context.temp_allocator, name, "/", "\\") }
-	if dir == "" { return strings.clone_or_empty(allocator, n) }
+	if sep == '\\' { n, _ = strings.replace_all(name, "/", "\\", context.temp_allocator) }
+	if dir == "" { return (strings.clone(n, allocator) or_else "") }
 	s := [1]u8{sep}
 	d := strings.trim_right(dir, sep == '\\' ? "\\/" : string(s[:]))
 	// (a folder of separators alone is a root, "/" or a UNC "\\": kept whole, the name right after it)
-	if d == "" { return (strings.concatenate(allocator, []string{dir, n}) or_else "") }
-	return (strings.concatenate(allocator, []string{d, string(s[:]), n}) or_else "")
+	if d == "" { return (strings.concatenate([]string{dir, n}, allocator) or_else "") }
+	return (strings.concatenate([]string{d, string(s[:]), n}, allocator) or_else "")
 }
 
 // `name` as a file's: the characters that a system refuses in a file name (`/ \ : * ? " < > |` and the control
 // characters) become "_", and the spaces and dots that end or start it go (Windows drops the last ones silently).
 // Text past ASCII stays: a person's name for a thing stays readable in a folder. `fallback` when nothing is left.
 safe_file_name :: proc(name, fallback: string, allocator: Allocator = context.temp_allocator) -> string {
-	b := strings.allocator_builder_make(context.temp_allocator, len(name))
+	b := strings.builder_make(len(name), context.temp_allocator)
 	for c in transmute([]u8)name {
 		switch c {
-		case '/', '\\', ':', '*', '?', '"', '<', '>', '|', 0 ..< 0x20, 0x7f: strings.allocator_builder_append_byte(&b, '_')
-		case:                                                               strings.allocator_builder_append_byte(&b, c)
+		case '/', '\\', ':', '*', '?', '"', '<', '>', '|', 0 ..< 0x20, 0x7f: strings.builder_write_byte(&b, '_')
+		case:                                                               strings.builder_write_byte(&b, c)
 		}
 	}
-	out := strings.trim_cutset(strings.allocator_builder_to_string(&b), " .")
-	if out == "" { return strings.clone_or_empty(allocator, fallback) }
+	out := strings.trim(strings.to_string(&b), " .")
+	if out == "" { return (strings.clone(fallback, allocator) or_else "") }
 	// (Windows refuses the names of its devices, whatever their extension and case: "CON", "nul.txt", "COM1"; ASCII names,
 	// folded by ASCII)
 	stem := out[:strings.index_byte(out, '.') if strings.contains_rune(out, '.') else len(out)]
@@ -221,9 +222,9 @@ safe_file_name :: proc(name, fallback: string, allocator: Allocator = context.te
 		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
 	}
 	for r in reserved {
-		if ascii.equal_fold(stem, r) { return (strings.concatenate(allocator, []string{"_", out}) or_else "") }
+		if ascii.equal_fold(stem, r) { return (strings.concatenate([]string{"_", out}, allocator) or_else "") }
 	}
-	return strings.clone_or_empty(allocator, out)
+	return (strings.clone(out, allocator) or_else "")
 }
 
 // Whether `a` and `b` are the same entry (a case change of a name on a disk that ignores case, a hard link). False
@@ -251,7 +252,7 @@ remove_tree :: proc(path: string, loc := #caller_location) -> bool {
 	if path == "" { return true }
 	/* temp_guard */
 	if path_kind(path) == .Directory {
-		entries, err := os.read_directory_entries_err(context.temp_allocator, path)
+		entries, err := os.read_directory(path, context.temp_allocator)
 		if err == .None {
 			for e in entries {
 				if e.type == .Directory { remove_tree(e.fullpath) } else { os.remove(e.fullpath) }
@@ -259,5 +260,5 @@ remove_tree :: proc(path: string, loc := #caller_location) -> bool {
 		}
 	}
 	err := os.remove(path)
-	return err == .None || err == .Not_Exist
+	return err == .None || err == .Not_Found
 }

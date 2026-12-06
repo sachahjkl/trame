@@ -27,7 +27,7 @@ IID_IThumbnailProvider    :: GUID{0xe357fccd, 0xa995, 0x4576, {0xb0, 0x1f, 0x23,
 
 // The objects alive and the locks held (LockServer, a factory held): DllCanUnloadNow says S_OK at 0.
 @(private = "file")
-module_count: i32
+module_count: Atomic(i32)
 
 // dll_get_class_object: the class factory of the program's CLSID (set), for DllGetClassObject.
 dll_get_class_object :: proc "system" (rclsid, riid: ^GUID, ppv: ^rawptr) -> HRESULT {
@@ -39,7 +39,7 @@ dll_get_class_object :: proc "system" (rclsid, riid: ^GUID, ppv: ^rawptr) -> HRE
 
 // dll_can_unload_now: S_OK when no object and no lock is left, else S_FALSE, for DllCanUnloadNow.
 dll_can_unload_now :: proc "system" () -> HRESULT {
-	return sync.atomic_load(&module_count) == 0 ? S_OK : S_FALSE
+	return module_count.load() == 0 ? S_OK : S_FALSE
 }
 
 ////////////////////////////////
@@ -63,30 +63,30 @@ FACTORY_VTBL := Factory_Vtbl{
 	QueryInterface = proc "system" (this: ^Factory, riid: ^GUID, out: ^rawptr) -> HRESULT {
 		if out == nil { return E_POINTER }
 		if riid != nil && (riid^ == IID_IUnknown || riid^ == IID_IClassFactory) {
-			sync.atomic_add(&module_count, 1)
+			module_count.add(1)
 			out^ = this
 			return S_OK
 		}
 		out^ = nil
 		return E_NOINTERFACE
 	},
-	AddRef = proc "system" (this: ^Factory) -> u32 { return u32(sync.atomic_add(&module_count, 1) + 1) },
-	Release = proc "system" (this: ^Factory) -> u32 { return u32(sync.atomic_sub(&module_count, 1) - 1) },
+	AddRef = proc "system" (this: ^Factory) -> u32 { return u32(module_count.add(1) + 1) },
+	Release = proc "system" (this: ^Factory) -> u32 { return u32(module_count.sub(1) - 1) },
 	CreateInstance = proc "system" (this: ^Factory, outer: rawptr, riid: ^GUID, out: ^rawptr) -> HRESULT {
 		if out == nil { return E_POINTER }
 		out^ = nil
 		if outer != nil { return CLASS_E_NOAGGREGATION }
 		context = Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
-		p := memory.allocator_new(os.heap_allocator(), Provider)
+		p, _ := memory.new(Provider, os.heap_allocator())
 		if p == nil { return E_OUTOFMEMORY }
 		p^ = {thumb = &THUMBNAIL_VTBL, init = &INIT_VTBL, refs = 1}
-		sync.atomic_add(&module_count, 1)
+		module_count.add(1)
 		hr := provider_query(p, riid, out)
 		provider_release(p)   // (the caller's reference is the query's; none left on failure)
 		return hr
 	},
 	LockServer = proc "system" (this: ^Factory, lock: win.BOOL) -> HRESULT {
-		if lock { sync.atomic_add(&module_count, 1) } else { sync.atomic_sub(&module_count, 1) }
+		if lock { module_count.add(1) } else { module_count.sub(1) }
 		return S_OK
 	},
 }
@@ -101,7 +101,7 @@ the_factory := Factory{vtbl = &FACTORY_VTBL}
 Provider :: struct {
 	thumb: ^Thumbnail_Vtbl,   // the object's pointer: IUnknown, IThumbnailProvider
 	init:  ^Init_Vtbl,        // &init: IInitializeWithStream
-	refs:  i32,
+	refs:  Atomic(i32),
 	data:  []u8,              // the document, read whole by Initialize (the heap's)
 	ready: bool,              // Initialize succeeded
 }
@@ -162,18 +162,18 @@ provider_query :: proc "contextless" (p: ^Provider, riid: ^GUID, out: ^rawptr) -
 	} else {
 		return E_NOINTERFACE
 	}
-	sync.atomic_add(&p.refs, 1)
+	p.refs.add(1)
 	return S_OK
 }
 
 @(private = "file")
 provider_release :: proc "contextless" (p: ^Provider) -> u32 {
-	left := sync.atomic_sub(&p.refs, 1) - 1
+	left := p.refs.sub(1) - 1
 	if left == 0 {
 		context = Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
-		memory.allocator_free_slice(os.heap_allocator(), p.data)
-		memory.allocator_free_ptr(os.heap_allocator(), p)
-		sync.atomic_sub(&module_count, 1)
+		memory.free(p.data, os.heap_allocator())
+		memory.free(p, os.heap_allocator())
+		module_count.sub(1)
 	}
 	return u32(left)
 }
@@ -181,7 +181,7 @@ provider_release :: proc "contextless" (p: ^Provider) -> u32 {
 @(private = "file", rodata)
 THUMBNAIL_VTBL := Thumbnail_Vtbl{
 	QueryInterface = proc "system" (this: ^Provider, riid: ^GUID, out: ^rawptr) -> HRESULT { return provider_query(this, riid, out) },
-	AddRef = proc "system" (this: ^Provider) -> u32 { return u32(sync.atomic_add(&this.refs, 1) + 1) },
+	AddRef = proc "system" (this: ^Provider) -> u32 { return u32(this.refs.add(1) + 1) },
 	Release = proc "system" (this: ^Provider) -> u32 { return provider_release(this) },
 	GetThumbnail = proc "system" (this: ^Provider, cx: u32, bitmap: ^win.HBITMAP, alpha: ^u32) -> HRESULT {
 		if bitmap == nil { return E_POINTER }
@@ -189,9 +189,9 @@ THUMBNAIL_VTBL := Thumbnail_Vtbl{
 		if !this.ready || !provider_config.ready { return E_UNEXPECTED }
 		if cx == 0 { return E_FAIL }
 		context = Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
-		defer memory.allocator_free_all(context.temp_allocator)
+		defer memory.free_all(context.temp_allocator)
 		rgba, w, h, ok := provider_config.render(this.data, int(cx))
-		defer memory.allocator_free_slice(context.allocator, rgba)
+		defer memory.free(rgba, context.allocator)
 		if !ok || w <= 0 || h <= 0 || len(rgba) < w * h * 4 { return E_FAIL }
 		// (a negative height: top-down rows, as the render gives them; 32 bits a pixel need no row padding)
 		info := win.BITMAPINFO{bmiHeader = {
@@ -214,7 +214,7 @@ THUMBNAIL_VTBL := Thumbnail_Vtbl{
 @(private = "file", rodata)
 INIT_VTBL := Init_Vtbl{
 	QueryInterface = proc "system" (this: rawptr, riid: ^GUID, out: ^rawptr) -> HRESULT { return provider_query(init_owner(this), riid, out) },
-	AddRef = proc "system" (this: rawptr) -> u32 { return u32(sync.atomic_add(&init_owner(this).refs, 1) + 1) },
+	AddRef = proc "system" (this: rawptr) -> u32 { return u32(init_owner(this).refs.add(1) + 1) },
 	Release = proc "system" (this: rawptr) -> u32 { return provider_release(init_owner(this)) },
 	// The document, read whole into memory: the stream is released by the shell after this call, and the render needs
 	// the whole file. A stream larger than DOCUMENT_MAX is refused.
@@ -230,21 +230,21 @@ INIT_VTBL := Init_Vtbl{
 			if u64(st.cbSize) > DOCUMENT_MAX { return E_FAIL }
 			expected = int(st.cbSize)
 		}
-		data := collections.array_alloc_make(heap, u8, int(expected))
+		data := collections.array_make(u8, int(expected), heap)
 		for {
 			n := data.count
-			if n >= DOCUMENT_MAX + 1 { collections.array_alloc_destroy(&data); return E_FAIL }
+			if n >= DOCUMENT_MAX + 1 { collections.destroy(&data); return E_FAIL }
 			want := min(READ_CHUNK, DOCUMENT_MAX + 1 - n)
-			if !collections.array_alloc_resize(&data, n + want) { collections.array_alloc_destroy(&data); return E_OUTOFMEMORY }
+			if collections.resize(&data, n + want) != .None { collections.destroy(&data); return E_OUTOFMEMORY }
 			got: u32
 			hr := stream.vtbl.Read(stream, &data.data[n], u32(want), &got)
-			_ = collections.array_alloc_resize(&data, n + int(min(got, u32(want))))   // (smaller: never fails)
-			if hr < 0 { collections.array_alloc_destroy(&data); return hr }
+			_ = collections.resize(&data, n + int(min(got, u32(want))))   // (smaller: never fails)
+			if hr < 0 { collections.destroy(&data); return hr }
 			if got == 0 { break }
 		}
-		if data.count > DOCUMENT_MAX || data.count == 0 { collections.array_alloc_destroy(&data); return E_FAIL }
-		_ = collections.array_alloc_shrink(&data)
-		p.data = collections.array_alloc_slice(&data)
+		if data.count > DOCUMENT_MAX || data.count == 0 { collections.destroy(&data); return E_FAIL }
+		_ = collections.shrink(&data)
+		p.data = collections.to_slice(&data)
 		p.ready = true
 		return S_OK
 	},

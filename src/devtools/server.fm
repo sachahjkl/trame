@@ -32,8 +32,8 @@ Conn :: struct {
 	sock:   socket.Socket_Handle,
 	thread: ^thread.Thread,
 	write:  sync.Mutex,
-	closed: bool,   // (under write)
-	done:   bool,   // the thread is at its end (atomic): `service` joins and frees it
+	closed: bool,          // (under write)
+	done:   Atomic(bool),  // the thread is at its end (atomic): `service` joins and frees it
 	page:   bool,   // on the page's endpoint, not the browser's
 	local:  bool,   // a client of this process (Local_Client): no socket, what it is sent waits in `outbox`
 	outbox: collections.Array(string),   // (under write; the heap's)
@@ -49,20 +49,20 @@ Local_Client :: struct { conn: ^Conn }
 
 // A server with no port, for Local_Clients only.
 start_local :: proc(win: ^platform.Window, title: string = "") -> ^Server {
-	srv := memory.allocator_new(context.allocator, Server)
+	srv := (memory.new(Server, context.allocator) or_else nil)
 	srv.win = win
-	srv.title = strings.clone_or_empty(context.allocator, title != "" ? title : "Trame window")
-	srv.id = strings.clone_or_empty(context.allocator, "local")
+	srv.title = (strings.clone(title != "" ? title : "Trame window", context.allocator) or_else "")
+	srv.id = (strings.clone("local", context.allocator) or_else "")
 	return srv
 }
 
 local_connect :: proc(srv: ^Server) -> Local_Client {
-	c := memory.allocator_new(os.heap_allocator(), Conn)
+	c := (memory.new(Conn, os.heap_allocator()) or_else nil)
 	c.srv, c.local, c.page = srv, true, true
 	c.outbox.allocator = os.heap_allocator()
 	c.keys.allocator = os.heap_allocator()
 	sync.mutex_lock(&srv.lock)
-	collections.array_alloc_append(&srv.conns, c)
+	collections.append(&srv.conns, c)
 	sync.mutex_unlock(&srv.lock)
 	return {c}
 }
@@ -78,9 +78,9 @@ inbox_add :: proc(c: ^Conn, command: string) -> (wants: bool) {
 	srv := c.srv
 	sync.mutex_lock(&srv.lock)
 	defer sync.mutex_unlock(&srv.lock)
-	collections.array_alloc_append(&srv.inbox, Message{conn = c, text = strings.clone_or_empty(os.heap_allocator(), command)})
-	wants = sync.atomic_load(&srv.cast_dirty) || !strings.contains(command, "Page.screencastFrameAck")
-	if wants { sync.atomic_store(&srv.asked, true) }
+	collections.append(&srv.inbox, Message{conn = c, text = (strings.clone(command, os.heap_allocator()) or_else "")})
+	wants = srv.cast_dirty.load(.Acquire) || !strings.contains(command, "Page.screencastFrameAck")
+	if wants { srv.asked.store(true, .Release) }
 	return
 }
 
@@ -89,20 +89,20 @@ local_take :: proc(l: Local_Client, allocator: Allocator = context.allocator) ->
 	c := l.conn
 	sync.mutex_lock(&c.write)
 	defer sync.mutex_unlock(&c.write)
-	out := memory.allocator_make_slice(allocator, string, c.outbox.count)
-	for m, i in collections.array_alloc_slice(&c.outbox) {
-		out[i] = strings.clone_or_empty(allocator, m)
-		memory.allocator_free_string(os.heap_allocator(), m)
+	out := (memory.make_slice(string, c.outbox.count, allocator) or_else nil)
+	for m, i in collections.to_slice(&c.outbox) {
+		out[i] = (strings.clone(m, allocator) or_else "")
+		memory.free(m, os.heap_allocator())
 	}
-	collections.array_alloc_clear(&c.outbox)
+	collections.clear(&c.outbox)
 	return out
 }
 
 // The client goes, as a connection that ends: what it edited goes with it, what it held down goes up. The connection is freed
 // by a later frame or by `stop`: `l` is not to be used after this.
 local_close :: proc(l: Local_Client) {
-	sync.atomic_store(&l.conn.done, true)
-	sync.atomic_store(&l.conn.srv.ended, true)
+	l.conn.done.store(true, .Release)
+	l.conn.srv.ended.store(true, .Release)
 }
 
 // A connection whose thread, if it has one, has ended or is told to.
@@ -110,14 +110,14 @@ local_close :: proc(l: Local_Client) {
 conn_free :: proc(c: ^Conn) {
 	h := os.heap_allocator()
 	if c.local {
-		for m in collections.array_alloc_slice(&c.outbox) { memory.allocator_free_string(h, m) }
-		collections.array_alloc_destroy(&c.outbox)
+		for m in collections.to_slice(&c.outbox) { memory.free(m, h) }
+		collections.destroy(&c.outbox)
 	} else {
 		thread.join(c.thread)
 		thread.destroy(c.thread)
 	}
-	collections.array_alloc_destroy(&c.keys)
-	memory.allocator_free_ptr(h, c)
+	collections.destroy(&c.keys)
+	memory.free(c, h)
 }
 
 // A command is small: a message over this ends the connection.
@@ -172,17 +172,17 @@ Message :: struct {
 accept_loop :: proc(srv: ^Server) {
 	for {
 		sock, _, err := (proc(_h: socket.Socket_Handle) -> (socket.Socket_Handle, struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _s, _p, _err := socket.tcp_accept(socket.Tcp_Listener{handle = _h}); return _s.handle, {address = _p.address, port = int(_p.port)}, _err })(srv.listener)
-		if sync.atomic_load(&srv.stopping) { if err == .None { (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(sock) }; return }
-		if err != .None { thread.sleep_milliseconds(i64(ACCEPT_RETRY) / 1_000_000); continue }
-		c := memory.allocator_new(os.heap_allocator(), Conn)   // (what crosses threads comes from the heap and goes back to it)
+		if srv.stopping.load(.Acquire) { if err == .None { (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(sock) }; return }
+		if err != .None { thread.sleep(ACCEPT_RETRY); continue }
+		c := (memory.new(Conn, os.heap_allocator()) or_else nil)   // (what crosses threads comes from the heap and goes back to it)
 		c.srv, c.sock = srv, sock
 		c.keys.allocator = os.heap_allocator()
-		socket.tcp_set_timeout_ms(socket.Tcp_Stream{handle = sock}, i32(i64(SEND_TIMEOUT) / 1_000_000))
-		socket.tcp_set_timeout_ms(socket.Tcp_Stream{handle = sock}, i32(i64(REQUEST_TIMEOUT) / 1_000_000))
+		socket.tcp_set_timeout(socket.Tcp_Stream{handle = sock}, SEND_TIMEOUT)
+		socket.tcp_set_timeout(socket.Tcp_Stream{handle = sock}, REQUEST_TIMEOUT)
 		// (its thread first: one that ends at once may be reaped as soon as it is in the list, which then joins it)
 		c.thread = thread.create_and_start_with_poly_data(c, conn_loop)
 		sync.mutex_lock(&srv.lock)
-		collections.array_alloc_append(&srv.conns, c)
+		collections.append(&srv.conns, c)
 		sync.mutex_unlock(&srv.lock)
 	}
 }
@@ -199,15 +199,15 @@ read_more :: proc(r: ^Reader) -> bool {
 	tmp: [READ_CHUNK_BYTES]u8
 	n, err := socket.tcp_read(socket.Tcp_Stream{handle = r.sock}, tmp[:])
 	if err != .None || n <= 0 { return false }
-	collections.array_alloc_append_slice(&r.buf, tmp[:n])
+	collections.append_slice(&r.buf, tmp[:n])
 	return true
 }
 
 @(private)
 read_exact :: proc(r: ^Reader, n: int, out: ^collections.Array(u8)) -> bool {
 	for r.buf.count < n { if !read_more(r) { return false } }
-	collections.array_alloc_append_slice(out, collections.array_alloc_slice(&r.buf)[:n])
-	collections.array_alloc_remove_range(&r.buf, 0, n)
+	collections.append_slice(out, collections.to_slice(&r.buf)[:n])
+	collections.remove_range(&r.buf, 0, n)
 	return true
 }
 
@@ -218,27 +218,27 @@ conn_loop :: proc(c: ^Conn) {
 		c.closed = true
 		(proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(c.sock)
 		sync.mutex_unlock(&c.write)
-		sync.atomic_store(&c.done, true)
-		sync.atomic_store(&c.srv.ended, true)
+		c.done.store(true, .Release)
+		c.srv.ended.store(true, .Release)
 		platform.wake(c.srv.win)   // (the UI thread frees it)
 	}
 	r := Reader{sock = c.sock}
-	defer collections.array_alloc_destroy(&r.buf)
+	defer collections.destroy(&r.buf)
 	// the request's headers
 	end := -1
 	for end < 0 {
 		if !read_more(&r) { return }
-		end = strings.index_string(string(collections.array_alloc_slice(&r.buf)), HTTP_HEAD_END)
+		end = strings.index_string(string(collections.to_slice(&r.buf)), HTTP_HEAD_END)
 		if r.buf.count > MAX_HEADERS_BYTES { return }
 	}
-	head := strings.clone_or_empty(context.allocator, string(collections.array_alloc_slice(&r.buf)[:end]))
-	defer memory.allocator_free_string(context.allocator, head)
-	collections.array_alloc_remove_range(&r.buf, 0, end + len(HTTP_HEAD_END))
-	lines := strings.split_lines_alloc(context.allocator, head)
-	defer memory.allocator_free_slice(context.allocator, lines)
+	head := (strings.clone(string(collections.to_slice(&r.buf)[:end]), context.allocator) or_else "")
+	defer memory.free(head, context.allocator)
+	collections.remove_range(&r.buf, 0, end + len(HTTP_HEAD_END))
+	lines := (strings.split_lines(head, context.allocator) or_else nil)
+	defer memory.free(lines, context.allocator)
 	if len(lines) == 0 { return }
-	parts := strings.fields_alloc(context.allocator, lines[0])
-	defer memory.allocator_free_slice(context.allocator, parts)
+	parts := (strings.fields(lines[0], context.allocator) or_else nil)
+	defer memory.free(parts, context.allocator)
 	if len(parts) < 2 || parts[0] != "GET" { http_reply(c, "405 Method Not Allowed", "text/plain", "GET only"); return }
 	path := parts[1]
 	key, host, origin, upgrade, version := "", "", "", "", ""
@@ -257,30 +257,30 @@ conn_loop :: proc(c: ^Conn) {
 	// (the one Origin taken: Chrome's own DevTools, on the WebSocket only. A page cannot send it, its browser writes its own.)
 	if (origin != "" && !(key != "" && origin == "devtools://devtools")) || !host_allowed(host, c.srv.port) {
 		http_reply(c, "403 Forbidden", "text/plain", "devtools: refused (a request from a browser's page, or for another host)")
-		memory.allocator_free_all(context.temp_allocator)
+		memory.free_all(context.temp_allocator)
 		return
 	}
 	if key == "" {
 		srv := c.srv
 		switch {
 		case strings.has_prefix(path, "/json/version"):
-			http_reply(c, "200 OK", "application/json", fmt.printf_alloc(context.temp_allocator, `{"Browser":"trame/%s","Protocol-Version":"1.3","User-Agent":"trame","webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/browser/%s"}`, fmt.value(VERSION), fmt.value(srv.port), fmt.value(srv.id)))
+			http_reply(c, "200 OK", "application/json", fmt.temp(`{{"Browser":"trame/{}","Protocol-Version":"1.3","User-Agent":"trame","webSocketDebuggerUrl":"ws://127.0.0.1:{}/devtools/browser/{}"}}`, VERSION, srv.port, srv.id))
 		case path == "/json" || strings.has_prefix(path, "/json/list"):
-			http_reply(c, "200 OK", "application/json", fmt.printf_alloc(context.temp_allocator, `[{"description":"","devtoolsFrontendUrl":"devtools://devtools/bundled/inspector.html?ws=127.0.0.1:%d/devtools/page/%s","id":"%s","title":%s,"type":"page","url":"toolkit://window","webSocketDebuggerUrl":"ws://127.0.0.1:%d/devtools/page/%s"}]`, fmt.value(srv.port), fmt.value(srv.id), fmt.value(srv.id), fmt.value(tk_json.quote(srv.title, context.temp_allocator)), fmt.value(srv.port), fmt.value(srv.id)))
+			http_reply(c, "200 OK", "application/json", fmt.temp(`[{{"description":"","devtoolsFrontendUrl":"devtools://devtools/bundled/inspector.html?ws=127.0.0.1:{}/devtools/page/{}","id":"{}","title":{},"type":"page","url":"toolkit://window","webSocketDebuggerUrl":"ws://127.0.0.1:{}/devtools/page/{}"}}]`, srv.port, srv.id, srv.id, tk_json.quote(srv.title, context.temp_allocator), srv.port, srv.id))
 		case:
 			http_reply(c, "404 Not Found", "text/plain", "not found: /json/version, /json/list, or a WebSocket on /devtools/page/<id>")
 		}
-		memory.allocator_free_all(context.temp_allocator)
+		memory.free_all(context.temp_allocator)
 		return
 	}
 	if !target_path(path, c.srv.id) {
 		http_reply(c, "404 Not Found", "text/plain", "no such target: see /json/list")
-		memory.allocator_free_all(context.temp_allocator)
+		memory.free_all(context.temp_allocator)
 		return
 	}
 	if !ascii.equal_fold(upgrade, "websocket") || version != WS_VERSION {
 		http_reply(c, "400 Bad Request", "text/plain", "a WebSocket needs Upgrade: websocket and Sec-WebSocket-Version: 13")
-		memory.allocator_free_all(context.temp_allocator)
+		memory.free_all(context.temp_allocator)
 		return
 	}
 	c.page = strings.has_prefix(path, "/devtools/page/")
@@ -291,18 +291,18 @@ conn_loop :: proc(c: ^Conn) {
 	sha1.sha1_update(&h, transmute([]u8)string("258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
 	digest: [sha1.SHA1_DIGEST_SIZE]u8
 	_digest_0 := sha1.sha1_final(&h); _ = memory.bytes_copy(digest[:], _digest_0[:])
-	accept := (proc(allocator: Allocator, src: []u8) -> string { n := base64.base64_encoded_len(len(src), true); buf, ok := memory.allocator_allocate_bytes_non_zeroed(allocator, n, 1); if !ok do return ""; written, err := base64.base64_encode(buf, src); if err != .None do return ""; return transmute(string)written })(context.temp_allocator, digest[:])
-	send_all(c, transmute([]u8)fmt.printf_alloc(context.temp_allocator, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\n\r\n", fmt.value(accept)))
-	memory.allocator_free_all(context.temp_allocator)
-	socket.tcp_set_timeout_ms(socket.Tcp_Stream{handle = c.sock}, i32(i64(time.Duration(0)) / 1_000_000))
+	accept, _ := base64.base64_encode(digest[:], true, context.temp_allocator)
+	send_all(c, transmute([]u8)fmt.temp("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept))
+	memory.free_all(context.temp_allocator)
+	socket.tcp_set_timeout(socket.Tcp_Stream{handle = c.sock}, 0)
 
-	msg := collections.array_alloc_make(context.allocator, u8, 0)
-	defer collections.array_alloc_destroy(&msg)
-	frame := collections.array_alloc_make(context.allocator, u8, 0)
-	defer collections.array_alloc_destroy(&frame)
+	msg := collections.array_make(u8, 0, context.allocator)
+	defer collections.destroy(&msg)
+	frame := collections.array_make(u8, 0, context.allocator)
+	defer collections.destroy(&frame)
 	fragments := false   // a message has begun and its last frame has not come: only a continuation may follow
 	for {
-		collections.array_alloc_clear(&frame)
+		collections.clear(&frame)
 		if !read_exact(&r, 2, &frame) { return }
 		fin := frame.data[0] & 0x80 != 0
 		op := frame.data[0] & 0x0f
@@ -311,35 +311,35 @@ conn_loop :: proc(c: ^Conn) {
 		n := u64(frame.data[1] & 0x7f)
 		if op >= WS_OP_CONTROL && (n > WS_MAX_CONTROL_PAYLOAD || !fin) { return }   // (a control frame is short and whole)
 		if n >= WS_LEN_16 {
-			collections.array_alloc_clear(&frame)
+			collections.clear(&frame)
 			k := n == WS_LEN_16 ? 2 : 8
 			if !read_exact(&r, k, &frame) { return }
 			n = 0
-			for b in collections.array_alloc_slice(&frame)[:k] { n = n << 8 | u64(b) }
+			for b in collections.to_slice(&frame)[:k] { n = n << 8 | u64(b) }
 		}
 		if n > MAX_MESSAGE { return }
 		mask: [WS_MASK_BYTES]u8
-		collections.array_alloc_clear(&frame)
+		collections.clear(&frame)
 		if !read_exact(&r, WS_MASK_BYTES, &frame) { return }
-		copy(mask[:], collections.array_alloc_slice(&frame)[:WS_MASK_BYTES])
-		collections.array_alloc_clear(&frame)
+		copy(mask[:], collections.to_slice(&frame)[:WS_MASK_BYTES])
+		collections.clear(&frame)
 		if !read_exact(&r, int(n), &frame) { return }
-		for &b, i in collections.array_alloc_slice(&frame) { b ~= mask[i % WS_MASK_BYTES] }
+		for &b, i in collections.to_slice(&frame) { b ~= mask[i % WS_MASK_BYTES] }
 		switch op {
 		case WS_OP_CLOSE:
-			send_frame(c, WS_OP_CLOSE, collections.array_alloc_slice(&frame)[:min(frame.count, 2)])
+			send_frame(c, WS_OP_CLOSE, collections.to_slice(&frame)[:min(frame.count, 2)])
 			return
 		case WS_OP_PING:
-			send_frame(c, WS_OP_PONG, collections.array_alloc_slice(&frame))
+			send_frame(c, WS_OP_PONG, collections.to_slice(&frame))
 		case WS_OP_PONG:
 		case WS_OP_CONTINUATION, WS_OP_TEXT, WS_OP_BINARY:
 			if (op == WS_OP_CONTINUATION) != fragments { return }   // (one with nothing to continue, or a message within a message)
 			if msg.count + frame.count > MAX_MESSAGE { return }   // (the frames of one message add up)
-			collections.array_alloc_append_slice(&msg, collections.array_alloc_slice(&frame))
+			collections.append_slice(&msg, collections.to_slice(&frame))
 			fragments = !fin
 			if fin {
-				if inbox_add(c, string(collections.array_alloc_slice(&msg))) { platform.wake(c.srv.win) }
-				collections.array_alloc_clear(&msg)
+				if inbox_add(c, string(collections.to_slice(&msg))) { platform.wake(c.srv.win) }
+				collections.clear(&msg)
 			}
 		case:   // (an opcode the protocol has not defined)
 			return
@@ -351,7 +351,7 @@ conn_loop :: proc(c: ^Conn) {
 @(private)
 host_allowed :: proc(host: string, port: int) -> bool {
 	for name in ([3]string{"127.0.0.1", "localhost", "[::1]"}) {
-		if ascii.equal_fold(host, fmt.printf_alloc(context.temp_allocator, "%s:%d", fmt.value(name), fmt.value(port))) { return true }
+		if ascii.equal_fold(host, fmt.temp("{}:{}", name, port)) { return true }
 	}
 	return false
 }
@@ -366,7 +366,7 @@ target_path :: proc(path, id: string) -> bool {
 
 @(private)
 http_reply :: proc(c: ^Conn, status, kind, body: string) {
-	send_all(c, transmute([]u8)fmt.printf_alloc(context.temp_allocator, "HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", fmt.value(status), fmt.value(kind), fmt.value(len(body)), fmt.value(body)))
+	send_all(c, transmute([]u8)fmt.temp("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", status, kind, len(body), body))
 }
 
 @(private)
@@ -386,7 +386,7 @@ send_frame :: proc(c: ^Conn, op: u8, payload: []u8) -> bool {
 	defer sync.mutex_unlock(&c.write)
 	if c.closed { return false }
 	if c.local {
-		if op == WS_OP_TEXT && !sync.atomic_load(&c.done) { collections.array_alloc_append(&c.outbox, strings.clone_or_empty(os.heap_allocator(), string(payload))) }
+		if op == WS_OP_TEXT && !c.done.load(.Acquire) { collections.append(&c.outbox, (strings.clone(string(payload), os.heap_allocator()) or_else "")) }
 		return true
 	}
 	head: [WS_HEAD_64_BYTES]u8
@@ -406,7 +406,7 @@ send_frame :: proc(c: ^Conn, op: u8, payload: []u8) -> bool {
 		k = WS_HEAD_64_BYTES
 	}
 	if send_all(c, head[:k]) && send_all(c, payload) { return true }
-	socket.shutdown(socket.TCP_Socket{handle = c.sock}, .Both)   // (half a frame was sent, or the client stopped reading: the connection is over)
+	socket.shutdown(socket.Tcp_Stream{handle = c.sock}, .Both)   // (half a frame was sent, or the client stopped reading: the connection is over)
 	return false
 }
 

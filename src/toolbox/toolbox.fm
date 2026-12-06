@@ -59,35 +59,38 @@ Run_Options :: struct {
 // Runs a command and waits for it. True when it started and exited with 0.
 run :: proc(command: []string, o: Run_Options = Run_Options{}) -> bool {
 	if len(command) == 0 { return false }
-	if o.echo { say(o.log, fmt.printf_alloc(context.temp_allocator, "> %s\n", fmt.value((strings.join(context.temp_allocator, command, " ") or_else "")))) }
+	if o.echo {
+		joined, _ := strings.join(command, " ", context.temp_allocator)
+		say(o.log, fmt.temp("> {}\n", joined))
+	}
 	desc := os.Process_Desc{command = command, working_dir = o.dir, env = o.env}
-	log: ^os.File
+	log: os.File
 	if o.log != "" {
 		err: os.Error
 		log, err = os.open(o.log, {.Write, .Create, .Append, .Inheritable})   // (Windows: a handle the child does not inherit is no output for it)
 		if err != .None {
-			_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "%s: %v\n", fmt.value(o.log), fmt.value(int(err))))
+			_ = os.write_standard_error(fmt.temp("{}: {}\n", o.log, int(err)))
 			return false
 		}
 		desc.stdout, desc.stderr = log, log
 	} else {
 		desc.stdin, desc.stdout, desc.stderr = os.stdin, os.stdout, os.stderr
 	}
-	defer if log != nil { os.close(log) }
+	defer if os.file_is_valid(log) { _ = os.close(log) }
 	p, err := tk_process.start(desc)
 	if err != .None {
-		say_error(o.log, fmt.printf_alloc(context.temp_allocator, "%s cannot start: %v\n", fmt.value(command[0]), fmt.value(int(err))))
+		say_error(o.log, fmt.temp("{} cannot start: {}\n", command[0], int(err)))
 		return false
 	}
-	state, wait_err := process_wait_normalized(p, o.limit > 0 ? o.limit : os.TIMEOUT_INFINITE)
-	if wait_err == os.General_Error.Timeout {
-		_ = os.process_kill(p)
-		_, _ = process_wait_normalized(p, -1)
-		say_error(o.log, fmt.printf_alloc(context.temp_allocator, "%s: stopped after %v\n", fmt.value(command[0]), fmt.value(i64(o.limit))))
+	state, wait_err := process_wait_normalized(&p, o.limit > 0 ? o.limit : os.TIMEOUT_INFINITE)
+	if wait_err == .Timeout {
+		_ = os.process_kill(&p)
+		_, _ = process_wait_normalized(&p, os.TIMEOUT_INFINITE)
+		say_error(o.log, fmt.temp("{}: stopped after {}\n", command[0], i64(o.limit)))
 		return false
 	}
 	if wait_err != .None {
-		say_error(o.log, fmt.printf_alloc(context.temp_allocator, "%s: %v\n", fmt.value(command[0]), fmt.value(int(wait_err))))
+		say_error(o.log, fmt.temp("{}: {}\n", command[0], int(wait_err)))
 		return false
 	}
 	return succeeded(state)
@@ -99,7 +102,7 @@ run :: proc(command: []string, o: Run_Options = Run_Options{}) -> bool {
 capture :: proc(command: []string, o: Run_Options = Run_Options{}, allocator: Allocator = context.temp_allocator) -> (out: string, code: int) {
 	if len(command) == 0 { return "", -1 }
 	r := tk_process.run(command, {dir = o.dir, env = o.env}, allocator)
-	defer memory.allocator_free_string(allocator, r.stderr)
+	defer memory.free(r.stderr, allocator)
 	if !r.ok && len(r.stderr) > 0 { _ = os.write_standard_error(r.stderr) }
 	return r.stdout, r.code
 }
@@ -113,24 +116,24 @@ succeeded :: proc(state: os.Process_State) -> bool { return state.exited && stat
 // Names compare by ASCII case on Windows, exactly elsewhere. In the frame's allocator; nil when the environment cannot be read.
 env_with :: proc(without: []string, extra: ..string) -> []string {
 	all, err := os.environ_list(context.temp_allocator)
-	if !err { return nil }
+	if err != .None { return nil }
 	return env_merge(all, without, extra)
 }
 
 // `all` without the variables named in `without` nor those that `extra` sets, then `extra`. In the frame's allocator.
 @(private)
 env_merge :: proc(all, without, extra: []string) -> []string {
-	out := collections.array_alloc_make(context.temp_allocator, string, len(all) + len(extra))
+	out := collections.array_make(string, len(all) + len(extra), context.temp_allocator)
 	next: for e in all {
 		if e == "" { continue }   // (Odin's Linux os.environ appends a trailing "" from the final nil of posix.environ)
 		name := env_name(e)
-		if name == "" { collections.array_alloc_append(&out, e); continue }   // (Windows' per-drive entries, "=C:=C:\...", have no name to match)
+		if name == "" { collections.append(&out, e); continue }   // (Windows' per-drive entries, "=C:=C:\...", have no name to match)
 		for w in without { if env_name_equal(name, w) { continue next } }
 		for x in extra { if x != "" && env_name_equal(name, env_name(x)) { continue next } }
-		collections.array_alloc_append(&out, e)
+		collections.append(&out, e)
 	}
-	for x in extra { if x != "" { collections.array_alloc_append(&out, x) } }
-	return collections.array_alloc_slice(&out)
+	for x in extra { if x != "" { collections.append(&out, x) } }
+	return collections.to_slice(&out)
 }
 
 // The name of "NAME=value". An entry that starts with '=' has none.
@@ -148,53 +151,26 @@ env_name_equal :: proc(a, b: string) -> bool {
 // The SHA-256 of `data`: 64 lower-case hex digits.
 sha256_hex :: proc(data: []byte, allocator: Allocator = context.temp_allocator) -> string {
 	digest := sha2.sha256_hash_bytes(data)
-	dst, ok := memory.allocator_allocate_bytes_non_zeroed(allocator, len(digest) * 2, 1)
-	if !ok { return "" }
-	out, err := hex.hex_encode(dst, digest[:])
-	if err != .None {
-		memory.allocator_free_bytes(allocator, dst)
-		return ""
-	}
-	return string(out)
+	out, err := hex.hex_encode(digest[:], false, allocator)
+	if err != .None { return "" }
+	return out
 }
 
 // The SHA-256 of a file: 64 lower-case hex digits. ok = false: it cannot be read.
 sha256_file :: proc(path: string, allocator: Allocator = context.temp_allocator) -> (sum: string, ok: bool) {
-	data, read_ok := toolbox_read_file(context.allocator, path)
-	if !read_ok { return "", false }
-	defer memory.allocator_free_slice(context.allocator, data)
+	data, err := os.read_entire_file(path, context.allocator)
+	if err != .None { return "", false }
+	defer memory.free(data, context.allocator)
 	return sha256_hex(data, allocator), true
 }
 
-@(private = "file")
-process_wait_normalized :: proc(p: os.Process, limit: time.Duration = -1) -> (os.Process_State, os.Error) {
+@(private)
+process_wait_normalized :: proc(p: ^os.Process, limit: time.Duration = os.TIMEOUT_INFINITE) -> (os.Process_State, os.Error) {
 	st, err := os.process_wait(p, limit)
 	#if target.OS == .Linux {
 		if err == .None && st.exit_code > 128 && st.exit_code < 192 { st.exit_code -= 128 }
 	}
 	return st, err
-}
-
-@(private = "file")
-toolbox_read_file :: proc(allocator: Allocator, path: string) -> ([]u8, bool) {
-	file, opened := os.file_open_handle(path, {.Read})
-	if !opened { return nil, false }
-	defer _ = os.file_close_handle(&file)
-	out := collections.array_alloc_make(allocator, u8)
-	chunk: [4096]u8
-	for {
-		n, read_ok := os.file_read_handle(&file, chunk[:])
-		if !read_ok {
-			collections.array_alloc_destroy(&out)
-			return nil, false
-		}
-		if n == 0 { break }
-		if !collections.array_alloc_append_slice(&out, chunk[:n]) {
-			collections.array_alloc_destroy(&out)
-			return nil, false
-		}
-	}
-	return collections.array_alloc_slice(&out), true
 }
 
 // A line where a run's output goes: the log when there is one, else the standard output.

@@ -49,7 +49,7 @@ Slug_Store :: struct {
 	pages:     collections.Array(^Slug_Page),
 	glyphs:    collections.Map(u64, Slug_Glyph),
 	provider:  Outline_Provider,
-	outline_source: u64,      // atomic: bumps when outlines would come out otherwise (a provider, a tolerance)
+	outline_source: Atomic(u64), // atomic: bumps when outlines would come out otherwise (a provider, a tolerance)
 	evictions: int,
 	built:     int,           // glyphs built (diagnostics)
 	blanks:    int,
@@ -73,16 +73,16 @@ slug_key_slot :: #force_inline proc(k: u64) -> int { return int(k >> SLUG_KEY_SL
 @(private)
 slug_init :: proc(st: ^Slug_Store) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	st.glyphs = collections.map_alloc_make(context.allocator, u64, Slug_Glyph, 0)
+	st.glyphs = collections.map_make(u64, Slug_Glyph, 0, context.allocator)
 	// the provider is the backend's (init sets it)
 }
 
 @(private)
 slug_destroy :: proc(st: ^Slug_Store) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	for p in collections.array_alloc_slice(&st.pages) { memory.allocator_free_slice(context.allocator, p.curves); memory.allocator_free_slice(context.allocator, p.bands); memory.allocator_free_ptr(context.allocator, p) }
-	collections.array_alloc_destroy(&st.pages)
-	collections.map_alloc_destroy(&st.glyphs)
+	for p in collections.to_slice(&st.pages) { memory.free(p.curves, context.allocator); memory.free(p.bands, context.allocator); memory.free(p, context.allocator) }
+	collections.destroy(&st.pages)
+	collections.destroy(&st.glyphs)
 }
 
 @(private)
@@ -96,7 +96,7 @@ slug_forget_face :: proc(st: ^Slug_Store, face: Font_Id) {
 @(private)
 slug_forget :: proc(st: ^Slug_Store, k: u64, g: Slug_Glyph) {
 	if g.kind == .Curves { st.pages.data[g.page].glyphs -= 1 }
-	collections.map_alloc_delete_key(&st.glyphs, k)
+	collections.remove(&st.glyphs, k)
 }
 
 // Forgets the glyphs of the color faces (whether color glyphs are drawn in color changed). Caller holds the atlas lock.
@@ -109,8 +109,8 @@ slug_forget_color :: proc(s: ^State) {
 // Forgets every glyph and clears every page (settings that shape the data changed).
 @(private)
 slug_clear :: proc(st: ^Slug_Store) {
-	collections.map_alloc_clear(&st.glyphs)
-	for p in collections.array_alloc_slice(&st.pages) { slug_page_reset(p) }
+	collections.clear(&st.glyphs)
+	for p in collections.to_slice(&st.pages) { slug_page_reset(p) }
 }
 
 @(private)
@@ -127,7 +127,7 @@ slug_set_provider :: proc(s: ^State, p: Outline_Provider) {
 	defer atlas_unlock(&s.atlas)
 	st := &s.atlas.slug
 	st.provider = p
-	sync.atomic_add(&st.outline_source, 1)
+	_ = st.outline_source.add(1, .Acq_Rel)
 	for _me0 in st.glyphs.entries { if _me0.state != .Occupied do continue; k := _me0.key; g := _me0.value; if g.kind == .Atlas { slug_forget(st, k, g) } }
 }
 
@@ -145,7 +145,7 @@ slug_glyph :: proc(s: ^State, face: Font_Id, gid: u16, ppem: f32 = 0) -> Slug_Gl
 	key := slug_key(face, gid, ppem_q)
 	if g, ok := slug_cached(a, key); ok { return g }
 	g, keep := slug_make(s, face, gid, f32(ppem_q) / SLUG_PPEM_STEPS_PER_PX)
-	if keep { collections.map_alloc_set(&a.slug.glyphs, key, g) }
+	if keep { collections.set(&a.slug.glyphs, key, g) }
 	return g
 }
 
@@ -154,7 +154,7 @@ slug_glyph :: proc(s: ^State, face: Font_Id, gid: u16, ppem: f32 = 0) -> Slug_Gl
 slug_glyphs :: proc(s: ^State, glyphs: []Glyph_Pos, ppem: f32, out: []Slug_Glyph) {
 	a := &s.atlas
 	ppem_q := slug_ppem(s, ppem)
-	found := memory.allocator_make_slice(context.temp_allocator, bool, len(glyphs))
+	found := (memory.make_slice(bool, len(glyphs), context.temp_allocator) or_else nil)
 	sync.rw_mutex_shared_lock(&a.mu)
 	for g, i in glyphs {
 		if face_ptr(s, g.face) == nil { out[i], found[i] = SLUG_NOT_DRAWN, true; continue }
@@ -175,7 +175,7 @@ slug_ppem :: #force_inline proc(s: ^State, ppem: f32) -> u16 {
 // shared or alone.
 @(private)
 slug_cached :: #force_inline proc(a: ^Atlas, key: u64) -> (g: Slug_Glyph, ok: bool) {
-	g, ok = collections.map_alloc_get(&a.slug.glyphs, key)
+	g, ok = collections.get(&a.slug.glyphs, key)
 	if ok && g.kind == .Curves { page_touch(a, &a.slug.pages.data[g.page].last_used) }
 	return
 }
@@ -204,8 +204,8 @@ slug_make :: proc(s: ^State, face: Font_Id, gid: u16, ppem: f32 = 0) -> (g: Slug
 	p := st.pages.data[pi]
 	cx, bx := p.cu, p.bu
 	slug_patch_lists(&b, cx, pi)
-	copy(p.curves[cx:], collections.array_alloc_slice(&b.curves))
-	copy(p.bands[bx:], collections.array_alloc_slice(&b.bands))
+	copy(p.curves[cx:], collections.to_slice(&b.curves))
+	copy(p.bands[bx:], collections.to_slice(&b.bands))
 	p.cu += b.curves.count
 	p.bu += b.bands.count
 	p.version += 1
@@ -230,20 +230,20 @@ slug_alloc :: proc(s: ^State, nc, nb: int) -> int {
 		if p.cu + nc <= SLUG_TEXTURE_WIDTH && p.bu + nb <= SLUG_TEXTURE_WIDTH { return i }
 	}
 	if st.pages.count >= s.settings.slug_pages {
-		victim := atlas_victim(a, collections.array_alloc_slice(&st.pages))
+		victim := atlas_victim(a, collections.to_slice(&st.pages))
 		if victim >= 0 {
-			for _me0 in st.glyphs.entries { if _me0.state != .Occupied do continue; k := _me0.key; g := _me0.value; if g.kind == .Curves && int(g.page) == victim { collections.map_alloc_delete_key(&st.glyphs, k) } }
+			for _me0 in st.glyphs.entries { if _me0.state != .Occupied do continue; k := _me0.key; g := _me0.value; if g.kind == .Curves && int(g.page) == victim { collections.remove(&st.glyphs, k) } }
 			slug_page_reset(st.pages.data[victim])
 			st.evictions += 1
 			return victim
 		}
 	}
 	if st.pages.count >= SLUG_MAX_PAGES { return -1 }
-	p := memory.allocator_new(context.allocator, Slug_Page)
-	p.curves = memory.allocator_make_slice(context.allocator, [4]math.Float16, int(SLUG_TEXTURE_WIDTH))
-	p.bands = memory.allocator_make_slice(context.allocator, [2]u16, int(SLUG_TEXTURE_WIDTH))
+	p := (memory.new(Slug_Page, context.allocator) or_else nil)
+	p.curves = (memory.make_slice([4]math.Float16, int(SLUG_TEXTURE_WIDTH), context.allocator) or_else nil)
+	p.bands = (memory.make_slice([2]u16, int(SLUG_TEXTURE_WIDTH), context.allocator) or_else nil)
 	p.version = 1
-	collections.array_alloc_append(&st.pages, p)
+	collections.append(&st.pages, p)
 	return st.pages.count - 1
 }
 
@@ -299,7 +299,7 @@ slug_stats :: proc(s: ^State) -> (r: Slug_Stats) {
 	defer atlas_unlock(&s.atlas)
 	st := &s.atlas.slug
 	r.pages, r.built, r.evictions = st.pages.count, st.built, st.evictions
-	for p in collections.array_alloc_slice(&st.pages) {
+	for p in collections.to_slice(&st.pages) {
 		r.glyphs += p.glyphs
 		r.curve_bytes += len(p.curves) * size_of([4]math.Float16)
 		r.band_bytes += len(p.bands) * size_of([2]u16)
@@ -313,6 +313,6 @@ slug_stats :: proc(s: ^State) -> (r: Slug_Stats) {
 @(private)
 outline_orient :: proc(o: ^Outline) -> i8 {
 	area: f32
-	for q in collections.array_alloc_slice(&o.quads) { area += q.p[0].x * q.p[2].y - q.p[2].x * q.p[0].y }
+	for q in collections.to_slice(&o.quads) { area += q.p[0].x * q.p[2].y - q.p[2].x * q.p[0].y }
 	return area <= 0 ? 1 : -1
 }

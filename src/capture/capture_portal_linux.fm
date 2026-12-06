@@ -47,7 +47,7 @@ portal_available :: proc() -> bool {
 	w := dbus.body_writer()
 	dbus.w_string(&w, SCREENSHOT_IFACE)
 	dbus.w_string(&w, "version")
-	msg, ok := dbus.call(conn, PORTAL_SERVICE, PORTAL_PATH, PROPERTIES_IFACE, "Get", "ss", collections.array_alloc_slice(&w.buf), PORTAL_QUERY_MS)
+	msg, ok := dbus.call(conn, PORTAL_SERVICE, PORTAL_PATH, PROPERTIES_IFACE, "Get", "ss", collections.to_slice(&w.buf), PORTAL_QUERY_MS)
 	return ok && msg.type == .Method_Return
 }
 
@@ -67,7 +67,7 @@ portal_screenshot :: proc(p: ^Portal_State, allocator: Allocator) -> (f: Frame, 
 	defer dbus.conn_close(conn)
 	p.requests += 1
 	digits: [16]u8
-	token := (strings.concatenate(context.temp_allocator, []string{"gtcapture", (strconv.format_uint(digits[:], u64(p.requests), 10) or_else "")}) or_else "")
+	token := (strings.concatenate([]string{"gtcapture", (strconv.format_u64(digits[:], u64(p.requests), 10) or_else "")}, context.temp_allocator) or_else "")
 
 	w := dbus.body_writer()
 	dbus.w_string(&w, "")   // parent_window: none
@@ -77,12 +77,12 @@ portal_screenshot :: proc(p: ^Portal_State, allocator: Allocator) -> (f: Frame, 
 	dbus.arg_dict_end(&w, ol, oc)
 
 	answer: Portal_Answer
-	defer memory.allocator_free_string(os.heap_allocator(), answer.uri)
+	defer memory.free(answer.uri, os.heap_allocator())
 	// (subscribed before the call: the answer may come before the call's own reply is read)
 	expected := request_path(conn, token)
 	sub := dbus.subscribe(conn, PORTAL_SERVICE, expected, REQUEST_IFACE, "Response", portal_response, &answer)
 	defer dbus.unsubscribe(conn, sub)
-	msg, ok := dbus.call(conn, PORTAL_SERVICE, PORTAL_PATH, SCREENSHOT_IFACE, "Screenshot", "sa{sv}", collections.array_alloc_slice(&w.buf), PORTAL_CALL_MS)
+	msg, ok := dbus.call(conn, PORTAL_SERVICE, PORTAL_PATH, SCREENSHOT_IFACE, "Screenshot", "sa{sv}", collections.to_slice(&w.buf), PORTAL_CALL_MS)
 	if !ok { return {}, msg.type == .Error ? .Denied : .Failed }
 	r := dbus.msg_reader(&msg)
 	handle := dbus.r_string(&r)
@@ -107,12 +107,12 @@ portal_screenshot :: proc(p: ^Portal_State, allocator: Allocator) -> (f: Frame, 
 	}
 	path, is_file := file_uri_path(answer.uri, context.temp_allocator)
 	if !is_file { return {}, .Failed }
-	data, read_err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(os.heap_allocator(), path)
+	data, read_err := os.read_entire_file(path, os.heap_allocator())
 	if read_err != .None { return {}, .Failed }
-	defer memory.allocator_free_slice(os.heap_allocator(), data)
+	defer memory.free(data, os.heap_allocator())
 	rgba, width, height, decoded := png.decode(data, os.heap_allocator())
 	if !decoded { return {}, .Failed }
-	defer memory.allocator_free_slice(os.heap_allocator(), rgba)
+	defer memory.free(rgba, os.heap_allocator())
 	f = frame_from_buffer(rgba, i32(width), i32(height), i32(width) * 4, .RGBA, .Normal, false, true, allocator)
 	p.size = {f.width, f.height}
 	return f, .None
@@ -122,8 +122,8 @@ portal_screenshot :: proc(p: ^Portal_State, allocator: Allocator) -> (f: Frame, 
 // as underscores (temporary allocator).
 @(private = "file")
 request_path :: proc(conn: ^dbus.Conn, token: string) -> string {
-	sender, _ := strings.replace_all(context.temp_allocator, strings.trim_prefix(dbus.conn_name(conn), ":"), ".", "_")
-	return (strings.concatenate(context.temp_allocator, []string{"/org/freedesktop/portal/desktop/request/", sender, "/", token}) or_else "")
+	sender, _ := strings.replace_all(strings.trim_prefix(dbus.conn_name(conn), ":"), ".", "_", context.temp_allocator)
+	return (strings.concatenate([]string{"/org/freedesktop/portal/desktop/request/", sender, "/", token}, context.temp_allocator) or_else "")
 }
 
 // Response(u response, a{sv} results): results["uri"] is the picture's.
@@ -139,8 +139,8 @@ portal_response :: proc(user: rawptr, msg: ^dbus.Message) {
 		if key != "uri" { dbus.read_variant_skip(&r); continue }
 		vs := dbus.r_variant_sig(&r)
 		if vs != "s" { dbus.r_skip(&r, vs); continue }
-		memory.allocator_free_string(os.heap_allocator(), a.uri)
-		a.uri = strings.clone_or_empty(os.heap_allocator(), dbus.r_string(&r))
+		memory.free(a.uri, os.heap_allocator())
+		a.uri = (strings.clone(dbus.r_string(&r), os.heap_allocator()) or_else "")
 	}
 	a.done = true
 }
@@ -153,7 +153,7 @@ portal_outputs :: proc(p: ^Portal_State, s: ^Session) {
 		if err != .None { return }
 		frame_destroy(&f)
 	}
-	collections.array_alloc_append(&s.outputs, Output{id = 0, name = strings.clone_or_empty(s.allocator, "screen"), rect = {0, 0, p.size.x, p.size.y}, scale = 1})
+	collections.append(&s.outputs, Output{id = 0, name = (strings.clone("screen", s.allocator) or_else ""), rect = {0, 0, p.size.x, p.size.y}, scale = 1})
 }
 
 // The portal's picture placed over the outputs' bounding rectangle (`places`: the outputs' logical rects; none: the

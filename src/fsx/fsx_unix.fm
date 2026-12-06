@@ -17,14 +17,14 @@ base :: #import "../base"
 
 // A Writer's temporary file, made anew. (An open file can be removed here: it goes when its last handle closes.)
 @(private)
-writer_temp_open :: proc(path: string, private: bool) -> (^os.File, bool) {
+writer_temp_open :: proc(path: string, private: bool) -> (os.File, bool) {
 	perm := private ? os.Permissions{.Read_User, .Write_User} : os.Permissions_Default_File
 	f, err := os.open(path, {.Write, .Create, .Trunc}, perm)
 	return f, err == .None
 }
 
 @(private = "file")
-cpath :: proc(s: string) -> cstring { return strings.clone_to_cstring(context.temp_allocator, s) }
+cpath :: proc(s: string) -> cstring { return (strings.clone_to_cstring(s, context.temp_allocator) or_else nil) }
 
 @(private = "file")
 open_retry :: proc(path: string, flags: posix.O_Flags, mode: posix.mode_t = posix.mode_t{.IRUSR, .IWUSR, .IRGRP, .IROTH}) -> posix.FD {
@@ -109,7 +109,7 @@ temp_form :: proc(named: string, allocator: Allocator, loc: Source_Place) -> str
 @(private)
 system_form :: proc(path: string, allocator: Allocator) -> string {
 	p := strings.trim_right(path, "/")
-	return strings.clone_or_empty(allocator, p == "" ? path[:min(len(path), 1)] : p)
+	return (strings.clone(p == "" ? path[:min(len(path), 1)] : p, allocator) or_else "")
 }
 
 replace :: proc(from, to: string, durable: bool) -> bool {
@@ -159,7 +159,7 @@ read_open :: proc(path: string, max_size: i64, allocator: Allocator) -> (buf: []
 	defer posix.close(fd)
 	before, after: posix.stat_t
 	if posix.fstat(fd, &before) != .OK || !posix.S_ISREG(before.st_mode) || i64(before.st_size) > max_size { return nil, .No }
-	buf = memory.allocator_make_slice(allocator, byte, int(before.st_size))
+	buf = (memory.make_slice(byte, int(before.st_size), allocator) or_else nil)
 	n := 0
 	for n < len(buf) {
 		r := posix.pread(fd, raw_data(buf[n:]), uint(min(len(buf) - n, IO_CHUNK_MAX_BYTES)), posix.off_t(n))
@@ -169,7 +169,7 @@ read_open :: proc(path: string, max_size: i64, allocator: Allocator) -> (buf: []
 	}
 	same := posix.fstat(fd, &after) == .OK && after.st_size == before.st_size && after.st_mtim == before.st_mtim
 	if n == len(buf) && same { return buf, .Whole }
-	memory.allocator_free_slice(allocator, buf)
+	memory.free(buf, allocator)
 	return nil, .Changed
 }
 
@@ -192,7 +192,7 @@ read_at :: proc(path: string, offset: i64, buf: []byte, loc := #caller_location)
 // make_directory_all says Exist for it).
 make_dirs :: proc(dir: string, loc := #caller_location) -> bool {
 	base.blocking("fsx.make_dirs", loc)
-	_ = os.make_directory_all_err(dir)
+	_ = os.make_directory_all(dir)
 	return os.is_dir(dir)
 }
 
@@ -200,7 +200,7 @@ make_dirs :: proc(dir: string, loc := #caller_location) -> bool {
 // change is never followed, and in a sticky folder (/tmp) no other user can rename or remove a folder of ours.
 private_dir :: proc(dir: string, loc := #caller_location) -> bool {
 	base.blocking("fsx.private_dir", loc)
-	if parent := filepath.parent(dir); parent != "" && parent != dir { _ = os.make_directory_all_err(parent) }
+	if parent := filepath.parent(dir); parent != "" && parent != dir { _ = os.make_directory_all(parent) }
 	if posix.mkdir(cpath(dir), posix.S_IRWXU) != .OK && posix.errno() != .EEXIST { return false }
 	fd := open_retry(dir, {.DIRECTORY, .NOFOLLOW})
 	if fd < 0 { return false }   // (a link: O_NOFOLLOW refuses it)
@@ -213,23 +213,23 @@ private_dir :: proc(dir: string, loc := #caller_location) -> bool {
 
 list_files :: proc(dir: string, allocator: Allocator = context.temp_allocator, loc := #caller_location) -> []Dir_File {
 	base.blocking("fsx.list_files", loc)
-	out := collections.array_alloc_make(allocator, Dir_File, 0)
-	infos, err := os.read_directory_entries_err(context.temp_allocator, dir)
-	if err != .None { return collections.array_alloc_slice(&out) }
+	out := collections.array_make(Dir_File, 0, allocator)
+	infos, err := os.read_directory(dir, context.temp_allocator)
+	if err != .None { return collections.to_slice(&out) }
 	for fi in infos {
 		if fi.type != .Regular { continue }
-		collections.array_alloc_append(&out, Dir_File{name = strings.clone_or_empty(allocator, fi.name), size = fi.size})
+		collections.append(&out, Dir_File{name = (strings.clone(fi.name, allocator) or_else ""), size = fi.size})
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 // (Unix has no hidden mark of its own: a name that starts with "." is the system's rule)
 read_folder :: proc(dir: string, allocator: Allocator = context.allocator, loc := #caller_location) -> ([]Folder_Entry, os.Error) {
 	base.blocking("fsx.read_folder", loc)
-	infos, err := os.read_directory_entries_err(allocator, dir)
+	infos, err := os.read_directory(dir, allocator)
 	if err != .None { return nil, err }
-	defer os.file_info_slice_delete(infos, allocator)
-	out := memory.allocator_make_slice(allocator, Folder_Entry, len(infos))
+	defer os.file_info_slice_destroy(infos, allocator)
+	out := (memory.make_slice(Folder_Entry, len(infos), allocator) or_else nil)
 	for fi, i in infos {
 		kind: Path_Kind = .File
 		#partial switch fi.type {
@@ -237,9 +237,9 @@ read_folder :: proc(dir: string, allocator: Allocator = context.allocator, loc :
 		case .Symlink:   kind = .Link
 		}
 		out[i] = {
-			name     = strings.clone_or_empty(allocator, fi.name),
+			name     = (strings.clone(fi.name, allocator) or_else ""),
 			size     = fi.size,
-			modified = (fi.modification_time)._nsec / 1_000_000,
+			modified = i64(time.instant_to_unix_nanoseconds(fi.modification_time)) / 1_000_000,
 			kind     = kind,
 			hidden   = len(fi.name) > 0 && fi.name[0] == '.',
 		}

@@ -114,7 +114,7 @@ Session :: struct {
 	// The application's frames run under a context of their own: each frees its temporary memory, which must not be the one a test holds strings in.
 	ctx:      Context,
 	test:     Context,
-	temp:     os.Growing_Arena,
+	temp:     memory.Growing_Arena,
 	thread:   int,
 	// an application of ours (start)
 	own:      ^Own,
@@ -148,15 +148,15 @@ Own :: struct {
 // The session a frame runs for (the clipboard callbacks of Build_Params take no argument). A test's only: one test at a time.
 @(private) current: ^Session
 // The thread of the test running, while one runs: a second thread at once means the runner was not told -define:#config(TEST, false)_THREADS=1.
-@(private) owner_thread: int    // (atomic)
-@(private) live_sessions: int   // (atomic)
+@(private) owner_thread: Atomic(int)
+@(private) live_sessions: Atomic(int)
 
 // An application around `o.build`, offscreen, with the embedded fonts and the offscreen renderer. It ends with the test.
 start :: proc(t: ^testing.T, o: Session_Options, loc := #caller_location) -> ^Session {
 	crashsite.arm()   // (after the runner's main: a crash names its place, src/md/infrastructure/test-crash-site.md)
 	s := session_new(t, loc)
 	s.user = o.user
-	own := memory.allocator_new(context.allocator, Own)
+	own, _ := memory.new(Own, context.allocator)
 	s.own = own
 	own.build = o.build
 	own.animations = o.animations
@@ -213,19 +213,19 @@ attach :: proc(t: ^testing.T, app: Application, loc := #caller_location) -> ^Ses
 session_new :: proc(t: ^testing.T, loc: Source_Place) -> ^Session {
 	testing.set_fail_timeout(t, TEST_LIMIT, loc)
 	me := sync.current_thread_id()
-	if sync.atomic_add(&live_sessions, 1) > 0 && sync.atomic_load(&owner_thread) != me { stop_test(t, "two tests at once: run this package with -define:#config(TEST, false)_THREADS=1", loc) }
-	sync.atomic_store(&owner_thread, me)
-	s := memory.allocator_new(context.allocator, Session)
+	if live_sessions.add(1, .Seq_Cst) > 0 && owner_thread.load(.Seq_Cst) != me { stop_test(t, "two tests at once: run this package with -define:#config(TEST, false)_THREADS=1", loc) }
+	owner_thread.store(me, .Seq_Cst)
+	s, _ := memory.new(Session, context.allocator)
 	s.t = t
 	s.test = context
-	s.name = strings.clone_or_empty(context.allocator, test_name(loc.procedure))
+	s.name, _ = strings.clone(test_name(loc.procedure), context.allocator)
 	// (joined by the system's separator: the folder a failure names is one a person can paste)
-	s.out, _ = strings.join(context.allocator, []string{repo_root(), "build", OUT_DIR, s.name}, "/")
+	s.out, _ = strings.join([]string{repo_root(), "build", OUT_DIR, s.name}, "/", context.allocator)
 	s.thread = me
 	s.clock = CLOCK_START_MS
-	os.growing_arena_init(&s.temp)
+	s.temp = memory.growing_arena_make(os.page_allocator())
 	s.ctx = context
-	s.ctx.temp_allocator = os.growing_arena_allocator(&s.temp)
+	s.ctx.temp_allocator = memory.growing_arena_allocator(&s.temp)
 	testing.cleanup(t, proc(p: rawptr) { session_end((^Session)(p)) }, s)
 	return s
 }
@@ -233,14 +233,14 @@ session_new :: proc(t: ^testing.T, loc: Source_Place) -> ^Session {
 // The test is over (testing.cleanup: on the runner's main thread when it was stopped by a failure).
 @(private)
 session_end :: proc(s: ^Session) {
-	sync.atomic_sub(&live_sessions, 1)
+	_ = live_sessions.sub(1, .Seq_Cst)
 	if s.thread != sync.current_thread_id() { return }   // (stopped in the middle of what it was doing: its state stays as it was, with the process)
 	context = s.ctx
 	// (the interface's thread made calls that wait on the system: a disk asleep or a peer that does not answer freezes
 	// the window there; base.blocking said where on the standard error)
 	#if base.BLOCKING_CHECK {
 		if !s.blocking_allowed && s.parent == nil {
-			testing.expectf(s.t, s.blocking == 0, "%d calls that wait on the system in the frames, on the interface's thread: make them tasks (their places are on the standard error)", fmt.value(s.blocking))
+			testing.expectf(s.t, s.blocking == 0, "{} calls that wait on the system in the frames, on the interface's thread: make them tasks (their places are on the standard error)", s.blocking)
 		}
 	}
 	if testing.failed(s.t) { keep_failure(s) }
@@ -249,8 +249,11 @@ session_end :: proc(s: ^Session) {
 	if own := s.own; own != nil {
 		platform.clipboard_set(s.win, {})   // (the process's store outlives the test)
 		ui.destroy(&own.state)   // (the windows of its views go with it: window_close)
-		for s.windows.count > 0 { window_end(collections.array_alloc_pop_or_zero(&s.windows)) }
-		collections.array_alloc_destroy(&s.windows)
+		for s.windows.count > 0 {
+			w, _ := collections.pop(&s.windows)
+			window_end(w)
+		}
+		collections.destroy(&s.windows)
 		ui.theme_destroy(&own.theme)
 		if !own.no_renderer {
 			draw.destroy(&own.dc)
@@ -258,44 +261,51 @@ session_end :: proc(s: ^Session) {
 		}
 		font.destroy(&own.fonts)
 		platform.destroy_window(s.win)
-		memory.allocator_free_ptr(context.allocator, own)
+		memory.free(own, context.allocator)
 	} else {
 		// (an attached application's views' windows are its own: only their sessions go)
-		for c in collections.array_alloc_slice(&s.windows) { window_session_free(c) }
-		collections.array_alloc_destroy(&s.windows)
+		for c in collections.to_slice(&s.windows) { window_session_free(c) }
+		collections.destroy(&s.windows)
 	}
 	context = s.test
-	os.growing_arena_destroy(&s.temp)
-	memory.allocator_free_string(context.allocator, s.name)
-	memory.allocator_free_string(context.allocator, s.out)
-	memory.allocator_free_ptr(context.allocator, s)
+	memory.growing_arena_destroy(&s.temp)
+	memory.free(s.name, context.allocator)
+	memory.free(s.out, context.allocator)
+	memory.free(s, context.allocator)
 }
 
 // The repository: this program is in its build folder (TOOLKIT_REPO says otherwise). For what a test reads or leaves.
 repo_root :: proc(allocator: Allocator = context.temp_allocator) -> string {
-	if r, ok := os.lookup_env(allocator, "TOOLKIT_REPO"); ok && r != "" { return r }
-	exe, err := os.get_executable_path(context.temp_allocator)
-	if err != .None { return strings.clone_or_empty(allocator, ".") }
+	if r, ok := os.lookup_env("TOOLKIT_REPO", allocator); ok && r != "" { return r }
+	exe, err := os.executable_path(context.temp_allocator)
+	if err != .None {
+		dot, _ := strings.clone(".", allocator)
+		return dot
+	}
 	// (the folder above the program's that has this package: a test program may be in build/ or build/tests/)
 	dir := filepath.parent(exe)
 	for _ in 0 ..< REPO_MAX_DEPTH {
-		if os.path_exists(fmt.printf_alloc(context.temp_allocator, "%s/testkit/session", fmt.value(dir))) { return strings.clone_or_empty(allocator, dir) }
+		if os.exists(fmt.temp("{}/testkit/session", dir)) {
+			res, _ := strings.clone(dir, allocator)
+			return res
+		}
 		dir = filepath.parent(dir)
 	}
-	return strings.clone_or_empty(allocator, ".")
+	dot, _ := strings.clone(".", allocator)
+	return dot
 }
 
 // A file of this test's folder (what is there stays only as long as the next run of the test).
 out_path :: proc(s: ^Session, name: string) -> string {
-	_ = os.make_directory_all_err(s.out)
-	p, _ := strings.join(s.test.temp_allocator, []string{s.out, name}, "/")
+	_ = os.make_directory_all(s.out)
+	p, _ := strings.join([]string{s.out, name}, "/", s.test.temp_allocator)
 	return p
 }
 
 // An action failed: the test ends here, and says what to read.
 failed :: proc(s: ^Session, why: string, loc := #caller_location) -> ! {
 	context = s.test
-	message := fmt.printf_alloc(context.temp_allocator, "%s (what it left: %s)", fmt.value(why), fmt.value(s.out))
+	message := fmt.temp("{} (what it left: {})", why, s.out)
 	keep_failure(s)
 	context = s.test
 	stop_test(s.t, message, loc)
@@ -331,7 +341,7 @@ frame :: proc(s: ^Session) {
 		windows_frames(s)
 	}
 	s.blocking += base.blocking_count_here() - waits
-	memory.allocator_free_all(context.temp_allocator)
+	memory.free_all(context.temp_allocator)
 }
 
 // This test's frames may wait on the system (a test of a step that is meant to: the setup's install, a dialog of the
@@ -386,10 +396,10 @@ advance :: proc(s: ^Session, ms: f64, loc := #caller_location) {
 // Nothing moves any more: the frames it takes, each one of the usual length to the clock. A timed wake is no movement (a
 // caret blinks for ever): what it waits for is `advance`'s.
 wait_idle :: proc(s: ^Session, bound: time.Duration = DEFAULT_BOUND, loc := #caller_location) {
-	end := time.tick_add(os.tick_now(), bound)
+	end := time.monotonic_advance(time.monotonic_now(), bound)
 	quiet := 0
 	for quiet < IDLE_BUILDS {
-		if os.tick_diff(os.tick_now(), end) <= 0 { failed(s, fmt.printf_alloc(context.temp_allocator, "%v passed and something still moves", fmt.value(i64(bound))), loc) }
+		if time.monotonic_diff(time.monotonic_now(), end) <= 0 { failed(s, fmt.temp("{} passed and something still moves", i64(bound)), loc) }
 		frame(s)
 		quiet = ui.needs_frame(s.state) ? 0 : quiet + 1
 	}
@@ -397,17 +407,17 @@ wait_idle :: proc(s: ^Session, bound: time.Duration = DEFAULT_BOUND, loc := #cal
 
 // Any condition: `ready(s)` is looked at before each frame. What it needs comes as `data` in the second form.
 wait_until_plain :: proc(s: ^Session, ready: proc(s: ^Session) -> bool, what: string = "a condition", bound: time.Duration = DEFAULT_BOUND, loc := #caller_location) {
-	end := time.tick_add(os.tick_now(), bound)
+	end := time.monotonic_advance(time.monotonic_now(), bound)
 	for !ready(s) {
-		if os.tick_diff(os.tick_now(), end) <= 0 { failed(s, fmt.printf_alloc(context.temp_allocator, "%v passed waiting for %s", fmt.value(i64(bound)), fmt.value(what)), loc) }
+		if time.monotonic_diff(time.monotonic_now(), end) <= 0 { failed(s, fmt.temp("{} passed waiting for {}", i64(bound), what), loc) }
 		frame(s)
 	}
 }
 
 wait_until_with :: proc(s: ^Session, data: $D, ready: proc(s: ^Session, data: D) -> bool, what: string = "a condition", bound: time.Duration = DEFAULT_BOUND, loc := #caller_location) {
-	end := time.tick_add(os.tick_now(), bound)
+	end := time.monotonic_advance(time.monotonic_now(), bound)
 	for !ready(s, data) {
-		if os.tick_diff(os.tick_now(), end) <= 0 { failed(s, fmt.printf_alloc(context.temp_allocator, "%v passed waiting for %s", fmt.value(i64(bound)), fmt.value(what)), loc) }
+		if time.monotonic_diff(time.monotonic_now(), end) <= 0 { failed(s, fmt.temp("{} passed waiting for {}", i64(bound), what), loc) }
 		frame(s)
 	}
 }
@@ -416,19 +426,19 @@ wait_until :: proc { wait_until_plain, wait_until_with }
 
 // A box with this name is in the tree.
 wait_box :: proc(s: ^Session, name: string, bound: time.Duration = DEFAULT_BOUND, loc := #caller_location) -> ^ui.Box {
-	wait_until(s, name, proc(s: ^Session, name: string) -> bool { return find(s, name) != nil }, fmt.printf_alloc(context.temp_allocator, "the box %q", fmt.value(name)), bound, loc)
+	wait_until(s, name, proc(s: ^Session, name: string) -> bool { return find(s, name) != nil }, fmt.temp("the box {:q}", name), bound, loc)
 	return find(s, name)
 }
 
 // A box shows this text (ASCII case does not count).
 wait_text :: proc(s: ^Session, text: string, bound: time.Duration = DEFAULT_BOUND, loc := #caller_location) -> ^ui.Box {
-	wait_until(s, text, proc(s: ^Session, text: string) -> bool { return find_text(s, text) != nil }, fmt.printf_alloc(context.temp_allocator, "the text %q", fmt.value(text)), bound, loc)
+	wait_until(s, text, proc(s: ^Session, text: string) -> bool { return find_text(s, text) != nil }, fmt.temp("the text {:q}", text), bound, loc)
 	return find_text(s, text)
 }
 
 // No box with this name any more.
 wait_gone :: proc(s: ^Session, name: string, bound: time.Duration = DEFAULT_BOUND, loc := #caller_location) {
-	wait_until(s, name, proc(s: ^Session, name: string) -> bool { return find(s, name) == nil }, fmt.printf_alloc(context.temp_allocator, "the box %q to go", fmt.value(name)), bound, loc)
+	wait_until(s, name, proc(s: ^Session, name: string) -> bool { return find(s, name) == nil }, fmt.temp("the box {:q} to go", name), bound, loc)
 }
 
 ////////////////////////////////

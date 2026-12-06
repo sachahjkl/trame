@@ -25,7 +25,6 @@ time :: #import "std:temporal"
 #import "../platform"
 #import "std:collections"
 #import "std:memory"
-#import "std:os"
 
 @(private = "file") PORTAL_SERVICE :: "org.freedesktop.portal.Desktop"
 @(private = "file") PORTAL_PATH    :: "/org/freedesktop/portal/desktop"
@@ -65,7 +64,7 @@ Linux :: struct {
 
 @(private)
 system_start :: proc(s: ^Service) {
-	l := memory.allocator_new(s.allocator, Linux)
+	l, _ := memory.new(Linux, s.allocator)
 	l.queue.allocator = s.allocator
 	s.impl = l
 	if posix.pipe(&l.pipe) != 0 { l.pipe = {-1, -1} }
@@ -82,18 +81,18 @@ system_stop :: proc(s: ^Service) {
 	poke(l)
 	thread.join(l.thread)
 	thread.destroy(l.thread)
-	for c in collections.array_alloc_slice(&l.queue) { command_free(s, c) }
-	collections.array_alloc_destroy(&l.queue)
+	for c in collections.to_slice(&l.queue) { command_free(s, c) }
+	collections.destroy(&l.queue)
 	if l.pipe[0] >= 0 { posix.close(l.pipe[0]); posix.close(l.pipe[1]) }
-	memory.allocator_free_ptr(s.allocator, l)
+	memory.free(l, s.allocator)
 }
 
 @(private)
 system_bind :: proc(s: ^Service, list: []Shortcut) {
 	l := (^Linux)(s.impl)
-	own := memory.allocator_make_slice(s.allocator, Shortcut, len(list))
+	own, _ := memory.make_slice(Shortcut, len(list), s.allocator)
 	for sc, i in list {
-		own[i] = {id = strings.clone_or_empty(s.allocator, sc.id), description = strings.clone_or_empty(s.allocator, sc.description), trigger = sc.trigger}
+		own[i] = {id = (strings.clone(sc.id, s.allocator) or_else ""), description = (strings.clone(sc.description, s.allocator) or_else ""), trigger = sc.trigger}
 	}
 	; {
 		sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock)
@@ -101,10 +100,10 @@ system_bind :: proc(s: ^Service, list: []Shortcut) {
 		for i := l.queue.count - 1; i >= 0; i -= 1 {
 			if _, is_bind := l.queue.data[i].(Command_Bind); is_bind {
 				command_free(s, l.queue.data[i])
-				collections.array_alloc_ordered_remove(&l.queue, i)
+				collections.ordered_remove(&l.queue, i)
 			}
 		}
-		collections.array_alloc_append(&l.queue, Command_Bind{own})
+		collections.append(&l.queue, Command_Bind{own})
 	}
 	poke(l)
 }
@@ -114,7 +113,7 @@ system_configure :: proc(s: ^Service) -> bool {
 	l := (^Linux)(s.impl)
 	; {
 		sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock)
-		collections.array_alloc_append(&l.queue, Command_Configure{})
+		collections.append(&l.queue, Command_Configure{})
 	}
 	poke(l)
 	return true
@@ -135,8 +134,8 @@ poke :: proc(l: ^Linux) {
 @(private = "file")
 command_free :: proc(s: ^Service, c: Command) {
 	if b, is_bind := c.(Command_Bind); is_bind {
-		for sc in b.list { memory.allocator_free_string(s.allocator, sc.id); memory.allocator_free_string(s.allocator, sc.description) }
-		memory.allocator_free_slice(s.allocator, b.list)
+		for sc in b.list { memory.free(sc.id, s.allocator); memory.free(sc.description, s.allocator) }
+		memory.free(b.list, s.allocator)
 	}
 }
 
@@ -173,7 +172,7 @@ service_thread :: proc(s: ^Service) {
 		if l.conn != nil { dbus.dispatch(l.conn) }
 	}
 	close_session(l)
-	memory.allocator_free_string(context.allocator, l.session)
+	memory.free(l.session, context.allocator)
 }
 
 @(private = "file")
@@ -187,9 +186,9 @@ stopping :: proc(s: ^Service) -> bool {
 next_commands :: proc(s: ^Service) -> []Command {
 	sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock)
 	l := (^Linux)(s.impl)
-	out := memory.allocator_make_slice(context.temp_allocator, Command, l.queue.count)
-	copy(out, collections.array_alloc_slice(&l.queue))
-	collections.array_alloc_clear(&l.queue)
+	out, _ := memory.make_slice(Command, l.queue.count, context.temp_allocator)
+	copy(out, collections.to_slice(&l.queue))
+	collections.clear(&l.queue)
 	return out
 }
 
@@ -200,7 +199,7 @@ wait :: proc(l: ^Linux, timeout_ms: i32) {
 	n: posix.nfds_t = 0
 	if l.pipe[0] >= 0 { fds[n] = {fd = l.pipe[0], events = posix.POLLIN}; n += 1 }
 	if l.conn != nil && dbus.conn_alive(l.conn) { fds[n] = {fd = posix.FD(dbus.conn_fd(l.conn)), events = posix.POLLIN}; n += 1 }
-	if n == 0 { thread.sleep_milliseconds(i64(time.Duration(max(timeout_ms, 100)) * time.Millisecond) / 1_000_000); return }
+	if n == 0 { thread.sleep(time.Duration(max(timeout_ms, 100)) * time.Millisecond); return }
 	posix.poll(&fds[0], n, timeout_ms)
 	if l.pipe[0] >= 0 && ((fds[0].revents & posix.POLLIN) != 0) {
 		buf: [64]u8
@@ -216,7 +215,7 @@ register_app :: proc(l: ^Linux, app_id: string) {
 	ol, oc := dbus.arg_dict_begin(&w)
 	dbus.arg_dict_end(&w, ol, oc)
 	// (an older portal has no registry: the program is then known by its process, as before)
-	_, _ = dbus.call(l.conn, PORTAL_SERVICE, PORTAL_PATH, REGISTRY_IFACE, "Register", "sa{sv}", collections.array_alloc_slice(&w.buf), QUICK_CALL_MS)
+	_, _ = dbus.call(l.conn, PORTAL_SERVICE, PORTAL_PATH, REGISTRY_IFACE, "Register", "sa{sv}", collections.to_slice(&w.buf), QUICK_CALL_MS)
 }
 
 @(private = "file")
@@ -224,7 +223,7 @@ read_version :: proc(l: ^Linux) -> u32 {
 	w := dbus.body_writer()
 	dbus.w_string(&w, SHORTCUTS_IFACE)
 	dbus.w_string(&w, "version")
-	msg, ok := dbus.call(l.conn, PORTAL_SERVICE, PORTAL_PATH, PROPERTIES_IFACE, "Get", "ss", collections.array_alloc_slice(&w.buf), QUICK_CALL_MS)
+	msg, ok := dbus.call(l.conn, PORTAL_SERVICE, PORTAL_PATH, PROPERTIES_IFACE, "Get", "ss", collections.to_slice(&w.buf), QUICK_CALL_MS)
 	if !ok { return 0 }
 	r := dbus.msg_reader(&msg)
 	return dbus.read_variant_u32_nested(&r)
@@ -235,15 +234,15 @@ read_version :: proc(l: ^Linux) -> u32 {
 token :: proc(l: ^Linux) -> string {
 	l.tokens += 1
 	digits: [24]u8
-	return (strings.concatenate(context.temp_allocator, []string{"gtshortcuts", (strconv.format_uint(digits[:], l.tokens, 10) or_else "")}) or_else "")
+	return (strings.concatenate([]string{"gtshortcuts", (strconv.format_u64(digits[:], l.tokens, 10) or_else "")}, context.temp_allocator) or_else "")
 }
 
 // /org/freedesktop/portal/desktop/<kind>/SENDER/TOKEN: the sender is the connection's name without its colon, its dots
 // as underscores.
 @(private = "file")
 object_path :: proc(l: ^Linux, kind, tok: string) -> string {
-	sender, _ := strings.replace_all(context.temp_allocator, strings.trim_prefix(dbus.conn_name(l.conn), ":"), ".", "_")
-	return (strings.concatenate(context.temp_allocator, []string{PORTAL_PATH, "/", kind, "/", sender, "/", tok}) or_else "")
+	sender, _ := strings.replace_all(strings.trim_prefix(dbus.conn_name(l.conn), ":"), ".", "_", context.temp_allocator)
+	return (strings.concatenate([]string{PORTAL_PATH, "/", kind, "/", sender, "/", tok}, context.temp_allocator) or_else "")
 }
 
 // What a request's Response said (copied out of the message: it goes when the handler returns).
@@ -271,7 +270,7 @@ on_response :: proc(user: rawptr, msg: ^dbus.Message) {
 		vs := dbus.r_variant_sig(&r)
 		switch {
 		case key == "session_handle" && (vs == "s" || vs == "o"):
-			a.session = strings.clone_or_empty(context.temp_allocator, dbus.r_string(&r))
+			a.session = (strings.clone(dbus.r_string(&r), context.temp_allocator) or_else "")
 		case key == "shortcuts" && vs == "a(sa{sv})":
 			read_list(&r, &a.bound)
 			a.has_list = true
@@ -289,15 +288,15 @@ read_list :: proc(r: ^dbus.Reader, out: ^collections.Array(Bound_Key)) {
 	end := dbus.r_array_begin(r, "(sa{sv})")
 	for r.pos < end && !r.err {
 		dbus.r_align_entry(r)
-		k := Bound_Key{id = strings.clone_or_empty(context.temp_allocator, dbus.r_string(r))}
+		k := Bound_Key{id = (strings.clone(dbus.r_string(r), context.temp_allocator) or_else "")}
 		dend := dbus.r_array_begin(r, "{sv}")
 		for r.pos < dend && !r.err {
 			dbus.r_align_entry(r)
 			key := dbus.r_string(r)
 			vs := dbus.r_variant_sig(r)
-			if key == "trigger_description" && vs == "s" { k.trigger = strings.clone_or_empty(context.temp_allocator, dbus.r_string(r)) } else { dbus.r_skip(r, vs) }
+			if key == "trigger_description" && vs == "s" { k.trigger = (strings.clone(dbus.r_string(r), context.temp_allocator) or_else "") } else { dbus.r_skip(r, vs) }
 		}
-		collections.array_alloc_append(out, k)
+		collections.append(out, k)
 	}
 }
 
@@ -316,8 +315,8 @@ request :: proc(s: ^Service, l: ^Linux, member, signature: string, body: []u8, t
 	other: u32
 	if handle != expected { other = dbus.subscribe(l.conn, PORTAL_SERVICE, handle, REQUEST_IFACE, "Response", on_response, a) }
 	defer if other != 0 { dbus.unsubscribe(l.conn, other) }
-	deadline := time.tick_add(os.tick_now(), ANSWER_WAIT)
-	for !a.done && dbus.conn_alive(l.conn) && os.tick_diff(os.tick_now(), deadline) > 0 {
+	deadline := time.monotonic_advance(time.monotonic_now(), ANSWER_WAIT)
+	for !a.done && dbus.conn_alive(l.conn) && time.monotonic_diff(time.monotonic_now(), deadline) > 0 {
 		if stopping(s) { return false }
 		dbus.dispatch(l.conn)
 		if a.done { break }
@@ -338,13 +337,13 @@ bind_now :: proc(s: ^Service, l: ^Linux, list: []Shortcut) {
 	dbus.arg_dict_entry(&w, "session_handle_token"); dbus.arg_variant_string(&w, stok)
 	dbus.arg_dict_end(&w, ol, oc)
 	a: Answer
-	if !request(s, l, "CreateSession", "a{sv}", collections.array_alloc_slice(&w.buf), tok, &a) || a.code != RESPONSE_OK {
+	if !request(s, l, "CreateSession", "a{sv}", collections.to_slice(&w.buf), tok, &a) || a.code != RESPONSE_OK {
 		set_all(s, a.done ? .Refused : .Unavailable)
 		return
 	}
 	session := a.session != "" ? a.session : object_path(l, "session", stok)
-	memory.allocator_free_string(context.allocator, l.session)
-	l.session = strings.clone_or_empty(context.allocator, session)
+	memory.free(l.session, context.allocator)
+	l.session = (strings.clone(session, context.allocator) or_else "")
 
 	// the set, with the keys asked
 	tok = token(l)
@@ -365,12 +364,12 @@ bind_now :: proc(s: ^Service, l: ^Linux, list: []Shortcut) {
 	dbus.arg_dict_entry(&w, "handle_token"); dbus.arg_variant_string(&w, tok)
 	dbus.arg_dict_end(&w, ol, oc)
 	b: Answer
-	if !request(s, l, "BindShortcuts", "oa(sa{sv})sa{sv}", collections.array_alloc_slice(&w.buf), tok, &b) {
+	if !request(s, l, "BindShortcuts", "oa(sa{sv})sa{sv}", collections.to_slice(&w.buf), tok, &b) {
 		set_all(s, .Unavailable)
 		return
 	}
 	if b.code != RESPONSE_OK { set_all(s, .Refused); return }
-	apply_list(s, collections.array_alloc_slice(&b.bound), list)
+	apply_list(s, collections.to_slice(&b.bound), list)
 }
 
 // The statuses from a list the system gave: a shortcut it names is Bound (or No_Keys without a trigger); one of `asked`
@@ -396,14 +395,14 @@ configure_now :: proc(l: ^Linux) {
 	dbus.w_string(&w, "")   // parent_window
 	ol, oc := dbus.arg_dict_begin(&w)
 	dbus.arg_dict_end(&w, ol, oc)
-	_ = dbus.call_noreply(l.conn, PORTAL_SERVICE, PORTAL_PATH, SHORTCUTS_IFACE, "ConfigureShortcuts", "osa{sv}", collections.array_alloc_slice(&w.buf))
+	_ = dbus.call_noreply(l.conn, PORTAL_SERVICE, PORTAL_PATH, SHORTCUTS_IFACE, "ConfigureShortcuts", "osa{sv}", collections.to_slice(&w.buf))
 }
 
 @(private = "file")
 close_session :: proc(l: ^Linux) {
 	if l.session == "" || l.conn == nil { return }
 	_ = dbus.call_noreply(l.conn, PORTAL_SERVICE, l.session, SESSION_IFACE, "Close", "", nil)
-	memory.allocator_free_string(context.allocator, l.session)
+	memory.free(l.session, context.allocator)
 	l.session = ""
 }
 
@@ -429,5 +428,5 @@ on_changed :: proc(user: rawptr, msg: ^dbus.Message) {
 	list: collections.Array(Bound_Key)
 	read_list(&r, &list)
 	if r.err { return }
-	for k in collections.array_alloc_slice(&list) { set_status(s, k.id, k.trigger != "" ? .Bound : .No_Keys, k.trigger) }
+	for k in collections.to_slice(&list) { set_status(s, k.id, k.trigger != "" ? .Bound : .No_Keys, k.trigger) }
 }

@@ -30,14 +30,14 @@ base :: #import "../base"
 #import "std:memory"
 #import "std:os"
 
-clipboard_sequence :: proc() -> u32 { return sync.atomic_load(&clip.seq) }
+clipboard_sequence :: proc() -> u32 { return clip.seq.load() }
 
 // What the clipboard holds now: this process's store while it owns the selection, else what the owner offers. Without a
 // connection (no window yet, offscreen), the store.
 clipboard_formats :: proc() -> Clipboard_Formats {
 	if wlc.display != nil {
 		if wl_owns_clipboard() { return clip_store_formats() }
-		if wlc.offer != nil { return clipboard_formats_from_mimes(collections.array_alloc_slice(&wlc.offer_mimes)) }
+		if wlc.offer != nil { return clipboard_formats_from_mimes(collections.to_slice(&wlc.offer_mimes)) }
 		return {}
 	}
 	if x11c.c != nil && x11c.clip_owner == 0 && x11c.windows.count > 0 { return x11_foreign_formats(x11c.windows.data[0]) }
@@ -46,12 +46,12 @@ clipboard_formats :: proc() -> Clipboard_Formats {
 
 clipboard_format_names :: proc(w: ^Window, allocator: Allocator = context.allocator) -> []string {
 	fmts := clipboard_formats()
-	out := collections.array_alloc_make(allocator, string, 0)
-	if .Text in fmts { collections.array_alloc_append(&out, strings.clone_or_empty(allocator, "text/plain")) }
-	if .Html in fmts { collections.array_alloc_append(&out, strings.clone_or_empty(allocator, "text/html")) }
-	if .Image in fmts { collections.array_alloc_append(&out, strings.clone_or_empty(allocator, "image/png")) }
-	if .Files in fmts { collections.array_alloc_append(&out, strings.clone_or_empty(allocator, "text/uri-list")) }
-	return collections.array_alloc_slice(&out)
+	out := collections.array_make(string, 0, allocator)
+	if .Text in fmts { collections.append(&out, (strings.clone("text/plain", allocator) or_else "")) }
+	if .Html in fmts { collections.append(&out, (strings.clone("text/html", allocator) or_else "")) }
+	if .Image in fmts { collections.append(&out, (strings.clone("image/png", allocator) or_else "")) }
+	if .Files in fmts { collections.append(&out, (strings.clone("text/uri-list", allocator) or_else "")) }
+	return collections.to_slice(&out)
 }
 
 clipboard_get_image :: proc(w: ^Window, allocator: Allocator = context.allocator, loc := #caller_location) -> (img: Clipboard_Image, ok: bool) {
@@ -74,11 +74,11 @@ clipboard_get_html :: proc(w: ^Window, allocator: Allocator = context.allocator,
 	url := clip.source_url
 	sync.mutex_unlock(&clip.mutex)
 	if owned && own_html != "" {
-		return strings.clone_or_empty(allocator, own_html), strings.clone_or_empty(allocator, url), true
+		return (strings.clone(own_html, allocator) or_else ""), (strings.clone(url, allocator) or_else ""), true
 	}
 	b := clip_read_foreign(w, "text/html", context.temp_allocator)
 	if len(b) == 0 { return "", "", false }
-	return strings.clone_or_empty(allocator, string(b)), "", true
+	return (strings.clone(string(b), allocator) or_else ""), "", true
 }
 
 clipboard_get_files :: proc(w: ^Window, allocator: Allocator = context.allocator, loc := #caller_location) -> (paths: []string, ok: bool) {
@@ -87,8 +87,8 @@ clipboard_get_files :: proc(w: ^Window, allocator: Allocator = context.allocator
 	owned := !clip_foreign_owner(w) && len(clip.files) > 0
 	own: []string
 	if owned {
-		own = memory.allocator_make_slice(allocator, string, len(clip.files))
-		for p, i in clip.files { own[i] = strings.clone_or_empty(allocator, p) }
+		own, _ = memory.make_slice(string, len(clip.files), allocator)
+		for p, i in clip.files { own[i] = (strings.clone(p, allocator) or_else "") }
 	}
 	sync.mutex_unlock(&clip.mutex)
 	if owned { return own, true }
@@ -122,7 +122,7 @@ clip_foreign_mimes :: proc(w: ^Window) -> []string {
 	switch w.backend {
 	case .Wayland:
 		if wlc.offer == nil || wlc.data_source != nil { return nil }
-		return collections.array_alloc_slice(&wlc.offer_mimes)
+		return collections.to_slice(&wlc.offer_mimes)
 	case .X11:
 		return x11_foreign_targets(w)
 	case .None:
@@ -163,7 +163,7 @@ Clip_Read :: struct {
 	fd:      posix.FD,          // Wayland: the pipe the owner writes into (-1: none)
 	buf:     collections.Array(u8),       // Wayland: what came on it so far
 	size:    int,               // the bytes that had come when the owner was last heard
-	heard:   time.Tick,         // when: a silence of CLIP_READ_SILENCE_MS gives the read up
+	heard:   time.Monotonic_Instant, // when: a silence of CLIP_READ_SILENCE_MS gives the read up
 }
 
 clipboard_request :: proc(w: ^Window, format: Clipboard_Format) -> u64 {
@@ -181,8 +181,8 @@ clipboard_request :: proc(w: ^Window, format: Clipboard_Format) -> u64 {
 	}
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	r := Clip_Read{reply = reply, fd = -1}
-	for m in mimes { collections.array_alloc_append(&r.mimes, strings.clone_or_empty(context.allocator, m)) }
-	collections.array_alloc_append(&w.clip_reads, r)
+	for m in mimes { collections.append(&r.mimes, (strings.clone(m, context.allocator) or_else "")) }
+	collections.append(&w.clip_reads, r)
 	clip_reads_pump(w)   // (starts it when no other runs)
 	return reply.id
 }
@@ -191,28 +191,28 @@ clipboard_request :: proc(w: ^Window, format: Clipboard_Format) -> u64 {
 // does not hold as quickly as it would list its TARGETS, and asking for the list first would be one more wait).
 @(private = "file")
 clip_request_mimes :: proc(w: ^Window, format: Clipboard_Format) -> []string {
-	out := collections.array_alloc_make(context.temp_allocator, string, 0)
+	out := collections.array_make(string, 0, context.temp_allocator)
 	wayland := w.backend == .Wayland
 	if wayland && (wlc.offer == nil || wlc.data_source != nil) { return nil }
 	#partial switch format {
 	case .Text:
 		if !wayland {
-			collections.array_alloc_append(&out, "text/plain")
+			collections.append(&out, "text/plain")
 		} else if m := wl_offer_pick_text(); m != "" {
-			collections.array_alloc_append(&out, m)
+			collections.append(&out, m)
 		}
 	case .Files:
 		wanted := CLIP_REQUEST_FILES_MIMES
 		for m in wanted {
-			if !wayland || wl_offer_has_mime(collections.array_alloc_slice(&wlc.offer_mimes), m) { collections.array_alloc_append(&out, m) }
+			if !wayland || wl_offer_has_mime(collections.to_slice(&wlc.offer_mimes), m) { collections.append(&out, m) }
 		}
 	case .Image:
 		wanted := CLIPBOARD_IMAGE_MIMES
 		for m in wanted {
-			if !wayland || wl_offer_has_mime(collections.array_alloc_slice(&wlc.offer_mimes), m) { collections.array_alloc_append(&out, m) }
+			if !wayland || wl_offer_has_mime(collections.to_slice(&wlc.offer_mimes), m) { collections.append(&out, m) }
 		}
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 // Moves the window's reads on without waiting: what came is taken, a request whose types are all read is answered, the next
@@ -224,24 +224,24 @@ clip_reads_pump :: proc(w: ^Window) {
 		r := &w.clip_reads.data[0]
 		for r.got.count < r.mimes.count {
 			if !r.running {
-				r.running, r.size, r.heard = true, 0, os.tick_now()
+				r.running, r.size, r.heard = true, 0, time.monotonic_now()
 				clip_read_start(w, r)
 			}
 			data, done, size := clip_read_take(w, r)
-			if !done && size != r.size { r.size, r.heard = size, os.tick_now() }
-			if !done && time.duration_milliseconds(os.tick_since(r.heard)) > CLIP_READ_SILENCE_MS {
+			if !done && size != r.size { r.size, r.heard = size, time.monotonic_now() }
+			if !done && time.duration_milliseconds(time.monotonic_since(r.heard)) > CLIP_READ_SILENCE_MS {
 				clip_read_stop(w, r)
 				data, done = nil, true
 			}
 			if !done { return }
-			collections.array_alloc_append(&r.got, data)
+			collections.append(&r.got, data)
 			r.running = false
 			// (an image is one of its types, the best first: the others would be the same picture, converted by its owner)
 			if r.reply.format == .Image && len(data) > 0 { break }
 		}
 		clip_read_answer(w, r)
 		clip_read_free(r)
-		collections.array_alloc_ordered_remove(&w.clip_reads, 0)
+		collections.ordered_remove(&w.clip_reads, 0)
 	}
 }
 
@@ -249,7 +249,7 @@ clip_reads_pump :: proc(w: ^Window) {
 @(private)
 clip_reads_wait_cap :: proc(w: ^Window, timeout_ms: int) -> int {
 	if w.clip_reads.count == 0 || !w.clip_reads.data[0].running { return timeout_ms }
-	left := max(int(CLIP_READ_SILENCE_MS - time.duration_milliseconds(os.tick_since(w.clip_reads.data[0].heard))) + 1, 0)
+	left := max(int(CLIP_READ_SILENCE_MS - time.duration_milliseconds(time.monotonic_since(w.clip_reads.data[0].heard))) + 1, 0)
 	return timeout_ms < 0 ? left : min(timeout_ms, left)
 }
 
@@ -264,18 +264,18 @@ clip_reads_fd :: proc(w: ^Window) -> i32 {
 @(private)
 clip_reads_drop :: proc(w: ^Window) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	for &r in collections.array_alloc_slice(&w.clip_reads) {
+	for &r in collections.to_slice(&w.clip_reads) {
 		if r.running { clip_read_stop(w, &r) }
 		clip_read_free(&r)
 	}
-	collections.array_alloc_destroy(&w.clip_reads)
+	collections.destroy(&w.clip_reads)
 	w.clip_reads = nil
 }
 
 @(private = "file")
 clip_read_start :: proc(w: ^Window, r: ^Clip_Read) {
 	mime := r.mimes.data[r.got.count]
-	collections.array_alloc_clear(&r.buf)
+	collections.clear(&r.buf)
 	switch w.backend {
 	case .Wayland: r.fd = wl_request_start(mime)
 	case .X11:     x11_request_start(w, mime)
@@ -293,10 +293,10 @@ clip_read_take :: proc(w: ^Window, r: ^Clip_Read) -> (data: []u8, done: bool, si
 		posix.close(r.fd)
 		r.fd = -1
 		if r.buf.count > 0 {
-			data = memory.allocator_make_slice(context.allocator, u8, r.buf.count)
-			copy(data, collections.array_alloc_slice(&r.buf))
+			data, _ = memory.make_slice(u8, r.buf.count, context.allocator)
+			copy(data, collections.to_slice(&r.buf))
 		}
-		collections.array_alloc_clear(&r.buf)
+		collections.clear(&r.buf)
 		return data, true, 0
 	case .X11:
 		return x11_request_take(w)
@@ -324,25 +324,25 @@ clip_read_answer :: proc(w: ^Window, r: ^Clip_Read) {
 	#partial switch reply.format {
 	case .Text:
 		if r.got.count > 0 && len(r.got.data[0]) > 0 {
-			reply.text = strings.clone_or_empty(context.allocator, string(r.got.data[0]))
+			reply.text, _ = strings.clone(string(r.got.data[0]), context.allocator)
 			reply.ok = true
 		}
 	case .Files:
-		for b, i in collections.array_alloc_slice(&r.got) {
+		for b, i in collections.to_slice(&r.got) {
 			mime := r.mimes.data[i]
 			if len(reply.files) == 0 && mime != CLIPBOARD_KDE_CUT_MIME && len(b) > 0 {
 				// (GNOME Files' list is a "copy" or "cut" line, then the URIs: uri_list_to_paths skips that line)
 				list := uri_list_to_paths(string(b))
-				if len(list) > 0 { reply.files = list } else { memory.allocator_free_slice(context.allocator, list) }
+				if len(list) > 0 { reply.files = list } else { memory.free(list, context.allocator) }
 			}
 			if mime != "text/uri-list" && clipboard_files_cut_decode(mime, b) { reply.cut = true }
 		}
 		reply.ok = len(reply.files) > 0
 		reply.cut = reply.ok && reply.cut
 	case .Image:
-		for b, i in collections.array_alloc_slice(&r.got) {
+		for b, i in collections.to_slice(&r.got) {
 			if len(b) == 0 { continue }
-			reply.data, reply.mime, reply.ok = slice.clone_or_nil(context.allocator, b), strings.clone_or_empty(context.allocator, r.mimes.data[i]), true
+			reply.data, reply.mime, reply.ok = (slice.clone(b, context.allocator) or_else nil), (strings.clone(r.mimes.data[i], context.allocator) or_else ""), true
 			break
 		}
 	}
@@ -351,11 +351,11 @@ clip_read_answer :: proc(w: ^Window, r: ^Clip_Read) {
 
 @(private = "file")
 clip_read_free :: proc(r: ^Clip_Read) {
-	for m in collections.array_alloc_slice(&r.mimes) { memory.allocator_free_string(context.allocator, m) }
-	for b in collections.array_alloc_slice(&r.got) { memory.allocator_free_slice(context.allocator, b) }
-	collections.array_alloc_destroy(&r.mimes)
-	collections.array_alloc_destroy(&r.got)
-	collections.array_alloc_destroy(&r.buf)
+	for m in collections.to_slice(&r.mimes) { memory.free(m, context.allocator) }
+	for b in collections.to_slice(&r.got) { memory.free(b, context.allocator) }
+	collections.destroy(&r.mimes)
+	collections.destroy(&r.got)
+	collections.destroy(&r.buf)
 	if r.fd >= 0 { posix.close(r.fd) }
 	r^ = {}
 	r.fd = -1
@@ -378,13 +378,13 @@ clip_read_foreign :: proc(w: ^Window, mime: string, allocator: Allocator = conte
 
 clipboard_set :: proc(w: ^Window, c: Clipboard_Content) -> bool {
 	clip_store_put(c)
-	txt := strings.clone_or_empty(context.temp_allocator, c.text)
+	txt := (strings.clone(c.text, context.temp_allocator) or_else "")
 	// own the selection and offer every flavour the store holds (text, HTML, PNG, files)
 	if w != nil && !w.offscreen {
 		switch w.backend {
 		case .Wayland:
-			memory.allocator_free_string(os.heap_allocator(), wlc.clip_text)
-			wlc.clip_text = strings.clone_or_empty(os.heap_allocator(), txt)   // (outlives whatever allocator the app calls under)
+			memory.free(wlc.clip_text, os.heap_allocator())
+			wlc.clip_text = (strings.clone(txt, os.heap_allocator()) or_else "")   // (outlives whatever allocator the app calls under)
 			wl_clipboard_publish()
 		case .X11:
 			x11_clipboard_own_rich(w, txt)
@@ -434,10 +434,10 @@ clip_gnome_files_locked :: proc() -> string {
 @(private)
 clip_uris_locked :: proc() -> string {
 	if len(clip.files) == 0 { return "" }
-	b := strings.allocator_builder_make(context.temp_allocator)
+	b := strings.builder_make(0, context.temp_allocator)
 	for p in clip.files {
-		strings.allocator_builder_append_string(&b, file_uri(p))
-		strings.allocator_builder_append_string(&b, "\r\n")
+		strings.builder_write_string(&b, file_uri(p))
+		strings.builder_write_string(&b, "\r\n")
 	}
-	return strings.allocator_builder_to_string(&b)
+	return strings.to_string(&b)
 }

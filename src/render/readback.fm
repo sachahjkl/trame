@@ -49,7 +49,8 @@ Readback_Phase :: enum u8 {
 @(private)
 readback_slot :: proc(id: u32) -> ^Readback_Slot {
 	sync.mutex_lock(&readback_lock); defer sync.mutex_unlock(&readback_lock)
-	return collections.map_alloc_get_or_zero(&readback_slots, id)
+	s, _ := collections.get(&readback_slots, id)
+	return s
 }
 
 // A new readback for the frame being built (draw.offscreen_end records its Op).
@@ -57,10 +58,10 @@ readback_new :: proc(r: ^Renderer) -> Readback_Id {
 	sync.mutex_lock(&readback_lock); defer sync.mutex_unlock(&readback_lock)
 	readback_next += 1
 	// (the process's heap: the table is the process's, and outlives whoever writes in it first. A thread's allocator could be gone by the time the table empties)
-	if (readback_slots.entries == nil) { readback_slots = collections.map_alloc_make(os.heap_allocator(), u32, ^Readback_Slot, 0) }
-	s := memory.allocator_new(os.heap_allocator(), Readback_Slot)
+	if (readback_slots.entries == nil) { readback_slots = collections.map_make(u32, ^Readback_Slot, 0, os.heap_allocator()) }
+	s, _ := memory.new(Readback_Slot, os.heap_allocator())
 	s.id, s.renderer = readback_next, r.id
-	collections.map_alloc_set(&readback_slots, s.id, s)
+	_ = collections.set(&readback_slots, s.id, s)
 	return Readback_Id(s.id)
 }
 
@@ -90,7 +91,7 @@ readback_poll :: proc(r: ^Renderer, id: Readback_Id, allocator: Allocator = cont
 				return nil, {}, .Pending
 			}
 			size = s.size
-			pixels = memory.allocator_make_slice(allocator, u8, int(size.x * size.y * 4))
+			pixels, _ = memory.make_slice(u8, int(size.x * size.y * 4), allocator)
 			layout := Texel_Layout.RGBA8
 			#partial switch s.vformat {
 			case .R16G16B16A16_SFLOAT: layout = .Half
@@ -110,7 +111,7 @@ readback_poll :: proc(r: ^Renderer, id: Readback_Id, allocator: Allocator = cont
 		src := d12_map_read(&s.dbuf)
 		if src == nil { readback_release(r, id); return nil, {}, .Failed }
 		size = s.size
-		pixels = memory.allocator_make_slice(allocator, u8, int(size.x * size.y * 4))
+		pixels, _ = memory.make_slice(u8, int(size.x * size.y * 4), allocator)
 		layout := Texel_Layout.RGBA8
 		#partial switch s.format {
 		case .R16G16B16A16_FLOAT: layout = .Half
@@ -141,10 +142,10 @@ straight_srgb :: proc(px: [4]f32, space: Blend_Space) -> (u8, u8, u8, u8) {
 // Forgets a readback (its picture is no longer wanted, or was taken).
 readback_release :: proc(r: ^Renderer, id: Readback_Id) {
 	sync.mutex_lock(&readback_lock)
-	s := collections.map_alloc_get_or_zero(&readback_slots, u32(id))
+	s, _ := collections.get(&readback_slots, u32(id))
 	if s != nil {
-		collections.map_alloc_delete_key(&readback_slots, u32(id))
-		if readback_slots.count == 0 { collections.map_alloc_destroy(&readback_slots); readback_slots = nil }
+		_ = collections.remove(&readback_slots, u32(id))
+		if readback_slots.count == 0 { collections.destroy(&readback_slots); readback_slots = {} }
 	}
 	sync.mutex_unlock(&readback_lock)
 	if s == nil { return }
@@ -152,7 +153,7 @@ readback_release :: proc(r: ^Renderer, id: Readback_Id) {
 	#if HAS_VULKAN { if r != nil && is_vulkan(r) && s.renderer == r.id && r.vk.device != nil { vk_garbage_buffer(r, &s.vbuf) } }
 	#if HAS_D3D12 { if r != nil && is_d3d12(r) && s.renderer == r.id && r.d12.device != nil { d12_garbage_buffer(r, &s.dbuf) } }
 	readback_free_objects(s)
-	memory.allocator_free_ptr(os.heap_allocator(), s)
+	memory.free(s, os.heap_allocator())
 }
 
 @(private)
@@ -164,30 +165,30 @@ readback_free_objects :: proc(s: ^Readback_Slot) {
 // The device of `r` is gone: its copies waiting to be read are lost (their poll says Failed).
 @(private)
 readback_device_lost :: proc(r: ^Renderer) {
-	gone := collections.array_alloc_make(context.temp_allocator, Readback_Slot, 0)
+	gone := collections.array_make(Readback_Slot, 0, context.temp_allocator)
 	sync.mutex_lock(&readback_lock)
 	for _me0 in readback_slots.entries { if _me0.state != .Occupied do continue; s := _me0.value;
 		if s.renderer != r.id { continue }
-		collections.array_alloc_append(&gone, s^)
+		_ = collections.append(&gone, s^)
 		#if HAS_VULKAN { s.vbuf = {} }
 		#if HAS_D3D12 { s.dbuf = {} }
 		s.phase = .Failed
 	}
 	sync.mutex_unlock(&readback_lock)
-	for &s in collections.array_alloc_slice(&gone) { readback_free_objects(&s) }   // (outside the lock: see readback_release)
+	for &s in collections.to_slice(&gone) { readback_free_objects(&s) }   // (outside the lock: see readback_release)
 }
 
 // `r` is destroyed: nobody can read what it had. Its slots go, and their poll says Failed (an unknown id).
 @(private)
 readback_renderer_gone :: proc(r: ^Renderer) {
-	gone := collections.array_alloc_make(context.temp_allocator, ^Readback_Slot, 0)
+	gone := collections.array_make(^Readback_Slot, 0, context.temp_allocator)
 	sync.mutex_lock(&readback_lock)
-	for _me0 in readback_slots.entries { if _me0.state != .Occupied do continue; s := _me0.value; if s.renderer == r.id { collections.array_alloc_append(&gone, s) } }
-	for s in collections.array_alloc_slice(&gone) { collections.map_alloc_delete_key(&readback_slots, s.id) }
-	if (readback_slots.entries != nil) && readback_slots.count == 0 { collections.map_alloc_destroy(&readback_slots); readback_slots = nil }
+	for _me0 in readback_slots.entries { if _me0.state != .Occupied do continue; s := _me0.value; if s.renderer == r.id { _ = collections.append(&gone, s) } }
+	for s in collections.to_slice(&gone) { _ = collections.remove(&readback_slots, s.id) }
+	if (readback_slots.entries != nil) && readback_slots.count == 0 { collections.destroy(&readback_slots); readback_slots = {} }
 	sync.mutex_unlock(&readback_lock)
-	for s in collections.array_alloc_slice(&gone) {   // (outside the lock: see readback_release)
+	for s in collections.to_slice(&gone) {   // (outside the lock: see readback_release)
 		readback_free_objects(s)
-		memory.allocator_free_ptr(os.heap_allocator(), s)
+		memory.free(s, os.heap_allocator())
 	}
 }

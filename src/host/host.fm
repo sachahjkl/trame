@@ -301,10 +301,10 @@ surface_open :: proc(h: ^Host, o: Open_Options) -> Open_Failure {
 open_error :: proc(h: ^Host, allocator: Allocator = context.temp_allocator) -> string {
 	switch h.failure {
 	case .None:        return ""
-	case .No_Window:   return strings.clone_or_empty(allocator, "the system gave no window: no desktop session (display server) answers")
+	case .No_Window:   return (strings.clone("the system gave no window: no desktop session (display server) answers", allocator) or_else "")
 	case .No_Renderer: return h.shared != nil ? render.init_failure_text(&h.shared.r, allocator) : ""
-	case .No_Font:     return strings.clone_or_empty(allocator, "no font for the interface: neither the system's nor the one compiled in can be read")
-	case .Refused:     return strings.clone_or_empty(allocator, "the renderer cannot draw into another window")
+	case .No_Font:     return (strings.clone("no font for the interface: neither the system's nor the one compiled in can be read", allocator) or_else "")
+	case .Refused:     return (strings.clone("the renderer cannot draw into another window", allocator) or_else "")
 	}
 	return ""
 }
@@ -316,7 +316,7 @@ open_failed :: proc(h: ^Host, failure: Open_Failure, title: string, box: bool) {
 	h.failure = failure
 	why := open_error(h)
 	log.error(why)
-	_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "%s: %s\n", fmt.value(filepath.stem(len(os.args) > 0 ? os.args[0] : "program")), fmt.value(why)))
+	_ = os.write_standard_error(fmt.to_string("{}: {}\n", filepath.stem(len(os.args) > 0 ? os.args[0] : "program"), why))
 	if box { open_failed_box(title, why) }
 }
 
@@ -349,7 +349,7 @@ host_close :: proc(h: ^Host) {
 	if first {
 		platform.wait_deadline_clear(sh)   // (what is shared ends here: no rest of it is due)
 		// (ui.destroy of its State closed the windows of its views: view_windows_close)
-		collections.array_alloc_destroy(&sh.views)
+		collections.destroy(&sh.views)
 		sh.views = nil
 		sh.main = nil
 		ui.theme_destroy(&sh.theme)
@@ -431,12 +431,12 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 	h.slept = false
 	if h.before_input != nil { h.before_input(h) }
 	events := platform.poll_events(h.win, false)
-	read_at := os.tick_now()
+	read_at := time.monotonic_now()
 	if h.close_asked != nil && platform.is_closed(h.win) {
 		platform.cancel_close(h.win)
-		kept := collections.array_alloc_make(context.temp_allocator, platform.Event, len(events))
-		for e in events { if e.kind != .Close { collections.array_alloc_append(&kept, e) } }
-		events = collections.array_alloc_slice(&kept)
+		kept := collections.array_make(platform.Event, len(events), context.temp_allocator)
+		for e in events { if e.kind != .Close { collections.append(&kept, e) } }
+		events = collections.to_slice(&kept)
 		h.close_asked(h)
 	}
 	// (the user's input: they look at the window, whatever the compositor says. Drawn at once, when that cannot wait)
@@ -457,7 +457,7 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 	// Another window moving over us fires a WinEvent that wakes WaitMessage: if we stayed fully occluded
 	// with no input, explicit wake, paint request, or pending capture, skip building and drawing to stay at ~0% CPU.
 	if was_occluded && occluded && !inner && len(events) == 0 && !woken && !paint_req && !render.capture_pending(&h.shared.r) {
-		memory.allocator_free_all(context.temp_allocator)
+		memory.free_all(context.temp_allocator)
 		return
 	}
 	ui.use(&h.state)   // (a frame of another window may have run in that call)
@@ -469,7 +469,7 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 	if !inner && h.settle > 0 && shown { h.settle -= 1 }
 	// (a first frame drawn on the CPU: the next one, at once, ends the stage and is the GPU's. Nothing else may ask for it)
 	if owed, _ := render.cpu_stage_next(&sh.r); owed { h.settle = max(h.settle, 1) }
-	memory.allocator_free_all(context.temp_allocator)
+	memory.free_all(context.temp_allocator)
 }
 
 // How long a window whose presents cannot wait waits for the compositor's word that it showed its last picture, when it
@@ -526,13 +526,13 @@ host_visible :: proc(h: ^Host) -> bool { return !h.hidden || platform.is_window_
 // nothing to let go (at rest already, no device yet) or a backend that cannot (Windows).
 rest :: proc(sh: ^Shared) -> bool {
 	if sh.main == nil { return false }
-	others := collections.array_alloc_make(context.temp_allocator, ^render.Surface, 8)
+	others := collections.array_make(^render.Surface, 8, context.temp_allocator)
 	for o := sh.hosts; o != nil; o = o.next {
-		collections.array_alloc_append(&others, &o.surface)
-		if o.popup_surface.valid { collections.array_alloc_append(&others, &o.popup_surface) }
+		collections.append(&others, &o.surface)
+		if o.popup_surface.valid { collections.append(&others, &o.popup_surface) }
 	}
 	platform.wait_deadline_clear(sh)
-	return render.rest(&sh.r, collections.array_alloc_slice(&others))
+	return render.rest(&sh.r, collections.to_slice(&others))
 }
 
 // The rest of `sh` is due after Shared.rest_after when no window of it shows, and not while one shows: the thread's waits
@@ -570,13 +570,13 @@ host_pace :: proc(h: ^Host, inner: bool) -> (at_once: bool) {
 
 // Earliest timestamp among user input events in this batch (zero: none).
 @(private = "file")
-host_input_stamp :: proc(events: []platform.Event) -> (earliest: time.Tick) {
+host_input_stamp :: proc(events: []platform.Event) -> (earliest: time.Monotonic_Instant) {
 	for e in events {
-		if e.stamp.nanoseconds == 0 { continue }
+		if e.stamp == 0 { continue }
 		#partial switch e.kind {
 		case .Key_Press, .Key_Release, .Text, .Mouse_Move, .Mouse_Press, .Mouse_Release,
 		     .Scroll, .Pointer_Down, .Pointer_Move, .Pointer_Up, .Hotkey:
-			if earliest.nanoseconds == 0 || e.stamp.nanoseconds < earliest.nanoseconds { earliest = e.stamp }
+			if earliest == 0 || e.stamp < earliest { earliest = e.stamp }
 		}
 	}
 	return
@@ -584,18 +584,18 @@ host_input_stamp :: proc(events: []platform.Event) -> (earliest: time.Tick) {
 
 @(private = "file")
 // `shown`: the last picture was shown (else this frame reads and builds, and draws nothing).
-host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Tick, at_once, shown: bool) {
+host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_Instant, at_once, shown: bool) {
 	sh := h.shared
 	r := &sh.r
 	render.surface_scope(r, &h.surface)
 	events := read
 	if len(events) > 0 { host_settle(h) }
 	if h.still != nil && h.still(h, events) { return }
-	if first := host_input_stamp(read); first.nanoseconds != 0 {
+	if first := host_input_stamp(read); first != 0 {
 		// Preserve the earliest stamp if a prior frame was held waiting for the compositor's word.
-		if r.present.input.nanoseconds == 0 || first.nanoseconds < r.present.input.nanoseconds { render.set_frame_input(r, first) }
+		if r.present.input == 0 || first < r.present.input { render.set_frame_input(r, first) }
 		render.set_frame_read(r, read_at)
-	} else if r.present.input.nanoseconds != 0 {
+	} else if r.present.input != 0 {
 		render.set_frame_read(r, read_at)
 	}
 	render.set_frame_continuous(r, h.paced && !h.rested)
@@ -644,14 +644,14 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Tick, at_on
 		}
 	}
 	split_overlay := overlay_active && h.popup_surface.valid
-	t_draw := os.tick_now()
+	t_draw := time.monotonic_now()
 	draw.begin_frame(&sh.dc, size)
 	// (an overlay shows the windows below wherever the build draws nothing, whatever `background` says)
 	render.frame_begin(r, platform.is_overlay(h.win) ? draw.Color{} : h.background)
 	ui.set_partial_redraw(&h.state, h.partial_redraw)
 	if split_overlay { ui.draw_tree_base(&h.state, &sh.dc) } else { ui.draw_tree(&h.state, &sh.dc) }
 	draw.end_frame(&sh.dc)
-	t_present := os.tick_now()
+	t_present := time.monotonic_now()
 	presents, _, _ := render.present_totals(r)
 	platform.frame_shown_ask(h.win)   // (with the picture's commit)
 	render.frame_end(r, h.paced && !at_once)
@@ -666,7 +666,7 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Tick, at_on
 		open_failed(h, .No_Renderer, "", box = true)
 		platform.request_close(h.win)
 	}
-	h.times = {draw = os.tick_diff(t_draw, t_present), present = os.tick_since(t_present)}
+	h.times = {draw = time.monotonic_diff(t_draw, t_present), present = time.monotonic_since(t_present)}
 	h.shown = h.win.size
 	frame_record(&h.frames, h)
 }
@@ -679,15 +679,15 @@ host_update_native_shield :: proc(h: ^Host) {
 		platform.set_native_input_shield(h.win, nil)
 		return
 	}
-	out := collections.array_alloc_make(context.temp_allocator, [4]int, len(rects))
+	out := collections.array_make([4]int, len(rects), context.temp_allocator)
 	for r in rects {
 		x0 := int(r.min.x)
 		y0 := int(r.min.y)
 		x1 := int(r.max.x + 0.999)
 		y1 := int(r.max.y + 0.999)
-		if x1 > x0 && y1 > y0 { collections.array_alloc_append(&out, [4]int{x0, y0, x1 - x0, y1 - y0}) }
+		if x1 > x0 && y1 > y0 { collections.append(&out, [4]int{x0, y0, x1 - x0, y1 - y0}) }
 	}
-	platform.set_native_input_shield(h.win, collections.array_alloc_slice(&out))
+	platform.set_native_input_shield(h.win, collections.to_slice(&out))
 }
 
 @(private = "file")

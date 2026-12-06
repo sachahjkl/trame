@@ -63,8 +63,8 @@ Dialog :: struct {
 	job:       ^Job,               // the work out on the dialog's thread (nil: none)
 	watch:     ^Watch_Task,        // the watch of the places while open (nil: closed)
 	watch_ended: collections.Array(^Watch_Task),   // watches let go of, their thread stopping its watcher (update frees each that ended)
-	stale_flag: bool,              // atomic: the watcher (or the program) says the install changed
-	state:     ^ui.State,          // atomic: the State of its last frame, which the threads wake (nil before one)
+	stale_flag: Atomic(bool),      // the watcher (or the program) says the install changed
+	state:     Atomic(^ui.State),  // the State of its last frame, which the threads wake (nil before one)
 	at:        [Button_Role]draw.Rect,   // where the last frame put its buttons ({}: not shown): a program's automation clicks them
 	in_page:   bool,               // open as a page of the settings (page), not as the view
 	page_build: u64,               // the build that last drew the page: a build without it closes it (update)
@@ -138,9 +138,9 @@ open :: proc(d: ^Dialog, o: Setup_Options, logo: Maybe(Logo) = nil, vendor_mark:
 start :: proc(d: ^Dialog, o: Setup_Options) {
 	if d.open { return }
 	d.open, d.known, d.confirm, d.in_page = true, false, false, false
-	if s := ui.current_state(); s != nil { sync.atomic_store(&d.state, s) }
-	collections.array_alloc_clear(&d.choices)
-	for x in o.choices { collections.array_alloc_append(&d.choices, x.on) }
+	if s := ui.current_state(); s != nil { d.state.store(s, .Release) }
+	collections.clear(&d.choices)
+	for x in o.choices { _ = collections.append(&d.choices, x.on) }
 	ui.line_edit_clear(&d.folder)
 	say(d, true, "")
 	watch_begin(d, o)
@@ -151,13 +151,13 @@ start :: proc(d: ^Dialog, o: Setup_Options) {
 // answer): the view shows it from its next frame. nil: none.
 set_logo :: proc(d: ^Dialog, logo: Maybe(Logo)) {
 	d.logo = logo
-	if s := sync.atomic_load(&d.state); s != nil { s.anim_busy = true }   // (a frame shows it, even a window at rest)
+	if s := d.state.load(.Acquire); s != nil { s.anim_busy = true }   // (a frame shows it, even a window at rest)
 }
 
 // The vendor's mark in the "By" line, given or changed after `open`, as set_logo. nil: the vendor's name alone.
 set_vendor_mark :: proc(d: ^Dialog, mark: Maybe(Logo)) {
 	d.vendor_mark = mark
-	if s := sync.atomic_load(&d.state); s != nil { s.anim_busy = true }
+	if s := d.state.load(.Acquire); s != nil { s.anim_busy = true }
 }
 
 // A mark made from a PNG file's bytes (a program's #load) as a texture of `r`, `size` pixels on screen ({}: the
@@ -166,12 +166,13 @@ set_vendor_mark :: proc(d: ^Dialog, mark: Maybe(Logo)) {
 logo_make :: proc(r: ^render.Renderer, file: []u8, size: [2]f32 = {}) -> (l: Logo, ok: bool) {
 	img := platform.clipboard_image_decode("image/png", file, context.temp_allocator) or_return
 	heap := os.heap_allocator()
-	p := memory.allocator_new(heap, Logo_Pixels)
-	p.rgba, p.w, p.h = slice.clone_or_nil(heap, img.rgba), img.size.x, img.size.y
+	p, _ := memory.new(Logo_Pixels, heap)
+	rgba_copy, _ := slice.clone(img.rgba, heap)
+	p.rgba, p.w, p.h = rgba_copy, img.size.x, img.size.y
 	l.texture = render.kept_texture(r, &p.kept, p.rgba, p.w, p.h)
 	if l.texture == 0 {
-		memory.allocator_free_slice(heap, p.rgba)
-		memory.allocator_free_ptr(heap, p)
+		memory.free(p.rgba, heap)
+		memory.free(p, heap)
 		return {}, false
 	}
 	l.pixels = p
@@ -183,8 +184,8 @@ logo_destroy :: proc(r: ^render.Renderer, l: ^Maybe(Logo)) {
 	if x, has := l.?; has {
 		if p := x.pixels; p != nil {
 			render.kept_release(&p.kept)
-			memory.allocator_free_slice(os.heap_allocator(), p.rgba)
-			memory.allocator_free_ptr(os.heap_allocator(), p)
+			memory.free(p.rgba, os.heap_allocator())
+			memory.free(p, os.heap_allocator())
 		} else {
 			render.destroy_texture(r, x.texture)
 		}
@@ -194,60 +195,64 @@ logo_destroy :: proc(r: ^render.Renderer, l: ^Maybe(Logo)) {
 
 // The install may have changed (the program's own reason: its window came back, a place no watcher sees): read again.
 stale :: proc(d: ^Dialog) {
-	sync.atomic_store(&d.stale_flag, true)
+	d.stale_flag.store(true, .Release)
 	wake(d)
 }
 
 // From any thread: the next frame of the program comes soon (it collects the work, reads the install again).
 @(private = "file")
 wake :: proc(d: ^Dialog) {
-	if s := sync.atomic_load(&d.state); s != nil { _ = ui.post(s, proc(data: rawptr, word: u64) {}) }
+	if s := d.state.load(.Acquire); s != nil { _ = ui.post(s, proc(data: rawptr, word: u64) {}) }
 }
 
 // At the end of the process: what an uninstall left because this process held it goes then (a helper of the system's
 // waits for the process).
 finish :: proc(d: ^Dialog, o: Setup_Options) {
-	if d.leftovers.count > 0 { _ = remove_later(o, collections.array_alloc_slice(&d.leftovers)) }
-	for l in collections.array_alloc_slice(&d.leftovers) { memory.allocator_free_string(context.allocator, l) }
-	collections.array_alloc_destroy(&d.leftovers)
-	d.leftovers = nil
+	if d.leftovers.count > 0 { _ = remove_later(o, collections.to_slice(&d.leftovers)) }
+	for l in collections.to_slice(&d.leftovers) { memory.free(l, context.allocator) }
+	collections.destroy(&d.leftovers)
+	d.leftovers = {}
 }
 
 // Waits for the work out, stops the watcher, frees everything.
 destroy :: proc(d: ^Dialog) {
 	if d.job != nil { job_join(d.job); job_free(d.job) }
 	watch_end(d)
-	for w in collections.array_alloc_slice(&d.watch_ended) { watch_task_join(w) }
-	collections.array_alloc_destroy(&d.watch_ended)
+	for w in collections.to_slice(&d.watch_ended) { watch_task_join(w) }
+	collections.destroy(&d.watch_ended)
 	facts_free(&d.facts)
-	memory.allocator_free_string(context.allocator, d.note)
-	memory.allocator_free_string(context.allocator, d.installed)
-	memory.allocator_free_string(context.allocator, d.copied)
-	collections.array_alloc_destroy(&d.choices)
+	memory.free(d.note, context.allocator)
+	memory.free(d.installed, context.allocator)
+	memory.free(d.copied, context.allocator)
+	collections.destroy(&d.choices)
 	ui.line_edit_destroy(&d.folder)
-	for l in collections.array_alloc_slice(&d.leftovers) { memory.allocator_free_string(context.allocator, l) }
-	collections.array_alloc_destroy(&d.leftovers)
+	for l in collections.to_slice(&d.leftovers) { memory.free(l, context.allocator) }
+	collections.destroy(&d.leftovers)
 	if doc, has := &d.nix_logo.?; has { svg.destroy(doc) }
 	d^ = {}
 }
 
 @(private)
 facts_free :: proc(f: ^Facts) {
-	memory.allocator_free_string(context.allocator, f.dir); memory.allocator_free_string(context.allocator, f.exe); memory.allocator_free_string(context.allocator, f.running); memory.allocator_free_string(context.allocator, f.version)
+	memory.free(f.dir, context.allocator); memory.free(f.exe, context.allocator); memory.free(f.running, context.allocator); memory.free(f.version, context.allocator)
 	f^ = {}
 }
 
 @(private = "file")
 facts_clone :: proc(f: Facts) -> Facts {
 	o := f
-	o.dir, o.exe, o.running, o.version = strings.clone_or_empty(context.allocator, f.dir), strings.clone_or_empty(context.allocator, f.exe), strings.clone_or_empty(context.allocator, f.running), strings.clone_or_empty(context.allocator, f.version)
+	o.dir, _ = strings.clone(f.dir, context.allocator)
+	o.exe, _ = strings.clone(f.exe, context.allocator)
+	o.running, _ = strings.clone(f.running, context.allocator)
+	o.version, _ = strings.clone(f.version, context.allocator)
 	return o
 }
 
 @(private = "file")
 say :: proc(d: ^Dialog, good: bool, text: string) {
-	memory.allocator_free_string(context.allocator, d.note)
-	d.note, d.note_good = strings.clone_or_empty(context.allocator, text), good
+	memory.free(d.note, context.allocator)
+	cloned, _ := strings.clone(text, context.allocator)
+	d.note, d.note_good = cloned, good
 }
 
 ////////////////////////////////
@@ -266,22 +271,22 @@ Watch_Task :: struct {
 	allocator: Allocator,   // the opener's: the watcher's memory, made and freed on the thread
 	ended:     sync.Sema,           // posted when the dialog lets go
 	thread:    ^thread.Thread,
-	watching:  bool,                // atomic: a watcher runs (false: none could start; setup.stale reads again)
-	done:      bool,                // atomic: the thread ended, its watcher stopped
+	watching:  Atomic(bool),        // a watcher runs (false: none could start; setup.stale reads again)
+	done:      Atomic(bool),        // the thread ended, its watcher stopped
 }
 
 @(private = "file")
 watch_begin :: proc(d: ^Dialog, o: Setup_Options) {
 	if d.watch != nil { return }
-	w := memory.allocator_new(context.allocator, Watch_Task)
+	w, _ := memory.new(Watch_Task, context.allocator)
 	w.d, w.c, w.allocator = d, o, context.allocator
-	w.choices = memory.allocator_make_slice(context.allocator, bool, d.choices.count)
-	copy(w.choices, collections.array_alloc_slice(&d.choices))
-	w.thread = thread.create_and_start_with_data(rawptr(w), watch_run, priority = .Low)
+	w.choices, _ = memory.make_slice(bool, d.choices.count, context.allocator)
+	copy(w.choices, collections.to_slice(&d.choices))
+	w.thread = thread.create_and_start_with_data(rawptr(w), watch_run)
 	if w.thread == nil {
 		// (no thread: no watch; setup.stale reads again)
-		memory.allocator_free_slice(context.allocator, w.choices)
-		memory.allocator_free_ptr(context.allocator, w)
+		memory.free(w.choices, context.allocator)
+		memory.free(w, context.allocator)
 		return
 	}
 	d.watch = w
@@ -294,16 +299,16 @@ watch_run :: proc(data: rawptr) {
 	integration, _ := options(w.c, w.choices)
 	// (the options are temp memory, as options() makes them: the watcher copies the places)
 	watcher := desktop.watch_start(&integration, proc(user: rawptr) { watch_wake((^Watch_Task)(user)) }, w)
-	memory.allocator_free_all(context.temp_allocator)
+	memory.free_all(context.temp_allocator)
 	if watcher != nil {
-		sync.atomic_store(&w.watching, true)
+		w.watching.store(true, .Release)
 		// (the first read may have ended before the places were watched: what changed in between is read again)
 		watch_wake(w)
 	}
 	sync.sema_wait(&w.ended)
 	desktop.watch_stop(watcher)
-	sync.atomic_store(&w.watching, false)
-	sync.atomic_store(&w.done, true)
+	w.watching.store(false, .Release)
+	w.done.store(true, .Release)
 }
 
 // From the watcher's thread: the install changed.
@@ -312,7 +317,7 @@ watch_wake :: proc(w: ^Watch_Task) {
 	sync.mutex_lock(&w.lock)
 	defer sync.mutex_unlock(&w.lock)
 	if w.d == nil { return }
-	sync.atomic_store(&w.d.stale_flag, true)
+	w.d.stale_flag.store(true, .Release)
 	wake(w.d)
 }
 
@@ -326,7 +331,7 @@ watch_end :: proc(d: ^Dialog) {
 	w.d = nil
 	sync.mutex_unlock(&w.lock)
 	sync.sema_post(&w.ended)
-	collections.array_alloc_append(&d.watch_ended, w)
+	_ = collections.append(&d.watch_ended, w)
 }
 
 // Frees the watches whose thread ended (their join waits on nothing).
@@ -334,9 +339,9 @@ watch_end :: proc(d: ^Dialog) {
 watch_reap :: proc(d: ^Dialog) {
 	for i := d.watch_ended.count - 1; i >= 0; i -= 1 {
 		w := d.watch_ended.data[i]
-		if !sync.atomic_load(&w.done) { continue }
+		if !w.done.load(.Acquire) { continue }
 		watch_task_join(w)
-		collections.array_alloc_unordered_remove(&d.watch_ended, i)
+		_ = collections.unordered_remove(&d.watch_ended, i)
 	}
 }
 
@@ -345,12 +350,12 @@ watch_reap :: proc(d: ^Dialog) {
 watch_task_join :: proc(w: ^Watch_Task) {
 	thread.join(w.thread)
 	thread.destroy(w.thread)
-	memory.allocator_free_slice(context.allocator, w.choices)
-	memory.allocator_free_ptr(context.allocator, w)
+	memory.free(w.choices, context.allocator)
+	memory.free(w, context.allocator)
 }
 
 // The places of the install are watched now (false: not yet, or no watcher could start; setup.stale reads again).
-watching :: proc(d: ^Dialog) -> bool { return d.watch != nil && sync.atomic_load(&d.watch.watching) }
+watching :: proc(d: ^Dialog) -> bool { return d.watch != nil && d.watch.watching.load(.Acquire) }
 
 ////////////////////////////////
 // The work, on the dialog's thread
@@ -370,7 +375,7 @@ Job :: struct {
 	removed:   bool,                // the facts say Removal_Scheduled
 	allocator: Allocator,   // the opener's: what the work gives back is freed by the dialog
 	thread:    ^thread.Thread,
-	done:      bool,                // atomic
+	done:      Atomic(bool),
 	// what it gives back
 	facts:     Facts,
 	ok:        bool,
@@ -382,14 +387,14 @@ Job :: struct {
 @(private = "file")
 job_start :: proc(d: ^Dialog, o: Setup_Options, kind: Job_Kind) {
 	if d.job != nil { return }
-	sync.atomic_store(&d.stale_flag, false)
-	j := memory.allocator_new(context.allocator, Job)
+	d.stale_flag.store(false, .Release)
+	j, _ := memory.new(Job, context.allocator)
 	j.kind, j.d, j.c, j.shortcut, j.removed, j.scope = kind, d, o, d.shortcut, d.removed, d.scope
-	j.choices = memory.allocator_make_slice(context.allocator, bool, d.choices.count)
-	copy(j.choices, collections.array_alloc_slice(&d.choices))
-	j.folder = strings.clone_or_empty(context.allocator, strings.trim_space(ui.line_edit_string(&d.folder)))
+	j.choices, _ = memory.make_slice(bool, d.choices.count, context.allocator)
+	copy(j.choices, collections.to_slice(&d.choices))
+	j.folder, _ = strings.clone(strings.trim_space(ui.line_edit_string(&d.folder)), context.allocator)
 	j.allocator = context.allocator
-	j.thread = thread.create_and_start_with_data(rawptr(j), job_run, priority = .Low)
+	j.thread = thread.create_and_start_with_data(rawptr(j), job_run)
 	if j.thread == nil {
 		// (no thread: the work is done here, at once)
 		job_run(j)
@@ -403,22 +408,27 @@ job_run :: proc(data: rawptr) {
 	j := (^Job)(data)
 	_ctx_0 := context; _ctx_0.allocator = j.allocator; context = _ctx_0
 	defer {
-		memory.allocator_free_all(context.temp_allocator)
-		sync.atomic_store(&j.done, true)
+		memory.free_all(context.temp_allocator)
+		j.done.store(true, .Release)
 		wake(j.d)
 	}
 	switch j.kind {
 	case .Read:
 	case .Install:
 		ok, text := install(j.c, j.shortcut, j.choices, j.folder, j.scope)
-		j.ok, j.text = ok, strings.clone_or_empty(context.allocator, text)
+		cloned, _ := strings.clone(text, context.allocator)
+		j.ok, j.text = ok, cloned
 	case .Uninstall:
 		j.at_restart = system_removal_at_restart(j.c)
 		ok, leftovers, why := uninstall(j.c, j.choices)
-		j.ok, j.leftovers, j.text = ok, leftovers, strings.clone_or_empty(context.allocator, why)
+		cloned, _ := strings.clone(why, context.allocator)
+		j.ok, j.leftovers, j.text = ok, leftovers, cloned
 	case .Pick_Folder:
 		res := platform.pick_folder_dialog({title = i18n.tr("Install folder"), start_dir = j.folder}, context.temp_allocator)
-		if res.status == .Chosen && len(res.paths) > 0 { j.ok, j.text = true, strings.clone_or_empty(context.allocator, res.paths[0]) }
+		if res.status == .Chosen && len(res.paths) > 0 {
+			cloned, _ := strings.clone(res.paths[0], context.allocator)
+			j.ok, j.text = true, cloned
+		}
 		return
 	}
 	j.facts = facts_clone(facts(j.c, j.choices, j.scope))
@@ -432,17 +442,17 @@ job_join :: proc(j: ^Job) {
 @(private = "file")
 job_free :: proc(j: ^Job) {
 	facts_free(&j.facts)
-	memory.allocator_free_slice(context.allocator, j.choices); memory.allocator_free_string(context.allocator, j.folder); memory.allocator_free_string(context.allocator, j.text)
-	for l in collections.array_alloc_slice(&j.leftovers) { memory.allocator_free_string(context.allocator, l) }
-	collections.array_alloc_destroy(&j.leftovers)
-	memory.allocator_free_ptr(context.allocator, j)
+	memory.free(j.choices, context.allocator); memory.free(j.folder, context.allocator); memory.free(j.text, context.allocator)
+	for l in collections.to_slice(&j.leftovers) { memory.free(l, context.allocator) }
+	collections.destroy(&j.leftovers)
+	memory.free(j, context.allocator)
 }
 
 // The work that ended: its facts, its words and its event.
 @(private = "file")
 job_collect :: proc(d: ^Dialog, o: Setup_Options) -> (ev: Event) {
 	j := d.job
-	if j == nil || !sync.atomic_load(&j.done) { return }
+	if j == nil || !j.done.load(.Acquire) { return }
 	job_join(j)
 	d.job = nil
 	defer job_free(j)
@@ -459,18 +469,18 @@ job_collect :: proc(d: ^Dialog, o: Setup_Options) -> (ev: Event) {
 				say(d, true, i18n.tr("Done: everything is in place."))
 			} else {
 				say(d, true, words_installed())
-				memory.allocator_free_string(context.allocator, d.installed)
-				d.installed = strings.clone_or_empty(context.allocator, j.text)
+				memory.free(d.installed, context.allocator)
+				d.installed, _ = strings.clone(j.text, context.allocator)
 			}
 		} else {
 			say(d, false, j.text)
 		}
 	case .Uninstall:
-		for l in collections.array_alloc_slice(&j.leftovers) { collections.array_alloc_append(&d.leftovers, l) }
-		collections.array_alloc_destroy(&j.leftovers)
-		j.leftovers = nil
+		for l in collections.to_slice(&j.leftovers) { _ = collections.append(&d.leftovers, l) }
+		collections.destroy(&j.leftovers)
+		j.leftovers = {}
 		if j.ok {
-			memory.allocator_free_string(context.allocator, d.installed)
+			memory.free(d.installed, context.allocator)
 			d.installed = ""
 			d.at_restart = j.at_restart
 			d.removed = d.leftovers.count > 0 || d.at_restart
@@ -491,7 +501,7 @@ job_collect :: proc(d: ^Dialog, o: Setup_Options) -> (ev: Event) {
 		d.known = true
 		d.shortcut = d.facts.desk_lnk
 		d.scope = d.facts.scope
-		choices_from_facts(d.facts, o, collections.array_alloc_slice(&d.choices))   // (a box of a part shows what the system has, not a default)
+		choices_from_facts(d.facts, o, collections.to_slice(&d.choices))   // (a box of a part shows what the system has, not a default)
 		if ui.line_edit_string(&d.folder) == "" { ui.line_edit_set(&d.folder, d.facts.dir) }
 	}
 	return
@@ -511,9 +521,9 @@ state_words :: proc(f: Facts, o: Setup_Options) -> (words, tone: string) {
 		}
 		return words_pieces_missing(), "bad"
 	case .Other_Copy:
-		if is_upgrade(f, o.version) { return fmt.printf_alloc(context.temp_allocator, i18n.tr("An older copy is installed (%s): upgrade it to %s?"), fmt.value(f.version), fmt.value(o.version)), "accent" }
-		if is_downgrade(f, o.version) { return fmt.printf_alloc(context.temp_allocator, i18n.tr("A newer copy is installed (%s): this one (%s) is older."), fmt.value(f.version), fmt.value(o.version)), "warn" }
-		return fmt.printf_alloc(context.temp_allocator, i18n.tr("A copy is installed (%s): this one runs on its own."), fmt.value(f.version != "" ? f.version : "?")), "warn"
+		if is_upgrade(f, o.version) { return fmt.temp(i18n.tr("An older copy is installed ({}): upgrade it to {}?"), f.version, o.version), "accent" }
+		if is_downgrade(f, o.version) { return fmt.temp(i18n.tr("A newer copy is installed ({}): this one ({}) is older."), f.version, o.version), "warn" }
+		return fmt.temp(i18n.tr("A copy is installed ({}): this one runs on its own."), f.version != "" ? f.version : "?"), "warn"
 	case .Removal_Scheduled:
 		if f.at_restart { return i18n.tr("Uninstalled: the program is deleted at the next restart."), "warn" }
 		return i18n.tr("Uninstalled: the program is deleted when this window closes."), "warn"
@@ -543,8 +553,8 @@ view_backdrop :: proc(v: ^ui.View, data: rawptr) {
 view_build :: proc(v: ^ui.View, d: ^Dialog) {
 	o := d.options
 	em := ui.font_size()
-	if s := ui.current_state(); s != nil { sync.atomic_store(&d.state, s) }
-	ui.view_title(v, fmt.printf_alloc(context.temp_allocator, i18n.tr("%s Setup"), fmt.value(o.identity.name)))
+	if s := ui.current_state(); s != nil { d.state.store(s, .Release) }
+	ui.view_title(v, fmt.temp(i18n.tr("{} Setup"), o.identity.name))
 	is_busy := busy(d)
 	f := &d.facts
 	d.at = {}   // (the details and the footer mark where their buttons are, for a program's automation)
@@ -583,7 +593,7 @@ view_build :: proc(v: ^ui.View, d: ^Dialog) {
 // Escape or a press outside: Dismissed, unless there is nothing to ask), reads the install again when it changed, stops
 // watching once closed.
 update :: proc(d: ^Dialog, o: Setup_Options) -> (ev: Event) {
-	if s := ui.current_state(); s != nil { sync.atomic_store(&d.state, s) }
+	if s := ui.current_state(); s != nil { d.state.store(s, .Release) }
 	ev = job_collect(d, o)
 	if d.views != nil && !d.in_page {
 		if code, ended := ui.view_ended(d.views, VIEW); ended && code == ui.VIEW_CANCELLED && d.open {
@@ -603,7 +613,7 @@ update :: proc(d: ^Dialog, o: Setup_Options) -> (ev: Event) {
 		watch_end(d)
 		return
 	}
-	if d.job == nil && sync.atomic_load(&d.stale_flag) { job_start(d, o, .Read) }
+	if d.job == nil && d.stale_flag.load(.Acquire) { job_start(d, o, .Read) }
 	return
 }
 
@@ -622,8 +632,8 @@ install_label :: proc(d: ^Dialog, o: Setup_Options) -> string {
 	#partial switch f.state {
 	case .Other_Copy:
 		switch {
-		case is_upgrade(f^, o.version):   return fmt.printf_alloc(context.temp_allocator, i18n.tr("Upgrade to %s"), fmt.value(o.version))
-		case is_downgrade(f^, o.version): return fmt.printf_alloc(context.temp_allocator, i18n.tr("Go back to %s"), fmt.value(o.version))
+		case is_upgrade(f^, o.version):   return fmt.temp(i18n.tr("Upgrade to {}"), o.version)
+		case is_downgrade(f^, o.version): return fmt.temp(i18n.tr("Go back to {}"), o.version)
 		}
 		return i18n.tr("Replace the installed copy")
 	case .Repair:    return i18n.tr("Repair")
@@ -704,7 +714,7 @@ panel :: proc(o: Setup_Options, em: f32, id: string, axis: ui.Axis = ui.Axis.Y) 
 @(private = "file")
 __panel_impl :: proc(o: Setup_Options, em: f32, id: string, axis: ui.Axis = ui.Axis.Y) -> bool {
 	ui.next({width = ui.fill(), height = ui.children_sum(), axis = .X})
-	ui.push_parent(ui.build_box({}, fmt.printf_alloc(context.temp_allocator, "%s_line", fmt.value(id))))
+	ui.push_parent(ui.build_box({}, fmt.temp("{}_line", id)))
 	ui.space(ui.PAGE_MARGIN)
 	ui.next({width = ui.fill(), height = ui.children_sum(), axis = axis, cross = .Center, radius = rad(o, em, 0.4)})
 	box: ^ui.Box
@@ -724,15 +734,15 @@ panel_end :: proc() {
 headline :: proc(f: Facts, o: Setup_Options) -> (title, badge: string) {
 	name := o.identity.name
 	switch f.state {
-	case .Not_Installed:     return fmt.printf_alloc(context.temp_allocator, i18n.tr("Install %s"), fmt.value(name)), i18n.tr("Not installed")
-	case .This_Copy:         return fmt.printf_alloc(context.temp_allocator, i18n.tr("%s is installed"), fmt.value(name)), i18n.tr("Installed")
-	case .Repair:            return fmt.printf_alloc(context.temp_allocator, i18n.tr("Repair %s"), fmt.value(name)), i18n.tr("To repair")
+	case .Not_Installed:     return fmt.temp(i18n.tr("Install {}"), name), i18n.tr("Not installed")
+	case .This_Copy:         return fmt.temp(i18n.tr("{} is installed"), name), i18n.tr("Installed")
+	case .Repair:            return fmt.temp(i18n.tr("Repair {}"), name), i18n.tr("To repair")
 	case .Other_Copy:
-		if is_upgrade(f, o.version) { return fmt.printf_alloc(context.temp_allocator, i18n.tr("Upgrade %s"), fmt.value(name)), i18n.tr("Older installed") }
-		if is_downgrade(f, o.version) { return fmt.printf_alloc(context.temp_allocator, i18n.tr("Replace %s"), fmt.value(name)), i18n.tr("Newer installed") }
-		return fmt.printf_alloc(context.temp_allocator, i18n.tr("Replace %s"), fmt.value(name)), i18n.tr("Other copy")
-	case .Removal_Scheduled: return fmt.printf_alloc(context.temp_allocator, i18n.tr("%s is uninstalled"), fmt.value(name)), i18n.tr("Removed")
-	case .Nix_Package:       return fmt.printf_alloc(context.temp_allocator, i18n.tr("%s from Nix"), fmt.value(name)), i18n.tr("Nix package")
+		if is_upgrade(f, o.version) { return fmt.temp(i18n.tr("Upgrade {}"), name), i18n.tr("Older installed") }
+		if is_downgrade(f, o.version) { return fmt.temp(i18n.tr("Replace {}"), name), i18n.tr("Newer installed") }
+		return fmt.temp(i18n.tr("Replace {}"), name), i18n.tr("Other copy")
+	case .Removal_Scheduled: return fmt.temp(i18n.tr("{} is uninstalled"), name), i18n.tr("Removed")
+	case .Nix_Package:       return fmt.temp(i18n.tr("{} from Nix"), name), i18n.tr("Nix package")
 	}
 	return name, ""
 }
@@ -767,18 +777,18 @@ hero :: proc(d: ^Dialog, o: Setup_Options, em: f32, logo: Maybe(Logo)) {
 			initial := o.identity.name != "" ? o.identity.name[:1] : "?"
 			ui.next({width = ui.px(side), height = ui.px(side), radius = rad(o, em, 0.9), bg = ui.color("accent"),
 				fg = ui.color("accent text"), font_size = math.round(side * 0.5), text_align = .Center, text_pad = 0})
-			ui.build_box({.Draw_Background, .Draw_Text, .No_Text_Trunc}, fmt.printf_alloc(context.temp_allocator, "%s###setup_initial", fmt.value(initial)))
+			ui.build_box({.Draw_Background, .Draw_Text, .No_Text_Trunc}, fmt.temp("{}###setup_initial", initial))
 		}
 		ui.space(ui.SPACE_6)
 		ui.next({width = ui.fill(), height = ui.children_sum(), axis = .Y})
 		if ui.column(id = "###setup_words") {
 			ui.next({width = ui.fill(), height = ui.px(math.round(em * 2.1)), font_size = math.round(em * HERO_TITLE_EM), text_pad = 0})
-			ui.label(fmt.printf_alloc(context.temp_allocator, "%s###setup_name", fmt.value(o.identity.name)))
+			ui.label(fmt.temp("{}###setup_name", o.identity.name))
 			if o.identity.description != "" {
 				if ui.tags("weak") {
 					ui.next({width = ui.fill(), text_pad = 0})
 					// (the program's words: its catalogue translates them, as its boxes' labels)
-					ui.paragraph(fmt.printf_alloc(context.temp_allocator, "%s###setup_description", fmt.value(i18n.tr(o.identity.description))))
+					ui.paragraph(fmt.temp("{}###setup_description", i18n.tr(o.identity.description)))
 				}
 			}
 			ui.space(ui.LINE_GAP)
@@ -795,10 +805,10 @@ hero :: proc(d: ^Dialog, o: Setup_Options, em: f32, logo: Maybe(Logo)) {
 				if ui.tags("weak") {
 					installed := ""
 					if d.known && f.state != .Not_Installed && f.state != .Nix_Package && f.version != "" && f.version != o.version {
-						installed = fmt.printf_alloc(context.temp_allocator, i18n.tr("  ·  v%s installed"), fmt.value(f.version))
+						installed = fmt.temp(i18n.tr("  ·  v{} installed"), f.version)
 					}
 					ui.next({width = ui.fill(), height = ui.px(math.round(em * 1.5)), text_pad = 0, font = ui.mono_font(), font_size = math.round(em * 0.86)})
-					ui.label(fmt.printf_alloc(context.temp_allocator, "v%s%s###setup_version", fmt.value(o.version), fmt.value(installed)))
+					ui.label(fmt.temp("v{}{}###setup_version", o.version, installed))
 				}
 			}
 			// (what the state means, under the pill that names it: weak, the pill carries the tone)
@@ -808,7 +818,7 @@ hero :: proc(d: ^Dialog, o: Setup_Options, em: f32, logo: Maybe(Logo)) {
 				ui.space(ui.LINE_GAP)
 				if ui.tags("weak") {
 					ui.next({width = ui.fill(), text_pad = 0, font_size = math.round(em * 0.92)})
-					ui.paragraph(fmt.printf_alloc(context.temp_allocator, "%s###setup_state", fmt.value(words)))
+					ui.paragraph(fmt.temp("{}###setup_state", words))
 				}
 			}
 		}
@@ -846,7 +856,7 @@ nix_panel :: proc(d: ^Dialog, o: Setup_Options, em: f32) {
 		if doc, has := &d.nix_logo.?; has { mark.custom, mark.custom_user = nix_logo_draw, doc }
 		ui.space(ui.GROUP_GAP)
 		ui.next({width = ui.text_size(), height = ui.px(math.round(em * 2)), font_size = math.round(em * 1.4), text_pad = 0})
-		ui.label(fmt.printf_alloc(context.temp_allocator, "%s###setup_nix_title", fmt.value(i18n.tr("Managed by Nix"))))
+		ui.label(fmt.temp("{}###setup_nix_title", i18n.tr("Managed by Nix")))
 		ui.space(ui.LINE_GAP)
 		line_next()
 		if ui.row(id = "###setup_nix_words_row") {
@@ -854,8 +864,8 @@ nix_panel :: proc(d: ^Dialog, o: Setup_Options, em: f32) {
 			ui.space(ui.SPACE_6)
 			if ui.tags("weak") {
 				ui.next({width = ui.fill(), text_pad = 0, text_align = .Center})
-				words := fmt.printf_alloc(context.temp_allocator, i18n.tr("Nix installs and updates %s."), fmt.value(o.identity.name))
-				ui.paragraph(fmt.printf_alloc(context.temp_allocator, "%s###setup_nix_words", fmt.value(words)))
+				words := fmt.temp(i18n.tr("Nix installs and updates {}."), o.identity.name)
+				ui.paragraph(fmt.temp("{}###setup_nix_words", words))
 			}
 			ui.space(ui.SPACE_6)
 			ui.space(ui.SPACE_6)
@@ -864,7 +874,7 @@ nix_panel :: proc(d: ^Dialog, o: Setup_Options, em: f32) {
 			ui.space(ui.LINE_GAP)
 			if ui.tags("weak") {
 				ui.next({width = ui.text_size(), height = ui.px(math.round(em * 1.4)), text_pad = 0, font = ui.mono_font(), font_size = math.round(em * 0.8)})
-				ui.label(fmt.printf_alloc(context.temp_allocator, "%s###setup_nix_path", fmt.value(d.facts.running)))
+				ui.label(fmt.temp("{}###setup_nix_path", d.facts.running))
 			}
 		}
 		ui.spacer(ui.fill())
@@ -928,7 +938,7 @@ by_line :: proc(o: Setup_Options, mark: Maybe(Logo), em: f32, id: string) {
 	if ui.row(id = id) {
 		if ui.tags("weak") {
 			ui.next({width = ui.text_size(), height = ui.px(line), font_size = size, text_pad = 0})
-			ui.label(fmt.printf_alloc(context.temp_allocator, "%s###setup_by_word", fmt.value(i18n.tr("By"))))
+			ui.label(fmt.temp("{}###setup_by_word", i18n.tr("By")))
 		}
 		ui.space(ui.ICON_GAP)
 		if l, has := mark.?; has {
@@ -943,7 +953,7 @@ by_line :: proc(o: Setup_Options, mark: Maybe(Logo), em: f32, id: string) {
 		if o.vendor_url == "" {
 			if ui.tags("weak") {
 				ui.next({width = ui.text_size(), height = ui.px(line), font_size = size, text_pad = 0})
-				ui.label(fmt.printf_alloc(context.temp_allocator, "%s###setup_by_name", fmt.value(o.identity.vendor)))
+				ui.label(fmt.temp("{}###setup_by_name", o.identity.vendor))
 			}
 		} else {
 			ui.next({font_size = size})
@@ -984,7 +994,7 @@ location :: proc(d: ^Dialog, o: Setup_Options, em: f32, busy: bool) {
 				ui.space(ui.PAGE_MARGIN)
 				if ui.tags("bad") {
 					ui.next({width = ui.fill(), text_pad = 0, font_size = math.round(em * 0.86)})
-					ui.paragraph(fmt.printf_alloc(context.temp_allocator, "%s###setup_folder_why", fmt.value(why)))
+					ui.paragraph(fmt.temp("{}###setup_folder_why", why))
 				}
 				ui.space(ui.PAGE_MARGIN)
 			}
@@ -1036,14 +1046,14 @@ scope_choices :: proc(d: ^Dialog, o: Setup_Options, em: f32, busy: bool) {
 		// (the move: an install of the other scope is there, and goes once this one is in place)
 		if f.exe_there && f.manifest && scope == d.scope && d.scope != f.scope {
 			move := d.scope == .System ? i18n.tr("The copy installed for you goes once this one is in place.") : i18n.tr("The copy for everyone goes once yours is in place: an administrator allows it.")
-			words = fmt.printf_alloc(context.temp_allocator, "%s %s", fmt.value(words), fmt.value(move))
+			words = fmt.temp("{} {}", words, move)
 		}
 		line_next()
-		if ui.row(id = fmt.printf_alloc(context.temp_allocator, "%s_words_row", fmt.value(id))) {
+		if ui.row(id = fmt.temp("{}_words_row", id)) {
 			ui.spacer(ui.px(indent))
 			if ui.tags("weak") {
 				ui.next({width = ui.fill(), text_pad = 0, font_size = math.round(em * 0.86)})
-				ui.paragraph(fmt.printf_alloc(context.temp_allocator, "%s%s_words", fmt.value(words), fmt.value(id)))
+				ui.paragraph(fmt.temp("{}{}_words", words, id))
 			}
 		}
 	}
@@ -1053,7 +1063,7 @@ scope_choices :: proc(d: ^Dialog, o: Setup_Options, em: f32, busy: bool) {
 scope_set :: proc(d: ^Dialog, o: Setup_Options, scope: desktop.Scope) {
 	if d.scope == scope { return }
 	d.scope = scope
-	if d.job == nil { job_start(d, o, .Read) } else { sync.atomic_store(&d.stale_flag, true) }
+	if d.job == nil { job_start(d, o, .Read) } else { d.stale_flag.store(true, .Release) }
 }
 
 // The glyph of the install button: a wrench to repair, a shield where an administrator is asked, else a download.
@@ -1075,7 +1085,7 @@ section_head :: proc(em: f32, id, title: string) {
 		ui.space(ui.PAGE_MARGIN)
 		if ui.tags("weak") {
 			ui.next({width = ui.fill(), height = ui.px(math.round(em * 1.4)), text_pad = 0, font_size = math.round(em * 0.86)})
-			ui.label(fmt.printf_alloc(context.temp_allocator, "%s###t", fmt.value(title)))
+			ui.label(fmt.temp("{}###t", title))
 		}
 		ui.space(ui.PAGE_MARGIN)
 	}
@@ -1094,18 +1104,18 @@ options_card :: proc(d: ^Dialog, o: Setup_Options, em: f32) {
 		if ui.list_card("###setup_options_card") {
 			for k in 0 ..< n {
 				note := k > 0 ? choice_note(o.choices[k - 1], d.scope) : ""
-				if ui.card_row(fmt.printf_alloc(context.temp_allocator, "###setup_tile_%d", fmt.value(k)), note != "" ? .Y : .X) {
+				if ui.card_row(fmt.temp("###setup_tile_{}", k), note != "" ? .Y : .X) {
 					ui.next({width = ui.fill()})
 					if k == 0 {
 						ui.toggle("###setup_shortcut", i18n.tr("Shortcut on the Desktop"), &d.shortcut, wrap = true)
 					} else if note != "" {
 						// (off, and no click: this scope has not the part)
 						off := false
-						if ui.disabled() { ui.toggle(fmt.printf_alloc(context.temp_allocator, "###setup_choice_%d", fmt.value(k - 1)), i18n.tr(o.choices[k - 1].label), &off, wrap = true) }
+						if ui.disabled() { ui.toggle(fmt.temp("###setup_choice_{}", k - 1), i18n.tr(o.choices[k - 1].label), &off, wrap = true) }
 					} else {
-						ui.toggle(fmt.printf_alloc(context.temp_allocator, "###setup_choice_%d", fmt.value(k - 1)), i18n.tr(o.choices[k - 1].label), &d.choices.data[k - 1], wrap = true)
+						ui.toggle(fmt.temp("###setup_choice_{}", k - 1), i18n.tr(o.choices[k - 1].label), &d.choices.data[k - 1], wrap = true)
 					}
-					if note != "" { choice_note_line(fmt.printf_alloc(context.temp_allocator, "###setup_choice_note_%d", fmt.value(k - 1)), note, em) }
+					if note != "" { choice_note_line(fmt.temp("###setup_choice_note_{}", k - 1), note, em) }
 				}
 			}
 		}
@@ -1132,7 +1142,7 @@ choice_possible :: proc(x: Choice, scope: desktop.Scope) -> bool {
 choice_note_line :: proc(id, note: string, em: f32) {
 	if ui.tags("weak") {
 		ui.next({width = ui.fill(), text_pad = 0, font_size = math.round(em * 0.86)})
-		ui.paragraph(fmt.printf_alloc(context.temp_allocator, "%s%s", fmt.value(note), fmt.value(id)))
+		ui.paragraph(fmt.temp("{}{}", note, id))
 	}
 }
 
@@ -1176,7 +1186,7 @@ details :: proc(d: ^Dialog, o: Setup_Options, em: f32, busy: bool) {
 				ui.space(ui.INNER_PAD)
 				if ui.tags("weak") {
 					ui.next({width = ui.fill(), font_size = math.round(em * 0.86), text_pad = 0})
-					ui.paragraph(fmt.printf_alloc(context.temp_allocator, "%s###setup_nixos", fmt.value(i18n.tr("On NixOS, a Nix package is the better install: Nix updates it. An install here makes this copy run by itself (nix-build makes the libraries it needs)."))))
+					ui.paragraph(fmt.temp("{}###setup_nixos", i18n.tr("On NixOS, a Nix package is the better install: Nix updates it. An install here makes this copy run by itself (nix-build makes the libraries it needs).")))
 				}
 				ui.space(ui.INNER_PAD)
 			}
@@ -1188,7 +1198,7 @@ details :: proc(d: ^Dialog, o: Setup_Options, em: f32, busy: bool) {
 				ui.space(ui.INNER_PAD)
 				if ui.tags(busy ? "weak" : d.note_good ? "good" : "bad") {
 					ui.next({width = ui.fill(), text_pad = 0})
-					ui.paragraph(fmt.printf_alloc(context.temp_allocator, "%s###setup_note", fmt.value(busy ? i18n.tr("Working…") : d.note)))
+					ui.paragraph(fmt.temp("{}###setup_note", busy ? i18n.tr("Working…") : d.note))
 				}
 				ui.space(ui.INNER_PAD)
 			}
@@ -1233,22 +1243,22 @@ where_row :: proc(d: ^Dialog, id, key, value: string, path: bool, key_w: f32, em
 		if key != "" {
 			if ui.tags("weak") {
 				ui.next({width = ui.px(key_w), height = ui.pct(1), text_pad = 0})
-				ui.label(fmt.printf_alloc(context.temp_allocator, "%s###k", fmt.value(key)))
+				ui.label(fmt.temp("{}###k", key))
 			}
 		}
 		mono := ui.Style_Mod{width = ui.fill(), height = ui.pct(1), text_pad = 0, font = ui.mono_font(), font_size = math.round(em * 0.86)}
 		if !path || value == "" {
 			ui.next(mono)
-			ui.label(fmt.printf_alloc(context.temp_allocator, "%s###v", fmt.value(value)))
+			ui.label(fmt.temp("{}###v", value))
 		} else {
 			ui.next(mono)
-			ui.a11y({role = .Button, name = fmt.printf_alloc(context.temp_allocator, i18n.tr("Copy %s"), fmt.value(value))})
-			text := ui.build_box({.Clickable, .Draw_Text}, fmt.printf_alloc(context.temp_allocator, "%s###v", fmt.value(value)))
+			ui.a11y({role = .Button, name = fmt.temp(i18n.tr("Copy {}"), value)})
+			text := ui.build_box({.Clickable, .Draw_Text}, fmt.temp("{}###v", value))
 			sig := ui.signal(text)
 			ui.space(ui.CONTROL_GAP)
 			side := math.round(em * 1.3)
 			ui.next({width = ui.px(side), height = ui.px(side), cursor = .Hand})
-			ui.a11y({role = .Button, name = fmt.printf_alloc(context.temp_allocator, i18n.tr("Copy %s"), fmt.value(value))})
+			ui.a11y({role = .Button, name = fmt.temp(i18n.tr("Copy {}"), value)})
 			button := ui.build_box({.Clickable, .Focusable, .Draw_Hot_Effects}, "###copy")
 			bsig := ui.signal(button)
 			copied := d.copied == id
@@ -1257,16 +1267,16 @@ where_row :: proc(d: ^Dialog, id, key, value: string, path: bool, key_w: f32, em
 			button.custom, button.custom_user = copy_draw, glyph
 			if sig.clicked || bsig.clicked {
 				ui.window_clipboard_set(value)
-				memory.allocator_free_string(context.allocator, d.copied)
-				d.copied = strings.clone_or_empty(context.allocator, id)
+				memory.free(d.copied, context.allocator)
+				d.copied, _ = strings.clone(id, context.allocator)
 			} else if copied && !sig.hovering && !bsig.hovering {
-				memory.allocator_free_string(context.allocator, d.copied)
+				memory.free(d.copied, context.allocator)
 				d.copied = ""   // (the check goes when the pointer leaves)
 			}
 			if ui.hovered_for(sig) || ui.hovered_for(bsig) {
 				if ui.tooltip() {
 					ui.next({width = ui.text_size(em * 0.6), height = ui.px(em * 1.8), font = ui.mono_font(), font_size = math.round(em * 0.86)})
-					ui.label(fmt.printf_alloc(context.temp_allocator, "%s###tip", fmt.value(copied ? i18n.tr("Copied") : value)))
+					ui.label(fmt.temp("{}###tip", copied ? i18n.tr("Copied") : value))
 				}
 			}
 		}

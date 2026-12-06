@@ -41,7 +41,7 @@ PROFILES := [3][2]i32{
 device_open :: proc() -> (d: Device, ok: bool) {
 	if !va_load() { return }
 	for i in 0 ..< RENDER_NODES {
-		fd := posix.open(strings.clone_to_cstring(context.temp_allocator, fmt.printf_alloc(context.temp_allocator, "/dev/dri/renderD%d", fmt.value(128 + i))), {.RDWR, .CLOEXEC})
+		fd := posix.open((strings.clone_to_cstring(fmt.temp("/dev/dri/renderD{}", 128 + i), context.temp_allocator) or_else nil), {.RDWR, .CLOEXEC})
 		if fd < 0 { continue }
 		dpy := va.get_display_drm(i32(fd))
 		if dpy == nil { posix.close(fd); continue }
@@ -68,10 +68,10 @@ device_close :: proc(d: ^Device) {
 // The best H.264 profile the driver encodes, and its entry point (the full one, else the low-power one).
 @(private = "file")
 find_encoder :: proc(dpy: VA_Display) -> (profile, entrypoint: i32, ok: bool) {
-	profiles := mem.allocator_make_slice(context.temp_allocator, i32, int(max(va.max_num_profiles(dpy), 1)))
+	profiles := (mem.make_slice(i32, int(max(va.max_num_profiles(dpy), 1)), context.temp_allocator) or_else nil)
 	profile_count: i32
 	if va.query_config_profiles(dpy, raw_data(profiles), &profile_count) != VA_STATUS_SUCCESS { return }
-	entrypoints := mem.allocator_make_slice(context.temp_allocator, i32, int(max(va.max_num_entrypoints(dpy), 1)))
+	entrypoints := (mem.make_slice(i32, int(max(va.max_num_entrypoints(dpy), 1)), context.temp_allocator) or_else nil)
 	for wanted in PROFILES {
 		listed := false
 		for p in profiles[:profile_count] { if p == wanted[0] { listed = true } }
@@ -141,14 +141,14 @@ Vaapi_Encoder :: struct {
 vaapi_open :: proc(e: ^Encoder) -> (^Vaapi_Encoder, bool) {
 	device, found := device_open()
 	if !found { return nil, false }
-	v := mem.allocator_new(e.allocator, Vaapi_Encoder)
+	v := (mem.new(Vaapi_Encoder, e.allocator) or_else nil)
 	v.device = device
 	v.config, v.ctx, v.input, v.coded = VA_INVALID_ID, VA_INVALID_ID, VA_INVALID_ID, VA_INVALID_ID
 	v.recon = {VA_INVALID_ID, VA_INVALID_ID}
 	v.nv12_image.image_id = VA_INVALID_ID
 	v.vpp_config, v.vpp_ctx, v.rgb_surface = VA_INVALID_ID, VA_INVALID_ID, VA_INVALID_ID
-	v.headers = collections.array_alloc_make(e.allocator, u8, 0)
-	v.access = collections.array_alloc_make(e.allocator, u8, 0)
+	v.headers = collections.array_make(u8, 0, e.allocator)
+	v.access = collections.array_make(u8, 0, e.allocator)
 	v.bits = bit_writer_make(e.allocator)
 	if !vaapi_setup(e, v) {
 		vaapi_close(e, v)
@@ -250,10 +250,10 @@ vaapi_close :: proc(e: ^Encoder, v: ^Vaapi_Encoder) {
 	}
 	if v.config != VA_INVALID_ID { va.destroy_config(dpy, v.config) }
 	device_close(&v.device)
-	collections.array_alloc_destroy(&v.headers)
-	collections.array_alloc_destroy(&v.access)
+	collections.destroy(&v.headers)
+	collections.destroy(&v.access)
 	bit_writer_destroy(&v.bits)
-	mem.allocator_free_ptr(e.allocator, v)
+	mem.free(v, e.allocator)
 }
 
 ////////////////////////////////
@@ -282,7 +282,7 @@ misc_add :: proc(v: ^Vaapi_Encoder, list: ^Buffer_List, misc_type: u32, payload:
 	bytes: [128]u32   // (u32s: the type and the parameters are read as such)
 	assert(4 + size <= size_of(bytes))
 	bytes[0] = misc_type
-	mem.copy_mem(&bytes[1], payload, size)
+	mem.bytes_copy(([^]u8)(&bytes[1])[:size], ([^]u8)(payload)[:size])
 	return buffer_add(v, list, VA_ENC_MISC_PARAMETER_BUFFER, &bytes[0], 4 + size)
 }
 
@@ -425,16 +425,16 @@ vaapi_encode :: proc(e: ^Encoder, v: ^Vaapi_Encoder, frame: Frame, timestamp: ti
 	if va.end_picture(dpy, v.ctx) != VA_STATUS_SUCCESS { return .Failed }
 	if va.sync_surface(dpy, v.input) != VA_STATUS_SUCCESS { return .Failed }
 
-	collections.array_alloc_clear(&v.access)
+	collections.clear(&v.access)
 	segments: rawptr
 	if va.map_buffer(dpy, v.coded, &segments) != VA_STATUS_SUCCESS { return .Failed }
 	for seg := (^VA_Coded_Buffer_Segment)(segments); seg != nil; seg = seg.next {
-		collections.array_alloc_append_slice(&v.access, seg.buf[:seg.size])
+		collections.append_slice(&v.access, seg.buf[:seg.size])
 	}
 	va.unmap_buffer(dpy, v.coded)
 	// (a driver that takes no packed headers may write no SPS either: a keyframe must carry them)
-	if idr && !has_nal_type(collections.array_alloc_slice(&v.access), NAL_SPS) { (proc(_arr: ^collections.Array(u8), _idx: int, _src: []u8) { for _item, _k in _src { collections.array_alloc_inject_at(_arr, _idx + _k, _item) } })(&v.access, 0, collections.array_alloc_slice(&v.headers)) }
-	packet_add(e, collections.array_alloc_slice(&v.access), timestamp)
+	if idr && !has_nal_type(collections.to_slice(&v.access), NAL_SPS) { (proc(_arr: ^collections.Array(u8), _idx: int, _src: []u8) { for _item, _k in _src { collections.insert(_arr, _idx + _k, _item) } })(&v.access, 0, collections.to_slice(&v.headers)) }
+	packet_add(e, collections.to_slice(&v.access), timestamp)
 
 	v.frame_in_gop += 1
 	v.current = 1 - v.current
@@ -496,7 +496,7 @@ cpu_upload :: proc(e: ^Encoder, v: ^Vaapi_Encoder, frame: Frame) -> bool {
 // The driver's own description of an image format (vaCreateImage wants it as the driver lists it).
 @(private = "file")
 image_format_of :: proc(dpy: VA_Display, fourcc: u32) -> (VA_Image_Format, bool) {
-	formats := mem.allocator_make_slice(context.temp_allocator, VA_Image_Format, int(max(va.max_num_image_formats(dpy), 1)))
+	formats := (mem.make_slice(VA_Image_Format, int(max(va.max_num_image_formats(dpy), 1)), context.temp_allocator) or_else nil)
 	count: i32
 	if va.query_image_formats(dpy, raw_data(formats), &count) != VA_STATUS_SUCCESS { return {}, false }
 	for f in formats[:count] { if f.fourcc == fourcc { return f, true } }

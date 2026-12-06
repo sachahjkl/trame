@@ -42,14 +42,14 @@ Sys :: struct {
 // nothing is left open on an error. A blocking call.
 start :: proc(o: Start_Options, loc := #caller_location) -> (p: ^Pty, err: Error) {
 	base.blocking("pty.start", loc)
-	if len(o.command) == 0 { return nil, os.General_Error.Invalid_Command }
+	if len(o.command) == 0 { return nil, .Invalid_Command }
 	// (no security attributes: neither pipe is inheritable, no other child takes an end)
 	in_r, in_w, out_r, out_w: win.HANDLE
-	if !win.CreatePipe(&in_r, &in_w, nil, 0) { return nil, os.Platform_Error(win.GetLastError()) }
+	if !win.CreatePipe(&in_r, &in_w, nil, 0) { return nil, win_error(win.GetLastError()) }
 	if !win.CreatePipe(&out_r, &out_w, nil, 0) {
 		e := win.GetLastError()
 		win.CloseHandle(in_r); win.CloseHandle(in_w)
-		return nil, os.Platform_Error(e)
+		return nil, win_error(e)
 	}
 	// (the console's host holds its own copies of in_r and out_w from here)
 	console: HPCON
@@ -57,7 +57,7 @@ start :: proc(o: Start_Options, loc := #caller_location) -> (p: ^Pty, err: Error
 	win.CloseHandle(in_r); win.CloseHandle(out_w)
 	if hr < 0 {
 		win.CloseHandle(in_w); win.CloseHandle(out_r)
-		return nil, os.Platform_Error(u32(hr))
+		return nil, .IO_Error
 	}
 	tree, terr := process.tree_start_terminal({command = o.command, working_dir = o.dir, env = o.env}, uintptr(console), loc)
 	if terr != .None {
@@ -65,7 +65,7 @@ start :: proc(o: Start_Options, loc := #caller_location) -> (p: ^Pty, err: Error
 		win.CloseHandle(in_w); win.CloseHandle(out_r)
 		return nil, terr
 	}
-	p = memory.allocator_new(context.allocator, Pty)
+	p, _ = memory.new(Pty, context.allocator)
 	p^ = {tree = tree, sys = {console = console, input = in_w, output = out_r}}
 	if !RegisterWaitForSingleObject(&p.sys.watch, win.HANDLE(uintptr(tree.process.handle)), child_ended, p, win.INFINITE, WT_EXECUTEONLYONCE) {
 		p.sys.watch = nil
@@ -87,7 +87,7 @@ read :: proc(p: ^Pty, buf: []u8, loc := #caller_location) -> (n: int, err: Error
 		}
 		e := win.GetLastError()
 		if e == win.ERROR_BROKEN_PIPE { return 0, .None }
-		return 0, os.Platform_Error(e)
+		return 0, win_error(e)
 	}
 }
 
@@ -99,8 +99,8 @@ write :: proc(p: ^Pty, data: []u8, loc := #caller_location) -> (n: int, err: Err
 		put: win.DWORD
 		if !win.WriteFile(p.sys.input, raw_data(data[n:]), win.DWORD(min(len(data) - n, int(max(i32)))), &put, nil) {
 			e := win.GetLastError()
-			if e == win.ERROR_BROKEN_PIPE || e == win.ERROR_NO_DATA { return n, os.General_Error.Broken_Pipe }
-			return n, os.Platform_Error(e)
+			if e == win.ERROR_BROKEN_PIPE || e == win.ERROR_NO_DATA { return n, .Broken_Pipe }
+			return n, win_error(e)
 		}
 		n += int(put)
 	}
@@ -112,8 +112,8 @@ resize :: proc(p: ^Pty, cols, rows: int, loc := #caller_location) -> Error {
 	base.blocking("pty.resize", loc)
 	sync.mutex_lock(&p.kill_lock)
 	defer sync.mutex_unlock(&p.kill_lock)
-	if p.sys.console == nil { return os.General_Error.Broken_Pipe }
-	if hr := ResizePseudoConsole(p.sys.console, coord(cols, rows)); hr < 0 { return os.Platform_Error(u32(hr)) }
+	if p.sys.console == nil { return .Broken_Pipe }
+	if hr := ResizePseudoConsole(p.sys.console, coord(cols, rows)); hr < 0 { return .IO_Error }
 	return .None
 }
 
@@ -157,4 +157,18 @@ child_ended :: proc "system" (ctx: rawptr, timed_out: win.BOOLEAN) {
 coord :: proc(cols, rows: int) -> win.COORD {
 	c, r := clamp_size(cols, rows, SIZE_MOST)
 	return {X = i16(c), Y = i16(r)}
+}
+
+@(private = "file")
+win_error :: proc(code: u32) -> Error {
+	switch code {
+	case win.ERROR_SUCCESS: return .None
+	case win.ERROR_FILE_NOT_FOUND, win.ERROR_PATH_NOT_FOUND: return .Not_Found
+	case win.ERROR_ACCESS_DENIED: return .Permission_Denied
+	case win.ERROR_INVALID_PARAMETER: return .Invalid_Argument
+	case win.ERROR_INVALID_HANDLE: return .Invalid_File
+	case win.ERROR_BROKEN_PIPE, win.ERROR_NO_DATA: return .Broken_Pipe
+	case 8, 14: return .Out_Of_Memory
+	}
+	return .IO_Error
 }

@@ -194,7 +194,7 @@ ole32_notify :: #foreign "system:Ole32.lib"
 // hold one reference; freed with the last.
 @(private)
 Notify_Sink :: struct {
-	refs:  i32,
+	refs:  Atomic(i32),
 	mutex: sync.Mutex,
 	gone:  bool,                 // the window went: nothing more is queued
 	hwnd:  win.HWND,             // NOTIFY_MESSAGE goes there (nil: an offscreen window)
@@ -348,12 +348,12 @@ exe_stem :: proc() -> string {
 @(private = "file")
 register_aumid :: proc(aumid: string) {
 	key: win.HKEY
-	sub := win.utf8_to_wstring(fmt.printf_alloc(context.temp_allocator, `Software\Classes\AppUserModelId\%s`, fmt.value(aumid)))
+	sub := win.utf8_to_wstring(fmt.temp(`Software\Classes\AppUserModelId\{}`, aumid))
 	if win.RegCreateKeyExW(win.HKEY_CURRENT_USER, sub, 0, nil, 0, win.KEY_WRITE, nil, &key, nil) != 0 { return }
 	defer win.RegCloseKey(key)
 	set :: proc(key: win.HKEY, name, value: string) {
 		v := win.utf8_to_utf16(value, context.temp_allocator)
-		data := memory.allocator_make_slice(context.temp_allocator, u16, len(v) + 1)
+		data, _ := memory.make_slice(u16, len(v) + 1, context.temp_allocator)
 		copy(data, v)
 		win.RegSetValueExW(key, win.utf8_to_wstring(name), 0, win.REG_SZ, (^win.BYTE)(raw_data(data)), u32(len(data) * 2))
 	}
@@ -381,8 +381,8 @@ notify :: proc(w: ^Window, n: Notification, loc := #caller_location) -> (id: Not
 	if !notify_attach(w) { return 0, false }
 	id = notify_next_id(w, n.replace)
 	// (in the heap, not on this stack: the notification thread holds it until it posts the answer we wait for)
-	answer := memory.allocator_new(os.heap_allocator(), Toast_Answer)
-	defer memory.allocator_free_ptr(os.heap_allocator(), answer)
+	answer, _ := memory.new(Toast_Answer, os.heap_allocator())
+	defer memory.free(answer, os.heap_allocator())
 	toast_post({kind = .Show, host = w.notify.host, n = notification_clone(n, os.heap_allocator()), id = id, answer = answer})
 	sync.sema_wait(&answer.sema)
 	if !answer.ok { return 0, false }
@@ -397,16 +397,16 @@ notify_attach :: proc(w: ^Window) -> bool {
 	if w.hwnd == nil && notify_test_hook == nil { return false }   // (offscreen: a service, a CI runner, a program's test)
 	s := &w.notify
 	if s.sink != nil { return true }
-	sink := memory.allocator_new(os.heap_allocator(), Notify_Sink)
-	sink.refs = 2   // (the window and its host; the notification thread adds the handlers')
+	sink, _ := memory.new(Notify_Sink, os.heap_allocator())
+	sink.refs.store(2)   // (the window and its host; the notification thread adds the handlers')
 	sink.hwnd = w.hwnd
 	sink.wake = w.off_event
-	sink.keys = collections.array_alloc_make(os.heap_allocator(), Toast_Key, 0)
-	sink.queue = collections.array_alloc_make(os.heap_allocator(), Toast_Heard, 0)
-	host := memory.allocator_new(os.heap_allocator(), Toast_Host)
+	sink.keys = collections.array_make(Toast_Key, 0, os.heap_allocator())
+	sink.queue = collections.array_make(Toast_Heard, 0, os.heap_allocator())
+	host, _ := memory.new(Toast_Host, os.heap_allocator())
 	host.sink = sink
 	host.offscreen = w.hwnd == nil
-	host.records = collections.array_alloc_make(os.heap_allocator(), Toast_Record, 0)
+	host.records = collections.array_make(Toast_Record, 0, os.heap_allocator())
 	s.sink, s.host = sink, host
 	return true
 }
@@ -428,7 +428,7 @@ notify_close :: proc(w: ^Window, id: Notification_Id) {
 	s := &w.notify
 	if !sink_key_take_id(s.sink, id) { return }
 	toast_post({kind = .Hide, host = s.host, id = id})
-	collections.array_alloc_append(&w.events, Event{kind = .Notification_Closed, notification = {id = id, reason = .Closed}, stamp = os.tick_now()})
+	collections.append(&w.events, Event{kind = .Notification_Closed, notification = {id = id, reason = .Closed}, stamp = time.monotonic_now()})
 }
 
 // Windows gives no activation token: "".
@@ -441,9 +441,9 @@ notify_window_message :: proc(w: ^Window) {
 	s := &w.notify
 	if s.sink == nil { return }
 	sync.mutex_lock(&s.sink.mutex)
-	heard := memory.allocator_make_slice(context.temp_allocator, Toast_Heard, s.sink.queue.count)
-	copy(heard, collections.array_alloc_slice(&s.sink.queue))
-	collections.array_alloc_clear(&s.sink.queue)
+	heard, _ := memory.make_slice(Toast_Heard, s.sink.queue.count, context.temp_allocator)
+	copy(heard, collections.to_slice(&s.sink.queue))
+	collections.clear(&s.sink.queue)
 	sync.mutex_unlock(&s.sink.mutex)
 	for h in heard {
 		if h.kind == .None {
@@ -452,10 +452,10 @@ notify_window_message :: proc(w: ^Window) {
 		}
 		// (a toast closed or replaced since, or one whose last event was made: no event of it any more)
 		if !sink_key_take(s.sink, h.key) { continue }
-		collections.array_alloc_append(&w.events, Event{kind = h.kind, notification = {id = h.id, action = h.action, reason = h.reason}, stamp = os.tick_now()})
+		collections.append(&w.events, Event{kind = h.kind, notification = {id = h.id, action = h.action, reason = h.reason}, stamp = time.monotonic_now()})
 		if h.kind != .Notification_Closed {
 			// a click takes the toast away, from the notification centre too
-			collections.array_alloc_append(&w.events, Event{kind = .Notification_Closed, notification = {id = h.id, reason = .Dismissed}, stamp = os.tick_now()})
+			collections.append(&w.events, Event{kind = .Notification_Closed, notification = {id = h.id, reason = .Dismissed}, stamp = time.monotonic_now()})
 		}
 		toast_post({kind = .Drop, host = s.host, key = h.key})
 	}
@@ -485,7 +485,7 @@ sink_post :: proc(sink: ^Notify_Sink, h: Toast_Heard) -> bool {
 	sync.mutex_lock(&sink.mutex)
 	defer sync.mutex_unlock(&sink.mutex)
 	if sink.gone { return false }
-	collections.array_alloc_append(&sink.queue, h)
+	collections.append(&sink.queue, h)
 	if sink.hwnd != nil {
 		win.PostMessageW(sink.hwnd, NOTIFY_MESSAGE, 0, 0)
 	} else if sink.wake != nil {
@@ -498,7 +498,7 @@ sink_post :: proc(sink: ^Notify_Sink, h: Toast_Heard) -> bool {
 sink_key_add :: proc(sink: ^Notify_Sink, key: uintptr, id: Notification_Id) {
 	sync.mutex_lock(&sink.mutex)
 	defer sync.mutex_unlock(&sink.mutex)
-	collections.array_alloc_append(&sink.keys, Toast_Key{key = key, id = id})
+	collections.append(&sink.keys, Toast_Key{key = key, id = id})
 }
 
 // Takes the toast `key` out of the keys: true when it was there.
@@ -506,8 +506,8 @@ sink_key_add :: proc(sink: ^Notify_Sink, key: uintptr, id: Notification_Id) {
 sink_key_take :: proc(sink: ^Notify_Sink, key: uintptr) -> bool {
 	sync.mutex_lock(&sink.mutex)
 	defer sync.mutex_unlock(&sink.mutex)
-	for k, i in collections.array_alloc_slice(&sink.keys) {
-		if k.key == key { collections.array_alloc_unordered_remove(&sink.keys, i); return true }
+	for k, i in collections.to_slice(&sink.keys) {
+		if k.key == key { collections.unordered_remove(&sink.keys, i); return true }
 	}
 	return false
 }
@@ -517,8 +517,8 @@ sink_key_take :: proc(sink: ^Notify_Sink, key: uintptr) -> bool {
 sink_key_take_id :: proc(sink: ^Notify_Sink, id: Notification_Id) -> bool {
 	sync.mutex_lock(&sink.mutex)
 	defer sync.mutex_unlock(&sink.mutex)
-	for k, i in collections.array_alloc_slice(&sink.keys) {
-		if k.id == id { collections.array_alloc_unordered_remove(&sink.keys, i); return true }
+	for k, i in collections.to_slice(&sink.keys) {
+		if k.id == id { collections.unordered_remove(&sink.keys, i); return true }
 	}
 	return false
 }
@@ -526,7 +526,7 @@ sink_key_take_id :: proc(sink: ^Notify_Sink, id: Notification_Id) -> bool {
 // The id of the toast `key`; ok false when no event of it is to come.
 @(private = "file")
 sink_key_id :: proc(sink: ^Notify_Sink, key: uintptr) -> (id: Notification_Id, ok: bool) {
-	for k in collections.array_alloc_slice(&sink.keys) { if k.key == key { return k.id, true } }
+	for k in collections.to_slice(&sink.keys) { if k.key == key { return k.id, true } }
 	return 0, false
 }
 
@@ -535,10 +535,10 @@ sink_done :: proc(user: rawptr) { sink_release((^Notify_Sink)(user)) }
 
 @(private = "file")
 sink_release :: proc(sink: ^Notify_Sink) {
-	if sync.atomic_sub(&sink.refs, 1) - 1 > 0 { return }
-	collections.array_alloc_destroy(&sink.keys)
-	collections.array_alloc_destroy(&sink.queue)
-	memory.allocator_free_ptr(os.heap_allocator(), sink)
+	if sink.refs.sub(1) - 1 > 0 { return }
+	collections.destroy(&sink.keys)
+	collections.destroy(&sink.queue)
+	memory.free(sink, os.heap_allocator())
 }
 
 ////////////////////////////////
@@ -547,11 +547,11 @@ sink_release :: proc(sink: ^Notify_Sink) {
 @(private = "file")
 toast_post :: proc(job: Toast_Job) {
 	sync.once_do(&toasts.once, proc() {
-		toasts.jobs = collections.array_alloc_make(os.heap_allocator(), Toast_Job, 0)
+		toasts.jobs = collections.array_make(Toast_Job, 0, os.heap_allocator())
 		toasts.thread = thread.create_and_start(toast_thread_run, Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()})
 	})
 	sync.mutex_lock(&toasts.mutex)
-	collections.array_alloc_append(&toasts.jobs, job)
+	collections.append(&toasts.jobs, job)
 	sync.mutex_unlock(&toasts.mutex)
 	sync.cond_signal(&toasts.cond)
 }
@@ -564,10 +564,11 @@ toast_thread_run :: proc() {
 	for {
 		sync.mutex_lock(&toasts.mutex)
 		for toasts.jobs.count == 0 { sync.cond_wait(&toasts.cond, &toasts.mutex) }
-		job := collections.array_alloc_pop_front_or_zero(&toasts.jobs)
+		job := toasts.jobs.data[0]
+		collections.ordered_remove(&toasts.jobs, 0)
 		sync.mutex_unlock(&toasts.mutex)
 		toast_job_run(job)
-		memory.allocator_free_all(context.temp_allocator)
+		memory.free_all(context.temp_allocator)
 	}
 }
 
@@ -602,15 +603,15 @@ toast_job_run :: proc(job: Toast_Job) {
 			toast_drop(host, i)
 		}
 	case .Drop:
-		for r, i in collections.array_alloc_slice(&host.records) { if r.key == job.key { toast_drop(host, i); break } }
+		for r, i in collections.to_slice(&host.records) { if r.key == job.key { toast_drop(host, i); break } }
 	case .Detach:
-		for r in collections.array_alloc_slice(&host.records) { toast_release(r) }
-		collections.array_alloc_destroy(&host.records)
+		for r in collections.to_slice(&host.records) { toast_release(r) }
+		collections.destroy(&host.records)
 		for h in host.handlers { if h != nil { winrt.release(h) } }
 		winrt.release(host.notifier)
 		winrt.release(host.factory)
 		sink_release(host.sink)
-		memory.allocator_free_ptr(os.heap_allocator(), host)
+		memory.free(host, os.heap_allocator())
 	}
 }
 
@@ -634,7 +635,7 @@ host_open :: proc(host: ^Toast_Host) -> bool {
 	if !winrt.ok(fgot) { winrt.release(notifier); return false }
 	host.notifier, host.factory = notifier, factory
 	sink := host.sink
-	sync.atomic_add(&sink.refs, i32(len(host.handlers)))
+	_ = sink.refs.add(i32(len(host.handlers)))
 	toast_sig := winrt.sig_class("Windows.UI.Notifications.ToastNotification", IID_IToastNotification)
 	host.handlers[0] = winrt.event_handler_make(winrt.typed_event_handler_iid(toast_sig, winrt.SIG_INSPECTABLE), toast_activated, sink, sink_done)
 	host.handlers[1] = winrt.event_handler_make(winrt.typed_event_handler_iid(toast_sig,
@@ -666,7 +667,7 @@ toast_show :: proc(host: ^Toast_Host, n: Notification, id: Notification_Id) -> b
 
 	if t2 := winrt.query(toast, IID_IToastNotification2); t2 != nil {
 		v := winrt.vtable(t2, IToastNotification2_Vtbl)
-		tag := winrt.string_make(fmt.printf_alloc(context.temp_allocator, "%d", fmt.value(u32(id))))
+		tag := winrt.string_make(fmt.temp("{}", u32(id)))
 		group := winrt.string_make(TOAST_GROUP)
 		v.put_Tag(t2, tag)
 		v.put_Group(t2, group)
@@ -700,7 +701,7 @@ toast_show :: proc(host: ^Toast_Host, n: Notification, id: Notification_Id) -> b
 		toast_release(rec)
 		return false
 	}
-	collections.array_alloc_append(&host.records, rec)
+	collections.append(&host.records, rec)
 	return true
 }
 
@@ -748,7 +749,7 @@ toast_update :: proc(host: ^Toast_Host, rec: ^Toast_Record, n: Notification) -> 
 	data := toast_data_make(n.progress, rec.sequence + 1)
 	if data == nil { return false }
 	defer winrt.release(data)
-	tag := winrt.string_make(fmt.printf_alloc(context.temp_allocator, "%d", fmt.value(u32(rec.id))))
+	tag := winrt.string_make(fmt.temp("{}", u32(rec.id)))
 	group := winrt.string_make(TOAST_GROUP)
 	defer { winrt.string_delete(tag); winrt.string_delete(group) }
 	result: i32 = -1
@@ -763,12 +764,12 @@ toast_update :: proc(host: ^Toast_Host, rec: ^Toast_Record, n: Notification) -> 
 @(private = "file")
 notify_icon_uri :: proc(icon_png: []u8) -> string {
 	if len(icon_png) == 0 { return "" }
-	temp := os.get_env(context.temp_allocator, "TEMP")
+	temp := os.get_env("TEMP", context.temp_allocator)
 	if temp == "" { return "" }
-	dir := fmt.printf_alloc(context.temp_allocator, `%s\gt_notify`, fmt.value(temp))
-	os.make_directory_err(dir)
-	path := fmt.printf_alloc(context.temp_allocator, `%s\%016x.png`, fmt.value(dir), fmt.value(hash.fnv64a(icon_png)))
-	if !os.write_entire_file(path, icon_png) { return "" }
+	dir := fmt.temp(`{}\gt_notify`, temp)
+	os.make_directory(dir)
+	path := fmt.temp(`{}\{:016x}.png`, dir, hash.fnv64a(icon_png))
+	if os.write_entire_file(path, icon_png) != .None { return "" }
 	return file_uri_of_path(path)
 }
 
@@ -781,7 +782,7 @@ identity_of :: proc(object: rawptr) -> uintptr {
 
 @(private = "file")
 toast_find :: proc(host: ^Toast_Host, id: Notification_Id) -> int {
-	for r, i in collections.array_alloc_slice(&host.records) { if r.id == id { return i } }
+	for r, i in collections.to_slice(&host.records) { if r.id == id { return i } }
 	return -1
 }
 
@@ -799,7 +800,7 @@ toast_drop :: proc(host: ^Toast_Host, i: int) {
 	r := host.records.data[i]
 	sink_key_take(host.sink, r.key)   // (no event of it any more)
 	toast_release(r)
-	collections.array_alloc_ordered_remove(&host.records, i)
+	collections.ordered_remove(&host.records, i)
 }
 
 ////////////////////////////////
@@ -821,7 +822,7 @@ sink_hear :: proc(sink: ^Notify_Sink, sender: rawptr, heard: Toast_Heard) {
 
 @(private = "file")
 toast_activated :: proc(user: rawptr, sender: rawptr, args: rawptr) {
-	defer memory.allocator_free_all(context.temp_allocator)
+	defer memory.free_all(context.temp_allocator)
 	heard := Toast_Heard{kind = .Notification_Click}
 	if a := winrt.query(args, IID_IToastActivatedEventArgs); a != nil {
 		text: winrt.HSTRING

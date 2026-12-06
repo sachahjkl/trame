@@ -2,7 +2,6 @@
 
 #import "base:runtime"
 #import "std:math"
-virtual :: #import "std:os"
 #import "std:strings"
 #import "std:text/unicode"
 #import "std:text/utf8"
@@ -19,7 +18,7 @@ Fuzzy_Range :: [2]int   // byte offsets [start, end) in the haystack
 // of bytes, such as the dotted capital I, stays as it is): positions found in it are positions in `s`.
 @(private)
 fold_lower :: proc(s: string, allocator: Allocator = context.temp_allocator) -> string {
-	b := memory.allocator_make_slice(allocator, u8, len(s))
+	b := (memory.make_slice(u8, len(s), allocator) or_else nil)
 	fold_lower_into(b, s)
 	return string(b)
 }
@@ -64,17 +63,17 @@ fuzzy_needle :: proc(needle: string, allocator: Allocator = context.temp_allocat
 	low := fold_lower(needle, allocator)
 	n: Fuzzy_Needle
 	// (the parts of the folded needle are the folded parts: no rune folds to a space or from one)
-	n.words = strings.fields_alloc(allocator, low)
-	n.word_runes = memory.allocator_make_slice(allocator, []rune, len(n.words))
+	n.words = (strings.fields(low, allocator) or_else nil)
+	n.word_runes = (memory.make_slice([]rune, len(n.words), allocator) or_else nil)
 	for w, i in n.words { n.word_runes[i] = utf8.string_to_runes(w, allocator) }
-	runes := collections.array_alloc_make(allocator, rune, 0)
-	b := strings.allocator_builder_make(allocator)
+	runes := collections.array_make(rune, 0, allocator)
+	b := strings.builder_make(0, allocator)
 	for r in low {
 		if unicode.is_space(r) { continue }
-		collections.array_alloc_append(&runes, r)
-		strings.allocator_builder_append_rune(&b, u32(r))
+		collections.append(&runes, r)
+		strings.builder_write_rune(&b, r)
 	}
-	n.runes, n.want = collections.array_alloc_slice(&runes), strings.allocator_builder_to_string(&b)
+	n.runes, n.want = collections.to_slice(&runes), strings.to_string(&b)
 	return n
 }
 
@@ -86,21 +85,21 @@ Fuzzy_Cache :: struct {
 	query:  string,               // what `needle` was made from (in `arena`)
 	needle: Fuzzy_Needle,         // (in `arena`)
 	ready:  bool,                 // `needle` was made
-	arena:  virtual.Growing_Arena,
+	arena:  memory.Growing_Arena,
 	texts:  collections.Array(Fuzzy_Text),  // by slot (each one's text and fold in one allocation of the heap)
 	// what rank found last, kept for a call with the same query and the same version of the items (rank's `version`)
 	ranked:         []Rank_Hit,   // (in `ranked_arena`, their ranges too)
 	ranked_query:   string,
 	ranked_version: u64,          // 0: none kept
-	ranked_arena:   virtual.Growing_Arena,
+	ranked_arena:   memory.Growing_Arena,
 }
 
 // The needle of `query`, folded when the query is not the one of the last call.
 fuzzy_cache_needle :: proc(c: ^Fuzzy_Cache, query: string) -> Fuzzy_Needle {
 	if !c.ready || c.query != query {
-		virtual.growing_arena_free_all(&c.arena)
-		a := virtual.growing_arena_allocator(&c.arena)
-		c.query = strings.clone_or_empty(a, query)
+		memory.growing_arena_clear(&c.arena)
+		a := ui_arena_allocator(&c.arena)
+		c.query = (strings.clone(query, a) or_else "")
 		c.needle = fuzzy_needle(query, a)
 		c.ready = true
 	}
@@ -112,7 +111,7 @@ fuzzy_cache_needle :: proc(c: ^Fuzzy_Cache, query: string) -> Fuzzy_Needle {
 fuzzy_cache_text :: proc(c: ^Fuzzy_Cache, slot: int, parts: ..string) -> Fuzzy_Text {
 	// (the heap's, as the texts are: whatever allocator the frame that first used it had)
 	if c.texts.allocator.procedure == nil { c.texts.allocator = os.heap_allocator() }
-	if slot >= c.texts.count { _ = collections.array_alloc_resize(&c.texts, slot + 1) }
+	if slot >= c.texts.count { _ = collections.resize(&c.texts, slot + 1) }
 	kept := &c.texts.data[slot]
 	rest := kept.text
 	same := true
@@ -121,12 +120,12 @@ fuzzy_cache_text :: proc(c: ^Fuzzy_Cache, slot: int, parts: ..string) -> Fuzzy_T
 		rest = rest[len(part):]
 	}
 	if same && rest == "" { return kept^ }
-	memory.allocator_free_ptr(os.heap_allocator(), (^u8)(rawptr(raw_data(kept.text))))
+	memory.free((^u8)(rawptr(raw_data(kept.text))), os.heap_allocator())
 	n := 0
 	for part in parts { n += len(part) }
 	if n == 0 { kept^ = {}; return {} }
 	// (the text, then its fold: one allocation)
-	buf := memory.allocator_make_slice(os.heap_allocator(), u8, int(2 * n))
+	buf := (memory.make_slice(u8, int(2 * n), os.heap_allocator()) or_else nil)
 	at := 0
 	for part in parts { at += copy(buf[at:], part) }
 	fold_lower_into(buf[n:], string(buf[:n]))
@@ -136,15 +135,15 @@ fuzzy_cache_text :: proc(c: ^Fuzzy_Cache, slot: int, parts: ..string) -> Fuzzy_T
 
 // Lets go of the slots from `slots` on (the list is shorter now).
 fuzzy_cache_keep :: proc(c: ^Fuzzy_Cache, slots: int) {
-	for i in slots ..< c.texts.count { memory.allocator_free_ptr(os.heap_allocator(), (^u8)(rawptr(raw_data(c.texts.data[i].text)))) }
-	if slots < c.texts.count { _ = collections.array_alloc_resize(&c.texts, slots) }
+	for i in slots ..< c.texts.count { memory.free((^u8)(rawptr(raw_data(c.texts.data[i].text))), os.heap_allocator()) }
+	if slots < c.texts.count { _ = collections.resize(&c.texts, slots) }
 }
 
 fuzzy_cache_destroy :: proc(c: ^Fuzzy_Cache) {
 	fuzzy_cache_keep(c, 0)
-	collections.array_alloc_destroy(&c.texts)
-	virtual.growing_arena_destroy(&c.arena)
-	virtual.growing_arena_destroy(&c.ranked_arena)
+	collections.destroy(&c.texts)
+	memory.growing_arena_destroy(&c.arena)
+	memory.growing_arena_destroy(&c.ranked_arena)
 	c^ = {}
 }
 
@@ -160,7 +159,7 @@ fuzzy_find_strings :: proc(needle, hay: string, allocator: Allocator = context.t
 fuzzy_find_folded :: proc(needle: Fuzzy_Needle, hay: Fuzzy_Text, allocator: Allocator = context.temp_allocator) -> (ranges: []Fuzzy_Range, ok: bool) {
 	if len(needle.words) == 0 { return nil, true }
 	low_hay := hay.low
-	out := collections.array_alloc_make(allocator, Fuzzy_Range, 0)
+	out := collections.array_make(Fuzzy_Range, 0, allocator)
 	for low in needle.words {
 		pos := 0
 		found := false
@@ -169,15 +168,15 @@ fuzzy_find_folded :: proc(needle: Fuzzy_Needle, hay: Fuzzy_Text, allocator: Allo
 			if i < 0 { break }
 			start := pos + i
 			overlap := false
-			for r in collections.array_alloc_slice(&out) { if start < r[1] && start + len(low) > r[0] { overlap = true; pos = r[1]; break } }
+			for r in collections.to_slice(&out) { if start < r[1] && start + len(low) > r[0] { overlap = true; pos = r[1]; break } }
 			if overlap { continue }
-			collections.array_alloc_append(&out, Fuzzy_Range{start, start + len(low)})
+			collections.append(&out, Fuzzy_Range{start, start + len(low)})
 			found = true
 			break
 		}
 		if !found { return nil, false }
 	}
-	return collections.array_alloc_slice(&out), true
+	return collections.to_slice(&out), true
 }
 
 Fuzzy_Draw :: struct { ranges: []Fuzzy_Range, text: string, color: Color, underline: bool }
@@ -212,7 +211,7 @@ label_fuzzy :: proc(text: string, ranges: []Fuzzy_Range) -> Signal {
 	b := build_box({.Draw_Text}, text)
 	if len(ranges) > 0 {
 		d := frame_new(Fuzzy_Draw)
-		d.ranges = memory.allocator_make_slice(frame_allocator(), Fuzzy_Range, len(ranges))
+		d.ranges = (memory.make_slice(Fuzzy_Range, len(ranges), frame_allocator()) or_else nil)
 		copy(d.ranges, ranges)
 		d.text = b.text
 		d.underline = on_selection
@@ -259,7 +258,7 @@ fuzzy_score_scalar :: proc(needle: Fuzzy_Needle, h: Fuzzy_Text, allocator: Alloc
 	want := needle.runes
 	if len(want) == 0 { return 0, nil, true }
 	hay, low := h.text, h.low
-	pos := memory.allocator_make_slice(context.temp_allocator, int, len(want))
+	pos := (memory.make_slice(int, len(want), context.temp_allocator) or_else nil)
 	// forward: where the leftmost match ends
 	k := 0
 	end := -1
@@ -277,7 +276,7 @@ fuzzy_score_scalar :: proc(needle: Fuzzy_Needle, h: Fuzzy_Text, allocator: Alloc
 		i -= w
 		if r == want[k] { pos[k] = i; k -= 1 }
 	}
-	out := collections.array_alloc_make(allocator, Fuzzy_Range, 0)
+	out := collections.array_make(Fuzzy_Range, 0, allocator)
 	for p, j in pos {
 		w := rune_width_at(low, p)
 		score += FUZZY_SCORE_CHAR
@@ -296,10 +295,10 @@ fuzzy_score_scalar :: proc(needle: Fuzzy_Needle, h: Fuzzy_Text, allocator: Alloc
 			gap := p - (pos[j - 1] + rune_width_at(low, pos[j - 1]))
 			if gap == 0 { score += FUZZY_SCORE_ADJACENT } else { score -= min(gap, FUZZY_GAP_PENALTY_MAX) }
 		}
-		if n := out.count; n > 0 && out.data[n - 1][1] == p { out.data[n - 1][1] = p + w } else { collections.array_alloc_append(&out, Fuzzy_Range{p, p + w}) }
+		if n := out.count; n > 0 && out.data[n - 1][1] == p { out.data[n - 1][1] = p + w } else { collections.append(&out, Fuzzy_Range{p, p + w}) }
 	}
 	score -= len(hay) / FUZZY_BYTES_PER_LENGTH_POINT
-	return score, collections.array_alloc_slice(&out), true
+	return score, collections.to_slice(&out), true
 }
 
 // fuzzy_words: what a match earns. A run of the needle whole in the text beats pieces at words' starts; the start of the
@@ -332,7 +331,7 @@ fuzzy_words_folded :: proc(needle: Fuzzy_Needle, h: Fuzzy_Text, allocator: Alloc
 	want := needle.want
 	if want == "" { return 0, nil, true }
 	hay, low := h.text, h.low
-	out := collections.array_alloc_make(allocator, Fuzzy_Range, 0)
+	out := collections.array_make(Fuzzy_Range, 0, allocator)
 	if at := strings.index_string(low, want); at >= 0 {
 		// (the first place it starts a word, else the first place it is)
 		for i := at; i >= 0 && i < len(low); {
@@ -344,14 +343,14 @@ fuzzy_words_folded :: proc(needle: Fuzzy_Needle, h: Fuzzy_Text, allocator: Alloc
 		score = WORDS_SCORE_WHOLE
 		if at == 0 { score += WORDS_SCORE_TEXT_START } else if word_start(hay, at) { score += WORDS_SCORE_WORD_START }
 		if end := at + len(want); end >= len(hay) || word_start(hay, end) { score += WORDS_SCORE_WORD_END }
-		collections.array_alloc_append(&out, Fuzzy_Range{at, at + len(want)})
-		return score - len(hay) / FUZZY_BYTES_PER_LENGTH_POINT, collections.array_alloc_slice(&out), true
+		collections.append(&out, Fuzzy_Range{at, at + len(want)})
+		return score - len(hay) / FUZZY_BYTES_PER_LENGTH_POINT, collections.to_slice(&out), true
 	}
 	if len(want) > WORDS_MAX_NEEDLE { return 0, nil, false }
 	if !word_pieces(hay, low, want, 0, &out) { return 0, nil, false }
 	score = WORDS_SCORE_PIECES - WORDS_PIECE_COST * (out.count - 1)
 	if out.data[0][0] == 0 { score += WORDS_SCORE_TEXT_START }
-	return score - len(hay) / FUZZY_BYTES_PER_LENGTH_POINT, collections.array_alloc_slice(&out), true
+	return score - len(hay) / FUZZY_BYTES_PER_LENGTH_POINT, collections.to_slice(&out), true
 }
 
 // Whether a word of `hay` begins at byte `i`.
@@ -376,9 +375,9 @@ word_pieces :: proc(hay, low, want: string, from: int, out: ^collections.Array(F
 		for l := common; l > 0; l -= 1 {
 			// (whole runes only: a piece never ends inside one)
 			if l < len(want) && !utf8.rune_start(want[l]) { continue }
-			collections.array_alloc_append(out, Fuzzy_Range{w, w + l})
+			collections.append(out, Fuzzy_Range{w, w + l})
 			if word_pieces(hay, low, want[l:], w + l, out) { return true }
-			collections.array_alloc_pop_or_zero(out)
+			(collections.pop(out) or_else {})
 		}
 	}
 	return false
@@ -451,7 +450,7 @@ fuzzy_typos_folded :: proc(needle: Fuzzy_Needle, h: Fuzzy_Text, allocator: Alloc
 		found[wi] = best
 		slips += best_d
 	}
-	out := memory.allocator_make_slice(allocator, Fuzzy_Range, len(needle.word_runes))
+	out := (memory.make_slice(Fuzzy_Range, len(needle.word_runes), allocator) or_else nil)
 	copy(out, found[:len(out)])
 	// (in the order they are in the text: a highlight is drawn from left to right)
 	for i in 1 ..< len(out) {

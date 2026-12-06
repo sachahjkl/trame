@@ -32,25 +32,25 @@ ws_connect_system :: proc(url, http_url: string, req: Request) -> (^Socket, Erro
 	if status != 101 { job_end(j); return nil, .Refused }
 	j.socket = WinHttpWebSocketCompleteUpgrade(j.request, uintptr(j))
 	if j.socket == nil { job_end(j); return nil, .Unreachable }
-	sync.atomic_add(&j.open, 1)
+	_ = j.open.add(1, .Acq_Rel)
 	WinHttpCloseHandle(j.request)   // (the socket lives on without it)
 	j.request = nil
 	// (the handshake's time limit is not a socket's: a socket may stay silent as long as it lives)
 	forever := u32(0)
 	WinHttpSetOption(j.socket, WINHTTP_OPTION_RECEIVE_TIMEOUT, &forever, size_of(forever))
-	s := memory.allocator_new(context.allocator, Socket)
+	s := (memory.new(Socket, context.allocator) or_else nil)
 	s.job, s.max_bytes = j, req.max_bytes
-	s.buf = collections.array_alloc_make(context.allocator, u8, 0)
+	s.buf = collections.array_make(u8, 0, context.allocator)
 	return s, .None
 }
 
 ws_recv_system :: proc(s: ^Socket, wait: time.Duration) -> (Message, Error) {
 	if s.closed { return {}, .Closed }
-	if !s.assembling { collections.array_alloc_clear(&s.buf) }
+	if !s.assembling { collections.clear(&s.buf) }
 	deadline, bounded := deadline_of(wait)
 	j := s.job
 	for {
-		if sync.atomic_load(&s.stopped) { return {}, .Stopped }
+		if (^Atomic(bool))(rawptr(&s.stopped)).load(.Acquire) { return {}, .Stopped }
 		if !s.pending {
 			if WinHttpWebSocketReceive(j.socket, raw_data(j.chunk), u32(len(j.chunk)), nil, nil) != 0 {
 				s.closed, s.assembling = true, false
@@ -68,26 +68,26 @@ ws_recv_system :: proc(s: ^Socket, wait: time.Duration) -> (Message, Error) {
 		switch j.kind {
 		case WEB_SOCKET_CLOSE:
 			s.closed, s.assembling = true, false
-			collections.array_alloc_clear(&s.buf)
+			collections.clear(&s.buf)
 			status: u16
 			reason: [123]u8   // (RFC 6455: a close's reason fits in 123 bytes)
 			consumed: u32
 			code := 1005
 			if WinHttpWebSocketQueryCloseStatus(j.socket, &status, &reason[0], len(reason), &consumed) == 0 {
 				code = int(status)
-				collections.array_alloc_append_slice(&s.buf, reason[:min(int(consumed), len(reason))])
+				collections.append_slice(&s.buf, reason[:min(int(consumed), len(reason))])
 			}
-			return Message{.Close, collections.array_alloc_slice(&s.buf), code}, .None
+			return Message{.Close, collections.to_slice(&s.buf), code}, .None
 		case WEB_SOCKET_BINARY_MESSAGE, WEB_SOCKET_BINARY_FRAGMENT, WEB_SOCKET_UTF8_MESSAGE, WEB_SOCKET_UTF8_FRAGMENT:
 			if !s.assembling {
 				s.kind = j.kind == WEB_SOCKET_UTF8_MESSAGE || j.kind == WEB_SOCKET_UTF8_FRAGMENT ? .Text : .Binary
 				s.assembling = true
 			}
 			if s.buf.count + int(j.bytes) > s.max_bytes { s.closed, s.assembling = true, false; return {}, .Too_Large }
-			collections.array_alloc_append_slice(&s.buf, j.chunk[:j.bytes])
+			collections.append_slice(&s.buf, j.chunk[:j.bytes])
 			if j.kind == WEB_SOCKET_BINARY_MESSAGE || j.kind == WEB_SOCKET_UTF8_MESSAGE {
 				s.assembling = false
-				return Message{s.kind, collections.array_alloc_slice(&s.buf), 0}, .None
+				return Message{s.kind, collections.to_slice(&s.buf), 0}, .None
 			}
 		}
 	}
@@ -97,7 +97,7 @@ ws_send_system :: proc(s: ^Socket, data: []u8, kind: Message_Kind) -> Error {
 	if u64(len(data)) > 0xFFFF_FFFF { return .Too_Large }   // (WinHTTP counts a message in 32 bits)
 	sync.mutex_lock(&s.lock)
 	defer sync.mutex_unlock(&s.lock)
-	if sync.atomic_load(&s.stopped) { return .Stopped }
+	if (^Atomic(bool))(rawptr(&s.stopped)).load(.Acquire) { return .Stopped }
 	j := s.job
 	kind_of := u32(kind == .Binary ? WEB_SOCKET_BINARY_MESSAGE : WEB_SOCKET_UTF8_MESSAGE)
 	if WinHttpWebSocketSend(j.socket, kind_of, raw_data(data), u32(len(data))) != 0 { return .Closed }
@@ -107,7 +107,7 @@ ws_send_system :: proc(s: ^Socket, data: []u8, kind: Message_Kind) -> Error {
 }
 
 ws_stop_system :: proc(s: ^Socket) {
-	sync.atomic_store(&s.stopped, true)
+	(^Atomic(bool))(rawptr(&s.stopped)).store(true, .Release)
 	win.SetEvent(s.job.stop)
 }
 
@@ -116,6 +116,6 @@ ws_close_system :: proc(s: ^Socket) {
 	// (1000: a normal close; the server's answer is not awaited: closing the handle ends the receive in flight)
 	if !s.closed { WinHttpWebSocketShutdown(j.socket, 1000, nil, 0) }
 	job_end(j)
-	collections.array_alloc_destroy(&s.buf)
-	memory.allocator_free_ptr(context.allocator, s)
+	collections.destroy(&s.buf)
+	memory.free(s, context.allocator)
 }

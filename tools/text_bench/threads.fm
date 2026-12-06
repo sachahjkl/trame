@@ -8,7 +8,6 @@
 
 fmt :: #import "std:format"
 #import "std:strings"
-#import "std:sync"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
 #import "../../src/font"
@@ -56,42 +55,42 @@ Bench :: struct {
 	long:    []string,
 	glyphs:  []font.Glyph_Pos,
 	start:   testkit.Barrier,
-	ops:     int,              // per thread, set by the threads (all the same)
-	serial:  int,              // threads started: tells the miss words of each thread apart
+	ops:     Atomic(int),      // per thread, set by the threads (all the same)
+	serial:  Atomic(int),      // threads started: tells the miss words of each thread apart
 }
 
 threads_bench :: proc() {
 	s := make_state(font.DEFAULT_SETTINGS.backend, font.DEFAULT_SETTINGS.word_cache)
-	defer { font.destroy(s); memory.allocator_free_ptr(context.allocator, s) }
+	defer { font.destroy(s); memory.free(s, context.allocator) }
 	id, ok := font.load_system(s, BENCH_FAMILY)
-	if !ok { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "%v %v\n", fmt.value("text_bench: no"), fmt.value(BENCH_FAMILY))); return }
+	if !ok { fmt.eprintln("text_bench: no {}", BENCH_FAMILY); return }
 	b := Bench{s = s, id = id}
 	// long words: short ones joined until they are longer than the threads' width cache keeps
-	long := collections.array_alloc_make(context.allocator, string, 0)
-	defer { for w in collections.array_alloc_slice(&long) { memory.allocator_free_string(context.allocator, w) }; collections.array_alloc_destroy(&long) }
+	long := collections.array_make(string, 0, context.allocator)
+	defer { for w in collections.to_slice(&long) { memory.free(w, context.allocator) }; collections.destroy(&long) }
 	words := SHORT_WORDS
 	for i in 0 ..< len(words) {
-		sb := strings.allocator_builder_make(context.allocator)
-		for k := i; strings.builder_len(sb) < LONG_WORD_MIN; k += 1 {
-			if strings.builder_len(sb) > 0 { strings.allocator_builder_append_byte(&sb, '-') }
-			strings.allocator_builder_append_string(&sb, words[k % len(words)])
+		sb := strings.builder_make(0, context.allocator)
+		for k := i; strings.builder_len(&sb) < LONG_WORD_MIN; k += 1 {
+			if strings.builder_len(&sb) > 0 { _ = strings.builder_write_byte(&sb, '-') }
+			strings.write(&sb, words[k % len(words)])
 		}
-		collections.array_alloc_append(&long, strings.allocator_builder_to_string(&sb))
+		collections.append(&long, strings.to_string(&sb))
 	}
-	b.long = collections.array_alloc_slice(&long)
+	b.long = collections.to_slice(&long)
 	sh := font.shape(s, id, BENCH_SIZE, LINE)
 	defer font.shaped_destroy(&sh)
 	b.glyphs = sh.glyphs
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "Threads: %s %d px, backend %v, %d words per long-word list.\n\n", fmt.value(BENCH_FAMILY), fmt.value(BENCH_SIZE), fmt.value((proc "contextless" (_v: font.Backend) -> string { #partial switch _v { case .Dwrite: return "Dwrite"; case .Native: return "Native"; }; return "" })(font.backend(s))), fmt.value(long.count)))
+	fmt.print("Threads: {} {} px, backend {}, {} words per long-word list.\n\n", BENCH_FAMILY, BENCH_SIZE, (proc "contextless" (_v: font.Backend) -> string { #partial switch _v { case .Dwrite: return "Dwrite"; case .Native: return "Native"; }; return "" })(font.backend(s)), long.count)
 	_ = os.write_standard_output("| path (ns per operation per thread) |")
-	for n in THREAD_COUNTS { _ = os.write_standard_output(fmt.printf_alloc(context.allocator, " %d thread%s |", fmt.value(n), fmt.value(n > 1 ? "s" : ""))) }
+	for n in THREAD_COUNTS { fmt.print(" {} thread{} |", n, n > 1 ? "s" : "") }
 	_ = os.write_standard_output("\n|---|")
 	for _ in THREAD_COUNTS { _ = os.write_standard_output("---|") }
 	_ = os.write_standard_output("\n")
 	for p in Path {
 		b.path = p
-		_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "| %s |", fmt.value(PATH_NAMES[p])))
-		for n in THREAD_COUNTS { _ = os.write_standard_output(fmt.printf_alloc(context.allocator, " %.1f |", fmt.value(run_path(&b, n)))) }
+		fmt.print("| {} |", PATH_NAMES[p])
+		for n in THREAD_COUNTS { fmt.print(" {:.1f} |", run_path(&b, n)) }
 		_ = os.write_standard_output("\n")
 	}
 	_ = os.write_standard_output("\n")
@@ -101,13 +100,13 @@ threads_bench :: proc() {
 run_path :: proc(b: ^Bench, n: int) -> f64 {
 	bench_work(b, true)   // warm: words cached, bitmaps made
 	testkit.barrier_init(&b.start, n + 1)
-	ths := memory.allocator_make_slice(context.temp_allocator, ^thread.Thread, n)
+	ths, _ := memory.make_slice(^thread.Thread, n, context.temp_allocator)
 	for &th in ths { th = thread.create_and_start_with_data(rawptr(b), proc(data: rawptr) { bench_work((^Bench)(data), false) }) }
 	testkit.barrier_wait(&b.start)
-	t0 := os.tick_now()
+	t0 := time.monotonic_now()
 	for th in ths { thread.join(th); thread.destroy(th) }
-	d := os.tick_since(t0)
-	return f64(time.duration_nanoseconds(d)) / f64(max(b.ops, 1))
+	d := time.monotonic_since(t0)
+	return f64(time.duration_nanoseconds(d)) / f64(max(b.ops.load(.Acquire), 1))
 }
 
 bench_work :: proc(b: ^Bench, warm: bool) {
@@ -125,7 +124,7 @@ bench_work :: proc(b: ^Bench, warm: bool) {
 		n := strings.count(LINE, " ") * 2 + 1   // words and spaces
 		for _ in 0 ..< rounds {
 			font.shape(s, id, BENCH_SIZE, LINE, {}, context.temp_allocator)
-			memory.allocator_free_all(context.temp_allocator)
+			memory.free_all(context.temp_allocator)
 			ops += n
 		}
 	case .Glyph_Image:
@@ -134,8 +133,8 @@ bench_work :: proc(b: ^Bench, warm: bool) {
 			ops += len(b.glyphs) * BENCH_SUBPIXELS
 		}
 	case .Glyph_Images:
-		reqs := memory.allocator_make_slice(context.temp_allocator, font.Glyph_Request, int(len(b.glyphs) * BENCH_SUBPIXELS))
-		out := memory.allocator_make_slice(context.temp_allocator, font.Glyph_Image, len(reqs))
+		reqs, _ := memory.make_slice(font.Glyph_Request, int(len(b.glyphs) * BENCH_SUBPIXELS), context.temp_allocator)
+		out, _ := memory.make_slice(font.Glyph_Image, len(reqs), context.temp_allocator)
 		for g, i in b.glyphs {
 			for sub in 0 ..< BENCH_SUBPIXELS { reqs[i * BENCH_SUBPIXELS + sub] = {face = g.face, id = g.id, sub = u8(sub)} }
 		}
@@ -149,17 +148,20 @@ bench_work :: proc(b: ^Bench, warm: bool) {
 			ops += len(b.glyphs)
 		}
 	case .Slug_Glyphs:
-		out := memory.allocator_make_slice(context.temp_allocator, font.Slug_Glyph, len(b.glyphs))
+		out, _ := memory.make_slice(font.Slug_Glyph, len(b.glyphs), context.temp_allocator)
 		for _ in 0 ..< rounds {
 			font.slug_glyphs(s, b.glyphs, 0, out)
 			ops += len(b.glyphs)
 		}
 	case .Measure_Miss:
 		if warm { return }
-		me := sync.atomic_add(&b.serial, 1)
+		me := b.serial.add(1, .Acq_Rel)
 		buf: [64]u8
-		for i in 0 ..< MISS_WORDS { font.measure(s, id, BENCH_SIZE, fmt.printf_buffer(buf[:], "w%dq%dz", fmt.value(me), fmt.value(i))) }
+		for i in 0 ..< MISS_WORDS {
+			word, _ := fmt.to_buffer(buf[:], "w{}q{}z", me, i)
+			font.measure(s, id, BENCH_SIZE, word)
+		}
 		ops = MISS_WORDS
 	}
-	if !warm { sync.atomic_store(&b.ops, ops) }
+	if !warm { b.ops.store(ops, .Release) }
 }

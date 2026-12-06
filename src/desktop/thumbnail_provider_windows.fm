@@ -58,11 +58,11 @@ handler_named :: proc(o: ^Integration_Options, l: Thumbnails_Layout, class: stri
 // The file at `path` holds `bytes` (no bytes to compare: whatever is there).
 @(private = "file")
 dll_current :: proc(path: string, bytes: []byte) -> bool {
-	if !(proc(_p: string) -> bool { return os.path_exists(_p) && !os.is_directory(_p) })(path) { return false }
+	if !os.is_file(path) { return false }
 	if len(bytes) == 0 { return true }
 	info, err := os.stat(path, context.temp_allocator)
 	if err != .None || info.size != i64(len(bytes)) { return false }
-	data, rerr := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, path)
+	data, rerr := os.read_entire_file(path, context.temp_allocator)
 	return rerr == .None && string(data) == string(bytes)
 }
 
@@ -99,14 +99,14 @@ thumbnails_write :: proc(o: ^Integration_Options) -> Result {
 	if !clsid_valid(o.thumbnail_clsid) { return {.Bad_Options, "the Thumbnails part needs thumbnail_clsid, the CLSID of the program's provider"} }
 	l := thumbnails_layout(o)
 	if l.dll == "" { return {.No_Executable, error_text(.No_Executable)} }
-	failed :: proc(path: string) -> Result { return {.System, (strings.concatenate(context.temp_allocator, []string{"cannot write HKCU\\", path}) or_else "")} }
+	failed :: proc(path: string) -> Result { return {.System, (strings.concatenate([]string{"cannot write HKCU\\", path}, context.temp_allocator) or_else "")} }
 
 	// the file first: the registration never names a DLL that is not there
 	bytes := thumbnail_dll_bytes(o)
 	if !dll_current(l.dll, bytes) {
 		if r := write_in_use(l.dll, bytes); r.error != .None { return r }
 	}
-	_ = os.remove((strings.concatenate(context.temp_allocator, []string{l.dll, OLD_SUFFIX}) or_else ""))   // (one the surrogate let go of)
+	_ = os.remove((strings.concatenate([]string{l.dll, OLD_SUFFIX}, context.temp_allocator) or_else ""))   // (one the surrogate let go of)
 
 	// a type of an earlier install that the list no longer has goes first
 	old, _ := reg_get(l.clsid, TYPES_VALUE)
@@ -120,11 +120,11 @@ thumbnails_write :: proc(o: ^Integration_Options) -> Result {
 		}
 	}
 
-	types := collections.array_alloc_make(context.temp_allocator, string, 0)
-	for d in o.document_types { collections.array_alloc_append(&types, d.extension) }
-	if !reg_set(l.clsid, "", (strings.concatenate(context.temp_allocator, []string{o.identity.name, " thumbnails"}) or_else "")) { return failed(l.clsid) }
+	types := collections.array_make(string, 0, context.temp_allocator)
+	for d in o.document_types { collections.append(&types, d.extension) }
+	if !reg_set(l.clsid, "", (strings.concatenate([]string{o.identity.name, " thumbnails"}, context.temp_allocator) or_else "")) { return failed(l.clsid) }
 	if !reg_set(l.clsid, o.identity.registry_mark, identity_aumid(o.identity)) { return failed(l.clsid) }
-	if !reg_set(l.clsid, TYPES_VALUE, (strings.join(context.temp_allocator, collections.array_alloc_slice(&types), ";") or_else "")) { return failed(l.clsid) }
+	if !reg_set(l.clsid, TYPES_VALUE, (strings.join(collections.to_slice(&types), ";", context.temp_allocator) or_else "")) { return failed(l.clsid) }
 	// (Apartment: the shell calls each provider on the thread that made it; the render is thread-safe all the same,
 	// as the surrogate runs several such threads)
 	if !reg_set(l.server, "", l.dll) || !reg_set(l.server, "ThreadingModel", "Apartment") { return failed(l.server) }
@@ -147,18 +147,18 @@ thumbnails_remove :: proc(o: ^Integration_Options) -> Result {
 	res: Result
 	if clsid_valid(o.thumbnail_clsid) {
 		l := thumbnails_layout(o)
-		exts := collections.array_alloc_make(context.temp_allocator, string, 0)
-		for d in o.document_types { collections.array_alloc_append(&exts, d.extension) }
+		exts := collections.array_make(string, 0, context.temp_allocator)
+		for d in o.document_types { collections.append(&exts, d.extension) }
 		old, _ := reg_get(l.clsid, TYPES_VALUE)
 		for ext in split_list(old) {
-			if len(ext) > 1 && ext[0] == '.' { collections.array_alloc_append(&exts, ascii.lower(ext, context.temp_allocator)) }
+			if len(ext) > 1 && ext[0] == '.' { collections.append(&exts, ascii.lower(ext, context.temp_allocator)) }
 		}
-		for ext in collections.array_alloc_slice(&exts) {
+		for ext in collections.to_slice(&exts) {
 			if r := handler_remove(o, l, ext); r.error != .None && res.error == .None { res = r }
 			if r := handler_remove(o, l, document_progid(o, ext)); r.error != .None && res.error == .None { res = r }
 		}
 		if mark, _ := reg_get(l.clsid, o.identity.registry_mark); mark == identity_aumid(o.identity) {
-			if !reg_delete_tree(l.clsid) && res.error == .None { res = {.System, (strings.concatenate(context.temp_allocator, []string{"cannot delete HKCU\\", l.clsid}) or_else "")} }
+			if !reg_delete_tree(l.clsid) && res.error == .None { res = {.System, (strings.concatenate([]string{"cannot delete HKCU\\", l.clsid}, context.temp_allocator) or_else "")} }
 			_ = reg_delete_if_empty(l.clsids)
 		}
 	}
@@ -171,7 +171,7 @@ thumbnails_remove :: proc(o: ^Integration_Options) -> Result {
 handler_remove :: proc(o: ^Integration_Options, l: Thumbnails_Layout, class: string) -> Result {
 	key := handler_key(l, class)
 	if !handler_named(o, l, class) { return {} }
-	if !reg_delete_tree(key) { return {.System, (strings.concatenate(context.temp_allocator, []string{"cannot delete HKCU\\", key}) or_else "")} }
+	if !reg_delete_tree(key) { return {.System, (strings.concatenate([]string{"cannot delete HKCU\\", key}, context.temp_allocator) or_else "")} }
 	shell_ex := reg_join(l.classes, class, "ShellEx")
 	if reg_delete_if_empty(shell_ex) { _ = reg_delete_if_empty(reg_join(l.classes, class)) }
 	return {}
@@ -183,8 +183,8 @@ handler_remove :: proc(o: ^Integration_Options, l: Thumbnails_Layout, class: str
 @(private = "file")
 dll_remove :: proc(path: string) {
 	if path == "" { return }
-	old := (strings.concatenate(context.temp_allocator, []string{path, OLD_SUFFIX}) or_else "")
-	if os.path_exists(old) { _ = os.remove(old) }
-	if !os.path_exists(path) || os.remove(path) == .None { return }
-	_ = os.rename_err(path, old)
+	old := (strings.concatenate([]string{path, OLD_SUFFIX}, context.temp_allocator) or_else "")
+	if os.exists(old) { _ = os.remove(old) }
+	if !os.exists(path) || os.remove(path) == .None { return }
+	_ = os.rename(path, old)
 }

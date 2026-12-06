@@ -38,16 +38,10 @@ write_parts :: proc(path: string, parts: [][]byte, flush: bool, private: bool = 
 // holds it open (a download cut at the program's end) marks it deleted, and it goes when that handle closes; without it
 // the remove failed and the part stayed. (`private`: the folder's access list, as any file.)
 @(private)
-writer_temp_open :: proc(path: string, private: bool) -> (^os.File, bool) {
+writer_temp_open :: proc(path: string, private: bool) -> (os.File, bool) {
 	h := win.CreateFileW(wide(path), win.GENERIC_WRITE, win.FILE_SHARE_READ | win.FILE_SHARE_DELETE, nil, win.CREATE_ALWAYS, win.FILE_ATTRIBUTE_NORMAL, nil)
-	if h == win.INVALID_HANDLE_VALUE { return nil, false }
-	f := memory.allocator_new(os.heap_allocator(), os.File)
-	if f == nil {
-		win.CloseHandle(h)
-		return nil, false
-	}
-	f^ = os.File{fd = -1, handle = h, open = true, allocator = os.heap_allocator()}
-	return f, true
+	if h == win.INVALID_HANDLE_VALUE { return {}, false }
+	return os.File{descriptor = -1, handle = rawptr(h), kind = .Handle}, true
 }
 
 replace :: proc(from, to: string, durable: bool) -> bool {
@@ -142,7 +136,7 @@ kernel32_replace :: #foreign "system:Kernel32.lib"
 temp_form_init :: proc "contextless" () {
 	context = Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
 	if t := temp_named(); t != "" { _ = temp_form(t, context.temp_allocator, #location()) }
-	memory.allocator_free_all(context.temp_allocator)
+	memory.free_all(context.temp_allocator)
 }
 
 // The temporary folder in the system's form (temp_dir): the one kept when its name has not changed, else read on the
@@ -151,28 +145,28 @@ temp_form_init :: proc "contextless" () {
 temp_form :: proc(named: string, allocator: Allocator, loc: Source_Place) -> string {
 	{
 		sync.mutex_lock(&temp_lock); defer sync.mutex_unlock(&temp_lock)
-		if temp_kept_form != "" && named == temp_kept_named { return strings.clone_or_empty(allocator, temp_kept_form) }
+		if temp_kept_form != "" && named == temp_kept_named { return (strings.clone(temp_kept_form, allocator) or_else "") }
 	}
 	base.blocking("fsx.temp_dir", loc)   // (the long names are read on the disk)
 	form := system_form(named, os.heap_allocator())
 	sync.mutex_lock(&temp_lock); defer sync.mutex_unlock(&temp_lock)
 	if temp_kept_form != "" {
-		memory.allocator_free_string(os.heap_allocator(), temp_kept_named)
-		memory.allocator_free_string(os.heap_allocator(), temp_kept_form)
+		memory.free(temp_kept_named, os.heap_allocator())
+		memory.free(temp_kept_form, os.heap_allocator())
 	}
-	temp_kept_named, temp_kept_form = strings.clone_or_empty(os.heap_allocator(), named), form
-	return strings.clone_or_empty(allocator, form)
+	temp_kept_named, temp_kept_form = (strings.clone(named, os.heap_allocator()) or_else ""), form
+	return (strings.clone(form, allocator) or_else "")
 }
 
 // A path as the system gives one: backslashes, the long name of each folder that exists (GetLongPathNameW: `RUNNER~1`
 // becomes `runneradmin`), no separator at its end (a root such as `C:\` keeps its own).
 @(private)
 system_form :: proc(path: string, allocator: Allocator) -> string {
-	p, _ := strings.replace_all(context.temp_allocator, path, "/", "\\")
+	p, _ := strings.replace_all(path, "/", "\\", context.temp_allocator)
 	if long := long_name(p); long != "" { p = long }
 	trimmed := strings.trim_right(p, "\\")
-	if trimmed == "" || strings.has_suffix(trimmed, ":") { return strings.clone_or_empty(allocator, p) }
-	return strings.clone_or_empty(allocator, trimmed)
+	if trimmed == "" || strings.has_suffix(trimmed, ":") { return (strings.clone(p, allocator) or_else "") }
+	return (strings.clone(trimmed, allocator) or_else "")
 }
 
 // The long form of a path that exists (temp memory); "" when the system gives none (a path that does not exist).
@@ -181,7 +175,7 @@ long_name :: proc(path: string) -> string {
 	w := wide(path)
 	n := win.GetLongPathNameW(w, nil, 0)
 	if n == 0 { return "" }
-	buf := memory.allocator_make_slice(context.temp_allocator, u16, int(n))
+	buf := (memory.make_slice(u16, int(n), context.temp_allocator) or_else nil)
 	got := win.GetLongPathNameW(w, cast(win.LPCWSTR)raw_data(buf), n)   // (declared const; the system writes it)
 	if got == 0 || got >= n { return "" }
 	s, err := win.utf16_to_utf8(buf[:got], context.temp_allocator)
@@ -221,7 +215,7 @@ read_open :: proc(path: string, max_size: i64, allocator: Allocator) -> (buf: []
 	if !win.GetFileInformationByHandle(h, &before) || before.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY != 0 { return nil, .No }
 	size := i64(before.nFileSizeHigh) << 32 | i64(before.nFileSizeLow)
 	if size > max_size { return nil, .No }
-	buf = memory.allocator_make_slice(allocator, byte, int(size))
+	buf = (memory.make_slice(byte, int(size), allocator) or_else nil)
 	n := 0
 	for n < len(buf) {
 		ov: win.OVERLAPPED
@@ -233,7 +227,7 @@ read_open :: proc(path: string, max_size: i64, allocator: Allocator) -> (buf: []
 	}
 	same := win.GetFileInformationByHandle(h, &after) && after.nFileSizeHigh == before.nFileSizeHigh && after.nFileSizeLow == before.nFileSizeLow && after.ftLastWriteTime == before.ftLastWriteTime
 	if n == len(buf) && same { return buf, .Whole }
-	memory.allocator_free_slice(allocator, buf)
+	memory.free(buf, allocator)
 	return nil, .Changed
 }
 
@@ -281,22 +275,22 @@ private_dir :: proc(dir: string, loc := #caller_location) -> bool {
 
 list_files :: proc(dir: string, allocator: Allocator = context.temp_allocator, loc := #caller_location) -> []Dir_File {
 	base.blocking("fsx.list_files", loc)
-	out := collections.array_alloc_make(allocator, Dir_File, 0)
+	out := collections.array_make(Dir_File, 0, allocator)
 	fd: win.WIN32_FIND_DATAW
-	h := win.FindFirstFileW(wide((strings.concatenate(context.temp_allocator, []string{dir, "\\*"}) or_else "")), &fd)
-	if h == win.INVALID_HANDLE_VALUE { return collections.array_alloc_slice(&out) }
+	h := win.FindFirstFileW(wide((strings.concatenate([]string{dir, "\\*"}, context.temp_allocator) or_else "")), &fd)
+	if h == win.INVALID_HANDLE_VALUE { return collections.to_slice(&out) }
 	defer win.FindClose(h)
 	for {
 		if fd.dwFileAttributes & win.FILE_ATTRIBUTE_DIRECTORY == 0 {
 			n := 0
 			for n < len(fd.cFileName) && fd.cFileName[n] != 0 { n += 1 }
 			if name, err := win.utf16_to_utf8(fd.cFileName[:n], allocator); err == nil {
-				collections.array_alloc_append(&out, Dir_File{name = name, size = i64(fd.nFileSizeHigh) << 32 | i64(fd.nFileSizeLow)})
+				collections.append(&out, Dir_File{name = name, size = i64(fd.nFileSizeHigh) << 32 | i64(fd.nFileSizeLow)})
 			}
 		}
 		if !win.FindNextFileW(h, &fd) { break }
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 // Each entry is made from FindFirstFileW / FindNextFileW's WIN32_FIND_DATAW alone: std:os reads the same records but
@@ -304,18 +298,18 @@ list_files :: proc(dir: string, allocator: Allocator = context.temp_allocator, l
 // junction); another reparse point (a cloud placeholder) is the folder or the file it stands for.
 read_folder :: proc(dir: string, allocator: Allocator = context.allocator, loc := #caller_location) -> ([]Folder_Entry, os.Error) {
 	base.blocking("fsx.read_folder", loc)
-	out := collections.array_alloc_make(allocator, Folder_Entry, 0)
+	out := collections.array_make(Folder_Entry, 0, allocator)
 	fd: win.WIN32_FIND_DATAW
 	sep := len(dir) > 0 && (dir[len(dir) - 1] == '\\' || dir[len(dir) - 1] == '/') ? "" : "\\"
-	h := win.FindFirstFileW(wide(long_path((strings.concatenate(context.temp_allocator, []string{dir, sep, "*"}) or_else ""))), &fd)
+	h := win.FindFirstFileW(wide(long_path((strings.concatenate([]string{dir, sep, "*"}, context.temp_allocator) or_else ""))), &fd)
 	if h == win.INVALID_HANDLE_VALUE {
 		e := win.GetLastError()
 		// (a drive's root has no "." entry: an empty one finds nothing at all)
 		attrs := win.GetFileAttributesW(wide(long_path(dir)))
 		if e == win.ERROR_FILE_NOT_FOUND && attrs != win.INVALID_FILE_ATTRIBUTES && attrs & win.FILE_ATTRIBUTE_DIRECTORY != 0 {
-			return collections.array_alloc_slice(&out), .None
+			return collections.to_slice(&out), .None
 		}
-		collections.array_alloc_destroy(&out)
+		collections.destroy(&out)
 		return nil, folder_error(e)
 	}
 	defer win.FindClose(h)
@@ -324,7 +318,7 @@ read_folder :: proc(dir: string, allocator: Allocator = context.allocator, loc :
 		for n < len(fd.cFileName) && fd.cFileName[n] != 0 { n += 1 }
 		dot := (n == 1 && fd.cFileName[0] == '.') || (n == 2 && fd.cFileName[0] == '.' && fd.cFileName[1] == '.')
 		if name, err := win.utf16_to_utf8(fd.cFileName[:n], allocator); dot && err == nil {
-			memory.allocator_free_string(allocator, name)
+			memory.free(name, allocator)
 		} else if err == nil {
 			a := fd.dwFileAttributes
 			kind: Path_Kind = .File
@@ -333,7 +327,7 @@ read_folder :: proc(dir: string, allocator: Allocator = context.allocator, loc :
 			case a & win.FILE_ATTRIBUTE_REPARSE_POINT != 0 && (tag == win.IO_REPARSE_TAG_SYMLINK || tag == win.IO_REPARSE_TAG_MOUNT_POINT): kind = .Link
 			case a & win.FILE_ATTRIBUTE_DIRECTORY != 0: kind = .Directory
 			}
-			collections.array_alloc_append(&out, Folder_Entry{
+			collections.append(&out, Folder_Entry{
 				name     = name,
 				size     = kind == .File ? i64(fd.nFileSizeHigh) << 32 | i64(fd.nFileSizeLow) : 0,
 				modified = win.FILETIME_as_unix_nanoseconds(fd.ftLastWriteTime) / 1_000_000,
@@ -343,7 +337,7 @@ read_folder :: proc(dir: string, allocator: Allocator = context.allocator, loc :
 		}
 		if !win.FindNextFileW(h, &fd) { break }
 	}
-	return collections.array_alloc_slice(&out), .None
+	return collections.to_slice(&out), .None
 }
 
 // The system's reason as std:os gives it, so a caller tells "refused" and "not there" apart as for its other errors.
@@ -352,11 +346,11 @@ folder_error :: proc(e: win.DWORD) -> os.Error {
 	// (the name is a file's; std:sys/windows does not name this code)
 	ERROR_DIRECTORY :: 267
 	switch e {
-	case win.ERROR_ACCESS_DENIED, win.ERROR_SHARING_VIOLATION: return os.Error.Permission_Denied
-	case win.ERROR_FILE_NOT_FOUND, win.ERROR_PATH_NOT_FOUND:   return os.General_Error.Not_Exist
-	case ERROR_DIRECTORY:                                      return os.General_Error.Invalid_Dir
+	case win.ERROR_ACCESS_DENIED, win.ERROR_SHARING_VIOLATION: return .Permission_Denied
+	case win.ERROR_FILE_NOT_FOUND, win.ERROR_PATH_NOT_FOUND:   return .Not_Found
+	case ERROR_DIRECTORY:                                      return .Invalid_Dir
 	}
-	return os.Platform_Error(e)
+	return .IO_Error
 }
 
 // A path past MAX_PATH with the "\\?\" prefix that lifts the limit (std:os does the same): a search in subfolders goes
@@ -364,9 +358,9 @@ folder_error :: proc(e: win.DWORD) -> os.Error {
 @(private = "file")
 long_path :: proc(path: string) -> string {
 	if len(path) < win.MAX_PATH - 12 || strings.has_prefix(path, `\\?\`) { return path }
-	p, _ := strings.replace_all(context.temp_allocator, path, "/", `\`)
-	if strings.has_prefix(p, `\\`) { return (strings.concatenate(context.temp_allocator, []string{`\\?\UNC\`, p[2:]}) or_else "") }
-	if len(p) >= 3 && p[1] == ':' && p[2] == '\\' { return (strings.concatenate(context.temp_allocator, []string{`\\?\`, p}) or_else "") }
+	p, _ := strings.replace_all(path, "/", `\`, context.temp_allocator)
+	if strings.has_prefix(p, `\\`) { return (strings.concatenate([]string{`\\?\UNC\`, p[2:]}, context.temp_allocator) or_else "") }
+	if len(p) >= 3 && p[1] == ':' && p[2] == '\\' { return (strings.concatenate([]string{`\\?\`, p}, context.temp_allocator) or_else "") }
 	return path
 }
 
@@ -394,7 +388,7 @@ path_kind :: proc(path: string, loc := #caller_location) -> Path_Kind {
 
 // What `path` reaches, links followed: .Directory (size 0), .File (its size), or .Absent. Never calls std:os's
 // os.stat, which aliases the caller's path string in File_Info.fullpath for every reparse point (junctions, symlinks,
-// cloud files), making os.file_info_delete free the caller's path.
+// cloud files), making os.file_info_destroy free the caller's path.
 stat_follow :: proc(path: string, loc := #caller_location) -> (kind: Path_Kind, size: i64) {
 	base.blocking("fsx.stat_follow", loc)
 	if path == "" { return .Absent, 0 }

@@ -4,7 +4,6 @@
 #import "base:runtime"
 fmt :: #import "std:format"
 mem :: #import "std:memory"
-virtual :: #import "std:os"
 #import "std:strings"
 #import "std:sys/linux"
 #import "std:sys/posix"
@@ -31,15 +30,15 @@ testkit :: #import "../testkit"
 test_conn :: proc(t: ^testing.T) -> (c: ^Conn, peer: i32) {
 	pair: [2]i32
 	testing.expect_value(t, (proc "contextless" (_d: linux.Address_Family, _t: linux.Socket_Type, _p: linux.Protocol, _sv: ^[2]i32) -> linux.Errno { _s := i64(intrinsics.syscall(uintptr(53), uintptr(u16(_d)), uintptr(i32(_t)), uintptr(i32(_p)), uintptr(_sv))); return linux.Errno(-_s) if _s < 0 else .NONE })(.UNIX, .STREAM, .HOPOPT, &pair), linux.Errno.NONE)
-	c = mem.allocator_new(context.allocator, Conn)
+	c = (mem.new(Conn, context.allocator) or_else nil)
 	c.allocator = context.allocator
 	c.fd, c.serial, c.state = i32(pair[0]), 1, .Ready
-	c.in_buf = collections.array_alloc_make(c.allocator, u8, 0)
-	c.waiters = collections.array_alloc_make(c.allocator, Waiter, 0)
-	c.reply_arenas = collections.array_alloc_make(c.allocator, ^virtual.Growing_Arena, 0)
-	c.subs = collections.array_alloc_make(c.allocator, Subscription, 0)
-	c.pending = collections.array_alloc_make(c.allocator, Pending, 0)
-	_ = virtual.growing_arena_init(&c.msg_arena)
+	c.in_buf = collections.array_make(u8, 0, c.allocator)
+	c.waiters = collections.array_make(Waiter, 0, c.allocator)
+	c.reply_arenas = collections.array_make(^mem.Growing_Arena, 0, c.allocator)
+	c.subs = collections.array_make(Subscription, 0, c.allocator)
+	c.pending = collections.array_make(Pending, 0, c.allocator)
+	c.msg_arena = mem.growing_arena_make(os.page_allocator())
 	set_nonblocking(c.fd)
 	return c, pair[1]
 }
@@ -48,14 +47,14 @@ test_conn :: proc(t: ^testing.T) -> (c: ^Conn, peer: i32) {
 says :: proc(peer: i32, reply_to: u32, text: string) {
 	w := writer_make(context.temp_allocator)
 	w_string(&w, text)
-	linux.send(peer, build_message(100 + reply_to, .Method_Return, 0, "", "", "", ":1.1", "", reply_to, "s", collections.array_alloc_slice(&w.buf), context.temp_allocator), {.NOSIGNAL})
+	linux.send(peer, build_message(100 + reply_to, .Method_Return, 0, "", "", "", ":1.1", "", reply_to, "s", collections.to_slice(&w.buf), context.temp_allocator), {.NOSIGNAL})
 }
 
 @(private = "file")
 signal :: proc(peer: i32, member: string) {
 	w := writer_make(context.temp_allocator)
 	w_string(&w, "the signal's body, long enough to take the place of a reply's in the arena")
-	linux.send(peer, build_message(900, .Signal, 0, "/p", "i.f", member, "", "", 0, "s", collections.array_alloc_slice(&w.buf), context.temp_allocator), {.NOSIGNAL})
+	linux.send(peer, build_message(900, .Signal, 0, "/p", "i.f", member, "", "", 0, "s", collections.to_slice(&w.buf), context.temp_allocator), {.NOSIGNAL})
 }
 
 @(private = "file")
@@ -126,19 +125,19 @@ a_call_within_a_call :: proc(t: ^testing.T) {
 	c, peer := test_conn(t)
 	defer { conn_close(c); linux.close(peer) }
 	n := Nested{c = c}
-	collections.array_alloc_append(&c.subs, Subscription{member = "Now", handler = nested_handler, user = &n})
+	collections.append(&c.subs, Subscription{member = "Now", handler = nested_handler, user = &n})
 	signal(peer, "Now")
 	says(peer, 1, "for the outer call")
 	says(peer, 2, "for the inner call")
-	start := os.tick_now()
+	start := time.monotonic_now()
 	msg, ok := call(c, "d", "/p", "i.f", "outer", "", nil, 2000)
 	testing.expect(t, ok, "the outer call has its reply")
 	testing.expect_value(t, text_of(&msg), "for the outer call")
 	testing.expect(t, n.ok, "the inner call has its reply")
 	testing.expect_value(t, n.inner, "for the inner call")
 	testing.expect_value(t, n.calls, 1)
-	testing.expect(t, os.tick_since(start) < time.Second, "no timeout")
-	collections.array_alloc_clear(&c.subs)
+	testing.expect(t, time.monotonic_since(start) < time.Second, "no timeout")
+	collections.clear(&c.subs)
 }
 
 @(private = "file")
@@ -149,11 +148,11 @@ Drain :: struct { peer: i32, got: int, want: int }
 a_full_socket_is_waited_for :: proc(t: ^testing.T) {
 	c, peer := test_conn(t)
 	defer { conn_close(c); linux.close(peer) }
-	big := mem.allocator_make_slice(context.allocator, u8, 4 * 1024 * 1024)
-	defer mem.allocator_free_slice(context.allocator, big)
+	big := (mem.make_slice(u8, 4 * 1024 * 1024, context.allocator) or_else nil)
+	defer mem.free(big, context.allocator)
 	d := Drain{peer = peer, want = len(big)}
 	th := thread.create_and_start_with_poly_data(&d, proc(d: ^Drain) {
-		thread.sleep_milliseconds(i64(100 * time.Millisecond) / 1_000_000)
+		thread.sleep(100 * time.Millisecond)
 		buf: [64 * 1024]u8
 		for d.got < d.want {
 			n, err := linux.recv(d.peer, buf[:], {})
@@ -195,7 +194,7 @@ a_lost_bus_runs_what_waits :: proc(t: ^testing.T) {
 a_broken_stream_ends_the_connection :: proc(t: ^testing.T) {
 	c, peer := test_conn(t)
 	defer { conn_close(c); linux.close(peer) }
-	junk := mem.allocator_make_slice(context.temp_allocator, u8, 32)
+	junk := (mem.make_slice(u8, 32, context.temp_allocator) or_else nil)
 	for &b in junk { b = 'x' }
 	linux.send(peer, junk, {.NOSIGNAL})
 	dispatch(c)
@@ -262,9 +261,9 @@ a_silent_peer_is_given_up :: proc(t: ^testing.T) {
 	c, peer := test_conn(t)
 	defer { conn_close(c); linux.close(peer) }
 	buf: [AUTH_LINE_BYTES]u8
-	start := os.tick_now()
+	start := time.monotonic_now()
 	testing.expect_value(t, read_line(c.fd, buf[:], TEST_SILENCE_MS), "")
-	testing.expect(t, os.tick_since(start) < time.Second, "within its limit")
+	testing.expect(t, time.monotonic_since(start) < time.Second, "within its limit")
 }
 
 // The whole of it: a listener whose backlog took the connection and that nobody serves.
@@ -280,9 +279,9 @@ a_bus_that_never_answers_is_no_bus :: proc(t: ^testing.T) {
 	copy(sa.sun_path[:], string(TEST_SOCKET))
 	testing.expect_value(t, linux.bind(listener, &sa), linux.Errno.NONE)
 	testing.expect_value(t, linux.listen(listener, 1), linux.Errno.NONE)
-	start := os.tick_now()
+	start := time.monotonic_now()
 	testing.expect(t, connect_bus_address("unix:path=" + TEST_SOCKET) == nil)
-	testing.expect(t, time.duration_milliseconds(os.tick_since(start)) < 2 * HANDSHAKE_MS, "within the handshake's limit")
+	testing.expect(t, time.duration_milliseconds(time.monotonic_since(start)) < 2 * HANDSHAKE_MS, "within the handshake's limit")
 }
 
 @(test)
@@ -310,7 +309,7 @@ a_timed_out_handler_that_calls :: proc(t: ^testing.T) {
 	defer { conn_close(c); linux.close(peer) }
 	re := Reentry{c = c}
 	for i in 0 ..< TEST_EXPIRED {
-		collections.array_alloc_append(&c.pending, Pending{serial = u32(1000 + i), user = &re, deadline = 1, handler = proc(user: rawptr, status: Call_Status, msg: ^Message) {
+		collections.append(&c.pending, Pending{serial = u32(1000 + i), user = &re, deadline = 1, handler = proc(user: rawptr, status: Call_Status, msg: ^Message) {
 			x := (^Reentry)(user)
 			x.calls += 1
 			call(x.c, "d", "/p", "i.f", "m", "", nil, TEST_SILENCE_MS)
@@ -333,12 +332,12 @@ a_descriptor_goes_with_its_call :: proc(t: ^testing.T) {
 	w := writer_make(context.temp_allocator)
 	w_u32(&w, 0)   // (the 'h': the first descriptor)
 	fds := [1]i32{i32(pipe[1])}
-	_, refused := call_with_fds(c, "d", "/p", "i.f", "m", "h", collections.array_alloc_slice(&w.buf), fds[:], TEST_SILENCE_MS)
+	_, refused := call_with_fds(c, "d", "/p", "i.f", "m", "h", collections.to_slice(&w.buf), fds[:], TEST_SILENCE_MS)
 	testing.expect(t, !refused, "no agreement: nothing sent")
 
 	c.unix_fds = true
 	says(peer, 1, "ok")   // (its answer, ready: the call's serial is 1)
-	_, ok := call_with_fds(c, "d", "/p", "i.f", "m", "h", collections.array_alloc_slice(&w.buf), fds[:], TEST_CALL_MS)
+	_, ok := call_with_fds(c, "d", "/p", "i.f", "m", "h", collections.to_slice(&w.buf), fds[:], TEST_CALL_MS)
 	testing.expect(t, ok, "answered")
 
 	buf: [512]u8
@@ -396,21 +395,21 @@ mock_bus_peer :: proc(peer: i32) {
 	if !send_all(i32(peer), transmute([]u8)ok_line) { return }
 	if read_line(i32(peer), line_buf[:], TEST_CALL_MS) != "BEGIN" { return }
 
-	in_buf := collections.array_alloc_make(context.temp_allocator, u8, 0)
+	in_buf := collections.array_make(u8, 0, context.temp_allocator)
 	chunk: [4096]u8
 	for {
 		n, err := linux.recv(peer, chunk[:], {})
 		if err == .EINTR { continue }
 		if err != .NONE || n <= 0 { return }
-		collections.array_alloc_append_slice(&in_buf, chunk[:n])
+		collections.append_slice(&in_buf, chunk[:n])
 		for in_buf.count >= MIN_MESSAGE_BYTES {
-			msg, total, parsed := parse_message(collections.array_alloc_slice(&in_buf), context.temp_allocator)
+			msg, total, parsed := parse_message(collections.to_slice(&in_buf), context.temp_allocator)
 			if !parsed {
 				if total < 0 { return }
 				break
 			}
-			copy(collections.array_alloc_slice(&in_buf), collections.array_alloc_slice(&in_buf)[total:])
-			_ = collections.array_alloc_resize(&in_buf, in_buf.count - total)
+			copy(collections.to_slice(&in_buf), collections.to_slice(&in_buf)[total:])
+			_ = collections.resize(&in_buf, in_buf.count - total)
 			if msg.type == .Method_Call && (msg.flags & FLAG_NO_REPLY_EXPECTED) == 0 {
 				says(peer, msg.serial, msg.member == "Hello" ? ":1.42" : "ok")
 			}
@@ -426,8 +425,8 @@ a_connection_stays_on_its_own_allocator :: proc(t: ^testing.T) {
 	listener, err := linux.socket(.UNIX, .STREAM, {}, .HOPOPT)
 	testing.expect_value(t, err, linux.Errno.NONE)
 	defer linux.close(listener)
-	sock_path := fmt.printf_alloc(context.temp_allocator, "/tmp/gui_toolkit_dbus_alloc_test_%d", fmt.value(posix.getpid()))
-	sock_cstr := strings.clone_to_cstring(context.temp_allocator, sock_path)
+	sock_path := fmt.temp("/tmp/gui_toolkit_dbus_alloc_test_{}", posix.getpid())
+	sock_cstr := (strings.clone_to_cstring(sock_path, context.temp_allocator) or_else nil)
 	linux.unlink(sock_cstr)
 	defer linux.unlink(sock_cstr)
 	sa: linux.Sock_Addr_Un
@@ -440,7 +439,7 @@ a_connection_stays_on_its_own_allocator :: proc(t: ^testing.T) {
 	th := thread.create_and_start_with_poly_data(&bus, mock_bus_serve)
 	defer { thread.join(th); thread.destroy(th) }
 
-	addr := fmt.printf_alloc(context.temp_allocator, "unix:path=%s", fmt.value(sock_path))
+	addr := fmt.temp("unix:path={}", sock_path)
 
 	// 1. Heap-allocated connection (as platform.session_bus opens it) under a tracking context.allocator: zero blocks tracked.
 	; {

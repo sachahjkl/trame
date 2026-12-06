@@ -5,7 +5,6 @@
 // Writer (the arg_* helpers wrap the common shapes); call() blocks until the reply (bounded), call_async() returns at
 // once and runs a handler when the reply arrives through dispatch().
 
-virtual :: #import "std:os"
 #import "std:strings"
 #import "std:sys/posix"
 time :: #import "std:temporal"
@@ -32,17 +31,17 @@ call :: proc(c: ^Conn, destination, path, iface, member, signature: string, body
 // The reply of the call of `serial`, sent just before (call, call_with_fds).
 @(private)
 call_wait :: proc(c: ^Conn, serial: u32, timeout_ms: int) -> (msg: Message, ok: bool) {
-	deadline := os.tick_now()
+	deadline := time.monotonic_now()
 	limit := timeout_ms > 0 ? timeout_ms : DEFAULT_CALL_TIMEOUT_MS
 	depth := c.waiters.count
 	if depth == c.reply_arenas.count {
-		a := memory.allocator_new(c.allocator, virtual.Growing_Arena)
-		_ = virtual.growing_arena_init(a)
-		collections.array_alloc_append(&c.reply_arenas, a)
+		a := (memory.new(memory.Growing_Arena, c.allocator) or_else nil)
+		a^ = memory.growing_arena_make(os.page_allocator())
+		collections.append(&c.reply_arenas, a)
 	}
-	virtual.growing_arena_free_all(c.reply_arenas.data[depth])
-	collections.array_alloc_append(&c.waiters, Waiter{serial = serial})
-	defer collections.array_alloc_pop_or_zero(&c.waiters)
+	memory.clear(c.reply_arenas.data[depth])
+	collections.append(&c.waiters, Waiter{serial = serial})
+	defer (collections.pop(&c.waiters) or_else {})
 	for {
 		// (what an outer call read and had not routed yet, when this is a call in a handler: the socket has nothing more to say)
 		route_buffered(c)
@@ -63,8 +62,8 @@ call_async :: proc(c: ^Conn, destination, path, iface, member, signature: string
 	serial := send_message(c, .Method_Call, call_flags(interactive), path, iface, member, destination, "", 0, signature, body)
 	if serial == 0 { return false }
 	dl: i64 = 0
-	if deadline_ms > 0 { dl = os.tick_now().nanoseconds + i64(deadline_ms) * NS_PER_MS }
-	collections.array_alloc_append(&c.pending, Pending{serial = serial, handler = handler, user = user, deadline = dl})
+	if deadline_ms > 0 { dl = i64(time.monotonic_now()) + i64(deadline_ms) * NS_PER_MS }
+	collections.append(&c.pending, Pending{serial = serial, handler = handler, user = user, deadline = dl})
 	return true
 }
 
@@ -99,7 +98,7 @@ reply_error :: proc(c: ^Conn, to: ^Message, error_name, message: string) -> bool
 	if !conn_open(c) { return false }
 	w := writer_make(context.temp_allocator)
 	w_string(&w, message)
-	return send_message(c, .Error, 0, "", "", "", to.sender, error_name, to.serial, "s", collections.array_alloc_slice(&w.buf)) != 0
+	return send_message(c, .Error, 0, "", "", "", to.sender, error_name, to.serial, "s", collections.to_slice(&w.buf)) != 0
 }
 
 // A message can go: Hello goes before the connection is Ready.
@@ -118,8 +117,8 @@ send_message :: proc(c: ^Conn, type: Msg_Type, flags: u8, path, iface, member, d
 }
 
 @(private)
-remaining_ms :: proc(start: time.Tick, limit_ms: int) -> int {
-	el := int(time.duration_milliseconds(os.tick_since(start)))
+remaining_ms :: proc(start: time.Monotonic_Instant, limit_ms: int) -> int {
+	el := int(time.duration_milliseconds(time.monotonic_since(start)))
 	r := limit_ms - el
 	return r < 0 ? 0 : r
 }
@@ -135,7 +134,7 @@ dispatch :: proc(c: ^Conn) {
 	if c == nil { return }
 	if c.state != .Lost { drain_socket(c) }
 	route_buffered(c)
-	if c.state == .Lost { collections.array_alloc_clear(&c.in_buf) }
+	if c.state == .Lost { collections.clear(&c.in_buf) }
 	expire_pending(c)
 }
 
@@ -153,7 +152,7 @@ drain_socket :: proc(c: ^Conn) {
 	for {
 		n := recv(c.fd, &buf[0], len(buf), 0)
 		if n > 0 {
-			collections.array_alloc_append_slice(&c.in_buf, buf[:n])
+			collections.append_slice(&c.in_buf, buf[:n])
 			if n < len(buf) { break }   // likely drained; a full read loops to catch backlog
 			continue
 		}
@@ -173,21 +172,21 @@ drain_socket :: proc(c: ^Conn) {
 route_buffered :: proc(c: ^Conn) {
 	for c.in_buf.count >= MIN_MESSAGE_BYTES {
 		// (back to where it was, not emptied: a handler that calls comes here again under its own message)
-		temp := virtual.growing_arena_temp_begin(&c.msg_arena)
-		msg, total, ok := parse_message(collections.array_alloc_slice(&c.in_buf), mem_arena_allocator(c))
+		temp := memory.mark(&c.msg_arena)
+		msg, total, ok := parse_message(collections.to_slice(&c.in_buf), mem_arena_allocator(c))
 		if !ok {
-			virtual.growing_arena_temp_end(temp)
+			memory.reset(&c.msg_arena, temp)
 			// no message can be told from the next in what follows: the connection is over
-			if total < 0 { conn_lost(c); collections.array_alloc_clear(&c.in_buf) }
+			if total < 0 { conn_lost(c); collections.clear(&c.in_buf) }
 			break
 		}
 		// the consumed bytes go first: the message is a copy, and a handler that calls must not meet it again
-		copy(collections.array_alloc_slice(&c.in_buf), collections.array_alloc_slice(&c.in_buf)[total:])
-		_ = collections.array_alloc_resize(&c.in_buf, c.in_buf.count - total)
+		copy(collections.to_slice(&c.in_buf), collections.to_slice(&c.in_buf)[total:])
+		_ = collections.resize(&c.in_buf, c.in_buf.count - total)
 		c.running += 1
 		route_one(c, &msg)
 		c.running -= 1
-		virtual.growing_arena_temp_end(temp)
+		memory.reset(&c.msg_arena, temp)
 	}
 }
 
@@ -195,23 +194,23 @@ route_buffered :: proc(c: ^Conn) {
 route_one :: proc(c: ^Conn, msg: ^Message) {
 	#partial switch msg.type {
 	case .Method_Return, .Error:
-		for &w, i in collections.array_alloc_slice(&c.waiters) {
+		for &w, i in collections.to_slice(&c.waiters) {
 			if w.done || w.serial != msg.reply_serial { continue }
 			// a copy of its own (msg's memory goes back when it is routed)
-			w.msg = message_clone(msg^, virtual.growing_arena_allocator(c.reply_arenas.data[i]))
+			w.msg = message_clone(msg^, memory.allocator(c.reply_arenas.data[i]))
 			w.done = true
 			return
 		}
-		for &p, i in collections.array_alloc_slice(&c.pending) {
+		for &p, i in collections.to_slice(&c.pending) {
 			if p.serial == msg.reply_serial {
 				h, u := p.handler, p.user
-				collections.array_alloc_unordered_remove(&c.pending, i)
+				collections.unordered_remove(&c.pending, i)
 				if h != nil { h(u, msg.type == .Method_Return ? .Ok : .Error, msg) }
 				return
 			}
 		}
 	case .Signal:
-		for &s in collections.array_alloc_slice(&c.subs) {
+		for &s in collections.to_slice(&c.subs) {
 			if s.iface != "" && s.iface != msg.iface { continue }
 			if s.member != "" && s.member != msg.member { continue }
 			if s.path != "" && s.path != msg.path { continue }
@@ -225,11 +224,11 @@ route_one :: proc(c: ^Conn, msg: ^Message) {
 // One expired call at a time, looked for anew: a handler that calls comes back here and moves the list under any index.
 @(private)
 expire_pending :: proc(c: ^Conn) {
-	now := os.tick_now().nanoseconds
+	now := i64(time.monotonic_now())
 	outer: for {
-		for p, i in collections.array_alloc_slice(&c.pending) {
+		for p, i in collections.to_slice(&c.pending) {
 			if c.state != .Lost && (p.deadline == 0 || now < p.deadline) { continue }
-			collections.array_alloc_unordered_remove(&c.pending, i)
+			collections.unordered_remove(&c.pending, i)
 			if p.handler != nil {
 				c.running += 1
 				p.handler(p.user, c.state == .Lost ? .Disconnected : .Timeout, nil)
@@ -252,44 +251,44 @@ subscribe :: proc(c: ^Conn, sender, path, iface, member: string, handler: Signal
 	rule := match_rule(sender, path, iface, member)
 	w := writer_make(context.temp_allocator)
 	w_string(&w, rule)
-	if !call_noreply(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", collections.array_alloc_slice(&w.buf)) {
+	if !call_noreply(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "AddMatch", "s", collections.to_slice(&w.buf)) {
 		return 0
 	}
 	c.next_sub_id += 1
-	collections.array_alloc_append(&c.subs, Subscription{
-		rule = strings.clone_or_empty(c.allocator, rule), iface = strings.clone_or_empty(c.allocator, iface), member = strings.clone_or_empty(c.allocator, member),
-		path = strings.clone_or_empty(c.allocator, path), handler = handler, user = user, id = c.next_sub_id,
+	collections.append(&c.subs, Subscription{
+		rule = (strings.clone(rule, c.allocator) or_else ""), iface = (strings.clone(iface, c.allocator) or_else ""), member = (strings.clone(member, c.allocator) or_else ""),
+		path = (strings.clone(path, c.allocator) or_else ""), handler = handler, user = user, id = c.next_sub_id,
 	})
 	return c.next_sub_id
 }
 
 unsubscribe :: proc(c: ^Conn, id: u32) {
-	for &s, i in collections.array_alloc_slice(&c.subs) {
+	for &s, i in collections.to_slice(&c.subs) {
 		if s.id != id { continue }
 		w := writer_make(context.temp_allocator)
 		w_string(&w, s.rule)
-		call_noreply(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RemoveMatch", "s", collections.array_alloc_slice(&w.buf))
-		memory.allocator_free_string(c.allocator, s.rule); memory.allocator_free_string(c.allocator, s.iface); memory.allocator_free_string(c.allocator, s.member); memory.allocator_free_string(c.allocator, s.path)
-		collections.array_alloc_unordered_remove(&c.subs, i)
+		call_noreply(c, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RemoveMatch", "s", collections.to_slice(&w.buf))
+		memory.free(s.rule, c.allocator); memory.free(s.iface, c.allocator); memory.free(s.member, c.allocator); memory.free(s.path, c.allocator)
+		collections.unordered_remove(&c.subs, i)
 		return
 	}
 }
 
 @(private)
 match_rule :: proc(sender, path, iface, member: string) -> string {
-	b := strings.allocator_builder_make(context.temp_allocator)
-	strings.allocator_builder_append_string(&b, "type='signal'")
-	add :: proc(b: ^strings.Allocator_Builder, key, val: string) {
+	b := strings.builder_make(0, context.temp_allocator)
+	strings.builder_write_string(&b, "type='signal'")
+	add :: proc(b: ^strings.Builder, key, val: string) {
 		if val == "" { return }
-		strings.allocator_builder_append_byte(b, ',')
-		strings.allocator_builder_append_string(b, key)
-		strings.allocator_builder_append_string(b, "='")
-		strings.allocator_builder_append_string(b, val)
-		strings.allocator_builder_append_byte(b, '\'')
+		strings.builder_write_byte(b, ',')
+		strings.builder_write_string(b, key)
+		strings.builder_write_string(b, "='")
+		strings.builder_write_string(b, val)
+		strings.builder_write_byte(b, '\'')
 	}
 	add(&b, "sender", sender)
 	add(&b, "interface", iface)
 	add(&b, "member", member)
 	add(&b, "path", path)
-	return strings.allocator_builder_to_string(&b)
+	return strings.to_string(&b)
 }

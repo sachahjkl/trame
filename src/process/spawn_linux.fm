@@ -16,6 +16,24 @@
 // overwritten by another's target.
 @(private = "file") SPAWN_SPARE_FD :: 16
 
+@(private)
+errno_to_os_error :: proc "contextless" (e: linux.Errno) -> os.Error {
+	#partial switch e {
+	case .NONE:            return .None
+	case .ENOENT, .ESRCH, .ECHILD: return .Not_Found
+	case .EPERM, .EACCES:  return .Permission_Denied
+	case .EEXIST:          return .Already_Exists
+	case .EINVAL:          return .Invalid_Argument
+	case .ENOMEM:          return .Out_Of_Memory
+	case .EPIPE:           return .Broken_Pipe
+	case .ENOSYS:          return .Unsupported
+	case .ETIMEDOUT:       return .Timeout
+	case .ENOTDIR:         return .Invalid_Dir
+	case .EISDIR:          return .Invalid_File
+	}
+	return .IO_Error
+}
+
 // The file that runs `name`: a bare name looked for in the absolute folders of PATH (the child's when `env` is
 // given, else this process's). In temp memory.
 @(private)
@@ -24,10 +42,10 @@ resolve :: proc(name: string, env: []string) -> (path: string, ok: bool) {
 	if env != nil {
 		for e in env { if strings.has_prefix(e, "PATH=") { path_env = e[len("PATH="):] } }
 	} else {
-		path_env = os.get_env(context.temp_allocator, "PATH")
+		path_env = os.get_env("PATH", context.temp_allocator)
 	}
 	return resolve_command(name, path_env, "", false, proc(p: string, _: rawptr) -> bool {
-		cp := strings.clone_to_cstring(context.temp_allocator, p)
+		cp, _ := strings.clone_to_cstring(p, context.temp_allocator)
 		st: linux.Stat
 		if linux.stat(cp, &st) != .NONE || !linux.S_ISREG(st.mode) { return false }
 		return linux.access(cp, linux.X_OK) == .NONE
@@ -39,24 +57,29 @@ resolve :: proc(name: string, env: []string) -> (path: string, ok: bool) {
 spawn :: proc(desc: os.Process_Desc, resolved: string) -> (p: os.Process, err: os.Error) {
 	argv := cstrings(desc.command)
 	envp := desc.env != nil ? env_cstrings(desc.env) : environment_cstrings()
-	dir: cstring = desc.working_dir != "" ? strings.clone_to_cstring(context.temp_allocator, desc.working_dir) : nil
+	dir: cstring
+	if desc.working_dir != "" { dir, _ = strings.clone_to_cstring(desc.working_dir, context.temp_allocator) }
 	null, nerr := linux.open("/dev/null", {.RDWR, .CLOEXEC})
-	if nerr != .NONE { return {}, os.Platform_Error(nerr) }
+	if nerr != .NONE { return {}, errno_to_os_error(nerr) }
 	defer linux.close(null)
 	fds := [3]i32{end_fd(desc.stdin, null), end_fd(desc.stdout, null), end_fd(desc.stderr, null)}
-	pid, serr := spawn_raw(strings.clone_to_cstring(context.temp_allocator, resolved), argv, envp, dir, fds[:])
-	if serr != .NONE { return {}, os.Platform_Error(serr) }
+	cresolved, _ := strings.clone_to_cstring(resolved, context.temp_allocator)
+	pid, serr := spawn_raw(cresolved, argv, envp, dir, fds[:])
+	if serr != .NONE { return {}, errno_to_os_error(serr) }
 	return os.process_open(int(pid))
 }
 
 @(private)
-end_fd :: proc(f: ^os.File, null: i32) -> i32 { return f != nil ? i32(os.fd(f)) : null }
+end_fd :: proc(f: os.File, null: i32) -> i32 {
+	if !os.file_is_valid(f) || f.kind == .Null { return null }
+	return i32(os.fd(f))
+}
 
 // A nil-terminated list of C strings in temp memory.
 @(private)
 cstrings :: proc(list: []string) -> [^]cstring {
-	out := memory.allocator_make_slice(context.temp_allocator, cstring, len(list) + 1)
-	for s, i in list { out[i] = strings.clone_to_cstring(context.temp_allocator, s) }
+	out, _ := memory.make_slice(cstring, len(list) + 1, context.temp_allocator)
+	for s, i in list { out[i], _ = strings.clone_to_cstring(s, context.temp_allocator) }
 	return raw_data(out)
 }
 
@@ -64,12 +87,13 @@ cstrings :: proc(list: []string) -> [^]cstring {
 // os.environ appends a trailing "" from the final nil of posix.environ, which crashes Zig's startup).
 @(private)
 env_cstrings :: proc(list: []string) -> [^]cstring {
-	out := collections.array_alloc_make(context.temp_allocator, cstring, len(list) + 1)
+	out := collections.array_make(cstring, len(list) + 1, context.temp_allocator)
 	for s in list {
 		if s == "" || strings.index_byte(s, 0) >= 0 { continue }
-		collections.array_alloc_append(&out, strings.clone_to_cstring(context.temp_allocator, s))
+		cs, _ := strings.clone_to_cstring(s, context.temp_allocator)
+		_ = collections.append(&out, cs)
 	}
-	collections.array_alloc_append(&out, nil)
+	_ = collections.append(&out, nil)
 	return out.data
 }
 

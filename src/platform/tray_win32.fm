@@ -32,8 +32,8 @@ Native_Tray :: struct {
 @(private = "file") ICON_RESOURCE_VERSION :: 0x00030000   // CreateIconFromResourceEx: the format it reads
 
 // The process's: the TaskbarCreated message (the same number for every caller: atomic), the last id an icon was given (atomic).
-@(private) taskbar_created_msg: u32
-@(private) tray_next_id: u32
+@(private) taskbar_created_msg: Atomic(u32)
+@(private) tray_next_id: Atomic(u32)
 
 user32_tray :: #foreign "system:User32.lib"
 @(default_calling_convention = "system", private)
@@ -64,16 +64,16 @@ tray_event_from_notify :: proc(code: u32) -> (kind: Tray_Event_Kind, keyboard: b
 // exe's icon). nil when the system refused it.
 tray_create :: proc(w: ^Window, icon_png: []u8 = nil, tooltip: string = "") -> ^Tray {
 	if w == nil || w.hwnd == nil { return nil }
-	created := sync.atomic_load(&taskbar_created_msg)
+	created := taskbar_created_msg.load()
 	if created == 0 {
 		created = win.RegisterWindowMessageW(win.L("TaskbarCreated"))
-		sync.atomic_store(&taskbar_created_msg, created)
+		taskbar_created_msg.store(created)
 	}
 	// an elevated process still hears the shell's restart
 	ChangeWindowMessageFilterEx(w.hwnd, created, 1, nil)   // MSGFLT_ALLOW
-	t := memory.allocator_new(context.allocator, Tray)
+	t, _ := memory.new(Tray, context.allocator)
 	t.window = w
-	t.id = sync.atomic_add(&tray_next_id, 1) + 1
+	t.id = tray_next_id.add(1) + 1
 	t.auto_menu = true
 	t.tooltip = clone_string(tooltip)
 	if !tray_load_icon(t, icon_png) || !tray_add(t) {
@@ -81,7 +81,7 @@ tray_create :: proc(w: ^Window, icon_png: []u8 = nil, tooltip: string = "") -> ^
 		tray_free(t)
 		return nil
 	}
-	collections.array_alloc_append(&w.trays, t)
+	collections.append(&w.trays, t)
 	return t
 }
 
@@ -99,7 +99,7 @@ tray_destroy :: proc(t: ^Tray) {
 	if t == nil { return }
 	if t.added { tray_shell(.Delete, t) }
 	if w := t.window; w != nil {
-		for x, i in collections.array_alloc_slice(&w.trays) { if x == t { collections.array_alloc_unordered_remove(&w.trays, i); break } }
+		for x, i in collections.to_slice(&w.trays) { if x == t { collections.unordered_remove(&w.trays, i); break } }
 	}
 	tray_icons_free(t)
 	tray_free(t)
@@ -134,7 +134,7 @@ tray_set_icon_rgba :: proc(t: ^Tray, rgba: []u8, size: [2]int) -> bool {
 // The tooltip (127 UTF-16 units at most: longer text is cut at a character's boundary).
 tray_set_tooltip :: proc(t: ^Tray, text: string) -> bool {
 	if t == nil { return false }
-	memory.allocator_free_string(context.allocator, t.tooltip)
+	memory.free(t.tooltip, context.allocator)
 	t.tooltip = clone_string(text)
 	tray_ensure_added(t)
 	return tray_shell(.Modify, t)
@@ -185,7 +185,7 @@ tray_inject :: proc(t: ^Tray, code: u32, pos: [2]i32 = {}) {
 
 // Sends the window the shell's "TaskbarCreated" (the shell restarted): tests.
 tray_inject_shell_restart :: proc(w: ^Window) {
-	if created := sync.atomic_load(&taskbar_created_msg); created != 0 { win.SendMessageW(w.hwnd, created, 0, 0) }
+	if created := taskbar_created_msg.load(); created != 0 { win.SendMessageW(w.hwnd, created, 0, 0) }
 }
 
 ////////////////////////////////
@@ -196,7 +196,7 @@ tray_window_message :: proc(w: ^Window, msg: u32, wparam: win.WPARAM, lparam: wi
 	if msg == TRAY_MESSAGE {
 		code, id := u32(uintptr(lparam)) & 0xFFFF, (u32(uintptr(lparam)) >> 16) & 0xFFFF
 		t: ^Tray
-		for x in collections.array_alloc_slice(&w.trays) { if x.id & 0xFFFF == id { t = x; break } }
+		for x in collections.to_slice(&w.trays) { if x.id & 0xFFFF == id { t = x; break } }
 		if t == nil { return true }
 		kind, keyboard := tray_event_from_notify(code)
 		if kind == .None { return true }
@@ -206,12 +206,12 @@ tray_window_message :: proc(w: ^Window, msg: u32, wparam: win.WPARAM, lparam: wi
 			item, chosen := tray_menu_at(t, pos)
 			// (the menu's loop runs frames: the app may have ended the icon meanwhile)
 			if !chosen { return true }
-			for x in collections.array_alloc_slice(&w.trays) { if x == t { tray_push(t, {kind = .Menu_Item, item = item, pos = pos}); break } }
+			for x in collections.to_slice(&w.trays) { if x == t { tray_push(t, {kind = .Menu_Item, item = item, pos = pos}); break } }
 		}
 		return true
 	}
-	if created := sync.atomic_load(&taskbar_created_msg); created != 0 && msg == created {
-		for t in collections.array_alloc_slice(&w.trays) {
+	if created := taskbar_created_msg.load(); created != 0 && msg == created {
+		for t in collections.to_slice(&w.trays) {
 			t.added = false
 			if tray_add(t) { tray_push(t, {kind = .Recreated}) }
 		}
@@ -223,7 +223,7 @@ tray_window_message :: proc(w: ^Window, msg: u32, wparam: win.WPARAM, lparam: wi
 @(private)
 tray_destroy_all :: proc(w: ^Window) {
 	for w.trays.count > 0 { tray_destroy(w.trays.data[w.trays.count - 1]) }
-	collections.array_alloc_destroy(&w.trays)
+	collections.destroy(&w.trays)
 	w.trays = nil
 }
 
@@ -320,8 +320,8 @@ icon_from_rgba :: proc(rgba: []u8, size: [2]int) -> win.HICON {
 @(private = "file")
 tray_menu_at :: proc(t: ^Tray, pos: [2]i32) -> (id: int, ok: bool) {
 	if t == nil || t.menu.count == 0 { return 0, false }
-	ids := collections.array_alloc_make(context.temp_allocator, int, 0)
-	menu := tray_menu_build(collections.array_alloc_slice(&t.menu), &ids)
+	ids := collections.array_make(int, 0, context.temp_allocator)
+	menu := tray_menu_build(collections.to_slice(&t.menu), &ids)
 	if menu == nil { return 0, false }
 	defer win.DestroyMenu(menu)
 	hwnd := t.window.hwnd
@@ -361,7 +361,7 @@ tray_menu_build :: proc(items: []Tray_Menu_Item, ids: ^collections.Array(int)) -
 			if it.checked { flags |= win.MF_CHECKED }
 		case .Item:
 		}
-		collections.array_alloc_append(ids, it.id)
+		collections.append(ids, it.id)
 		win.AppendMenuW(menu, flags | win.MF_STRING, uintptr(ids.count), text)
 		// (AppendMenuW ignores MF_DEFAULT: the bold item is set apart, by its command)
 		if it.default { win.SetMenuDefaultItem(menu, u32(ids.count), 0) }

@@ -101,14 +101,14 @@ Fast_Start :: enum u8 {
 Mp4_Options :: struct {
 	fast_start:                Fast_Start,
 	minimum_fragment_duration: f64,         // seconds (Fragmented); <= 0: 1. A fragment starts on a key frame
-	creation_time:             time.Time,   // zero: now
+	creation_time:             time.Instant,   // zero: now
 }
 
 // The zero value is the defaults.
 Webm_Options :: struct {
 	append_only:              bool,        // no seek back: unknown sizes, no SeekHead and no duration (live streams)
 	minimum_cluster_duration: f64,         // seconds; <= 0: 1. A cluster starts on a key frame
-	creation_time:            time.Time,   // zero: now
+	creation_time:            time.Instant,   // zero: now
 }
 
 Format :: enum u8 { MP4, WebM }
@@ -121,7 +121,7 @@ Muxer :: struct {
 	tracks:        collections.Array(^Track_State),
 	started:       bool,
 	err:           Error,
-	creation_time: time.Time,
+	creation_time: time.Instant,
 	mp4:           Mp4_State,
 	webm:          Webm_State,
 }
@@ -162,6 +162,7 @@ mp4_open_file :: proc(path: string, o: Mp4_Options = Mp4_Options{}, allocator: A
 	if err != .None { return nil, .Open_Failed }
 	m := muxer_new(.MP4, .File, o.creation_time, allocator)
 	m.writer.file = file
+	m.writer.has_file = true
 	return m, mp4_start(m, o)
 }
 
@@ -186,6 +187,7 @@ webm_open_file :: proc(path: string, o: Webm_Options = Webm_Options{}, allocator
 	if err != .None { return nil, .Open_Failed }
 	m := muxer_new(.WebM, .File, o.creation_time, allocator)
 	m.writer.file = file
+	m.writer.has_file = true
 	return m, webm_start(m, o)
 }
 
@@ -199,13 +201,13 @@ webm_open_stream :: proc(write: Write_Proc, user: rawptr, o: Webm_Options = Webm
 webm_open :: proc{webm_open_file, webm_open_stream, webm_open_memory}
 
 @(private = "file")
-muxer_new :: proc(format: Format, sink: Sink, creation_time: time.Time, allocator: Allocator) -> ^Muxer {
-	m := memory.allocator_new(allocator, Muxer)
+muxer_new :: proc(format: Format, sink: Sink, creation_time: time.Instant, allocator: Allocator) -> ^Muxer {
+	m := (memory.new(Muxer, allocator) or_else nil)
 	m.format, m.allocator = format, allocator
 	m.writer.sink = sink
-	m.writer.data = collections.array_alloc_make(allocator, u8, 64 * 1024)
-	m.tracks = collections.array_alloc_make(allocator, ^Track_State, 0)
-	m.creation_time = creation_time == (time.Time{}) ? time.now() : creation_time
+	m.writer.data = collections.array_make(u8, 64 * 1024, allocator)
+	m.tracks = collections.array_make(^Track_State, 0, allocator)
+	m.creation_time = creation_time == (time.Instant{}) ? time.instant_now() : creation_time
 	return m
 }
 
@@ -223,7 +225,7 @@ add_video_track :: proc(m: ^Muxer, track: Video_Track) -> (Track, Error) {
 	if m.format == .WebM && track.codec != .VP8 && track.codec != .VP9 && track.codec != .AV1 { return 0, .Unsupported_Codec }
 	if track.codec == .HEVC && track.description == nil { return 0, .Invalid_Track }
 	_ctx_0 := context; _ctx_0.allocator = m.allocator; context = _ctx_0
-	t := memory.allocator_new(context.allocator, Track_State)
+	t := (memory.new(Track_State, context.allocator) or_else nil)
 	t.id = m.tracks.count + 1
 	t.is_video = true
 	t.video = track
@@ -231,7 +233,7 @@ add_video_track :: proc(m: ^Muxer, track: Video_Track) -> (Track, Error) {
 	t.video.description = t.description
 	t.annex_b = track.codec == .AVC && track.description == nil
 	t.configured = !t.annex_b
-	collections.array_alloc_append(&m.tracks, t)
+	collections.append(&m.tracks, t)
 	track_added(m, t)
 	return Track(t.id), .None
 }
@@ -244,14 +246,14 @@ add_audio_track :: proc(m: ^Muxer, track: Audio_Track) -> (Track, Error) {
 	if track.sample_rate < 1 || track.sample_rate > 0x7FFF_FFFF || track.channels < 1 || track.channels > 255 { return 0, .Invalid_Track }
 	if m.format == .WebM && track.codec != .Opus { return 0, .Unsupported_Codec }
 	_ctx_0 := context; _ctx_0.allocator = m.allocator; context = _ctx_0
-	t := memory.allocator_new(context.allocator, Track_State)
+	t := (memory.new(Track_State, context.allocator) or_else nil)
 	t.id = m.tracks.count + 1
 	t.audio = track
 	t.description = clone(track.description)
 	t.audio.description = t.description
 	t.adts = track.codec == .AAC && track.description == nil
 	t.configured = !t.adts
-	collections.array_alloc_append(&m.tracks, t)
+	collections.append(&m.tracks, t)
 	track_added(m, t)
 	return Track(t.id), .None
 }
@@ -318,7 +320,7 @@ finalize :: proc(m: ^Muxer) -> (data: []u8, err: Error) {
 		if err == .None && m.writer.failed { err = .Write_Failed }
 	}
 	if err == .None && m.writer.sink == .Memory {
-		data = collections.array_alloc_slice(&m.writer.data)
+		data = collections.to_slice(&m.writer.data)
 		m.writer.data = nil
 	}
 	destroy(m)
@@ -329,18 +331,18 @@ finalize :: proc(m: ^Muxer) -> (data: []u8, err: Error) {
 destroy :: proc(m: ^Muxer) {
 	if m == nil { return }
 	_ctx_0 := context; _ctx_0.allocator = m.allocator; context = _ctx_0
-	if m.writer.file != nil { os.close(m.writer.file) }
-	collections.array_alloc_destroy(&m.writer.data)
+	if m.writer.has_file { _ = os.close(m.writer.file) }
+	collections.destroy(&m.writer.data)
 	switch m.format {
 	case .MP4:  mp4_destroy(m)
 	case .WebM: webm_destroy(m)
 	}
-	for t in collections.array_alloc_slice(&m.tracks) {
-		memory.allocator_free_slice(context.allocator, t.description)
-		memory.allocator_free_ptr(context.allocator, t)
+	for t in collections.to_slice(&m.tracks) {
+		memory.free(t.description, context.allocator)
+		memory.free(t, context.allocator)
 	}
-	collections.array_alloc_destroy(&m.tracks)
-	memory.allocator_free_ptr(context.allocator, m)
+	collections.destroy(&m.tracks)
+	memory.free(m, context.allocator)
 }
 
 @(private = "file")
@@ -362,7 +364,7 @@ settle :: proc(m: ^Muxer, err: Error) -> Error {
 @(private)
 clone :: proc(data: []u8) -> []u8 {
 	if data == nil { return nil }
-	c := memory.allocator_make_slice(context.allocator, u8, len(data))
+	c := (memory.make_slice(u8, len(data), context.allocator) or_else nil)
 	copy(c, data)
 	return c
 }
@@ -412,8 +414,9 @@ Sink :: enum u8 { Memory, File, Stream }
 // not been given yet (the muxers patch sizes there, then flush). A write before `start` goes to the sink at once.
 @(private)
 Writer :: struct {
-	sink:   Sink,
-	file:   ^os.File,
+	sink:     Sink,
+	file:     os.File,
+	has_file: bool,
 	write:  Write_Proc,
 	user:   rawptr,
 	data:   collections.Array(u8),
@@ -437,8 +440,8 @@ writer_write :: proc(w: ^Writer, bytes: []u8) {
 	}
 	at := int(pos - w.start)
 	end := at + len(bytes)
-	if end > w.data.count { _ = collections.array_alloc_resize(&w.data, end) }   // (new bytes are zero: a gap left by a seek is zeros)
-	copy(collections.array_alloc_slice(&w.data)[at:end], bytes)
+	if end > w.data.count { _ = collections.resize(&w.data, end) }   // (new bytes are zero: a gap left by a seek is zeros)
+	copy(collections.to_slice(&w.data)[at:end], bytes)
 }
 
 @(private)
@@ -447,9 +450,9 @@ writer_seek :: proc(w: ^Writer, pos: i64) { w.pos = pos }
 @(private)
 writer_flush :: proc(w: ^Writer) {
 	if w.sink == .Memory || w.data.count == 0 { return }
-	sink_put(w, collections.array_alloc_slice(&w.data), w.start)
+	sink_put(w, collections.to_slice(&w.data), w.start)
 	w.start += i64(w.data.count)
-	collections.array_alloc_clear(&w.data)
+	collections.clear(&w.data)
 }
 
 @(private = "file")

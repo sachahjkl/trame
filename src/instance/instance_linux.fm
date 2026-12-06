@@ -15,7 +15,7 @@
 // taken, 2 a different identity, 0 refused (closing). The owner reads its socket in pump_messages, on the thread that
 // called owner_start, as the Windows owner gets its WM_COPYDATA in the message pump.
 
-endian :: #import "std:encoding/base"
+endian :: #import "std:bytes"
 fmt :: #import "std:format"
 #import "std:os"
 #import "std:strings"
@@ -53,12 +53,12 @@ Reply :: enum u8 { No_Window, Accepted, Other_Instance, Refused, Timeout }
 @(private = "file")
 runtime_dir :: proc() -> string {
 	dir := ""
-	if x := os.get_env(context.temp_allocator, "XDG_RUNTIME_DIR"); x != "" {
-		dir = (strings.concatenate(context.temp_allocator, []string{x, "/tk_instance"}) or_else "")
+	if x := os.get_env("XDG_RUNTIME_DIR", context.temp_allocator); x != "" {
+		dir = (strings.concatenate([]string{x, "/tk_instance"}, context.temp_allocator) or_else "")
 	} else {
-		dir = fmt.printf_alloc(context.temp_allocator, "/tmp/tk_instance-%d", fmt.value(linux.getuid()))
+		dir = fmt.temp("/tmp/tk_instance-{}", linux.getuid())
 	}
-	cdir := strings.clone_to_cstring(context.temp_allocator, dir)
+	cdir := (strings.clone_to_cstring(dir, context.temp_allocator) or_else nil)
 	linux.mkdir(cdir, {.IRUSR, .IWUSR, .IXUSR})
 	return dir_is_ours(cdir) ? dir : ""
 }
@@ -75,7 +75,7 @@ dir_is_ours :: proc(dir: cstring) -> bool {
 @(private)
 path_of :: proc(name, ext: string) -> string {
 	dir := runtime_dir()
-	return dir == "" ? "" : (strings.concatenate(context.temp_allocator, []string{dir, "/", name, ext}) or_else "")
+	return dir == "" ? "" : (strings.concatenate([]string{dir, "/", name, ext}, context.temp_allocator) or_else "")
 }
 
 @(private)
@@ -97,7 +97,7 @@ forward_once :: proc(name, identity: string, message: []byte, timeout_ms: int) -
 	if err != .NONE { return .No_Window }
 	defer linux.close(s)
 	if linux.connect(s, &addr) != .NONE { return .No_Window }   // nobody listens (starting, closing), no file, or a full backlog
-	deadline := time.tick_add(os.tick_now(), time.Duration(max(timeout_ms, 1)) * time.Millisecond)
+	deadline := time.monotonic_advance(time.monotonic_now(), time.Duration(max(timeout_ms, 1)) * time.Millisecond)
 	data := encode(identity, message)
 	head: [LENGTH_PREFIX_BYTES]u8
 	endian.put_u32(head[:], u32(len(data)), .Little)
@@ -116,9 +116,9 @@ forward_once :: proc(name, identity: string, message: []byte, timeout_ms: int) -
 
 // Until `s` can do what `events` says; false at the deadline.
 @(private = "file")
-wait_for :: proc(s: i32, events: linux.Fd_Poll_Events, deadline: time.Tick) -> bool {
+wait_for :: proc(s: i32, events: linux.Fd_Poll_Events, deadline: time.Monotonic_Instant) -> bool {
 	for {
-		left := time.duration_milliseconds(os.tick_diff(os.tick_now(), deadline))
+		left := time.duration_milliseconds(time.monotonic_diff(time.monotonic_now(), deadline))
 		if left <= 0 { return false }
 		fds := []linux.Poll_Fd{{fd = s, events = events}}
 		n, err := linux.poll(fds, i32(left) + 1)
@@ -129,7 +129,7 @@ wait_for :: proc(s: i32, events: linux.Fd_Poll_Events, deadline: time.Tick) -> b
 
 // All of `data` on the non-blocking socket: Accepted when it went, Timeout at the deadline, No_Window when the peer closed.
 @(private = "file")
-send_all :: proc(s: i32, data: []u8, deadline: time.Tick) -> Reply {
+send_all :: proc(s: i32, data: []u8, deadline: time.Monotonic_Instant) -> Reply {
 	at := 0
 	for at < len(data) {
 		n, err := linux.send(s, data[at:], {.NOSIGNAL})
@@ -157,16 +157,16 @@ send :: proc(o: Instance_Options, message: []byte) -> Outcome {
 // Takes the name of `o.name` or hands `message` to the copy that has it. Tries for up to `o.wait_ms` while the owner is
 // starting or closing; a silent owner ends the wait at once (it is busy or hung: not worth waiting for).
 acquire :: proc(o: Instance_Options, message: []byte) -> (Outcome, Owner) {
-	deadline := time.tick_add(os.tick_now(), time.Duration(wait_of(o)) * time.Millisecond)
-	lock_path := strings.clone_to_cstring(context.temp_allocator, path_of(o.name, ".lock"))
+	deadline := time.monotonic_advance(time.monotonic_now(), time.Duration(wait_of(o)) * time.Millisecond)
+	lock_path := (strings.clone_to_cstring(path_of(o.name, ".lock"), context.temp_allocator) or_else nil)
 	for {
 		fd, err := linux.open(lock_path, {.RDWR, .CREAT, .CLOEXEC}, {.IRUSR, .IWUSR})
 		if err != .NONE { return .Unresponsive, {} }   // (no runtime directory: carry on as if it was not asked)
 		if linux.flock(fd, {.EX, .NB}) == .NONE {
-			return .First, Owner{name = strings.clone_or_empty(context.allocator, o.name), identity = strings.clone_or_empty(context.allocator, o.identity), state = .Claimed, lock = fd}
+			return .First, Owner{name = (strings.clone(o.name, context.allocator) or_else ""), identity = (strings.clone(o.identity, context.allocator) or_else ""), state = .Claimed, lock = fd}
 		}
 		linux.close(fd)
-		left := int(time.duration_milliseconds(os.tick_diff(os.tick_now(), deadline)))
+		left := int(time.duration_milliseconds(time.monotonic_diff(time.monotonic_now(), deadline)))
 		switch forward_once(o.name, o.identity, message, max(left, FORWARD_MIN_MS)) {
 		case .Accepted:        return .Forwarded, {}
 		case .Other_Instance:  return .Other_Instance, {}
@@ -174,7 +174,7 @@ acquire :: proc(o: Instance_Options, message: []byte) -> (Outcome, Owner) {
 		case .No_Window, .Refused:
 		}
 		if left <= 0 { return .Unresponsive, {} }
-		threads.sleep_milliseconds(i64(ACQUIRE_RETRY_MS * time.Millisecond) / 1_000_000)
+		threads.sleep(ACQUIRE_RETRY_MS * time.Millisecond)
 	}
 }
 
@@ -187,13 +187,13 @@ owner_start :: proc(o: ^Owner, handler: Handler, user: rawptr) -> bool {
 	if !ok { return false }
 	s, err := linux.socket(.UNIX, .STREAM, {.CLOEXEC, .NONBLOCK}, .HOPOPT)
 	if err != .NONE { return false }
-	cpath := strings.clone_to_cstring(context.temp_allocator, path)
+	cpath := (strings.clone_to_cstring(path, context.temp_allocator) or_else nil)
 	linux.unlink(cpath)   // a socket left by an owner that crashed: the lock says it is ours now
 	if linux.bind(s, &addr) != .NONE || linux.listen(s, LISTEN_BACKLOG) != .NONE { linux.close(s); return false }
-	o.listen, o.sock, o.thread = s, strings.clone_or_empty(context.allocator, path), sync.current_thread_id()
+	o.listen, o.sock, o.thread = s, (strings.clone(path, context.allocator) or_else ""), sync.current_thread_id()
 	o.handler, o.user, o.state = handler, user, .Serving
 	sync.mutex_lock(&owners_mu)
-	collections.array_alloc_append(&owners, o)
+	collections.append(&owners, o)
 	sync.mutex_unlock(&owners_mu)
 	return true
 }
@@ -206,12 +206,12 @@ is_elevated :: proc() -> bool { return linux.geteuid() == 0 }
 owner_closing :: proc(o: ^Owner) {
 	if o.state == .Serving {
 		sync.mutex_lock(&owners_mu)
-		for x, i in collections.array_alloc_slice(&owners) { if x == o { collections.array_alloc_unordered_remove(&owners, i); break } }
-		if owners.count == 0 { collections.array_alloc_destroy(&owners); owners = nil }
+		for x, i in collections.to_slice(&owners) { if x == o { collections.unordered_remove(&owners, i); break } }
+		if owners.count == 0 { collections.destroy(&owners); owners = nil }
 		sync.mutex_unlock(&owners_mu)
 		linux.close(o.listen)
-		linux.unlink(strings.clone_to_cstring(context.temp_allocator, o.sock))
-		memory.allocator_free_string(context.allocator, o.sock)
+		linux.unlink((strings.clone_to_cstring(o.sock, context.temp_allocator) or_else nil))
+		memory.free(o.sock, context.allocator)
 		o.sock = ""
 	}
 	if o.state != .None { o.state = .Closing }
@@ -222,7 +222,7 @@ owner_stop :: proc(o: ^Owner) {
 	if o.state == .None { return }
 	owner_closing(o)
 	linux.close(o.lock)
-	memory.allocator_free_string(context.allocator, o.name); memory.allocator_free_string(context.allocator, o.identity)
+	memory.free(o.name, context.allocator); memory.free(o.identity, context.allocator)
 	o^ = {}
 }
 
@@ -234,10 +234,10 @@ raise_window :: proc(handle: rawptr) {}
 pump_messages :: proc() {
 	me := sync.current_thread_id()
 	sync.mutex_lock(&owners_mu)
-	mine := collections.array_alloc_make(context.temp_allocator, ^Owner, 0)
-	for o in collections.array_alloc_slice(&owners) { if o.thread == me { collections.array_alloc_append(&mine, o) } }
+	mine := collections.array_make(^Owner, 0, context.temp_allocator)
+	for o in collections.to_slice(&owners) { if o.thread == me { collections.append(&mine, o) } }
 	sync.mutex_unlock(&owners_mu)
-	for o in collections.array_alloc_slice(&mine) {
+	for o in collections.to_slice(&mine) {
 		for {
 			c, err := linux.accept(o.listen, cast(^linux.Sock_Addr_Un)nil, {.CLOEXEC})
 			if err != .NONE { break }   // EAGAIN: nobody waits
@@ -255,9 +255,9 @@ serve :: proc(o: ^Owner, c: i32) -> u8 {
 	if o.handler == nil { return 0 }
 	head: [LENGTH_PREFIX_BYTES]u8
 	if !read_full(c, head[:]) { return 0 }
-	n := int(endian.unchecked_get_u32le(head[:]))
+	n := int(endian.unchecked_get_u32_le(head[:]))
 	if n == 0 || n > ENVELOPE_MAX { return 0 }
-	data := memory.allocator_make_slice(context.temp_allocator, u8, int(n))
+	data := (memory.make_slice(u8, int(n), context.temp_allocator) or_else nil)
 	if !read_full(c, data) { return 0 }
 	identity, message, ok := decode(data)
 	if !ok { return 0 }
@@ -277,9 +277,9 @@ hung_up :: proc(c: i32) -> bool {
 @(private = "file")
 read_full :: proc(c: i32, buf: []u8) -> bool {
 	at := 0
-	deadline := time.tick_add(os.tick_now(), READ_MS * time.Millisecond)
+	deadline := time.monotonic_advance(time.monotonic_now(), READ_MS * time.Millisecond)
 	for at < len(buf) {
-		left := time.duration_milliseconds(os.tick_diff(os.tick_now(), deadline))
+		left := time.duration_milliseconds(time.monotonic_diff(time.monotonic_now(), deadline))
 		if left <= 0 { return false }
 		fds := []linux.Poll_Fd{{fd = c, events = {.IN}}}
 		if r, _ := linux.poll(fds, i32(left) + 1); r <= 0 { return false }

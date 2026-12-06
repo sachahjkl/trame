@@ -18,7 +18,6 @@ win :: #import "std:sys/windows"
 #import "vendor:directx/dxgi"
 #import "../platform"
 #import "std:collections"
-#import "std:os"
 
 // LOW_LATENCY (default on): at most one frame in flight + a waitable swap chain. The app waits for the GPU *before*
 // reading input, so what is drawn is based on the freshest mouse position. With DXGI's default (3 frames queued) a
@@ -512,7 +511,7 @@ set_corner_smoothing :: proc(r: ^Renderer, smoothing: f32) { r.corner_smoothing 
 // Call right after reading input: the next present is credited with this time (Displayed_Frame.input), unless
 // set_frame_input gave an earlier one (the time the input arrived).
 mark_input :: proc(r: ^Renderer) {
-	if r.present.input.nanoseconds == 0 { r.present.input = os.tick_now() }
+	if i64(r.present.input) == 0 { r.present.input = time.monotonic_now() }
 }
 
 // The sRGB transfer functions (IEC 61966-2-1), on one channel in 0..1. srgb_decode does not clamp: a color authored out of 0..1
@@ -556,10 +555,10 @@ set_teardown_wait :: proc(r: ^Renderer, ms: int) { r.teardown_wait_ms = max(ms, 
 add_texture :: proc(r: ^Renderer, td: Texture_Data) -> Texture {
 	t: Texture
 	if n := r.free_textures.count; n > 0 {
-		t = collections.array_alloc_pop_or_zero(&r.free_textures)
+		t, _ = collections.pop(&r.free_textures)
 		r.textures.data[int(t)] = td
 	} else {
-		collections.array_alloc_append(&r.textures, td)
+		_ = collections.append(&r.textures, td)
 		t = Texture(r.textures.count - 1)
 	}
 	texture_written(r, t)   // (a slot used again is another texture: what was drawn of the old one is not this one)
@@ -645,13 +644,13 @@ premultiply_word :: #force_inline proc "contextless" (px: u32) -> u32 {
 @(private)
 premultiply_upload :: proc(r: ^Renderer, td: ^Texture_Data, w, h: int, pixels: []u8, pitch: int) -> (data: rawptr, row, n: int) {
 	if block_is_opaque(pixels, w, h, pitch) { return raw_data(pixels), pitch, pitch * (h - 1) + w * 4 }
-	_ = collections.array_alloc_resize(&r.scratch, w * h * 4)
+	_ = collections.resize(&r.scratch, w * h * 4)
 	if td.space == .Srgb {
 		// premultiplied on the sRGB values themselves: no tables and no branches, a word at a time (what the compiler
 		// vectorizes); alpha 255 and 0 come out right by themselves
 		for y in 0 ..< h {
 			src := ([^]u32)(raw_data(pixels[y * pitch:]))[:w]
-			dst := ([^]u32)(raw_data(collections.array_alloc_slice(&r.scratch)[y * w * 4:]))[:w]
+			dst := ([^]u32)(raw_data(collections.to_slice(&r.scratch)[y * w * 4:]))[:w]
 			for i in 0 ..< w { dst[i] = premultiply_word(src[i]) }
 		}
 		return r.scratch.data, w * 4, w * h * 4
@@ -659,7 +658,7 @@ premultiply_upload :: proc(r: ^Renderer, td: ^Texture_Data, w, h: int, pixels: [
 	srgb_tables_init()
 	for y in 0 ..< h {
 		src := pixels[y * pitch:][:w * 4]
-		dst := collections.array_alloc_slice(&r.scratch)[y * w * 4:][:w * 4]
+		dst := collections.to_slice(&r.scratch)[y * w * 4:][:w * 4]
 		for i := 0; i < w * 4; i += 4 {
 			a := src[i + 3]
 			switch a {
@@ -701,7 +700,7 @@ srgb_tables_init :: proc() {
 Texture_Memory :: struct { glyphs, images, targets, count: int, slug: int }
 
 texture_memory :: proc(r: ^Renderer) -> (m: Texture_Memory) {
-	for td, i in collections.array_alloc_slice(&r.textures) {
+	for td, i in collections.to_slice(&r.textures) {
 		if i == 0 || (td.vk.image == 0 && td.d12.res == nil) { continue }
 		m.count += 1
 		switch td.kind {
@@ -779,7 +778,7 @@ acquire_snapshot :: proc(r: ^Renderer, w, h: int, target: int) -> Texture {
 // texture is not affected (unkeep_target hands it back).
 release_target :: proc(r: ^Renderer, t: Texture) {
 	if t == 0 { return }
-	for &p in collections.array_alloc_slice(&r.targets) { if p.tex == t { if !p.kept { p.used = false }; return } }
+	for &p in collections.to_slice(&r.targets) { if p.tex == t { if !p.kept { p.used = false }; return } }
 }
 
 // Keeps a pooled texture acquired this frame beyond the frame (a filter result reused by later frames): the pool never
@@ -787,7 +786,7 @@ release_target :: proc(r: ^Renderer, t: Texture) {
 // (release_targets, a lost device: `targets_generation` changes) . false: not a pooled texture.
 keep_target :: proc(r: ^Renderer, t: Texture) -> bool {
 	if t == 0 { return false }
-	for &p in collections.array_alloc_slice(&r.targets) {
+	for &p in collections.to_slice(&r.targets) {
 		if p.tex == t { p.kept, p.used, p.idle = true, true, 0; return true }
 	}
 	return false
@@ -796,7 +795,7 @@ keep_target :: proc(r: ^Renderer, t: Texture) -> bool {
 // Gives a kept texture back to the pool (reusable from the next acquire on).
 unkeep_target :: proc(r: ^Renderer, t: Texture) {
 	if t == 0 { return }
-	for &p in collections.array_alloc_slice(&r.targets) { if p.tex == t { p.kept, p.used, p.idle = false, false, 0; return } }
+	for &p in collections.to_slice(&r.targets) { if p.tex == t { p.kept, p.used, p.idle = false, false, 0; return } }
 }
 
 // Changes whenever pooled textures were destroyed wholesale (release_targets, device recovery): kept textures of an
@@ -810,7 +809,7 @@ acquire_pooled :: proc(r: ^Renderer, w, h: int, snapshot: bool, unorm: bool = fa
 	if w <= 0 || h <= 0 || w > max_texture_size(r) || h > max_texture_size(r) { return 0 }
 	if mips && (snapshot || unorm || (w <= 1 && h <= 1)) { return 0 }
 	best := -1
-	for &p, i in collections.array_alloc_slice(&r.targets) {
+	for &p, i in collections.to_slice(&r.targets) {
 		if p.used || p.kept || p.snapshot != snapshot || p.unorm != unorm || p.mips != mips || p.w < w || p.h < h { continue }
 		if best < 0 || p.w * p.h < r.targets.data[best].w * r.targets.data[best].h { best = i }
 	}
@@ -832,7 +831,7 @@ acquire_pooled :: proc(r: ^Renderer, w, h: int, snapshot: bool, unorm: bool = fa
 	}
 	if !made { return 0 }
 	t := add_texture(r, td)
-	collections.array_alloc_append(&r.targets, Pooled_Target{tex = t, w = aw, h = ah, snapshot = snapshot, unorm = td.unorm, mips = mips, used = true})
+	_ = collections.append(&r.targets, Pooled_Target{tex = t, w = aw, h = ah, snapshot = snapshot, unorm = td.unorm, mips = mips, used = true})
 	return t
 }
 
@@ -846,7 +845,7 @@ recycle_targets :: proc(r: ^Renderer) {
 		p.idle += 1
 		if p.idle > TARGET_IDLE_FRAMES {
 			destroy_texture(r, p.tex)
-			collections.array_alloc_unordered_remove(&r.targets, i)
+			_ = collections.unordered_remove(&r.targets, i)
 		}
 	}
 }
@@ -857,7 +856,7 @@ release_targets :: proc(r: ^Renderer, keep: []Texture = nil) {
 	for i := r.targets.count - 1; i >= 0; i -= 1 {
 		if slice.contains(keep, r.targets.data[i].tex) { continue }
 		destroy_texture(r, r.targets.data[i].tex)
-		collections.array_alloc_unordered_remove(&r.targets, i)
+		_ = collections.unordered_remove(&r.targets, i)
 	}
 	r.targets_gen += 1
 }
@@ -871,14 +870,14 @@ pooled_target_bytes :: proc(p: Pooled_Target) -> int {
 // GPU memory held by the pooled layer targets, in bytes (kept ones included).
 targets_bytes :: proc(r: ^Renderer) -> int {
 	n := 0
-	for p in collections.array_alloc_slice(&r.targets) { n += pooled_target_bytes(p) }
+	for p in collections.to_slice(&r.targets) { n += pooled_target_bytes(p) }
 	return n
 }
 
 // GPU memory of the kept targets (keep_target), in bytes.
 kept_targets_bytes :: proc(r: ^Renderer) -> int {
 	n := 0
-	for p in collections.array_alloc_slice(&r.targets) { if p.kept { n += pooled_target_bytes(p) } }
+	for p in collections.to_slice(&r.targets) { if p.kept { n += pooled_target_bytes(p) } }
 	return n
 }
 

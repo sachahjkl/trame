@@ -39,13 +39,13 @@ Probe :: struct {
 @(private = "file")
 probe_hook :: proc(n: platform.Notification, id: platform.Notification_Id) -> bool {
 	probe.hook_thread = sync.current_thread_id()
-	probe.waited = (proc(_s: ^sync.Sema, _dur: time.Duration) -> bool { if _s == nil do return false; #if target.OS == .Windows { sync.mutex_lock(&_s.mutex); defer sync.mutex_unlock(&_s.mutex); if _s.count > 0 { _s.count -= 1; return true }; if _dur <= 0 do return false; _start := os.tick_now(); for _s.count <= 0 { _el := os.tick_since(_start); if _el >= _dur do return false; _ = sync.cond_wait_with_timeout(&_s.cond, &_s.mutex, _dur - _el) }; _s.count -= 1; return true } else { _start := os.tick_now(); for { _cur := _s.count.load(.Acquire); if _cur > 0 { _, _ok := _s.count.compare_exchange(_cur, _cur - 1, .Acquire, .Relaxed); if _ok do return true; continue }; _el := os.tick_since(_start); if _el >= _dur do return false; #if target.OS == .Linux { _rem := i64(_dur - _el); _ts := linux.Time_Specification{seconds = _rem / 1_000_000_000, nanoseconds = _rem % 1_000_000_000}; _ = intrinsics.syscall(linux.SYS_FUTEX, uintptr(&_s.count), uintptr(u32(linux.FUTEX_WAIT)), 0, uintptr(&_ts), 0, 0) } else { _ = sync.futex_wait_with_timeout((^sync.Futex)(rawptr(&_s.count)), 0, _dur - _el) } } } })(&probe.release, WAIT)
-	probe.saw_return = sync.atomic_load(&probe.returned)
-	memory.allocator_free_string(os.heap_allocator(), probe.title)
-	probe.title = strings.clone_or_empty(os.heap_allocator(), n.title)
-	memory.allocator_free_string(os.heap_allocator(), probe.status)
-	probe.status = strings.clone_or_empty(os.heap_allocator(), n.progress.status)
-	collections.array_alloc_append(&probe.ids, id)
+	probe.waited = (proc(_s: ^sync.Sema, _dur: time.Duration) -> bool { if _s == nil do return false; #if target.OS == .Windows { sync.mutex_lock(&_s.mutex); defer sync.mutex_unlock(&_s.mutex); if _s.count > 0 { _s.count -= 1; return true }; if _dur <= 0 do return false; _start := time.monotonic_now(); for _s.count <= 0 { _el := time.monotonic_since(_start); if _el >= _dur do return false; _ = sync.cond_wait_with_timeout(&_s.cond, &_s.mutex, _dur - _el) }; _s.count -= 1; return true } else { _start := time.monotonic_now(); for { _cur := _s.count.load(.Acquire); if _cur > 0 { _, _ok := _s.count.compare_exchange(_cur, _cur - 1, .Acquire, .Relaxed); if _ok do return true; continue }; _el := time.monotonic_since(_start); if _el >= _dur do return false; #if target.OS == .Linux { _rem := i64(_dur - _el); _ts := linux.Time_Specification{seconds = _rem / 1_000_000_000, nanoseconds = _rem % 1_000_000_000}; _ = intrinsics.syscall(linux.SYS_FUTEX, uintptr(&_s.count), uintptr(u32(linux.FUTEX_WAIT)), 0, uintptr(&_ts), 0, 0) } else { _ = sync.futex_wait_with_timeout((^sync.Futex)(rawptr(&_s.count)), 0, _dur - _el) } } } })(&probe.release, WAIT)
+	probe.saw_return = intrinsics.atomic_load(&probe.returned)
+	memory.free(probe.title, os.heap_allocator())
+	probe.title = (strings.clone(n.title, os.heap_allocator()) or_else "")
+	memory.free(probe.status, os.heap_allocator())
+	probe.status = (strings.clone(n.progress.status, os.heap_allocator()) or_else "")
+	collections.append(&probe.ids, id)
 	return true
 }
 
@@ -68,9 +68,9 @@ answer_done :: proc(user: rawptr, id: platform.Notification_Id, ok: bool) {
 // Polls `w` until `a` has `count` answers, or the bound ran out.
 @(private = "file")
 wait_answers :: proc(w: ^platform.Window, a: ^Answers, count: int, seen: ^collections.Array(platform.Event)) -> bool {
-	start := os.tick_now()
-	for a.count < count && os.tick_since(start) < WAIT {
-		for e in platform.poll_events(w, true, 50) { collections.array_alloc_append(seen, e) }
+	start := time.monotonic_now()
+	for a.count < count && time.monotonic_since(start) < WAIT {
+		for e in platform.poll_events(w, true, 50) { collections.append(seen, e) }
 	}
 	return a.count >= count
 }
@@ -80,11 +80,11 @@ notify_async_returns_at_once_and_done_comes_by_the_loop :: proc(t: ^testing.T) {
 	w := platform.open_window_offscreen("notify", {200, 100})
 	if !testing.expect(t, w != nil) { return }
 	defer platform.destroy_window(w)
-	probe = {ids = collections.array_alloc_make(os.heap_allocator(), platform.Notification_Id, 0)}
+	probe = {ids = collections.array_make(platform.Notification_Id, allocator = os.heap_allocator())}
 	defer {
-		memory.allocator_free_string(os.heap_allocator(), probe.title)
-		memory.allocator_free_string(os.heap_allocator(), probe.status)
-		collections.array_alloc_destroy(&probe.ids)
+		memory.free(probe.title, os.heap_allocator())
+		memory.free(probe.status, os.heap_allocator())
+		collections.destroy(&probe.ids)
 		probe = {}
 	}
 	platform.notify_test_hook = probe_hook
@@ -95,14 +95,14 @@ notify_async_returns_at_once_and_done_comes_by_the_loop :: proc(t: ^testing.T) {
 	base.interface_thread_mark()
 	answers: Answers
 	seen: collections.Array(platform.Event)
-	defer collections.array_alloc_destroy(&seen)
+	defer collections.destroy(&seen)
 
-	title := memory.allocator_make_slice(context.allocator, u8, 5)
-	defer memory.allocator_free_slice(context.allocator, title)
+	title := (memory.make_slice(u8, 5) or_else nil)
+	defer memory.free(title)
 	copy(title, "first")
 	blocked := base.blocking_count_here()
 	sent := platform.notify_async(w, {title = string(title)}, answer_done, &answers)
-	sync.atomic_store(&probe.returned, true)
+	intrinsics.atomic_store(&probe.returned, true)
 	testing.expect(t, sent)
 	testing.expect_value(t, base.blocking_count_here(), blocked)
 	testing.expect_value(t, answers.count, 0)   // (the answer comes by the loop, never inside the call)

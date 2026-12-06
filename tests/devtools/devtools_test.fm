@@ -14,6 +14,7 @@ time :: #import "std:temporal"
 #import "std:memory"
 #import "std:os"
 #import "std:net/socket"
+#import "base:intrinsics"
 
 PORT :: 9471   // (a port per test: they run at once)
 PORT_HTTP :: 9472
@@ -37,8 +38,8 @@ http_get :: proc(path, headers: string) -> string {
 	sock, err := (proc(_ep: struct { address: net.Ip_Address, port: int }) -> (socket.Socket_Handle, socket.Socket_Error) { _s, _err := socket.tcp_connect(net.Socket_Address{address = _ep.address, port = u16(_ep.port)}); return _s.handle, _err })(struct { address: net.Ip_Address, port: int }{address = net.IP4_LOOPBACK, port = PORT_HTTP})
 	if err != .None { return "" }
 	defer (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(sock)
-	socket.tcp_set_timeout_ms(socket.Tcp_Stream{handle = sock}, i32(i64(10 * time.Second) / 1_000_000))
-	req := (strings.concatenate(context.temp_allocator, []string{"GET ", path, " HTTP/1.1\r\n", headers, "\r\n"}) or_else "")
+	socket.tcp_set_timeout(socket.Tcp_Stream{handle = sock}, 10 * time.Second)
+	req := (strings.concatenate([]string{"GET ", path, " HTTP/1.1\r\n", headers, "\r\n"}, context.temp_allocator) or_else "")
 	_, _ = socket.tcp_write(socket.Tcp_Stream{handle = sock}, transmute([]u8)req)
 	buf: [4096]u8
 	got := 0
@@ -49,19 +50,19 @@ http_get :: proc(path, headers: string) -> string {
 		if strings.contains(string(buf[:got]), "\r\n\r\n") && !strings.contains(string(buf[:got]), "Content-Length") { break }
 		if strings.contains(string(buf[:got]), "101 Switching") { break }
 	}
-	return strings.clone_or_empty(context.temp_allocator, string(buf[:got]))
+	return (strings.clone(string(buf[:got]), context.temp_allocator) or_else "")
 }
 
 // A WebSocket client as a tool would be: the upgrade, one command (masked, as clients must), its answer.
 @(private = "file")
 client :: proc(c: ^Client) {
-	defer sync.atomic_store(&c.done, true)
+	defer intrinsics.atomic_store(&c.done, true)
 	sock, err := (proc(_ep: struct { address: net.Ip_Address, port: int }) -> (socket.Socket_Handle, socket.Socket_Error) { _s, _err := socket.tcp_connect(net.Socket_Address{address = _ep.address, port = u16(_ep.port)}); return _s.handle, _err })(struct { address: net.Ip_Address, port: int }{address = net.IP4_LOOPBACK, port = c.port})
 	if err != .None { return }
 	defer (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(sock)
 	// Bound blocking recv so thread.join in the test can never deadlock if the service loop stops first.
-	socket.tcp_set_timeout_ms(socket.Tcp_Stream{handle = sock}, i32(i64(10 * time.Second) / 1_000_000))
-	req := fmt.printf_alloc(context.temp_allocator, "GET /devtools/page/%s HTTP/1.1\r\nHost: 127.0.0.1:%d\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", fmt.value(c.id), fmt.value(c.port))
+	socket.tcp_set_timeout(socket.Tcp_Stream{handle = sock}, 10 * time.Second)
+	req := fmt.temp("GET /devtools/page/{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", c.id, c.port)
 	_, _ = socket.tcp_write(socket.Tcp_Stream{handle = sock}, transmute([]u8)req)
 	buf: [4096]u8
 	got := 0
@@ -73,13 +74,13 @@ client :: proc(c: ^Client) {
 	head := string(buf[:got])
 	// RFC 6455's example key and its accept value
 	c.upgraded = strings.contains(head, "101") && strings.contains(head, "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
-	msg := fmt.printf_alloc(context.temp_allocator, `{"id":7,"method":"%s"}`, fmt.value(c.method != "" ? c.method : "Browser.getVersion"))
+	msg := fmt.temp(`{{"id":7,"method":"{}"}}`, c.method != "" ? c.method : "Browser.getVersion")
 	mask := [4]u8{1, 2, 3, 4}
-	frame := collections.array_alloc_make(context.temp_allocator, u8, 0)
-	collections.array_alloc_append_slice(&frame, []u8{0x81, 0x80 | u8(len(msg))})
-	collections.array_alloc_append_slice(&frame, mask[:])
-	for b, i in transmute([]u8)msg { collections.array_alloc_append(&frame, b ~ mask[i % 4]) }
-	_, _ = socket.tcp_write(socket.Tcp_Stream{handle = sock}, collections.array_alloc_slice(&frame))
+	frame := collections.array_make(u8, allocator = context.temp_allocator)
+	collections.append_slice(&frame, []u8{0x81, 0x80 | u8(len(msg))})
+	collections.append_slice(&frame, mask[:])
+	for b, i in transmute([]u8)msg { collections.append(&frame, b ~ mask[i % 4]) }
+	_, _ = socket.tcp_write(socket.Tcp_Stream{handle = sock}, collections.to_slice(&frame))
 	got = 0
 	size :: proc(b: []u8) -> (head, n: int) {
 		if len(b) < 2 { return 2, 0 }
@@ -89,7 +90,7 @@ client :: proc(c: ^Client) {
 	}
 	for {
 		h, n := size(buf[:got])
-		if got >= h + n { c.reply = strings.clone_or_empty(os.heap_allocator(), string(buf[h:h + n])); return }
+		if got >= h + n { c.reply = (strings.clone(string(buf[h:h + n]), os.heap_allocator()) or_else ""); return }
 		r, e := socket.tcp_read(socket.Tcp_Stream{handle = sock}, buf[got:])
 		if e != .None || r <= 0 { return }
 		got += r
@@ -110,7 +111,7 @@ no_screencast_without_an_interface :: proc(t: ^testing.T) {
 	devtools.service(srv, nil, nil)
 	got := devtools.local_take(l, context.temp_allocator)
 	if !testing.expect_value(t, len(got), 1) { return }
-	testing.expectf(t, strings.has_prefix(got[0], `{"id":1,"error":`), "%s", fmt.value(got[0]))
+	testing.expectf(t, strings.has_prefix(got[0], `{"id":1,"error":`), "{}", got[0])
 	devtools.local_send(l, `{"id":2,"method":"Page.screencastFrameAck","params":{"sessionId":1}}`)
 	devtools.service(srv, nil, nil)
 }
@@ -124,20 +125,20 @@ a_command_over_a_websocket :: proc(t: ^testing.T) {
 	srv := devtools.start(win, PORT, "test")
 	if !testing.expect(t, srv != nil, "listening") { return }
 	defer devtools.stop(srv)
-	c := memory.allocator_new(context.allocator, Client)
+	c := (memory.new(Client) or_else nil)
 	c.port = PORT
 	c.id = srv.id
-	defer { memory.allocator_free_string(os.heap_allocator(), c.reply); memory.allocator_free_ptr(context.allocator, c) }
+	defer { memory.free(c.reply, os.heap_allocator()); memory.free(c) }
 	th := thread.create_and_start_with_poly_data(c, client)
-	start := os.tick_now()
-	for !sync.atomic_load(&c.done) && os.tick_since(start) < 15 * time.Second {
+	start := time.monotonic_now()
+	for !intrinsics.atomic_load(&c.done) && time.monotonic_since(start) < 15 * time.Second {
 		devtools.service(srv, nil, nil)   // (Browser.getVersion reads neither the tree nor the renderer)
-		thread.sleep_milliseconds(i64(time.Millisecond) / 1_000_000)
+		thread.sleep(time.Millisecond)
 	}
 	thread.join(th)
 	thread.destroy(th)
 	testing.expect(t, c.upgraded, "the upgrade, with the RFC's accept key")
-	testing.expectf(t, strings.has_prefix(c.reply, `{"id":7,"result":{"protocolVersion":"1.3"`), "the answer: %s", fmt.value(c.reply))
+	testing.expectf(t, strings.has_prefix(c.reply, `{"id":7,"result":{"protocolVersion":"1.3"`), "the answer: {}", c.reply)
 }
 
 // An edit that cannot be done answers an error, or a client shows it as done; what clients send on attaching is accepted.
@@ -152,19 +153,19 @@ what_cannot_be_done_is_refused_what_attaching_sends_is_not :: proc(t: ^testing.T
 	ask :: proc(srv: ^devtools.Server, method: string) -> string {
 		c := Client{port = PORT_SET, id = srv.id, method = method}
 		th := thread.create_and_start_with_poly_data(&c, client)
-		start := os.tick_now()
-		for !sync.atomic_load(&c.done) && os.tick_since(start) < 15 * time.Second {
+		start := time.monotonic_now()
+		for !intrinsics.atomic_load(&c.done) && time.monotonic_since(start) < 15 * time.Second {
 			devtools.service(srv, nil, nil)
-			thread.sleep_milliseconds(i64(time.Millisecond) / 1_000_000)
+			thread.sleep(time.Millisecond)
 		}
 		thread.join(th)
 		thread.destroy(th)
-		defer memory.allocator_free_string(os.heap_allocator(), c.reply)
-		return strings.clone_or_empty(context.temp_allocator, c.reply)
+		defer memory.free(c.reply, os.heap_allocator())
+		return (strings.clone(c.reply, context.temp_allocator) or_else "")
 	}
 	for m in ([10]string{"DOM.setAttributesAsText", "DOM.setAttributeValue", "DOM.setOuterHTML", "DOM.setNodeName", "DOM.setFileInputFiles", "CSS.setEffectivePropertyValueForNode", "CSS.setStyleSheetText", "Page.setDocumentContent", "Network.setCookies", "Storage.setCookies"}) {
 		r := ask(srv, m)
-		testing.expectf(t, strings.has_prefix(r, `{"id":7,"error":`), "%s: %s", fmt.value(m), fmt.value(r))
+		testing.expectf(t, strings.has_prefix(r, `{"id":7,"error":`), "{}: {}", m, r)
 	}
 	// what Chrome's frontend, Puppeteer and Playwright send on attaching and as they go
 	for m in ([39]string{"DOM.enable", "CSS.enable", "Overlay.enable", "Page.enable", "Runtime.enable", "Network.enable", "Log.enable",
@@ -176,11 +177,11 @@ what_cannot_be_done_is_refused_what_attaching_sends_is_not :: proc(t: ^testing.T
 		"Debugger.setAsyncCallStackDepth", "Debugger.setPauseOnExceptions", "Debugger.setBlackboxPatterns", "Overlay.setShowViewportSizeOnResize",
 		"Overlay.setInspectMode", "Security.setIgnoreCertificateErrors", "ServiceWorker.setForceUpdateOnPageLoad"}) {
 		r := ask(srv, m)
-		testing.expectf(t, strings.has_prefix(r, `{"id":7,"result":`), "%s: %s", fmt.value(m), fmt.value(r))
+		testing.expectf(t, strings.has_prefix(r, `{"id":7,"result":`), "{}: {}", m, r)
 	}
 	// asked by the frontend as it goes, answered as Chrome would
 	sk := ask(srv, "Storage.getStorageKey")
-	testing.expectf(t, strings.contains(sk, `"storageKey":`), "%s", fmt.value(sk))
+	testing.expectf(t, strings.contains(sk, `"storageKey":`), "{}", sk)
 }
 
 // A browser's page may open a WebSocket to 127.0.0.1 whatever its own address: what it sends says so, and it is refused.
@@ -195,7 +196,7 @@ what_a_browser_page_can_do_is_refused :: proc(t: ^testing.T) {
 	defer devtools.stop(srv)
 	UPGRADE :: "Upgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
 	HOST :: "Host: 127.0.0.1:9472\r\n"
-	page := (strings.concatenate(context.temp_allocator, []string{"/devtools/page/", srv.id}) or_else "")
+	page := (strings.concatenate([]string{"/devtools/page/", srv.id}, context.temp_allocator) or_else "")
 	status :: proc(reply: string) -> string { return reply[:min(len(reply), 12)] }
 
 	testing.expect_value(t, status(http_get(page, HOST + UPGRADE + "Origin: https://evil.example\r\n")), "HTTP/1.1 403")
@@ -234,7 +235,7 @@ a_bad_frame_ends_the_connection :: proc(t: ^testing.T) {
 	open :: proc(id: string) -> (socket.Socket_Handle, bool) {
 		sock, err := (proc(_ep: struct { address: net.Ip_Address, port: int }) -> (socket.Socket_Handle, socket.Socket_Error) { _s, _err := socket.tcp_connect(net.Socket_Address{address = _ep.address, port = u16(_ep.port)}); return _s.handle, _err })(struct { address: net.Ip_Address, port: int }{address = net.IP4_LOOPBACK, port = PORT_FRAMES})
 		if err != .None { return {}, false }
-		req := (strings.concatenate(context.temp_allocator, []string{"GET /devtools/page/", id, " HTTP/1.1\r\nHost: 127.0.0.1:9473\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"}) or_else "")
+		req := (strings.concatenate([]string{"GET /devtools/page/", id, " HTTP/1.1\r\nHost: 127.0.0.1:9473\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"}, context.temp_allocator) or_else "")
 		_, _ = socket.tcp_write(socket.Tcp_Stream{handle = sock}, transmute([]u8)req)
 		buf: [1024]u8
 		n, _ := socket.tcp_read(socket.Tcp_Stream{handle = sock}, buf[:])
@@ -242,7 +243,7 @@ a_bad_frame_ends_the_connection :: proc(t: ^testing.T) {
 	}
 	// the server closes: a read ends with nothing
 	closed :: proc(sock: socket.Socket_Handle) -> bool {
-		socket.tcp_set_timeout_ms(socket.Tcp_Stream{handle = sock}, i32(i64(3 * time.Second) / 1_000_000))
+		socket.tcp_set_timeout(socket.Tcp_Stream{handle = sock}, 3 * time.Second)
 		buf: [64]u8
 		n, e := socket.tcp_read(socket.Tcp_Stream{handle = sock}, buf[:])
 		return n <= 0 && e != .Timed_Out
@@ -275,7 +276,7 @@ a_bad_frame_ends_the_connection :: proc(t: ^testing.T) {
 		if !testing.expect(t, ok) { return }
 		defer (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(sock)
 		_, _ = socket.tcp_write(socket.Tcp_Stream{handle = sock}, frame)
-		testing.expectf(t, closed(sock), "bad frame %d", fmt.value(i))
+		testing.expectf(t, closed(sock), "bad frame {}", i)
 	}
 }
 
@@ -291,8 +292,8 @@ a_silent_connection_is_closed :: proc(t: ^testing.T) {
 	sock, err := (proc(_ep: struct { address: net.Ip_Address, port: int }) -> (socket.Socket_Handle, socket.Socket_Error) { _s, _err := socket.tcp_connect(net.Socket_Address{address = _ep.address, port = u16(_ep.port)}); return _s.handle, _err })(struct { address: net.Ip_Address, port: int }{address = net.IP4_LOOPBACK, port = PORT_SILENT})
 	if !testing.expect(t, err == .None) { return }
 	defer (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream{handle = _h}; socket.tcp_close(&_s) })(sock)
-	socket.tcp_set_timeout_ms(socket.Tcp_Stream{handle = sock}, i32(i64(4 * devtools.REQUEST_TIMEOUT) / 1_000_000))
+	socket.tcp_set_timeout(socket.Tcp_Stream{handle = sock}, 4 * devtools.REQUEST_TIMEOUT)
 	buf: [64]u8
 	n, e := socket.tcp_read(socket.Tcp_Stream{handle = sock}, buf[:])
-	testing.expectf(t, n <= 0 && e != .Timed_Out, "closed by the server (n=%d, err=%v)", fmt.value(n), fmt.value(int(e)))
+	testing.expectf(t, n <= 0 && e != .Timed_Out, "closed by the server (n={}, err={})", n, int(e))
 }

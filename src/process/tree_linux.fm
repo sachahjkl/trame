@@ -44,7 +44,7 @@ tree_start :: proc(desc: os.Process_Desc, loc := #caller_location) -> (t: Tree, 
 	base.blocking("process.tree_start", loc)
 	/* temp_guard */   // (as start)
 	null, nerr := linux.open("/dev/null", {.RDWR, .CLOEXEC})
-	if nerr != .NONE { return {}, os.Platform_Error(nerr) }
+	if nerr != .NONE { return {}, errno_to_os_error(nerr) }
 	defer linux.close(null)
 	return tree_start_ends(desc, {end_fd(desc.stdin, null), end_fd(desc.stdout, null), end_fd(desc.stderr, null)}, 0, "process.tree_start")
 }
@@ -60,24 +60,24 @@ tree_start_terminal :: proc(desc: os.Process_Desc, terminal: uintptr, loc := #ca
 
 @(private = "file")
 tree_start_ends :: proc(desc: os.Process_Desc, ends: [3]i32, flags: u32, what: string) -> (t: Tree, err: os.Error) {
-	if len(desc.command) == 0 { return {}, os.General_Error.Invalid_Command }
+	if len(desc.command) == 0 { return {}, .Invalid_Command }
 	if !base.may_start(desc.command[0]) {
-		_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "%s: %s refused: %s\n", fmt.value(what), fmt.value(desc.command[0]), fmt.value(base.restricted_reason())))
-		return {}, os.Error.Permission_Denied
+		_ = os.write_standard_error(fmt.temp("{}: {} refused: {}\n", what, desc.command[0], base.restricted_reason()))
+		return {}, .Permission_Denied
 	}
 	resolved, found := resolve(desc.command[0], desc.env)
-	if !found { return {}, os.General_Error.Not_Exist }
+	if !found { return {}, .Not_Found }
 	spec := spec_encode(resolved, desc.working_dir, desc.command, desc.env, flags)
 
 	life, spec_pipe, report: [2]i32
-	if e := linux.pipe2(&life, {.CLOEXEC}); e != .NONE { return {}, os.Platform_Error(e) }
+	if e := linux.pipe2(&life, {.CLOEXEC}); e != .NONE { return {}, errno_to_os_error(e) }
 	if e := linux.pipe2(&spec_pipe, {.CLOEXEC}); e != .NONE {
 		close_all(life[:])
-		return {}, os.Platform_Error(e)
+		return {}, errno_to_os_error(e)
 	}
 	if e := linux.pipe2(&report, {.CLOEXEC}); e != .NONE {
 		close_all(life[:]); close_all(spec_pipe[:])
-		return {}, os.Platform_Error(e)
+		return {}, errno_to_os_error(e)
 	}
 	fds := [6]i32{ends[0], ends[1], ends[2], life[0], spec_pipe[0], report[1]}
 	argv := cstrings({executable_path(), KEEPER_ARG})
@@ -88,7 +88,7 @@ tree_start_ends :: proc(desc: os.Process_Desc, ends: [3]i32, flags: u32, what: s
 	close_all({life[0], spec_pipe[0], report[1]})
 	if serr != .NONE {
 		close_all({life[1], spec_pipe[1], report[0]})
-		return {}, os.Platform_Error(serr)
+		return {}, errno_to_os_error(serr)
 	}
 
 	// (a keeper that ends before it read its spec makes this write fail, not this process end)
@@ -114,7 +114,7 @@ tree_start_ends :: proc(desc: os.Process_Desc, ends: [3]i32, flags: u32, what: s
 		linux.close(life[1])
 		info: linux.Sig_Info
 		for linux.waitid(.PID, linux.Id(keeper), &info, {.WEXITED}, nil) == .EINTR {}
-		return {}, os.Platform_Error(child_err != .NONE ? child_err : linux.Errno.ECHILD)
+		return {}, errno_to_os_error(child_err != .NONE ? child_err : linux.Errno.ECHILD)
 	}
 	pidfd, perr := linux.pidfd_open(keeper, {})
 	if perr != .NONE {
@@ -122,7 +122,7 @@ tree_start_ends :: proc(desc: os.Process_Desc, ends: [3]i32, flags: u32, what: s
 		linux.close(life[1])
 		info: linux.Sig_Info
 		for linux.waitid(.PID, linux.Id(keeper), &info, {.WEXITED}, nil) == .EINTR {}
-		return {}, os.Platform_Error(perr)
+		return {}, errno_to_os_error(perr)
 	}
 	return Tree{process = {pid = i32(int(keeper)), handle = rawptr(uintptr(uintptr(pidfd)))}, pid = int(child), keep = uintptr(life[1])}, .None
 }
@@ -146,13 +146,13 @@ tree_wait :: proc(t: ^Tree, timeout: time.Duration) -> (end: Tree_End, ended: bo
 	limit := i32(-1)
 	if timeout >= 0 { limit = i32(min(time.duration_milliseconds(timeout), f64(max(i32)))) }
 	fds := [1]linux.Poll_Fd{{fd = i32(uintptr(t.process.handle)), events = {.IN}}}
-	start := os.tick_now()
+	start := time.monotonic_now()
 	ms := limit
 	for {
 		n, e := linux.poll(fds[:], ms)
 		if e == .EINTR {
 			// (what is left of the whole limit, not of the last wait)
-			if limit > 0 { ms = max(0, limit - i32(time.duration_milliseconds(os.tick_since(start)))) }
+			if limit > 0 { ms = max(0, limit - i32(time.duration_milliseconds(time.monotonic_since(start)))) }
 			continue
 		}
 		if e != .NONE || n == 0 { return }
@@ -198,9 +198,9 @@ write_all :: proc(fd: i32, data: []u8) {
 // memory.
 @(private = "file")
 spec_encode :: proc(path, dir: string, argv: []string, env: []string, flags: u32) -> []u8 {
-	b := collections.array_alloc_make(context.temp_allocator, u8, 0)
-	put_u32 :: proc(b: ^collections.Array(u8), v: u32) { v := v; collections.array_alloc_append_slice(b, ([^]u8)(&v)[:4]) }
-	put :: proc(b: ^collections.Array(u8), s: string) { put_u32(b, u32(len(s))); collections.array_alloc_append_slice(b, transmute([]u8)(s)) }
+	b := collections.array_make(u8, 0, context.temp_allocator)
+	put_u32 :: proc(b: ^collections.Array(u8), v: u32) { v := v; _ = collections.append_slice(b, ([^]u8)(&v)[:4]) }
+	put :: proc(b: ^collections.Array(u8), s: string) { put_u32(b, u32(len(s))); _ = collections.append_slice(b, transmute([]u8)(s)) }
 	put_u32(&b, flags)
 	put_u32(&b, u32(len(argv)))
 	if env == nil {
@@ -217,7 +217,7 @@ spec_encode :: proc(path, dir: string, argv: []string, env: []string, flags: u32
 		if e == "" || strings.index_byte(e, 0) >= 0 { continue }
 		put(&b, e)
 	}
-	return collections.array_alloc_slice(&b)
+	return collections.to_slice(&b)
 }
 
 @(private = "file")
@@ -239,7 +239,7 @@ spec_decode :: proc(data: []u8) -> (s: Spec, ok: bool) {
 	get :: proc(rest: ^[]u8) -> (s: cstring, ok: bool) {
 		n := get_u32(rest) or_return
 		if int(n) > len(rest) { return }
-		s = strings.clone_to_cstring(context.allocator, string(rest[:n]))
+		s, _ = strings.clone_to_cstring(string(rest[:n]), context.allocator)
 		rest^ = rest[n:]
 		return s, true
 	}
@@ -250,13 +250,13 @@ spec_decode :: proc(data: []u8) -> (s: Spec, ok: bool) {
 	s.path = get(&rest) or_return
 	dir := get(&rest) or_return
 	s.dir = dir != "" ? dir : nil
-	argv := memory.allocator_make_slice(context.allocator, cstring, int(argc + 1))
+	argv, _ := memory.make_slice(cstring, int(argc + 1), context.allocator)
 	for i in 0 ..< argc { argv[i] = get(&rest) or_return }
 	s.argv = raw_data(argv)
 	if envc == ENV_INHERIT {
 		s.envp = environment_cstrings()
 	} else {
-		envp := memory.allocator_make_slice(context.allocator, cstring, int(envc + 1))
+		envp, _ := memory.make_slice(cstring, int(envc + 1), context.allocator)
 		for i in 0 ..< envc { envp[i] = get(&rest) or_return }
 		s.envp = raw_data(envp)
 	}
@@ -278,16 +278,16 @@ keeper_main :: proc() -> i32 {
 	empty: linux.Sig_Set
 	_ = linux.rt_sigprocmask(.SIG_SETMASK, &empty, nil)
 	for sig in KEEPER_IGNORES { disposition(sig, .SIG_IGN) }
-	data := collections.array_alloc_make(context.allocator, u8, 0)
+	data := collections.array_make(u8, 0, context.allocator)
 	buf: [4096]u8
 	for {
 		n, e := linux.read(KEEP_SPEC, buf[:])
 		if e == .EINTR { continue }
 		if e != .NONE || n <= 0 { break }
-		collections.array_alloc_append_slice(&data, buf[:n])
+		_ = collections.append_slice(&data, buf[:n])
 	}
 	linux.close(KEEP_SPEC)
-	spec, ok := spec_decode(collections.array_alloc_slice(&data))
+	spec, ok := spec_decode(collections.to_slice(&data))
 	if !ok {
 		report(KEEP_REPORT, REPORT_ERROR, i32(linux.Errno.EINVAL))
 		return 127

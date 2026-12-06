@@ -21,7 +21,7 @@ base :: #import "../base"
 Writer :: struct {
 	target:  string,     // the file it becomes (heap)
 	temp:    string,     // the file written: "<target>.<pid>.<id>.part", beside the target (heap)
-	file:    ^os.File,   // nil: not open (zero, committed or aborted)
+	file:    os.File,    // closed: not open (zero, committed or aborted)
 	written: i64,        // the bytes appended
 	failed:  bool,       // an append failed: commit refuses
 }
@@ -34,15 +34,15 @@ writer_open :: proc(w: ^Writer, target: string, private: bool = false, loc := #c
 	a := os.heap_allocator()
 	// (the writer's address tells two live writers of one process apart, the pid two processes; a leftover of a crash
 	// with the same name is a part nobody reads, truncated)
-	temp := fmt.printf_alloc(a, "%s.%d.%x.part", fmt.value(target), fmt.value(os.get_pid()), fmt.value(uintptr(w)))
+	temp := fmt.to_string("{}.{}.{:x}.part", target, os.pid(), uintptr(w), allocator = a)
 	// (another thread may remove it while it is open: the program's end, a download still waiting for data)
 	f, made := writer_temp_open(temp, private)
 	if !made {
-		memory.allocator_free_string(a, temp)
+		memory.free(temp, a)
 		w^ = {}
 		return false
 	}
-	w^ = {target = strings.clone_or_empty(a, target), temp = temp, file = f}
+	w^ = {target = (strings.clone(target, a) or_else ""), temp = temp, file = f}
 	return true
 }
 
@@ -50,7 +50,7 @@ writer_open :: proc(w: ^Writer, target: string, private: bool = false, loc := #c
 // commit refuse, and abort removes what was written.
 writer_append :: proc(w: ^Writer, bytes: []u8, loc := #caller_location) -> bool {
 	base.blocking("fsx.writer_append", loc)
-	if w.file == nil || w.failed { return false }
+	if !os.file_is_valid(w.file) || w.failed { return false }
 	at := 0
 	for at < len(bytes) {
 		n, err := os.write(w.file, bytes[at:min(len(bytes), at + IO_CHUNK_MAX_BYTES)])
@@ -70,11 +70,11 @@ writer_append :: proc(w: ^Writer, bytes: []u8, loc := #caller_location) -> bool 
 // `w` holds nothing after it, whatever the answer.
 writer_commit :: proc(w: ^Writer, flush: bool = false, loc := #caller_location) -> bool {
 	base.blocking("fsx.writer_commit", loc)
-	if w.file == nil { return false }
+	if !os.file_is_valid(w.file) { return false }
 	ok := !w.failed
 	if ok && flush { ok = os.sync(w.file) == .None }
 	if os.close(w.file) != .None { ok = false }
-	w.file = nil
+	w.file = {}
 	if ok { ok = replace(w.temp, w.target, flush) }
 	if !ok { delete_file(w.temp) }
 	writer_free(w)
@@ -84,10 +84,10 @@ writer_commit :: proc(w: ^Writer, flush: bool = false, loc := #caller_location) 
 // Closes and removes the temporary file: the target is as it was. Nothing for a writer that holds nothing (it may be
 // called after a commit, or twice).
 writer_abort :: proc(w: ^Writer, loc := #caller_location) {
-	if w.file == nil && w.temp == "" { return }
+	if !os.file_is_valid(w.file) && w.temp == "" { return }
 	base.blocking("fsx.writer_abort", loc)
-	if w.file != nil { os.close(w.file) }
-	w.file = nil
+	if os.file_is_valid(w.file) { _ = os.close(w.file) }
+	w.file = {}
 	delete_file(w.temp)
 	writer_free(w)
 }
@@ -95,7 +95,7 @@ writer_abort :: proc(w: ^Writer, loc := #caller_location) {
 @(private = "file")
 writer_free :: proc(w: ^Writer) {
 	a := os.heap_allocator()
-	memory.allocator_free_string(a, w.target)
-	memory.allocator_free_string(a, w.temp)
+	memory.free(w.target, a)
+	memory.free(w.temp, a)
 	w^ = {}
 }

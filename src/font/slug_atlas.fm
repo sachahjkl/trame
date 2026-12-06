@@ -56,40 +56,40 @@ Slug_Atlas :: struct {
 	glyphs:       collections.Map(u64, Glyph_Image), // cached bitmaps in Atlas.pages (.Gray); page == -1 marks Blank
 	gen:          u64,                 // Atlas.settings_generation when glyphs was valid
 	built:        int,                 // bitmaps rasterized since start (under exclusive lock)
-	hits:         int,                 // cache hits (atomic: updated under shared lock)
+	hits:         Atomic(int),         // cache hits (atomic: updated under shared lock)
 	misses:       int,                 // cache misses (under exclusive lock)
-	budget_skips: int,                 // misses deferred to Slug when frame budget ran out (atomic)
+	budget_skips: Atomic(int),         // misses deferred to Slug when frame budget ran out (atomic)
 }
 
 @(private)
 slug_atlas_init :: proc(sa: ^Slug_Atlas) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	sa.glyphs = collections.map_alloc_make(context.allocator, u64, Glyph_Image, 0)
+	sa.glyphs = collections.map_make(u64, Glyph_Image, 0, context.allocator)
 }
 
 @(private)
 slug_atlas_destroy :: proc(sa: ^Slug_Atlas) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	collections.map_alloc_destroy(&sa.glyphs)
+	collections.destroy(&sa.glyphs)
 	sa^ = {}
 }
 
 @(private)
 slug_atlas_clear :: proc(sa: ^Slug_Atlas) {
-	collections.map_alloc_clear(&sa.glyphs)
+	collections.clear(&sa.glyphs)
 }
 
 @(private)
 slug_atlas_forget_face :: proc(sa: ^Slug_Atlas, slot: u64) {
 	for _me0 in sa.glyphs.entries { if _me0.state != .Occupied do continue; k := _me0.key;
-		if k >> GLYPH_KEY_SLOT_SHIFT == slot { collections.map_alloc_delete_key(&sa.glyphs, k) }
+		if k >> GLYPH_KEY_SLOT_SHIFT == slot { collections.remove(&sa.glyphs, k) }
 	}
 }
 
 @(private)
 slug_atlas_evict_page :: proc(sa: ^Slug_Atlas, victim: int) {
 	for _me0 in sa.glyphs.entries { if _me0.state != .Occupied do continue; k := _me0.key; g := _me0.value;
-		if int(g.page) == victim { collections.map_alloc_delete_key(&sa.glyphs, k) }
+		if int(g.page) == victim { collections.remove(&sa.glyphs, k) }
 	}
 }
 
@@ -104,9 +104,9 @@ slug_atlas_stats :: proc(s: ^State) -> (r: Slug_Atlas_Stats) {
 		}
 	}
 	r.built = a.slug_atlas.built
-	r.hits = sync.atomic_load(&a.slug_atlas.hits)
+	r.hits = a.slug_atlas.hits.load(.Relaxed)
 	r.misses = a.slug_atlas.misses
-	r.budget_skips = sync.atomic_load(&a.slug_atlas.budget_skips)
+	r.budget_skips = a.slug_atlas.budget_skips.load(.Relaxed)
 	return
 }
 
@@ -127,9 +127,9 @@ slug_atlas_glyphs :: proc(
 	n := len(glyphs)
 	if n == 0 { return }
 	a := &s.atlas
-	subs := memory.allocator_make_slice(context.temp_allocator, u8, int(n))
-	keys := memory.allocator_make_slice(context.temp_allocator, u64, int(n))
-	found := memory.allocator_make_slice(context.temp_allocator, bool, int(n))
+	subs := (memory.make_slice(u8, int(n), context.temp_allocator) or_else nil)
+	keys := (memory.make_slice(u64, int(n), context.temp_allocator) or_else nil)
+	found := (memory.make_slice(bool, int(n), context.temp_allocator) or_else nil)
 	lcd_bit := lcd ? GLYPH_KEY_LCD : 0
 
 	for g, i in glyphs {
@@ -148,7 +148,7 @@ slug_atlas_glyphs :: proc(
 	if a.slug_atlas.gen == gen {
 		for i in 0 ..< n {
 			if found[i] { continue }
-			if g, ok := collections.map_alloc_get(&a.slug_atlas.glyphs, keys[i]); ok {
+			if g, ok := collections.get(&a.slug_atlas.glyphs, keys[i]); ok {
 				if g.page >= 0 {
 					page_touch(a, &a.pages.data[g.page].last_used)
 					out[i] = {kind = .Hit, img = g}
@@ -161,7 +161,7 @@ slug_atlas_glyphs :: proc(
 		}
 	}
 	sync.rw_mutex_shared_unlock(&a.mu)
-	if hits > 0 { sync.atomic_add(&a.slug_atlas.hits, hits) }
+	if hits > 0 { _ = a.slug_atlas.hits.add(hits, .Relaxed) }
 
 	// Slow path: misses only. Each miss builds/reads its Slug_Glyph, then rasterizes within budget or falls back to Slug.
 	for g, i in glyphs {
@@ -179,7 +179,7 @@ slug_atlas_miss :: proc(s: ^State, face: Font_Id, gid: u16, size: f32, sub: int,
 	case .Blank:
 		atlas_lock(a)
 		slug_atlas_sync_gen_locked(a)
-		collections.map_alloc_set(&a.slug_atlas.glyphs, key, Glyph_Image{page = -1})
+		collections.set(&a.slug_atlas.glyphs, key, Glyph_Image{page = -1})
 		atlas_unlock(a)
 		return {kind = .Blank}
 	case .Atlas:
@@ -209,7 +209,7 @@ slug_atlas_miss :: proc(s: ^State, face: Font_Id, gid: u16, size: f32, sub: int,
 	if w <= 0 || h <= 0 {
 		atlas_lock(a)
 		slug_atlas_sync_gen_locked(a)
-		collections.map_alloc_set(&a.slug_atlas.glyphs, key, Glyph_Image{page = -1})
+		collections.set(&a.slug_atlas.glyphs, key, Glyph_Image{page = -1})
 		atlas_unlock(a)
 		return {kind = .Blank}
 	}
@@ -222,14 +222,14 @@ slug_atlas_miss :: proc(s: ^State, face: Font_Id, gid: u16, size: f32, sub: int,
 	samples := w * h * (lcd ? (ss ? 6 : 3) : (ss ? 4 : 1))
 	if budget != nil {
 		if budget^ <= 0 {
-			sync.atomic_add(&a.slug_atlas.budget_skips, 1)
+			_ = a.slug_atlas.budget_skips.add(1, .Relaxed)
 			return {kind = .Fallback, slug = sg}
 		}
 		budget^ -= samples
 	}
 
 	// Rasterize from the Slug page under a shared lock so concurrent readers are never stalled.
-	px := memory.allocator_make_slice(context.temp_allocator, u8, int(tw * h))
+	px := (memory.make_slice(u8, int(tw * h), context.temp_allocator) or_else nil)
 	side: f32 = lcd ? (st.subpixel_text == .Bgr ? -1.0 / 3.0 : 1.0 / 3.0) : 0
 	gen: u64
 	ok := false
@@ -251,7 +251,7 @@ slug_atlas_miss :: proc(s: ^State, face: Font_Id, gid: u16, size: f32, sub: int,
 	slug_atlas_sync_gen_locked(a)
 	if a.settings_generation != gen { return {kind = .Fallback, slug = sg} }
 	// Another thread may have rasterized the same glyph concurrently.
-	if existing, exists := collections.map_alloc_get(&a.slug_atlas.glyphs, key); exists {
+	if existing, exists := collections.get(&a.slug_atlas.glyphs, key); exists {
 		if existing.page >= 0 {
 			a.pages.data[existing.page].last_used = a.clock
 			return {kind = .Hit, img = existing}
@@ -260,7 +260,7 @@ slug_atlas_miss :: proc(s: ^State, face: Font_Id, gid: u16, size: f32, sub: int,
 	}
 	a.slug_atlas.misses += 1
 	if !any_ink {
-		collections.map_alloc_set(&a.slug_atlas.glyphs, key, Glyph_Image{page = -1})
+		collections.set(&a.slug_atlas.glyphs, key, Glyph_Image{page = -1})
 		return {kind = .Blank}
 	}
 	pi, ax, ay, aok := atlas_alloc(s, .Gray, tw, h)
@@ -281,14 +281,14 @@ slug_atlas_miss :: proc(s: ^State, face: Font_Id, gid: u16, size: f32, sub: int,
 		epoch  = p.epoch,
 		lcd    = lcd,
 	}
-	collections.map_alloc_set(&a.slug_atlas.glyphs, key, img)
+	collections.set(&a.slug_atlas.glyphs, key, img)
 	return {kind = .Hit, img = img}
 }
 
 @(private)
 slug_atlas_sync_gen_locked :: proc(a: ^Atlas) {
 	if a.slug_atlas.gen != a.settings_generation {
-		collections.map_alloc_clear(&a.slug_atlas.glyphs)
+		collections.clear(&a.slug_atlas.glyphs)
 		a.slug_atlas.gen = a.settings_generation
 	}
 }

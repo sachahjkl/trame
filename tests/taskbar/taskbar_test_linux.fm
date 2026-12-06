@@ -25,7 +25,7 @@ time :: #import "std:temporal"
 BUS_CONFIG :: `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
   <type>session</type>
-  <listen>unix:path=%s</listen>
+  <listen>unix:path={}</listen>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -44,30 +44,30 @@ Bus :: struct {
 // A dbus-daemon of the test's own, with no service directory.
 @(private = "file")
 bus_start :: proc(t: ^testing.T) -> (b: Bus, ok: bool) {
-	b.dir = fmt.printf_alloc(context.temp_allocator, "/tmp/gt-taskbar-test-%d", fmt.value(posix.getpid()))
-	os.make_directory_err(b.dir)
-	socket := fmt.printf_alloc(context.temp_allocator, "%s/bus", fmt.value(b.dir))
+	b.dir = fmt.temp("/tmp/gt-taskbar-test-{}", posix.getpid())
+	os.make_directory(b.dir)
+	socket := fmt.temp("{}/bus", b.dir)
 	os.remove(socket)
-	config := fmt.printf_alloc(context.temp_allocator, "%s/bus.conf", fmt.value(b.dir))
-	if !os.write_entire_file(config, transmute([]u8)(fmt.printf_alloc(context.temp_allocator, BUS_CONFIG, fmt.value(socket)))) { return }
-	pidfile := fmt.printf_alloc(context.temp_allocator, "%s/pid", fmt.value(b.dir))
-	cmd := fmt.printf_alloc(context.temp_allocator, "dbus-daemon --config-file=%s --fork --print-pid > %s", fmt.value(config), fmt.value(pidfile))
-	if c_system(strings.clone_to_cstring(context.temp_allocator, cmd)) != 0 {
+	config := fmt.temp("{}/bus.conf", b.dir)
+	if os.write_entire_file(config, transmute([]u8)(fmt.temp(BUS_CONFIG, socket))) != .None { return }
+	pidfile := fmt.temp("{}/pid", b.dir)
+	cmd := fmt.temp("dbus-daemon --config-file={} --fork --print-pid > {}", config, pidfile)
+	if c_system((strings.clone_to_cstring(cmd, context.temp_allocator) or_else nil)) != 0 {
 		testing.fail_now(t, "dbus-daemon did not start (nix develop has it)")
 	}
-	text, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, pidfile)
+	text, err := os.read_entire_file(pidfile, context.temp_allocator)
 	if err != .None { return }
 	pid, parsed := strconv.parse_int(strings.trim_space(string(text)))
 	if !parsed { return }
 	b.pid = posix.pid_t(pid)
-	b.address = fmt.printf_alloc(context.temp_allocator, "unix:path=%s", fmt.value(socket))
+	b.address = fmt.temp("unix:path={}", socket)
 	return b, true
 }
 
 @(private = "file")
 bus_stop :: proc(b: Bus) {
 	if b.pid > 0 { posix.kill(b.pid, .SIGTERM) }
-	os.remove_tree(b.dir)
+	os.remove_all(b.dir)
 }
 
 // What the dock heard: each Update, read as a dock reads it, with the path it came from.
@@ -81,16 +81,16 @@ Dock :: struct {
 dock_heard :: proc(user: rawptr, msg: ^dbus.Message) {
 	d := (^Dock)(user)
 	e := read_entry(msg.body_bytes)
-	e.uri = strings.clone_or_empty(context.allocator, e.uri)
-	collections.array_alloc_append(&d.heard, e)
-	collections.array_alloc_append(&d.paths, strings.clone_or_empty(context.allocator, msg.path))
+	e.uri = (strings.clone(e.uri) or_else "")
+	collections.append(&d.heard, e)
+	collections.append(&d.paths, (strings.clone(msg.path) or_else ""))
 }
 
 // Pumps the dock's connection until it heard `n` signals in all, or for `limit`.
 @(private = "file")
 dock_wait :: proc(c: ^dbus.Conn, d: ^Dock, n: int, limit := WAIT) -> bool {
-	start := os.tick_now()
-	for d.heard.count < n && os.tick_since(start) < limit {
+	start := time.monotonic_now()
+	for d.heard.count < n && time.monotonic_since(start) < limit {
 		pfd := posix.pollfd{fd = posix.FD(dbus.conn_fd(c)), events = posix.POLLIN}
 		posix.poll(&pfd, 1, 10)
 		dbus.dispatch(c)
@@ -104,7 +104,7 @@ the_launcher_entry_reaches_a_dock_on_a_private_bus :: proc(t: ^testing.T) {
 	if !testing.expect(t, ok, "a bus of the test's own") { return }
 	defer bus_stop(b)
 	// (before the first use of the session bus on this thread: the platform connects to this one)
-	_ = os.set_env(string("DBUS_SESSION_BUS_ADDRESS"), string(strings.clone_to_cstring(context.temp_allocator, b.address)))
+	_ = os.set_env(string("DBUS_SESSION_BUS_ADDRESS"), string((strings.clone_to_cstring(b.address, context.temp_allocator) or_else nil)))
 	defer _ = os.unset_env(string("DBUS_SESSION_BUS_ADDRESS"))
 	platform.set_app_id(APP_ID)
 	defer platform.set_app_id("")
@@ -114,10 +114,10 @@ the_launcher_entry_reaches_a_dock_on_a_private_bus :: proc(t: ^testing.T) {
 	defer dbus.conn_close(dock)
 	d: Dock
 	defer {
-		for e in collections.array_alloc_slice(&d.heard) { memory.allocator_free_string(context.allocator, e.uri) }
-		for p in collections.array_alloc_slice(&d.paths) { memory.allocator_free_string(context.allocator, p) }
-		collections.array_alloc_destroy(&d.heard)
-		collections.array_alloc_destroy(&d.paths)
+		for e in collections.to_slice(&d.heard) { memory.free(e.uri) }
+		for p in collections.to_slice(&d.paths) { memory.free(p) }
+		collections.destroy(&d.heard)
+		collections.destroy(&d.paths)
 	}
 	testing.expect(t, dbus.subscribe(dock, "", "", platform.LAUNCHER_ENTRY_INTERFACE, "Update", dock_heard, &d) != 0)
 	// (a call answered after AddMatch: the bus handled the match before anything the window sends)

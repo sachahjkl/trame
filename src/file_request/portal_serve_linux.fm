@@ -8,7 +8,6 @@
 // thread through a pipe when its answer is there. Close on a call's Request object ends its process.
 
 #import "base:runtime"
-virtual :: #import "std:os"
 #import "std:os"
 #import "std:strings"
 #import "std:sync"
@@ -31,25 +30,25 @@ Portal_Server :: struct {
 	child:   []string,              // the command that answers one request (heap)
 	wake:    [2]i32,           // a call's thread writes a byte: its answer is there
 	calls:   collections.Array(^Portal_Pending),
-	stopped: bool,                  // (atomic) portal_stop
+	stopped: Atomic(bool),          // (atomic) portal_stop
 }
 
 // One call on its way.
 @(private)
 Portal_Pending :: struct {
 	server:  ^Portal_Server,
-	arena:   virtual.Growing_Arena,         // the call, its request, its address (the bus thread's)
+	arena:   memory.Growing_Arena,         // the call, its request, its address (the bus thread's)
 	call:    Portal_Call,
 	sender:  string,
 	serial:  u32,
 	json:    string,                // the request, for the process's stdin
 	process: os.Process,
 	started: bool,
-	input:   ^os.File,              // the write end of its stdin
-	output:  ^os.File,              // the read end of its stdout
+	input:   os.File,               // the write end of its stdin
+	output:  os.File,               // the read end of its stdout
 	worker:  ^thread.Thread,
 	answer:  platform.Dialog_Result,   // (heap) set by the worker
-	done:    bool,                     // (atomic) the worker ended
+	done:    Atomic(bool),             // (atomic) the worker ended
 	lock:    sync.Mutex,               // the process, against Close
 	closed:  bool,
 }
@@ -71,15 +70,15 @@ portal_open :: proc(s: ^Portal_Server, child: []string, address: string = "") ->
 	// (a request's process may end before it read its request (Close kills it): the write then fails, it does not end
 	// the server. A process-wide setting: a server's process serves, nothing else)
 	posix.signal(.SIGPIPE, cast(rawptr)(posix.SIG_IGN))
-	s.child = memory.allocator_make_slice(a, string, len(child))
-	for c, i in child { s.child[i] = strings.clone_or_empty(a, c) }
+	s.child = (memory.make_slice(string, len(child), a) or_else nil)
+	for c, i in child { s.child[i] = (strings.clone(c, a) or_else "") }
 	fds: [2]i32
 	if linux.pipe2(&fds, {.CLOEXEC, .NONBLOCK}) != .NONE {
 		portal_close(s)
 		return "no pipe"
 	}
 	s.wake = fds
-	s.calls = collections.array_alloc_make(a, ^Portal_Pending, 0)
+	s.calls = collections.array_make(^Portal_Pending, 0, a)
 	dbus.export_object(s.conn, PORTAL_OBJECT, portal_on_call, s)
 	return ""
 }
@@ -87,7 +86,7 @@ portal_open :: proc(s: ^Portal_Server, child: []string, address: string = "") ->
 // Serves until portal_stop or the bus goes. The thread that calls it drives the bus.
 portal_run :: proc(s: ^Portal_Server) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	for !sync.atomic_load(&s.stopped) && dbus.conn_alive(s.conn) {
+	for !s.stopped.load(.Acquire) && dbus.conn_alive(s.conn) {
 		fds := [2]linux.Poll_Fd{{fd = i32(dbus.conn_fd(s.conn)), events = {.IN}}, {fd = s.wake[0], events = {.IN}}}
 		_, _ = linux.poll(fds[:], -1)
 		dbus.dispatch(s.conn)
@@ -102,7 +101,7 @@ portal_run :: proc(s: ^Portal_Server) {
 
 // Ends portal_run, from any thread.
 portal_stop :: proc(s: ^Portal_Server) {
-	sync.atomic_store(&s.stopped, true)
+	s.stopped.store(true, .Release)
 	_, _ = linux.write(s.wake[1], {1})
 }
 
@@ -110,16 +109,16 @@ portal_stop :: proc(s: ^Portal_Server) {
 portal_close :: proc(s: ^Portal_Server) {
 	a := os.heap_allocator()
 	_ctx_0 := context; _ctx_0.allocator = a; context = _ctx_0   // (conn_close frees in the context's allocator: the connection is the heap's)
-	for p in collections.array_alloc_slice(&s.calls) {
+	for p in collections.to_slice(&s.calls) {
 		portal_pending_close(p)
 		thread.join(p.worker)
 		thread.destroy(p.worker)
 		portal_pending_free(p)
 	}
-	collections.array_alloc_destroy(&s.calls)
+	collections.destroy(&s.calls)
 	if s.conn != nil { dbus.conn_close(s.conn) }
-	for c in s.child { memory.allocator_free_string(a, c) }
-	memory.allocator_free_slice(a, s.child)
+	for c in s.child { memory.free(c, a) }
+	memory.free(s.child, a)
 	if s.wake[0] != 0 { linux.close(s.wake[0]); linux.close(s.wake[1]) }
 	s^ = {}
 }
@@ -131,18 +130,19 @@ portal_on_call :: proc(user: rawptr, c: ^dbus.Conn, msg: ^dbus.Message) -> bool 
 	s := (^Portal_Server)(user)
 	if msg.iface != PORTAL_INTERFACE { return false }
 	a := os.heap_allocator()
-	p := memory.allocator_new(a, Portal_Pending)
+	p := (memory.new(Portal_Pending, a) or_else nil)
 	p.server = s
-	pa := virtual.growing_arena_allocator(&p.arena)
+	p.arena = memory.growing_arena_make(os.page_allocator())
+	pa := memory.allocator(&p.arena)
 	r := dbus.msg_reader(msg)
 	call, ok := portal_read_call(msg.member, &r, pa)
 	if !ok {
-		virtual.growing_arena_destroy(&p.arena)
-		memory.allocator_free_ptr(a, p)
+		memory.destroy(&p.arena)
+		memory.free(p, a)
 		return false   // (the connection answers UnknownMethod)
 	}
 	p.call = call
-	p.sender = strings.clone_or_empty(pa, msg.sender)
+	p.sender = (strings.clone(msg.sender, pa) or_else "")
 	p.serial = msg.serial
 	p.json = request_json(call.request, pa)
 	in_r, in_w, err1 := tk_process.pipe()
@@ -151,11 +151,11 @@ portal_on_call :: proc(user: rawptr, c: ^dbus.Conn, msg: ^dbus.Message) -> bool 
 		proc_, err := tk_process.start({command = s.child, stdin = in_r, stdout = out_w, stderr = os.stderr})
 		if err == .None { p.process, p.started = proc_, true }
 	}
-	if in_r != nil { os.close(in_r) }
-	if out_w != nil { os.close(out_w) }
+	if os.file_is_valid(in_r) { _ = os.close(in_r) }
+	if os.file_is_valid(out_w) { _ = os.close(out_w) }
 	p.input, p.output = in_w, out_r
 	dbus.export_object(c, call.handle, portal_on_request, p)
-	collections.array_alloc_append(&s.calls, p)
+	collections.append(&s.calls, p)
 	p.worker = thread.create_and_start_with_data(rawptr(p), portal_pending_work, init_context = Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()})
 	return true
 }
@@ -176,7 +176,7 @@ portal_pending_close :: proc(p: ^Portal_Pending) {
 	defer sync.mutex_unlock(&p.lock)
 	if p.closed { return }
 	p.closed = true
-	if p.started { _ = os.process_kill(p.process) }
+	if p.started { _ = os.process_kill(&p.process) }
 }
 
 // A call's thread: the request to the process, its answer read to the end, the process waited for.
@@ -186,19 +186,26 @@ portal_pending_work :: proc(data: rawptr) {
 	a := os.heap_allocator()
 	if p.started {
 		_, _ = os.write(p.input, transmute([]u8)p.json)
-		os.close(p.input)
-		p.input = nil
-		out, _ := (proc(allocator: Allocator, f: ^os.File) -> ([]u8, os.Error) { out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, rerr := os.read(f, chunk[:]); if rerr != .None { collections.array_alloc_destroy(&out); return nil, rerr }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(a, p.output)
-		_, _ = (proc(_p: os.Process, _t: temporal.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(p.process, -1)
+		_ = os.close(p.input)
+		p.input = {}
+		out_arr := collections.array_make(u8, 0, a)
+		chunk: [4096]u8
+		for {
+			n, rerr := os.read(p.output, chunk[:])
+			if rerr != .None || n == 0 { break }
+			_ = collections.append_slice(&out_arr, chunk[:n])
+		}
+		out := collections.to_slice(&out_arr)
+		_, _ = os.process_wait(&p.process, -1)
 		sync.mutex_lock(&p.lock)
 		closed := p.closed
 		sync.mutex_unlock(&p.lock)
 		p.answer = closed ? platform.Dialog_Result{status = .Cancelled} : parse_answer_json(string(out), a)
-		memory.allocator_free_slice(a, out)
+		collections.destroy(&out_arr)
 	} else {
 		p.answer = {status = .Failed}
 	}
-	sync.atomic_store(&p.done, true)
+	p.done.store(true, .Release)
 	_, _ = linux.write(p.server.wake[1], {1})
 }
 
@@ -207,15 +214,15 @@ portal_pending_work :: proc(data: rawptr) {
 portal_reply_done :: proc(s: ^Portal_Server) {
 	for i := 0; i < s.calls.count; {
 		p := s.calls.data[i]
-		if !sync.atomic_load(&p.done) { i += 1; continue }
+		if !p.done.load(.Acquire) { i += 1; continue }
 		thread.join(p.worker)
 		thread.destroy(p.worker)
 		w := dbus.body_writer()
 		portal_write_reply(&w, p.call, p.answer)
 		to := dbus.Message{sender = p.sender, serial = p.serial}
-		dbus.reply_return(s.conn, &to, "ua{sv}", collections.array_alloc_slice(&w.buf))
+		dbus.reply_return(s.conn, &to, "ua{sv}", collections.to_slice(&w.buf))
 		dbus.export_remove(s.conn, p.call.handle)
-		collections.array_alloc_ordered_remove(&s.calls, i)
+		collections.ordered_remove(&s.calls, i)
 		portal_pending_free(p)
 	}
 }
@@ -223,9 +230,9 @@ portal_reply_done :: proc(s: ^Portal_Server) {
 @(private = "file")
 portal_pending_free :: proc(p: ^Portal_Pending) {
 	a := os.heap_allocator()
-	if p.input != nil { os.close(p.input) }
-	if p.output != nil { os.close(p.output) }
+	if os.file_is_valid(p.input) { _ = os.close(p.input) }
+	if os.file_is_valid(p.output) { _ = os.close(p.output) }
 	platform.dialog_result_destroy(&p.answer, a)
-	virtual.growing_arena_destroy(&p.arena)
-	memory.allocator_free_ptr(a, p)
+	memory.destroy(&p.arena)
+	memory.free(p, a)
 }

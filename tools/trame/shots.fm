@@ -141,7 +141,8 @@ run_screenshots :: proc(args: []string) -> string {
 // "a,b" -> {"a", "b"}; nil when the flag is not given.
 list_flag :: proc(args: []string, name: string) -> []string {
 	if !toolbox.has_flag(args, name) { return nil }
-	return strings.split_alloc(context.temp_allocator, toolbox.flag_value(args, name), ",")
+	parts, _ := strings.split(toolbox.flag_value(args, name), ",", context.temp_allocator)
+	return parts
 }
 
 @(private = "file")
@@ -152,18 +153,18 @@ wanted :: proc(only: []string, name: string) -> bool {
 }
 
 screenshots :: proc(root: string, o: Shots_Options) -> string {
-	shots := collections.array_alloc_make(context.temp_allocator, Shot, 0)
-	for s in SHOTS { if wanted(o.only, s.name) { collections.array_alloc_append(&shots, s) } }
-	for s in SHOWCASE_SHOTS { if wanted(o.only, s.name) { collections.array_alloc_append(&shots, s) } }
+	shots := collections.array_make(Shot, 0, context.temp_allocator)
+	for s in SHOTS { if wanted(o.only, s.name) { _ = collections.append(&shots, s) } }
+	for s in SHOWCASE_SHOTS { if wanted(o.only, s.name) { _ = collections.append(&shots, s) } }
 	if o.build {
-		built := collections.map_alloc_make(context.temp_allocator, string, bool, 0)
-		for s in collections.array_alloc_slice(&shots) {
-			if collections.map_alloc_get_or_zero(&built, s.example) { continue }
-			collections.map_alloc_set(&built, s.example, true)
+		built := collections.map_make(string, bool, 0, context.temp_allocator)
+		for s in collections.to_slice(&shots) {
+			if collections.has(&built, s.example) { continue }
+			_ = collections.set(&built, s.example, true)
 			if why := build_example(root, s.example, false); why != "" { return why }
 		}
 	}
-	for s in collections.array_alloc_slice(&shots) {
+	for s in collections.to_slice(&shots) {
 		if why := capture_shot(root, s, o.width); why != "" { return why }
 	}
 	return ""
@@ -171,28 +172,28 @@ screenshots :: proc(root: string, o: Shots_Options) -> string {
 
 // A program of the toolkit with its devtools on `port` (0: a free one, so that two tools never drive each other's
 // program), until its client answers. The process is the caller's to end (end_program).
-start_program :: proc(command: []string, extra_env: []string, dir: string = "", stderr: ^os.File = nil, port: int = 0) -> (p: os.Process, c: cdp.Client, why: string) {
+start_program :: proc(command: []string, extra_env: []string, dir: string = "", stderr: os.File = {}, port: int = 0) -> (p: os.Process, c: cdp.Client, why: string) {
 	port := port
 	if port == 0 {
 		free, ok := toolbox.free_port()
 		if !ok { return p, c, "no free port for the devtools" }
 		port = free
 	}
-	env := collections.array_alloc_make(context.temp_allocator, string, 0)
+	env := collections.array_make(string, 0, context.temp_allocator)
 	all, _ := os.environ_list(context.temp_allocator)
 	next: for e in all {
 		if e == "" || strings.has_prefix(e, "TRAME_DEVTOOLS=") { continue }
 		for x in extra_env {
 			if eq := strings.index_byte(x, '='); eq > 0 && strings.has_prefix(e, x[:eq + 1]) { continue next }
 		}
-		collections.array_alloc_append(&env, e)
+		_ = collections.append(&env, e)
 	}
-	collections.array_alloc_append(&env, fmt.printf_alloc(context.temp_allocator, "TRAME_DEVTOOLS=%d", fmt.value(port)))
-	collections.array_alloc_append_slice(&env, extra_env)
+	_ = collections.append(&env, fmt.temp("TRAME_DEVTOOLS={}", port))
+	_ = collections.append_slice(&env, extra_env)
 	// (a picture never takes the person's desktop, bus nor graphics card: base.isolated_env)
 	err: os.Error
-	p, err = process.start({command = command, env = base.isolated_env(collections.array_alloc_slice(&env)), working_dir = dir, stderr = stderr})
-	if err != .None { return p, c, fmt.printf_alloc(context.temp_allocator, "%s does not start: %v", fmt.value(command[0]), fmt.value(int(err))) }
+	p, err = process.start({command = command, env = base.isolated_env(collections.to_slice(&env)), working_dir = dir, stderr = stderr})
+	if err != .None { return p, c, fmt.temp("{} does not start: {}", command[0], int(err)) }
 	connected: bool
 	ended: os.Process_State
 	if c, connected, ended = cdp.connect_wait(port, START_LIMIT, p); connected {
@@ -201,56 +202,57 @@ start_program :: proc(command: []string, extra_env: []string, dir: string = "", 
 		cdp.close(&c)
 	}
 	// (an end the wait saw was collected there: its state is the wait's)
-	if ended.exited { return p, c, fmt.printf_alloc(context.temp_allocator, "%s ended (%d)", fmt.value(filepath.base_name(command[0])), fmt.value(ended.exit_code)) }
+	if ended.exited { return p, c, fmt.temp("{} ended ({})", filepath.base_name(command[0]), ended.exit_code) }
 	end_program(p)
-	return p, c, fmt.printf_alloc(context.temp_allocator, "%s does not answer on port %d", fmt.value(filepath.base_name(command[0])), fmt.value(port))
+	return p, c, fmt.temp("{} does not answer on port {}", filepath.base_name(command[0]), port)
 }
 
 // (once a wait saw it end, its handle is closed: it is not asked again)
 end_program :: proc(p: os.Process) {
-	if state, _ := (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(p, 0); state.exited { return }
-	_ = os.process_kill(p)
-	_, _ = (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(p, END_LIMIT)
+	proc_handle := p
+	if state, _ := (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&proc_handle, 0); state.exited { return }
+	_ = os.process_kill(&proc_handle)
+	_, _ = (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&proc_handle, END_LIMIT)
 }
 
 @(private = "file")
 // `out`: the folder of the picture ("": docs/screenshots, copied to site/img when it is there).
 capture_shot :: proc(root: string, s: Shot, width: int, out_dir: string = "") -> string {
-	exe := join({root, "build", fmt.printf_alloc(context.temp_allocator, "%s%s", fmt.value(s.example), fmt.value(EXE))})
-	if !os.path_exists(exe) { return fmt.printf_alloc(context.temp_allocator, "%s is missing: run with -build", fmt.value(exe)) }
+	exe := join({root, "build", fmt.temp("{}{}", s.example, EXE)})
+	if !os.exists(exe) { return fmt.temp("{} is missing: run with -build", exe) }
 	settings, err := os.make_directory_temp("", "gui_toolkit_shot_*", context.temp_allocator)
-	if err != .None { return fmt.printf_alloc(context.temp_allocator, "no temporary folder: %v", fmt.value(int(err))) }
-	defer os.remove_tree(settings)
-	command := collections.array_alloc_make(context.temp_allocator, string, 0)
-	collections.array_alloc_append(&command, exe)
-	collections.array_alloc_append_slice(&command, s.args)
-	p, c, why := start_program(collections.array_alloc_slice(&command), {fmt.printf_alloc(context.temp_allocator, "APPDATA=%s", fmt.value(settings)), fmt.printf_alloc(context.temp_allocator, "XDG_CONFIG_HOME=%s", fmt.value(settings))}, filepath.parent(exe))
+	if err != .None { return fmt.temp("no temporary folder: {}", int(err)) }
+	defer os.remove_all(settings)
+	command := collections.array_make(string, 0, context.temp_allocator)
+	_ = collections.append(&command, exe)
+	_ = collections.append_slice(&command, s.args)
+	p, c, why := start_program(collections.to_slice(&command), {fmt.temp("APPDATA={}", settings), fmt.temp("XDG_CONFIG_HOME={}", settings)}, filepath.parent(exe))
 	if why != "" { return why }
 	defer end_program(p)
 	defer cdp.close(&c)
 	if s.ms > 0 {
-		threads.sleep_milliseconds(i64(time.Duration(s.ms) * time.Millisecond) / 1_000_000)
+		threads.sleep(time.Duration(s.ms) * time.Millisecond)
 	} else if _, ok := cdp.wait_idle(&c, IDLE_LIMIT); !ok {   // (still moving at the limit, a spinner: the picture all the same)
-		return fmt.printf_alloc(context.temp_allocator, "%s: %s", fmt.value(s.name), fmt.value(c.failure))
+		return fmt.temp("{}: {}", s.name, c.failure)
 	}
 	// (at rest after each key: a key that opens a field gives it the keyboard in a later build than its own)
 	for k in s.keys {
-		if !cdp.key(&c, k) { return fmt.printf_alloc(context.temp_allocator, "%s: %s", fmt.value(s.name), fmt.value(c.failure)) }
-		if _, ok := cdp.wait_idle(&c, IDLE_LIMIT); !ok { return fmt.printf_alloc(context.temp_allocator, "%s: %s", fmt.value(s.name), fmt.value(c.failure)) }
+		if !cdp.key(&c, k) { return fmt.temp("{}: {}", s.name, c.failure) }
+		if _, ok := cdp.wait_idle(&c, IDLE_LIMIT); !ok { return fmt.temp("{}: {}", s.name, c.failure) }
 	}
 	if s.typed != "" {
-		if !cdp.type_text(&c, s.typed) { return fmt.printf_alloc(context.temp_allocator, "%s: %s", fmt.value(s.name), fmt.value(c.failure)) }
-		if _, ok := cdp.wait_idle(&c, IDLE_LIMIT); !ok { return fmt.printf_alloc(context.temp_allocator, "%s: %s", fmt.value(s.name), fmt.value(c.failure)) }
+		if !cdp.type_text(&c, s.typed) { return fmt.temp("{}: {}", s.name, c.failure) }
+		if _, ok := cdp.wait_idle(&c, IDLE_LIMIT); !ok { return fmt.temp("{}: {}", s.name, c.failure) }
 	}
 	png, ok := cdp.screenshot(&c, nil, context.temp_allocator)
-	if !ok { return fmt.printf_alloc(context.temp_allocator, "%s: %s", fmt.value(s.name), fmt.value(c.failure)) }
+	if !ok { return fmt.temp("{}: {}", s.name, c.failure) }
 	if s.webp && out_dir == "" { return write_webp(root, s.name, png, width, settings) }
-	out := join({out_dir != "" ? out_dir : join({root, "docs", "screenshots"}), fmt.printf_alloc(context.temp_allocator, "%s.png", fmt.value(s.name))})
+	out := join({out_dir != "" ? out_dir : join({root, "docs", "screenshots"}), fmt.temp("{}.png", s.name)})
 	if why = write_picture(out, png, width); why != "" { return why }
-	if out_dir != "" { _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%v %v\n", fmt.value("saved"), fmt.value(out))); return "" }
-	site := join({root, "site", "img", fmt.printf_alloc(context.temp_allocator, "%s.png", fmt.value(s.name))})
-	if os.path_exists(site) && os.copy_file(site, out) != .None { return fmt.printf_alloc(context.temp_allocator, "%s cannot be written", fmt.value(site)) }
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%v %v\n", fmt.value("saved"), fmt.value(s.name)))
+	if out_dir != "" { _ = os.write_standard_output(fmt.to_string("{} {}\n", "saved", out)); return "" }
+	site := join({root, "site", "img", fmt.temp("{}.png", s.name)})
+	if os.exists(site) && os.copy_file(out, site) != .None { return fmt.temp("{} cannot be written", site) }
+	_ = os.write_standard_output(fmt.to_string("{} {}\n", "saved", s.name))
 	return ""
 }
 
@@ -258,13 +260,13 @@ capture_shot :: proc(root: string, s: Shot, width: int, out_dir: string = "") ->
 @(private = "file")
 write_picture :: proc(path: string, png: []byte, width: int) -> string {
 	if width <= 0 {
-		if !os.write_entire_file(path, png) { return fmt.printf_alloc(context.temp_allocator, "%s cannot be written", fmt.value(path)) }
+		if os.write_entire_file(path, png) != .None { return fmt.temp("{} cannot be written", path) }
 		return ""
 	}
 	pic, ok := cdp.png_decode(png, context.temp_allocator)
-	if !ok { return fmt.printf_alloc(context.temp_allocator, "%s: the window's picture is no PNG", fmt.value(path)) }
+	if !ok { return fmt.temp("{}: the window's picture is no PNG", path) }
 	small := cdp.shrink(pic, width, context.temp_allocator)
-	if !cdp.png_write(path, small) { return fmt.printf_alloc(context.temp_allocator, "%s cannot be written", fmt.value(path)) }
+	if !cdp.png_write(path, small) { return fmt.temp("{} cannot be written", path) }
 	return ""
 }
 
@@ -274,13 +276,13 @@ write_picture :: proc(path: string, png: []byte, width: int) -> string {
 write_webp :: proc(root, name: string, png: []byte, width: int, scratch: string) -> string {
 	encoder, why := toolbox.webp_encoder(join({root, "build"}))
 	if why != "" { return why }
-	from := join({scratch, fmt.printf_alloc(context.temp_allocator, "%s.png", fmt.value(name))})
+	from := join({scratch, fmt.temp("{}.png", name)})
 	if why = write_picture(from, png, width); why != "" { return why }
-	out := join({root, "docs", "screenshots", fmt.printf_alloc(context.temp_allocator, "%s.webp", fmt.value(name))})
-	if !toolbox.webp_encode(encoder, from, out) { return fmt.printf_alloc(context.temp_allocator, "%s was not encoded", fmt.value(out)) }
-	site := join({root, "site", "img", fmt.printf_alloc(context.temp_allocator, "%s.webp", fmt.value(name))})
-	if os.copy_file(site, out) != .None { return fmt.printf_alloc(context.temp_allocator, "%s cannot be written", fmt.value(site)) }
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%v %v\n", fmt.value("saved"), fmt.value(name)))
+	out := join({root, "docs", "screenshots", fmt.temp("{}.webp", name)})
+	if !toolbox.webp_encode(encoder, from, out) { return fmt.temp("{} was not encoded", out) }
+	site := join({root, "site", "img", fmt.temp("{}.webp", name)})
+	if os.copy_file(out, site) != .None { return fmt.temp("{} cannot be written", site) }
+	_ = os.write_standard_output(fmt.to_string("{} {}\n", "saved", name))
 	return ""
 }
 
@@ -302,7 +304,7 @@ run_theme_shots :: proc(args: []string) -> string {
 // The names of ui.THEMES, from the source (tk does not import the interface): each line of the list that opens a theme,
 // `\t{"Name",`.
 theme_names :: proc(source: string) -> []string {
-	out := collections.array_alloc_make(context.temp_allocator, string, 0)
+	out := collections.array_make(string, 0, context.temp_allocator)
 	at := strings.index_string(source, "THEMES := [")
 	if at < 0 { return nil }
 	after_decl := source[at + len("THEMES := ["):]
@@ -310,21 +312,22 @@ theme_names :: proc(source: string) -> []string {
 	if tail < 0 { return nil }
 	list := after_decl[tail:]
 	if end := strings.index_string(list, "\n}"); end >= 0 { list = list[:end] }
-	for line in strings.split_lines_alloc(context.temp_allocator, list) {
+	list_lines, _ := strings.split_lines(list, context.temp_allocator)
+	for line in list_lines {
 		if !strings.has_prefix(line, "\t{\"") { continue }
 		rest := line[3:]
-		if close := strings.index_byte(rest, '"'); close > 0 { collections.array_alloc_append(&out, rest[:close]) }
+		if close := strings.index_byte(rest, '"'); close > 0 { _ = collections.append(&out, rest[:close]) }
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 theme_shots :: proc(root: string, o: Theme_Shots_Options) -> string {
-	exe := join({root, "build", fmt.printf_alloc(context.temp_allocator, "whatsnew%s", fmt.value(EXE))})
+	exe := join({root, "build", fmt.temp("whatsnew{}", EXE)})
 	if o.build {
 		if why := build_example(root, "whatsnew", false); why != "" { return why }
 	}
-	if !os.path_exists(exe) { return fmt.printf_alloc(context.temp_allocator, "%s is missing: run with -build", fmt.value(exe)) }
-	_ = os.make_directory_all_err(o.out)
+	if !os.exists(exe) { return fmt.temp("{} is missing: run with -build", exe) }
+	_ = os.make_directory_all(o.out)
 	source, read := read_text(join({root, "src", "ui", "themes.fm"}))
 	if !read { return "src/ui/themes.fm cannot be read" }
 	names := theme_names(source)
@@ -338,7 +341,7 @@ theme_shots :: proc(root: string, o: Theme_Shots_Options) -> string {
 
 @(private = "file")
 theme_shot :: proc(exe, name: string, o: Theme_Shots_Options) -> string {
-	p, c, why := start_program({exe, "--headless", fmt.printf_alloc(context.temp_allocator, "--page=%s", fmt.value(o.page)), fmt.printf_alloc(context.temp_allocator, "--palette=%s", fmt.value(name))}, nil)
+	p, c, why := start_program({exe, "--headless", fmt.temp("--page={}", o.page), fmt.temp("--palette={}", name)}, nil)
 	if why != "" { return why }
 	defer end_program(p)
 	defer cdp.close(&c)
@@ -347,10 +350,10 @@ theme_shot :: proc(exe, name: string, o: Theme_Shots_Options) -> string {
 		if !cdp.key(&c, "ctrl+f") || !cdp.type_text(&c, o.find) { return c.failure }
 		if _, ok := cdp.wait_idle(&c, IDLE_LIMIT); !ok { return c.failure }
 	}
-	file, _ := strings.replace_all(context.temp_allocator, name, " ", "_")
-	out := join({o.out, fmt.printf_alloc(context.temp_allocator, "%s.png", fmt.value(file))})
-	if !cdp.shot(&c, out) { return fmt.printf_alloc(context.temp_allocator, "%s: %s", fmt.value(out), fmt.value(c.failure)) }
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%v %v\n", fmt.value("saved"), fmt.value(name)))
+	file, _ := strings.replace_all(name, " ", "_", context.temp_allocator)
+	out := join({o.out, fmt.temp("{}.png", file)})
+	if !cdp.shot(&c, out) { return fmt.temp("{}: {}", out, c.failure) }
+	_ = os.write_standard_output(fmt.to_string("{} {}\n", "saved", name))
 	return ""
 }
 
@@ -362,11 +365,11 @@ run_finish_shots :: proc(args: []string) -> string {
 		if why := build_example(root, "fidget", false); why != "" { return why }
 	}
 	out := toolbox.flag_value(args, "out", join({root, "build", "finish_shots"}))
-	_ = os.make_directory_all_err(out)
+	_ = os.make_directory_all(out)
 	page := toolbox.flag_value(args, "page", "0")
 	theme := toolbox.flag_value(args, "theme", "0")
 	for f in FINISHES {
-		s := Shot{fmt.printf_alloc(context.temp_allocator, "page%s_%s", fmt.value(page), fmt.value(f)), "fidget", {"--headless", fmt.printf_alloc(context.temp_allocator, "--page=%s", fmt.value(page)), fmt.printf_alloc(context.temp_allocator, "--theme=%s", fmt.value(theme)), fmt.printf_alloc(context.temp_allocator, "--finish=%s", fmt.value(f)), "--anim=off"}, 1200, "", false, nil}
+		s := Shot{fmt.temp("page{}_{}", page, f), "fidget", {"--headless", fmt.temp("--page={}", page), fmt.temp("--theme={}", theme), fmt.temp("--finish={}", f), "--anim=off"}, 1200, "", false, nil}
 		if why := capture_shot(root, s, 0, out); why != "" { return why }
 	}
 	return ""

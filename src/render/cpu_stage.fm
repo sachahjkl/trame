@@ -91,11 +91,11 @@ cpu_frame_exact :: proc(r: ^Renderer) -> bool {
 // TOOLKIT_CPU_FIRST=0 turns the stage off; read once per process.
 @(private)
 cpu_first_wanted :: proc() -> bool {
-	@(static) state: int   // 0: unknown, 1: off, 2: on (every thread reads the same environment)
-	s := sync.atomic_load(&state)
+	@(static) state: Atomic(int)   // 0: unknown, 1: off, 2: on (every thread reads the same environment)
+	s := state.load(.Acquire)
 	if s == 0 {
-		s = os.get_env(context.temp_allocator, "TOOLKIT_CPU_FIRST") == "0" ? 1 : 2
-		sync.atomic_store(&state, s)
+		s = os.get_env("TOOLKIT_CPU_FIRST", context.temp_allocator) == "0" ? 1 : 2
+		state.store(s, .Release)
 	}
 	return s == 2
 }
@@ -103,7 +103,7 @@ cpu_first_wanted :: proc() -> bool {
 // TOOLKIT_CPU_SHADOW=1: a GPU renderer keeps CPU copies and draws each frame on the CPU too (tests).
 @(private)
 cpu_shadow_wanted :: proc() -> bool {
-	return os.get_env(context.temp_allocator, "TOOLKIT_CPU_SHADOW") == "1"
+	return os.get_env("TOOLKIT_CPU_SHADOW", context.temp_allocator) == "1"
 }
 
 // Enters the stage when it can show something sooner: the device made early is still being made, and the window can
@@ -144,7 +144,7 @@ cpu_stage_begin :: proc(r: ^Renderer, w: ^platform.Window, surface: platform.Sur
 		r.transparent, r.transparent_asked = transparent, transparent
 		r.space = space
 		// (what an init sets on a renderer's first slot: it keeps them, the slot being there)
-		collections.array_alloc_append(&r.textures, Texture_Data{})
+		_ = collections.append(&r.textures, Texture_Data{})
 		r.corner_smoothing = 1
 		r.blur_sigma_limit = DEFAULT_BLUR_SIGMA_LIMIT
 		r.text = text_rendering_default(space)
@@ -182,7 +182,7 @@ cpu_stage_ended :: proc(r: ^Renderer) {
 		r.cpu.active = false
 		r.cpu.shown_at = r.present.presents
 		if !r.cpu.shadow { cpu_mirror_free(r) }
-		for &h in r.cpu.heaps { collections.array_alloc_destroy(&h); h = nil }
+		for &h in r.cpu.heaps { collections.destroy(&h); h = {} }
 		base.start_mark("render: device after the CPU stage")
 	}
 }
@@ -224,9 +224,9 @@ cpu_mirror_made :: proc(r: ^Renderer, t: Texture) {
 		td := &r.textures.data[int(t)]
 		bpp := cpu_texel_bytes(td)
 		if bpp == 0 { return }
-		for r.cpu.texels.count <= int(t) { collections.array_alloc_append(&r.cpu.texels, nil) }
-		memory.allocator_free_slice(context.allocator, r.cpu.texels.data[int(t)])
-		r.cpu.texels.data[int(t)] = memory.allocator_make_slice(context.allocator, u8, td.w * td.h * bpp)
+		for r.cpu.texels.count <= int(t) { _ = collections.append(&r.cpu.texels, nil) }
+		memory.free(r.cpu.texels.data[int(t)], context.allocator)
+		r.cpu.texels.data[int(t)], _ = memory.make_slice(u8, td.w * td.h * bpp, context.allocator)
 	}
 }
 
@@ -235,7 +235,7 @@ cpu_mirror_made :: proc(r: ^Renderer, t: Texture) {
 cpu_mirror_gone :: proc(r: ^Renderer, t: Texture) {
 	#if CPU_FIRST {
 		if int(t) <= 0 || int(t) >= r.cpu.texels.count { return }
-		memory.allocator_free_slice(context.allocator, r.cpu.texels.data[int(t)])
+		memory.free(r.cpu.texels.data[int(t)], context.allocator)
 		r.cpu.texels.data[int(t)] = nil
 	}
 }
@@ -263,9 +263,9 @@ cpu_mirror_write :: proc(r: ^Renderer, t: Texture, x, y, w, h: int, pixels: rawp
 @(private)
 cpu_mirror_free :: proc(r: ^Renderer) {
 	#if CPU_FIRST {
-		for t in collections.array_alloc_slice(&r.cpu.texels) { memory.allocator_free_slice(context.allocator, t) }
-		collections.array_alloc_destroy(&r.cpu.texels)
-		r.cpu.texels = nil
+		for t in collections.to_slice(&r.cpu.texels) { memory.free(t, context.allocator) }
+		collections.destroy(&r.cpu.texels)
+		r.cpu.texels = {}
 	}
 }
 
@@ -276,9 +276,9 @@ cpu_stage_destroy :: proc(r: ^Renderer) {
 		if r.cpu.active && device_preload_state() != .Not_Started { release_preloaded_device() }
 		if r.cpu.shown && r.cpu.window != nil { platform.drop_pixels(r.cpu.window) }
 		cpu_mirror_free(r)
-		for &h in r.cpu.heaps { collections.array_alloc_destroy(&h) }
-		collections.array_alloc_destroy(&r.cpu.frame)
-		collections.array_alloc_destroy(&r.cpu.bgra)
+		for &h in r.cpu.heaps { collections.destroy(&h) }
+		collections.destroy(&r.cpu.frame)
+		collections.destroy(&r.cpu.bgra)
 		r.cpu = {}
 	}
 }
@@ -290,7 +290,7 @@ cpu_heap_grow :: proc(r: ^Renderer, kind: Heap_Kind, need: int) -> bool {
 	ncap := max(h.cap * 2, h.cap + need, HEAP_MIN)
 	old := h.cap
 	h.cap = ncap
-	#if CPU_FIRST { _ = collections.array_alloc_resize(&r.cpu.heaps[kind], ncap * HEAP_STRIDE[kind]) }
+	#if CPU_FIRST { _ = collections.resize(&r.cpu.heaps[kind], ncap * HEAP_STRIDE[kind]) }
 	insert_free(h, old, ncap - old)
 	return true
 }
@@ -301,7 +301,7 @@ cpu_heap_write :: proc(r: ^Renderer, kind: Heap_Kind, offset: int, data: rawptr,
 		h := &r.heaps[kind]
 		stride := HEAP_STRIDE[kind]
 		if n <= 0 || offset < 0 || offset + n > h.cap || r.cpu.heaps[kind].count < h.cap * stride { return }
-		copy(collections.array_alloc_slice(&r.cpu.heaps[kind])[offset * stride:][:n * stride], ([^]u8)(data)[:n * stride])
+		copy(collections.to_slice(&r.cpu.heaps[kind])[offset * stride:][:n * stride], ([^]u8)(data)[:n * stride])
 	}
 }
 
@@ -317,8 +317,8 @@ cpu_frame_begin :: proc(r: ^Renderer, clear: [4]f32) {
 		r.cpu.drawn = r.size
 		r.opaque_frames = frame_opaque(clear)
 		n := max(r.size.x, 0) * max(r.size.y, 0)
-		_ = collections.array_alloc_resize(&r.cpu.frame, n)
-		for &p in collections.array_alloc_slice(&r.cpu.frame) { p = c }
+		_ = collections.resize(&r.cpu.frame, n)
+		for &p in collections.to_slice(&r.cpu.frame) { p = c }
 	}
 }
 
@@ -326,15 +326,15 @@ cpu_frame_begin :: proc(r: ^Renderer, clear: [4]f32) {
 @(private)
 cpu_frame_end :: proc(r: ^Renderer) {
 	#if CPU_FIRST {
-		t0 := os.tick_now()
+		t0 := time.monotonic_now()
 		cpu_encode_bgra(r)
-		t1 := os.tick_now()
+		t1 := time.monotonic_now()
 		// (counted shown or not: a window not on the screen yet must not keep the stage for ever)
 		r.cpu.frames += 1
-		shown := platform.show_pixels(r.cpu.window, collections.array_alloc_slice(&r.cpu.bgra), r.size, r.opaque_frames)
+		shown := platform.show_pixels(r.cpu.window, collections.to_slice(&r.cpu.bgra), r.size, r.opaque_frames)
 		if !shown { return }
 		if r.cpu.shown && render_trace() {
-			_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "render: CPU frame %d (%dx%d) shown %.0f ms after the process started\n", fmt.value(r.cpu.frames), fmt.value(r.size.x), fmt.value(r.size.y), fmt.value(base.start_ms())))
+			fmt.eprint("render: CPU frame {} ({}x{}) shown {:.0f} ms after the process started\n", r.cpu.frames, r.size.x, r.size.y, base.start_ms())
 		}
 		r.cpu.shown = true
 		r.present.presents += 1
@@ -343,7 +343,7 @@ cpu_frame_end :: proc(r: ^Renderer) {
 			r.first_present_noted = true
 			first := base.start_mark("render: first frame shown")
 			if render_trace() {
-				_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "render: first present %.0f ms after the process started (on the CPU: rasterised in %.2f ms, encoded in %.2f ms, shown in %.2f ms)\n", fmt.value(base.start_ms()), fmt.value(r.cpu.raster_ms), fmt.value(time.duration_milliseconds(os.tick_diff(t0, t1))), fmt.value(time.duration_milliseconds(os.tick_since(t1)))))
+				fmt.eprint("render: first present {:.0f} ms after the process started (on the CPU: rasterised in {:.2f} ms, encoded in {:.2f} ms, shown in {:.2f} ms)\n", base.start_ms(), r.cpu.raster_ms, time.duration_milliseconds(time.monotonic_diff(t0, t1)), time.duration_milliseconds(time.monotonic_since(t1)))
 				if first { base.start_print() }
 			}
 		}
@@ -359,7 +359,7 @@ cpu_after_present :: proc(r: ^Renderer) {
 		#if HAS_D3D12 { if is_d3d12(r) { d12_before_drop_pixels(r) } }
 		platform.drop_pixels(r.cpu.window)
 		base.start_mark("render: first frame on the GPU")
-		if render_trace() { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "render: first GPU present %.0f ms after the process started (%d frames on the CPU before it)\n", fmt.value(base.start_ms()), fmt.value(r.cpu.frames))) }
+		if render_trace() { fmt.eprint("render: first GPU present {:.0f} ms after the process started ({} frames on the CPU before it)\n", base.start_ms(), r.cpu.frames) }
 	}
 }
 
@@ -368,10 +368,10 @@ cpu_after_present :: proc(r: ^Renderer) {
 cpu_encode_bgra :: proc(r: ^Renderer) {
 	#if CPU_FIRST {
 		n := r.cpu.frame.count
-		_ = collections.array_alloc_resize(&r.cpu.bgra, n * 4)
-		out := collections.array_alloc_slice(&r.cpu.bgra)
+		_ = collections.resize(&r.cpu.bgra, n * 4)
+		out := collections.to_slice(&r.cpu.bgra)
 		if r.space == .Srgb {
-			for p, i in collections.array_alloc_slice(&r.cpu.frame) {
+			for p, i in collections.to_slice(&r.cpu.frame) {
 				out[i * 4 + 0] = cpu_unorm8(p.b)
 				out[i * 4 + 1] = cpu_unorm8(p.g)
 				out[i * 4 + 2] = cpu_unorm8(p.r)
@@ -379,7 +379,7 @@ cpu_encode_bgra :: proc(r: ^Renderer) {
 			}
 		} else {
 			enc := cpu_encode_table()
-			for p, i in collections.array_alloc_slice(&r.cpu.frame) {
+			for p, i in collections.to_slice(&r.cpu.frame) {
 				out[i * 4 + 0] = enc[cpu_encode_index(p.b)]
 				out[i * 4 + 1] = enc[cpu_encode_index(p.g)]
 				out[i * 4 + 2] = enc[cpu_encode_index(p.r)]
@@ -395,7 +395,7 @@ cpu_shadow_pixels :: proc(r: ^Renderer, allocator: Allocator = context.allocator
 	#if !CPU_FIRST { return nil } else {
 		if r.cpu.frame.count == 0 { return nil }
 		cpu_encode_bgra(r)
-		out := memory.allocator_make_slice(allocator, u8, r.cpu.bgra.count)
+		out, _ := memory.make_slice(u8, r.cpu.bgra.count, allocator)
 		swap_red_blue(raw_data(out), r.cpu.bgra.data, r.cpu.bgra.count / 4)
 		return out
 	}

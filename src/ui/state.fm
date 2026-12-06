@@ -6,8 +6,6 @@ fmt :: #import "std:format"
 #import "std:strings"
 #import "std:math"
 mem :: #import "std:memory"
-virtual :: #import "std:os"
-#import "std:sync"
 time :: #import "std:temporal"
 base :: #import "../base"
 #import "../draw"
@@ -41,7 +39,15 @@ gs :: #force_inline proc() -> ^State {
 }
 
 // The process's clock: the first init starts it, from any thread (atomic), and no later State restarts it.
-@(private) tick_origin: time.Tick
+@(private) tick_origin: Atomic(i64)
+
+@(private)
+ui_arena_allocator :: proc(a: ^mem.Growing_Arena) -> Allocator {
+	if a.backing.procedure == nil {
+		a^ = mem.growing_arena_make(os.page_allocator())
+	}
+	return mem.growing_arena_allocator(a)
+}
 
 init :: proc(s: ^State, fonts: ^font.State, theme: ^Theme) {
 	// the state is current from here: an app may read it (scale, font_size, focus...) before its first build, e.g.
@@ -56,22 +62,22 @@ init :: proc(s: ^State, fonts: ^font.State, theme: ^Theme) {
 	s.rounding = 1
 	s.density = 1
 	set_feel(s, FEEL_DEFAULT)
-	s.sb_owner = collections.map_alloc_make(context.allocator, Key, Key, 0)
-	s.reveal_owner = collections.map_alloc_make(context.allocator, Key, Key, 0)
-	_ = virtual.growing_arena_init(&s.arena)
-	s.boxes = collections.map_alloc_make(context.allocator, Key, ^Box, 0)
-	s.anims = collections.map_alloc_make(context.allocator, Key, Animation, 0)
-	s.swaps = collections.map_alloc_make(context.allocator, Key, ^Swap_Memory, 0)
-	s.timers = collections.map_alloc_make(context.allocator, Key, Timer, 0)
-	s.tag_sets = collections.map_alloc_make(context.allocator, Key, []string, 0)
-	s.qr_codes = collections.map_alloc_make(context.allocator, Key, Qr_Cached, 0)
-	s.licence_cards = collections.map_alloc_make(context.allocator, Key, ^Licence_Card_Memory, 0)
-	s.toolbars = collections.map_alloc_make(context.allocator, Key, Toolbar_Memory, 0)
-	s.color_memo = collections.map_alloc_make(context.allocator, [2]u64, Color, 0)
-	s.wrap_cache = collections.map_alloc_make(context.allocator, Wrap_Key, Wrap_Entry, 0)
-	s.elide_cache = collections.map_alloc_make(context.allocator, Elide_Key, Elide_Entry, 0)
+	s.sb_owner = collections.map_make(Key, Key, 0, context.allocator)
+	s.reveal_owner = collections.map_make(Key, Key, 0, context.allocator)
+	s.arena = mem.growing_arena_make(os.page_allocator())
+	s.boxes = collections.map_make(Key, ^Box, 0, context.allocator)
+	s.anims = collections.map_make(Key, Animation, 0, context.allocator)
+	s.swaps = collections.map_make(Key, ^Swap_Memory, 0, context.allocator)
+	s.timers = collections.map_make(Key, Timer, 0, context.allocator)
+	s.tag_sets = collections.map_make(Key, []string, 0, context.allocator)
+	s.qr_codes = collections.map_make(Key, Qr_Cached, 0, context.allocator)
+	s.licence_cards = collections.map_make(Key, ^Licence_Card_Memory, 0, context.allocator)
+	s.toolbars = collections.map_make(Key, Toolbar_Memory, 0, context.allocator)
+	s.color_memo = collections.map_make([2]u64, Color, 0, context.allocator)
+	s.wrap_cache = collections.map_make(Wrap_Key, Wrap_Entry, 0, context.allocator)
+	s.elide_cache = collections.map_make(Elide_Key, Elide_Entry, 0, context.allocator)
 	post_init(s)
-	_, _ = sync.atomic_compare_exchange_strong(&tick_origin.nanoseconds, 0, os.tick_now().nanoseconds)
+	_, _ = tick_origin.compare_exchange(0, i64(time.monotonic_now()), .Seq_Cst, .Seq_Cst)
 	// (every program's dates on the local clock: the machine's offset, read on its own thread; the first init starts it)
 	timefmt.local_offset_watch()
 }
@@ -95,102 +101,102 @@ destroy :: proc(s: ^State) {
 	views_state_gone(s)
 	debug_hook_destroy(s)   // (after the views: its window's view is closed with them)
 	box_edits_clear(s)
-	collections.map_alloc_destroy(&s.edits)
+	collections.destroy(&s.edits)
 	draw.damage_memory_destroy(&s.damage)
 	task_box_shut(s)  // (first: a task that ends from now on posts nothing to this State)
 	logo_destroy(&s.logo)   // (before the renderer goes: host destroys the State first)
 	post_destroy(s)   // (then: the threads still posting get false from now on)
 	// A family's load still reads `fonts` on a chore, and the owner frees them once this returns: wait for it, bounded
 	// (a system's font lookup ends; the bound only keeps a hung lookup from holding the window's close forever).
-	for start := os.tick_now(); sync.atomic_load(&s.font_jobs) > 0; {
-		if os.tick_since(start) > FONT_JOBS_BOUND { log.warning(fmt.printf_alloc(context.allocator, "ui.destroy: %d font loads still running", fmt.value(sync.atomic_load(&s.font_jobs)))); break }
-		threads.sleep_milliseconds(i64(time.Millisecond) / 1_000_000)
+	for start := time.monotonic_now(); s.font_jobs.load(.Seq_Cst) > 0; {
+		if time.monotonic_since(start) > FONT_JOBS_BOUND { log.warn(fmt.to_string("ui.destroy: {} font loads still running", s.font_jobs.load(.Seq_Cst), allocator = context.allocator)); break }
+		threads.sleep(time.Millisecond)
 	}
-	for _me0 in s.boxes.entries { if _me0.state != .Occupied do continue; b := _me0.value; mem.allocator_free_ptr(os.heap_allocator(), b) }
-	for b in collections.array_alloc_slice(&s.free_boxes) { mem.allocator_free_ptr(os.heap_allocator(), b) }
-	collections.map_alloc_destroy(&s.boxes)
-	collections.array_alloc_destroy(&s.free_boxes)
-	collections.map_alloc_destroy(&s.anims)
-	collections.map_alloc_destroy(&s.wheel_rest)
+	for _me0 in s.boxes.entries { if _me0.state != .Occupied do continue; b := _me0.value; mem.free(b, os.heap_allocator()) }
+	for b in collections.to_slice(&s.free_boxes) { mem.free(b, os.heap_allocator()) }
+	collections.destroy(&s.boxes)
+	collections.destroy(&s.free_boxes)
+	collections.destroy(&s.anims)
+	collections.destroy(&s.wheel_rest)
 	line_edit_destroy(&s.number_edit)
 	line_edit_destroy(&s.drag_edit)
-	collections.map_alloc_destroy(&s.timers)
+	collections.destroy(&s.timers)
 	for _me1 in s.toolbars.entries { if _me1.state != .Occupied do continue; m := _me1.value;
-		for g in collections.array_alloc_slice(&m.groups) { collections.array_alloc_destroy(&g.items) }
-		collections.array_alloc_destroy(&m.groups)
+		for g in collections.to_slice(&m.groups) { collections.destroy(&g.items) }
+		collections.destroy(&m.groups)
 	}
-	collections.map_alloc_destroy(&s.toolbars)
+	collections.destroy(&s.toolbars)
 	press_data_destroy(s)
-	collections.map_alloc_destroy(&s.tag_sets)
-	collections.map_alloc_destroy(&s.color_memo)
-	collections.map_alloc_destroy(&s.sb_owner)
-	collections.map_alloc_destroy(&s.reveal_owner)
+	collections.destroy(&s.tag_sets)
+	collections.destroy(&s.color_memo)
+	collections.destroy(&s.sb_owner)
+	collections.destroy(&s.reveal_owner)
 	text_reveal_close(s)
-	collections.array_alloc_destroy(&s.bar.entries)
-	collections.array_alloc_destroy(&s.bar.entries_prev)
-	collections.array_alloc_destroy(&s.parent_stack)
-	collections.array_alloc_destroy(&s.style_stack)
-	collections.array_alloc_destroy(&s.tag_stack)
-	collections.array_alloc_destroy(&s.disabled_stack)
-	collections.array_alloc_destroy(&s.tab_stops_off)
-	collections.array_alloc_destroy(&s.tag_marks)
-	collections.array_alloc_destroy(&s.tag_keys)
-	collections.array_alloc_destroy(&s.tag_bases)
-	collections.array_alloc_destroy(&s.events.list)
-	collections.array_alloc_destroy(&s.events.consumed)
-	collections.array_alloc_destroy(&s.typed)
+	collections.destroy(&s.bar.entries)
+	collections.destroy(&s.bar.entries_prev)
+	collections.destroy(&s.parent_stack)
+	collections.destroy(&s.style_stack)
+	collections.destroy(&s.tag_stack)
+	collections.destroy(&s.disabled_stack)
+	collections.destroy(&s.tab_stops_off)
+	collections.destroy(&s.tag_marks)
+	collections.destroy(&s.tag_keys)
+	collections.destroy(&s.tag_bases)
+	collections.destroy(&s.events.list)
+	collections.destroy(&s.events.consumed)
+	collections.destroy(&s.typed)
 	paste_destroy(&s.paste)
-	collections.array_alloc_destroy(&s.focus_order)
-	collections.array_alloc_destroy(&s.popup_stack)
-	collections.array_alloc_destroy(&s.modal_stack)
-	collections.array_alloc_destroy(&s.views_space_stack)
-	collections.array_alloc_destroy(&s.modals_open)
-	collections.array_alloc_destroy(&s.modals_built)
-	collections.array_alloc_destroy(&s.list_stack)
-	collections.array_alloc_destroy(&s.tree_stack)
-	collections.array_alloc_destroy(&s.file_tree_stack)
-	collections.array_alloc_destroy(&s.file_trees)
-	collections.array_alloc_destroy(&s.strip_stack)
-	collections.array_alloc_destroy(&s.card_stack)
-	collections.array_alloc_destroy(&s.strips)
-	collections.array_alloc_destroy(&s.form_labels)
-	collections.array_alloc_destroy(&s.radios)
-	collections.array_alloc_destroy(&s.radios_last)
+	collections.destroy(&s.focus_order)
+	collections.destroy(&s.popup_stack)
+	collections.destroy(&s.modal_stack)
+	collections.destroy(&s.views_space_stack)
+	collections.destroy(&s.modals_open)
+	collections.destroy(&s.modals_built)
+	collections.destroy(&s.list_stack)
+	collections.destroy(&s.tree_stack)
+	collections.destroy(&s.file_tree_stack)
+	collections.destroy(&s.file_trees)
+	collections.destroy(&s.strip_stack)
+	collections.destroy(&s.card_stack)
+	collections.destroy(&s.strips)
+	collections.destroy(&s.form_labels)
+	collections.destroy(&s.radios)
+	collections.destroy(&s.radios_last)
 	menus_destroy(s)
 	platform.chrome_regions_destroy(&s.chrome)
 	wrap_cache_destroy(s)
-	collections.map_alloc_destroy(&s.elide_cache)
+	collections.destroy(&s.elide_cache)
 	rich_cache_destroy(s)
 	text_faces_destroy(s)
-	for _me2 in s.layout_warned.entries { if _me2.state != .Occupied do continue; m := _me2.value; mem.allocator_free_string(context.allocator, m) }
-	collections.map_alloc_destroy(&s.layout_warned)
-	collections.map_alloc_destroy(&s.lazy_heights)
-	collections.map_alloc_destroy(&s.lazy_columns)
+	for _me2 in s.layout_warned.entries { if _me2.state != .Occupied do continue; m := _me2.value; mem.free(m, context.allocator) }
+	collections.destroy(&s.layout_warned)
+	collections.destroy(&s.lazy_heights)
+	collections.destroy(&s.lazy_columns)
 	qr_destroy(s)
 	morph_destroy(s)
 	swap_destroy(s)
-	collections.map_alloc_destroy(&s.wheels)
-	collections.map_alloc_destroy(&s.parts_fields)
+	collections.destroy(&s.wheels)
+	collections.destroy(&s.parts_fields)
 	licence_card_destroy(s)
-	collections.array_alloc_destroy(&s.lazy_frame)
+	collections.destroy(&s.lazy_frame)
 	find_destroy(s)
 	selection_destroy(s)
 	a11y_destroy(s)
-	collections.array_alloc_destroy(&s.mouse_events)
-	collections.array_alloc_destroy(&s.pointer_samples)
-	collections.map_alloc_destroy(&s.acts)
-	collections.map_alloc_destroy(&s.acts_next)
-	collections.array_alloc_destroy(&s.last_events)
-	collections.array_alloc_destroy(&s.native_children)
-	collections.array_alloc_destroy(&s.native_rects)
-	collections.array_alloc_destroy(&s.native_input_rects)
-	virtual.growing_arena_destroy(&s.arena)
+	collections.destroy(&s.mouse_events)
+	collections.destroy(&s.pointer_samples)
+	collections.destroy(&s.acts)
+	collections.destroy(&s.acts_next)
+	collections.destroy(&s.last_events)
+	collections.destroy(&s.native_children)
+	collections.destroy(&s.native_rects)
+	collections.destroy(&s.native_input_rects)
+	mem.growing_arena_destroy(&s.arena)
 	if current == s { current = nil }
 	if build_of == s { build_of = nil }   // (destroyed in the middle of a build: there is none to end)
 	s^ = {}
 }
 
-frame_allocator :: proc() -> Allocator { return virtual.growing_arena_allocator(&gs().arena) }
+frame_allocator :: proc() -> Allocator { return ui_arena_allocator(&gs().arena) }
 
 // The toolkit's clock (ms): the system's, or the one the current state was given (set_clock).
 now_ms :: proc() -> f64 { return current != nil ? clock_ms(current) : real_ms() }
@@ -201,7 +207,7 @@ now_ms :: proc() -> f64 { return current != nil ? clock_ms(current) : real_ms() 
 // its owner's (State.style_owner): one time for the program's windows.
 set_clock :: proc(s: ^State, clock: ^f64) { s.clock = clock }
 
-@(private) real_ms :: proc() -> f64 { return time.duration_milliseconds(os.tick_since({sync.atomic_load(&tick_origin.nanoseconds)})) }
+@(private) real_ms :: proc() -> f64 { return time.duration_milliseconds(time.monotonic_since(time.Monotonic_Instant(tick_origin.load(.Seq_Cst)))) }
 @(private) clock_ms :: proc(s: ^State) -> f64 {
 	c := s.clock
 	if c == nil && s.style_owner != nil { c = style_root(s).clock }
@@ -267,26 +273,26 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 	use(s)
 	s.build_index += 1
 	s.build_start = real_ms()
-	collections.array_alloc_clear(&s.last_events)
-	collections.array_alloc_append_slice(&s.last_events, p.events)
+	collections.clear(&s.last_events)
+	collections.append_slice(&s.last_events, p.events)
 	s.metrics.lazy_built = 0
 	selection_snapshot(s)
 	// what the last build's boxes hold of its arena goes with it: a box looked up during this build has none
 	for _me0 in s.boxes.entries { if _me0.state != .Occupied do continue; b := _me0.value; b.text, b.name, b.a11y, b.custom_user, b.plate = "", "", nil, nil, nil }
-	virtual.growing_arena_free_all(&s.arena)
-	collections.array_alloc_clear(&s.parent_stack); collections.array_alloc_clear(&s.style_stack); collections.array_alloc_clear(&s.tag_stack); collections.array_alloc_clear(&s.tag_marks); collections.array_alloc_clear(&s.tag_keys)
-	collections.array_alloc_clear(&s.tag_bases); s.tag_base = 0
-	collections.map_alloc_clear(&s.tag_sets); collections.map_alloc_clear(&s.color_memo)
-	collections.array_alloc_clear(&s.disabled_stack); s.disabled_depth = 0
-	collections.array_alloc_clear(&s.tab_stops_off); s.tab_skip = 0
+	mem.growing_arena_clear(&s.arena)
+	collections.clear(&s.parent_stack); collections.clear(&s.style_stack); collections.clear(&s.tag_stack); collections.clear(&s.tag_marks); collections.clear(&s.tag_keys)
+	collections.clear(&s.tag_bases); s.tag_base = 0
+	collections.clear(&s.tag_sets); collections.clear(&s.color_memo)
+	collections.clear(&s.disabled_stack); s.disabled_depth = 0
+	collections.clear(&s.tab_stops_off); s.tab_skip = 0
 	s.tab_scope_depth = 0
-	collections.array_alloc_clear(&s.focus_order)
-	collections.map_alloc_clear(&s.acts_next)
+	collections.clear(&s.focus_order)
+	collections.clear(&s.acts_next)
 	s.modals_open, s.modals_built = s.modals_built, s.modals_open
-	collections.array_alloc_clear(&s.modals_built)
+	collections.clear(&s.modals_built)
 	s.find.waiting = false
 	s.bar.entries, s.bar.entries_prev = s.bar.entries_prev, s.bar.entries
-	collections.array_alloc_clear(&s.bar.entries)
+	collections.clear(&s.bar.entries)
 	s.has_next = false
 	s.next_mod = {}
 	s.window_size = p.window_size
@@ -303,15 +309,15 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 	s.scroll_smooth = s.smooth_scroll == .On || (s.smooth_scroll == .Follow && animate)
 	s.anim_busy = false
 	s.wake_ms = 0
-	collections.array_alloc_clear(&s.strips)
-	collections.array_alloc_clear(&s.form_labels)
-	collections.array_alloc_clear(&s.native_children)
-	collections.array_alloc_clear(&s.native_rects)
-	collections.array_alloc_clear(&s.native_input_rects)
+	collections.clear(&s.strips)
+	collections.clear(&s.form_labels)
+	collections.clear(&s.native_children)
+	collections.clear(&s.native_rects)
+	collections.clear(&s.native_input_rects)
 	s.native_split = nil
 	s.native_has_overlay = false
 	s.radios, s.radios_last = s.radios_last, s.radios
-	collections.array_alloc_clear(&s.radios)
+	collections.clear(&s.radios)
 	s.menu_close_pending = false
 	s.toast_area_set = false
 	s.boxes_built = 0
@@ -379,7 +385,7 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 	base.text_pad = math.round(base.text_pad * s.scale)
 	base.radius = math.round(base.radius * s.scale)
 	for &sz in base.pref { if sz.kind == .Pixels || sz.kind == .Text { sz.value = math.round(sz.value * s.scale) } }
-	collections.array_alloc_append(&s.style_stack, base)
+	collections.append(&s.style_stack, base)
 	key := key_from_string(0, "root")
 	root := touch_box(s, key)
 	root.flags = {}
@@ -390,7 +396,7 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 	root.rect = {{0, 0}, p.window_size}
 	root.size = p.window_size
 	s.root = root
-	collections.array_alloc_append(&s.parent_stack, root)
+	collections.append(&s.parent_stack, root)
 	push_tags_key(s)
 }
 
@@ -398,7 +404,7 @@ end_build :: proc() {
 	s := build_of
 	assert(s != nil, "ui: end_build with no build open")
 	use(s)   // (whatever was selected since: this is the build that ends)
-	collections.array_alloc_pop_or_zero(&s.parent_stack)
+	(collections.pop(&s.parent_stack) or_else {})
 	assert(s.parent_stack.count == 0, "ui: unbalanced parent push/pop")
 	assert(s.tag_marks.count == 0, "ui: unbalanced tags push/pop")
 	assert(s.popup_stack.count == 0, "ui: unbalanced popup scopes")
@@ -463,30 +469,30 @@ end_build :: proc() {
 
 	// Clear a lifted tab whose box was not built this frame (for example, tabs shrank or the strip unmounted).
 	if s.tab_lifted != 0 {
-		if b := collections.map_alloc_get_or_zero(&s.boxes, s.tab_lifted); b == nil || b.last_build != s.build_index { s.tab_lifted = 0 }
+		if b := (collections.get(&s.boxes, s.tab_lifted) or_else {}); b == nil || b.last_build != s.build_index { s.tab_lifted = 0 }
 	}
 	// drop boxes and animations that were not touched this build
-	dead := collections.array_alloc_make(context.temp_allocator, Key, 0)
-	for _me0 in s.boxes.entries { if _me0.state != .Occupied do continue; k := _me0.key; b := _me0.value; if b.last_build != s.build_index { collections.array_alloc_append(&dead, k) } }
-	for k in collections.array_alloc_slice(&dead) {
-		collections.array_alloc_append(&s.free_boxes, collections.map_alloc_get_or_zero(&s.boxes, k))
-		collections.map_alloc_delete_key(&s.boxes, k)
-		if s.rich_hits.count > 0 { collections.map_alloc_delete_key(&s.rich_hits, k) }
+	dead := collections.array_make(Key, 0, context.temp_allocator)
+	for _me0 in s.boxes.entries { if _me0.state != .Occupied do continue; k := _me0.key; b := _me0.value; if b.last_build != s.build_index { collections.append(&dead, k) } }
+	for k in collections.to_slice(&dead) {
+		collections.append(&s.free_boxes, (collections.get(&s.boxes, k) or_else {}))
+		collections.remove(&s.boxes, k)
+		if s.rich_hits.count > 0 { collections.remove(&s.rich_hits, k) }
 	}
-	collections.array_alloc_clear(&dead)
-	for _me1 in s.anims.entries { if _me1.state != .Occupied do continue; k := _me1.key; a := _me1.value; if a.last_build + 1 < s.build_index { collections.array_alloc_append(&dead, k) } }
-	for k in collections.array_alloc_slice(&dead) { collections.map_alloc_delete_key(&s.anims, k) }
+	collections.clear(&dead)
+	for _me1 in s.anims.entries { if _me1.state != .Occupied do continue; k := _me1.key; a := _me1.value; if a.last_build + 1 < s.build_index { collections.append(&dead, k) } }
+	for k in collections.to_slice(&dead) { collections.remove(&s.anims, k) }
 	swap_trim(s)
 	// timers nobody asked about for a long while (their widget is gone), and scrollbars of scroll boxes that are gone
-	collections.array_alloc_clear(&dead)
-	for _me2 in s.timers.entries { if _me2.state != .Occupied do continue; k := _me2.key; t := _me2.value; if t.last_build + TIMER_KEEP_BUILDS < s.build_index { collections.array_alloc_append(&dead, k) } }
-	for k in collections.array_alloc_slice(&dead) { collections.map_alloc_delete_key(&s.timers, k) }
-	collections.array_alloc_clear(&dead)
-	for _me3 in s.sb_owner.entries { if _me3.state != .Occupied do continue; k := _me3.key; owner := _me3.value; if !collections.map_alloc_has(&s.boxes, owner) { collections.array_alloc_append(&dead, k) } }
-	for k in collections.array_alloc_slice(&dead) { collections.map_alloc_delete_key(&s.sb_owner, k) }
-	collections.array_alloc_clear(&dead)
-	for _me4 in s.reveal_owner.entries { if _me4.state != .Occupied do continue; k := _me4.key; owner := _me4.value; if !collections.map_alloc_has(&s.boxes, owner) { collections.array_alloc_append(&dead, k) } }
-	for k in collections.array_alloc_slice(&dead) { collections.map_alloc_delete_key(&s.reveal_owner, k) }
+	collections.clear(&dead)
+	for _me2 in s.timers.entries { if _me2.state != .Occupied do continue; k := _me2.key; t := _me2.value; if t.last_build + TIMER_KEEP_BUILDS < s.build_index { collections.append(&dead, k) } }
+	for k in collections.to_slice(&dead) { collections.remove(&s.timers, k) }
+	collections.clear(&dead)
+	for _me3 in s.sb_owner.entries { if _me3.state != .Occupied do continue; k := _me3.key; owner := _me3.value; if !collections.has(&s.boxes, owner) { collections.append(&dead, k) } }
+	for k in collections.to_slice(&dead) { collections.remove(&s.sb_owner, k) }
+	collections.clear(&dead)
+	for _me4 in s.reveal_owner.entries { if _me4.state != .Occupied do continue; k := _me4.key; owner := _me4.value; if !collections.has(&s.boxes, owner) { collections.append(&dead, k) } }
+	for k in collections.to_slice(&dead) { collections.remove(&s.reveal_owner, k) }
 
 	// per-frame input state is consumed
 	s.scroll_delta = {}
@@ -573,14 +579,14 @@ scale_of :: proc(s: ^State) -> f32 { return s.scale }
 
 @(private)
 touch_box :: proc(s: ^State, key: Key) -> ^Box {
-	b, found := collections.map_alloc_get(&s.boxes, key)
+	b, found := collections.get(&s.boxes, key)
 	if !found {
 		// (the heap's, not the build's allocator: a caller that changes it around a build would leave destroy to free
 		// a box with another allocator than the one that made it)
-		if s.free_boxes.count > 0 { b = collections.array_alloc_pop_or_zero(&s.free_boxes); b^ = {} } else { b = mem.allocator_new(os.heap_allocator(), Box) }
+		if s.free_boxes.count > 0 { b = (collections.pop(&s.free_boxes) or_else {}); b^ = {} } else { b = (mem.new(Box, os.heap_allocator()) or_else nil) }
 		b.key = key
 		b.first_build = s.build_index
-		collections.map_alloc_set(&s.boxes, key, b)
+		collections.set(&s.boxes, key, b)
 	}
 	b.first, b.last, b.next, b.prev, b.parent = nil, nil, nil, nil, nil
 	b.child_count = 0
@@ -592,7 +598,7 @@ touch_box :: proc(s: ^State, key: Key) -> ^Box {
 // A box of the last build that this one did not make. Not one never built: a focus may be given ahead of its box.
 @(private)
 box_gone :: proc(s: ^State, key: Key) -> bool {
-	b := collections.map_alloc_get_or_zero(&s.boxes, key) if key != 0 else nil
+	b := (collections.get(&s.boxes, key) or_else {}) if key != 0 else nil
 	return b != nil && b.last_build != s.build_index
 }
 
@@ -601,23 +607,23 @@ box_gone :: proc(s: ^State, key: Key) -> bool {
 @(private)
 boxes_gone :: proc(s: ^State) {
 	for &key, button in s.active_key {
-		held := collections.map_alloc_get(&s.sb_owner, key) or_else key   // (a scroll bar is no box: its scroll box says)
+		held := collections.get(&s.sb_owner, key) or_else key   // (a scroll bar is no box: its scroll box says)
 		if !box_gone(s, held) { continue }
 		if button == .Left { s.release_owed = key }
 		key = 0
 	}
-	if b := (collections.map_alloc_get_or_zero(&s.boxes, s.release_owed) if s.release_owed != 0 else nil); b != nil && b.last_build == s.build_index { s.release_owed = 0 }
+	if b := ((collections.get(&s.boxes, s.release_owed) or_else {}) if s.release_owed != 0 else nil); b != nil && b.last_build == s.build_index { s.release_owed = 0 }
 	// (a box of a virtual list or a lazy column has only left the built range: the focus waits for it there)
-	if box_gone(s, s.focus_key) && !collections.map_alloc_get_or_zero(&s.boxes, s.focus_key).virtual { s.focus_key = 0 }
+	if box_gone(s, s.focus_key) && !(collections.get(&s.boxes, s.focus_key) or_else {}).virtual { s.focus_key = 0 }
 	if box_gone(s, s.last_click_key) { s.last_click_key = 0 }
 	if s.rich_link.count == 0 { return }
-	dead := collections.array_alloc_make(context.temp_allocator, Key, 0)
-	for _me0 in s.rich_link.entries { if _me0.state != .Occupied do continue; k := _me0.key; if !collections.map_alloc_has(&s.boxes, k) || box_gone(s, k) { collections.array_alloc_append(&dead, k) } }
-	for k in collections.array_alloc_slice(&dead) { collections.map_alloc_delete_key(&s.rich_link, k) }
+	dead := collections.array_make(Key, 0, context.temp_allocator)
+	for _me0 in s.rich_link.entries { if _me0.state != .Occupied do continue; k := _me0.key; if !collections.has(&s.boxes, k) || box_gone(s, k) { collections.append(&dead, k) } }
+	for k in collections.to_slice(&dead) { collections.remove(&s.rich_link, k) }
 }
 
 box_from_key :: proc(key: Key) -> ^Box {
-	if b, ok := collections.map_alloc_get(&gs().boxes, key); ok { return b }
+	if b, ok := collections.get(&gs().boxes, key); ok { return b }
 	return nil
 }
 
@@ -658,7 +664,7 @@ build_box :: proc(flags: Box_Flags, id: string = "") -> ^Box {
 	s.key_rooted, s.key_under = false, 0
 	// two siblings with the same id would share state: keep going until the key is free for this build
 	for {
-		if existing, ok := collections.map_alloc_get(&s.boxes, key); ok && existing.last_build == s.build_index {
+		if existing, ok := collections.get(&s.boxes, key); ok && existing.last_build == s.build_index {
 			key = key_from_u64(key, KEY_SIBLING_SALT)
 		} else { break }
 	}
@@ -693,7 +699,7 @@ build_box :: proc(flags: Box_Flags, id: string = "") -> ^Box {
 	}
 	selection_note(s, b)
 	b.name = ""
-	if id != "" { b.name = strings.clone_or_empty(frame_allocator(), hash_part(id)) }
+	if id != "" { b.name = (strings.clone(hash_part(id), frame_allocator()) or_else "") }
 	b.pref = st.pref
 	b.layout_axis = axis
 	b.cross = cross
@@ -727,7 +733,7 @@ build_box :: proc(flags: Box_Flags, id: string = "") -> ^Box {
 	b.swap = nil
 	b.a11y = nil
 	if s.a11y.has_next {
-		b.a11y = (proc(_alloc: Allocator, _val: A11y_Info) -> ^A11y_Info { _p := mem.allocator_new(_alloc, A11y_Info); if _p != nil do _p^ = _val; return _p })(frame_allocator(), s.a11y.next)
+		b.a11y = (proc(_alloc: Allocator, _val: A11y_Info) -> ^A11y_Info { _p := (mem.new(A11y_Info, _alloc) or_else nil); if _p != nil do _p^ = _val; return _p })(frame_allocator(), s.a11y.next)
 		s.a11y.has_next = false
 	}
 	if v, ok := fixed[0].?; ok { b.flags += {.Floating_X}; b.fixed_pos.x = v }
@@ -742,7 +748,7 @@ build_box :: proc(flags: Box_Flags, id: string = "") -> ^Box {
 	b.text_dim = {}
 	disp := display_part(id)
 	if disp != "" {
-		b.text = strings.clone_or_empty(frame_allocator(), disp)
+		b.text = (strings.clone(disp, frame_allocator()) or_else "")
 		m := font.metrics(s.fonts, b.font, b.font_size)
 		b.text_dim = {font.text_width(s.fonts, b.font, b.font_size, b.text), m.line_height}
 	}
@@ -798,7 +804,7 @@ build_box :: proc(flags: Box_Flags, id: string = "") -> ^Box {
 	}
 
 	if .Focusable in b.flags && .Disabled not_in b.flags && s.tab_skip == 0 {
-		collections.array_alloc_append(&s.focus_order, Focus_Entry{key = b.key, modal = s.modal_stack.count > 0 ? s.modal_stack.data[s.modal_stack.count - 1].order : 0})
+		collections.append(&s.focus_order, Focus_Entry{key = b.key, modal = s.modal_stack.count > 0 ? s.modal_stack.data[s.modal_stack.count - 1].order : 0})
 	}
 
 	// link into the parent
@@ -838,11 +844,11 @@ __style_impl :: proc(m: Style_Mod) -> bool {
 	st := top_style()^
 	apply_mod(&st, m)
 	if v, ok := m.cursor.?; ok { st.cursor = v }
-	collections.array_alloc_append(&gs().style_stack, st)
+	collections.append(&gs().style_stack, st)
 	return true
 }
 
-pop_style :: proc() { collections.array_alloc_pop_or_zero(&gs().style_stack) }
+pop_style :: proc() { (collections.pop(&gs().style_stack) or_else {}) }
 
 // Override the style for the next box only (also the only way to set `axis`, `fixed_*`, `bg`, `border`, `fg`).
 next :: proc(m: Style_Mod) {
@@ -868,11 +874,11 @@ parent :: proc(b: ^Box) -> bool #expand {
 
 @(private = "file")
 __parent_impl :: proc(b: ^Box) -> bool {
-	collections.array_alloc_append(&gs().parent_stack, b)
+	collections.append(&gs().parent_stack, b)
 	return true
 }
 
-pop_parent :: proc() { collections.array_alloc_pop_or_zero(&gs().parent_stack) }
+pop_parent :: proc() { (collections.pop(&gs().parent_stack) or_else {}) }
 
 // `if tags("card", "accent") { ... }`: push theme tags for the block.
 tags :: proc(names: ..string) -> bool #expand {
@@ -889,10 +895,10 @@ __tags_impl :: proc(names: ..string) -> bool {
 
 push_tags :: proc(names: ..string) {
 	s := gs()
-	collections.array_alloc_append(&s.tag_marks, s.tag_stack.count)
+	collections.append(&s.tag_marks, s.tag_stack.count)
 	for n in names {
-		collections.array_alloc_append(&s.tag_stack, n)
-		collections.array_alloc_append(&s.tag_keys, key_from_string(s.tag_keys.count > s.tag_base ? s.tag_keys.data[s.tag_keys.count - 1] : 0, n))
+		collections.append(&s.tag_stack, n)
+		collections.append(&s.tag_keys, key_from_string(s.tag_keys.count > s.tag_base ? s.tag_keys.data[s.tag_keys.count - 1] : 0, n))
 	}
 	push_tags_key(s)
 }
@@ -901,7 +907,7 @@ push_tags :: proc(names: ..string) {
 // opened from inside a field is a menu, not a field's).
 push_tags_isolated :: proc(names: ..string) {
 	s := gs()
-	collections.array_alloc_append(&s.tag_bases, s.tag_base)
+	collections.append(&s.tag_bases, s.tag_base)
 	s.tag_base = s.tag_stack.count
 	push_tags(..names)
 }
@@ -909,24 +915,24 @@ push_tags_isolated :: proc(names: ..string) {
 pop_tags_isolated :: proc() {
 	s := gs()
 	pop_tags()
-	s.tag_base = collections.array_alloc_pop_or_zero(&s.tag_bases)
+	s.tag_base = (collections.pop(&s.tag_bases) or_else {})
 }
 
 pop_tags :: proc() {
 	s := gs()
-	mark := collections.array_alloc_pop_or_zero(&s.tag_marks)
-	_ = collections.array_alloc_resize(&s.tag_stack, mark)
-	_ = collections.array_alloc_resize(&s.tag_keys, mark)
+	mark := (collections.pop(&s.tag_marks) or_else {})
+	_ = collections.resize(&s.tag_stack, mark)
+	_ = collections.resize(&s.tag_keys, mark)
 }
 
 @(private)
 current_tags_key :: proc(s: ^State) -> Key {
 	if s.tag_keys.count <= s.tag_base { return 0 }
 	k := s.tag_keys.data[s.tag_keys.count - 1]
-	if _, ok := collections.map_alloc_get(&s.tag_sets, k); !ok {
-		cp := mem.allocator_make_slice(frame_allocator(), string, s.tag_stack.count - s.tag_base)
-		copy(cp, collections.array_alloc_slice(&s.tag_stack)[s.tag_base:])
-		collections.map_alloc_set(&s.tag_sets, k, cp)
+	if _, ok := collections.get(&s.tag_sets, k); !ok {
+		cp := (mem.make_slice(string, s.tag_stack.count - s.tag_base, frame_allocator()) or_else nil)
+		copy(cp, collections.to_slice(&s.tag_stack)[s.tag_base:])
+		collections.set(&s.tag_sets, k, cp)
 	}
 	return k
 }
@@ -950,12 +956,12 @@ __disabled_impl :: proc(cond: bool = true) -> bool {
 
 @(private)
 push_disabled :: proc(cond: bool) {
-	collections.array_alloc_append(&gs().disabled_stack, cond)
+	collections.append(&gs().disabled_stack, cond)
 	if cond { gs().disabled_depth += 1 }
 }
 
 pop_disabled :: proc() {
-	if collections.array_alloc_pop_or_zero(&gs().disabled_stack) { gs().disabled_depth -= 1 }
+	if (collections.pop(&gs().disabled_stack) or_else {}) { gs().disabled_depth -= 1 }
 }
 
 // `if tab_stops(false) { ... }`: the widgets built in the block are no Tab stops (Tab and the arrow keys skip them);
@@ -969,13 +975,13 @@ tab_stops :: proc(on: bool) -> bool #expand {
 
 @(private = "file")
 __tab_stops_impl :: proc(on: bool) -> bool {
-	collections.array_alloc_append(&gs().tab_stops_off, !on)
+	collections.append(&gs().tab_stops_off, !on)
 	if !on { gs().tab_skip += 1 }
 	return true
 }
 
 pop_tab_stops :: proc() {
-	if collections.array_alloc_pop_or_zero(&gs().tab_stops_off) { gs().tab_skip -= 1 }
+	if (collections.pop(&gs().tab_stops_off) or_else {}) { gs().tab_skip -= 1 }
 }
 
 // `if muted() { ... }`: secondary content, drawn with the theme's weak text colour. Still interactive (see `disabled`).
@@ -1000,7 +1006,7 @@ ANIM_RATE_DEFAULT :: 40
 // Eases a persistent value toward `target`. `rate` is "halvings per second of distance" (higher = faster).
 anim :: proc(key: Key, target: f32, rate: f32 = ANIM_RATE_DEFAULT, initial: Maybe(f32) = nil) -> f32 {
 	s := gs()
-	a, found := collections.map_alloc_get(&s.anims, key)
+	a, found := collections.get(&s.anims, key)
 	if !found { a.value = initial.? or_else target }
 	a.last_build = s.build_index
 	if s.anim_rate == 0 {
@@ -1012,7 +1018,7 @@ anim :: proc(key: Key, target: f32, rate: f32 = ANIM_RATE_DEFAULT, initial: Mayb
 			s.anim_busy = true
 		}
 	}
-	collections.map_alloc_set(&s.anims, key, a)
+	collections.set(&s.anims, key, a)
 	return a.value
 }
 
@@ -1021,9 +1027,9 @@ anim :: proc(key: Key, target: f32, rate: f32 = ANIM_RATE_DEFAULT, initial: Mayb
 @(private)
 anim_set :: proc(key: Key, value: f32) {
 	s := gs()
-	a := collections.map_alloc_get_or_zero(&s.anims, key)
+	a := (collections.get(&s.anims, key) or_else {})
 	a.value, a.last_build = value, s.build_index
-	collections.map_alloc_set(&s.anims, key, a)
+	collections.set(&s.anims, key, a)
 }
 
 // The curve a tween follows from its start (0) to its end (1): src/md/features/transitions.md.
@@ -1120,7 +1126,7 @@ tween_curve :: proc(key: Key, target: f32, ms: f32, curve: Cubic_Bezier, initial
 @(private)
 tween_run :: proc(key: Key, target: f32, ms: f32, ease: Ease, curve: Maybe(Cubic_Bezier), initial: Maybe(f32), step_max_ms: f32) -> f32 {
 	s := gs()
-	a, found := collections.map_alloc_get(&s.anims, key)
+	a, found := collections.get(&s.anims, key)
 	if !found {
 		a.value = initial.? or_else target
 		a.from, a.to = a.value, a.value
@@ -1142,7 +1148,7 @@ tween_run :: proc(key: Key, target: f32, ms: f32, ease: Ease, curve: Maybe(Cubic
 		a.value = p >= 1 ? a.to : a.from + (a.to - a.from) * k
 		s.anim_busy = true
 	}
-	collections.map_alloc_set(&s.anims, key, a)
+	collections.set(&s.anims, key, a)
 	return a.value
 }
 
@@ -1194,13 +1200,13 @@ update_animations :: proc(s: ^State) {
 	// the hot box and its ancestors (for .Hot_Within boxes)
 	chain: [HOT_ANCESTORS_MAX]Key
 	n := 0
-	if hb := (collections.map_alloc_get_or_zero(&s.boxes, s.hot_key) if s.hot_key != 0 else nil); hb != nil && hb.last_build == s.build_index {
+	if hb := ((collections.get(&s.boxes, s.hot_key) or_else {}) if s.hot_key != 0 else nil); hb != nil && hb.last_build == s.build_index {
 		for p := hb; p != nil && n < len(chain); p = p.parent { chain[n] = p.key; n += 1 }
 	}
 	// the focused box and its ancestors (for .Focus_Within boxes)
 	fchain: [HOT_ANCESTORS_MAX]Key
 	fn := 0
-	if fb := (collections.map_alloc_get_or_zero(&s.boxes, s.focus_key) if s.focus_key != 0 else nil); fb != nil && fb.last_build == s.build_index {
+	if fb := ((collections.get(&s.boxes, s.focus_key) or_else {}) if s.focus_key != 0 else nil); fb != nil && fb.last_build == s.build_index {
 		for p := fb; p != nil && fn < len(fchain); p = p.parent { fchain[fn] = p.key; fn += 1 }
 	}
 	for _me0 in s.boxes.entries { if _me0.state != .Occupied do continue; b := _me0.value;
@@ -1239,7 +1245,8 @@ debug_dump_tall :: proc(s: ^State, limit: f32) {
 	use(s)
 	walk :: proc(b: ^Box, depth: int, limit: f32) {
 		if b.size.y > limit {
-			_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%*s text=%q size=%.0fx%.0f pref=(%v %.1f, %v %.1f) children=%d axis=%v\n", fmt.value(depth * 2), fmt.value(""), fmt.value(b.text), fmt.value(b.size.x), fmt.value(b.size.y), fmt.value((proc "contextless" (_v: Size_Kind) -> string { #partial switch _v { case .None: return "None"; case .Pixels: return "Pixels"; case .Text: return "Text"; case .Percent: return "Percent"; case .Children_Sum: return "Children_Sum"; }; return "" })(b.pref[Axis.X].kind)), fmt.value(b.pref[Axis.X].value), fmt.value((proc "contextless" (_v: Size_Kind) -> string { #partial switch _v { case .None: return "None"; case .Pixels: return "Pixels"; case .Text: return "Text"; case .Percent: return "Percent"; case .Children_Sum: return "Children_Sum"; }; return "" })(b.pref[Axis.Y].kind)), fmt.value(b.pref[Axis.Y].value), fmt.value(b.child_count), fmt.value((proc "contextless" (_v: Axis) -> string { #partial switch _v { case .X: return "X"; case .Y: return "Y"; }; return "" })(b.layout_axis))))
+			indent := (strings.repeat(" ", depth * 2, context.temp_allocator) or_else "")
+			_ = os.write_standard_output(fmt.to_string("{} text={:q} size={:.0f}x{:.0f} pref=({} {:.1f}, {} {:.1f}) children={} axis={}\n", indent, b.text, b.size.x, b.size.y, (proc "contextless" (_v: Size_Kind) -> string { #partial switch _v { case .None: return "None"; case .Pixels: return "Pixels"; case .Text: return "Text"; case .Percent: return "Percent"; case .Children_Sum: return "Children_Sum"; }; return "" })(b.pref[Axis.X].kind), b.pref[Axis.X].value, (proc "contextless" (_v: Size_Kind) -> string { #partial switch _v { case .None: return "None"; case .Pixels: return "Pixels"; case .Text: return "Text"; case .Percent: return "Percent"; case .Children_Sum: return "Children_Sum"; }; return "" })(b.pref[Axis.Y].kind), b.pref[Axis.Y].value, b.child_count, (proc "contextless" (_v: Axis) -> string { #partial switch _v { case .X: return "X"; case .Y: return "Y"; }; return "" })(b.layout_axis), allocator = context.allocator))
 		}
 		for c := b.first; c != nil; c = c.next { walk(c, depth + 1, limit) }
 	}
@@ -1265,7 +1272,7 @@ handle_tab_navigation :: proc(s: ^State) {
 	stops := focus_stops(s)
 	if stops.count == 0 { return }
 	cur := -1
-	for k, i in collections.array_alloc_slice(&stops) { if k == s.focus_key { cur = i; break } }
+	for k, i in collections.to_slice(&stops) { if k == s.focus_key { cur = i; break } }
 	next: int
 	if cur < 0 { next = dir > 0 ? 0 : stops.count - 1 } else { next = (cur + dir + stops.count) % stops.count }
 	s.focus_key = stops.data[next]
@@ -1286,7 +1293,7 @@ focus_step :: proc(s: ^State, from: Key, dir: int) {
 	n := stops.count
 	if n == 0 { return }
 	cur := -1
-	for k, i in collections.array_alloc_slice(&stops) { if k == from { cur = i; break } }
+	for k, i in collections.to_slice(&stops) { if k == from { cur = i; break } }
 	next: int
 	if cur < 0 { next = dir > 0 ? 0 : n - 1 } else { next = (cur + (dir > 0 ? 1 : -1) + n) % n }
 	s.focus_key = stops.data[next]
@@ -1299,7 +1306,7 @@ focus_step :: proc(s: ^State, from: Key, dir: int) {
 @(private)
 focus_modal :: proc(s: ^State) -> int {
 	top := 0
-	for e in collections.array_alloc_slice(&s.focus_order) { top = max(top, e.modal) }
+	for e in collections.to_slice(&s.focus_order) { top = max(top, e.modal) }
 	return top
 }
 
@@ -1307,8 +1314,8 @@ focus_modal :: proc(s: ^State) -> int {
 @(private)
 focus_stops :: proc(s: ^State) -> collections.Array(Key) {
 	top := focus_modal(s)
-	stops := collections.array_alloc_make(context.temp_allocator, Key, s.focus_order.count)
-	for e in collections.array_alloc_slice(&s.focus_order) { if e.modal == top { collections.array_alloc_append(&stops, e.key) } }
+	stops := collections.array_make(Key, s.focus_order.count, context.temp_allocator)
+	for e in collections.to_slice(&s.focus_order) { if e.modal == top { collections.append(&stops, e.key) } }
 	return stops
 }
 
@@ -1318,7 +1325,7 @@ focus_stops :: proc(s: ^State) -> collections.Array(Key) {
 @(private)
 handle_arrow_navigation :: proc(s: ^State) -> bool {
 	if s.focus_key == 0 || s.menus.count > 0 || s.focus_order.count == 0 { return false }
-	cur := collections.map_alloc_get_or_zero(&s.boxes, s.focus_key)
+	cur := (collections.get(&s.boxes, s.focus_key) or_else {})
 	if cur == nil || cur.last_build != s.build_index || .Text_Input in cur.flags { return false }
 	dir: Vec2
 	switch {
@@ -1332,9 +1339,9 @@ handle_arrow_navigation :: proc(s: ^State) -> bool {
 	c0 := (cur.rect.min + cur.rect.max) * 0.5
 	best: Key
 	best_score := max(f32)
-	for e in collections.array_alloc_slice(&s.focus_order) {
+	for e in collections.to_slice(&s.focus_order) {
 		if e.modal != top || e.key == cur.key { continue }
-		b := collections.map_alloc_get_or_zero(&s.boxes, e.key)
+		b := (collections.get(&s.boxes, e.key) or_else {})
 		if b == nil { continue }
 		c := (b.rect.min + b.rect.max) * 0.5
 		d := c - c0
@@ -1361,7 +1368,7 @@ handle_arrow_navigation :: proc(s: ^State) -> bool {
 
 @(private)
 scroll_focus_into_view :: proc(s: ^State) {
-	b := collections.map_alloc_get_or_zero(&s.boxes, s.focus_key)
+	b := (collections.get(&s.boxes, s.focus_key) or_else {})
 	if b == nil { return }
 	for p := b.parent; p != nil; p = p.parent {
 		// (clear of the faded edges and of what lies over them, a strip's arrows)
@@ -1381,6 +1388,6 @@ scroll_focus_into_view :: proc(s: ^State) {
 // the next one.
 focused_name :: proc() -> string {
 	s := gs()
-	if b, ok := collections.map_alloc_get(&s.boxes, s.focus_key); ok && b.last_build == s.build_index { return b.name }
+	if b, ok := collections.get(&s.boxes, s.focus_key); ok && b.last_build == s.build_index { return b.name }
 	return ""
 }

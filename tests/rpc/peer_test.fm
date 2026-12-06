@@ -16,9 +16,7 @@ process :: #import "trame:process"
 rpc :: #import "trame:rpc"
 #import "std:collections"
 #import "base:target"
-#import "base:intrinsics"
 #import "std:threads"
-#import "std:sys/linux"
 
 @(private = "file") BOUND :: 60 * time.Second
 @(private = "file") WAIT :: 20 * time.Second
@@ -49,15 +47,15 @@ Box :: struct {
 @(private = "file")
 child_env :: proc(mode: string) -> []string {
 	parent, _ := os.environ_list(context.temp_allocator)
-	env := collections.array_alloc_make(context.temp_allocator, string, 0)
-	for e in parent { if !strings.has_prefix(e, MODE_ENV + "=") { collections.array_alloc_append(&env, e) } }
-	collections.array_alloc_append(&env, fmt.printf_alloc(context.temp_allocator, "%s=%s", fmt.value(MODE_ENV), fmt.value(mode)))
-	return collections.array_alloc_slice(&env)
+	env := collections.array_make(string, allocator = context.temp_allocator)
+	for e in parent { if !strings.has_prefix(e, MODE_ENV + "=") { collections.append(&env, e) } }
+	collections.append(&env, fmt.temp("{}={}", MODE_ENV, mode))
+	return collections.to_slice(&env)
 }
 
 @(private = "file")
 open :: proc(box: ^Box, mode: string, o: rpc.Options = rpc.Options{}) -> ^rpc.Peer {
-	box.got = collections.array_alloc_make(context.temp_allocator, Got, 0)
+	box.got = collections.array_make(Got, allocator = context.temp_allocator)
 	options := o
 	if options.command == nil { options.command = {process.executable_path()} }
 	options.env = child_env(mode)
@@ -70,7 +68,7 @@ open :: proc(box: ^Box, mode: string, o: rpc.Options = rpc.Options{}) -> ^rpc.Pe
 @(private = "file")
 collect :: proc(p: ^rpc.Peer, m: ^rpc.Message, user: rawptr) {
 	box := (^Box)(user)
-	g := Got{kind = m.kind, method = strings.clone_or_empty(context.temp_allocator, m.method), tag = m.tag, ok = m.ok, local = m.local,
+	g := Got{kind = m.kind, method = (strings.clone(m.method, context.temp_allocator) or_else ""), tag = m.tag, ok = m.ok, local = m.local,
 		code = m.error.code, bad = m.bad, size = m.size, end = m.end}
 	#partial switch m.kind {
 	case .Reply:
@@ -78,30 +76,30 @@ collect :: proc(p: ^rpc.Peer, m: ^rpc.Message, user: rawptr) {
 	case .Request, .Notification:
 		g.value = tk_json.to_text(m.params, "", context.temp_allocator)
 	case .Ended:
-		g.end.stderr = strings.clone_or_empty(context.temp_allocator, m.end.stderr)
-		g.end.why = strings.clone_or_empty(context.temp_allocator, m.end.why)
+		g.end.stderr = (strings.clone(m.end.stderr, context.temp_allocator) or_else "")
+		g.end.why = (strings.clone(m.end.why, context.temp_allocator) or_else "")
 	}
 	if m.kind == .Request && m.method == "confirm" { _ = rpc.reply(p, m.id, box.confirm) }
-	collections.array_alloc_append(&box.got, g)
+	collections.append(&box.got, g)
 }
 
 // Drains until `want` says yes, WAIT at most.
 @(private = "file")
 wait_for :: proc(p: ^rpc.Peer, box: ^Box, want: proc(box: ^Box, arg: u64) -> bool, arg: u64 = 0, budget := -1) -> bool {
-	end := time.tick_add(os.tick_now(), WAIT)
+	end := time.monotonic_advance(time.monotonic_now(), WAIT)
 	for {
 		box.most_kept = max(box.most_kept, rpc.pending_messages(p))
 		_ = rpc.drain(p, collect, box, budget)
 		if want(box, arg) { return true }
-		left := os.tick_diff(os.tick_now(), end)
+		left := time.monotonic_diff(time.monotonic_now(), end)
 		if left <= 0 { return false }
-		_ = (proc(_s: ^sync.Sema, _dur: time.Duration) -> bool { if _s == nil do return false; #if target.OS == .Windows { sync.mutex_lock(&_s.mutex); defer sync.mutex_unlock(&_s.mutex); if _s.count > 0 { _s.count -= 1; return true }; if _dur <= 0 do return false; _start := os.tick_now(); for _s.count <= 0 { _el := os.tick_since(_start); if _el >= _dur do return false; _ = sync.cond_wait_with_timeout(&_s.cond, &_s.mutex, _dur - _el) }; _s.count -= 1; return true } else { _start := os.tick_now(); for { _cur := _s.count.load(.Acquire); if _cur > 0 { _, _ok := _s.count.compare_exchange(_cur, _cur - 1, .Acquire, .Relaxed); if _ok do return true; continue }; _el := os.tick_since(_start); if _el >= _dur do return false; #if target.OS == .Linux { _rem := i64(_dur - _el); _ts := linux.Time_Specification{seconds = _rem / 1_000_000_000, nanoseconds = _rem % 1_000_000_000}; _ = intrinsics.syscall(linux.SYS_FUTEX, uintptr(&_s.count), uintptr(u32(linux.FUTEX_WAIT)), 0, uintptr(&_ts), 0, 0) } else { _ = sync.futex_wait_with_timeout((^sync.Futex)(rawptr(&_s.count)), 0, _dur - _el) } } } })(&box.sema, left)
+		_ = (proc(_s: ^sync.Sema, _dur: time.Duration) -> bool { if _s == nil do return false; #if target.OS == .Windows { sync.mutex_lock(&_s.mutex); defer sync.mutex_unlock(&_s.mutex); if _s.count > 0 { _s.count -= 1; return true }; if _dur <= 0 do return false; _start := time.monotonic_now(); for _s.count <= 0 { _el := time.monotonic_since(_start); if _el >= _dur do return false; _ = sync.cond_wait_with_timeout(&_s.cond, &_s.mutex, _dur - _el) }; _s.count -= 1; return true } else { _start := time.monotonic_now(); for { _cur := _s.count.load(.Acquire); if _cur > 0 { _, _ok := _s.count.compare_exchange(_cur, _cur - 1, .Acquire, .Relaxed); if _ok do return true; continue }; _el := time.monotonic_since(_start); if _el >= _dur do return false; _ = sync.futex_wait_with_timeout((^sync.Futex)(rawptr(&_s.count)), 0, _dur - _el) } } })(&box.sema, left)
 	}
 }
 
 @(private = "file")
 reply_of :: proc(box: ^Box, tag: u64) -> (g: Got, ok: bool) {
-	for x in collections.array_alloc_slice(&box.got) { if x.kind == .Reply && x.tag == tag { return x, true } }
+	for x in collections.to_slice(&box.got) { if x.kind == .Reply && x.tag == tag { return x, true } }
 	return
 }
 
@@ -110,19 +108,19 @@ has_reply :: proc(box: ^Box, tag: u64) -> bool { _, ok := reply_of(box, tag); re
 
 @(private = "file")
 has_end :: proc(box: ^Box, _: u64) -> bool {
-	for x in collections.array_alloc_slice(&box.got) { if x.kind == .Ended { return true } }
+	for x in collections.to_slice(&box.got) { if x.kind == .Ended { return true } }
 	return false
 }
 
 @(private = "file")
 end_of :: proc(box: ^Box) -> rpc.End {
-	for x in collections.array_alloc_slice(&box.got) { if x.kind == .Ended { return x.end } }
+	for x in collections.to_slice(&box.got) { if x.kind == .Ended { return x.end } }
 	return {}
 }
 
 @(private = "file")
 count :: proc(box: ^Box, kind: rpc.Kind, method: string = "") -> (n: int) {
-	for x in collections.array_alloc_slice(&box.got) { if x.kind == kind && (method == "" || x.method == method) { n += 1 } }
+	for x in collections.to_slice(&box.got) { if x.kind == kind && (method == "" || x.method == method) { n += 1 } }
 	return
 }
 
@@ -152,7 +150,7 @@ a_request_is_answered_by_its_tag :: proc(t: ^testing.T) {
 		}
 		close(t, p, &box)
 		e := end_of(&box)
-		testing.expect(t, e.how == .Exited && e.code == 0 && e.stopped, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<End>")))
+		testing.expect(t, e.how == .Exited && e.code == 0 && e.stopped, fmt.temp("{}", "<End>"))
 	}
 }
 
@@ -167,9 +165,9 @@ the_child_notifies_and_asks :: proc(t: ^testing.T) {
 	if testing.expect(t, wait_for(p, &box, has_reply, 2)) {
 		// (in their order, before the answer)
 		i := 0
-		for x in collections.array_alloc_slice(&box.got) {
+		for x in collections.to_slice(&box.got) {
 			if x.kind != .Notification { continue }
-			testing.expect_value(t, x.value, fmt.printf_alloc(context.temp_allocator, `{"i":%d}`, fmt.value(i)))
+			testing.expect_value(t, x.value, fmt.temp(`{{"i":{}}}`, i))
 			i += 1
 		}
 		testing.expect_value(t, i, 5)
@@ -190,7 +188,7 @@ time_limits_and_cancellation :: proc(t: ^testing.T) {
 	_, _ = rpc.call(p, "never", "", tag = 1, timeout = 100 * time.Millisecond)
 	if testing.expect(t, wait_for(p, &box, has_reply, 1)) {
 		r, _ := reply_of(&box, 1)
-		testing.expect(t, !r.ok && r.local == .Timed_Out, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<Got>")))
+		testing.expect(t, !r.ok && r.local == .Timed_Out, fmt.temp("{}", "<Got>"))
 	}
 	// (the time limit's cancel and the late answer it brings: dropped, counted)
 	_, _ = rpc.call(p, "cancels", "", tag = 2)
@@ -203,7 +201,7 @@ time_limits_and_cancellation :: proc(t: ^testing.T) {
 	testing.expect_value(t, rpc.cancel(p, id), rpc.Send_Error.None)
 	if testing.expect(t, wait_for(p, &box, has_reply, 3)) {
 		r, _ := reply_of(&box, 3)
-		testing.expect(t, !r.ok && r.local == .None && r.code == rpc.REQUEST_CANCELLED, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<Got>")))
+		testing.expect(t, !r.ok && r.local == .None && r.code == rpc.REQUEST_CANCELLED, fmt.temp("{}", "<Got>"))
 	}
 	close(t, p, &box)
 }
@@ -218,13 +216,13 @@ bad_messages_are_values :: proc(t: ^testing.T) {
 	_, _ = rpc.call(p, "huge", `{"size":100000}`, tag = 1)
 	if testing.expect(t, wait_for(p, &box, has_reply, 1)) {
 		testing.expect_value(t, count(&box, .Bad), 1)
-		for x in collections.array_alloc_slice(&box.got) { if x.kind == .Bad { testing.expect(t, x.bad == .Too_Long && x.size > 100000, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<Got>"))) } }
+		for x in collections.to_slice(&box.got) { if x.kind == .Bad { testing.expect(t, x.bad == .Too_Long && x.size > 100000, fmt.temp("{}", "<Got>")) } }
 		testing.expect_value(t, count(&box, .Notification, "after"), 1)
 	}
 	_, _ = rpc.call(p, "garbage", "", tag = 2)
 	if testing.expect(t, wait_for(p, &box, has_reply, 2)) {
 		kinds: [rpc.Bad_Kind]int
-		for x in collections.array_alloc_slice(&box.got) { if x.kind == .Bad { kinds[x.bad] += 1 } }
+		for x in collections.to_slice(&box.got) { if x.kind == .Bad { kinds[x.bad] += 1 } }
 		testing.expect_value(t, kinds[.Not_Json], 1)
 		testing.expect_value(t, kinds[.Not_Rpc], 2)
 		testing.expect_value(t, kinds[.Too_Deep], 1)
@@ -244,10 +242,10 @@ back_pressure_bounds_what_waits :: proc(t: ^testing.T) {
 	box: Box
 	p := open(&box, "echo", {inbound_max = 8 * 1024})
 	N :: 1000
-	_, _ = rpc.call(p, "flood", fmt.printf_alloc(context.temp_allocator, `{"n":%d}`, fmt.value(N)), tag = 1)
+	_, _ = rpc.call(p, "flood", fmt.temp(`{{"n":{}}}`, N), tag = 1)
 	testing.expect(t, wait_for(p, &box, has_reply, 1, budget = 1))
 	testing.expect_value(t, count(&box, .Notification, "flood"), N)
-	testing.expect(t, box.most_kept <= 9, fmt.printf_alloc(context.temp_allocator, "at most 9 messages waited (%d)", fmt.value(box.most_kept)))
+	testing.expect(t, box.most_kept <= 9, fmt.temp("at most 9 messages waited ({})", box.most_kept))
 	close(t, p, &box)
 }
 
@@ -275,7 +273,7 @@ the_end_says_the_code_and_the_last_words :: proc(t: ^testing.T) {
 	_, _ = rpc.call(p, "exit", `{"code":3}`, tag = 2)
 	testing.expect(t, wait_for(p, &box, has_end))
 	e := end_of(&box)
-	testing.expect(t, e.how == .Exited && e.code == 3 && !e.stopped, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<End>")))
+	testing.expect(t, e.how == .Exited && e.code == 3 && !e.stopped, fmt.temp("{}", "<End>"))
 	testing.expect_value(t, e.stderr, "bye\n")
 	for tag in ([]u64{1, 2}) {
 		r, ok := reply_of(&box, tag)
@@ -296,9 +294,9 @@ a_crash_is_an_end :: proc(t: ^testing.T) {
 	testing.expect(t, wait_for(p, &box, has_end))
 	e := end_of(&box)
 	#if target.OS == .Linux {
-		testing.expect(t, e.how == .Signaled && e.code != 0, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<End>")))
+		testing.expect(t, e.how == .Signaled && e.code != 0, fmt.temp("{}", "<End>"))
 	} else {
-		testing.expect(t, e.how == .Exited && e.code != 0, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<End>")))
+		testing.expect(t, e.how == .Exited && e.code != 0, fmt.temp("{}", "<End>"))
 	}
 	rpc.destroy(p)
 }
@@ -315,8 +313,8 @@ a_stop_is_bounded :: proc(t: ^testing.T) {
 	testing.expect_value(t, rpc.notify(p, "late"), rpc.Send_Error.Ended)
 	testing.expect(t, wait_for(p, &box, has_end))
 	e := end_of(&box)
-	testing.expect(t, e.stopped, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<End>")))
-	#if target.OS == .Linux { testing.expect(t, e.how == .Signaled && e.code == 9, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<End>"))) }
+	testing.expect(t, e.stopped, fmt.temp("{}", "<End>"))
+	#if target.OS == .Linux { testing.expect(t, e.how == .Signaled && e.code == 9, fmt.temp("{}", "<End>")) }
 	rpc.destroy(p)
 }
 
@@ -328,7 +326,7 @@ a_command_that_cannot_start_ends_at_once :: proc(t: ^testing.T) {
 	_, _ = rpc.call(p, "initialize", "{}", tag = 1)
 	testing.expect(t, wait_for(p, &box, has_end))
 	e := end_of(&box)
-	testing.expect(t, e.how == .Not_Started && strings.contains(e.why, "no-such-agent-gt-rpc"), fmt.printf_alloc(context.temp_allocator, "%v", fmt.value("<End>")))
+	testing.expect(t, e.how == .Not_Started && strings.contains(e.why, "no-such-agent-gt-rpc"), fmt.temp("{}", "<End>"))
 	r, ok := reply_of(&box, 1)
 	testing.expect(t, ok && r.local == .Ended, "the call made before the start is told")
 	rpc.destroy(p)
@@ -359,8 +357,8 @@ destroy_inside_a_handler_waits_for_its_end :: proc(t: ^testing.T) {
 	p := open(&box, "echo")
 	_, _ = rpc.call(p, "notify", `{"n":5}`, tag = 1)
 	// (several messages wait: the wake says only the first, so the count is asked)
-	end := time.tick_add(os.tick_now(), WAIT)
-	for rpc.pending_messages(p) < 3 && os.tick_diff(os.tick_now(), end) > 0 { threads.sleep_milliseconds(i64(5 * time.Millisecond) / 1_000_000) }
+	end := time.monotonic_advance(time.monotonic_now(), WAIT)
+	for rpc.pending_messages(p) < 3 && time.monotonic_diff(time.monotonic_now(), end) > 0 { threads.sleep(5 * time.Millisecond) }
 	testing.expect(t, rpc.pending_messages(p) >= 3, "messages wait")
 	Destroying :: struct { handled: int, after: rpc.Send_Error, state: rpc.State }
 	d: Destroying
@@ -375,7 +373,7 @@ destroy_inside_a_handler_waits_for_its_end :: proc(t: ^testing.T) {
 	testing.expect_value(t, n, 1)
 	testing.expect_value(t, d.handled, 1)
 	testing.expect_value(t, d.after, rpc.Send_Error.Ended)
-	testing.expect(t, d.state >= .Stopping, fmt.printf_alloc(context.temp_allocator, "%v", fmt.value((proc "contextless" (_v: rpc.State) -> string { #partial switch _v { case .Starting: return "Starting"; case .Running: return "Running"; case .Stopping: return "Stopping"; case .Ending: return "Ending"; case .Ended: return "Ended"; }; return "" })(d.state))))
+	testing.expect(t, d.state >= .Stopping, fmt.temp("{}", (proc "contextless" (_v: rpc.State) -> string { #partial switch _v { case .Starting: return "Starting"; case .Running: return "Running"; case .Stopping: return "Stopping"; case .Ending: return "Ending"; case .Ended: return "Ended"; }; return "" })(d.state)))
 }
 
 // A process that left the tree (its own setsid) keeps the child's input and never reads it, and a call larger than the
@@ -390,17 +388,17 @@ a_write_held_by_a_process_that_left_the_tree_lets_go :: proc(t: ^testing.T) {
 	for keeps_output in ([]bool{false, true}) {
 		box: Box
 		redirect := keeps_output ? "" : ">/dev/null 2>&1"
-		script := fmt.printf_alloc(context.temp_allocator, "setsid -f sleep %d %s; echo '{\"jsonrpc\":\"2.0\",\"method\":\"ready\"}'; exec sleep %d", fmt.value(HOLD), fmt.value(redirect), fmt.value(HOLD))
+		script := fmt.temp("setsid -f sleep {} {}; echo '{{\"jsonrpc\":\"2.0\",\"method\":\"ready\"}}'; exec sleep {}", HOLD, redirect, HOLD)
 		p := open(&box, "echo", {command = {"sh", "-c", script}})
 		ready :: proc(box: ^Box, _: u64) -> bool { return count(box, .Notification, "ready") > 0 }
 		testing.expect(t, wait_for(p, &box, ready), "the holder runs")
-		big := (strings.concatenate(context.temp_allocator, []string{"\"", strings.repeat_alloc(context.temp_allocator, "a", 1 << 20), "\""}) or_else "")
+		big := (strings.concatenate([]string{"\"", (strings.repeat("a", 1 << 20, context.temp_allocator) or_else ""), "\""}, context.temp_allocator) or_else "")
 		_, err := rpc.call(p, "x", big)
 		testing.expect_value(t, err, rpc.Send_Error.None)
-		start := os.tick_now()
+		start := time.monotonic_now()
 		rpc.destroy(p)
-		took := os.tick_since(start)
-		testing.expect(t, took < 10 * time.Second, fmt.printf_alloc(context.temp_allocator, "destroy took %v (keeps the output: %v)", fmt.value(i64(took)), fmt.value(keeps_output)))
+		took := time.monotonic_since(start)
+		testing.expect(t, took < 10 * time.Second, fmt.temp("destroy took {} (keeps the output: {})", i64(took), keeps_output))
 	}
 }
 

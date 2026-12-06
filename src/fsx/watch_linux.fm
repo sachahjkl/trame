@@ -34,15 +34,15 @@ watch_open_native :: proc(w: ^Watch) -> bool {
 		return false
 	}
 	w.native.inotify, w.native.wake = fd, wake
-	w.native.paths = collections.map_alloc_make(os.heap_allocator(), linux.Wd, string, 0)
+	w.native.paths = collections.map_make(linux.Wd, string, 0, os.heap_allocator())
 	return true
 }
 
 @(private)
 watch_close_native :: proc(w: ^Watch) {
 	a := os.heap_allocator()
-	for _me0 in w.native.paths.entries { if _me0.state != .Occupied do continue; p := _me0.value; memory.allocator_free_string(a, p) }
-	collections.map_alloc_destroy(&w.native.paths)
+	for _me0 in w.native.paths.entries { if _me0.state != .Occupied do continue; p := _me0.value; memory.free(p, a) }
+	collections.destroy(&w.native.paths)
 	linux.close(w.native.inotify)
 	linux.close(w.native.wake)
 }
@@ -58,41 +58,41 @@ watch_wake_native :: proc(w: ^Watch) {
 apply :: proc(w: ^Watch, wanted: []string) -> (added: []string) {
 	n := &w.native
 	a := os.heap_allocator()
-	keep := collections.map_alloc_make(context.temp_allocator, string, bool, len(wanted))
-	for p in wanted { collections.map_alloc_set(&keep, p, true) }
-	gone := collections.array_alloc_make(context.temp_allocator, linux.Wd, 0)
-	for _me0 in n.paths.entries { if _me0.state != .Occupied do continue; wd := _me0.key; p := _me0.value; if !collections.map_alloc_has(&keep, p) { collections.array_alloc_append(&gone, wd) } }
-	for wd in collections.array_alloc_slice(&gone) {
+	keep := collections.map_make(string, bool, len(wanted), context.temp_allocator)
+	for p in wanted { collections.set(&keep, p, true) }
+	gone := collections.array_make(linux.Wd, 0, context.temp_allocator)
+	for _me0 in n.paths.entries { if _me0.state != .Occupied do continue; wd := _me0.key; p := _me0.value; if !collections.has(&keep, p) { collections.append(&gone, wd) } }
+	for wd in collections.to_slice(&gone) {
 		linux.inotify_rm_watch(n.inotify, wd)
-		memory.allocator_free_string(a, collections.map_alloc_get_or_zero(&n.paths, wd))
-		collections.map_alloc_delete_key(&n.paths, wd)
+		memory.free((collections.get(&n.paths, wd) or_else {}), a)
+		collections.remove(&n.paths, wd)
 	}
-	have := collections.map_alloc_make(context.temp_allocator, string, bool, n.paths.count)
-	for _me1 in n.paths.entries { if _me1.state != .Occupied do continue; p := _me1.value; collections.map_alloc_set(&have, p, true) }
-	out := collections.array_alloc_make(context.temp_allocator, string, 0)
+	have := collections.map_make(string, bool, n.paths.count, context.temp_allocator)
+	for _me1 in n.paths.entries { if _me1.state != .Occupied do continue; p := _me1.value; collections.set(&have, p, true) }
+	out := collections.array_make(string, 0, context.temp_allocator)
 	for p in wanted {
-		if collections.map_alloc_has(&have, p) { continue }
-		wd, err := linux.inotify_add_watch(n.inotify, strings.clone_to_cstring(context.temp_allocator, p), WATCH_MASK)
+		if collections.has(&have, p) { continue }
+		wd, err := linux.inotify_add_watch(n.inotify, (strings.clone_to_cstring(p, context.temp_allocator) or_else nil), WATCH_MASK)
 		if err != .NONE { continue }
-		if old, found := collections.map_alloc_get(&n.paths, wd); found { memory.allocator_free_string(a, old) }   // (the same folder by another path: one watch)
-		collections.map_alloc_set(&n.paths, wd, strings.clone_or_empty(a, p))
-		collections.map_alloc_set(&have, p, true)
-		collections.array_alloc_append(&out, p)
+		if old, found := collections.get(&n.paths, wd); found { memory.free(old, a) }   // (the same folder by another path: one watch)
+		collections.set(&n.paths, wd, (strings.clone(p, a) or_else ""))
+		collections.set(&have, p, true)
+		collections.append(&out, p)
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 // A folder told, its path copied: the watch's own copy goes when its watch is removed, before the wait ends.
 @(private = "file")
 told :: proc(changed: ^collections.Map(string, bool), p: string) {
-	if !collections.map_alloc_has(changed, p) { collections.map_alloc_set(changed, strings.clone_or_empty(context.temp_allocator, p), true) }
+	if !collections.has(changed, p) { collections.set(changed, (strings.clone(p, context.temp_allocator) or_else ""), true) }
 }
 
 // Reads the events waiting; the folders they are in go to `changed`.
 @(private = "file")
 drain :: proc(w: ^Watch, changed: ^collections.Map(string, bool)) {
 	n := &w.native
-	buf := memory.allocator_make_slice(context.temp_allocator, u8, int(EVENT_BUFFER))
+	buf := (memory.make_slice(u8, int(EVENT_BUFFER), context.temp_allocator) or_else nil)
 	for {
 		got, err := linux.read(n.inotify, buf)
 		if err != .NONE || got <= 0 { return }
@@ -100,13 +100,13 @@ drain :: proc(w: ^Watch, changed: ^collections.Map(string, bool)) {
 			e := (^linux.Inotify_Event)(&buf[off])
 			if .Q_OVERFLOW in e.mask {
 				for _me0 in n.paths.entries { if _me0.state != .Occupied do continue; p := _me0.value; told(changed, p) }   // (events were lost: every folder is read again)
-			} else if p, ok := collections.map_alloc_get(&n.paths, e.wd); ok {
+			} else if p, ok := collections.get(&n.paths, e.wd); ok {
 				told(changed, p)
 				// (the folder went, its watch with it: forgotten, so the next watch_set of its path, a folder made
 				// again there, watches it again instead of keeping a watch that is dead)
 				if .IGNORED in e.mask {
-					collections.map_alloc_delete_key(&n.paths, e.wd)
-					memory.allocator_free_string(os.heap_allocator(), p)
+					collections.remove(&n.paths, e.wd)
+					memory.free(p, os.heap_allocator())
 				}
 			}
 			off += size_of(linux.Inotify_Event) + int(e.len)
@@ -123,8 +123,8 @@ clear_wake :: proc(w: ^Watch) {
 // Waits until a watched folder changes: their paths, as watch_set gave them (`allocator`). closed: watch_stop was
 // called, or the system failed; the thread ends its loop.
 watch_wait :: proc(w: ^Watch, allocator: Allocator = context.temp_allocator) -> (changed: []string, closed: bool) {
-	found := collections.map_alloc_make(context.temp_allocator, string, bool, 8)
-	first: time.Tick
+	found := collections.map_make(string, bool, 8, context.temp_allocator)
+	first: time.Monotonic_Instant
 	for {
 		if wanted, now, closing := watch_take_wanted(w); closing {
 			return nil, true
@@ -132,11 +132,11 @@ watch_wait :: proc(w: ^Watch, allocator: Allocator = context.temp_allocator) -> 
 			// (a folder newly watched is told: what changed between its caller's reading and this watch is read again)
 			had := found.count
 			for p in apply(w, wanted) { told(&found, p) }
-			if had == 0 && found.count > 0 { first = os.tick_now() }
+			if had == 0 && found.count > 0 { first = time.monotonic_now() }
 		}
 		timeout: i32 = -1
 		if found.count > 0 {
-			waited := time.duration_milliseconds(os.tick_since(first))
+			waited := time.duration_milliseconds(time.monotonic_since(first))
 			if waited >= WATCH_MAX_MS { break }
 			timeout = i32(min(WATCH_QUIET_MS, WATCH_MAX_MS - waited))
 		}
@@ -149,7 +149,7 @@ watch_wait :: proc(w: ^Watch, allocator: Allocator = context.temp_allocator) -> 
 		if .IN in fds[0].revents {
 			had := found.count
 			drain(w, &found)
-			if had == 0 && found.count > 0 { first = os.tick_now() }
+			if had == 0 && found.count > 0 { first = time.monotonic_now() }
 		}
 	}
 	return watch_found_list(found, allocator), false

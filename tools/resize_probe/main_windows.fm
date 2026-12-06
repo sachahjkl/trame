@@ -13,7 +13,6 @@ fmt :: #import "std:format"
 #import "std:os"
 #import "std:text/strconv"
 #import "std:strings"
-#import "std:sync"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
 win :: #import "std:sys/windows"
@@ -75,12 +74,12 @@ Reader :: struct {
 	bg:                     u32,
 	samples, moved:         int,
 	furthest:               int,
-	done:                   bool,
+	done:                   Atomic(bool),
 }
 
 read_while_resizing :: proc(data: rawptr) {
 	re := (^Reader)(data)
-	for !sync.atomic_load(&re.done) {
+	for !re.done.load(.Acquire) {
 		row_read(re.row, re.x, re.y)
 		e := column_end(re.row, re.bg, re.gap, re.width)
 		re.samples += 1
@@ -92,7 +91,7 @@ read_while_resizing :: proc(data: rawptr) {
 }
 
 main :: proc() {
-	if len(os.args) < 2 { _ = os.write_standard_error("resize_probe <exe> [--y=<row of the client area>] [--gap=<pixels>]\n"); os.exit_process(2) }
+	if len(os.args) < 2 { _ = os.write_standard_error("resize_probe <exe> [--y=<row of the client area>] [--gap=<pixels>]\n"); os.exit(2) }
 	win.SetProcessDpiAwarenessContext(win.DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
 	want_y, gap := -1, 0
 	for a in os.args[2:] {
@@ -103,7 +102,7 @@ main :: proc() {
 	si := win.STARTUPINFOW{cb = size_of(win.STARTUPINFOW), dwFlags = win.STARTF_USESHOWWINDOW, wShowWindow = u16(win.SW_SHOWNOACTIVATE)}
 	pi: win.PROCESS_INFORMATION
 	if !win.CreateProcessW(nil, win.utf8_to_wstring(os.args[1]), nil, nil, false, 0, nil, nil, &si, &pi) {
-		_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "%v %v\n", fmt.value("resize_probe: cannot start"), fmt.value(os.args[1]))); os.exit_process(2)
+		fmt.eprintln("resize_probe: cannot start {}", os.args[1]); os.exit(2)
 	}
 	defer {
 		// the window closed, whatever happened
@@ -114,7 +113,7 @@ main :: proc() {
 	}
 	found := Found{pid = pi.dwProcessId}
 	for i := 0; i < 200 && found.hwnd == nil; i += 1 {
-		thread.sleep_milliseconds(i64(50 * time.Millisecond) / 1_000_000)
+		thread.sleep(50 * time.Millisecond)
 		win.EnumWindows(find_window, win.LPARAM(uintptr(&found)))
 	}
 	if found.hwnd == nil { _ = os.write_standard_error("resize_probe: no window\n"); return }
@@ -125,7 +124,7 @@ main :: proc() {
 	win.GetWindowRect(h, &rc)
 	w0, h0 := rc.right - rc.left, rc.bottom - rc.top
 	win.SetWindowPos(h, win.HWND_TOPMOST, 40, 40, w0, h0, win.SWP_NOACTIVATE)
-	thread.sleep_milliseconds(i64(SETTLE) / 1_000_000)
+	thread.sleep(SETTLE)
 	origin: win.POINT
 	win.ClientToScreen(h, &origin)
 	cr: win.RECT
@@ -149,8 +148,8 @@ main :: proc() {
 		e := column_end(&r, b, gap, cw0)
 		if e > rest && e < cw0 - gap { y, rest, bg = ty, e, b }
 	}
-	if rest < 0 { _ = os.write_standard_error("resize_probe: no column on that row\n"); os.exit_process(2) }
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "client %d x %d at (%d, %d); row %d: the column ends at x = %d, background %08x\n", fmt.value(cw0), fmt.value(ch0), fmt.value(origin.x), fmt.value(origin.y), fmt.value(y), fmt.value(rest), fmt.value(bg)))
+	if rest < 0 { _ = os.write_standard_error("resize_probe: no column on that row\n"); os.exit(2) }
+	fmt.println("client {} x {} at ({}, {}); row {}: the column ends at x = {}, background {:08x}", cw0, ch0, origin.x, origin.y, y, rest, bg)
 
 	// the steps, one on the heels of the other as a hand or a window manager makes them; the row read meanwhile, as often as
 	// the screen lets it (a BitBlt waits for the composer)
@@ -162,19 +161,19 @@ main :: proc() {
 	for _ in 0 ..< CYCLES {
 		for i in 1 ..= 2 * WIDEN_BY / STEP {
 			d := i <= WIDEN_BY / STEP ? i * STEP : (2 * WIDEN_BY / STEP - i) * STEP
-			t0 := os.tick_now()
+			t0 := time.monotonic_now()
 			win.SetWindowPos(h, nil, 0, 0, w0 + i32(d), h0, win.SWP_NOACTIVATE | win.SWP_NOMOVE | win.SWP_NOZORDER)
-			longest = max(longest, os.tick_since(t0))
+			longest = max(longest, time.monotonic_since(t0))
 			steps += 1
-			thread.sleep_milliseconds(i64(STEP_PAUSE) / 1_000_000)
+			thread.sleep(STEP_PAUSE)
 		}
 	}
-	sync.atomic_store(&reader.done, true)
+	reader.done.store(true, .Release)
 	thread.join(t)
 	thread.destroy(t)
-	thread.sleep_milliseconds(i64(SETTLE) / 1_000_000)
+	thread.sleep(SETTLE)
 	row_read(&r, int(origin.x), sy)
 	after := column_end(&r, bg, gap, cw0)
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%d steps, %d samples: %d with the column elsewhere, furthest at x = %d; a step took %.1f ms at most; at rest again x = %d\n", fmt.value(steps), fmt.value(reader.samples), fmt.value(reader.moved), fmt.value(reader.furthest), fmt.value(time.duration_milliseconds(longest)), fmt.value(after)))
-	if reader.moved > 0 || abs(after - rest) > SLACK { win.TerminateProcess(pi.hProcess, 0); os.exit_process(1) }
+	fmt.println("{} steps, {} samples: {} with the column elsewhere, furthest at x = {}; a step took {:.1f} ms at most; at rest again x = {}", steps, reader.samples, reader.moved, reader.furthest, time.duration_milliseconds(longest), after)
+	if reader.moved > 0 || abs(after - rest) > SLACK { win.TerminateProcess(pi.hProcess, 0); os.exit(1) }
 }

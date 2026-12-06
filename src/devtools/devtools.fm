@@ -79,16 +79,16 @@ Server :: struct {
 	lock:     sync.Mutex,
 	inbox:    collections.Array(Message),   // commands from the connections (under lock)
 	conns:    collections.Array(^Conn),     // (under lock)
-	stopping: bool,
+	stopping: Atomic(bool),
 	ticking:  ^thread.Thread,
-	waiting:  int,                // len(waits), for the ticker (atomic)
-	asked:    bool,               // a command in the inbox wants a frame (under lock; the ticker reads it, atomic)
-	ended:    bool,               // a connection ended since the last frame (atomic)
-	cast_dirty: bool,             // the window changed since the last frame of the screencast (atomic)
-	cast_session: u64,            // the screencast running, by number; 0: none (atomic)
-	cast_hash: u64,               // the last picture of the screencast (atomic: the encoders')
-	cast_same: u64,               // an encoder found the picture of this screencast unchanged: nothing goes out, no ack comes (atomic)
-	encoding: int,                // pictures being encoded on their own threads (atomic)
+	waiting:  Atomic(int),        // len(waits), for the ticker (atomic)
+	asked:    Atomic(bool),       // a command in the inbox wants a frame (under lock; the ticker reads it, atomic)
+	ended:    Atomic(bool),       // a connection ended since the last frame (atomic)
+	cast_dirty: Atomic(bool),     // the window changed since the last frame of the screencast (atomic)
+	cast_session: Atomic(u64),    // the screencast running, by number; 0: none (atomic)
+	cast_hash: Atomic(u64),       // the last picture of the screencast (atomic: the encoders')
+	cast_same: Atomic(u64),       // an encoder found the picture of this screencast unchanged: nothing goes out, no ack comes (atomic)
+	encoding: Atomic(int),        // pictures being encoded on their own threads (atomic)
 	// the UI thread's own
 	captures: collections.Array(Capture_Ask),   // screenshots asked for, answered when a capture of their part is ready
 	later:    collections.Array(platform.Event),   // events for the next frame (a click's release)
@@ -101,7 +101,7 @@ Server :: struct {
 	samples:  [METRIC_RING]Metric_Sample,   // the last frames (Toolkit.metrics)
 	sampled:  int,
 	sample_build: u64,
-	sample_at: time.Tick,
+	sample_at: time.Monotonic_Instant,
 	shots:    int,
 	sessions: int,
 	captured: ^ui.State,          // the ui the accessibility tree is asked of (ui.a11y_capture); only compared
@@ -119,39 +119,39 @@ Capture_Ask :: struct { to: Reply_To, rect: [4]int }
 @(private)
 hold :: proc(to: Reply_To) -> Reply_To {
 	t := to
-	t.session = strings.clone_or_empty(os.heap_allocator(), to.session)
+	t.session = (strings.clone(to.session, os.heap_allocator()) or_else "")
 	return t
 }
 
 @(private)
-release :: proc(to: Reply_To) { memory.allocator_free_string(os.heap_allocator(), to.session) }
+release :: proc(to: Reply_To) { memory.free(to.session, os.heap_allocator()) }
 
 @(private)
 reply :: proc(to: Reply_To, result: string) {
 	if to.session == "" {
-		send_text(to.conn, fmt.printf_alloc(context.temp_allocator, `{"id":%d,"result":%s}`, fmt.value(to.id), fmt.value(result)))
+		send_text(to.conn, fmt.temp(`{{"id":{},"result":{}}}`, to.id, result))
 	} else {
-		send_text(to.conn, fmt.printf_alloc(context.temp_allocator, `{"id":%d,"sessionId":%s,"result":%s}`, fmt.value(to.id), fmt.value(tk_json.quote(to.session)), fmt.value(result)))
+		send_text(to.conn, fmt.temp(`{{"id":{},"sessionId":{},"result":{}}}`, to.id, tk_json.quote(to.session), result))
 	}
 }
 
 @(private)
-conn_gone :: proc(c: ^Conn) -> bool { return sync.atomic_load(&c.done) }
+conn_gone :: proc(c: ^Conn) -> bool { return c.done.load(.Acquire) }
 
 // Listens on 127.0.0.1:port. nil when the port cannot be had.
 start :: proc(win: ^platform.Window, port: int, title: string = "") -> ^Server {
 	listener, err := socket.tcp_listen(net.Socket_Address{address = net.IP4_LOOPBACK, port = u16(port)}, 128)
-	if err != .None { _ = os.write_standard_error(fmt.printf_alloc(context.allocator, "devtools: cannot listen on 127.0.0.1:%d (%v)\n", fmt.value(port), fmt.value(int(err)))); return nil }
-	srv := memory.allocator_new(context.allocator, Server)
+	if err != .None { _ = os.write_standard_error(fmt.to_string("devtools: cannot listen on 127.0.0.1:{} ({})\n", port, int(err))); return nil }
+	srv := (memory.new(Server, context.allocator) or_else nil)
 	srv.port, srv.win, srv.listener = port, win, listener.handle
-	srv.title = strings.clone_or_empty(context.allocator, title != "" ? title : "Trame window")
+	srv.title = (strings.clone(title != "" ? title : "Trame window", context.allocator) or_else "")
 	// (not to be guessed: the WebSocket's path needs it, and what serves it to a browser's page is refused)
 	raw: [TARGET_ID_BYTES]u8
 	crypto.rand_bytes(raw[:])
 	srv.id = devtools_hex_encode(raw[:], context.allocator)
 	srv.accepter = thread.create_and_start_with_poly_data(srv, accept_loop)
 	srv.ticking = thread.create_and_start_with_poly_data(srv, ticker)
-	_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "devtools: listening on ws://127.0.0.1:%d/devtools/page/%s (http://127.0.0.1:%d/json/list)\n", fmt.value(port), fmt.value(srv.id), fmt.value(port)))
+	_ = os.write_standard_error(fmt.to_string("devtools: listening on ws://127.0.0.1:{}/devtools/page/{} (http://127.0.0.1:{}/json/list)\n", port, srv.id, port))
 	return srv
 }
 
@@ -172,7 +172,7 @@ start_from_env :: proc(win: ^platform.Window, title: string = "") -> ^Server {
 // The port TRAME_DEVTOOLS names in the environment (DEFAULT_PORT for another value), 0 when it is not set.
 @(private)
 env_port :: proc() -> int {
-	v := os.get_env(context.temp_allocator, "TRAME_DEVTOOLS")
+	v := os.get_env("TRAME_DEVTOOLS", context.temp_allocator)
 	if v == "" { return 0 }
 	port, ok := strconv.parse_int(v)
 	return ok && port > 0 && port <= MAX_PORT ? port : DEFAULT_PORT
@@ -183,7 +183,7 @@ env_port :: proc() -> int {
 stop :: proc(srv: ^Server, s: ^ui.State = nil) {
 	#if TRAME_DEVTOOLS {
 		if srv == nil { return }
-		sync.atomic_store(&srv.stopping, true)
+		srv.stopping.store(true, .Release)
 		if srv.accepter != nil {   // (start_local has neither)
 			devtools_close_handle(srv.listener)
 			// (accept may not return on a closed socket everywhere: a connection to ourselves unblocks it)
@@ -196,39 +196,39 @@ stop :: proc(srv: ^Server, s: ^ui.State = nil) {
 			thread.destroy(srv.ticking)
 		}
 		sync.mutex_lock(&srv.lock)
-		conns := collections.array_alloc_slice(&srv.conns)
+		conns := collections.to_slice(&srv.conns)
 		sync.mutex_unlock(&srv.lock)
-		for sync.atomic_load(&srv.encoding) > 0 { thread.sleep_milliseconds(i64(time.Millisecond) / 1_000_000) }   // (they answer on the connections)
+		for srv.encoding.load(.Acquire) > 0 { thread.sleep(time.Millisecond) }   // (they answer on the connections)
 		// (shut down, not closed: the thread reading it closes it, and a closed socket's number can be another's by now)
 		for c in conns {
 			if c.local { continue }
 			sync.mutex_lock(&c.write)
-			if !c.closed { socket.shutdown(socket.TCP_Socket{handle = c.sock}, .Both) }
+			if !c.closed { socket.shutdown(socket.Tcp_Stream{handle = c.sock}, .Both) }
 			sync.mutex_unlock(&c.write)
 		}
 		for c in conns {
 			input_release(srv, c)
 			conn_free(c)
 		}
-		collections.array_alloc_destroy(&srv.conns)
+		collections.destroy(&srv.conns)
 		if s != nil {
 			dom_reset(srv, s, gone = true)
 			if srv.captured == s { ui.a11y_capture(s, false) }
 		}
-		for m in collections.array_alloc_slice(&srv.inbox) { memory.allocator_free_string(os.heap_allocator(), m.text) }
-		collections.array_alloc_destroy(&srv.inbox)
-		for w in collections.array_alloc_slice(&srv.captures) { release(w.to) }
-		collections.array_alloc_destroy(&srv.captures)
-		for w in collections.array_alloc_slice(&srv.waits) { wait_free(w) }
-		collections.array_alloc_destroy(&srv.waits)
+		for m in collections.to_slice(&srv.inbox) { memory.free(m.text, os.heap_allocator()) }
+		collections.destroy(&srv.inbox)
+		for w in collections.to_slice(&srv.captures) { release(w.to) }
+		collections.destroy(&srv.captures)
+		for w in collections.to_slice(&srv.waits) { wait_free(w) }
+		collections.destroy(&srv.waits)
 		cast_stop(srv)
-		collections.array_alloc_destroy(&srv.later)
+		collections.destroy(&srv.later)
 		rec_destroy(&srv.rec)
 		dom_destroy(srv)
 		demos_destroy(srv)
-		memory.allocator_free_string(context.allocator, srv.title)
-		memory.allocator_free_string(context.allocator, srv.id)
-		memory.allocator_free_ptr(context.allocator, srv)
+		memory.free(srv.title, context.allocator)
+		memory.free(srv.id, context.allocator)
+		memory.free(srv, context.allocator)
 	}
 }
 
@@ -237,12 +237,12 @@ stop :: proc(srv: ^Server, s: ^ui.State = nil) {
 service :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 	#if TRAME_DEVTOOLS {
 		if srv == nil { return }
-		ended := sync.atomic_exchange(&srv.ended, false)   // (before anything looks at the connections: one that ends after this is seen next time)
+		ended := srv.ended.exchange(false, .Acq_Rel)   // (before anything looks at the connections: one that ends after this is seen next time)
 		// (first: the time between frames is the program's rhythm, and a frame that reads a capture back is not late for it)
 		if s != nil { metrics_sample(srv, s) }
 		if srv.later.count > 0 { cast_touch(srv) }
-		for e in collections.array_alloc_slice(&srv.later) { platform.inject_event(srv.win, e) }
-		collections.array_alloc_clear(&srv.later)
+		for e in collections.to_slice(&srv.later) { platform.inject_event(srv.win, e) }
+		collections.clear(&srv.later)
 		screenshots_poll(srv, s, r)
 		if s != nil {
 			cast_poll(srv, s, r)
@@ -254,19 +254,19 @@ service :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 		sync.mutex_lock(&srv.lock)
 		msgs := srv.inbox
 		srv.inbox = {}
-		sync.atomic_store(&srv.asked, false)
+		srv.asked.store(false, .Release)
 		sync.mutex_unlock(&srv.lock)
-		defer collections.array_alloc_destroy(&msgs)
-		for m in collections.array_alloc_slice(&msgs) {
+		defer collections.destroy(&msgs)
+		for m in collections.to_slice(&msgs) {
 			handle(srv, s, r, m)
-			memory.allocator_free_string(os.heap_allocator(), m.text)
+			memory.free(m.text, os.heap_allocator())
 		}
 		// (after its last commands: they may press)
 		if ended { conns_release(srv) }
 		// What needs another frame. Through the ticker: a wake sent from here is taken by the poll_events of the frame about to be
 		// built, and the window would then sleep until its next timer (a real window's; an offscreen one keeps it).
-		sync.atomic_store(&srv.waiting, srv.waits.count + srv.later.count + srv.captures.count + (srv.screencast.owed || srv.screencast.phase == .Capturing ? 1 : 0))
-		sync.atomic_store(&srv.cast_dirty, s != nil && srv.screencast.phase != .Off && s.build_index + 1 != srv.screencast.last_build)
+		srv.waiting.store(srv.waits.count + srv.later.count + srv.captures.count + (srv.screencast.owed || srv.screencast.phase == .Capturing ? 1 : 0), .Release)
+		srv.cast_dirty.store(s != nil && srv.screencast.phase != .Off && s.build_index + 1 != srv.screencast.last_build, .Release)
 		conns_reap(srv)
 	}
 }
@@ -276,7 +276,7 @@ service :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 conns_release :: proc(srv: ^Server) {
 	sync.mutex_lock(&srv.lock)
 	defer sync.mutex_unlock(&srv.lock)
-	for c in collections.array_alloc_slice(&srv.conns) { if conn_gone(c) { input_release(srv, c) } }
+	for c in collections.to_slice(&srv.conns) { if conn_gone(c) { input_release(srv, c) } }
 }
 
 @(private)
@@ -286,27 +286,27 @@ input_release :: proc(srv: ^Server, c: ^Conn) {
 		c.buttons -= {b}
 		platform.inject_event(srv.win, platform.Event{kind = .Mouse_Release, button = b, pos = c.pointer, buttons = c.buttons})
 	}
-	for k in collections.array_alloc_slice(&c.keys) { platform.inject_event(srv.win, platform.Event{kind = .Key_Release, key = k}) }
-	collections.array_alloc_clear(&c.keys)
+	for k in collections.to_slice(&c.keys) { platform.inject_event(srv.win, platform.Event{kind = .Key_Release, key = k}) }
+	collections.clear(&c.keys)
 }
 
 // Connections that ended, once nothing is left to answer on them. (Each tool's run is a connection or two, for as long
 // as the program lives.)
 @(private)
 conns_reap :: proc(srv: ^Server) {
-	if sync.atomic_load(&srv.encoding) > 0 { return }   // (a picture on its way answers on one of them)
+	if srv.encoding.load(.Acquire) > 0 { return }   // (a picture on its way answers on one of them)
 	sync.mutex_lock(&srv.lock)
 	defer sync.mutex_unlock(&srv.lock)
-	outer: #reverse for c, i in collections.array_alloc_slice(&srv.conns) {
+	outer: #reverse for c, i in collections.to_slice(&srv.conns) {
 		if !conn_gone(c) { continue }
-		for m in collections.array_alloc_slice(&srv.inbox) { if m.conn == c { continue outer } }
-		for w in collections.array_alloc_slice(&srv.captures) { if w.to.conn == c { continue outer } }
-		for w in collections.array_alloc_slice(&srv.waits) { if w.to.conn == c { continue outer } }
+		for m in collections.to_slice(&srv.inbox) { if m.conn == c { continue outer } }
+		for w in collections.to_slice(&srv.captures) { if w.to.conn == c { continue outer } }
+		for w in collections.to_slice(&srv.waits) { if w.to.conn == c { continue outer } }
 		if srv.screencast.phase != .Off && srv.screencast.to.conn == c { continue }
 		if srv.rec.on && srv.rec.owner == c { continue }   // (rec_poll sees it gone, and ends the recording)
 		if srv.dom.to.conn == c || srv.dom.lit == c { continue }   // (dom_sync sees it gone, and takes its edits back)
 		conn_free(c)
-		collections.array_alloc_unordered_remove(&srv.conns, i)
+		collections.unordered_remove(&srv.conns, i)
 	}
 }
 
@@ -322,7 +322,7 @@ Cmd :: struct {
 	to:     Reply_To,
 	method: string,
 	p:      json.Object,
-	sb:     strings.Allocator_Builder,    // the result
+	sb:     strings.Builder,    // the result
 }
 
 @(private)
@@ -334,10 +334,10 @@ Answer :: enum {
 
 @(private)
 handle :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer, m: Message) {
-	v, err := json.parse_value(context.temp_allocator, transmute([]u8)(m.text))
+	v, err := json.parse(transmute([]u8)(m.text), {}, context.temp_allocator)
 	if err.kind != .None { return }
 	o, _ := v.(json.Object)
-	c := Cmd{srv = srv, s = s, r = r, method = str((json.object_get(&o, "method") or_else nil)), sb = strings.allocator_builder_make(context.temp_allocator)}
+	c := Cmd{srv = srv, s = s, r = r, method = str((json.object_get(&o, "method") or_else nil)), sb = strings.builder_make(0, context.temp_allocator)}
 	c.to = Reply_To{conn = m.conn, id = i64(num((json.object_get(&o, "id") or_else nil))), session = str((json.object_get(&o, "sessionId") or_else nil))}
 	c.p, _ = (json.object_get(&o, "params") or_else nil).(json.Object)
 	dot := strings.index_byte(c.method, '.')
@@ -359,16 +359,16 @@ handle :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer, m: Message) {
 	switch answer {
 	case .Sent:
 	case .Reply:
-		reply(c.to, strings.allocator_builder_to_string(&c.sb))
+		reply(c.to, strings.to_string(&c.sb))
 	case .Unknown:
 		// an edit that cannot be done says so: the client would show it as done
-		if edit_refused(c.method) { error_reply(c.to, CDP_ERROR_SERVER, fmt.printf_alloc(context.temp_allocator, "'%s': a toolkit window cannot do this", fmt.value(c.method))); return }
+		if edit_refused(c.method) { error_reply(c.to, CDP_ERROR_SERVER, fmt.temp("'{}': a toolkit window cannot do this", c.method)); return }
 		// what a client turns on before it starts (Page.enable, Emulation.setFocusEmulationEnabled...): nothing to do
 		name := dot >= 0 ? c.method[dot + 1:] : c.method
 		if strings.has_prefix(name, "enable") || strings.has_prefix(name, "disable") || strings.has_prefix(name, "set") {
 			reply(c.to, "{}")
 		} else {
-			error_reply(c.to, CDP_ERROR_METHOD_NOT_FOUND, fmt.printf_alloc(context.temp_allocator, "'%s' wasn't found", fmt.value(c.method)))
+			error_reply(c.to, CDP_ERROR_METHOD_NOT_FOUND, fmt.temp("'{}' wasn't found", c.method))
 		}
 	}
 }
@@ -377,12 +377,12 @@ handle :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer, m: Message) {
 cmd_browser :: proc(c: ^Cmd) -> Answer {
 	switch c.method {
 	case "Browser.getVersion":
-		fmt.printf_builder(&c.sb, `{"protocolVersion":"1.3","product":"trame/%s","revision":"","userAgent":"trame","jsVersion":""}`, fmt.value(VERSION))
+		fmt.write(&c.sb, `{{"protocolVersion":"1.3","product":"trame/{}","revision":"","userAgent":"trame","jsVersion":""}}`, VERSION)
 	case "Browser.getWindowForTarget":
-		fmt.printf_builder(&c.sb, `{"windowId":1,"bounds":{"left":0,"top":0,"width":%d,"height":%d,"windowState":"normal"}}`, fmt.value(c.srv.win.size.x), fmt.value(c.srv.win.size.y))
+		fmt.write(&c.sb, `{{"windowId":1,"bounds":{{"left":0,"top":0,"width":{},"height":{},"windowState":"normal"}}}}`, c.srv.win.size.x, c.srv.win.size.y)
 	case "Browser.close":
 		platform.inject_event(c.srv.win, platform.Event{kind = .Close})
-		strings.allocator_builder_append_string(&c.sb, "{}")
+		strings.builder_write_string(&c.sb, "{}")
 	case:
 		return .Unknown
 	}
@@ -394,12 +394,12 @@ cmd_target :: proc(c: ^Cmd) -> Answer {
 	srv, to := c.srv, c.to
 	switch c.method {
 	case "Target.getTargets":
-		fmt.printf_builder(&c.sb, `{"targetInfos":[%s]}`, fmt.value(target_info(srv)))
+		fmt.write(&c.sb, `{{"targetInfos":[{}]}}`, target_info(srv))
 	case "Target.getTargetInfo":
-		fmt.printf_builder(&c.sb, `{"targetInfo":%s}`, fmt.value(target_info(srv)))
+		fmt.write(&c.sb, `{{"targetInfo":{}}}`, target_info(srv))
 	case "Target.setDiscoverTargets":
 		reply(to, "{}")
-		if bool_of((json.object_get(&c.p, "discover") or_else nil)) { event(to.conn, "", "Target.targetCreated", fmt.printf_alloc(context.temp_allocator, `{"targetInfo":%s}`, fmt.value(target_info(srv)))) }
+		if bool_of((json.object_get(&c.p, "discover") or_else nil)) { event(to.conn, "", "Target.targetCreated", fmt.temp(`{{"targetInfo":{}}}`, target_info(srv))) }
 		return .Sent
 	case "Target.setAutoAttach":
 		reply(to, "{}")
@@ -409,13 +409,13 @@ cmd_target :: proc(c: ^Cmd) -> Answer {
 	case "Target.attachToTarget":
 		session := new_session(srv)
 		attached(srv, to, session)   // (before the answer, as Chrome: a client makes the session on the event)
-		fmt.printf_builder(&c.sb, `{"sessionId":"%s"}`, fmt.value(session))
+		fmt.write(&c.sb, `{{"sessionId":"{}"}}`, session)
 	case "Target.attachToBrowserTarget":
-		fmt.printf_builder(&c.sb, `{"sessionId":"%s"}`, fmt.value(new_session(srv)))
+		fmt.write(&c.sb, `{{"sessionId":"{}"}}`, new_session(srv))
 	case "Target.getBrowserContexts":
-		strings.allocator_builder_append_string(&c.sb, `{"browserContextIds":[]}`)
+		strings.builder_write_string(&c.sb, `{"browserContextIds":[]}`)
 	case "Target.detachFromTarget", "Target.activateTarget", "Target.closeTarget":
-		strings.allocator_builder_append_string(&c.sb, "{}")
+		strings.builder_write_string(&c.sb, "{}")
 	case:
 		return .Unknown
 	}
@@ -427,11 +427,11 @@ cmd_page :: proc(c: ^Cmd) -> Answer {
 	srv, s, r, to, p := c.srv, c.s, c.r, c.to, c.p
 	switch c.method {
 	case "Page.getNavigationHistory":
-		strings.allocator_builder_append_string(&c.sb, `{"currentIndex":0,"entries":[{"id":1,"url":"toolkit://window","userTypedURL":"toolkit://window","title":"","transitionType":"other"}]}`)
+		strings.builder_write_string(&c.sb, `{"currentIndex":0,"entries":[{"id":1,"url":"toolkit://window","userTypedURL":"toolkit://window","title":"","transitionType":"other"}]}`)
 	case "Page.addScriptToEvaluateOnNewDocument":
-		strings.allocator_builder_append_string(&c.sb, `{"identifier":"1"}`)   // (there is no document: it never runs)
+		strings.builder_write_string(&c.sb, `{"identifier":"1"}`)   // (there is no document: it never runs)
 	case "Page.createIsolatedWorld":
-		strings.allocator_builder_append_string(&c.sb, `{"executionContextId":2}`)
+		strings.builder_write_string(&c.sb, `{"executionContextId":2}`)
 	case "Page.captureScreenshot":
 		if screenshot_ask(srv, r, to, p) { return .Sent }   // answered when the capture is ready
 		error_reply(to, CDP_ERROR_SERVER, "the renderer cannot capture now")
@@ -439,7 +439,7 @@ cmd_page :: proc(c: ^Cmd) -> Answer {
 	case "Page.getLayoutMetrics":
 		d := dpi(srv)
 		w, h := f64(srv.win.size.x) / d, f64(srv.win.size.y) / d
-		fmt.printf_builder(&c.sb, `{"layoutViewport":{"pageX":0,"pageY":0,"clientWidth":%.0f,"clientHeight":%.0f},"visualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":%.0f,"clientHeight":%.0f,"scale":1,"zoom":%g},"contentSize":{"x":0,"y":0,"width":%.0f,"height":%.0f},"cssLayoutViewport":{"pageX":0,"pageY":0,"clientWidth":%.0f,"clientHeight":%.0f},"cssVisualViewport":{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":%.0f,"clientHeight":%.0f,"scale":1,"zoom":1},"cssContentSize":{"x":0,"y":0,"width":%.0f,"height":%.0f}}`, fmt.value(w), fmt.value(h), fmt.value(w), fmt.value(h), fmt.value(d), fmt.value(w), fmt.value(h), fmt.value(w), fmt.value(h), fmt.value(w), fmt.value(h), fmt.value(w), fmt.value(h))
+		fmt.write(&c.sb, `{{"layoutViewport":{{"pageX":0,"pageY":0,"clientWidth":{:.0f},"clientHeight":{:.0f}}},"visualViewport":{{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":{:.0f},"clientHeight":{:.0f},"scale":1,"zoom":{:g}}},"contentSize":{{"x":0,"y":0,"width":{:.0f},"height":{:.0f}}},"cssLayoutViewport":{{"pageX":0,"pageY":0,"clientWidth":{:.0f},"clientHeight":{:.0f}}},"cssVisualViewport":{{"offsetX":0,"offsetY":0,"pageX":0,"pageY":0,"clientWidth":{:.0f},"clientHeight":{:.0f},"scale":1,"zoom":1}},"cssContentSize":{{"x":0,"y":0,"width":{:.0f},"height":{:.0f}}}}}`, w, h, w, h, d, w, h, w, h, w, h, w, h)
 	case "Page.startScreencast":
 		// (a window with no interface, `service(srv, nil, r)`: nothing would ever say a frame changed)
 		if s == nil {
@@ -451,18 +451,18 @@ cmd_page :: proc(c: ^Cmd) -> Answer {
 			return .Sent
 		}
 		cast_start(srv, r, to, p)
-		strings.allocator_builder_append_string(&c.sb, "{}")
+		strings.builder_write_string(&c.sb, "{}")
 	case "Page.stopScreencast":
 		if !cast_taken(srv, to) { cast_stop(srv, r) }
-		strings.allocator_builder_append_string(&c.sb, "{}")
+		strings.builder_write_string(&c.sb, "{}")
 	case "Page.screencastFrameAck":
 		cast_ack(srv, s, to, p)
-		strings.allocator_builder_append_string(&c.sb, "{}")
+		strings.builder_write_string(&c.sb, "{}")
 	// (what Chrome's DevTools asks on attaching and cannot do without; there is nothing behind them)
 	case "Page.getResourceTree":
-		fmt.printf_builder(&c.sb, `{"frameTree":{"frame":{"id":"%s","loaderId":"","url":"toolkit://window","securityOrigin":"toolkit://window","mimeType":"text/html"},"resources":[]}}`, fmt.value(srv.id))
+		fmt.write(&c.sb, `{{"frameTree":{{"frame":{{"id":"{}","loaderId":"","url":"toolkit://window","securityOrigin":"toolkit://window","mimeType":"text/html"}},"resources":[]}}}}`, srv.id)
 	case "Page.getFrameTree":
-		fmt.printf_builder(&c.sb, `{"frameTree":{"frame":{"id":"%s","loaderId":"","url":"toolkit://window","securityOrigin":"","mimeType":"text/html"}}}`, fmt.value(srv.id))
+		fmt.write(&c.sb, `{{"frameTree":{{"frame":{{"id":"{}","loaderId":"","url":"toolkit://window","securityOrigin":"","mimeType":"text/html"}}}}}}`, srv.id)
 	case:
 		return .Unknown
 	}
@@ -478,16 +478,16 @@ cmd_runtime :: proc(c: ^Cmd) -> Answer {
 	switch c.method {
 	case "Runtime.enable":
 		reply(to, "{}")
-		event(to.conn, to.session, "Runtime.executionContextCreated", fmt.printf_alloc(context.temp_allocator, `{"context":{"id":1,"origin":"toolkit://window","name":"","auxData":{"isDefault":true,"type":"default","frameId":"%s"}}}`, fmt.value(c.srv.id)))
+		event(to.conn, to.session, "Runtime.executionContextCreated", fmt.temp(`{{"context":{{"id":1,"origin":"toolkit://window","name":"","auxData":{{"isDefault":true,"type":"default","frameId":"{}"}}}}}}`, c.srv.id))
 		return .Sent
 	case "Runtime.getIsolateId":
-		strings.allocator_builder_append_string(&c.sb, `{"id":"toolkit"}`)
+		strings.builder_write_string(&c.sb, `{"id":"toolkit"}`)
 	case "Runtime.addBinding", "Runtime.releaseObject", "Runtime.releaseObjectGroup", "Runtime.runIfWaitingForDebugger":
-		strings.allocator_builder_append_string(&c.sb, "{}")
+		strings.builder_write_string(&c.sb, "{}")
 	case "Runtime.callFunctionOn":
 		// (Chrome's Elements asks it of each node it selects: a box is no custom element. Anything else is JavaScript.)
 		if !strings.contains(str((json.object_get(&c.p, "functionDeclaration") or_else nil)), "formAssociated") { error_reply(to, CDP_ERROR_SERVER, NO_JAVASCRIPT); return .Sent }
-		strings.allocator_builder_append_string(&c.sb, `{"result":{"type":"boolean","value":false}}`)
+		strings.builder_write_string(&c.sb, `{"result":{"type":"boolean","value":false}}`)
 	case "Runtime.evaluate":
 		error_reply(to, CDP_ERROR_SERVER, NO_JAVASCRIPT)
 		return .Sent
@@ -513,7 +513,7 @@ cmd_input :: proc(c: ^Cmd) -> Answer {
 	case:
 		return .Unknown
 	}
-	strings.allocator_builder_append_string(&c.sb, "{}")
+	strings.builder_write_string(&c.sb, "{}")
 	return .Reply
 }
 
@@ -522,9 +522,9 @@ cmd_input :: proc(c: ^Cmd) -> Answer {
 cmd_stubs :: proc(c: ^Cmd) -> Answer {
 	switch c.method {
 	case "Log.startViolationsReport", "Network.configureDurableMessages", "Network.overrideNetworkState":
-		strings.allocator_builder_append_string(&c.sb, "{}")
+		strings.builder_write_string(&c.sb, "{}")
 	case "Network.emulateNetworkConditionsByRule":
-		strings.allocator_builder_append_string(&c.sb, `{"ruleIds":[]}`)
+		strings.builder_write_string(&c.sb, `{"ruleIds":[]}`)
 	case:
 		return .Unknown
 	}
@@ -535,7 +535,7 @@ cmd_stubs :: proc(c: ^Cmd) -> Answer {
 @(private)
 cmd_storage :: proc(c: ^Cmd) -> Answer {
 	if c.method != "Storage.getStorageKey" { return .Unknown }
-	strings.allocator_builder_append_string(&c.sb, `{"storageKey":"toolkit://window/"}`)
+	strings.builder_write_string(&c.sb, `{"storageKey":"toolkit://window/"}`)
 	return .Reply
 }
 
@@ -559,12 +559,12 @@ cmd_toolkit :: proc(c: ^Cmd) -> Answer {
 	case "Toolkit.metrics":
 		metrics_write(sb, srv, s, r, p)
 	case "Toolkit.warnings":
-		strings.allocator_builder_append_string(sb, `{"layout":[`)
+		strings.builder_write_string(sb, `{"layout":[`)
 		for w, i in ui.layout_warnings() {
-			if i > 0 { strings.allocator_builder_append_byte(sb, ',') }
-			strings.allocator_builder_append_string(sb, tk_json.quote(w))
+			if i > 0 { strings.builder_write_byte(sb, ',') }
+			strings.builder_write_string(sb, tk_json.quote(w))
 		}
-		strings.allocator_builder_append_string(sb, "]}")
+		strings.builder_write_string(sb, "]}")
 	case "Toolkit.frames":
 		frames_write(sb, srv, p)
 	case "Toolkit.startRecording", "Toolkit.pollRecording", "Toolkit.stopRecording":
@@ -572,16 +572,16 @@ cmd_toolkit :: proc(c: ^Cmd) -> Answer {
 		switch c.method {
 		case "Toolkit.startRecording":
 			rec_start(srv, s, to, p)
-			fmt.printf_builder(sb, `{"now":%.3f}`, fmt.value(ui.now_ms()))
+			fmt.write(sb, `{{"now":{:.3f}}}`, ui.now_ms())
 		case "Toolkit.pollRecording":
 			rec_take(srv, sb)
 		case:
 			rec_stop(srv, sb)
 		}
 	case "Toolkit.getTree":
-		strings.allocator_builder_append_string(sb, `{"root":`)
+		strings.builder_write_string(sb, `{"root":`)
 		write_node(sb, srv, s, s.root, bool_of((json.object_get(&p, "all") or_else nil)), true)
-		strings.allocator_builder_append_string(sb, "}")
+		strings.builder_write_string(sb, "}")
 	case "Toolkit.find":
 		find(sb, srv, s, p)
 	case "Toolkit.click":
@@ -594,14 +594,14 @@ cmd_toolkit :: proc(c: ^Cmd) -> Answer {
 	case "Toolkit.demoState":
 		if e := demo_enter(srv, str((json.object_get(&p, "name") or_else nil))); e != "" { error_reply(to, CDP_ERROR_INVALID_PARAMS, e); return .Sent }
 		cast_touch(srv)   // (the screencast's next frame shows the state)
-		strings.allocator_builder_append_string(sb, "{}")
+		strings.builder_write_string(sb, "{}")
 	case "Toolkit.debugPanels", "Toolkit.debugSet", "Toolkit.debugPress":
 		if s == nil { error_reply(to, CDP_ERROR_SERVER, "this program serves no interface"); return .Sent }
 		if e := debug_command(sb, s, c.method, p); e != "" { error_reply(to, CDP_ERROR_INVALID_PARAMS, e); return .Sent }
 		cast_touch(srv)   // (the screencast's next frame shows the change)
 	case "Toolkit.state":
 		d := dpi(srv)
-		fmt.printf_builder(sb, `{"build":%d,"focus":"%x","hot":"%x","width":%.0f,"height":%.0f,"dpi":%g,"encoding":%d}`, fmt.value(s.build_index), fmt.value(u64(ui.focus_key_of(s))), fmt.value(u64(ui.hot_key_of(s))), fmt.value(f64(srv.win.size.x) / d), fmt.value(f64(srv.win.size.y) / d), fmt.value(d), fmt.value(sync.atomic_load(&srv.encoding)))
+		fmt.write(sb, `{{"build":{},"focus":"{:x}","hot":"{:x}","width":{:.0f},"height":{:.0f},"dpi":{:g},"encoding":{}}}`, s.build_index, u64(ui.focus_key_of(s)), u64(ui.hot_key_of(s)), f64(srv.win.size.x) / d, f64(srv.win.size.y) / d, d, srv.encoding.load(.Acquire))
 	case:
 		return .Unknown
 	}
@@ -629,35 +629,35 @@ edit_refused :: proc(method: string) -> bool {
 @(private)
 new_session :: proc(srv: ^Server) -> string {
 	srv.sessions += 1
-	return fmt.printf_alloc(context.temp_allocator, "session-%d", fmt.value(srv.sessions))
+	return fmt.temp("session-{}", srv.sessions)
 }
 
 @(private)
 target_info :: proc(srv: ^Server) -> string {
-	return fmt.printf_alloc(context.temp_allocator, `{"targetId":"%s","type":"page","title":%s,"url":"toolkit://window","attached":true,"canAccessOpener":false,"browserContextId":"default"}`, fmt.value(srv.id), fmt.value(tk_json.quote(srv.title)))
+	return fmt.temp(`{{"targetId":"{}","type":"page","title":{},"url":"toolkit://window","attached":true,"canAccessOpener":false,"browserContextId":"default"}}`, srv.id, tk_json.quote(srv.title))
 }
 
 @(private)
 attached :: proc(srv: ^Server, to: Reply_To, session: string) {
-	event(to.conn, to.session, "Target.attachedToTarget", fmt.printf_alloc(context.temp_allocator, `{"sessionId":"%s","targetInfo":%s,"waitingForDebugger":false}`, fmt.value(session), fmt.value(target_info(srv))))
+	event(to.conn, to.session, "Target.attachedToTarget", fmt.temp(`{{"sessionId":"{}","targetInfo":{},"waitingForDebugger":false}}`, session, target_info(srv)))
 }
 
 // An event of the protocol (no id), to a session or to the connection.
 @(private)
 event :: proc(c: ^Conn, session, method, params: string) {
 	if session == "" {
-		send_text(c, fmt.printf_alloc(context.temp_allocator, `{"method":"%s","params":%s}`, fmt.value(method), fmt.value(params)))
+		send_text(c, fmt.temp(`{{"method":"{}","params":{}}}`, method, params))
 	} else {
-		send_text(c, fmt.printf_alloc(context.temp_allocator, `{"sessionId":%s,"method":"%s","params":%s}`, fmt.value(tk_json.quote(session)), fmt.value(method), fmt.value(params)))
+		send_text(c, fmt.temp(`{{"sessionId":{},"method":"{}","params":{}}}`, tk_json.quote(session), method, params))
 	}
 }
 
 @(private)
 error_reply :: proc(to: Reply_To, code: int, msg: string) {
 	if to.session == "" {
-		send_text(to.conn, fmt.printf_alloc(context.temp_allocator, `{"id":%d,"error":{"code":%d,"message":%s}}`, fmt.value(to.id), fmt.value(code), fmt.value(tk_json.quote(msg))))
+		send_text(to.conn, fmt.temp(`{{"id":{},"error":{{"code":{},"message":{}}}}}`, to.id, code, tk_json.quote(msg)))
 	} else {
-		send_text(to.conn, fmt.printf_alloc(context.temp_allocator, `{"id":%d,"sessionId":%s,"error":{"code":%d,"message":%s}}`, fmt.value(to.id), fmt.value(tk_json.quote(to.session)), fmt.value(code), fmt.value(tk_json.quote(msg))))
+		send_text(to.conn, fmt.temp(`{{"id":{},"sessionId":{},"error":{{"code":{},"message":{}}}}}`, to.id, tk_json.quote(to.session), code, tk_json.quote(msg)))
 	}
 }
 
@@ -732,13 +732,13 @@ key_event :: proc(srv: ^Server, c: ^Conn, p: json.Object) {
 	switch str((json.object_get(&p, "type") or_else nil)) {
 	case "keyDown", "rawKeyDown":
 		if k != .None {
-			if !slice.contains(collections.array_alloc_slice(&c.keys), k) { collections.array_alloc_append(&c.keys, k) }
+			if !slice.contains(collections.to_slice(&c.keys), k) { collections.append(&c.keys, k) }
 			platform.inject_event(srv.win, platform.Event{kind = .Key_Press, key = k, mods = m, repeat = bool_of((json.object_get(&p, "autoRepeat") or_else nil))})
 		}
 		if str((json.object_get(&p, "type") or_else nil)) == "keyDown" && .Ctrl not_in m { insert_text(srv, text) }
 	case "keyUp":
 		if k != .None {
-			if i, found := slice.linear_search(collections.array_alloc_slice(&c.keys), k); found { collections.array_alloc_unordered_remove(&c.keys, i) }
+			if i, found := slice.linear_search(collections.to_slice(&c.keys), k); found { collections.unordered_remove(&c.keys, i) }
 			platform.inject_event(srv.win, platform.Event{kind = .Key_Release, key = k, mods = m})
 		}
 	case "char":
@@ -812,12 +812,12 @@ click :: proc(srv: ^Server, b: ^ui.Box, p: json.Object) -> (x, y: f64) {
 	mods := mods_of(p)   // (a Ctrl or Shift click: CDP's modifiers)
 	behind := srv.later.count > 0
 	move := platform.Event{kind = .Mouse_Move, pos = pos, mods = mods}
-	if behind { collections.array_alloc_append(&srv.later, move) } else { platform.inject_event(srv.win, move) }
+	if behind { collections.append(&srv.later, move) } else { platform.inject_event(srv.win, move) }
 	for i in 0 ..< count {
 		ev := platform.Event{kind = .Mouse_Press, button = btn, pos = pos, buttons = {btn}, mods = mods}
 		up := platform.Event{kind = .Mouse_Release, button = btn, pos = pos, mods = mods}
-		if i == 0 && !behind { platform.inject_event(srv.win, ev) } else { collections.array_alloc_append(&srv.later, ev) }
-		collections.array_alloc_append(&srv.later, up)
+		if i == 0 && !behind { platform.inject_event(srv.win, ev) } else { collections.append(&srv.later, ev) }
+		collections.append(&srv.later, up)
 	}
 	d := dpi(srv)
 	return f64(pos.x) / d, f64(pos.y) / d
@@ -833,37 +833,37 @@ SHOWN_FLAGS :: [7]ui.Box_Flag{.Clickable, .Focusable, .Text_Input, .View_Scroll_
 // A box's rect in CSS pixels, as the Toolkit domain writes it.
 @(private)
 rect_json :: proc(b: ^ui.Box, d: f32) -> string {
-	return fmt.printf_alloc(context.temp_allocator, `"x":%.1f,"y":%.1f,"w":%.1f,"h":%.1f`, fmt.value(b.rect.min.x / d), fmt.value(b.rect.min.y / d), fmt.value((b.rect.max.x - b.rect.min.x) / d), fmt.value((b.rect.max.y - b.rect.min.y) / d))
+	return fmt.temp(`"x":{:.1f},"y":{:.1f},"w":{:.1f},"h":{:.1f}`, b.rect.min.x / d, b.rect.min.y / d, (b.rect.max.x - b.rect.min.x) / d, (b.rect.max.y - b.rect.min.y) / d)
 }
 
 @(private)
-write_node :: proc(sb: ^strings.Allocator_Builder, srv: ^Server, s: ^ui.State, b: ^ui.Box, all: bool, top: bool = false) -> bool {
-	if b == nil || !ui.box_current(s, b) { if top { strings.allocator_builder_append_string(sb, "null") }; return false }
+write_node :: proc(sb: ^strings.Builder, srv: ^Server, s: ^ui.State, b: ^ui.Box, all: bool, top: bool = false) -> bool {
+	if b == nil || !ui.box_current(s, b) { if top { strings.builder_write_string(sb, "null") }; return false }
 	text := ui.box_text(b)
 	d := f32(dpi(srv))
-	fmt.printf_builder(sb, `{"key":"%x","name":%s,"text":%s,%s`, fmt.value(u64(b.key)), fmt.value(tk_json.quote(b.name)), fmt.value(tk_json.quote(text)), fmt.value(rect_json(b, d)))
-	if b.a11y != nil && b.a11y.role != .Unknown { fmt.printf_builder(sb, `,"role":"%v"`, fmt.value(a11y_role_name(b.a11y.role))) }
-	if b.a11y != nil && b.a11y.name != "" { fmt.printf_builder(sb, `,"label":%s`, fmt.value(tk_json.quote(b.a11y.name))) }
-	if b.key == ui.focus_key_of(s) { strings.allocator_builder_append_string(sb, `,"focused":true`) }
-	if b.key == ui.hot_key_of(s) { strings.allocator_builder_append_string(sb, `,"hot":true`) }
+	fmt.write(sb, `{{"key":"{:x}","name":{},"text":{},{}`, u64(b.key), tk_json.quote(b.name), tk_json.quote(text), rect_json(b, d))
+	if b.a11y != nil && b.a11y.role != .Unknown { fmt.write(sb, `,"role":"{}"`, a11y_role_name(b.a11y.role)) }
+	if b.a11y != nil && b.a11y.name != "" { fmt.write(sb, `,"label":{}`, tk_json.quote(b.a11y.name)) }
+	if b.key == ui.focus_key_of(s) { strings.builder_write_string(sb, `,"focused":true`) }
+	if b.key == ui.hot_key_of(s) { strings.builder_write_string(sb, `,"hot":true`) }
 	n := 0
 	for f in SHOWN_FLAGS {
 		if f not_in b.flags { continue }
-		strings.allocator_builder_append_string(sb, n == 0 ? `,"flags":["` : `","`)
-		fmt.printf_builder(sb, "%v", fmt.value(box_flag_name(f)))
+		strings.builder_write_string(sb, n == 0 ? `,"flags":["` : `","`)
+		fmt.write(sb, "{}", box_flag_name(f))
 		n += 1
 	}
-	if n > 0 { strings.allocator_builder_append_string(sb, `"]`) }
-	if .View_Scroll_Y in b.flags { fmt.printf_builder(sb, `,"scroll":%.1f,"scrollMax":%.1f`, fmt.value(b.view_off.y / d), fmt.value(ui.view_limit(b) / d)) }
+	if n > 0 { strings.builder_write_string(sb, `"]`) }
+	if .View_Scroll_Y in b.flags { fmt.write(sb, `,"scroll":{:.1f},"scrollMax":{:.1f}`, b.view_off.y / d, ui.view_limit(b) / d) }
 	first := true
 	for c := b.first; c != nil; c = c.next {
 		if !all && !worth(s, c) { continue }
-		strings.allocator_builder_append_string(sb, first ? `,"children":[` : ",")
+		strings.builder_write_string(sb, first ? `,"children":[` : ",")
 		first = false
 		write_node(sb, srv, s, c, all)
 	}
-	if !first { strings.allocator_builder_append_string(sb, "]") }
-	strings.allocator_builder_append_string(sb, "}")
+	if !first { strings.builder_write_string(sb, "]") }
+	strings.builder_write_string(sb, "}")
 	return true
 }
 
@@ -882,14 +882,14 @@ matches :: proc(s: ^ui.State, p: json.Object) -> collections.Array(^ui.Box) { re
 
 @(private)
 matches_of :: proc(s: ^ui.State, name, text: string) -> collections.Array(^ui.Box) {
-	out := collections.array_alloc_make(context.temp_allocator, ^ui.Box, 0)
+	out := collections.array_make(^ui.Box, 0, context.temp_allocator)
 	if name == "" && text == "" { return out }
-	ltext := strings.to_lower_alloc(context.temp_allocator, text)
+	ltext := (strings.to_lower(text, context.temp_allocator) or_else "")
 	walk :: proc(s: ^ui.State, b: ^ui.Box, name, ltext: string, out: ^collections.Array(^ui.Box)) {
 		if !ui.box_current(s, b) { return }
 		ok := name == "" || b.name == name
-		if ok && ltext != "" { ok = strings.contains(strings.to_lower_alloc(context.temp_allocator, ui.box_text(b)), ltext) }
-		if ok && b.rect.max.x > b.rect.min.x { collections.array_alloc_append(out, b) }
+		if ok && ltext != "" { ok = strings.contains((strings.to_lower(ui.box_text(b), context.temp_allocator) or_else ""), ltext) }
+		if ok && b.rect.max.x > b.rect.min.x { collections.append(out, b) }
 		for c := b.first; c != nil; c = c.next { walk(s, c, name, ltext, out) }
 	}
 	walk(s, s.root, name, ltext, &out)
@@ -913,17 +913,17 @@ act_on :: proc(b: ^ui.Box) -> ^ui.Box {
 }
 
 @(private)
-find :: proc(sb: ^strings.Allocator_Builder, srv: ^Server, s: ^ui.State, p: json.Object) { write_matches(sb, srv, matches(s, p)) }
+find :: proc(sb: ^strings.Builder, srv: ^Server, s: ^ui.State, p: json.Object) { write_matches(sb, srv, matches(s, p)) }
 
 @(private)
-write_matches :: proc(sb: ^strings.Allocator_Builder, srv: ^Server, ms: collections.Array(^ui.Box)) {
-	strings.allocator_builder_append_string(sb, `{"nodes":[`)
-	for b, i in collections.array_alloc_slice(&ms) {
-		if i > 0 { strings.allocator_builder_append_byte(sb, ',') }
+write_matches :: proc(sb: ^strings.Builder, srv: ^Server, ms: collections.Array(^ui.Box)) {
+	strings.builder_write_string(sb, `{"nodes":[`)
+	for b, i in collections.to_slice(&ms) {
+		if i > 0 { strings.builder_write_byte(sb, ',') }
 		d := f32(dpi(srv))
-		fmt.printf_builder(sb, `{"key":"%x","name":%s,"text":%s,%s}`, fmt.value(u64(b.key)), fmt.value(tk_json.quote(b.name)), fmt.value(tk_json.quote(ui.box_text(b))), fmt.value(rect_json(b, d)))
+		fmt.write(sb, `{{"key":"{:x}","name":{},"text":{},{}}}`, u64(b.key), tk_json.quote(b.name), tk_json.quote(ui.box_text(b)), rect_json(b, d))
 	}
-	strings.allocator_builder_append_string(sb, "]}")
+	strings.builder_write_string(sb, "]}")
 }
 
 ////////////////////////////////
@@ -942,7 +942,7 @@ screenshot_ask :: proc(srv: ^Server, r: ^render.Renderer, to: Reply_To, p: json.
 		if srv.screencast.phase == .Capturing { render.capture_cancel(r); srv.screencast.phase = .Ready }
 		if !render.capture_request(r, rect) { return false }
 	}
-	collections.array_alloc_append(&srv.captures, Capture_Ask{hold(to), rect})
+	collections.append(&srv.captures, Capture_Ask{hold(to), rect})
 	return true
 }
 
@@ -965,23 +965,23 @@ screenshots_poll :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 		srv.shots += 1
 		// those who asked for this part of the window; the others get their own capture next
 		done := srv.captures.data[0].rect
-		replies := collections.array_alloc_make(context.temp_allocator, Reply_To, 0)
+		replies := collections.array_make(Reply_To, 0, context.temp_allocator)
 		left := 0
-		for w in collections.array_alloc_slice(&srv.captures) {
-			if w.rect == done { collections.array_alloc_append(&replies, w.to); continue }
+		for w in collections.to_slice(&srv.captures) {
+			if w.rect == done { collections.append(&replies, w.to); continue }
 			srv.captures.data[left] = w
 			left += 1
 		}
-		_ = collections.array_alloc_resize(&srv.captures, left)
-		encode_start(Encode_Job{srv = srv, raw = raw, replies = slice.clone_or_nil(os.heap_allocator(), collections.array_alloc_slice(&replies))})
+		_ = collections.resize(&srv.captures, left)
+		encode_start(Encode_Job{srv = srv, raw = raw, replies = (slice.clone(collections.to_slice(&replies), os.heap_allocator()) or_else nil)})
 		if left == 0 || render.capture_request(r, srv.captures.data[0].rect) { return }
 	case .None, .Failed:
 	}
-	for w in collections.array_alloc_slice(&srv.captures) {
+	for w in collections.to_slice(&srv.captures) {
 		error_reply(w.to, CDP_ERROR_SERVER, "the capture failed")
 		release(w.to)
 	}
-	collections.array_alloc_clear(&srv.captures)
+	collections.clear(&srv.captures)
 }
 
 ////////////////////////////////
@@ -1024,7 +1024,7 @@ Encode_Job :: struct {
 
 @(private)
 encode_job_new :: proc(allocator: Allocator, val: Encode_Job) -> ^Encode_Job {
-	p := memory.allocator_new(allocator, Encode_Job)
+	p := (memory.new(Encode_Job, allocator) or_else nil)
 	if p != nil { p^ = val }
 	return p
 }
@@ -1032,7 +1032,7 @@ encode_job_new :: proc(allocator: Allocator, val: Encode_Job) -> ^Encode_Job {
 @(private)
 encode_start :: proc(j: Encode_Job) {
 	job := encode_job_new(os.heap_allocator(), j)
-	sync.atomic_add(&j.srv.encoding, 1)
+	j.srv.encoding.add(1, .Acq_Rel)
 	thread.create_and_start_with_poly_data(job, encode_run, self_cleanup = true)
 }
 
@@ -1042,41 +1042,41 @@ encode_run :: proc(j: ^Encode_Job) {
 	srv := j.srv
 	same, stale := false, false
 	if j.frame {
-		stale = sync.atomic_load(&srv.cast_session) != j.session
+		stale = srv.cast_session.load(.Acquire) != j.session
 		if !stale {
 			crc := u64(hash.crc32(j.raw.pixels))
-			same = !j.first && crc == sync.atomic_load(&srv.cast_hash)
-			sync.atomic_store(&srv.cast_hash, crc)
+			same = !j.first && crc == srv.cast_hash.load(.Acquire)
+			srv.cast_hash.store(crc, .Release)
 		}
 	}
 	if stale {
 		release(j.to)
-		memory.allocator_free_string(h, j.meta)
+		memory.free(j.meta, h)
 	} else if same {
 		release(j.to)
-		memory.allocator_free_string(h, j.meta)
-		sync.atomic_store(&srv.cast_same, j.session)
+		memory.free(j.meta, h)
+		srv.cast_same.store(j.session, .Release)
 		platform.wake(srv.win)
 	} else {
 		file := png.encode(render.capture_raw_finish(j.raw), j.raw.size.x, j.raw.size.y, .Fast, h)
 		data := devtools_base64_encode(h, file)
 		if j.frame {
-			event(j.to.conn, j.to.session, "Page.screencastFrame", fmt.printf_alloc(context.temp_allocator, `{"data":"%s",%s}`, fmt.value(data), fmt.value(j.meta)))
+			event(j.to.conn, j.to.session, "Page.screencastFrame", fmt.temp(`{{"data":"{}",{}}}`, data, j.meta))
 			release(j.to)
-			memory.allocator_free_string(h, j.meta)
+			memory.free(j.meta, h)
 		}
 		for w in j.replies {
-			reply(w, fmt.printf_alloc(context.temp_allocator, `{"data":"%s"}`, fmt.value(data)))
+			reply(w, fmt.temp(`{{"data":"{}"}}`, data))
 			release(w)
 		}
-		memory.allocator_free_string(h, data)
-		memory.allocator_free_slice(h, file)
+		memory.free(data, h)
+		memory.free(file, h)
 	}
-	memory.allocator_free_slice(h, j.replies)
-	memory.allocator_free_slice(h, j.raw.pixels)
-	memory.allocator_free_ptr(h, j)
-	memory.allocator_free_all(context.temp_allocator)
-	sync.atomic_sub(&srv.encoding, 1)
+	memory.free(j.replies, h)
+	memory.free(j.raw.pixels, h)
+	memory.free(j, h)
+	memory.free_all(context.temp_allocator)
+	srv.encoding.sub(1, .Acq_Rel)
 }
 
 @(private)
@@ -1090,27 +1090,16 @@ devtools_close_handle :: proc(h: socket.Socket_Handle) {
 
 @(private = "file")
 devtools_hex_encode :: proc(src: []u8, allocator: Allocator) -> string {
-	dst, ok := memory.allocator_allocate_bytes_non_zeroed(allocator, len(src) * 2, 1)
-	if !ok { return "" }
-	out, err := hex.hex_encode(dst, src)
-	if err != .None {
-		memory.allocator_free_bytes(allocator, dst)
-		return ""
-	}
-	return string(out)
+	out, err := hex.hex_encode(src, false, allocator)
+	if err != .None { return "" }
+	return out
 }
 
 @(private = "file")
 devtools_base64_encode :: proc(allocator: Allocator, src: []u8) -> string {
-	n := base64.base64_encoded_len(len(src), true)
-	buf, ok := memory.allocator_allocate_bytes_non_zeroed(allocator, n, 1)
-	if !ok { return "" }
-	written, err := base64.base64_encode(buf, src)
-	if err != .None {
-		memory.allocator_free_bytes(allocator, buf)
-		return ""
-	}
-	return transmute(string)written
+	out, err := base64.base64_encode(src, true, allocator)
+	if err != .None { return "" }
+	return out
 }
 
 @(private = "file")

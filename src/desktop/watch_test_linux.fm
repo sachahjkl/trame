@@ -13,24 +13,24 @@ time :: #import "std:temporal"
 
 @(private = "file")
 Wakes :: struct {
-	count: int,          // atomic
+	count: Atomic(int),  // atomic
 	sema:  sync.Sema,
 }
 
 @(private = "file")
 count_wake :: proc(user: rawptr) {
 	w := (^Wakes)(user)
-	sync.atomic_add(&w.count, 1)
+	_ = w.count.add(1, .Acq_Rel)
 	sync.sema_post(&w.sema)
 }
 
 // Waits for a wake after `before` (bounded: a watcher that misses the change fails the test, it does not hang it).
 @(private = "file")
 woke_after :: proc(w: ^Wakes, before: int) -> bool {
-	deadline := os.tick_now()
-	for sync.atomic_load(&w.count) <= before {
-		if os.tick_since(deadline) > 10 * time.Second { return false }
-		_ = (proc(_s: ^sync.Sema, _dur: time.Duration) -> bool { if _s == nil do return false; #if target.OS == .Windows { sync.mutex_lock(&_s.mutex); defer sync.mutex_unlock(&_s.mutex); if _s.count > 0 { _s.count -= 1; return true }; if _dur <= 0 do return false; _start := os.tick_now(); for _s.count <= 0 { _el := os.tick_since(_start); if _el >= _dur do return false; _ = sync.cond_wait_with_timeout(&_s.cond, &_s.mutex, _dur - _el) }; _s.count -= 1; return true } else { _start := os.tick_now(); for { _cur := _s.count.load(.Acquire); if _cur > 0 { _, _ok := _s.count.compare_exchange(_cur, _cur - 1, .Acquire, .Relaxed); if _ok do return true; continue }; _el := os.tick_since(_start); if _el >= _dur do return false; #if target.OS == .Linux { _rem := i64(_dur - _el); _ts := linux.Time_Specification{seconds = _rem / 1_000_000_000, nanoseconds = _rem % 1_000_000_000}; _ = intrinsics.syscall(linux.SYS_FUTEX, uintptr(&_s.count), uintptr(u32(linux.FUTEX_WAIT)), 0, uintptr(&_ts), 0, 0) } else { _ = sync.futex_wait_with_timeout((^sync.Futex)(rawptr(&_s.count)), 0, _dur - _el) } } } })(&w.sema, 10 * time.Second)
+	deadline := time.monotonic_now()
+	for w.count.load(.Acquire) <= before {
+		if time.monotonic_since(deadline) > 10 * time.Second { return false }
+		_ = (proc(_s: ^sync.Sema, _dur: time.Duration) -> bool { if _s == nil do return false; _start := time.monotonic_now(); for { _cur := _s.count.load(.Acquire); if _cur > 0 { _, _ok := _s.count.compare_exchange(_cur, _cur - 1, .Acquire, .Relaxed); if _ok do return true; continue }; _el := time.monotonic_since(_start); if _el >= _dur do return false; _ = sync.futex_wait_with_timeout((^sync.Futex)(rawptr(&_s.count)), 0, _dur - _el) } })(&w.sema, 10 * time.Second)
 	}
 	return true
 }
@@ -39,15 +39,15 @@ woke_after :: proc(w: ^Wakes, before: int) -> bool {
 // then what changes in it, then its removal and its making again; the Desktop that appears too.
 @(test)
 watch_follows_places_that_come_and_go :: proc(t: ^testing.T) {
-	root := fmt.printf_alloc(context.allocator, "%s/tk_watch_%d", fmt.value(os.get_env(context.temp_allocator, "TMPDIR") != "" ? os.get_env(context.temp_allocator, "TMPDIR") : "/tmp"), fmt.value(time.now()._nsec))
-	defer memory.allocator_free_string(context.allocator, root)
-	testing.expect(t, os.make_directory_all_err(root) == .None)
-	defer os.remove_tree(root)
+	root := fmt.to_string("{}/tk_watch_{}", os.get_env("TMPDIR", context.temp_allocator) != "" ? os.get_env("TMPDIR", context.temp_allocator) : "/tmp", i64(time.instant_to_unix_nanoseconds(time.instant_now())))
+	defer memory.free(root, context.allocator)
+	testing.expect(t, os.make_directory_all(root) == .None)
+	defer os.remove_all(root)
 	o := Integration_Options{
 		identity = test_identity(),
-		applications_dir = fmt.printf_alloc(context.temp_allocator, "%s/share/applications", fmt.value(root)), icons_dir = fmt.printf_alloc(context.temp_allocator, "%s/share/icons/hicolor", fmt.value(root)),
-		bin_dir = fmt.printf_alloc(context.temp_allocator, "%s/bin", fmt.value(root)), autostart_dir = fmt.printf_alloc(context.temp_allocator, "%s/config/autostart", fmt.value(root)), config_dir = fmt.printf_alloc(context.temp_allocator, "%s/config", fmt.value(root)),
-		desktop_dir = fmt.printf_alloc(context.temp_allocator, "%s/Desktop", fmt.value(root)), install_dir = fmt.printf_alloc(context.temp_allocator, "%s/programs/sample", fmt.value(root)),
+		applications_dir = fmt.temp("{}/share/applications", root), icons_dir = fmt.temp("{}/share/icons/hicolor", root),
+		bin_dir = fmt.temp("{}/bin", root), autostart_dir = fmt.temp("{}/config/autostart", root), config_dir = fmt.temp("{}/config", root),
+		desktop_dir = fmt.temp("{}/Desktop", root), install_dir = fmt.temp("{}/programs/sample", root),
 	}
 	wakes: Wakes
 	w := watch_start(&o, count_wake, &wakes)
@@ -56,26 +56,26 @@ watch_follows_places_that_come_and_go :: proc(t: ^testing.T) {
 	defer watch_stop(w)
 
 	// the install folder is made, two levels down from what exists
-	n := sync.atomic_load(&wakes.count)
-	testing.expect(t, os.make_directory_all_err(o.install_dir) == .None)
+	n := wakes.count.load(.Acquire)
+	testing.expect(t, os.make_directory_all(o.install_dir) == .None)
 	testing.expect(t, woke_after(&wakes, n), "the install folder that came")
 	// a file in it
-	n = sync.atomic_load(&wakes.count)
-	testing.expect(t, os.write_entire_file(fmt.printf_alloc(context.temp_allocator, "%s/sample_install.txt", fmt.value(o.install_dir)), transmute([]byte)string("x")))
+	n = wakes.count.load(.Acquire)
+	testing.expect(t, os.write_entire_file(fmt.temp("{}/sample_install.txt", o.install_dir), transmute([]byte)string("x")) == .None)
 	testing.expect(t, woke_after(&wakes, n), "a file written in the install folder")
 	// removed, then made again: followed again through the ancestor
-	n = sync.atomic_load(&wakes.count)
-	testing.expect(t, os.remove_tree(o.install_dir))
+	n = wakes.count.load(.Acquire)
+	testing.expect(t, os.remove_all(o.install_dir) == .None)
 	testing.expect(t, woke_after(&wakes, n), "the install folder removed")
-	n = sync.atomic_load(&wakes.count)
-	testing.expect(t, os.make_directory_all_err(o.install_dir) == .None)
+	n = wakes.count.load(.Acquire)
+	testing.expect(t, os.make_directory_all(o.install_dir) == .None)
 	testing.expect(t, woke_after(&wakes, n), "the install folder made again")
-	n = sync.atomic_load(&wakes.count)
-	testing.expect(t, os.write_entire_file(fmt.printf_alloc(context.temp_allocator, "%s/sample", fmt.value(o.install_dir)), transmute([]byte)string("x")))
+	n = wakes.count.load(.Acquire)
+	testing.expect(t, os.write_entire_file(fmt.temp("{}/sample", o.install_dir), transmute([]byte)string("x")) == .None)
 	testing.expect(t, woke_after(&wakes, n), "a file in the install folder made again")
 	// the Desktop
-	n = sync.atomic_load(&wakes.count)
-	testing.expect(t, os.make_directory_all_err(o.desktop_dir) == .None)
+	n = wakes.count.load(.Acquire)
+	testing.expect(t, os.make_directory_all(o.desktop_dir) == .None)
 	testing.expect(t, woke_after(&wakes, n), "the Desktop that came")
 }
 

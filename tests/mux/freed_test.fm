@@ -24,28 +24,31 @@ Quarantine :: struct {
 }
 
 @(private = "file")
-quarantine_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, loc := #caller_location) -> ([]u8, mem.Allocator_Error) {
+quarantine_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int) -> ([]u8, mem.Allocator_Error) {
 	q := (^Quarantine)(data)
 	// (the map and the list are never the muxer's: they live in the backing allocator)
 	release :: proc(q: ^Quarantine, p: rawptr) {
 		if p == nil { return }
-		n, ok := collections.map_alloc_get(&q.live, p)
+		n, ok := collections.get(&q.live, p)
 		if !ok { q.strays += 1; return }
-		collections.map_alloc_delete_key(&q.live, p)
+		collections.remove(&q.live, p)
 		block := ([^]u8)(p)[:n]
-		mem.set(p, FREED, n)
-		collections.array_alloc_append(&q.freed, block)
+		mem.bytes_fill(block, FREED)
+		collections.append(&q.freed, block)
 	}
 	switch mode {
 	case .Allocate, .Allocate_Non_Zeroed:
-		block, err := mem.allocator_allocate_bytes_err(q.backing, size, alignment)
-		if err == nil { collections.map_alloc_set(&q.live, raw_data(block), size) }
+		block, err := mem.allocate_bytes(size, alignment, q.backing)
+		if err == .None { collections.set(&q.live, raw_data(block), size) }
 		return block, err
 	case .Resize, .Resize_Non_Zeroed:
-		block, err := mem.allocator_allocate_bytes_err(q.backing, size, alignment)
-		if err != nil { return nil, err }
-		collections.map_alloc_set(&q.live, raw_data(block), size)
-		if old != nil { mem.copy_mem(raw_data(block), old, min(size, old_size)) }
+		block, err := mem.allocate_bytes(size, alignment, q.backing)
+		if err != .None { return nil, err }
+		collections.set(&q.live, raw_data(block), size)
+		if old != nil {
+			n := min(size, old_size)
+			if n > 0 { mem.bytes_copy(block[:n], ([^]u8)(old)[:n]) }
+		}
 		release(q, old)
 		return block, .None
 	case .Free:
@@ -59,37 +62,37 @@ quarantine_proc :: proc(data: rawptr, mode: mem.Allocator_Mode, size, alignment:
 @(private = "file")
 quarantine_init :: proc(q: ^Quarantine) {
 	q.backing = context.allocator
-	q.live = collections.map_alloc_make(context.allocator, rawptr, int, 0)
-	q.freed = collections.array_alloc_make(context.allocator, []u8, 0)
+	q.live = collections.map_make(rawptr, int)
+	q.freed = collections.array_make([]u8)
 }
 
 // Every freed block as it was filled, nothing freed twice, nothing kept.
 @(private = "file")
 quarantine_end :: proc(t: ^testing.T, q: ^Quarantine, loc := #caller_location) {
-	for block in collections.array_alloc_slice(&q.freed) {
+	for block in collections.to_slice(&q.freed) {
 		for b, i in block {
 			if b == FREED { continue }
-			testing.expectf(t, false, "byte %d of a freed block of %d bytes was written", fmt.value(i), fmt.value(len(block)), loc = loc)
+			testing.expectf(t, false, "byte {} of a freed block of {} bytes was written", i, len(block), loc = loc)
 			break
 		}
-		mem.allocator_free_bytes(q.backing, block)
+		mem.free(block, q.backing)
 	}
 	testing.expect_value(t, q.strays, 0, loc = loc)
 	testing.expect_value(t, q.live.count, 0, loc = loc)
-	collections.array_alloc_destroy(&q.freed)
-	collections.map_alloc_destroy(&q.live)
+	collections.destroy(&q.freed)
+	collections.destroy(&q.live)
 }
 
 // A screen recorder's file: one H.264 track, a frame a thirtieth of a second, many fragments.
 @(test)
 mp4_fragments_leave_freed_samples_alone :: proc(t: ^testing.T) {
-	defer mem.allocator_free_all(context.temp_allocator)
+	defer mem.free_all(context.temp_allocator)
 	frames := frames_annex_b(300, 30, 30, make_sps(66, 4, 3))
 	q: Quarantine
 	quarantine_init(&q)
-	s := Stream{file = collections.array_alloc_make(context.allocator, u8, 0)}
-	defer collections.array_alloc_destroy(&s.file)
-	m, _ := mux.mp4_open_stream(stream_write, &s, {fast_start = .Fragmented, creation_time = CREATION}, {transmute(rawptr)(proc(_d: rawptr, _m: mem.Allocator_Mode, _sz, _al: int, _old: rawptr, _osz: int) -> ([]u8, bool) { _b, _e := quarantine_proc(_d, _m, _sz, _al, _old, _osz); return _b, _e == .None }), &q})
+	s := Stream{file = collections.array_make(u8)}
+	defer collections.destroy(&s.file)
+	m, _ := mux.mp4_open_stream(stream_write, &s, {fast_start = .Fragmented, creation_time = CREATION}, Allocator{transmute(rawptr)quarantine_proc, &q})
 	mux_frames(t, m, frames, 30)
 	quarantine_end(t, &q)
 }
@@ -98,13 +101,13 @@ mp4_fragments_leave_freed_samples_alone :: proc(t: ^testing.T) {
 // Frames longer than their track's time scale (a screen that changes rarely) and a recording given up, too.
 @(test)
 mp4_fragments_of_two_tracks_leave_freed_samples_alone :: proc(t: ^testing.T) {
-	defer mem.allocator_free_all(context.temp_allocator)
+	defer mem.free_all(context.temp_allocator)
 	for finished in ([2]bool{true, false}) {
 		frames := frames_annex_b(120, 15, 30, make_sps(66, 4, 3))
 		q: Quarantine
 		quarantine_init(&q)
-		s := Stream{file = collections.array_alloc_make(context.allocator, u8, 0)}
-		m, _ := mux.mp4_open_stream(stream_write, &s, {fast_start = .Fragmented, creation_time = CREATION}, {transmute(rawptr)(proc(_d: rawptr, _m: mem.Allocator_Mode, _sz, _al: int, _old: rawptr, _osz: int) -> ([]u8, bool) { _b, _e := quarantine_proc(_d, _m, _sz, _al, _old, _osz); return _b, _e == .None }), &q})
+		s := Stream{file = collections.array_make(u8)}
+		m, _ := mux.mp4_open_stream(stream_write, &s, {fast_start = .Fragmented, creation_time = CREATION}, Allocator{transmute(rawptr)quarantine_proc, &q})
 		video, _ := mux.add_video_track(m, {codec = .AVC, width = 64, height = 48, frame_rate = 30})
 		audio, _ := mux.add_audio_track(m, {codec = .Opus, sample_rate = 48000, channels = 2})
 		next_audio: f64
@@ -124,6 +127,6 @@ mp4_fragments_of_two_tracks_leave_freed_samples_alone :: proc(t: ^testing.T) {
 			mux.destroy(m)
 		}
 		quarantine_end(t, &q)
-		collections.array_alloc_destroy(&s.file)
+		collections.destroy(&s.file)
 	}
 }

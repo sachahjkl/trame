@@ -28,7 +28,7 @@ req :: #import "trame:file_request"
 BUS_CONFIG :: `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
   <type>session</type>
-  <listen>unix:path=%s</listen>
+  <listen>unix:path={}</listen>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -47,30 +47,30 @@ Bus :: struct {
 @(private = "file")
 bus_start :: proc(t: ^testing.T, name: string) -> (b: Bus, ok: bool) {
 	// (a folder per test: the tests of a package run side by side)
-	b.dir = fmt.printf_alloc(context.temp_allocator, "/tmp/gt-portal-test-%d-%s", fmt.value(posix.getpid()), fmt.value(name))
-	os.make_directory_err(b.dir)
-	socket := fmt.printf_alloc(context.temp_allocator, "%s/bus", fmt.value(b.dir))
+	b.dir = fmt.temp("/tmp/gt-portal-test-{}-{}", posix.getpid(), name)
+	os.make_directory(b.dir)
+	socket := fmt.temp("{}/bus", b.dir)
 	os.remove(socket)
-	config := fmt.printf_alloc(context.temp_allocator, "%s/bus.conf", fmt.value(b.dir))
-	if !os.write_entire_file(config, transmute([]u8)(fmt.printf_alloc(context.temp_allocator, BUS_CONFIG, fmt.value(socket)))) { return }
-	pidfile := fmt.printf_alloc(context.temp_allocator, "%s/pid", fmt.value(b.dir))
-	cmd := fmt.printf_alloc(context.temp_allocator, "dbus-daemon --config-file=%s --fork --print-pid > %s", fmt.value(config), fmt.value(pidfile))
-	if c_system(strings.clone_to_cstring(context.temp_allocator, cmd)) != 0 {
+	config := fmt.temp("{}/bus.conf", b.dir)
+	if os.write_entire_file(config, transmute([]u8)(fmt.temp(BUS_CONFIG, socket))) != .None { return }
+	pidfile := fmt.temp("{}/pid", b.dir)
+	cmd := fmt.temp("dbus-daemon --config-file={} --fork --print-pid > {}", config, pidfile)
+	if c_system((strings.clone_to_cstring(cmd, context.temp_allocator) or_else nil)) != 0 {
 		testing.fail_now(t, "dbus-daemon did not start (nix develop has it)")
 	}
-	text, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, pidfile)
+	text, err := os.read_entire_file(pidfile, context.temp_allocator)
 	if err != .None { return }
 	pid, parsed := strconv.parse_int(strings.trim_space(string(text)))
 	if !parsed { return }
 	b.pid = posix.pid_t(pid)
-	b.address = fmt.printf_alloc(context.temp_allocator, "unix:path=%s", fmt.value(socket))
+	b.address = fmt.temp("unix:path={}", socket)
 	return b, true
 }
 
 @(private = "file")
 bus_stop :: proc(b: Bus) {
 	if b.pid > 0 { posix.kill(b.pid, .SIGTERM) }
-	os.remove_tree(b.dir)
+	os.remove_all(b.dir)
 }
 
 @(private = "file")
@@ -81,9 +81,9 @@ Served :: struct {
 
 @(private = "file")
 serve :: proc(t: ^testing.T, b: Bus, child: []string) -> ^Served {
-	sv := memory.allocator_new(context.allocator, Served)
+	sv := (memory.new(Served) or_else nil)
 	why := req.portal_open(&sv.server, child, b.address)
-	if !testing.expect_value(t, why, "") { memory.allocator_free_ptr(context.allocator, sv); return nil }
+	if !testing.expect_value(t, why, "") { memory.free(sv); return nil }
 	sv.worker = thread.create_and_start_with_data(rawptr(sv), proc(d: rawptr) { req.portal_run(&(^Served)(d).server) })
 	return sv
 }
@@ -95,7 +95,7 @@ serve_end :: proc(sv: ^Served) {
 	thread.join(sv.worker)
 	thread.destroy(sv.worker)
 	req.portal_close(&sv.server)
-	memory.allocator_free_ptr(context.allocator, sv)
+	memory.free(sv)
 }
 
 HANDLE :: "/org/freedesktop/portal/desktop/request/1_7/gt"
@@ -111,7 +111,7 @@ open_body :: proc() -> []u8 {
 	l, c := dbus.arg_dict_begin(&w)
 	dbus.arg_dict_entry(&w, "multiple"); dbus.arg_variant_bool(&w, true)
 	dbus.arg_dict_end(&w, l, c)
-	return collections.array_alloc_slice(&w.buf)
+	return collections.to_slice(&w.buf)
 }
 
 // The reply's response and its URIs.
@@ -119,7 +119,7 @@ open_body :: proc() -> []u8 {
 reply_of :: proc(m: ^dbus.Message) -> (response: u32, uris: collections.Array(string)) {
 	r := dbus.msg_reader(m)
 	response = dbus.r_u32(&r)
-	uris = collections.array_alloc_make(context.temp_allocator, string, 0)
+	uris = collections.array_make(string, allocator = context.temp_allocator)
 	end := dbus.r_array_begin(&r, "{sv}")
 	for r.pos < end && !r.err {
 		dbus.r_align_entry(&r)
@@ -127,7 +127,7 @@ reply_of :: proc(m: ^dbus.Message) -> (response: u32, uris: collections.Array(st
 		sig := dbus.r_variant_sig(&r)
 		if key != "uris" { dbus.r_skip(&r, sig); continue }
 		uend := dbus.r_array_begin(&r, "s")
-		for r.pos < uend && !r.err { collections.array_alloc_append(&uris, strings.clone_or_empty(context.temp_allocator, dbus.r_string(&r))) }
+		for r.pos < uend && !r.err { collections.append(&uris, (strings.clone(dbus.r_string(&r), context.temp_allocator) or_else "")) }
 	}
 	return
 }
@@ -182,11 +182,11 @@ close_ends_the_pickers_process :: proc(t: ^testing.T) {
 	testing.expect(t, sent)
 	// (the call reaches the server, then its Request object exists: Close is answered by it)
 	closed := false
-	for start := os.tick_now(); !closed && os.tick_since(start) < WAIT; {
+	for start := time.monotonic_now(); !closed && time.monotonic_since(start) < WAIT; {
 		_, closed = dbus.call(c, req.PORTAL_BUS_NAME, HANDLE, req.PORTAL_REQUEST_INTERFACE, "Close", "", nil, CALL_MS)
 	}
 	testing.expect(t, closed, "Close was answered")
-	for start := os.tick_now(); !heard.done && os.tick_since(start) < WAIT; {
+	for start := time.monotonic_now(); !heard.done && time.monotonic_since(start) < WAIT; {
 		fds := [1]linux.Poll_Fd{{fd = i32(dbus.conn_fd(c)), events = {.IN}}}
 		_, _ = linux.poll(fds[:], 100)
 		dbus.dispatch(c)

@@ -99,7 +99,7 @@ Thumb_Cache :: struct {
 }
 
 // The key of a file's thumbnail: its path, size and date (a file changed gets another), in temporary memory.
-thumb_key :: proc(path: string, size, modified: i64) -> string { return fmt.printf_alloc(context.temp_allocator, "%s|%d|%d", fmt.value(path), fmt.value(size), fmt.value(modified)) }
+thumb_key :: proc(path: string, size, modified: i64) -> string { return fmt.temp("{}|{}|{}", path, size, modified) }
 
 thumb_cache_init :: proc(c: ^Thumb_Cache, o: Thumb_Options = Thumb_Options{}) {
 	a := os.heap_allocator()
@@ -108,18 +108,18 @@ thumb_cache_init :: proc(c: ^Thumb_Cache, o: Thumb_Options = Thumb_Options{}) {
 	if c.o.most_count <= 0 { c.o.most_count = THUMB_COUNT_DEFAULT }
 	if c.o.most_bytes <= 0 { c.o.most_bytes = THUMB_BYTES_DEFAULT }
 	if c.o.asks <= 0 { c.o.asks = THUMB_ASKS_DEFAULT }
-	c.entries = collections.map_alloc_make(a, string, ^Thumb, 0)
-	c.by_ticket = collections.map_alloc_make(a, u64, ^Thumb, 0)
-	c.waiting = collections.array_alloc_make(a, ^Thumb, 0)
+	c.entries = collections.map_make(string, ^Thumb, 0, a)
+	c.by_ticket = collections.map_make(u64, ^Thumb, 0, a)
+	c.waiting = collections.array_make(^Thumb, 0, a)
 }
 
 // Every entry and texture freed. Asks still out answer nothing (their tickets are no longer known): call it when no
 // draw reads the entries any more (ui.destroy).
 thumb_cache_destroy :: proc(c: ^Thumb_Cache) {
 	for _me0 in c.entries.entries { if _me0.state != .Occupied do continue; t := _me0.value; thumb_free(t) }
-	collections.map_alloc_destroy(&c.entries)
-	collections.map_alloc_destroy(&c.by_ticket)
-	collections.array_alloc_destroy(&c.waiting)
+	collections.destroy(&c.entries)
+	collections.destroy(&c.by_ticket)
+	collections.destroy(&c.waiting)
 	c^ = {}
 }
 
@@ -141,30 +141,30 @@ thumb_cache_get :: proc(c: ^Thumb_Cache, key, path: string, px: f32 = 0) -> ^Thu
 	side := px > 0 ? thumb_side_step(px) : c.o.side
 	// (a waiting entry asked again keeps its place in the stack: moving it would be a search per card per build; the
 	// stale ones above it are dropped when their turn comes)
-	if t, ok := collections.map_alloc_get(&c.entries, key); ok {
+	if t, ok := collections.get(&c.entries, key); ok {
 		t.used = c.frame
 		if t.state == .Ready && !t.better && side > t.side {
 			t.want, t.better = side, true
-			collections.array_alloc_append(&c.waiting, t)
+			collections.append(&c.waiting, t)
 		} else if t.state == .Waiting && side > t.side {
 			t.side = side   // (not sent yet: it goes at the larger side)
 		}
 		return t
 	}
 	a := os.heap_allocator()
-	t := memory.allocator_new(a, Thumb)
-	t^ = {state = .Waiting, key = strings.clone_or_empty(a, key), path = strings.clone_or_empty(a, path), used = c.frame, side = side, cache = c}
-	collections.map_alloc_set(&c.entries, t.key, t)
-	collections.array_alloc_append(&c.waiting, t)
+	t := (memory.new(Thumb, a) or_else nil)
+	t^ = {state = .Waiting, key = (strings.clone(key, a) or_else ""), path = (strings.clone(path, a) or_else ""), used = c.frame, side = side, cache = c}
+	collections.set(&c.entries, t.key, t)
+	collections.append(&c.waiting, t)
 	return t
 }
 
 // The pixels of the ask `ticket`: `rgba` (straight RGBA8, row by row, w * h * 4 bytes) is copied. An unknown ticket (an
 // entry dropped since) is ignored.
 thumb_cache_answer :: proc(c: ^Thumb_Cache, ticket: u64, rgba: []u8, w, h: int) {
-	t, ok := collections.map_alloc_get(&c.by_ticket, ticket)
+	t, ok := collections.get(&c.by_ticket, ticket)
 	if !ok { return }
-	collections.map_alloc_delete_key(&c.by_ticket, ticket)
+	collections.remove(&c.by_ticket, ticket)
 	if w <= 0 || h <= 0 || len(rgba) < w * h * THUMB_PIXEL_BYTES {
 		if t.better { thumb_better_end(t); return }   // (the smaller pixels stay)
 		t.state = .Failed
@@ -176,11 +176,11 @@ thumb_cache_answer :: proc(c: ^Thumb_Cache, ticket: u64, rgba: []u8, w, h: int) 
 		c.held -= thumb_bytes(t)
 		if t.texture != 0 && t.renderer != nil { render.destroy_texture(t.renderer, t.texture) }
 		t.texture, t.renderer, t.refused = 0, nil, false
-		memory.allocator_free_slice(a, t.pixels)
+		memory.free(t.pixels, a)
 		t.side = t.want
 		thumb_better_end(t)
 	}
-	t.pixels = memory.allocator_make_slice(a, u8, int(w * h * THUMB_PIXEL_BYTES))
+	t.pixels = (memory.make_slice(u8, int(w * h * THUMB_PIXEL_BYTES), a) or_else nil)
 	copy(t.pixels, rgba)
 	t.size, t.state = {w, h}, .Ready
 	c.held += len(t.pixels)
@@ -190,9 +190,9 @@ thumb_cache_answer :: proc(c: ^Thumb_Cache, ticket: u64, rgba: []u8, w, h: int) 
 
 // The ask `ticket` has no thumbnail: its card keeps its icon (and does not ask again until the entry is dropped).
 thumb_cache_failed :: proc(c: ^Thumb_Cache, ticket: u64) {
-	t, ok := collections.map_alloc_get(&c.by_ticket, ticket)
+	t, ok := collections.get(&c.by_ticket, ticket)
 	if !ok { return }
-	collections.map_alloc_delete_key(&c.by_ticket, ticket)
+	collections.remove(&c.by_ticket, ticket)
 	if t.better {
 		// (no larger one: the smaller one stays, and it is not asked again at that side)
 		t.side = t.want
@@ -213,30 +213,30 @@ thumb_cache_frame :: proc(c: ^Thumb_Cache, ask: Thumb_Ask, user: rawptr) {
 	if !c.made { thumb_cache_init(c) }
 	thumb_cache_cleared(c)
 	for c.waiting.count > 0 && c.by_ticket.count < c.o.asks {
-		t := collections.array_alloc_pop_or_zero(&c.waiting)
+		t := (collections.pop(&c.waiting) or_else {})
 		if t.better {
 			// (a larger side for a Ready entry: it stays Ready, its ticket maps it while the ask is out)
 			if t.used + THUMB_STALE_FRAMES < c.frame { thumb_better_end(t); continue }
 			c.serial += 1
 			t.ticket = c.serial
-			collections.map_alloc_set(&c.by_ticket, t.ticket, t)
+			collections.set(&c.by_ticket, t.ticket, t)
 			c.sent += 1
-			ask(user, strings.clone_or_empty(context.temp_allocator, t.path), t.want, t.ticket)
+			ask(user, (strings.clone(t.path, context.temp_allocator) or_else ""), t.want, t.ticket)
 			continue
 		}
 		if t.used + THUMB_STALE_FRAMES < c.frame {
 			// (scrolled past: its card asks again if it comes back)
-			collections.map_alloc_delete_key(&c.entries, t.key)
+			collections.remove(&c.entries, t.key)
 			thumb_free(t)
 			c.skipped += 1
 			continue
 		}
 		c.serial += 1
 		t.ticket, t.state = c.serial, .Asked
-		collections.map_alloc_set(&c.by_ticket, t.ticket, t)
+		collections.set(&c.by_ticket, t.ticket, t)
 		c.sent += 1
 		// (the path copied: an answer at once may not find the entry as it was)
-		ask(user, strings.clone_or_empty(context.temp_allocator, t.path), t.side, t.ticket)
+		ask(user, (strings.clone(t.path, context.temp_allocator) or_else ""), t.side, t.ticket)
 	}
 	if c.entries.count > c.o.most_count || c.held > c.o.most_bytes { thumb_cache_trim(c) }
 	c.frame += 1
@@ -264,15 +264,15 @@ thumb_cache_clear_for :: proc(c: ^Thumb_Cache, s: ^State) {
 thumb_cache_cleared :: proc(c: ^Thumb_Cache) {
 	if !c.clear_due || (c.clear_waits && c.frame <= c.clear_frame) { return }
 	c.clear_due = false
-	gone := collections.array_alloc_make(context.temp_allocator, ^Thumb, 0)
-	for _me0 in c.entries.entries { if _me0.state != .Occupied do continue; t := _me0.value; if t.state == .Ready || t.state == .Failed { collections.array_alloc_append(&gone, t) } }
-	for t in collections.array_alloc_slice(&gone) {
+	gone := collections.array_make(^Thumb, 0, context.temp_allocator)
+	for _me0 in c.entries.entries { if _me0.state != .Occupied do continue; t := _me0.value; if t.state == .Ready || t.state == .Failed { collections.append(&gone, t) } }
+	for t in collections.to_slice(&gone) {
 		if t.better {
 			// (its larger ask, waiting or out, goes with it: its answer finds no ticket)
-			if t.ticket != 0 { collections.map_alloc_delete_key(&c.by_ticket, t.ticket) }
-			for w, i in collections.array_alloc_slice(&c.waiting) { if w == t { collections.array_alloc_ordered_remove(&c.waiting, i); break } }
+			if t.ticket != 0 { collections.remove(&c.by_ticket, t.ticket) }
+			for w, i in collections.to_slice(&c.waiting) { if w == t { collections.ordered_remove(&c.waiting, i); break } }
 		}
-		collections.map_alloc_delete_key(&c.entries, t.key)
+		collections.remove(&c.entries, t.key)
 		c.held -= thumb_bytes(t)
 		thumb_free(t)
 	}
@@ -282,16 +282,16 @@ thumb_cache_cleared :: proc(c: ^Thumb_Cache) {
 // THUMB_KEEP_FRAMES builds, never one waiting or asked.
 @(private = "file")
 thumb_cache_trim :: proc(c: ^Thumb_Cache) {
-	old := collections.array_alloc_make(context.temp_allocator, ^Thumb, 0)
+	old := collections.array_make(^Thumb, 0, context.temp_allocator)
 	for _me0 in c.entries.entries { if _me0.state != .Occupied do continue; t := _me0.value;
 		if t.state == .Waiting || t.state == .Asked || t.better || t.used + THUMB_KEEP_FRAMES > c.frame { continue }
-		collections.array_alloc_append(&old, t)
+		collections.append(&old, t)
 	}
-	slice.sort_by(collections.array_alloc_slice(&old), proc(x, y: ^Thumb) -> bool { return x.used < y.used })
+	slice.sort_by(collections.to_slice(&old), proc(x, y: ^Thumb) -> bool { return x.used < y.used })
 	count_to, bytes_to := c.o.most_count * 3 / 4, c.o.most_bytes * 3 / 4
-	for t in collections.array_alloc_slice(&old) {
+	for t in collections.to_slice(&old) {
 		if c.entries.count <= count_to && c.held <= bytes_to { break }
-		collections.map_alloc_delete_key(&c.entries, t.key)
+		collections.remove(&c.entries, t.key)
 		c.held -= thumb_bytes(t)
 		thumb_free(t)
 	}
@@ -305,10 +305,10 @@ thumb_bytes :: proc(t: ^Thumb) -> int { return t.state == .Ready ? t.size.x * t.
 thumb_free :: proc(t: ^Thumb) {
 	a := os.heap_allocator()
 	if t.texture != 0 && t.renderer != nil { render.destroy_texture(t.renderer, t.texture) }
-	memory.allocator_free_string(a, t.key)
-	memory.allocator_free_string(a, t.path)
-	memory.allocator_free_slice(a, t.pixels)
-	memory.allocator_free_ptr(a, t)
+	memory.free(t.key, a)
+	memory.free(t.path, a)
+	memory.free(t.pixels, a)
+	memory.free(t, a)
 }
 
 @(private = "file")
@@ -346,7 +346,7 @@ thumb_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 		if t.texture == 0 { t.refused = true; return }
 		t.renderer, t.generation = dc.renderer, dc.renderer.device_generation
 		render.update_texture_rgba(dc.renderer, t.texture, 0, 0, w, h, t.pixels)
-		memory.allocator_free_slice(os.heap_allocator(), t.pixels)
+		memory.free(t.pixels, os.heap_allocator())
 		t.pixels = nil
 	}
 	if t.texture == 0 { return }

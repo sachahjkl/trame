@@ -342,19 +342,19 @@ Result :: struct {
 Pool :: struct {
 	steps:   []^Step,
 	results: []Result,
-	next:    int,
+	next:    Atomic(int),
 	o:       ^Run_Options,
 	print:   sync.Mutex,
 }
 
 main :: proc() {
 	code := 0
-	if on_own_desktop(&code) { os.exit_process(code) }
+	if on_own_desktop(&code) { os.exit(code) }
 	o := Run_Options{limit = RUN_LIMIT_SECONDS}
 	for a in toolbox.args_joined(os.args[1:]) {
 		switch {
 		case a == "-list": o.list = true
-		case strings.has_prefix(a, "-define:"): collections.array_alloc_append(&o.defines, a[len("-define:"):])
+		case strings.has_prefix(a, "-define:"): collections.append(&o.defines, a[len("-define:"):])
 		case strings.has_prefix(a, "-jobs:"): o.jobs, _ = strconv.parse_int(a[len("-jobs:"):])
 		case strings.has_prefix(a, "-check:"): o.check = a[len("-check:"):]
 		case strings.has_prefix(a, "-timeout:"): o.limit, _ = strconv.parse_int(a[len("-timeout:"):])
@@ -364,68 +364,70 @@ main :: proc() {
 			idx, ok1 := strconv.parse_int(slash > 0 ? spec[:slash] : "")
 			tot, ok2 := strconv.parse_int(slash > 0 ? spec[slash + 1:] : "")
 			if !ok1 || !ok2 || tot < 1 || idx < 1 || idx > tot {
-				_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "bad -shard:%s (expected I/N with 1 <= I <= N)\n", fmt.value(spec)))
-				os.exit_process(2)
+				fmt.eprintln("bad -shard:{} (expected I/N with 1 <= I <= N)", spec)
+				os.exit(2)
 			}
 			o.shard_index, o.shard_total = idx, tot
 		case strings.has_prefix(a, "-"):
-			_ = os.write_standard_error(fmt.printf_alloc(context.allocator, "unknown flag %s\n", fmt.value(a)))
-			os.exit_process(2)
-		case: collections.array_alloc_append(&o.only, a)
+			fmt.eprintln("unknown flag {}", a)
+			os.exit(2)
+		case: collections.append(&o.only, a)
 		}
 	}
 	chosen := choose(&o)
 	if o.list {
-		for s in chosen { _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%-28s %v\n", fmt.value(s.name), fmt.value((proc "contextless" (_v: Kind) -> string { #partial switch _v { case .Test: return "Test"; case .Build: return "Build"; case .Check: return "Check"; }; return "" })(s.kind)))) }
+		for s in chosen { fmt.println("{:<28} {}", s.name, (proc "contextless" (_v: Kind) -> string { #partial switch _v { case .Test: return "Test"; case .Build: return "Build"; case .Check: return "Check"; }; return "" })(s.kind)) }
 		return
 	}
-	if len(chosen) == 0 { _ = os.write_standard_error("nothing to run\n"); os.exit_process(2) }
-	_ = os.make_directory_all_err(BUILD_DIR)
-	_ = os.make_directory_all_err(LOG_DIR)
+	if len(chosen) == 0 { _ = os.write_standard_error("nothing to run\n"); os.exit(2) }
+	_ = os.make_directory_all(BUILD_DIR)
+	_ = os.make_directory_all(LOG_DIR)
 	if o.check == "" && !on_vulkan(&o) {
-		here, _ := os.get_working_directory(context.temp_allocator)
-		if !d3d12_runtime_prepare(here) { os.exit_process(2) }
+		here, _ := os.working_directory(context.temp_allocator)
+		if !d3d12_runtime_prepare(here) { os.exit(2) }
 	}
-	parallel_steps := collections.array_alloc_make(context.allocator, ^Step, len(chosen))
-	solo_steps := collections.array_alloc_make(context.allocator, ^Step, 0)
+	parallel_steps := collections.array_make(^Step, len(chosen), context.allocator)
+	solo_steps := collections.array_make(^Step, 0, context.allocator)
 	for s in chosen {
 		if s.solo && o.check == "" {
-			collections.array_alloc_append(&solo_steps, s)
+			collections.append(&solo_steps, s)
 		} else {
-			collections.array_alloc_append(&parallel_steps, s)
+			collections.append(&parallel_steps, s)
 		}
 	}
-	began := os.tick_now()
-	all_results := collections.array_alloc_make(context.allocator, Result, len(chosen))
+	began := time.monotonic_now()
+	all_results := collections.array_make(Result, len(chosen), context.allocator)
 	// Run solo steps (e.g. Windows UIA focus tests) FIRST on the pristine hidden desktop before any other test opens a window.
 	if solo_steps.count > 0 {
-		solo_pool := Pool{steps = collections.array_alloc_slice(&solo_steps), results = memory.allocator_make_slice(context.allocator, Result, solo_steps.count), o = &o}
+		solo_res, _ := memory.make_slice(Result, solo_steps.count, context.allocator)
+		solo_pool := Pool{steps = collections.to_slice(&solo_steps), results = solo_res, o = &o}
 		worker(&solo_pool)
-		for r in solo_pool.results { collections.array_alloc_append(&all_results, r) }
+		for r in solo_pool.results { collections.append(&all_results, r) }
 	}
 	if parallel_steps.count > 0 {
-		pool := Pool{steps = collections.array_alloc_slice(&parallel_steps), results = memory.allocator_make_slice(context.allocator, Result, parallel_steps.count), o = &o}
-		jobs := o.jobs > 0 ? o.jobs : clamp(os.get_processor_core_count() * 3 / 4, 1, MAX_JOBS)
-		workers := memory.allocator_make_slice(context.allocator, ^thread.Thread, min(jobs, parallel_steps.count))
+		par_res, _ := memory.make_slice(Result, parallel_steps.count, context.allocator)
+		pool := Pool{steps = collections.to_slice(&parallel_steps), results = par_res, o = &o}
+		jobs := o.jobs > 0 ? o.jobs : clamp(os.processor_count() * 3 / 4, 1, MAX_JOBS)
+		workers, _ := memory.make_slice(^thread.Thread, min(jobs, parallel_steps.count), context.allocator)
 		for &w in workers { w = thread.create_and_start_with_poly_data(&pool, worker) }
 		for w in workers { thread.join(w) }
-		for r in pool.results { collections.array_alloc_append(&all_results, r) }
+		for r in pool.results { collections.append(&all_results, r) }
 	}
 	failed, skipped := 0, 0
-	slice.sort_by(collections.array_alloc_slice(&all_results), proc(a, b: Result) -> bool { return a.seconds > b.seconds })
+	slice.sort_by(collections.to_slice(&all_results), proc(a, b: Result) -> bool { return a.seconds > b.seconds })
 	_ = os.write_standard_output("\nthe slowest:\n")
-	for r, i in collections.array_alloc_slice(&all_results) { if i < 8 && r.skipped == "" { _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "  %6s s  %s\n", fmt.value(fmt.printf_alloc(context.temp_allocator, "%.1f", fmt.value(r.seconds))), fmt.value(r.step.name))) } }
-	for r in collections.array_alloc_slice(&all_results) {
+	for r, i in collections.to_slice(&all_results) { if i < 8 && r.skipped == "" { fmt.println("  {:>6} s  {}", fmt.temp("{:.1f}", r.seconds), r.step.name) } }
+	for r in collections.to_slice(&all_results) {
 		if r.skipped != "" { skipped += 1; continue }
-		if !r.ok { failed += 1; _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "FAIL %s: %s\n", fmt.value(r.step.name), fmt.value(r.why))) }
+		if !r.ok { failed += 1; fmt.println("FAIL {}: {}", r.step.name, r.why) }
 	}
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%d steps, %d failed, %d skipped, in %.0f s\n", fmt.value(all_results.count), fmt.value(failed), fmt.value(skipped), fmt.value(time.duration_seconds(os.tick_since(began)))))
-	os.exit_process(failed > 0 ? 1 : 0)
+	fmt.println("{} steps, {} failed, {} skipped, in {:.0f} s", all_results.count, failed, skipped, time.duration_seconds(time.monotonic_since(began)))
+	os.exit(failed > 0 ? 1 : 0)
 }
 
 // Whether the tests draw with Vulkan: Linux's always, Windows' when a define asks for it.
 on_vulkan :: proc(o: ^Run_Options) -> bool {
-	return THIS_OS == .Linux || slice.contains(collections.array_alloc_slice(&o.defines), "TOOLKIT_RENDER=vulkan")
+	return THIS_OS == .Linux || slice.contains(collections.to_slice(&o.defines), "TOOLKIT_RENDER=vulkan")
 }
 
 // Relative weight of a step for LPT scheduling and balanced sharding.
@@ -441,12 +443,12 @@ file_matches_os :: proc(name, text: string, target_os: Os) -> bool {
 		if strings.has_suffix(name, suffix) { return false }
 	}
 	rest := text
-	for raw in strings.split_lines_iterator(&rest) {
+	for raw in strings.lines_iterator(&rest) {
 		line := strings.trim_space(raw)
 		if line == "" { continue }
 		if !strings.has_prefix(line, "#+") { break }
 		if !strings.has_prefix(line, "#+build ") { continue }
-		tags := strings.fields_alloc(context.temp_allocator, line[len("#+build "):])
+		tags, _ := strings.fields(line[len("#+build "):], context.temp_allocator)
 		has_win, has_not_win, has_lin, has_not_lin, has_other := false, false, false, false, false
 		for tag in tags {
 			t := strings.trim_right(tag, ",")
@@ -482,35 +484,35 @@ is_test_attr_line :: proc(line: string) -> bool {
 
 // Discovers all `@(test)` procedure names (`pkg.proc_name`) in `dir` matching `target_os`, in deterministic sorted order.
 discover_tests :: proc(dir: string, target_os: Os) -> []string {
-	entries, err := os.read_directory_entries_err(context.temp_allocator, dir)
+	entries, err := os.read_directory(dir, context.temp_allocator)
 	if err != .None { return nil }
-	files := collections.array_alloc_make(context.temp_allocator, string, 0)
+	files := collections.array_make(string, 0, context.temp_allocator)
 	for e in entries {
 		if e.type != .Directory && strings.has_suffix(e.name, ".fm") {
-			collections.array_alloc_append(&files, strings.clone_or_empty(context.temp_allocator, e.name))
+			collections.append(&files, (strings.clone(e.name, context.temp_allocator) or_else ""))
 		}
 	}
-	slice.sort(collections.array_alloc_slice(&files))
-	out := collections.array_alloc_make(context.allocator, string, 0)
-	for name in collections.array_alloc_slice(&files) {
-		full := fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(dir), fmt.value(name))
-		data, rerr := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, full)
+	slice.sort(collections.to_slice(&files))
+	out := collections.array_make(string, 0, context.allocator)
+	for name in collections.to_slice(&files) {
+		full := fmt.temp("{}/{}", dir, name)
+		data, rerr := os.read_entire_file(full, context.temp_allocator)
 		if rerr != .None { continue }
 		text := string(data)
 		if !file_matches_os(name, text, target_os) { continue }
 		pkg := ""
 		rest := text
-		for raw in strings.split_lines_iterator(&rest) {
+		for raw in strings.lines_iterator(&rest) {
 			l := strings.trim_space(raw)
 			if strings.has_prefix(l, "#module ") {
-				fields := strings.fields_alloc(context.temp_allocator, l)
+				fields, _ := strings.fields(l, context.temp_allocator)
 				if len(fields) >= 2 { pkg = fields[1]; break }
 			}
 		}
 		if pkg == "" { continue }
 		saw_test := false
 		rest = text
-		for raw in strings.split_lines_iterator(&rest) {
+		for raw in strings.lines_iterator(&rest) {
 			l := strings.trim_space(raw)
 			if l == "" || strings.has_prefix(l, "//") { continue }
 			if is_test_attr_line(l) {
@@ -521,35 +523,35 @@ discover_tests :: proc(dir: string, target_os: Os) -> []string {
 			if strings.has_prefix(l, "@") { continue }
 			if sep := strings.index_string(l, "::"); sep > 0 {
 				ident := strings.trim_space(l[:sep])
-				if ident != "" { collections.array_alloc_append(&out, fmt.printf_alloc(context.allocator, "%s.%s", fmt.value(pkg), fmt.value(ident))) }
+				if ident != "" { collections.append(&out, fmt.to_string("{}.{}", pkg, ident)) }
 			}
 			saw_test = false
 		}
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 // Splits `s` into `s.splits` sub-steps via round-robin partitioning of discovered `@(test)` names.
 expand_split_step :: proc(s: ^Step, target_os: Os) -> []^Step {
 	tests := discover_tests(s.path, target_os)
 	if len(tests) < 2 {
-		one := memory.allocator_make_slice(context.allocator, ^Step, 1)
+		one, _ := memory.make_slice(^Step, 1, context.allocator)
 		one[0] = s
 		return one
 	}
 	n := min(s.splits, len(tests))
-	buckets := memory.allocator_make_slice(context.temp_allocator, collections.Array(string), int(n))
-	for t, i in tests { collections.array_alloc_append(&buckets[i % n], t) }
-	out := memory.allocator_make_slice(context.allocator, ^Step, int(n))
+	buckets, _ := memory.make_slice(collections.Array(string), int(n), context.temp_allocator)
+	for t, i in tests { collections.append(&buckets[i % n], t) }
+	out, _ := memory.make_slice(^Step, int(n), context.allocator)
 	for b in 0 ..< n {
-		sub := memory.allocator_new(context.allocator, Step)
+		sub, _ := memory.new(Step, context.allocator)
 		sub^ = s^
-		sub.name = fmt.printf_alloc(context.allocator, "%s_%d", fmt.value(s.name), fmt.value(b + 1))
+		sub.name = fmt.to_string("{}_{}", s.name, b + 1)
 		sub.splits = 0
-		defs := collections.array_alloc_make(context.allocator, string, len(s.defines) + 1)
-		for d in s.defines { collections.array_alloc_append(&defs, d) }
-		collections.array_alloc_append(&defs, fmt.printf_alloc(context.allocator, "ODIN_TEST_NAMES=%s", fmt.value((strings.join(context.temp_allocator, collections.array_alloc_slice(&buckets[b]), ",") or_else ""))))
-		sub.defines = collections.array_alloc_slice(&defs)
+		defs := collections.array_make(string, len(s.defines) + 1, context.allocator)
+		for d in s.defines { collections.append(&defs, d) }
+		collections.append(&defs, fmt.to_string("ODIN_TEST_NAMES={}", (strings.join(collections.to_slice(&buckets[b]), ",", context.temp_allocator) or_else "")))
+		sub.defines = collections.to_slice(&defs)
 		out[b] = sub
 	}
 	return out
@@ -557,16 +559,16 @@ expand_split_step :: proc(s: ^Step, target_os: Os) -> []^Step {
 
 // The steps asked for, on this system, expanded, weight-sorted (longest first), and optionally sharded.
 choose :: proc(o: ^Run_Options) -> []^Step {
-	out: collections.Array(^Step)
+	out := collections.array_make(^Step, 0, context.allocator)
 	for &s in STEPS {
-		if s.path == "" { s.path = fmt.printf_alloc(context.allocator, "tests/%s", fmt.value(s.name)) }
+		if s.path == "" { s.path = fmt.to_string("tests/{}", s.name) }
 		oses := s.oses == {} ? WINDOWS_ONLY : s.oses
 		if o.check != "" {
 			// (a check of another system: its tests and programs, compiled for it)
 			target_os := strings.has_prefix(o.check, "windows") ? Os.Windows : Os.Linux
 			if s.kind == .Check || target_os not_in oses { continue }
-			if o.only.count > 0 && !slice.contains(collections.array_alloc_slice(&o.only), s.name) { continue }
-			collections.array_alloc_append(&out, &s)
+			if o.only.count > 0 && !slice.contains(collections.to_slice(&o.only), s.name) { continue }
+			collections.append(&out, &s)
 			continue
 		}
 		if s.kind != .Test && THIS_OS == .Linux { continue }   // (what compiles for Linux is the Linux job's own check: trame ci)
@@ -574,54 +576,54 @@ choose :: proc(o: ^Run_Options) -> []^Step {
 		if on_vulkan(o) && s.not_vulkan && o.only.count == 0 { continue }
 		if s.cpu_stage && THIS_OS == .Windows && on_vulkan(o) { continue }   // (Windows' stage is Direct3D 12's)
 		// (Formula --test executes every @(test) procedure in a package without per-test name filtering, so do not expand splits)
-		if o.only.count > 0 && !slice.contains(collections.array_alloc_slice(&o.only), s.name) { continue }
-		collections.array_alloc_append(&out, &s)
+		if o.only.count > 0 && !slice.contains(collections.to_slice(&o.only), s.name) { continue }
+		collections.append(&out, &s)
 	}
 	// Longest Processing Time (LPT) first: eliminates straggler tails and enables greedy balanced sharding.
-	slice.sort_by(collections.array_alloc_slice(&out), proc(a, b: ^Step) -> bool {
+	slice.sort_by(collections.to_slice(&out), proc(a, b: ^Step) -> bool {
 		wa, wb := step_weight(a), step_weight(b)
 		if wa != wb { return wa > wb }
 		return a.name < b.name
 	})
-	if o.shard_total <= 1 { return collections.array_alloc_slice(&out) }
-	loads := memory.allocator_make_slice(context.temp_allocator, int, o.shard_total)
-	sharded: collections.Array(^Step)
-	for s in collections.array_alloc_slice(&out) {
+	if o.shard_total <= 1 { return collections.to_slice(&out) }
+	loads, _ := memory.make_slice(int, o.shard_total, context.temp_allocator)
+	sharded := collections.array_make(^Step, 0, context.allocator)
+	for s in collections.to_slice(&out) {
 		best := 0
 		for k in 1 ..< o.shard_total {
 			if loads[k] < loads[best] { best = k }
 		}
 		loads[best] += step_weight(s)
-		if best == o.shard_index - 1 { collections.array_alloc_append(&sharded, s) }
+		if best == o.shard_index - 1 { collections.append(&sharded, s) }
 	}
 	if !o.list {
-		_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "shard %d/%d: %d steps (weight %d)\n", fmt.value(o.shard_index), fmt.value(o.shard_total), fmt.value(sharded.count), fmt.value(loads[o.shard_index - 1])))
+		fmt.println("shard {}/{}: {} steps (weight {})", o.shard_index, o.shard_total, sharded.count, loads[o.shard_index - 1])
 	}
-	return collections.array_alloc_slice(&sharded)
+	return collections.to_slice(&sharded)
 }
 
 worker :: proc(p: ^Pool) {
 	for {
-		i := sync.atomic_add(&p.next, 1)
+		i := p.next.add(1, .Acq_Rel)
 		if i >= len(p.steps) { return }
 		s := p.steps[i]
 		r := run_step(s, p.o)
-		r.why = strings.clone_or_empty(context.allocator, r.why)   // (the rest is this thread's temporary memory)
+		r.why = (strings.clone(r.why, context.allocator) or_else "")   // (the rest is this thread's temporary memory)
 		p.results[i] = r
 		sync.mutex_lock(&p.print)
 		switch {
-		case r.skipped != "": _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "SKIP %-24s %s\n", fmt.value(s.name), fmt.value(r.skipped)))
-		case r.ok: _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "PASS %-24s %6s s\n", fmt.value(s.name), fmt.value(fmt.printf_alloc(context.temp_allocator, "%.1f", fmt.value(r.seconds)))))
+		case r.skipped != "": fmt.println("SKIP {:<24} {}", s.name, r.skipped)
+		case r.ok: fmt.println("PASS {:<24} {:>6} s", s.name, fmt.temp("{:.1f}", r.seconds))
 		case:
-			_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "FAIL %-24s %6s s  %s\n", fmt.value(s.name), fmt.value(fmt.printf_alloc(context.temp_allocator, "%.1f", fmt.value(r.seconds))), fmt.value(r.why)))
+			fmt.println("FAIL {:<24} {:>6} s  {}", s.name, fmt.temp("{:.1f}", r.seconds), r.why)
 			print_tail(log_path(s))
 		}
 		sync.mutex_unlock(&p.print)
-		memory.allocator_free_all(context.temp_allocator)
+		memory.free_all(context.temp_allocator)
 	}
 }
 
-log_path :: proc(s: ^Step) -> string { return fmt.printf_alloc(context.temp_allocator, "%s/%s.log", fmt.value(LOG_DIR), fmt.value(s.name)) }
+log_path :: proc(s: ^Step) -> string { return fmt.temp("{}/{}.log", LOG_DIR, s.name) }
 
 missing_need :: proc(n: Need) -> string {
 	file: string
@@ -631,11 +633,11 @@ missing_need :: proc(n: Need) -> string {
 	case .Emoji: file = "build/emoji/NotoColorEmoji-COLRv1.ttf"
 	case .Vt: file = target.OS == .Windows ? "build/native/ghostty-vt-static.lib" : "build/native/libghostty-vt.a"
 	}
-	return os.path_exists(file) ? "" : fmt.printf_alloc(context.temp_allocator, "%s is not there: build it first", fmt.value(file))
+	return os.exists(file) ? "" : fmt.temp("{} is not there: build it first", file)
 }
 
 run_step :: proc(s: ^Step, o: ^Run_Options) -> Result {
-	began := os.tick_now()
+	began := time.monotonic_now()
 	r := Result{step = s}
 	need := s.need
 	if s.text && target.OS == .Linux && need == .None { need = .Native_Lib }
@@ -648,30 +650,30 @@ run_step :: proc(s: ^Step, o: ^Run_Options) -> Result {
 	} else {
 		carry_out(s, o, &r)
 	}
-	r.seconds = time.duration_seconds(os.tick_since(began))
+	r.seconds = time.duration_seconds(time.monotonic_since(began))
 	return r
 }
 
 carry_out :: proc(s: ^Step, o: ^Run_Options, r: ^Result) {
-	log_file, err := os.open(log_path(s), os.File_Flags{.Write} + os.File_Flags{.Create} + os.File_Flags{.Trunc} + os.File_Flags{.Inheritable})
+	log_file, err := os.open(log_path(s), os.File_Flags{.Write, .Create, .Trunc, .Inheritable})
 	if err != .None { r.why = "cannot write its log"; return }
-	defer os.close(log_file)
+	defer _ = os.close(log_file)
 
 	vulkan := on_vulkan(o)
-	exe := fmt.printf_alloc(context.temp_allocator, "%s/%s%s", fmt.value(BUILD_DIR), fmt.value(s.name), fmt.value(EXE_SUFFIX))
-	here, _ := os.get_working_directory(context.temp_allocator)
-	exe_path := fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(here), fmt.value(exe))
+	exe := fmt.temp("{}/{}{}", BUILD_DIR, s.name, EXE_SUFFIX)
+	here, _ := os.working_directory(context.temp_allocator)
+	exe_path := fmt.temp("{}/{}", here, exe)
 	cols := toolbox.toolkit_collections(here)
-	defs := collections.array_alloc_make(context.temp_allocator, string, len(s.defines) + o.defines.count + 4)
-	if s.one { collections.array_alloc_append(&defs, "ODIN_TEST_THREADS=1") }
+	defs := collections.array_make(string, len(s.defines) + o.defines.count + 4, context.temp_allocator)
+	if s.one { collections.append(&defs, "ODIN_TEST_THREADS=1") }
 	if o.check != "" {
 		// (formula check compiles without --test: enable test-only failure hooks explicitly)
 		if s.kind == .Test {
-			collections.array_alloc_append_slice(&defs, []string{"FONT_FAILURE_HOOKS=true", "DRAW_FAILURE_HOOKS=true"})
+			collections.append_slice(&defs, []string{"FONT_FAILURE_HOOKS=true", "DRAW_FAILURE_HOOKS=true"})
 		}
-		for d in s.defines { collections.array_alloc_append(&defs, d) }
-		for d in collections.array_alloc_slice(&o.defines) { collections.array_alloc_append(&defs, d) }
-		check_cmd := toolbox.formula_check_cmd({pkg = s.path, target = o.check, collections = cols, defines = collections.array_alloc_slice(&defs)})
+		for d in s.defines { collections.append(&defs, d) }
+		for d in collections.to_slice(&o.defines) { collections.append(&defs, d) }
+		check_cmd := toolbox.formula_check_cmd({pkg = s.path, target = o.check, collections = cols, defines = collections.to_slice(&defs)})
 		if !run_to_log(check_cmd, log_file, 0, r) {
 			if r.why == "" { r.why = "it does not compile" }
 			return
@@ -679,11 +681,11 @@ carry_out :: proc(s: ^Step, o: ^Run_Options, r: ^Result) {
 		r.ok = true
 		return
 	}
-	for d in s.defines { collections.array_alloc_append(&defs, d) }
-	for d in collections.array_alloc_slice(&o.defines) { collections.array_alloc_append(&defs, d) }
+	for d in s.defines { collections.append(&defs, d) }
+	for d in collections.to_slice(&o.defines) { collections.append(&defs, d) }
 	switch s.kind {
 	case .Check:
-		check_cmd := toolbox.formula_check_cmd({pkg = s.path, target = s.target, collections = cols, defines = collections.array_alloc_slice(&defs)})
+		check_cmd := toolbox.formula_check_cmd({pkg = s.path, target = s.target, collections = cols, defines = collections.to_slice(&defs)})
 		if !run_to_log(check_cmd, log_file, 0, r) {
 			if r.why == "" { r.why = "it does not compile" }
 			return
@@ -691,14 +693,14 @@ carry_out :: proc(s: ^Step, o: ^Run_Options, r: ^Result) {
 	case .Test, .Build:
 		// On Linux, pass libtrame_native.a and -lfontconfig (--as-needed) whenever present so any package importing
 		// trame:font or native bindings links cleanly without duplicating link flags across test entries.
-		link_native := target.OS == .Linux ? os.path_exists("build/native/libtrame_native.a") : (s.need == .Native_Lib)
+		link_native := target.OS == .Linux ? os.exists("build/native/libtrame_native.a") : (s.need == .Native_Lib)
 		link_vt := s.need == .Vt
 		plan := toolbox.formula_build_plan({
 			pkg             = s.path,
 			out             = exe,
 			root            = here,
 			collections     = cols,
-			defines         = collections.array_alloc_slice(&defs),
+			defines         = collections.to_slice(&defs),
 			test            = s.kind == .Test,
 			link_native     = link_native,
 			link_vt         = link_vt,
@@ -719,51 +721,52 @@ carry_out :: proc(s: ^Step, o: ^Run_Options, r: ^Result) {
 	if s.kind == .Test {
 		// (a test package that installs trame:crash writes its reports there: a crash's stack then reaches the log, which
 		// is all a CI run keeps)
-		crash_dir := fmt.printf_alloc(context.temp_allocator, "%s/%s/%s", fmt.value(here), fmt.value(CRASH_DIR), fmt.value(s.name))
-		_ = os.remove_tree(crash_dir)
-		_ = os.make_directory_all_err(crash_dir)
+		crash_dir := fmt.temp("{}/{}/{}", here, CRASH_DIR, s.name)
+		_ = os.remove_all(crash_dir)
+		_ = os.make_directory_all(crash_dir)
 		env, _ := os.environ_list(context.temp_allocator)
-		env_crash := collections.array_alloc_make(context.temp_allocator, string, len(env) + 1)
-		lvp := vulkan ? os.get_env(context.temp_allocator, "TRAME_TEST_LAVAPIPE") : ""
+		env_crash := collections.array_make(string, len(env) + 1, context.temp_allocator)
+		lvp := vulkan ? os.get_env("TRAME_TEST_LAVAPIPE", context.temp_allocator) : ""
 		for e in env {
 			// (lavapipe replaces the driver files the environment names)
 			if e == "" || (lvp != "" && (strings.has_prefix(e, "VK_DRIVER_FILES=") || strings.has_prefix(e, "VK_ICD_FILENAMES="))) { continue }
-			collections.array_alloc_append(&env_crash, e)
+			collections.append(&env_crash, e)
 		}
-		collections.array_alloc_append(&env_crash, fmt.printf_alloc(context.temp_allocator, "%s=%s", fmt.value(CRASH_DIR_ENV), fmt.value(crash_dir)))
-		if vulkan { collections.array_alloc_append(&env_crash, "TOOLKIT_VULKAN_VALIDATION=1") }
-		if lvp != "" { collections.array_alloc_append_slice(&env_crash, []string{fmt.printf_alloc(context.temp_allocator, "VK_DRIVER_FILES=%s", fmt.value(lvp)), fmt.printf_alloc(context.temp_allocator, "VK_ICD_FILENAMES=%s", fmt.value(lvp))}) }
-		if !run_to_log({exe_path}, log_file, o.limit, r, collections.array_alloc_slice(&env_crash)) {
+		collections.append(&env_crash, fmt.temp("{}={}", CRASH_DIR_ENV, crash_dir))
+		if vulkan { collections.append(&env_crash, "TOOLKIT_VULKAN_VALIDATION=1") }
+		if lvp != "" { collections.append_slice(&env_crash, []string{fmt.temp("VK_DRIVER_FILES={}", lvp), fmt.temp("VK_ICD_FILENAMES={}", lvp)}) }
+		if !run_to_log({exe_path}, log_file, o.limit, r, collections.to_slice(&env_crash)) {
 			if r.why == "" { r.why = "a test failed" }
 			reports_to_log(crash_dir, log_file)
 			return
 		}
-		text, _ := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, log_path(s))
+		text, _ := os.read_entire_file(log_path(s), context.temp_allocator)
 		if !strings.contains(string(text), "FAIL 0") || !strings.contains(string(text), "TOTAL ") { r.why = "it ended without saying that its tests passed"; return }
 	}
 	r.ok = true
 }
 
 // Runs a command, its output in the log. `limit`: seconds, 0 none. False: it failed; `r.why` when it says more than its exit code does.
-run_to_log :: proc(cmd: []string, log: ^os.File, limit: int, r: ^Result, env: []string = nil) -> bool {
+run_to_log :: proc(cmd: []string, log: os.File, limit: int, r: ^Result, env: []string = nil) -> bool {
 	p, err := process.start({command = cmd, stdout = log, stderr = log, env = env})
-	if err != .None { r.why = fmt.printf_alloc(context.temp_allocator, "%s cannot start: %v", fmt.value(cmd[0]), fmt.value(int(err))); return false }
-	began := os.tick_now()
+	if err != .None { r.why = fmt.temp("{} cannot start: {}", cmd[0], int(err)); return false }
+	defer _ = os.process_close(&p)
+	began := time.monotonic_now()
 	for {
-		st, werr := (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(p, POLL_INTERVAL)
+		st, werr := (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&p, POLL_INTERVAL)
 		if st.exited {
 			if st.exit_code != 0 {
 				// (0xC0000005 an access violation, 0xC000001D an assertion's trap that nothing caught, 0xC00000FD a stack overflow)
-				r.why = fmt.printf_alloc(context.temp_allocator, "exit code 0x%08X", fmt.value(u32(st.exit_code)))
+				r.why = fmt.temp("exit code 0x{:08X}", u32(st.exit_code))
 				return false
 			}
 			return true
 		}
-		if werr != .None && werr != .Timeout { r.why = fmt.printf_alloc(context.temp_allocator, "waiting for it: %v", fmt.value(int(werr))); return false }
-		if limit > 0 && time.duration_seconds(os.tick_since(began)) > f64(limit) {
-			_ = os.process_kill(p)
-			_, _ = (proc(_p: os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(p, -1)
-			r.why = fmt.printf_alloc(context.temp_allocator, "no end after %d s", fmt.value(limit))
+		if werr != .None && werr != .Timeout { r.why = fmt.temp("waiting for it: {}", int(werr)); return false }
+		if limit > 0 && time.duration_seconds(time.monotonic_since(began)) > f64(limit) {
+			_ = os.process_kill(&p)
+			_, _ = (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&p, -1)
+			r.why = fmt.temp("no end after {} s", limit)
 			return false
 		}
 	}
@@ -771,40 +774,40 @@ run_to_log :: proc(cmd: []string, log: ^os.File, limit: int, r: ^Result, env: []
 
 // The crash reports a failed test package left, at the end of its log (the stack's symbols come last in a report, so
 // the log's tail shows them).
-reports_to_log :: proc(dir: string, log: ^os.File) {
-	entries, err := os.read_directory_entries_err(context.temp_allocator, dir)
+reports_to_log :: proc(dir: string, log: os.File) {
+	entries, err := os.read_directory(dir, context.temp_allocator)
 	if err != .None { return }
 	for e in entries {
 		if e.type == .Directory || !strings.has_suffix(e.name, ".txt") { continue }
-		data, rerr := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, e.fullpath)
+		data, rerr := os.read_entire_file(e.fullpath, context.temp_allocator)
 		if rerr != .None { continue }
-		_, _ = os.file_write_handle(log, transmute([]u8)fmt.printf_alloc(os.heap_allocator(), "\n---- crash report %s ----\n", fmt.value(e.name)))
+		_, _ = os.write_string(log, fmt.temp("\n---- crash report {} ----\n", e.name))
 		_, _ = os.write(log, data)
 	}
 }
 
 // The end of a log: what failed, and for a hang which test it was in (ODIN_TEST_LOG_STATE_CHANGES).
 print_tail :: proc(path: string) {
-	data, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, path)
+	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != .None { return }
-	lines := strings.split_lines_alloc(context.temp_allocator, string(data))
+	lines, _ := strings.split_lines(string(data), context.temp_allocator)
 	report := -1
 	for l, i in lines { if strings.has_prefix(l, "---- crash report") { report = i; break } }
 	if report < 0 {
 		// (a failed wait's words: on Windows its test ends as "Test timed out", far below them)
 		first := max(len(lines) - FAILURE_LINES, 0)
-		for l in lines[:first] { if strings.contains(l, "[ERROR]") || strings.has_prefix(l, "FAIL ") { _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%v\n", fmt.value(l))) } }
-		for l in lines[first:] { _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%v\n", fmt.value(l))) }
+		for l in lines[:first] { if strings.contains(l, "[ERROR]") || strings.has_prefix(l, "FAIL ") { fmt.println("{}", l) } }
+		for l in lines[first:] { fmt.println("{}", l) }
 		return
 	}
 	// a crash: what the runtime said before it (an assertion's or a bounds check's words come before its trap), the
 	// tests that had started, then the reports without their list of modules
 	for l in lines[:report] {
-		if strings.contains(l, "changed state to Running") || is_runtime_words(l) { _ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%v\n", fmt.value(l))) }
+		if strings.contains(l, "changed state to Running") || is_runtime_words(l) { fmt.println("{}", l) }
 	}
 	for l in lines[report:] {
 		if strings.has_prefix(l, "  0x") && (strings.contains(l, ".so") || strings.contains(l, ".dll") || strings.contains(l, ".exe")) { continue }
-		_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%v\n", fmt.value(l)))
+		fmt.println("{}", l)
 	}
 }
 

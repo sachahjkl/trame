@@ -11,7 +11,6 @@
 // synchronous call writes the message then pumps the socket (with a bounded poll) until its reply's serial comes back.
 // A connection that fails anywhere goes through conn_lost, which closes the socket.
 
-virtual :: #import "std:os"
 #import "std:strings"
 #import "std:sys/posix"
 time :: #import "std:temporal"
@@ -97,16 +96,16 @@ connect_bus_address :: proc(addr: string, allocator: Allocator = context.allocat
 	}
 	if !connect_bounded(fd, &sa, addrlen) { close(fd); return nil }
 	set_nonblocking(fd)
-	c := memory.allocator_new(allocator, Conn)
+	c := (memory.new(Conn, allocator) or_else nil)
 	c.allocator = allocator
 	c.fd = fd
 	c.serial = 1
-	c.in_buf = collections.array_alloc_make(allocator, u8, 0)
-	c.waiters = collections.array_alloc_make(allocator, Waiter, 0)
-	c.reply_arenas = collections.array_alloc_make(allocator, ^virtual.Growing_Arena, 0)
-	c.subs = collections.array_alloc_make(allocator, Subscription, 0)
-	c.pending = collections.array_alloc_make(allocator, Pending, 0)
-	_ = virtual.growing_arena_init(&c.msg_arena)
+	c.in_buf = collections.array_make(u8, 0, allocator)
+	c.waiters = collections.array_make(Waiter, 0, allocator)
+	c.reply_arenas = collections.array_make(^memory.Growing_Arena, 0, allocator)
+	c.subs = collections.array_make(Subscription, 0, allocator)
+	c.pending = collections.array_make(Pending, 0, allocator)
+	c.msg_arena = memory.growing_arena_make(os.page_allocator())
 	if !auth_external(c, unix_fds) || !hello(c) { conn_close(c); return nil }
 	c.state = .Ready
 	return c
@@ -151,17 +150,17 @@ conn_close :: proc(c: ^Conn) {
 	assert(c.running == 0, "conn_close from one of the connection's handlers")
 	conn_lost(c)
 	a := c.allocator
-	for s in collections.array_alloc_slice(&c.subs) { memory.allocator_free_string(a, s.rule); memory.allocator_free_string(a, s.iface); memory.allocator_free_string(a, s.member); memory.allocator_free_string(a, s.path) }
-	collections.array_alloc_destroy(&c.subs)
-	if c.exports != nil { for e in collections.array_alloc_slice(c.exports) { memory.allocator_free_string(a, e.path) }; collections.array_alloc_destroy(c.exports); memory.allocator_free_ptr(a, c.exports) }
-	collections.array_alloc_destroy(&c.pending)
-	collections.array_alloc_destroy(&c.in_buf)
-	memory.allocator_free_string(a, c.unique_name)
-	virtual.growing_arena_destroy(&c.msg_arena)
-	collections.array_alloc_destroy(&c.waiters)
-	for arena in collections.array_alloc_slice(&c.reply_arenas) { virtual.growing_arena_destroy(arena); memory.allocator_free_ptr(a, arena) }
-	collections.array_alloc_destroy(&c.reply_arenas)
-	memory.allocator_free_ptr(a, c)
+	for s in collections.to_slice(&c.subs) { memory.free(s.rule, a); memory.free(s.iface, a); memory.free(s.member, a); memory.free(s.path, a) }
+	collections.destroy(&c.subs)
+	if c.exports != nil { for e in collections.to_slice(c.exports) { memory.free(e.path, a) }; collections.destroy(c.exports); memory.free(c.exports, a) }
+	collections.destroy(&c.pending)
+	collections.destroy(&c.in_buf)
+	memory.free(c.unique_name, a)
+	memory.destroy(&c.msg_arena)
+	collections.destroy(&c.waiters)
+	for arena in collections.to_slice(&c.reply_arenas) { memory.destroy(arena); memory.free(arena, a) }
+	collections.destroy(&c.reply_arenas)
+	memory.free(c, a)
 }
 
 ////////////////////////////////
@@ -174,7 +173,7 @@ bus_address :: proc(bus: Bus_Kind) -> string {
 		if a := posix.getenv("DBUS_SESSION_BUS_ADDRESS"); a != nil && string(a) != "" { return string(a) }
 		// the well-known per-user path
 		if rt := posix.getenv("XDG_RUNTIME_DIR"); rt != nil && string(rt) != "" {
-			return (strings.concatenate(context.temp_allocator, []string{"unix:path=", string(rt), "/bus"}) or_else "")
+			return (strings.concatenate([]string{"unix:path=", string(rt), "/bus"}, context.temp_allocator) or_else "")
 		}
 	case .System:
 		if a := posix.getenv("DBUS_SYSTEM_BUS_ADDRESS"); a != nil && string(a) != "" { return string(a) }
@@ -195,7 +194,7 @@ unix_path_of :: proc(addr: string) -> string {
 		for pair in strings.split_iterator(&kv, ",") {
 			if strings.has_prefix(pair, "path=") { return pair[len("path="):] }
 			if strings.has_prefix(pair, "abstract=") {
-				return (strings.concatenate(context.temp_allocator, []string{"@", pair[len("abstract="):]}) or_else "")
+				return (strings.concatenate([]string{"@", pair[len("abstract="):]}, context.temp_allocator) or_else "")
 			}
 		}
 	}
@@ -215,7 +214,7 @@ auth_external :: proc(c: ^Conn, unix_fds: bool) -> bool {
 	if !send_all(c.fd, zero[:]) { return false }
 	uid := getuid()
 	hex := uid_hex(uid, context.temp_allocator)
-	line := (strings.concatenate(context.temp_allocator, []string{"AUTH EXTERNAL ", hex, "\r\n"}) or_else "")
+	line := (strings.concatenate([]string{"AUTH EXTERNAL ", hex, "\r\n"}, context.temp_allocator) or_else "")
 	if !send_all(c.fd, transmute([]u8)line) { return false }
 	line_buf: [AUTH_LINE_BYTES]u8
 	resp := read_line(c.fd, line_buf[:], HANDSHAKE_MS)
@@ -234,12 +233,12 @@ auth_external :: proc(c: ^Conn, unix_fds: bool) -> bool {
 @(private)
 uid_hex :: proc(uid: u32, allocator: Allocator = context.allocator) -> string {
 	dec := u32_to_string(uid, context.temp_allocator)
-	b := strings.allocator_builder_make(allocator)
+	b := strings.builder_make(0, allocator)
 	for ch in transmute([]u8)dec {
-		strings.allocator_builder_append_byte(&b, hex_digit(ch >> 4))
-		strings.allocator_builder_append_byte(&b, hex_digit(ch & 0xf))
+		strings.builder_write_byte(&b, hex_digit(ch >> 4))
+		strings.builder_write_byte(&b, hex_digit(ch & 0xf))
 	}
-	return strings.allocator_builder_to_string(&b)
+	return strings.to_string(&b)
 }
 
 @(private)
@@ -247,19 +246,19 @@ hex_digit :: proc(v: u8) -> u8 { return v < 10 ? '0' + v : 'a' + (v - 10) }
 
 @(private)
 u32_to_string :: proc(v: u32, allocator: Allocator = context.allocator) -> string {
-	if v == 0 { return strings.clone_or_empty(allocator, "0") }
+	if v == 0 { return (strings.clone("0", allocator) or_else "") }
 	buf: [U32_DECIMAL_DIGITS]u8
 	i := len(buf)
 	x := v
 	for x > 0 { i -= 1; buf[i] = '0' + u8(x % 10); x /= 10 }
-	return strings.clone_or_empty(allocator, string(buf[i:]))
+	return (strings.clone(string(buf[i:]), allocator) or_else "")
 }
 
 // Reads one CRLF line of the handshake from the non-blocking socket, within limit_ms however slowly it comes; "" when no
 // whole line came. Bounded to a small buffer. A byte at a time: what follows the line is not the handshake's.
 @(private)
 read_line :: proc(fd: i32, buf: []u8, limit_ms: int) -> string {
-	start := os.tick_now()
+	start := time.monotonic_now()
 	n := 0
 	for n < len(buf) {
 		one: [1]u8
@@ -352,6 +351,6 @@ hello :: proc(c: ^Conn) -> bool {
 	if !ok || msg.type != .Method_Return { return false }
 	r := msg_reader(&msg)
 	name := r_string(&r)
-	c.unique_name = strings.clone_or_empty(c.allocator, name)
+	c.unique_name = (strings.clone(name, c.allocator) or_else "")
 	return c.unique_name != ""
 }

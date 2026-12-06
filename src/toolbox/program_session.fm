@@ -54,7 +54,7 @@ Program_Session :: struct {
 	wait:    time.Duration,
 	program: os.Process,
 	running: bool,             // the program was started and not yet ended
-	started: time.Time,        // just before the program was started
+	started: time.Instant,        // just before the program was started
 	ended:   int,              // its exit code when it ended by itself, seen by a connect (-1: none seen)
 }
 
@@ -83,10 +83,10 @@ program_session_start :: proc(s: ^Program_Session, dir: string, o: Program_Optio
 	if why = sway_start(&s.sway, dir, o.desktop); why != "" { return }
 	s.dir = s.sway.dir
 	for f in o.files {
-		path := fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(s.dir), fmt.value(f.path))
+		path := fmt.temp("{}/{}", s.dir, f.path)
 		folder := filepath.parent(path)
-		if err := os.make_directory_all_err(folder); err != .None && err != .Exist { return fmt.printf_alloc(context.temp_allocator, "%s cannot be made", fmt.value(folder)) }
-		if !os.write_entire_file(path, transmute([]u8)(f.text)) { return fmt.printf_alloc(context.temp_allocator, "%s cannot be written", fmt.value(path)) }
+		if err := os.make_directory_all(folder); err != .None && err != .Already_Exists { return fmt.temp("{} cannot be made", folder) }
+		if os.write_entire_file(path, transmute([]u8)(f.text)) != .None { return fmt.temp("{} cannot be written", path) }
 	}
 	// (a tool's program draws on lavapipe unless it asks for the GPU: the same picture on every machine, and a test never
 	// takes the person's graphics card. No lavapipe: no start, rather than the GPU)
@@ -97,7 +97,7 @@ program_session_start :: proc(s: ^Program_Session, dir: string, o: Program_Optio
 	s.command = clone_strings(o.command)
 	s.quit = clone_strings(o.quit)
 	name := filepath.stem(o.command[0])
-	s.log = strings.clone_or_empty(context.allocator, o.log != "" ? o.log : fmt.printf_alloc(context.temp_allocator, "%s/%s.log", fmt.value(s.dir), fmt.value(name)))
+	s.log, _ = strings.clone(o.log != "" ? o.log : fmt.temp("{}/{}.log", s.dir, name), context.allocator)
 	return program_launch(s)
 }
 
@@ -105,10 +105,10 @@ program_session_start :: proc(s: ^Program_Session, dir: string, o: Program_Optio
 // the session's own display and no bus; unless `o.gpu`, Mesa's drivers alone).
 @(private)
 program_env :: proc(desktop: []string, port: int, o: Program_Options) -> []string {
-	extra := collections.array_alloc_make(context.temp_allocator, string, 0)
-	collections.array_alloc_append(&extra, fmt.printf_alloc(context.temp_allocator, "TRAME_DEVTOOLS=%d", fmt.value(port)))
-	collections.array_alloc_append_slice(&extra, o.env)
-	return base.isolated_env(env_merge(desktop, nil, collections.array_alloc_slice(&extra)), gpu = o.gpu)
+	extra := collections.array_make(string, 0, context.temp_allocator)
+	collections.append(&extra, fmt.temp("TRAME_DEVTOOLS={}", port))
+	collections.append_slice(&extra, o.env)
+	return base.isolated_env(env_merge(desktop, nil, collections.to_slice(&extra)), gpu = o.gpu)
 }
 
 // A connection to the window, tried until it answers (at most the session's wait). why: "" when connected; else what
@@ -121,15 +121,15 @@ program_session_connect :: proc(s: ^Program_Session) -> (c: cdp.Client, why: str
 		if state.exited {
 			// (its end was collected by the wait: kept here, it is not waited for again at the stop)
 			s.running, s.ended = false, state.exit_code
-			return c, fmt.printf_alloc(context.temp_allocator, "the program ended (%d) before its window answered (%s)", fmt.value(state.exit_code), fmt.value(s.log))
+			return c, fmt.temp("the program ended ({}) before its window answered ({})", state.exit_code, s.log)
 		}
-		return c, fmt.printf_alloc(context.temp_allocator, "the window does not answer on port %d (%s)", fmt.value(s.port), fmt.value(s.log))
+		return c, fmt.temp("the window does not answer on port {} ({})", s.port, s.log)
 	}
 	// (a port given back by free_port can be taken again before the program listens: its log then says so, and what
 	// answered is another program's window)
-	if log, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, s.log); err == .None && strings.contains(string(log), DEVTOOLS_NOT_LISTENING) {
+	if log, err := os.read_entire_file(s.log, context.temp_allocator); err == .None && strings.contains(string(log), DEVTOOLS_NOT_LISTENING) {
 		cdp.close(&c)
-		return {}, fmt.printf_alloc(context.temp_allocator, "the program cannot serve DevTools on port %d (%s)", fmt.value(s.port), fmt.value(s.log))
+		return {}, fmt.temp("the program cannot serve DevTools on port {} ({})", s.port, s.log)
 	}
 	return c, ""
 }
@@ -149,14 +149,14 @@ program_session_stop :: proc(s: ^Program_Session) -> (exit_code: int) {
 	free_strings(s.env)
 	free_strings(s.command)
 	free_strings(s.quit)
-	memory.allocator_free_string(context.allocator, s.log)
+	memory.free(s.log, context.allocator)
 	s^ = {}
 	return
 }
 
 @(private = "file")
 program_launch :: proc(s: ^Program_Session) -> (why: string) {
-	s.started = time.now()
+	s.started = time.instant_now()
 	p: os.Process
 	if p, why = sway_program(&s.sway, s.command, s.env, s.log); why != "" { return }
 	s.program, s.running, s.ended = p, true, -1
@@ -185,13 +185,13 @@ session_end :: proc(s: ^Program_Session) -> (exit_code: int) {
 @(private = "file")
 clone_strings :: proc(list: []string) -> []string {
 	if len(list) == 0 { return nil }
-	out := memory.allocator_make_slice(context.allocator, string, len(list))
-	for e, i in list { out[i] = strings.clone_or_empty(context.allocator, e) }
+	out, _ := memory.make_slice(string, len(list), context.allocator)
+	for e, i in list { out[i], _ = strings.clone(e, context.allocator) }
 	return out
 }
 
 @(private = "file")
 free_strings :: proc(list: []string) {
-	for e in list { memory.allocator_free_string(context.allocator, e) }
-	memory.allocator_free_slice(context.allocator, list)
+	for e in list { memory.free(e, context.allocator) }
+	memory.free(list, context.allocator)
 }

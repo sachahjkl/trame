@@ -15,7 +15,6 @@
 // drive ("C:") is left out of the index: nothing of it is listed, nothing made from it can leave its folder.
 #module archive
 
-virtual :: #import "std:os"
 #import "std:os"
 #import "std:text/strconv"
 #import "std:strings"
@@ -55,7 +54,7 @@ Index :: struct {
 	kind:    Kind,
 	entries: collections.Array(Entry),
 	by_name: collections.Map(string, int),   // each entry's index by its name (find in one look)
-	arena:   virtual.Growing_Arena,
+	arena:   memory.Growing_Arena,
 }
 
 // The kind of an archive by its name: .zip, .tar, .tar.gz, .tgz (any case). ok = false: none.
@@ -70,28 +69,31 @@ kind_of :: proc(name: string) -> (kind: Kind, ok: bool) {
 }
 
 index_destroy :: proc(idx: ^Index) {
-	collections.array_alloc_destroy(&idx.entries)
-	collections.map_alloc_destroy(&idx.by_name)
-	virtual.growing_arena_destroy(&idx.arena)
+	collections.destroy(&idx.entries)
+	collections.destroy(&idx.by_name)
+	memory.destroy(&idx.arena)
 	idx^ = {}
 }
 
 @(private)
-keep :: proc(idx: ^Index, s: string) -> string { return strings.clone_or_empty(virtual.growing_arena_allocator(&idx.arena), s) }
+keep :: proc(idx: ^Index, s: string) -> string {
+	if idx.arena.backing.procedure == nil { idx.arena = memory.growing_arena_make(os.page_allocator()) }
+	return (strings.clone(s, memory.allocator(&idx.arena)) or_else "")
+}
 
 // The name as the index keeps it: '/' between its parts, none at its ends, no "./" before it.
 @(private)
 clean_name :: proc(name: string) -> string {
-	s, _ := strings.replace_all(context.temp_allocator, name, "\\", "/")
+	s, _ := strings.replace_all(name, "\\", "/", context.temp_allocator)
 	for strings.has_prefix(s, "./") { s = s[2:] }
-	return strings.trim_cutset(s, "/")
+	return strings.trim(s, "/")
 }
 
 // Whether a cleaned name stays in its folder: no "." or ".." part, no drive.
 @(private)
 safe_name :: proc(name: string) -> bool {
 	if name == "" || len(name) >= 2 && name[1] == ':' { return false }
-	for part in strings.split_alloc(context.temp_allocator, name, "/") { if part == "." || part == ".." || part == "" { return false } }
+	for part in (strings.split(name, "/", context.temp_allocator) or_else nil) { if part == "." || part == ".." || part == "" { return false } }
 	return true
 }
 
@@ -101,9 +103,9 @@ add_entry :: proc(idx: ^Index, e: Entry) {
 	if !safe_name(e.name) { return }
 	x := e
 	x.name = keep(idx, e.name)
-	if at, seen := collections.map_alloc_get(&idx.by_name, x.name); seen { idx.entries.data[at] = x; return }   // (a later one of the same name wins)
-	collections.map_alloc_set(&idx.by_name, x.name, idx.entries.count)
-	collections.array_alloc_append(&idx.entries, x)
+	if at, seen := collections.get(&idx.by_name, x.name); seen { idx.entries.data[at] = x; return }   // (a later one of the same name wins)
+	collections.set(&idx.by_name, x.name, idx.entries.count)
+	collections.append(&idx.entries, x)
 }
 
 // The archive at `path`, read: its index (index_destroy it).
@@ -118,8 +120,8 @@ open :: proc(path: string, allocator: Allocator = context.allocator) -> (idx: In
 open_as :: proc(path: string, kind: Kind, allocator: Allocator = context.allocator) -> (idx: Index, err: Error) {
 	idx.kind = kind
 	idx.path = keep(&idx, path)
-	idx.entries = collections.array_alloc_make(allocator, Entry, 0)
-	idx.by_name = collections.map_alloc_make(allocator, string, int, 64)
+	idx.entries = collections.array_make(Entry, 0, allocator)
+	idx.by_name = collections.map_make(string, int, 64, allocator)
 	switch kind {
 	case .Zip:            err = zip_index(&idx)
 	case .Tar, .Tar_Gz:   err = tar_index(&idx)
@@ -130,7 +132,7 @@ open_as :: proc(path: string, kind: Kind, allocator: Allocator = context.allocat
 
 // The entry named `name` (nil: none).
 find :: proc(idx: ^Index, name: string) -> ^Entry {
-	at, ok := collections.map_alloc_get(&idx.by_name, clean_name(name))
+	at, ok := collections.get(&idx.by_name, clean_name(name))
 	return ok ? &idx.entries.data[at] : nil
 }
 
@@ -138,26 +140,26 @@ find :: proc(idx: ^Index, name: string) -> ^Entry {
 // A folder an archive names only through its files (most zips) is made up, once, its date unknown.
 children :: proc(idx: ^Index, dir: string, out: ^collections.Array(Entry)) {
 	d := clean_name(dir)
-	prefix := d == "" ? "" : (strings.concatenate(context.temp_allocator, []string{d, "/"}) or_else "")
-	seen := collections.map_alloc_make(context.temp_allocator, string, bool, 64)
-	for e in collections.array_alloc_slice(&idx.entries) {
+	prefix := d == "" ? "" : (strings.concatenate([]string{d, "/"}, context.temp_allocator) or_else "")
+	seen := collections.map_make(string, bool, 64, context.temp_allocator)
+	for e in collections.to_slice(&idx.entries) {
 		if !strings.has_prefix(e.name, prefix) || len(e.name) == len(prefix) { continue }
 		rest := e.name[len(prefix):]
 		if slash := strings.index_byte(rest, '/'); slash >= 0 {
 			// (deeper: its first part is a folder right under `dir`)
 			sub := e.name[:len(prefix) + slash]
-			if collections.map_alloc_has(&seen, sub) { continue }
-			collections.map_alloc_set(&seen, sub, true)
-			collections.array_alloc_append(out, Entry{name = sub, dir = true})
+			if collections.has(&seen, sub) { continue }
+			collections.set(&seen, sub, true)
+			collections.append(out, Entry{name = sub, dir = true})
 			continue
 		}
-		if collections.map_alloc_has(&seen, e.name) {
+		if collections.has(&seen, e.name) {
 			// (a folder named after the one made up for its files: its own date wins)
-			if e.dir { for &o in collections.array_alloc_slice(out) { if o.name == e.name { o.mtime = e.mtime } } }
+			if e.dir { for &o in collections.to_slice(out) { if o.name == e.name { o.mtime = e.mtime } } }
 			continue
 		}
-		collections.map_alloc_set(&seen, e.name, true)
-		collections.array_alloc_append(out, e)
+		collections.set(&seen, e.name, true)
+		collections.append(out, e)
 	}
 }
 
@@ -177,30 +179,30 @@ read :: proc(idx: ^Index, name: string, limit: i64 = 0, allocator: Allocator = c
 // path) is refused: the name chooses nothing outside of `out`.
 extract :: proc(idx: ^Index, name: string, out: string, limit: i64 = 0) -> Error {
 	n := clean_name(name)
-	for part in strings.split_alloc(context.temp_allocator, n, "/") { if part == ".." { return .Unsafe_Name } }
+	for part in (strings.split(n, "/", context.temp_allocator) or_else nil) { if part == ".." { return .Unsafe_Name } }
 	if len(n) > 1 && n[1] == ':' { return .Unsafe_Name }
 	data, err := read(idx, n, limit, context.temp_allocator)
 	if err != .None { return err }
 	if slash := max(strings.last_index_byte(out, '/'), strings.last_index_byte(out, '\\')); slash > 0 {
-		_ = os.make_directory_all_err(out[:slash])
+		_ = os.make_directory_all(out[:slash])
 	}
-	if !os.write_entire_file(out, data) { return .Unreadable }
+	if os.write_entire_file(out, data) != .None { return .Unreadable }
 	return .None
 }
 
 // A time from its parts (UTC; an archive's own time is often the local one: shown as it is).
 @(private)
 time_of :: proc(year, month, day, hour, minute, second: int) -> i64 {
-	dt, err := (proc(_y: i64, _m, _d, _H, _M, _S: i8) -> (datetime.Plain_Date_Time, bool) { _dt := datetime.Plain_Date_Time{date = {year = i32(_y), month = u8(_m), day = u8(_d)}, time = {hour = u8(_H), minute = u8(_M), second = u8(_S)}}; return _dt, datetime.plain_date_time_valid(_dt) })(i64(year), i8(month), i8(day), i8(hour), i8(minute), i8(second))
-	if !err { return 0 }
-	t, ok := (proc(_dt: time.Plain_Date_Time) -> (time.Time, bool) { _inst, _ok := time.plain_date_time_to_instant_utc(_dt); return time.time_from_unix_nanoseconds(i64(_inst)), _ok })(dt)
-	return ok ? (t)._nsec : 0
+	dt := datetime.Plain_Date_Time{date = {year = i32(year), month = u8(month), day = u8(day)}, time = {hour = u8(hour), minute = u8(minute), second = u8(second)}}
+	if !datetime.plain_date_time_valid(dt) { return 0 }
+	inst, ok := time.plain_date_time_to_instant_utc(dt)
+	return ok ? i64(time.instant_to_unix_nanoseconds(inst)) : 0
 }
 
 // An octal number of a tar header (spaces and NULs around it).
 @(private)
 octal :: proc(field: []u8) -> i64 {
-	s := strings.trim_cutset(string(field), " \x00")
+	s := strings.trim(string(field), " \x00")
 	if len(field) > 0 && field[0] & 0x80 != 0 {
 		// (GNU's base-256 for a size past 8 GiB: the bytes after the first, big-endian)
 		v: i64
@@ -231,9 +233,9 @@ _fn_u64le :: proc(b: []u8, at: int) -> u64 { return u64(_fn_u32le(b, at)) | u64(
 
 // `n` bytes of `f` at `at` (temp memory); nil when they are not all there.
 @(private = "file")
-read_at :: proc(f: ^os.File, at: i64, n: int) -> []u8 {
+read_at :: proc(f: os.File, at: i64, n: int) -> []u8 {
 	if n < 0 || at < 0 { return nil }
-	buf := memory.allocator_make_slice(context.temp_allocator, u8, n)
+	buf := (memory.make_slice(u8, n, context.temp_allocator) or_else nil)
 	got := 0
 	for got < n {
 		k, err := os.read_at(f, buf[got:], at + i64(got))
@@ -325,12 +327,12 @@ zip_read :: proc(idx: ^Index, e: Entry, allocator: Allocator = context.allocator
 	if packed == nil { return nil, .Bad_Data }
 	switch e.method {
 	case 0:
-		out := memory.allocator_make_slice(allocator, u8, len(packed))
+		out := (memory.make_slice(u8, len(packed), allocator) or_else nil)
 		copy(out, packed)
 		return out, .None
 	case 8:
 		out, ferr := flate.inflate(.Raw, packed, limit = int(max(e.size, 1)), allocator = allocator)
-		if ferr != .None { memory.allocator_free_slice(allocator, out); return nil, .Bad_Data }
+		if ferr != .None { memory.free(out, allocator); return nil, .Bad_Data }
 		return out, .None
 	}
 	return nil, .Unsupported
@@ -362,16 +364,16 @@ Tar_Scan :: struct {
 
 @(private = "file")
 tar_feed :: proc(s: ^Tar_Scan, data: []u8) -> Error {
-	collections.array_alloc_append_slice(&s.pending, data)
+	collections.append_slice(&s.pending, data)
 	p := 0
 	defer {
 		// (what was taken goes; what is left waits for more)
-		copy(collections.array_alloc_slice(&s.pending), collections.array_alloc_slice(&s.pending)[p:])
-		_ = collections.array_alloc_resize(&s.pending, s.pending.count - p)
+		copy(collections.to_slice(&s.pending), collections.to_slice(&s.pending)[p:])
+		_ = collections.resize(&s.pending, s.pending.count - p)
 		s.at += i64(p)
 	}
 	for !s.ended {
-		buf := collections.array_alloc_slice(&s.pending)[p:]
+		buf := collections.to_slice(&s.pending)[p:]
 		if s.skip > 0 {
 			n := int(min(s.skip, i64(len(buf))))
 			if n == 0 { return .None }
@@ -380,7 +382,7 @@ tar_feed :: proc(s: ^Tar_Scan, data: []u8) -> Error {
 			if s.want_n > 0 && pos + i64(n) > s.want && pos < s.want + s.want_n {
 				from := max(s.want - pos, 0)
 				to := min(s.want + s.want_n - pos, i64(n))
-				collections.array_alloc_append_slice(&s.got, buf[from:to])
+				collections.append_slice(&s.got, buf[from:to])
 			}
 			if s.collect != 0 && s.collect_n > 0 {
 				k := int(min(s.collect_n, i64(n)))
@@ -415,7 +417,7 @@ tar_feed :: proc(s: ^Tar_Scan, data: []u8) -> Error {
 		if string(h[257:262]) == "ustar" {
 			prefix := string(h[345:500])
 			if z := strings.index_byte(prefix, 0); z >= 0 { prefix = prefix[:z] }
-			if prefix != "" { name = (strings.concatenate(context.temp_allocator, []string{prefix, "/", name}) or_else "") }
+			if prefix != "" { name = (strings.concatenate([]string{prefix, "/", name}, context.temp_allocator) or_else "") }
 		}
 		switch kind {
 		case 'L', 'x':
@@ -448,14 +450,14 @@ tar_collect :: proc(s: ^Tar_Scan, data: []u8) {
 	switch s.collect {
 	case 'L':
 		if z := strings.index_byte(text, 0); z >= 0 { text = text[:z] }
-		s.long_name = (strings.concatenate(context.temp_allocator, []string{s.long_name, text}) or_else "")
+		s.long_name = (strings.concatenate([]string{s.long_name, text}, context.temp_allocator) or_else "")
 	case 'x':
 		// records "<length> <key>=<value>\n" (a record cut between two pushes is rare: its block is 512 bytes)
-		for line in strings.split_lines_alloc(context.temp_allocator, text) {
+		for line in (strings.split_lines(text, context.temp_allocator) or_else nil) {
 			sp := strings.index_byte(line, ' ')
 			if sp < 0 { continue }
 			kv := line[sp + 1:]
-			if strings.has_prefix(kv, "path=") { s.long_name = strings.clone_or_empty(context.temp_allocator, kv[5:]) }
+			if strings.has_prefix(kv, "path=") { s.long_name = (strings.clone(kv[5:], context.temp_allocator) or_else "") }
 		}
 	}
 	if s.collect_n - i64(len(data)) <= 0 { s.collect = 0 }
@@ -467,19 +469,19 @@ tar_run :: proc(idx: ^Index, s: ^Tar_Scan) -> Error {
 	f, oerr := os.open(idx.path)
 	if oerr != .None { return .Unreadable }
 	defer os.close(f)
-	chunk := memory.allocator_make_slice(context.temp_allocator, u8, int(READ_CHUNK))
+	chunk := (memory.make_slice(u8, int(READ_CHUNK), context.temp_allocator) or_else nil)
 	z: flate.Inflater
 	gz := idx.kind == .Tar_Gz
 	if gz { flate.inflater_init(&z, .Gzip) }
 	defer if gz { flate.inflater_destroy(&z) }
-	out := collections.array_alloc_make(context.temp_allocator, u8, 0)
+	out := collections.array_make(u8, 0, context.temp_allocator)
 	for !s.ended {
 		n, rerr := os.read(f, chunk)
 		if n <= 0 || rerr != .None { break }
 		if gz {
-			collections.array_alloc_clear(&out)
+			collections.clear(&out)
 			if ferr := flate.inflate_push(&z, chunk[:n], &out); ferr != .None && ferr != .Junk_After_End { return .Bad_Data }
-			if err := tar_feed(s, collections.array_alloc_slice(&out)); err != .None { return err }
+			if err := tar_feed(s, collections.to_slice(&out)); err != .None { return err }
 		} else {
 			if err := tar_feed(s, chunk[:n]); err != .None { return err }
 		}
@@ -490,7 +492,7 @@ tar_run :: proc(idx: ^Index, s: ^Tar_Scan) -> Error {
 @(private = "file")
 tar_index :: proc(idx: ^Index) -> Error {
 	s := Tar_Scan{idx = idx}
-	s.pending = collections.array_alloc_make(context.temp_allocator, u8, 0)
+	s.pending = collections.array_make(u8, 0, context.temp_allocator)
 	err := tar_run(idx, &s)
 	if err == .None && idx.entries.count == 0 && s.at == 0 { return .Not_An_Archive }
 	return err
@@ -498,16 +500,16 @@ tar_index :: proc(idx: ^Index) -> Error {
 
 @(private = "file")
 tar_read :: proc(idx: ^Index, e: Entry, allocator: Allocator = context.allocator) -> (data: []u8, err: Error) {
-	if e.size == 0 { return memory.allocator_make_slice(allocator, u8, 0), .None }
+	if e.size == 0 { return (memory.make_slice(u8, 0, allocator) or_else nil), .None }
 	// (an index of its own: the scan adds the entries it passes, again)
 	again: Index
 	defer index_destroy(&again)
 	again.path, again.kind = idx.path, idx.kind
-	again.by_name = collections.map_alloc_make(context.temp_allocator, string, int, 64)
+	again.by_name = collections.map_make(string, int, 64, context.temp_allocator)
 	s := Tar_Scan{idx = &again, want = e.offset, want_n = e.size}
-	s.pending = collections.array_alloc_make(context.temp_allocator, u8, 0)
-	s.got = collections.array_alloc_make(allocator, u8, 0)
-	if err = tar_run(idx, &s); err != .None { collections.array_alloc_destroy(&s.got); return nil, err }
-	if i64(s.got.count) != e.size { collections.array_alloc_destroy(&s.got); return nil, .Bad_Data }
-	return collections.array_alloc_slice(&s.got), .None
+	s.pending = collections.array_make(u8, 0, context.temp_allocator)
+	s.got = collections.array_make(u8, 0, allocator)
+	if err = tar_run(idx, &s); err != .None { collections.destroy(&s.got); return nil, err }
+	if i64(s.got.count) != e.size { collections.destroy(&s.got); return nil, .Bad_Data }
+	return collections.to_slice(&s.got), .None
 }

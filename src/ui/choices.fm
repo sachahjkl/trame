@@ -14,6 +14,7 @@
 //   ui.choice_note(&app.choices, items[hit.index].key)   // the person chose it
 //   ui.choice_memory_close(&app.choices)                 // the program's end: the file is written when it returns
 
+#import "base:intrinsics"
 #import "base:runtime"
 fmt :: #import "std:format"
 #import "std:math"
@@ -80,15 +81,15 @@ Choice_Read :: struct {
 // choices made meanwhile are kept, counts added). `path` "": in memory only. Call it on the interface's thread.
 choice_memory_open :: proc(m: ^Choice_Memory, s: ^State, path: string, o: Choice_Memory_Options = Choice_Memory_Options{}) {
 	m.options = o
-	if (m.entries.entries == nil) { m.entries = collections.map_alloc_make(os.heap_allocator(), string, Choice, 0) }
+	if (m.entries.entries == nil) { m.entries = collections.map_make(string, Choice, 0, os.heap_allocator()) }
 	if path == "" {
 		m.loaded = true
 		return
 	}
 	store.writer_open(&m.writer, path, wait_ms = CHOICE_SAVE_WAIT_MS, most_ms = CHOICE_SAVE_MOST_MS, allocator = os.heap_allocator())
 	m.saving = true
-	r := memory.allocator_new(os.heap_allocator(), Choice_Read)
-	r^ = {memory = m, path = strings.clone_or_empty(os.heap_allocator(), path), refs = 2}
+	r := (memory.new(Choice_Read, os.heap_allocator()) or_else nil)
+	r^ = {memory = m, path = (strings.clone(path, os.heap_allocator()) or_else ""), refs = 2}
 	m.read = r
 	task(s, choice_read_work, choice_read_done, r, choice_read_lost)
 }
@@ -115,20 +116,20 @@ Choice_Shared :: struct {
 choice_memory_acquire :: proc(s: ^State, path: string, o: Choice_Memory_Options = Choice_Memory_Options{}) -> ^Choice_Memory {
 	a := os.heap_allocator()
 	if path == "" {
-		sh := memory.allocator_new(a, Choice_Shared)
+		sh := (memory.new(Choice_Shared, a) or_else nil)
 		sh.refs = 1
 		choice_memory_open(&sh.memory, s, "", o)
 		return &sh.memory
 	}
 	sync.mutex_lock(&choice_shared_lock); defer sync.mutex_unlock(&choice_shared_lock)
-	if (choice_shared.entries == nil) { choice_shared = collections.map_alloc_make(a, string, ^Choice_Shared, 4) }
-	if sh, ok := collections.map_alloc_get(&choice_shared, path); ok {
+	if (choice_shared.entries == nil) { choice_shared = collections.map_make(string, ^Choice_Shared, 4, a) }
+	if sh, ok := collections.get(&choice_shared, path); ok {
 		sh.refs += 1
 		return &sh.memory
 	}
-	sh := memory.allocator_new(a, Choice_Shared)
-	sh.path, sh.refs = strings.clone_or_empty(a, path), 1
-	collections.map_alloc_set(&choice_shared, sh.path, sh)
+	sh := (memory.new(Choice_Shared, a) or_else nil)
+	sh.path, sh.refs = (strings.clone(path, a) or_else ""), 1
+	collections.set(&choice_shared, sh.path, sh)
 	choice_memory_open(&sh.memory, s, path, o)
 	return &sh.memory
 }
@@ -143,15 +144,15 @@ choice_memory_release :: proc(m: ^Choice_Memory) {
 		sync.mutex_lock(&choice_shared_lock); defer sync.mutex_unlock(&choice_shared_lock)
 		sh.refs -= 1
 		if sh.refs > 0 { return }
-		collections.map_alloc_delete_key(&choice_shared, sh.path)
-		if choice_shared.count == 0 { collections.map_alloc_destroy(&choice_shared); choice_shared = nil }
+		collections.remove(&choice_shared, sh.path)
+		if choice_shared.count == 0 { collections.destroy(&choice_shared); choice_shared = nil }
 		choice_memory_close(&sh.memory)
-		memory.allocator_free_string(a, sh.path)
-		memory.allocator_free_ptr(a, sh)
+		memory.free(sh.path, a)
+		memory.free(sh, a)
 		return
 	}
 	choice_memory_close(&sh.memory)
-	memory.allocator_free_ptr(a, sh)
+	memory.free(sh, a)
 }
 
 // Writes the choices now and waits for the disk: a program's end, a test.
@@ -173,8 +174,8 @@ choice_memory_close :: proc(m: ^Choice_Memory) {
 		choice_read_release(m.read)
 	}
 	if m.saving { store.writer_close(&m.writer) }
-	for _me0 in m.entries.entries { if _me0.state != .Occupied do continue; k := _me0.key; memory.allocator_free_string(os.heap_allocator(), k) }
-	collections.map_alloc_destroy(&m.entries)
+	for _me0 in m.entries.entries { if _me0.state != .Occupied do continue; k := _me0.key; memory.free(k, os.heap_allocator()) }
+	collections.destroy(&m.entries)
 	m^ = {}
 }
 
@@ -182,13 +183,13 @@ choice_memory_close :: proc(m: ^Choice_Memory) {
 // equal weights, the oldest). A key with a line break is not kept (a line of the file).
 choice_note :: proc(m: ^Choice_Memory, key: string, now_ms: i64 = i64(0)) {
 	if key == "" || strings.index_any(key, "\r\n") >= 0 { return }
-	if (m.entries.entries == nil) { m.entries = collections.map_alloc_make(os.heap_allocator(), string, Choice, 0) }
+	if (m.entries.entries == nil) { m.entries = collections.map_make(string, Choice, 0, os.heap_allocator()) }
 	now := now_ms != 0 ? now_ms : choice_now()
-	if e, ok := collections.map_alloc_get_ptr(&m.entries, key); ok {
+	if e := collections.get_ptr(&m.entries, key); e != nil {
 		e.count += 1
 		e.last_ms = now
 	} else {
-		collections.map_alloc_set(&m.entries, strings.clone_or_empty(os.heap_allocator(), key), {1, now})
+		collections.set(&m.entries, (strings.clone(key, os.heap_allocator()) or_else ""), {1, now})
 	}
 	choice_trim(m, key, now)
 	m.version += 1
@@ -198,7 +199,7 @@ choice_note :: proc(m: ^Choice_Memory, key: string, now_ms: i64 = i64(0)) {
 
 // A choice's weight: its count, halved every half-life since it was last made (0: never made).
 choice_weight :: proc(m: ^Choice_Memory, key: string, now_ms: i64 = i64(0)) -> f64 {
-	e, ok := collections.map_alloc_get(&m.entries, key)
+	e, ok := collections.get(&m.entries, key)
 	if !ok || e.count <= 0 { return 0 }
 	now := now_ms != 0 ? now_ms : choice_now()
 	age_days := f64(max(now - e.last_ms, 0)) / 86_400_000
@@ -217,12 +218,12 @@ choice_bonus :: proc(m: ^Choice_Memory, key: string, query: string, now_ms: i64 
 choice_recent :: proc(m: ^Choice_Memory, keys: []string, most := CHOICE_RECENT_MOST, now_ms: i64 = i64(0), allocator: Allocator = context.temp_allocator) -> []int {
 	Weighed :: struct { index: int, weight: f64 }
 	now := now_ms != 0 ? now_ms : choice_now()
-	found := collections.array_alloc_make(context.temp_allocator, Weighed, m.entries.count)
+	found := collections.array_make(Weighed, m.entries.count, context.temp_allocator)
 	for k, i in keys {
-		if w := choice_weight(m, k, now); w > 0 { collections.array_alloc_append(&found, Weighed{i, w}) }
+		if w := choice_weight(m, k, now); w > 0 { collections.append(&found, Weighed{i, w}) }
 	}
-	slice.stable_sort_by(collections.array_alloc_slice(&found), proc(a, b: Weighed) -> bool { return a.weight > b.weight })
-	out := memory.allocator_make_slice(allocator, int, int(min(found.count, max(most, 0))))
+	slice.stable_sort_by(collections.to_slice(&found), proc(a, b: Weighed) -> bool { return a.weight > b.weight })
+	out := (memory.make_slice(int, int(min(found.count, max(most, 0))), allocator) or_else nil)
 	for &o, i in out { o = found.data[i].index }
 	return out
 }
@@ -230,42 +231,42 @@ choice_recent :: proc(m: ^Choice_Memory, keys: []string, most := CHOICE_RECENT_M
 // The file's text: the header, then one line per choice, `count<tab>last_ms<tab>key`, in the keys' order (the same
 // choices make the same file).
 choice_memory_text :: proc(m: ^Choice_Memory, allocator: Allocator = context.temp_allocator) -> string {
-	keys := collections.array_alloc_make(context.temp_allocator, string, m.entries.count)
-	for _me0 in m.entries.entries { if _me0.state != .Occupied do continue; k := _me0.key; collections.array_alloc_append(&keys, k) }
-	slice.sort(collections.array_alloc_slice(&keys))
-	b := strings.allocator_builder_make(allocator)
-	strings.allocator_builder_append_string(&b, CHOICE_FILE_HEADER)
-	strings.allocator_builder_append_byte(&b, '\n')
-	for k in collections.array_alloc_slice(&keys) {
-		e := collections.map_alloc_get_or_zero(&m.entries, k)
-		fmt.printf_builder(&b, "%d\t%d\t%s\n", fmt.value(e.count), fmt.value(e.last_ms), fmt.value(k))
+	keys := collections.array_make(string, m.entries.count, context.temp_allocator)
+	for _me0 in m.entries.entries { if _me0.state != .Occupied do continue; k := _me0.key; collections.append(&keys, k) }
+	slice.sort(collections.to_slice(&keys))
+	b := strings.builder_make(0, allocator)
+	strings.builder_write_string(&b, CHOICE_FILE_HEADER)
+	strings.builder_write_byte(&b, '\n')
+	for k in collections.to_slice(&keys) {
+		e := (collections.get(&m.entries, k) or_else {})
+		fmt.write(&b, "{}\t{}\t{}\n", e.count, e.last_ms, k)
 	}
-	return strings.allocator_builder_to_string(&b)
+	return strings.to_string(&b)
 }
 
 // Adds the choices of a file's text to the memory: a choice it has already gets the file's count added, and the later
 // of the two times. A line that does not read is skipped; a text with another first line adds nothing (false).
 choice_memory_merge :: proc(m: ^Choice_Memory, text: string, now_ms: i64 = i64(0)) -> bool {
-	if (m.entries.entries == nil) { m.entries = collections.map_alloc_make(os.heap_allocator(), string, Choice, 0) }
+	if (m.entries.entries == nil) { m.entries = collections.map_make(string, Choice, 0, os.heap_allocator()) }
 	rest := strings.trim_prefix(text, "\uFEFF")
 	first := true
-	for raw in strings.split_lines_iterator(&rest) {
+	for raw in strings.lines_iterator(&rest) {
 		line := strings.trim_right(raw, "\r")
 		if first {
 			first = false
 			if line != CHOICE_FILE_HEADER { return false }
 			continue
 		}
-		parts := strings.split_n_alloc(context.temp_allocator, line, "\t", 3)
+		parts := (strings.split_n(line, "\t", 3, context.temp_allocator) or_else nil)
 		if len(parts) != 3 || parts[2] == "" { continue }
 		count, count_ok := strconv.parse_int(parts[0], 10)
 		last, last_ok := strconv.parse_i64(parts[1], 10)
 		if !count_ok || !last_ok || count <= 0 { continue }
-		if e, ok := collections.map_alloc_get_ptr(&m.entries, parts[2]); ok {
+		if e := collections.get_ptr(&m.entries, parts[2]); e != nil {
 			e.count += count
 			e.last_ms = max(e.last_ms, last)
 		} else {
-			collections.map_alloc_set(&m.entries, strings.clone_or_empty(os.heap_allocator(), parts[2]), {count, last})
+			collections.set(&m.entries, (strings.clone(parts[2], os.heap_allocator()) or_else ""), {count, last})
 		}
 	}
 	if first { return false }
@@ -280,7 +281,7 @@ choice_half_life :: proc(m: ^Choice_Memory) -> f64 {
 }
 
 @(private)
-choice_now :: proc() -> i64 { return (time.now())._nsec / 1_000_000 }
+choice_now :: proc() -> i64 { return i64(time.instant_to_unix_nanoseconds(time.instant_now()) / 1_000_000) }
 
 // Over the most, the lightest choices go (of equal weights, the oldest); `keep`, the choice just made, stays.
 @(private = "file")
@@ -296,22 +297,22 @@ choice_trim :: proc(m: ^Choice_Memory, keep: string, now: i64) {
 			if w < victim_weight || (w == victim_weight && e.last_ms < victim_last) { victim, victim_weight, victim_last = k, w, e.last_ms }
 		}
 		if victim == "" { break }
-		k, _ := collections.map_alloc_delete_key_kv(&m.entries, victim)
-		memory.allocator_free_string(os.heap_allocator(), k)
+		k, _, _ := collections.remove_kv(&m.entries, victim)
+		memory.free(k, os.heap_allocator())
 	}
 }
 
 // (on the writer's thread, at a close) The memory's text and the file's, merged as a read's answer merges them.
 @(private = "file")
-choice_merge_file :: proc(user: rawptr, disk: []byte, data: []byte, b: ^strings.Allocator_Builder) {
+choice_merge_file :: proc(user: rawptr, disk: []byte, data: []byte, b: ^strings.Builder) {
 	both := Choice_Memory{options = (^Choice_Memory_Options)(user)^}
 	defer {
-		for _me0 in both.entries.entries { if _me0.state != .Occupied do continue; k := _me0.key; memory.allocator_free_string(os.heap_allocator(), k) }
-		collections.map_alloc_destroy(&both.entries)
+		for _me0 in both.entries.entries { if _me0.state != .Occupied do continue; k := _me0.key; memory.free(k, os.heap_allocator()) }
+		collections.destroy(&both.entries)
 	}
 	_ = choice_memory_merge(&both, string(data))
 	_ = choice_memory_merge(&both, string(disk))
-	strings.allocator_builder_append_string(b, choice_memory_text(&both))
+	strings.builder_write_string(b, choice_memory_text(&both))
 }
 
 @(private = "file")
@@ -345,8 +346,8 @@ choice_read_lost :: proc(d: rawptr) { choice_read_release((^Choice_Read)(d)) }
 
 @(private = "file")
 choice_read_release :: proc(r: ^Choice_Read) {
-	if sync.atomic_sub(&r.refs, 1) != 1 { return }
-	memory.allocator_free_string(os.heap_allocator(), r.path)
-	memory.allocator_free_slice(os.heap_allocator(), r.data)
-	memory.allocator_free_ptr(os.heap_allocator(), r)
+	if intrinsics.atomic_sub(&r.refs, 1) != 1 { return }
+	memory.free(r.path, os.heap_allocator())
+	memory.free(r.data, os.heap_allocator())
+	memory.free(r, os.heap_allocator())
 }

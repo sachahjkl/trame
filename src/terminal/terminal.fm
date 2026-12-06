@@ -28,7 +28,6 @@
 
 #import "base:runtime"
 fmt :: #import "std:format"
-#import "std:io"
 #import "std:os"
 #import "std:strings"
 #import "std:sync"
@@ -94,7 +93,7 @@ Terminal :: struct {
 // What the threads and the posts share with the interface. Its memory is the heap's: the last reference frees it on
 // any thread.
 Core :: struct {
-	refs:        int,            // (atomic)
+	refs:        Atomic(int),
 	t:           ^Terminal,      // the interface's thread only: nil once destroyed
 	link:        ^ui.Task_Box,   // to the interface's thread (ui.task_link), past the State's end
 	command:     []string,       // the start's (copies)
@@ -119,16 +118,16 @@ Core :: struct {
 	pid:         int,
 	code:        int,            // the child's end
 	feeding:     collections.Array(u8),    // the interface's: the inbox, swapped out to be fed without the lock
-	resizes:     int,            // (atomic) the sizes the child was told: what a test counts
+	resizes:     Atomic(int),    // the sizes the child was told: what a test counts
 }
 
 // The Cores not yet freed: a child, a thread or a post of a terminal still ends (atomic).
-@(private = "file") live_cores: int
+@(private = "file") live_cores: Atomic(int)
 
 // Starts `o.command` (nil: the user's shell) on a pseudo-terminal, on a chore: returns at once, Starting. Call it on the
 // interface's thread of `s`. Without the emulation (vt.AVAILABLE false) it is Failed at once.
 start :: proc(s: ^ui.State, o: Options, allocator: Allocator = context.allocator) -> ^Terminal {
-	t := memory.allocator_new(allocator, Terminal)
+	t, _ := memory.new(Terminal, allocator)
 	t.allocator = allocator
 	t.options = o
 	t.options.command, t.options.dir, t.options.env = nil, "", nil
@@ -145,13 +144,13 @@ start :: proc(s: ^ui.State, o: Options, allocator: Allocator = context.allocator
 		return t
 	}
 	heap := os.heap_allocator()
-	c.command = memory.allocator_make_slice(heap, string, len(o.command))
-	for a, i in o.command { c.command[i] = strings.clone_or_empty(heap, a) }
-	c.dir = strings.clone_or_empty(heap, o.dir)
-	c.env = memory.allocator_make_slice(heap, string, len(o.env))
-	for e, i in o.env { c.env[i] = strings.clone_or_empty(heap, e) }
+	c.command, _ = memory.make_slice(string, len(o.command), heap)
+	for a, i in o.command { c.command[i] = (strings.clone(a, heap) or_else "") }
+	c.dir = (strings.clone(o.dir, heap) or_else "")
+	c.env, _ = memory.make_slice(string, len(o.env), heap)
+	for e, i in o.env { c.env[i] = (strings.clone(e, heap) or_else "") }
 	c.link = ui.task_link(s)
-	sync.atomic_add(&c.refs, 1)   // (the chore's)
+	c.refs.add(1)   // (the chore's)
 	ui.task(s, start_work, start_done, c, core_lost)
 	return t
 }
@@ -203,8 +202,8 @@ destroy :: proc(t: ^Terminal) {
 	core_release(c)
 	term.destroy(&t.view)
 	vt.destroy(t.emulation, t.allocator)
-	memory.allocator_free_string(t.allocator, t.why)
-	memory.allocator_free_ptr(t.allocator, t)
+	memory.free(t.why, t.allocator)
+	memory.free(t, t.allocator)
 }
 
 state :: proc(t: ^Terminal) -> State { return t.state }
@@ -240,7 +239,7 @@ recolour :: proc(t: ^Terminal, colours: vt.Colours) {
 
 // How many terminals still end: a child, a thread or a post that holds their shared part. A program's end (a test) may
 // wait, with a bound, until it is 0.
-live :: proc() -> int { return sync.atomic_load(&live_cores) }
+live :: proc() -> int { return live_cores.load() }
 
 ////////////////////////////////
 // The interface's side
@@ -248,7 +247,7 @@ live :: proc() -> int { return sync.atomic_load(&live_cores) }
 @(private = "file")
 fail :: proc(t: ^Terminal, why: string) {
 	t.state = .Failed
-	t.why = strings.clone_or_empty(t.allocator, why)
+	t.why = (strings.clone(why, t.allocator) or_else "")
 	if t.options.on_fail != nil { t.options.on_fail(t.options.user, t.why) }
 }
 
@@ -259,7 +258,7 @@ on_send :: proc(user: rawptr, bytes: string) {
 	if len(bytes) == 0 { return }
 	sync.mutex_lock(&c.lock)
 	if !c.closing {
-		collections.array_alloc_append_slice(&c.outbox, transmute([]u8)bytes)
+		collections.append_slice(&c.outbox, transmute([]u8)bytes)
 		sync.cond_broadcast(&c.work)
 	}
 	sync.mutex_unlock(&c.lock)
@@ -326,8 +325,8 @@ feed :: proc(c: ^Core) {
 	c.wake_posted = false
 	sync.cond_broadcast(&c.room)
 	sync.mutex_unlock(&c.lock)
-	vt.feed(t.emulation, string(collections.array_alloc_slice(&c.feeding)))
-	collections.array_alloc_clear(&c.feeding)
+	vt.feed(t.emulation, string(collections.to_slice(&c.feeding)))
+	collections.clear(&c.feeding)
 }
 
 ////////////////////////////////
@@ -336,31 +335,31 @@ feed :: proc(c: ^Core) {
 @(private = "file")
 core_new :: proc() -> ^Core {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	c := memory.allocator_new(context.allocator, Core)
-	c.refs = 1
-	c.outbox = collections.array_alloc_make(context.allocator, u8, 0)
-	c.inbox = collections.array_alloc_make(context.allocator, u8, 0)
-	c.feeding = collections.array_alloc_make(context.allocator, u8, 0)
-	sync.atomic_add(&live_cores, 1)
+	c, _ := memory.new(Core, context.allocator)
+	c.refs.store(1)
+	c.outbox = collections.array_make(u8, 0, context.allocator)
+	c.inbox = collections.array_make(u8, 0, context.allocator)
+	c.feeding = collections.array_make(u8, 0, context.allocator)
+	live_cores.add(1)
 	return c
 }
 
 @(private = "file")
 core_release :: proc(c: ^Core) {
-	if sync.atomic_sub(&c.refs, 1) != 1 { return }
+	if c.refs.sub(1) != 1 { return }
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	for a in c.command { memory.allocator_free_string(context.allocator, a) }
-	memory.allocator_free_slice(context.allocator, c.command)
-	memory.allocator_free_string(context.allocator, c.dir)
-	for e in c.env { memory.allocator_free_string(context.allocator, e) }
-	memory.allocator_free_slice(context.allocator, c.env)
-	collections.array_alloc_destroy(&c.outbox)
-	collections.array_alloc_destroy(&c.inbox)
-	collections.array_alloc_destroy(&c.feeding)
-	memory.allocator_free_string(context.allocator, c.why)
+	for a in c.command { memory.free(a, context.allocator) }
+	memory.free(c.command, context.allocator)
+	memory.free(c.dir, context.allocator)
+	for e in c.env { memory.free(e, context.allocator) }
+	memory.free(c.env, context.allocator)
+	collections.destroy(&c.outbox)
+	collections.destroy(&c.inbox)
+	collections.destroy(&c.feeding)
+	memory.free(c.why, context.allocator)
 	ui.task_link_release(c.link)
-	memory.allocator_free_ptr(context.allocator, c)
-	sync.atomic_sub(&live_cores, 1)
+	memory.free(c, context.allocator)
+	live_cores.sub(1)
 }
 
 // A post or the start's answer that will never run (the State went): its reference goes.
@@ -370,7 +369,7 @@ core_lost :: proc(d: rawptr) { core_release((^Core)(d)) }
 // `fn(c)` on the interface's thread, with a reference of its own.
 @(private = "file")
 core_post :: proc(c: ^Core, fn: ui.Post_Proc) {
-	sync.atomic_add(&c.refs, 1)
+	c.refs.add(1)
 	ui.task_link_post(c.link, fn, c, core_lost)
 }
 
@@ -392,18 +391,18 @@ start_work :: proc(d: rawptr) {
 		shell[0] = user_shell()
 		command = shell[:]
 	}
-	defer if len(c.command) == 0 { memory.allocator_free_string(context.allocator, shell[0]) }
+	defer if len(c.command) == 0 { memory.free(shell[0], context.allocator) }
 	process, _ := os.environ_list(context.allocator)
 	env := environment(process, c.env)
 	p, err := pty.start({command = command, dir = c.dir, env = env, cols = size.x, rows = size.y})
-	memory.allocator_free_slice(context.allocator, env)
-	for e in process { memory.allocator_free_string(context.allocator, e) }
-	memory.allocator_free_slice(context.allocator, process)
+	memory.free(env, context.allocator)
+	for e in process { memory.free(e, context.allocator) }
+	memory.free(process, context.allocator)
 	if err != .None {
-		if err == io.Error.Unsupported {
-			c.why = strings.clone_or_empty(context.allocator, "no pseudo-terminal on this system")
+		if err == .Unsupported {
+			c.why = (strings.clone("no pseudo-terminal on this system", context.allocator) or_else "")
 		} else {
-			c.why = fmt.printf_alloc(context.allocator, "%s: %s", fmt.value(command[0]), fmt.value(os.error_string(err)))
+			c.why = fmt.to_string("{}: {}", command[0], os.error_string(err), allocator = context.allocator)
 		}
 		return
 	}
@@ -421,7 +420,7 @@ start_work :: proc(d: rawptr) {
 	// (out of the lock: the interface's keys and sizes take it. A destroy from now on is the keeper's: it joins these)
 	ctx := Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
 	ctx.allocator = os.heap_allocator()
-	sync.atomic_add(&c.refs, 3)
+	c.refs.add(3)
 	c.reader = thread.create_and_start_with_data(rawptr(c), reader_run, ctx)
 	c.writer = thread.create_and_start_with_data(rawptr(c), writer_run, ctx)
 	thread.create_and_start_with_data(rawptr(c), keeper_run, ctx, self_cleanup = true)
@@ -431,11 +430,11 @@ start_work :: proc(d: rawptr) {
 @(private = "file")
 user_shell :: proc() -> string {
 	#if target.OS == .Windows {
-		if s, ok := os.lookup_env(context.allocator, "COMSPEC"); ok && s != "" { return s }
-		return strings.clone_or_empty(context.allocator, "cmd.exe")
+		if s, ok := os.lookup_env("COMSPEC", context.allocator); ok && s != "" { return s }
+		return (strings.clone("cmd.exe", context.allocator) or_else "")
 	} else {
-		if s, ok := os.lookup_env(context.allocator, "SHELL"); ok && s != "" { return s }
-		return strings.clone_or_empty(context.allocator, "/bin/sh")
+		if s, ok := os.lookup_env("SHELL", context.allocator); ok && s != "" { return s }
+		return (strings.clone("/bin/sh", context.allocator) or_else "")
 	}
 }
 
@@ -444,7 +443,7 @@ user_shell :: proc() -> string {
 // `process`'s and `extra`'s: delete the slice only.
 @(private = "file")
 environment :: proc(process, extra: []string) -> []string {
-	out := collections.array_alloc_make(context.allocator, string, len(process) + len(extra) + 2)
+	out := collections.array_make(string, len(process) + len(extra) + 2, context.allocator)
 	given :: proc(list: []string, name: string) -> bool {
 		for e in list { if same_name(env_name(e), name) { return true } }
 		return false
@@ -452,12 +451,12 @@ environment :: proc(process, extra: []string) -> []string {
 	for e in process {
 		name := env_name(e)
 		if same_name(name, "TERM") || same_name(name, "COLORTERM") || given(extra, name) { continue }
-		collections.array_alloc_append(&out, e)
+		collections.append(&out, e)
 	}
-	if !given(extra, "TERM") { collections.array_alloc_append(&out, "TERM=" + TERM_DEFAULT) }
-	if !given(extra, "COLORTERM") { collections.array_alloc_append(&out, "COLORTERM=" + COLORTERM_DEFAULT) }
-	collections.array_alloc_append_slice(&out, extra)
-	return collections.array_alloc_slice(&out)
+	if !given(extra, "TERM") { collections.append(&out, "TERM=" + TERM_DEFAULT) }
+	if !given(extra, "COLORTERM") { collections.append(&out, "COLORTERM=" + COLORTERM_DEFAULT) }
+	collections.append_slice(&out, extra)
+	return collections.to_slice(&out)
 }
 
 @(private = "file")
@@ -476,8 +475,8 @@ same_name :: proc(a, b: string) -> bool {
 @(private = "file")
 reader_run :: proc(d: rawptr) {
 	c := (^Core)(d)
-	buf := memory.allocator_make_slice(context.allocator, u8, int(READ_CHUNK))
-	defer memory.allocator_free_slice(context.allocator, buf)
+	buf, _ := memory.make_slice(u8, int(READ_CHUNK), context.allocator)
+	defer memory.free(buf, context.allocator)
 	for {
 		n, err := pty.read(c.p, buf)
 		if n <= 0 || err != .None { break }
@@ -485,7 +484,7 @@ reader_run :: proc(d: rawptr) {
 		for c.inbox.count >= INBOX_MOST && !c.closing { sync.cond_wait(&c.room, &c.lock) }
 		post := false
 		if !c.closing {
-			collections.array_alloc_append_slice(&c.inbox, buf[:n])
+			collections.append_slice(&c.inbox, buf[:n])
 			post = !c.wake_posted
 			c.wake_posted = true
 		}
@@ -504,16 +503,16 @@ reader_run :: proc(d: rawptr) {
 @(private = "file")
 writer_run :: proc(d: rawptr) {
 	c := (^Core)(d)
-	mine := collections.array_alloc_make(context.allocator, u8, 0)
-	defer collections.array_alloc_destroy(&mine)
+	mine := collections.array_make(u8, 0, context.allocator)
+	defer collections.destroy(&mine)
 	for {
 		sync.mutex_lock(&c.lock)
 		for !c.closing && c.outbox.count == 0 { sync.cond_wait(&c.work, &c.lock) }
 		if c.closing { sync.mutex_unlock(&c.lock); break }
 		mine, c.outbox = c.outbox, mine
 		sync.mutex_unlock(&c.lock)
-		_, _ = pty.write(c.p, collections.array_alloc_slice(&mine))   // (an error: the child is gone, and its end comes through the reader)
-		collections.array_alloc_clear(&mine)
+		_, _ = pty.write(c.p, collections.to_slice(&mine))   // (an error: the child is gone, and its end comes through the reader)
+		collections.clear(&mine)
 	}
 	core_release(c)
 }
@@ -535,7 +534,7 @@ keeper_run :: proc(d: rawptr) {
 		if stop { pty.stop(c.p) }
 		if resize {
 			_ = pty.resize(c.p, size.x, size.y)
-			sync.atomic_add(&c.resizes, 1)
+			c.resizes.add(1)
 			sync.mutex_lock(&c.lock)
 			c.size_told = size
 			sync.mutex_unlock(&c.lock)
@@ -566,12 +565,12 @@ Group :: struct {
 group_add :: proc(g: ^Group, t: ^Terminal) {
 	if t == nil || t.group == g { return }
 	t.group = g
-	collections.array_alloc_append(&g.list, t)
+	collections.append(&g.list, t)
 }
 
 // (destroy calls it)
 group_remove :: proc(g: ^Group, t: ^Terminal) {
-	for x, i in collections.array_alloc_slice(&g.list) { if x == t { collections.array_alloc_ordered_remove(&g.list, i); break } }
+	for x, i in collections.to_slice(&g.list) { if x == t { collections.ordered_remove(&g.list, i); break } }
 	if g.focused == t { g.focused = nil }
 	if g.pressed == t { g.pressed = nil }
 	t.group = nil
@@ -579,13 +578,13 @@ group_remove :: proc(g: ^Group, t: ^Terminal) {
 
 group_destroy :: proc(g: ^Group) {
 	for g.list.count > 0 { destroy(g.list.data[g.list.count - 1]) }
-	collections.array_alloc_destroy(&g.list)
+	collections.destroy(&g.list)
 	g^ = {}
 }
 
 // Before a window's build: what it shows is shown again only if it is built.
 group_begin :: proc(g: ^Group, st: ^ui.State) {
-	for t in collections.array_alloc_slice(&g.list) { if t.built_in == st { t.shown = false } }
+	for t in collections.to_slice(&g.list) { if t.built_in == st { t.shown = false } }
 }
 
 // After a window's build (its late views too): a grid of it that was not built loses the keys and the press.
@@ -599,7 +598,7 @@ group_end :: proc(g: ^Group, st: ^ui.State) {
 
 // The grid of window `st` under `at` (nil: none).
 group_at :: proc(g: ^Group, st: ^ui.State, at: [2]f32) -> ^Terminal {
-	for t in collections.array_alloc_slice(&g.list) { if t.shown && t.built_in == st && term.contains(&t.view, at) { return t } }
+	for t in collections.to_slice(&g.list) { if t.shown && t.built_in == st && term.contains(&t.view, at) { return t } }
 	return nil
 }
 

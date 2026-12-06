@@ -81,7 +81,7 @@ Job :: struct {
 	sent:         win.HANDLE,   // auto-reset: a WebSocket send completed (or failed)
 	stop:         win.HANDLE,   // manual-reset: ws_stop
 	closed:       win.HANDLE,   // manual-reset: the last of our handles said HANDLE_CLOSING
-	open:         i32,          // atomic: our handles (the request, the socket) not yet closing
+	open:         Atomic(i32),  // atomic: our handles (the request, the socket) not yet closing
 	failure:      u32,          // done's: 0, or the error of the operation
 	bytes:        u32,          // done's: what a read or a receive gave
 	kind:         i32,          // done's: a receive's buffer type
@@ -130,7 +130,7 @@ on_status :: proc "system" (h: HINTERNET, ctx: uintptr, status: u32, info: rawpt
 			win.SetEvent(j.done)
 		}
 	case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
-		if intrinsics.atomic_sub(&j.open, 1) == 1 { win.SetEvent(j.closed) }
+		if j.open.sub(1, .Acq_Rel) == 1 { win.SetEvent(j.closed) }
 	}
 }
 
@@ -138,8 +138,8 @@ on_status :: proc "system" (h: HINTERNET, ctx: uintptr, status: u32, info: rawpt
 // the job as its context.
 @(private)
 job_start :: proc(method: string, u: Url, req: Request) -> (j: ^Job, err: Error) {
-	j = memory.allocator_new(context.allocator, Job)
-	j.chunk = memory.allocator_make_slice(context.allocator, u8, int(JOB_CHUNK))
+	j = (memory.new(Job, context.allocator) or_else nil)
+	j.chunk = (memory.make_slice(u8, int(JOB_CHUNK), context.allocator) or_else nil)
 	j.done = win.CreateEventW(nil, false, false, nil)
 	j.sent = win.CreateEventW(nil, false, false, nil)
 	j.stop = win.CreateEventW(nil, true, false, nil)
@@ -164,10 +164,10 @@ job_start :: proc(method: string, u: Url, req: Request) -> (j: ^Job, err: Error)
 		job_end(j)
 		return nil, .Unreachable
 	}
-	sync.atomic_add(&j.open, 1)
+	_ = j.open.add(1, .Acq_Rel)
 	winhttp_compression(j.request, req)
 	for hd in req.headers {
-		line := win.utf8_to_wstring((strings.concatenate(context.temp_allocator, []string{hd.name, ": ", hd.value}) or_else ""))
+		line := win.utf8_to_wstring((strings.concatenate([]string{hd.name, ": ", hd.value}, context.temp_allocator) or_else ""))
 		if !WinHttpAddRequestHeaders(j.request, line, WINHTTP_NO_LENGTH, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE) { job_end(j); return nil, .Bad_Request }
 	}
 	return j, .None
@@ -182,7 +182,7 @@ Job_Wait :: enum {
 
 // Until `event`, the job's stop event (when `stoppable`), `stop` asked, or the deadline.
 @(private)
-job_wait :: proc(j: ^Job, event: win.HANDLE, deadline: time.Tick, bounded: bool, stoppable: bool, stop: ^Stop) -> Job_Wait {
+job_wait :: proc(j: ^Job, event: win.HANDLE, deadline: time.Monotonic_Instant, bounded: bool, stoppable: bool, stop: ^Stop) -> Job_Wait {
 	handles := [2]win.HANDLE{event, j.stop}
 	for {
 		slice := STOP_POLL_MS
@@ -221,14 +221,14 @@ job_handshake :: proc(j: ^Job, stoppable: bool, stop: ^Stop, body: []u8 = nil) -
 job_end :: proc(j: ^Job) {
 	if j.socket != nil { WinHttpCloseHandle(j.socket) }
 	if j.request != nil { WinHttpCloseHandle(j.request) }
-	if sync.atomic_load(&j.open) > 0 && win.WaitForSingleObject(j.closed, JOB_END_LIMIT_MS) != win.WAIT_OBJECT_0 { return }
+	if j.open.load(.Acquire) > 0 && win.WaitForSingleObject(j.closed, JOB_END_LIMIT_MS) != win.WAIT_OBJECT_0 { return }
 	if j.connect != nil { WinHttpCloseHandle(j.connect) }
 	if j.session != nil { WinHttpCloseHandle(j.session) }
 	for e in ([]win.HANDLE{j.done, j.sent, j.stop, j.closed}) {
 		if e != nil { win.CloseHandle(e) }
 	}
-	memory.allocator_free_slice(context.allocator, j.chunk)
-	memory.allocator_free_ptr(context.allocator, j)
+	memory.free(j.chunk, context.allocator)
+	memory.free(j, context.allocator)
 }
 
 events_system :: proc(url: string, req: Request, parser: ^Event_Parser, on_event: Event_Proc, user: rawptr, stop: ^Stop) -> (status: int, err: Error) {

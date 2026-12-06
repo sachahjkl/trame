@@ -97,7 +97,7 @@ into_timescale :: proc(seconds: f64, #any_int timescale: i64) -> i64 {
 presentation_span :: proc(t: ^Track_State) -> f64 {
 	if t.mp4.samples.count == 0 { return 0 }
 	lowest, highest := math.inf_f64(1), math.inf_f64(-1)
-	for s in collections.array_alloc_slice(&t.mp4.samples) {
+	for s in collections.to_slice(&t.mp4.samples) {
 		lowest = min(lowest, s.timestamp)
 		highest = max(highest, s.timestamp + s.duration)
 	}
@@ -135,12 +135,13 @@ mp4_start :: proc(m: ^Muxer, o: Mp4_Options) -> Error {
 		mp.fast_start = m.writer.sink == .Memory ? .In_Memory : .Off
 	}
 	mp.fragmented = mp.fast_start == .Fragmented
-	mp.creation_time = time.time_unix_seconds(m.creation_time) + TIMESTAMP_OFFSET
+	unix_sec, _ := time.instant_to_unix_seconds(m.creation_time)
+	mp.creation_time = unix_sec + TIMESTAMP_OFFSET
 	mp.minimum_fragment = o.minimum_fragment_duration > 0 ? o.minimum_fragment_duration : 1
 	mp.next_fragment = 1
 	mp.max_written_timestamp = math.inf_f64(-1)
-	mp.chunks = collections.array_alloc_make(m.allocator, ^Chunk, 0)
-	mp.scratch = collections.array_alloc_make(m.allocator, u8, 0)
+	mp.chunks = collections.array_make(^Chunk, 0, m.allocator)
+	mp.scratch = collections.array_make(u8, 0, m.allocator)
 	return .None
 }
 
@@ -155,7 +156,7 @@ mp4_track_init :: proc(m: ^Muxer, t: ^Track_State) {
 	} else {
 		tr.timescale = i64(t.audio.sample_rate)
 	}
-	queue.queue_init(&tr.sample_queue, m.allocator, 64)
+	tr.sample_queue = queue.queue_make(^Sample, 64, m.allocator)
 }
 
 // The ftyp, and without fast start the mdat whose size finalize writes: when the tracks are known (the first packet).
@@ -164,8 +165,8 @@ write_header :: proc(m: ^Muxer) {
 	mp := &m.mp4
 	mp.wrote_header = true
 	holds_avc := false
-	for t in collections.array_alloc_slice(&m.tracks) { if t.is_video && t.video.codec == .AVC { holds_avc = true } }
-	collections.array_alloc_clear(&mp.scratch)
+	for t in collections.to_slice(&m.tracks) { if t.is_video && t.video.codec == .AVC { holds_avc = true } }
+	collections.clear(&mp.scratch)
 	mp4_ftyp(&mp.scratch, mp.fragmented, holds_avc)
 	if mp.fast_start == .Off {
 		// A large size reserved by default; finalize writes the size it needs
@@ -174,7 +175,7 @@ write_header :: proc(m: ^Muxer) {
 		put_fourcc(&mp.scratch, "mdat")
 		put_u64(&mp.scratch, MAX_BOX_HEADER_SIZE)
 	}
-	writer_write(&m.writer, collections.array_alloc_slice(&mp.scratch))
+	writer_write(&m.writer, collections.to_slice(&mp.scratch))
 	writer_flush(&m.writer)
 }
 
@@ -194,7 +195,7 @@ mp4_add_packet :: proc(m: ^Muxer, t: ^Track_State, data: []u8, timestamp, durati
 				if !ok { return .No_Parameter_Sets }
 				// (4:2:0 crops by pairs of pixels: an odd side is coded one pixel larger, and the track keeps the true size)
 				if !size_fits(sps.display_width, t.video.width) || !size_fits(sps.display_height, t.video.height) {
-					memory.allocator_free_slice(context.allocator, record)
+					memory.free(record, context.allocator)
 					return .Size_Mismatch
 				}
 				t.description = record
@@ -204,12 +205,12 @@ mp4_add_packet :: proc(m: ^Muxer, t: ^Track_State, data: []u8, timestamp, durati
 			units := annex_b_units(data)
 			if units.count == 0 { return .Invalid_Packet }   // not Annex B
 			// The SPS and PPS stay in the samples: they can also appear in the middle of a stream and change it
-			packet = length_prefixed(collections.array_alloc_slice(&units))
+			packet = length_prefixed(collections.to_slice(&units))
 		} else {
 			packet = clone(data)
 		}
 		if err := order_check(&t.order, timestamp, key); err != .None {
-			memory.allocator_free_slice(context.allocator, packet)
+			memory.free(packet, context.allocator)
 			return err
 		}
 		register_sample(m, t, new_sample(packet, timestamp, duration, key, 0))
@@ -241,10 +242,10 @@ mp4_add_packet :: proc(m: ^Muxer, t: ^Track_State, data: []u8, timestamp, durati
 		preroll = -tr.preroll_history.count
 		samples := opus_packet_samples(packet)
 		tr.preroll_accumulated += samples
-		collections.array_alloc_append(&tr.preroll_history, samples)
+		collections.append(&tr.preroll_history, samples)
 		for tr.preroll_history.count > 1 && tr.preroll_accumulated - tr.preroll_history.data[0] >= OPUS_PREROLL_SAMPLES {
 			tr.preroll_accumulated -= tr.preroll_history.data[0]
-			collections.array_alloc_ordered_remove(&tr.preroll_history, 0)
+			collections.ordered_remove(&tr.preroll_history, 0)
 		}
 	}
 	tr.preroll_packets += 1
@@ -254,7 +255,7 @@ mp4_add_packet :: proc(m: ^Muxer, t: ^Track_State, data: []u8, timestamp, durati
 
 @(private = "file")
 new_sample :: proc(data: []u8, timestamp, duration: f64, key: bool, preroll: int) -> ^Sample {
-	s := memory.allocator_new(context.allocator, Sample)
+	s := (memory.new(Sample, context.allocator) or_else nil)
 	s^ = {
 		timestamp        = timestamp,
 		decode_timestamp = timestamp,
@@ -283,15 +284,15 @@ process_timestamps :: proc(m: ^Muxer, t: ^Track_State, next: ^Sample = nil) {
 	if tr.timestamp_queue.count == 0 { return }
 	fragmented := m.mp4.fragmented
 
-	sorted := memory.allocator_make_slice(context.temp_allocator, f64, tr.timestamp_queue.count)
-	for s, i in collections.array_alloc_slice(&tr.timestamp_queue) { sorted[i] = s.timestamp }
+	sorted := (memory.make_slice(f64, tr.timestamp_queue.count, context.temp_allocator) or_else nil)
+	for s, i in collections.to_slice(&tr.timestamp_queue) { sorted[i] = s.timestamp }
 	slice.sort(sorted)
 	if !tr.has_start_offset {
 		tr.start_offset = fragmented ? min(sorted[0], 0) : sorted[0]
 		tr.has_start_offset = true
 	}
 
-	for s, i in collections.array_alloc_slice(&tr.timestamp_queue) {
+	for s, i in collections.to_slice(&tr.timestamp_queue) {
 		s.decode_timestamp = sorted[i]
 		offset := into_timescale(s.timestamp - s.decode_timestamp, tr.timescale)
 		duration := into_timescale(s.duration, tr.timescale)
@@ -310,27 +311,27 @@ process_timestamps :: proc(m: ^Muxer, t: ^Track_State, next: ^Sample = nil) {
 					if last > 0 && tr.time_to_sample.data[last - 1].delta == delta {
 						// The same delta as the entry before: merge the two
 						tr.time_to_sample.data[last - 1].count += 1
-						collections.array_alloc_pop_or_zero(&tr.time_to_sample)
+						(collections.pop(&tr.time_to_sample) or_else {})
 						last -= 1
 					}
 				} else if tr.time_to_sample.data[last].delta != delta {
 					// The delta changed: a new entry reaches the current sample
 					tr.time_to_sample.data[last].count -= 1
-					collections.array_alloc_append(&tr.time_to_sample, Stts_Entry{1, delta})
+					collections.append(&tr.time_to_sample, Stts_Entry{1, delta})
 					last += 1
 				}
 				if tr.time_to_sample.data[last].delta == duration {
 					tr.time_to_sample.data[last].count += 1
 				} else {
 					// A new entry keeps the last sample's true duration
-					collections.array_alloc_append(&tr.time_to_sample, Stts_Entry{1, duration})
+					collections.append(&tr.time_to_sample, Stts_Entry{1, duration})
 				}
 
 				last_offset := tr.composition_offsets.count - 1
 				if tr.composition_offsets.data[last_offset].offset == offset {
 					tr.composition_offsets.data[last_offset].count += 1
 				} else {
-					collections.array_alloc_append(&tr.composition_offsets, Ctts_Entry{1, offset})
+					collections.append(&tr.composition_offsets, Ctts_Entry{1, offset})
 				}
 			}
 		} else {
@@ -338,13 +339,13 @@ process_timestamps :: proc(m: ^Muxer, t: ^Track_State, next: ^Sample = nil) {
 			tr.last_units = s.decode_timestamp * f64(tr.timescale)
 			tr.has_last_units = true
 			if !fragmented {
-				collections.array_alloc_append(&tr.time_to_sample, Stts_Entry{1, duration})
-				collections.array_alloc_append(&tr.composition_offsets, Ctts_Entry{1, offset})
+				collections.append(&tr.time_to_sample, Stts_Entry{1, duration})
+				collections.append(&tr.composition_offsets, Ctts_Entry{1, offset})
 			}
 		}
 		tr.last_sample = s
 	}
-	collections.array_alloc_clear(&tr.timestamp_queue)
+	collections.clear(&tr.timestamp_queue)
 
 	if next != nil && tr.last_sample.units_to_next == 0 {
 		// The next key frame gives a guess of the last sample's duration, so that a fragment's last sample does not
@@ -358,7 +359,7 @@ process_timestamps :: proc(m: ^Muxer, t: ^Track_State, next: ^Sample = nil) {
 register_sample :: proc(m: ^Muxer, t: ^Track_State, s: ^Sample) {
 	s.units_to_next = into_timescale(s.duration, t.mp4.timescale)   // (refined by process_timestamps)
 	if s.key { process_timestamps(m, t, s) }
-	collections.array_alloc_append(&t.mp4.timestamp_queue, s)
+	collections.append(&t.mp4.timestamp_queue, s)
 	queue.queue_push_back(&t.mp4.sample_queue, s)
 	interleave(m, false)
 }
@@ -369,11 +370,11 @@ interleave :: proc(m: ^Muxer, final: bool) {
 	for {
 		best: ^Track_State
 		lowest := math.inf_f64(1)
-		for t in collections.array_alloc_slice(&m.tracks) {
+		for t in collections.to_slice(&m.tracks) {
 			n := queue.queue_len(&t.mp4.sample_queue)
 			if !final && n == 0 && !t.closed { return }
 			if n > 0 {
-				front := queue.queue_front(&t.mp4.sample_queue)
+				front, _ := queue.queue_front(&t.mp4.sample_queue)
 				if front.timestamp < lowest {
 					best = t
 					lowest = front.timestamp
@@ -381,7 +382,8 @@ interleave :: proc(m: ^Muxer, final: bool) {
 			}
 		}
 		if best == nil { return }
-		add_sample_to_track(m, best, queue.queue_pop_front_or_zero(&best.mp4.sample_queue))
+		best_s, _ := queue.queue_pop_front(&best.mp4.sample_queue)
+		add_sample_to_track(m, best, best_s)
 	}
 }
 
@@ -389,7 +391,7 @@ interleave :: proc(m: ^Muxer, final: bool) {
 add_sample_to_track :: proc(m: ^Muxer, t: ^Track_State, s: ^Sample) {
 	mp := &m.mp4
 	tr := &t.mp4
-	if !mp.fragmented { collections.array_alloc_append(&tr.samples, s) }
+	if !mp.fragmented { collections.append(&tr.samples, s) }
 
 	begin_new := false
 	if tr.current_chunk == nil {
@@ -401,11 +403,12 @@ add_sample_to_track :: proc(m: ^Muxer, t: ^Track_State, s: ^Sample) {
 		if mp.fragmented {
 			// A fragment ends only when every track can start the next one with a key frame
 			key_everywhere := true
-			for other in collections.array_alloc_slice(&m.tracks) {
+			for other in collections.to_slice(&m.tracks) {
 				if other == t {
 					if !s.key { key_everywhere = false }
 				} else if queue.queue_len(&other.mp4.sample_queue) > 0 {
-					if !queue.queue_front(&other.mp4.sample_queue).key { key_everywhere = false }
+					front, _ := queue.queue_front(&other.mp4.sample_queue)
+					if !front.key { key_everywhere = false }
 				} else if !other.closed {
 					key_everywhere = false
 				}
@@ -423,18 +426,18 @@ add_sample_to_track :: proc(m: ^Muxer, t: ^Track_State, s: ^Sample) {
 		if !mp.fragmented {
 			// The other tracks' chunks may end too (samples come interleaved by timestamp). Chunks go out in
 			// chronological order: some players behave better so
-			ending := collections.array_alloc_make(context.temp_allocator, ^Track_State, 0)
-			for other in collections.array_alloc_slice(&m.tracks) {
+			ending := collections.array_make(^Track_State, 0, context.temp_allocator)
+			for other in collections.to_slice(&m.tracks) {
 				c := other.mp4.current_chunk
-				if c != nil && s.timestamp - c.start_timestamp >= MIN_CHUNK_DURATION { collections.array_alloc_append(&ending, other) }
+				if c != nil && s.timestamp - c.start_timestamp >= MIN_CHUNK_DURATION { collections.append(&ending, other) }
 			}
-			slice.stable_sort_by(collections.array_alloc_slice(&ending), by_chunk_start)
-			for other in collections.array_alloc_slice(&ending) { finalize_current_chunk(m, other) }
+			slice.stable_sort_by(collections.to_slice(&ending), by_chunk_start)
+			for other in collections.to_slice(&ending) { finalize_current_chunk(m, other) }
 		}
-		tr.current_chunk = memory.allocator_new(context.allocator, Chunk)
+		tr.current_chunk = (memory.new(Chunk, context.allocator) or_else nil)
 		tr.current_chunk.start_timestamp = s.timestamp
 	}
-	collections.array_alloc_append(&tr.current_chunk.samples, s)
+	collections.append(&tr.current_chunk.samples, s)
 	if mp.fragmented { mp.max_written_timestamp = max(mp.max_written_timestamp, s.timestamp) }
 }
 
@@ -449,19 +452,19 @@ finalize_current_chunk :: proc(m: ^Muxer, t: ^Track_State) {
 	tr := &t.mp4
 	chunk := tr.current_chunk
 	tr.current_chunk = nil
-	collections.array_alloc_append(&tr.chunks, chunk)
-	collections.array_alloc_append(&m.mp4.chunks, chunk)
+	collections.append(&tr.chunks, chunk)
+	collections.append(&m.mp4.chunks, chunk)
 
 	n := i64(chunk.samples.count)
 	if tr.chunk_table.count == 0 || tr.chunk_table.data[tr.chunk_table.count - 1].samples_per_chunk != n {
-		collections.array_alloc_append(&tr.chunk_table, Stsc_Entry{i64(tr.chunks.count), n})   // (chunks count from 1)
+		collections.append(&tr.chunk_table, Stsc_Entry{i64(tr.chunks.count), n})   // (chunks count from 1)
 	}
 	if m.mp4.fast_start == .In_Memory { return }   // (finalize lays the chunks out)
 
 	chunk.offset = m.writer.pos
-	for s in collections.array_alloc_slice(&chunk.samples) {
+	for s in collections.to_slice(&chunk.samples) {
 		writer_write(&m.writer, s.data)
-		memory.allocator_free_slice(context.allocator, s.data)
+		memory.free(s.data, context.allocator)
 		s.data = nil
 	}
 	writer_flush(&m.writer)
@@ -475,14 +478,14 @@ finalize_fragment :: proc(m: ^Muxer, flush: bool) {
 	if !mp.wrote_moov {
 		// The moov goes out with the first fragment: every decoder configuration is known by then
 		mp.wrote_moov = true
-		collections.array_alloc_clear(&mp.scratch)
+		collections.clear(&mp.scratch)
 		mp4_moov(m, &mp.scratch)
-		writer_write(w, collections.array_alloc_slice(&mp.scratch))
+		writer_write(w, collections.to_slice(&mp.scratch))
 	}
 
 	// Not every track needs to be in every fragment
-	in_fragment := collections.array_alloc_make(context.temp_allocator, ^Track_State, 0)
-	for t in collections.array_alloc_slice(&m.tracks) { if t.mp4.current_chunk != nil { collections.array_alloc_append(&in_fragment, t) } }
+	in_fragment := collections.array_make(^Track_State, 0, context.temp_allocator)
+	for t in collections.to_slice(&m.tracks) { if t.mp4.current_chunk != nil { collections.append(&in_fragment, t) } }
 	if in_fragment.count == 0 {
 		if flush { writer_flush(w) }
 		return
@@ -492,19 +495,19 @@ finalize_fragment :: proc(m: ^Muxer, flush: bool) {
 	mp.next_fragment += 1
 
 	// A moof made once to measure it: where the mdat after it begins
-	collections.array_alloc_clear(&mp.scratch)
-	mp4_moof(&mp.scratch, sequence, collections.array_alloc_slice(&in_fragment))
+	collections.clear(&mp.scratch)
+	mp4_moof(&mp.scratch, sequence, collections.to_slice(&in_fragment))
 	moof_offset := w.pos
 	mdat_start := moof_offset + i64(mp.scratch.count)
 
 	position := mdat_start + MIN_BOX_HEADER_SIZE
-	for t, i in collections.array_alloc_slice(&in_fragment) {
+	for t, i in collections.to_slice(&in_fragment) {
 		c := t.mp4.current_chunk
 		c.offset = position
 		c.moof_offset = moof_offset
 		c.traf_index = i
 		c.start_timestamp -= t.mp4.start_offset
-		for s in collections.array_alloc_slice(&c.samples) {
+		for s in collections.to_slice(&c.samples) {
 			position += i64(s.size)
 			s.timestamp -= t.mp4.start_offset
 			s.decode_timestamp -= t.mp4.start_offset
@@ -515,12 +518,12 @@ finalize_fragment :: proc(m: ^Muxer, flush: bool) {
 	if large {
 		// Mediabunny shifts the offsets by the larger header (a WebKit bug with offsets made for it from the start);
 		// the size counts that header too (Mediabunny leaves it 8 bytes short)
-		for t in collections.array_alloc_slice(&in_fragment) { t.mp4.current_chunk.offset += MAX_BOX_HEADER_SIZE - MIN_BOX_HEADER_SIZE }
+		for t in collections.to_slice(&in_fragment) { t.mp4.current_chunk.offset += MAX_BOX_HEADER_SIZE - MIN_BOX_HEADER_SIZE }
 		mdat_size += MAX_BOX_HEADER_SIZE - MIN_BOX_HEADER_SIZE
 	}
 
-	collections.array_alloc_clear(&mp.scratch)
-	mp4_moof(&mp.scratch, sequence, collections.array_alloc_slice(&in_fragment))
+	collections.clear(&mp.scratch)
+	mp4_moof(&mp.scratch, sequence, collections.to_slice(&in_fragment))
 	if large {
 		put_u32(&mp.scratch, 1)
 		put_fourcc(&mp.scratch, "mdat")
@@ -529,20 +532,20 @@ finalize_fragment :: proc(m: ^Muxer, flush: bool) {
 		put_u32(&mp.scratch, mdat_size)
 		put_fourcc(&mp.scratch, "mdat")
 	}
-	writer_write(w, collections.array_alloc_slice(&mp.scratch))
+	writer_write(w, collections.to_slice(&mp.scratch))
 
-	for t, i in collections.array_alloc_slice(&in_fragment) {
+	for t, i in collections.to_slice(&in_fragment) {
 		tr := &t.mp4
 		c := tr.current_chunk
-		for s in collections.array_alloc_slice(&c.samples) { writer_write(w, s.data) }
+		for s in collections.to_slice(&c.samples) { writer_write(w, s.data) }
 		// The tfra points at sync samples; every fragment starts with one for every track anyway
-		for s, k in collections.array_alloc_slice(&c.samples) {
+		for s, k in collections.to_slice(&c.samples) {
 			if !s.key { continue }
-			collections.array_alloc_append(&tr.random_access, Tfra_Entry{into_timescale(s.timestamp, tr.timescale), c.moof_offset, i + 1, k + 1})
+			collections.append(&tr.random_access, Tfra_Entry{into_timescale(s.timestamp, tr.timescale), c.moof_offset, i + 1, k + 1})
 			break
 		}
 		// (the last sample timed may wait in the queue for another track: it is forgotten only when it goes)
-		for s in collections.array_alloc_slice(&c.samples) { if s == tr.last_sample { tr.last_sample = nil } }
+		for s in collections.to_slice(&c.samples) { if s == tr.last_sample { tr.last_sample = nil } }
 		free_chunk(c, true)
 		tr.current_chunk = nil
 	}
@@ -552,13 +555,13 @@ finalize_fragment :: proc(m: ^Muxer, flush: bool) {
 @(private = "file")
 free_chunk :: proc(c: ^Chunk, with_samples: bool) {
 	if with_samples {
-		for s in collections.array_alloc_slice(&c.samples) {
-			memory.allocator_free_slice(context.allocator, s.data)
-			memory.allocator_free_ptr(context.allocator, s)
+		for s in collections.to_slice(&c.samples) {
+			memory.free(s.data, context.allocator)
+			memory.free(s, context.allocator)
 		}
 	}
-	collections.array_alloc_destroy(&c.samples)
-	memory.allocator_free_ptr(context.allocator, c)
+	collections.destroy(&c.samples)
+	memory.free(c, context.allocator)
 }
 
 ////////////////////////////////
@@ -569,7 +572,7 @@ mp4_finalize :: proc(m: ^Muxer) -> Error {
 	mp := &m.mp4
 	w := &m.writer
 	if !mp.wrote_header { write_header(m) }
-	for t in collections.array_alloc_slice(&m.tracks) {
+	for t in collections.to_slice(&m.tracks) {
 		t.closed = true
 		process_timestamps(m, t)
 	}
@@ -578,22 +581,22 @@ mp4_finalize :: proc(m: ^Muxer) -> Error {
 	if mp.fragmented {
 		finalize_fragment(m, false)   // flushed with the mfra
 	} else {
-		ending := collections.array_alloc_make(context.temp_allocator, ^Track_State, 0)
-		for t in collections.array_alloc_slice(&m.tracks) { if t.mp4.current_chunk != nil { collections.array_alloc_append(&ending, t) } }
-		slice.stable_sort_by(collections.array_alloc_slice(&ending), by_chunk_start)
-		for t in collections.array_alloc_slice(&ending) { finalize_current_chunk(m, t) }
+		ending := collections.array_make(^Track_State, 0, context.temp_allocator)
+		for t in collections.to_slice(&m.tracks) { if t.mp4.current_chunk != nil { collections.append(&ending, t) } }
+		slice.stable_sort_by(collections.to_slice(&ending), by_chunk_start)
+		for t in collections.to_slice(&ending) { finalize_current_chunk(m, t) }
 
-		for t in collections.array_alloc_slice(&m.tracks) {
+		for t in collections.to_slice(&m.tracks) {
 			tr := &t.mp4
 			// Now that every sample is known, the measured bitrates replace the nominal ones
 			span := presentation_span(t)
 			total: i64
-			for s in collections.array_alloc_slice(&tr.samples) { total += i64(s.size) }
+			for s in collections.to_slice(&tr.samples) { total += i64(s.size) }
 			tr.avg_bitrate = span > 0 ? i64(js_round(8 * f64(total) / span)) : 0
 
 			// A one-second window sliding over the samples in decode order
 			window_start, window_bytes, max_window_bytes: i64
-			for s in collections.array_alloc_slice(&tr.samples) {
+			for s in collections.to_slice(&tr.samples) {
 				window_bytes += i64(s.size)
 				for s.decode_timestamp - tr.samples.data[window_start].decode_timestamp >= 1 {
 					window_bytes -= i64(tr.samples.data[window_start].size)
@@ -605,7 +608,7 @@ mp4_finalize :: proc(m: ^Muxer) -> Error {
 
 			if tr.has_start_offset {
 				// The samples shift by the start offset; an edit list shifts them back in the composition
-				for s in collections.array_alloc_slice(&tr.samples) {
+				for s in collections.to_slice(&tr.samples) {
 					s.timestamp -= tr.start_offset
 					s.decode_timestamp -= tr.start_offset
 				}
@@ -620,13 +623,13 @@ mp4_finalize :: proc(m: ^Muxer) -> Error {
 		large_mdat := false
 		mdat_size: i64
 		for _ in 0 ..< 2 {
-			collections.array_alloc_clear(&mp.scratch)
+			collections.clear(&mp.scratch)
 			mp4_moov(m, &mp.scratch)
 			mdat_size = large_mdat ? MAX_BOX_HEADER_SIZE : MIN_BOX_HEADER_SIZE
 			position := w.pos + i64(mp.scratch.count) + mdat_size
-			for c in collections.array_alloc_slice(&mp.chunks) {
+			for c in collections.to_slice(&mp.chunks) {
 				c.offset = position
-				for s in collections.array_alloc_slice(&c.samples) {
+				for s in collections.to_slice(&c.samples) {
 					position += i64(s.size)
 					mdat_size += i64(s.size)
 				}
@@ -634,7 +637,7 @@ mp4_finalize :: proc(m: ^Muxer) -> Error {
 			if position < 1 << 32 { break }
 			if mdat_size >= 1 << 32 { large_mdat = true }
 		}
-		collections.array_alloc_clear(&mp.scratch)
+		collections.clear(&mp.scratch)
 		mp4_moov(m, &mp.scratch)
 		if large_mdat {
 			put_u32(&mp.scratch, 1)
@@ -644,24 +647,24 @@ mp4_finalize :: proc(m: ^Muxer) -> Error {
 			put_u32(&mp.scratch, mdat_size)
 			put_fourcc(&mp.scratch, "mdat")
 		}
-		writer_write(w, collections.array_alloc_slice(&mp.scratch))
-		for c in collections.array_alloc_slice(&mp.chunks) {
-			for s in collections.array_alloc_slice(&c.samples) {
+		writer_write(w, collections.to_slice(&mp.scratch))
+		for c in collections.to_slice(&mp.chunks) {
+			for s in collections.to_slice(&c.samples) {
 				writer_write(w, s.data)
-				memory.allocator_free_slice(context.allocator, s.data)
+				memory.free(s.data, context.allocator)
 				s.data = nil
 			}
 		}
 	case .Fragmented:
 		// The mfra at the end, for random access
-		collections.array_alloc_clear(&mp.scratch)
+		collections.clear(&mp.scratch)
 		mp4_mfra(m, &mp.scratch)
-		writer_write(w, collections.array_alloc_slice(&mp.scratch))
+		writer_write(w, collections.to_slice(&mp.scratch))
 	case .Off, .Default:
 		// The mdat's size, the large one only when needed (the 8 bytes it reserved stay in the mdat, unread)
 		mdat_size := w.pos - mp.mdat_offset
 		end := w.pos
-		collections.array_alloc_clear(&mp.scratch)
+		collections.clear(&mp.scratch)
 		if mdat_size >= 1 << 32 {
 			put_u32(&mp.scratch, 1)
 			put_fourcc(&mp.scratch, "mdat")
@@ -671,11 +674,11 @@ mp4_finalize :: proc(m: ^Muxer) -> Error {
 			put_fourcc(&mp.scratch, "mdat")
 		}
 		writer_seek(w, mp.mdat_offset)
-		writer_write(w, collections.array_alloc_slice(&mp.scratch))
+		writer_write(w, collections.to_slice(&mp.scratch))
 		writer_seek(w, end)
-		collections.array_alloc_clear(&mp.scratch)
+		collections.clear(&mp.scratch)
 		mp4_moov(m, &mp.scratch)
-		writer_write(w, collections.array_alloc_slice(&mp.scratch))
+		writer_write(w, collections.to_slice(&mp.scratch))
 	}
 	return .None
 }
@@ -683,32 +686,32 @@ mp4_finalize :: proc(m: ^Muxer) -> Error {
 @(private)
 mp4_destroy :: proc(m: ^Muxer) {
 	fragmented := m.mp4.fragmented
-	for t in collections.array_alloc_slice(&m.tracks) {
+	for t in collections.to_slice(&m.tracks) {
 		tr := &t.mp4
 		// Not fragmented, the samples are the track's; fragmented, the current chunk's
-		for s in collections.array_alloc_slice(&tr.samples) {
-			memory.allocator_free_slice(context.allocator, s.data)
-			memory.allocator_free_ptr(context.allocator, s)
+		for s in collections.to_slice(&tr.samples) {
+			memory.free(s.data, context.allocator)
+			memory.free(s, context.allocator)
 		}
 		for queue.queue_len(&tr.sample_queue) > 0 {
-			s := queue.queue_pop_front_or_zero(&tr.sample_queue)
-			memory.allocator_free_slice(context.allocator, s.data)
-			memory.allocator_free_ptr(context.allocator, s)
+			s, _ := queue.queue_pop_front(&tr.sample_queue)
+			memory.free(s.data, context.allocator)
+			memory.free(s, context.allocator)
 		}
 		if tr.current_chunk != nil { free_chunk(tr.current_chunk, fragmented) }
-		for c in collections.array_alloc_slice(&tr.chunks) { free_chunk(c, false) }
+		for c in collections.to_slice(&tr.chunks) { free_chunk(c, false) }
 		queue.queue_destroy(&tr.sample_queue)
-		collections.array_alloc_destroy(&tr.samples)
-		collections.array_alloc_destroy(&tr.timestamp_queue)
-		collections.array_alloc_destroy(&tr.time_to_sample)
-		collections.array_alloc_destroy(&tr.composition_offsets)
-		collections.array_alloc_destroy(&tr.chunks)
-		collections.array_alloc_destroy(&tr.chunk_table)
-		collections.array_alloc_destroy(&tr.random_access)
-		collections.array_alloc_destroy(&tr.preroll_history)
+		collections.destroy(&tr.samples)
+		collections.destroy(&tr.timestamp_queue)
+		collections.destroy(&tr.time_to_sample)
+		collections.destroy(&tr.composition_offsets)
+		collections.destroy(&tr.chunks)
+		collections.destroy(&tr.chunk_table)
+		collections.destroy(&tr.random_access)
+		collections.destroy(&tr.preroll_history)
 	}
-	collections.array_alloc_destroy(&m.mp4.chunks)
-	collections.array_alloc_destroy(&m.mp4.scratch)
+	collections.destroy(&m.mp4.chunks)
+	collections.destroy(&m.mp4.scratch)
 }
 
 // The SPS's side against the track's: the same, or one more for an odd side (H.264 4:2:0 cannot crop a single pixel).

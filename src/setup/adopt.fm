@@ -106,9 +106,9 @@ Adoption :: struct {
 }
 
 adoption_destroy :: proc(a: ^Adoption, allocator: Allocator = context.allocator) {
-	memory.allocator_free_string(allocator, a.earlier); memory.allocator_free_string(allocator, a.name); memory.allocator_free_string(allocator, a.folders_detail)
-	memory.allocator_free_string(allocator, a.install_detail); memory.allocator_free_string(allocator, a.command); memory.allocator_free_string(allocator, a.new_command)
-	memory.allocator_free_string(allocator, a.relaunch)
+	memory.free(a.earlier, allocator); memory.free(a.name, allocator); memory.free(a.folders_detail, allocator)
+	memory.free(a.install_detail, allocator); memory.free(a.command, allocator); memory.free(a.new_command, allocator)
+	memory.free(a.relaunch, allocator)
 	a^ = {}
 }
 
@@ -126,13 +126,16 @@ adopt_earlier :: proc(o: Setup_Options, exe: string = "", wait := ADOPT_WAIT, al
 	lock: fsx.File_Lock
 	defer fsx.file_unlock(&lock)
 	if path != "" {
-		_ = os.make_directory_all_err(filepath.parent(path))
+		_ = os.make_directory_all(filepath.parent(path))
 		got: fsx.Lock_Result
-		lock, got = fsx.file_lock((strings.concatenate(context.temp_allocator, []string{path, ".lock"}) or_else ""), 2 * wait)
+		lock_path, _ := strings.concatenate([]string{path, ".lock"}, context.temp_allocator)
+		lock, got = fsx.file_lock(lock_path, 2 * wait)
 		if got == .Busy {
 			// (another start adopts now: this one would read folders half moved)
+			earlier_name, _ := strings.clone(o.earlier[0].identity.name, allocator)
+			cur_name, _ := strings.clone(o.identity.name, allocator)
 			return {
-				earlier = strings.clone_or_empty(allocator, o.earlier[0].identity.name), name = strings.clone_or_empty(allocator, o.identity.name),
+				earlier = earlier_name, name = cur_name,
 				folders = .Busy, install = .Busy, stop = true, news = true,
 			}
 		}
@@ -142,12 +145,19 @@ adopt_earlier :: proc(o: Setup_Options, exe: string = "", wait := ADOPT_WAIT, al
 		rec := record_read(path)   // (under the lock: what another start finished is read)
 		got := adopt_one(o, e, running, path, &rec, wait)
 		if got.earlier == "" { continue }
+		earlier_c, _ := strings.clone(got.earlier, allocator)
+		name_c, _ := strings.clone(got.name, allocator)
+		fdet_c, _ := strings.clone(got.folders_detail, allocator)
+		idet_c, _ := strings.clone(got.install_detail, allocator)
+		cmd_c, _ := strings.clone(got.command, allocator)
+		ncmd_c, _ := strings.clone(got.new_command, allocator)
+		rel_c, _ := strings.clone(got.relaunch, allocator)
 		return {
-			earlier = strings.clone_or_empty(allocator, got.earlier), name = strings.clone_or_empty(allocator, got.name),
-			folders = got.folders, folders_detail = strings.clone_or_empty(allocator, got.folders_detail),
-			install = got.install, install_detail = strings.clone_or_empty(allocator, got.install_detail),
-			command = strings.clone_or_empty(allocator, got.command), new_command = strings.clone_or_empty(allocator, got.new_command),
-			pinned = got.pinned, relaunch = strings.clone_or_empty(allocator, got.relaunch), stop = got.stop, news = got.news,
+			earlier = earlier_c, name = name_c,
+			folders = got.folders, folders_detail = fdet_c,
+			install = got.install, install_detail = idet_c,
+			command = cmd_c, new_command = ncmd_c,
+			pinned = got.pinned, relaunch = rel_c, stop = got.stop, news = got.news,
 		}
 	}
 	return
@@ -171,18 +181,18 @@ adopt_one :: proc(o: Setup_Options, e: Earlier, running, path: string, rec: ^col
 	relaunch := ""
 
 	if folders_left || install_left {
-		deadline := time.time_add(time.now(), wait)
+		deadline := time.instant_add(time.instant_now(), wait)
 		ef := facts(eo, exe = running)
 		// (an earlier program that runs holds its files and still writes its folders: an update's process may be
 		// ending. An install that only waits for the setup's offer needs nothing of it)
 		removes := install_left && adopt_plan(ef, install_there(o, .User)).move in (bit_set[Adopt_Move]{.Move, .Remove_Earlier})
 		if folders_left || removes {
 			for earlier_running(ef.exe) {
-				if time.time_diff(time.now(), deadline) <= 0 {
+				if time.instant_difference(time.instant_now(), deadline) <= 0 {
 					a.folders, a.install, a.news, a.stop = .Running, .Running, true, true
 					return
 				}
-				threads.sleep_milliseconds(i64(ADOPT_POLL) / 1_000_000)
+				threads.sleep(ADOPT_POLL)
 			}
 			ef = facts(eo, exe = running)   // (the earlier process may have changed its install as it ended)
 		}
@@ -215,7 +225,7 @@ adopt_one :: proc(o: Setup_Options, e: Earlier, running, path: string, rec: ^col
 	shown := record_fill(&a, rec^, slug)
 	a.news = says_something(a)
 	if !a.news { return {} }
-	for step in collections.array_alloc_slice(&shown) { collections.map_alloc_set(rec, record_key(slug, step), "1") }
+	for step in collections.to_slice(&shown) { _ = collections.set(rec, record_key(slug, step), "1") }
 	if shown.count > 0 { record_write(path, rec^) }
 	return
 }
@@ -223,16 +233,17 @@ adopt_one :: proc(o: Setup_Options, e: Earlier, running, path: string, rec: ^col
 // The folders' step, when it is not done: a rename per kind, tried until `deadline`; after ADOPT_TRIES starts that
 // ended on it, a copy. true: a folder is still not moved, and the start ends.
 @(private = "file")
-folders_step :: proc(o: Setup_Options, e: Earlier, path: string, rec: ^collections.Map(string, string), deadline: time.Time) -> (stop: bool) {
+folders_step :: proc(o: Setup_Options, e: Earlier, path: string, rec: ^collections.Map(string, string), deadline: time.Instant) -> (stop: bool) {
 	slug := e.identity.slug
 	before, had := record_outcome(rec^, slug, "folders")
 	if had && final(before) { return false }
 	from, to := e.program_folder, o.program_folder
 	outcome, detail := Adopt_Outcome.None, ""
 	if from != "" && to != "" && from != to {
-		tries, _ := strconv.parse_int(collections.map_alloc_get_or_zero(rec, record_key(slug, "folders_tries")))
+		tries_str, _ := collections.get(rec, record_key(slug, "folders_tries"))
+		tries, _ := strconv.parse_int(tries_str)
 		copy := tries >= ADOPT_TRIES
-		collections.map_alloc_set(rec, record_key(slug, "folders"), "Begun")
+		_ = collections.set(rec, record_key(slug, "folders"), "Begun")
 		record_write(path, rec^)
 		outcome, detail = folders_move(from, to, e.kinds != {} ? e.kinds : platform.USER_DIRS_MOVED, deadline, copy)
 		if had && before == .Begun {
@@ -241,10 +252,10 @@ folders_step :: proc(o: Setup_Options, e: Earlier, path: string, rec: ^collectio
 			if outcome == .None { outcome = .Done }
 			if copy && outcome == .Kept_Both { outcome = .Copied }
 		}
-		if outcome == .Failed { collections.map_alloc_set(rec, record_key(slug, "folders_tries"), fmt.printf_alloc(context.temp_allocator, "%v", fmt.value(tries + 1))) }
+		if outcome == .Failed { _ = collections.set(rec, record_key(slug, "folders_tries"), fmt.temp("{}", tries + 1)) }
 	}
-	collections.map_alloc_set(rec, record_key(slug, "folders"), fmt.printf_alloc(context.temp_allocator, "%v", fmt.value((proc "contextless" (_v: Adopt_Outcome) -> string { #partial switch _v { case .None: return "None"; case .Begun: return "Begun"; case .Done: return "Done"; case .Copied: return "Copied"; case .Kept_Both: return "Kept_Both"; case .Administered: return "Administered"; case .Managed: return "Managed"; case .Pending: return "Pending"; case .Running: return "Running"; case .Busy: return "Busy"; case .Failed: return "Failed"; }; return "" })(outcome))))
-	collections.map_alloc_set(rec, record_key(slug, "folders_detail"), detail)
+	_ = collections.set(rec, record_key(slug, "folders"), fmt.temp("{}", outcome))
+	_ = collections.set(rec, record_key(slug, "folders_detail"), detail)
 	record_write(path, rec^)
 	return outcome == .Failed
 }
@@ -269,18 +280,18 @@ install_step :: proc(o, eo: Setup_Options, running, path: string, rec: ^collecti
 		outcome, detail = .Managed, ef.dir
 	case .Move, .Remove_Earlier:
 		// (written before anything goes: a later start that resumes finds the earlier install gone)
-		collections.map_alloc_set(rec, record_key(slug, "install"), "Begun")
-		if desktop.taskbar_pinned(ef.exe) { collections.map_alloc_set(rec, record_key(slug, "pinned"), "1") }
+		_ = collections.set(rec, record_key(slug, "install"), "Begun")
+		if desktop.taskbar_pinned(ef.exe) { _ = collections.set(rec, record_key(slug, "pinned"), "1") }
 		if .Path in ef.parts {
-			collections.map_alloc_set(rec, record_key(slug, "command"), command_name(eo.identity))
-			collections.map_alloc_set(rec, record_key(slug, "new_command"), command_name(o.identity))
+			_ = collections.set(rec, record_key(slug, "command"), command_name(eo.identity))
+			_ = collections.set(rec, record_key(slug, "new_command"), command_name(o.identity))
 		}
 		record_write(path, rec^)
 		ok, why := adopt_install(o, eo, ef, plan, running)
 		outcome, detail = ok ? .Done : .Failed, why
 	}
-	collections.map_alloc_set(rec, record_key(slug, "install"), fmt.printf_alloc(context.temp_allocator, "%v", fmt.value((proc "contextless" (_v: Adopt_Outcome) -> string { #partial switch _v { case .None: return "None"; case .Begun: return "Begun"; case .Done: return "Done"; case .Copied: return "Copied"; case .Kept_Both: return "Kept_Both"; case .Administered: return "Administered"; case .Managed: return "Managed"; case .Pending: return "Pending"; case .Running: return "Running"; case .Busy: return "Busy"; case .Failed: return "Failed"; }; return "" })(outcome))))
-	collections.map_alloc_set(rec, record_key(slug, "install_detail"), detail)
+	_ = collections.set(rec, record_key(slug, "install"), fmt.temp("{}", outcome))
+	_ = collections.set(rec, record_key(slug, "install_detail"), detail)
 	record_write(path, rec^)
 	if outcome == .Done && same_dir(process.parent_dir(running), ef.dir) && install_there(o, .User) {
 		integration, _ := options(o, nil, .User)
@@ -298,7 +309,7 @@ install_within :: proc(dir: string, e: Earlier) -> bool {
 		if kind == .Runtime || kind not_in kinds { continue }
 		root := platform.user_dir(kind, "", context.temp_allocator)
 		if root == "" { continue }
-		folder := (strings.concatenate(context.temp_allocator, []string{root, platform.USER_DIR_SEPARATOR, e.program_folder}) or_else "")
+		folder, _ := strings.concatenate([]string{root, platform.USER_DIR_SEPARATOR, e.program_folder}, context.temp_allocator)
 		if desktop.same_path(dir, folder) || desktop.is_inside(dir, folder) { return true }
 	}
 	return false
@@ -336,7 +347,7 @@ command_name :: proc(id: desktop.Identity) -> string {
 @(private = "file")
 earlier_running :: proc(exe: string) -> bool {
 	if exe == "" { return false }
-	for p in ([]string{exe, fmt.printf_alloc(context.temp_allocator, "%s.old", fmt.value(exe)), fmt.printf_alloc(context.temp_allocator, "%s (deleted)", fmt.value(exe))}) {
+	for p in ([]string{exe, fmt.temp("{}.old", exe), fmt.temp("{} (deleted)", exe)}) {
 		if len(process.processes_of(p, context.temp_allocator)) > 0 { return true }
 	}
 	return false
@@ -358,13 +369,13 @@ adopt_install :: proc(o, eo: Setup_Options, ef: Facts, plan: Adopt_Plan, running
 	}
 	gone, leftovers, w := uninstall_scope(eo, choices, .User, running)
 	defer {
-		for l in collections.array_alloc_slice(&leftovers) { memory.allocator_free_string(context.allocator, l) }
-		collections.array_alloc_destroy(&leftovers)
+		for l in collections.to_slice(&leftovers) { memory.free(l, context.allocator) }
+		collections.destroy(&leftovers)
 	}
 	// (Windows: the earlier program that runs this; its files go once this process ends, their folder with them)
 	if leftovers.count > 0 {
 		u, _ := options(eo, nil, .User)
-		_ = desktop.cleanup_later(&u, collections.array_alloc_slice(&leftovers), process.parent_dir(leftovers.data[leftovers.count - 1]), desktop.current_process_id())
+		_ = desktop.cleanup_later(&u, collections.to_slice(&leftovers), process.parent_dir(leftovers.data[leftovers.count - 1]), desktop.current_process_id())
 	}
 	if !gone { return false, w }
 	// (a name the two identities share is the new one's again, whatever the removal took)
@@ -394,47 +405,47 @@ Kind_Move :: struct { old, new: string }
 // until `deadline`. `copy`: a folder that still cannot move is copied (into a sibling, then renamed into place), and the
 // earlier one stays. Failed: a folder is not moved (detail: why); Kept_Both: one stayed because the new one was there
 // (detail: the earlier folder); Copied: one was copied (detail: the earlier folder); Done: one moved at least.
-folders_move :: proc(from, to: string, kinds: platform.User_Dirs, deadline: time.Time, copy: bool = false) -> (outcome: Adopt_Outcome, detail: string) {
+folders_move :: proc(from, to: string, kinds: platform.User_Dirs, deadline: time.Instant, copy: bool = false) -> (outcome: Adopt_Outcome, detail: string) {
 	moved, kept, copied := 0, 0, 0
 	kept_detail, copied_detail, why := "", "", ""
-	seen := collections.array_alloc_make(context.temp_allocator, string, 0)
-	todo := collections.array_alloc_make(context.temp_allocator, Kind_Move, 0)
+	seen := collections.array_make(string, 0, context.temp_allocator)
+	todo := collections.array_make(Kind_Move, 0, context.temp_allocator)
 	for kind in platform.User_Dir {
 		if kind == .Runtime || kind not_in kinds { continue }
 		root := platform.user_dir(kind, "", context.temp_allocator)
 		if root == "" { continue }
-		old := (strings.concatenate(context.temp_allocator, []string{root, platform.USER_DIR_SEPARATOR, from}) or_else "")
-		new := (strings.concatenate(context.temp_allocator, []string{root, platform.USER_DIR_SEPARATOR, to}) or_else "")
+		old, _ := strings.concatenate([]string{root, platform.USER_DIR_SEPARATOR, from}, context.temp_allocator)
+		new, _ := strings.concatenate([]string{root, platform.USER_DIR_SEPARATOR, to}, context.temp_allocator)
 		// (Windows: the data, state and cache of a program are one folder of %LOCALAPPDATA%, moved once)
-		if slice.contains(collections.array_alloc_slice(&seen), old) { continue }
-		collections.array_alloc_append(&seen, old)
-		if os.is_dir(old) { collections.array_alloc_append(&todo, Kind_Move{old, new}) }
+		if slice.contains(collections.to_slice(&seen), old) { continue }
+		_ = collections.append(&seen, old)
+		if os.is_dir(old) { _ = collections.append(&todo, Kind_Move{old, new}) }
 	}
 	for {
-		left := collections.array_alloc_make(context.temp_allocator, Kind_Move, 0)
+		left := collections.array_make(Kind_Move, 0, context.temp_allocator)
 		why = ""
-		for m in collections.array_alloc_slice(&todo) {
-			if os.path_exists(m.new) {
+		for m in collections.to_slice(&todo) {
+			if os.exists(m.new) {
 				kept += 1
 				if kept_detail == "" { kept_detail = m.old }
 				continue
 			}
-			if parent := filepath.parent(m.new); !os.path_exists(parent) { _ = os.make_directory_all_err(parent) }
-			if err := os.rename_err(m.old, m.new); err != .None {
-				if why == "" { why = fmt.printf_alloc(context.temp_allocator, "%s: %v", fmt.value(m.old), fmt.value(int(err))) }
-				collections.array_alloc_append(&left, m)
+			if parent := filepath.parent(m.new); !os.exists(parent) { _ = os.make_directory_all(parent) }
+			if err := os.rename(m.old, m.new); err != .None {
+				if why == "" { why = fmt.temp("{}: {}", m.old, int(err)) }
+				_ = collections.append(&left, m)
 				continue
 			}
 			moved += 1
 		}
 		todo = left
-		if todo.count == 0 || time.time_diff(time.now(), deadline) <= 0 { break }
-		threads.sleep_milliseconds(i64(ADOPT_POLL) / 1_000_000)
+		if todo.count == 0 || time.instant_difference(time.instant_now(), deadline) <= 0 { break }
+		threads.sleep(ADOPT_POLL)
 	}
 	failed := todo.count
 	if copy && failed > 0 {
 		why = ""
-		for m in collections.array_alloc_slice(&todo) {
+		for m in collections.to_slice(&todo) {
 			if w := folder_copy(m.old, m.new); w != "" {
 				if why == "" { why = w }
 				continue
@@ -457,16 +468,16 @@ folders_move :: proc(from, to: string, kinds: platform.User_Dirs, deadline: time
 // `new`, and the next try begins it again. `old` stays. why: "" when done.
 @(private = "file")
 folder_copy :: proc(old, new: string) -> (why: string) {
-	temp := (strings.concatenate(context.temp_allocator, []string{new, ".adopting"}) or_else "")
+	temp, _ := strings.concatenate([]string{new, ".adopting"}, context.temp_allocator)
 	_ = fsx.remove_tree(temp)   // (this name is the adoption's own: what an interrupted copy left)
-	if parent := filepath.parent(new); !os.path_exists(parent) { _ = os.make_directory_all_err(parent) }
+	if parent := filepath.parent(new); !os.exists(parent) { _ = os.make_directory_all(parent) }
 	if w := tree_copy(old, temp); w != "" {
 		_ = fsx.remove_tree(temp)
 		return w
 	}
-	if err := os.rename_err(temp, new); err != .None {
+	if err := os.rename(temp, new); err != .None {
 		_ = fsx.remove_tree(temp)
-		return fmt.printf_alloc(context.temp_allocator, "%s: %v", fmt.value(new), fmt.value(int(err)))
+		return fmt.temp("{}: {}", new, int(err))
 	}
 	return ""
 }
@@ -474,20 +485,20 @@ folder_copy :: proc(old, new: string) -> (why: string) {
 // A copy of the folder `src` at `dst`: its files and folders; a link is copied as a link, never followed.
 @(private = "file")
 tree_copy :: proc(src, dst: string) -> (why: string) {
-	if err := os.make_directory_err(dst); err != .None { return fmt.printf_alloc(context.temp_allocator, "%s: %v", fmt.value(dst), fmt.value(int(err))) }
-	entries, err := os.read_directory_entries_err(context.temp_allocator, src)
-	if err != .None { return fmt.printf_alloc(context.temp_allocator, "%s: %v", fmt.value(src), fmt.value(int(err))) }
+	if err := os.make_directory(dst); err != .None { return fmt.temp("{}: {}", dst, int(err)) }
+	entries, err := os.read_directory(src, context.temp_allocator)
+	if err != .None { return fmt.temp("{}: {}", src, int(err)) }
 	for fi in entries {
 		from, to := fsx.path_join(src, fi.name), fsx.path_join(dst, fi.name)
 		#partial switch fi.type {
 		case .Regular:
-			if e := os.copy_file(to, from); e != .None { return fmt.printf_alloc(context.temp_allocator, "%s: %v", fmt.value(from), fmt.value(int(e))) }
+			if e := os.copy_file(from, to); e != .None { return fmt.temp("{}: {}", from, int(e)) }
 		case .Directory:
 			if w := tree_copy(from, to); w != "" { return w }
 		case .Symlink:
 			target, le := os.read_link(from, context.temp_allocator)
-			if le != .None { return fmt.printf_alloc(context.temp_allocator, "%s: %v", fmt.value(from), fmt.value(int(le))) }
-			if e := os.symlink(target, to); e != .None { return fmt.printf_alloc(context.temp_allocator, "%s: %v", fmt.value(to), fmt.value(int(e))) }
+			if le != .None { return fmt.temp("{}: {}", from, int(le)) }
+			if e := os.symlink(target, to); e != .None { return fmt.temp("{}: {}", to, int(e)) }
 		}
 	}
 	return ""
@@ -502,24 +513,28 @@ tree_copy :: proc(src, dst: string) -> (why: string) {
 record_path :: proc(program_folder: string) -> string {
 	root := platform.user_dir(.State, "", context.temp_allocator)
 	if root == "" { return "" }
-	return (strings.concatenate(context.temp_allocator, []string{root, platform.USER_DIR_SEPARATOR, program_folder, ".adoption"}) or_else "")
+	out, _ := strings.concatenate([]string{root, platform.USER_DIR_SEPARATOR, program_folder, ".adoption"}, context.temp_allocator)
+	return out
 }
 
 @(private = "file")
-record_key :: proc(slug, step: string) -> string { return (strings.concatenate(context.temp_allocator, []string{slug, ".", step}) or_else "") }
+record_key :: proc(slug, step: string) -> string {
+	out, _ := strings.concatenate([]string{slug, ".", step}, context.temp_allocator)
+	return out
+}
 
 // "<slug>.<step>=<value>" lines (temp memory); none: an empty record.
 @(private = "file")
 record_read :: proc(path: string) -> collections.Map(string, string) {
-	rec := collections.map_alloc_make(context.temp_allocator, string, string, 0)
+	rec := collections.map_make(string, string, 0, context.temp_allocator)
 	if path == "" { return rec }
-	data, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, path)
+	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != .None { return rec }
 	text := string(data)
-	for line in strings.split_lines_iterator(&text) {
+	for line in strings.lines_iterator(&text) {
 		eq := strings.index_byte(line, '=')
 		if eq <= 0 { continue }
-		collections.map_alloc_set(&rec, line[:eq], line[eq + 1:])
+		_ = collections.set(&rec, line[:eq], line[eq + 1:])
 	}
 	return rec
 }
@@ -528,53 +543,63 @@ record_read :: proc(path: string) -> collections.Map(string, string) {
 @(private = "file")
 record_write :: proc(path: string, rec: collections.Map(string, string)) {
 	if path == "" { return }
-	keys, _ := (proc(_m: collections.Map(string, string), _a: Allocator) -> ([]string, memory.Allocator_Error) { _out := collections.array_alloc_make(_a, string, _m.count); for _e in _m.entries { if _e.state == .Occupied do collections.array_alloc_append(&_out, _e.key) }; return collections.array_alloc_slice(&_out), .None })(rec, context.temp_allocator)
+	rec := rec
+	key_arr := collections.array_make(string, rec.count, context.temp_allocator)
+	for e in rec.entries { if e.state == .Occupied { _ = collections.append(&key_arr, e.key) } }
+	keys := collections.to_slice(&key_arr)
 	slice.sort(keys)
-	b := strings.allocator_builder_make(context.temp_allocator)
+	b := strings.builder_make(0, context.temp_allocator)
 	for k in keys {
-		v, _ := strings.replace_all(context.temp_allocator, collections.map_alloc_get_or_zero(&rec, k), "\n", " ")
-		fmt.printf_builder(&b, "%s=%s\n", fmt.value(k), fmt.value(v))
+		raw_v, _ := collections.get(&rec, k)
+		v, _ := strings.replace_all(raw_v, "\n", " ", context.temp_allocator)
+		_, _ = fmt.write(&b, "{}={}\n", k, v)
 	}
-	_ = os.make_directory_all_err(filepath.parent(path))
-	next := (strings.concatenate(context.temp_allocator, []string{path, ".new"}) or_else "")
-	if !os.write_entire_file(next, transmute([]u8)strings.allocator_builder_to_string(&b)) { return }
-	_ = os.rename_err(next, path)
+	_ = os.make_directory_all(filepath.parent(path))
+	next, _ := strings.concatenate([]string{path, ".new"}, context.temp_allocator)
+	if os.write_entire_file(next, transmute([]u8)strings.to_string(&b)) != .None { return }
+	_ = os.rename(next, path)
 }
 
 @(private = "file")
 record_outcome :: proc(rec: collections.Map(string, string), slug, step: string) -> (outcome: Adopt_Outcome, had: bool) {
-	text, found := collections.map_alloc_get(&rec, record_key(slug, step))
+	rec := rec
+	text, found := collections.get(&rec, record_key(slug, step))
 	if !found { return .None, false }
 	for x in Adopt_Outcome {
-		if fmt.printf_alloc(context.temp_allocator, "%v", fmt.value((proc "contextless" (_v: Adopt_Outcome) -> string { #partial switch _v { case .None: return "None"; case .Begun: return "Begun"; case .Done: return "Done"; case .Copied: return "Copied"; case .Kept_Both: return "Kept_Both"; case .Administered: return "Administered"; case .Managed: return "Managed"; case .Pending: return "Pending"; case .Running: return "Running"; case .Busy: return "Busy"; case .Failed: return "Failed"; }; return "" })(x))) == text { return x, true }
+		if fmt.temp("{}", x) == text { return x, true }
 	}
 	return .None, false
 }
 
 @(private = "file")
 record_fill_folders :: proc(a: ^Adoption, rec: collections.Map(string, string), slug: string) {
+	rec := rec
 	a.folders, _ = record_outcome(rec, slug, "folders")
-	a.folders_detail = collections.map_alloc_get_or_zero(&rec, record_key(slug, "folders_detail"))
+	a.folders_detail, _ = collections.get(&rec, record_key(slug, "folders_detail"))
 }
 
 // The steps not said yet: a final outcome once, a failed install at each start. `shown`: the record's marks to set
 // once they are said.
 @(private = "file")
 record_fill :: proc(a: ^Adoption, rec: collections.Map(string, string), slug: string) -> (shown: collections.Array(string)) {
-	shown = collections.array_alloc_make(context.temp_allocator, string, 0)
+	rec := rec
+	shown = collections.array_make(string, 0, context.temp_allocator)
 	f, _ := record_outcome(rec, slug, "folders")
-	if final(f) && f != .None && collections.map_alloc_get_or_zero(&rec, record_key(slug, "folders.shown")) != "1" {
+	f_shown, _ := collections.get(&rec, record_key(slug, "folders.shown"))
+	if final(f) && f != .None && f_shown != "1" {
 		record_fill_folders(a, rec, slug)
-		collections.array_alloc_append(&shown, "folders.shown")
+		_ = collections.append(&shown, "folders.shown")
 	}
 	i, _ := record_outcome(rec, slug, "install")
-	if (final(i) && i != .None && collections.map_alloc_get_or_zero(&rec, record_key(slug, "install.shown")) != "1") || i == .Failed {
+	i_shown, _ := collections.get(&rec, record_key(slug, "install.shown"))
+	if (final(i) && i != .None && i_shown != "1") || i == .Failed {
 		a.install = i
-		a.install_detail = collections.map_alloc_get_or_zero(&rec, record_key(slug, "install_detail"))
-		a.command = collections.map_alloc_get_or_zero(&rec, record_key(slug, "command"))
-		a.new_command = collections.map_alloc_get_or_zero(&rec, record_key(slug, "new_command"))
-		a.pinned = collections.map_alloc_get_or_zero(&rec, record_key(slug, "pinned")) == "1"
-		if i != .Failed { collections.array_alloc_append(&shown, "install.shown") }
+		a.install_detail, _ = collections.get(&rec, record_key(slug, "install_detail"))
+		a.command, _ = collections.get(&rec, record_key(slug, "command"))
+		a.new_command, _ = collections.get(&rec, record_key(slug, "new_command"))
+		pinned_s, _ := collections.get(&rec, record_key(slug, "pinned"))
+		a.pinned = pinned_s == "1"
+		if i != .Failed { _ = collections.append(&shown, "install.shown") }
 	}
 	return
 }
@@ -587,44 +612,45 @@ record_fill :: proc(a: ^Adoption, rec: collections.Map(string, string), slug: st
 adoption_words :: proc(a: Adoption, allocator: Allocator = context.temp_allocator) -> (words: string, bad: bool) {
 	if a.earlier == "" { return "", false }
 	if a.folders == .Running || a.install == .Running {
-		return fmt.printf_alloc(allocator, i18n.tr("Close %s, then start %s again: its settings and its install move then."), fmt.value(a.earlier), fmt.value(a.name)), true
+		return fmt.to_string(i18n.tr("Close {}, then start {} again: its settings and its install move then."), a.earlier, a.name, allocator = allocator), true
 	}
 	if a.folders == .Busy {
-		return fmt.printf_alloc(allocator, i18n.tr("Another start of %s is taking over %s: start it again in a moment."), fmt.value(a.name), fmt.value(a.earlier)), true
+		return fmt.to_string(i18n.tr("Another start of {} is taking over {}: start it again in a moment."), a.name, a.earlier, allocator = allocator), true
 	}
-	out := collections.array_alloc_make(context.temp_allocator, string, 0)
+	out := collections.array_make(string, 0, context.temp_allocator)
 	#partial switch a.install {
 	case .Done:
-		collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("%s replaces the install of %s."), fmt.value(a.name), fmt.value(a.earlier)))
+		_ = collections.append(&out, fmt.temp(i18n.tr("{} replaces the install of {}."), a.name, a.earlier))
 	case .Administered:
-		collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("%s is installed for every account: an administrator replaces it."), fmt.value(a.earlier)))
+		_ = collections.append(&out, fmt.temp(i18n.tr("{} is installed for every account: an administrator replaces it."), a.earlier))
 		bad = true
 	case .Managed:
 		if a.install_detail != "" {
-			collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("%s is still installed in %s: the Nix package replaces it."), fmt.value(a.earlier), fmt.value(a.install_detail)))
+			_ = collections.append(&out, fmt.temp(i18n.tr("{} is still installed in {}: the Nix package replaces it."), a.earlier, a.install_detail))
 		}
 	case .Failed:
-		collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("%s could not replace the install of %s: %s"), fmt.value(a.name), fmt.value(a.earlier), fmt.value(a.install_detail)))
+		_ = collections.append(&out, fmt.temp(i18n.tr("{} could not replace the install of {}: {}"), a.name, a.earlier, a.install_detail))
 		bad = true
 	}
 	#partial switch a.folders {
 	case .Done:
-		collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("The settings and data of %s came along."), fmt.value(a.earlier)))
+		_ = collections.append(&out, fmt.temp(i18n.tr("The settings and data of {} came along."), a.earlier))
 	case .Copied:
-		collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("The settings and data of %s came along as a copy: the earlier folder stays in %s."), fmt.value(a.earlier), fmt.value(a.folders_detail)))
+		_ = collections.append(&out, fmt.temp(i18n.tr("The settings and data of {} came along as a copy: the earlier folder stays in {}."), a.earlier, a.folders_detail))
 	case .Kept_Both:
-		collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("The settings of %s stay in %s: %s had its own already."), fmt.value(a.earlier), fmt.value(a.folders_detail), fmt.value(a.name)))
+		_ = collections.append(&out, fmt.temp(i18n.tr("The settings of {} stay in {}: {} had its own already."), a.earlier, a.folders_detail, a.name))
 		bad = true
 	case .Failed:
-		collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("The settings of %s could not move (%s): they stay where they were."), fmt.value(a.earlier), fmt.value(a.folders_detail)))
-		if a.stop { collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("Start %s again to try once more."), fmt.value(a.name))) }
+		_ = collections.append(&out, fmt.temp(i18n.tr("The settings of {} could not move ({}): they stay where they were."), a.earlier, a.folders_detail))
+		if a.stop { _ = collections.append(&out, fmt.temp(i18n.tr("Start {} again to try once more."), a.name)) }
 		bad = true
 	}
 	if a.command != "" && a.new_command != "" && a.command != a.new_command {
-		collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("The command %s is now %s."), fmt.value(a.command), fmt.value(a.new_command)))
+		_ = collections.append(&out, fmt.temp(i18n.tr("The command {} is now {}."), a.command, a.new_command))
 	}
 	if a.pinned {
-		collections.array_alloc_append(&out, fmt.printf_alloc(context.temp_allocator, i18n.tr("Pin %s to the taskbar again: the pin of %s starts nothing now."), fmt.value(a.name), fmt.value(a.earlier)))
+		_ = collections.append(&out, fmt.temp(i18n.tr("Pin {} to the taskbar again: the pin of {} starts nothing now."), a.name, a.earlier))
 	}
-	return (strings.join(allocator, collections.array_alloc_slice(&out), " ") or_else ""), bad
+	joined, _ := strings.join(collections.to_slice(&out), " ", allocator)
+	return joined, bad
 }

@@ -41,9 +41,9 @@ launcher_mark_of :: proc(id: Identity) -> string { return id.launcher_mark != ""
 // Is the file at `path` a launcher of ours (it carries the identity's mark)? Never without a mark.
 launcher_is_ours :: proc(o: ^Integration_Options, path: string) -> bool {
 	mark := launcher_mark_of(o.identity)
-	if mark == "" || path == "" || !(proc(_p: string) -> bool { return os.path_exists(_p) && !os.is_directory(_p) })(path) { return false }
+	if mark == "" || path == "" || !os.is_file(path) { return false }
 	if info, err := os.stat(path, context.temp_allocator); err != .None || info.size <= 0 || info.size > LAUNCHER_MAX_BYTES { return false }
-	data, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, path)
+	data, err := os.read_entire_file(path, context.temp_allocator)
 	return err == .None && strings.contains(string(data), mark)
 }
 
@@ -60,12 +60,12 @@ launcher_write :: proc(o: ^Integration_Options) -> Result {
 	if len(bytes) == 0 { return {} }
 	path := launcher_file(o.exe)
 	if path == "" { return {} }
-	had := os.path_exists(path)
+	had := os.exists(path)
 	if had {
 		if !launcher_is_ours(o, path) {
-			return {.Io, (strings.concatenate(context.temp_allocator, []string{path, " exists and is not ", o.identity.name, "'s console launcher: it is left as it is, so the program does not run from a terminal through it"}) or_else "")}
+			return {.Io, (strings.concatenate([]string{path, " exists and is not ", o.identity.name, "'s console launcher: it is left as it is, so the program does not run from a terminal through it"}, context.temp_allocator) or_else "")}
 		}
-		if same, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, path); err == .None && string(same) == string(bytes) { return {} }
+		if same, err := os.read_entire_file(path, context.temp_allocator); err == .None && string(same) == string(bytes) { return {} }
 	}
 	return write_in_use(path, bytes)
 }
@@ -75,26 +75,26 @@ launcher_write :: proc(o: ^Integration_Options) -> Result {
 // place; the `.old` is deleted at once unless it is held, and the next write or removal gets it.
 @(private)
 write_in_use :: proc(path: string, bytes: []byte) -> Result {
-	had := os.path_exists(path)
-	fresh := (strings.concatenate(context.temp_allocator, []string{path, ".new"}) or_else "")
-	old := (strings.concatenate(context.temp_allocator, []string{path, OLD_SUFFIX}) or_else "")
+	had := os.exists(path)
+	fresh := (strings.concatenate([]string{path, ".new"}, context.temp_allocator) or_else "")
+	old := (strings.concatenate([]string{path, OLD_SUFFIX}, context.temp_allocator) or_else "")
 	parts := [1][]byte{bytes}
 	// Flush binary buffers (FlushFileBuffers on Windows) before close/rename so immediate launches do not stall.
 	if !fsx.write_parts(fresh, parts[:], flush = true) {
 		_ = os.remove(fresh)
-		return {.Io, (strings.concatenate(context.temp_allocator, []string{"cannot write ", fresh}) or_else "")}
+		return {.Io, (strings.concatenate([]string{"cannot write ", fresh}, context.temp_allocator) or_else "")}
 	}
 	if had {
 		_ = os.remove(old)
-		if err := os.rename_err(path, old); err != .None {
+		if err := os.rename(path, old); err != .None {
 			_ = os.remove(fresh)
-			return {.Io, (strings.concatenate(context.temp_allocator, []string{"cannot move ", path, " aside (is it running?)"}) or_else "")}
+			return {.Io, (strings.concatenate([]string{"cannot move ", path, " aside (is it running?)"}, context.temp_allocator) or_else "")}
 		}
 	}
-	if err := os.rename_err(fresh, path); err != .None {
+	if err := os.rename(fresh, path); err != .None {
 		_ = os.remove(fresh)
-		if had { _ = os.rename_err(old, path) }
-		return {.Io, (strings.concatenate(context.temp_allocator, []string{"cannot write ", path}) or_else "")}
+		if had { _ = os.rename(old, path) }
+		return {.Io, (strings.concatenate([]string{"cannot write ", path}, context.temp_allocator) or_else "")}
 	}
 	if had { _ = os.remove(old) }
 	return {}
@@ -105,12 +105,12 @@ write_in_use :: proc(path: string, bytes: []byte) -> Result {
 launcher_remove :: proc(o: ^Integration_Options, exe: string) -> Result {
 	path := launcher_file(exe)
 	if path == "" { return {} }
-	old := (strings.concatenate(context.temp_allocator, []string{path, OLD_SUFFIX}) or_else "")
+	old := (strings.concatenate([]string{path, OLD_SUFFIX}, context.temp_allocator) or_else "")
 	if launcher_is_ours(o, old) { _ = os.remove(old) }
 	if !launcher_is_ours(o, path) { return {} }
 	if err := os.remove(path); err != .None {
 		_ = os.remove(old)
-		if os.rename_err(path, old) != .None { return {.Io, (strings.concatenate(context.temp_allocator, []string{"cannot delete ", path}) or_else "")} }
+		if os.rename(path, old) != .None { return {.Io, (strings.concatenate([]string{"cannot delete ", path}, context.temp_allocator) or_else "")} }
 	}
 	return {}
 }

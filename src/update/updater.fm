@@ -117,9 +117,9 @@ Updater :: struct {
 	auto:      Auto_Mode,
 	want_check, want_install: bool,
 	want_asked: bool,             // the check or install wanted was asked by the user
-	next_check: time.Time,
+	next_check: time.Instant,
 	stopped:   bool,
-	stop_flag: bool,              // atomic mirror of stopped: polled unlocked while writing <exe>.update
+	stop_flag: Atomic(bool),      // atomic mirror of stopped: polled unlocked while writing <exe>.update
 	placing:   bool,              // true while place_with_stop has <exe>.update open on disk
 	place_done: sync.Cond,        // signalled when placing clears so updater_stop waits before exit
 	holders:   int,               // the program and the thread: the last one frees it
@@ -131,21 +131,25 @@ heap :: proc() -> Allocator { return os.heap_allocator() }
 // Starts the updater of the running program, its thread waiting. Nothing is checked before set_auto or check_now. What an
 // earlier update left beside the program is removed first, on its thread (remove_leftovers): nothing here touches the disk.
 updater_start :: proc(o: Updater_Options) -> ^Updater {
-	u := memory.allocator_new(heap(), Updater)
+	u, _ := memory.new(Updater, heap())
 	o := o
-	o.folder = strings.clone_or_empty(heap(), o.folder)
-	channels := memory.allocator_make_slice(heap(), Channel, len(o.channels))
-	for c, i in o.channels { channels[i] = {strings.clone_or_empty(heap(), c.name), strings.clone_or_empty(heap(), c.folder)} }
+	o.folder, _ = strings.clone(o.folder, heap())
+	channels, _ := memory.make_slice(Channel, len(o.channels), heap())
+	for c, i in o.channels {
+		cname, _ := strings.clone(c.name, heap())
+		cfolder, _ := strings.clone(c.folder, heap())
+		channels[i] = {cname, cfolder}
+	}
 	o.channels = channels
-	o.channel = strings.clone_or_empty(heap(), o.channel)
-	o.current = strings.clone_or_empty(heap(), o.current)
-	o.exe = strings.clone_or_empty(heap(), o.exe)
-	o.user_agent = strings.clone_or_empty(heap(), o.user_agent)
+	o.channel, _ = strings.clone(o.channel, heap())
+	o.current, _ = strings.clone(o.current, heap())
+	o.exe, _ = strings.clone(o.exe, heap())
+	o.user_agent, _ = strings.clone(o.user_agent, heap())
 	if o.every <= 0 { o.every = CHECK_EVERY }
 	if o.retry <= 0 { o.retry = RETRY_AFTER }
 	if o.first_check <= 0 { o.first_check = FIRST_CHECK }
 	u.options = o
-	u.next_check = time.time_add(time.now(), o.first_check)
+	u.next_check = time.instant_add(time.instant_now(), o.first_check)
 	// (an elevated process, or the machine copy, never downloads nor places a program: the file it writes is one an
 	// administrator's process then runs; base.restricted)
 	if base.restricted() {
@@ -175,12 +179,12 @@ updater_stop :: proc(u: ^Updater) {
 	if u == nil { return }
 	sync.mutex_lock(&u.mutex)
 	u.stopped = true
-	sync.atomic_store(&u.stop_flag, true)
+	u.stop_flag.store(true, .Release)
 	sync.cond_signal(&u.cond)
 	if u.placing {
-		deadline := time.time_add(time.now(), STOP_PLACE_WAIT)
+		deadline := time.instant_add(time.instant_now(), STOP_PLACE_WAIT)
 		for u.placing {
-			left := time.time_diff(time.now(), deadline)
+			left := time.instant_difference(time.instant_now(), deadline)
 			if left <= 0 { break }
 			_ = sync.cond_wait_with_timeout(&u.place_done, &u.mutex, left)
 		}
@@ -232,7 +236,7 @@ set_channel :: proc(u: ^Updater, channel: string) {
 		u.result, u.failed, u.asked, u.install = replace(u.result, ""), false, false, false
 		tell(u)
 	}
-	if u.auto != .Off { u.next_check = time.now() }
+	if u.auto != .Off { u.next_check = time.instant_now() }
 	sync.cond_signal(&u.cond)
 }
 
@@ -246,7 +250,8 @@ folder_of :: proc(o: Updater_Options, channel: string) -> string {
 // The folder of the files of a GitHub repository's latest release ("owner/name"), "/" at the end: what
 // Updater_Options.folder takes for a product published there.
 latest_release_folder :: proc(repository: string, allocator: Allocator = context.allocator) -> string {
-	return (strings.concatenate(allocator, []string{"https://github.com/", repository, "/releases/latest/download/"}) or_else "")
+	out, _ := strings.concatenate([]string{"https://github.com/", repository, "/releases/latest/download/"}, allocator)
+	return out
 }
 
 status :: proc(u: ^Updater, allocator: Allocator = context.temp_allocator) -> Status {
@@ -254,7 +259,9 @@ status :: proc(u: ^Updater, allocator: Allocator = context.temp_allocator) -> St
 	version := u.phase == .Installed ? u.version : (u.phase == .Available || u.phase == .Downloading) ? u.offer.version : ""
 	size := u.phase == .Downloading ? u.offer.size : 0
 	received := u.phase == .Downloading ? u.received : 0
-	return {u.phase, strings.clone_or_empty(allocator, version), strings.clone_or_empty(allocator, u.result), u.failed, u.asked, u.install, u.serial, received, size}
+	ver_copy, _ := strings.clone(version, allocator)
+	res_copy, _ := strings.clone(u.result, allocator)
+	return {u.phase, ver_copy, res_copy, u.failed, u.asked, u.install, u.serial, received, size}
 }
 
 // The state in a sentence, for the Updates page (prefs_page): the one place that says the whole state. A program's bar
@@ -267,17 +274,17 @@ status_words :: proc(st: Status, allocator: Allocator = context.temp_allocator) 
 	case .Checking:    return i18n.tr("Checking for a newer version…")
 	case .Downloading:
 		// (the sizes, which the bar under it does not say; its share is the bar's)
-		return fmt.printf_alloc(allocator, i18n.tr("Downloading version %s: %s of %s."), fmt.value(st.version), fmt.value(timefmt.size(st.received)), fmt.value(timefmt.size(st.size)))
+		return fmt.to_string(i18n.tr("Downloading version {}: {} of {}."), st.version, timefmt.size(st.received), timefmt.size(st.size), allocator = allocator)
 	case .Available:
-		if st.failed && st.install { return fmt.printf_alloc(allocator, i18n.tr("Version %s is available. The update failed: %s."), fmt.value(st.version), fmt.value(st.result)) }
-		return fmt.printf_alloc(allocator, i18n.tr("Version %s is available."), fmt.value(st.version))
-	case .Installed:   return fmt.printf_alloc(allocator, i18n.tr("Version %s is installed: it runs at the next start."), fmt.value(st.version))
+		if st.failed && st.install { return fmt.to_string(i18n.tr("Version {} is available. The update failed: {}."), st.version, st.result, allocator = allocator) }
+		return fmt.to_string(i18n.tr("Version {} is available."), st.version, allocator = allocator)
+	case .Installed:   return fmt.to_string(i18n.tr("Version {} is installed: it runs at the next start."), st.version, allocator = allocator)
 	case .Idle:
 	}
 	switch {
 	case st.result == "":           return i18n.tr("Not checked yet.")
-	case st.failed && st.install:   return fmt.printf_alloc(allocator, i18n.tr("The update failed: %s."), fmt.value(st.result))
-	case st.failed:                 return fmt.printf_alloc(allocator, i18n.tr("The last check failed: %s."), fmt.value(st.result))
+	case st.failed && st.install:   return fmt.to_string(i18n.tr("The update failed: {}."), st.result, allocator = allocator)
+	case st.failed:                 return fmt.to_string(i18n.tr("The last check failed: {}."), st.result, allocator = allocator)
 	}
 	return i18n.tr("Up to date.")
 }
@@ -288,14 +295,14 @@ status_words :: proc(st: Status, allocator: Allocator = context.temp_allocator) 
 // or not (the badge offers it again, and the user must know why), and the answer to check_now that the badge cannot
 // give ("Up to date.", a failure, a package manager). `bad`: a failure.
 notice :: proc(st: Status, allocator: Allocator = context.temp_allocator) -> (words: string, bad: bool) {
-	if st.failed && st.install { return fmt.printf_alloc(allocator, i18n.tr("The update failed: %s."), fmt.value(st.result)), true }
+	if st.failed && st.install { return fmt.to_string(i18n.tr("The update failed: {}."), st.result, allocator = allocator), true }
 	if !st.asked { return "", false }
 	#partial switch st.phase {
 	case .Managed: return i18n.tr("A package manager updates this copy."), false
 	case .Administered: return i18n.tr("An administrator updates this copy: this account cannot write its folder."), false
 	case .Refused: return base.restricted_words(.Updates), false
 	case .Idle, .Available:
-		if st.failed { return fmt.printf_alloc(allocator, i18n.tr("The last check failed: %s."), fmt.value(st.result)), true }
+		if st.failed { return fmt.to_string(i18n.tr("The last check failed: {}."), st.result, allocator = allocator), true }
 		if st.phase == .Idle { return i18n.tr("Up to date."), false }
 	}
 	return "", false
@@ -306,8 +313,9 @@ notice :: proc(st: Status, allocator: Allocator = context.temp_allocator) -> (wo
 
 @(private = "file")
 replace :: proc(old, new_text: string) -> string {
-	memory.allocator_free_string(heap(), old)
-	return strings.clone_or_empty(heap(), new_text)
+	memory.free(old, heap())
+	out, _ := strings.clone(new_text, heap())
+	return out
 }
 
 // (called locked; unlocks)
@@ -318,12 +326,12 @@ updater_release :: proc(u: ^Updater) {
 	sync.mutex_unlock(&u.mutex)
 	if !last { return }
 	o := &u.options
-	memory.allocator_free_string(heap(), o.folder); memory.allocator_free_string(heap(), o.channel); memory.allocator_free_string(heap(), o.current); memory.allocator_free_string(heap(), o.exe); memory.allocator_free_string(heap(), o.user_agent)
-	for c in o.channels { memory.allocator_free_string(heap(), c.name); memory.allocator_free_string(heap(), c.folder) }
-	memory.allocator_free_slice(heap(), o.channels)
+	memory.free(o.folder, heap()); memory.free(o.channel, heap()); memory.free(o.current, heap()); memory.free(o.exe, heap()); memory.free(o.user_agent, heap())
+	for c in o.channels { memory.free(c.name, heap()); memory.free(c.folder, heap()) }
+	memory.free(o.channels, heap())
 	manifest_destroy(&u.offer, heap())
-	memory.allocator_free_string(heap(), u.version); memory.allocator_free_string(heap(), u.result)
-	memory.allocator_free_ptr(heap(), u)
+	memory.free(u.version, heap()); memory.free(u.result, heap())
+	memory.free(u, heap())
 }
 
 // A change said: the program hears of it (locked: updater_stop waits for a news under way).
@@ -362,11 +370,11 @@ updater_run :: proc(u: ^Updater) {
 	sync.mutex_lock(&u.mutex)
 	for !u.stopped {
 		install := u.want_install && u.phase == .Available
-		check := u.want_check || (u.auto != .Off && time.time_diff(time.now(), u.next_check) <= 0)
+		check := u.want_check || (u.auto != .Off && time.instant_difference(time.instant_now(), u.next_check) <= 0)
 		if u.phase == .Installed { check, install = false, false }
 		if !install && !check {
 			if u.auto != .Off && u.phase != .Installed {
-				_ = sync.cond_wait_with_timeout(&u.cond, &u.mutex, max(time.time_diff(time.now(), u.next_check), time.Millisecond))
+				_ = sync.cond_wait_with_timeout(&u.cond, &u.mutex, max(time.instant_difference(time.instant_now(), u.next_check), time.Millisecond))
 			} else {
 				sync.cond_wait(&u.cond, &u.mutex)
 			}
@@ -380,7 +388,7 @@ updater_run :: proc(u: ^Updater) {
 			updater_check(u, asked)
 			if u.phase == .Available && u.auto == .Install && !u.stopped { updater_install(u, asked) }
 		}
-		memory.allocator_free_all(context.temp_allocator)
+		memory.free_all(context.temp_allocator)
 	}
 	updater_release(u)
 }
@@ -393,7 +401,7 @@ updater_check :: proc(u: ^Updater, asked: bool) {
 	tell(u)
 	o := u.options
 	// (set_channel may replace the channel's string while the lock is let go)
-	o.channel = strings.clone_or_empty(context.temp_allocator, o.channel)
+	o.channel, _ = strings.clone(o.channel, context.temp_allocator)
 	sync.mutex_unlock(&u.mutex)
 	m, why, nothing_new := fetch_release(o)
 	sync.mutex_lock(&u.mutex)
@@ -414,18 +422,18 @@ updater_check :: proc(u: ^Updater, asked: bool) {
 	case why != "":
 		u.result, u.failed = replace(u.result, why), true
 		u.phase = before == .Available ? .Available : .Idle   // (a check that failed says nothing against what was on offer)
-		u.next_check = time.time_add(time.now(), o.retry)
+		u.next_check = time.instant_add(time.instant_now(), o.retry)
 	case nothing_new:
 		u.result, u.failed = replace(u.result, i18n.tr("up to date")), false
 		manifest_destroy(&u.offer, heap())
 		u.phase = .Idle
-		u.next_check = time.time_add(time.now(), o.every)
+		u.next_check = time.instant_add(time.instant_now(), o.every)
 	case:
 		manifest_destroy(&u.offer, heap())
 		u.offer = m
-		u.result, u.failed = replace(u.result, fmt.printf_alloc(context.temp_allocator, i18n.tr("version %s is available"), fmt.value(m.version))), false
+		u.result, u.failed = replace(u.result, fmt.temp(i18n.tr("version {} is available"), m.version)), false
 		u.phase = .Available
-		u.next_check = time.time_add(time.now(), o.every)
+		u.next_check = time.instant_add(time.instant_now(), o.every)
 	}
 	tell(u)
 }
@@ -443,15 +451,16 @@ updater_install :: proc(u: ^Updater, asked: bool) {
 	sync.mutex_unlock(&u.mutex)
 	why := ""
 	// (in chunks, not http.get: each one says how far it is, for the program's bar)
-	d := Download{u = u, data = collections.array_alloc_make(heap(), u8, int(m.size))}
+	d := Download{u = u, data = collections.array_make(u8, int(m.size), heap())}
 	// (the folder of the channel the offer came from, whatever the channel followed is by now)
-	res, err := http.receive("GET", (strings.concatenate(context.temp_allocator, []string{folder_of(o, m.channel), m.file}) or_else ""),
+	dl_url, _ := strings.concatenate([]string{folder_of(o, m.channel), m.file}, context.temp_allocator)
+	res, err := http.receive("GET", dl_url,
 		{max_bytes = int(m.size), user_agent = o.user_agent}, download_part, &d, allocator = context.temp_allocator)
 	switch {
 	case err != .None: why = http.error_text(err)
-	case res.status != 200: why = fmt.printf_alloc(context.temp_allocator, i18n.tr("the server answered %d for %s"), fmt.value(res.status), fmt.value(m.file))
+	case res.status != 200: why = fmt.temp(i18n.tr("the server answered {} for {}"), res.status, m.file)
 	}
-	data := collections.array_alloc_slice(&d.data)
+	data := collections.to_slice(&d.data)
 	sync.mutex_lock(&u.mutex)
 	if why == "" && !u.stopped {
 		// Release u.mutex while writing/flushing/swapping on disk so update.status() on the UI thread never blocks.
@@ -472,7 +481,7 @@ updater_install :: proc(u: ^Updater, asked: bool) {
 	} else if why == "" {
 		why = i18n.tr("stopped")
 	}
-	collections.array_alloc_destroy(&d.data)
+	collections.destroy(&d.data)
 	u.asked, u.install = asked, true
 	if why != "" {
 		// (the reason alone: status_words and notice put it in their sentence)
@@ -485,7 +494,7 @@ updater_install :: proc(u: ^Updater, asked: bool) {
 		}
 	} else {
 		u.version = replace(u.version, m.version)
-		u.result, u.failed = replace(u.result, fmt.printf_alloc(context.temp_allocator, i18n.tr("version %s is installed: it runs at the next start"), fmt.value(m.version))), false
+		u.result, u.failed = replace(u.result, fmt.temp(i18n.tr("version {} is installed: it runs at the next start"), m.version)), false
 		u.phase = .Installed
 	}
 	tell(u)
@@ -502,7 +511,7 @@ Download :: struct {
 @(private = "file")
 download_part :: proc(user: rawptr, part: http.Body_Part) -> http.Keep_Going {
 	d := (^Download)(user)
-	collections.array_alloc_append_slice(&d.data, part.bytes)
+	_ = collections.append_slice(&d.data, part.bytes)
 	u := d.u
 	sync.mutex_lock(&u.mutex); defer sync.mutex_unlock(&u.mutex)
 	u.received = part.received
@@ -520,15 +529,17 @@ download_part :: proc(user: rawptr, part: http.Body_Part) -> http.Keep_Going {
 fetch_release :: proc(o: Updater_Options) -> (m: Manifest, why: string, nothing_new: bool) {
 	name := manifest_name(PLATFORM, o.channel, context.temp_allocator)
 	folder := folder_of(o, o.channel)
-	if folder == "" { return {}, fmt.printf_alloc(context.temp_allocator, i18n.tr("the channel %s has no address"), fmt.value(o.channel)), false }
+	if folder == "" { return {}, fmt.temp(i18n.tr("the channel {} has no address"), o.channel), false }
 	req := http.Request{max_bytes = MAX_MANIFEST, user_agent = o.user_agent, timeout = MANIFEST_TIMEOUT}
-	status, manifest, err := http.get((strings.concatenate(context.temp_allocator, []string{folder, name}) or_else ""), req, context.temp_allocator)
+	m_url, _ := strings.concatenate([]string{folder, name}, context.temp_allocator)
+	status, manifest, err := http.get(m_url, req, context.temp_allocator)
 	if err != .None { return {}, http.error_text(err), false }
 	if status == 404 { return {}, "", true }   // (no release for this system yet)
-	if status != 200 { return {}, fmt.printf_alloc(context.temp_allocator, i18n.tr("the server answered %d"), fmt.value(status)), false }
+	if status != 200 { return {}, fmt.temp(i18n.tr("the server answered {}"), status), false }
 	sig_req := req
 	sig_req.max_bytes = MAX_SIGNATURE_TEXT
-	sig_status, signature, sig_err := http.get((strings.concatenate(context.temp_allocator, []string{folder, name, ".sig"}) or_else ""), sig_req, context.temp_allocator)
+	sig_url, _ := strings.concatenate([]string{folder, name, ".sig"}, context.temp_allocator)
+	sig_status, signature, sig_err := http.get(sig_url, sig_req, context.temp_allocator)
 	if sig_err != .None { return {}, http.error_text(sig_err), false }
 	if sig_status != 200 { return {}, i18n.tr("the update has no signature: refused"), false }
 	found, e := check_release(o.product, manifest, strings.trim_space(string(signature)), {platform = PLATFORM, channel = o.channel, current = o.current}, heap())

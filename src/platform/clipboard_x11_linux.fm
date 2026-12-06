@@ -34,14 +34,14 @@ X11_Incr_Send :: struct {
 	target:    Xcb_Atom,
 	data:      []u8,
 	offset:    int,
-	heard:     time.Tick,   // the requestor's last delete: one that stops reading is given up (X11_INCR_SILENCE_MS)
+	heard:     time.Monotonic_Instant, // the requestor's last delete: one that stops reading is given up (X11_INCR_SILENCE_MS)
 }
 
 // What another client's CLIPBOARD offers (its TARGETS), as last read (x11_foreign_formats).
 @(private)
 X11_Foreign_Formats :: struct {
 	formats: Clipboard_Formats,
-	at:      time.Tick,
+	at:      time.Monotonic_Instant,
 	seq:     u32,
 	read:    bool,
 	silent:  bool,   // the owner did not answer: it is asked again, not trusted until the clipboard changes
@@ -53,8 +53,8 @@ X11_Foreign_Formats :: struct {
 x11_clipboard_own_rich :: proc(w: ^Window, text: string) {
 	st := x11_state(w)
 	if st == nil { return }
-	memory.allocator_free_string(os.heap_allocator(), x11c.clip_text)
-	x11c.clip_text = strings.clone_or_empty(os.heap_allocator(), text)   // (outlives whatever allocator the app calls under)
+	memory.free(x11c.clip_text, os.heap_allocator())
+	x11c.clip_text = (strings.clone(text, os.heap_allocator()) or_else "")   // (outlives whatever allocator the app calls under)
 	x11_set_selection_owner(x11c.clipboard, st.id)
 	// also own PRIMARY with the text (middle-click paste of a selection). It has no state of its own: while the window lives
 	// what asks for it gets the same text, and losing it changes nothing here
@@ -77,16 +77,16 @@ x11_selection_owner :: proc(selection: Xcb_Atom) -> Xcb_Window {
 @(private)
 x11_offer_targets :: proc() -> []Xcb_Atom {
 	fmts := clip_store_formats()
-	list := collections.array_alloc_make(context.temp_allocator, Xcb_Atom, 0)
-	collections.array_alloc_append_slice(&list, []Xcb_Atom{x11c.targets, x11c.atom_timestamp, x11c.atom_multiple})
-	if .Text in fmts { collections.array_alloc_append_slice(&list, []Xcb_Atom{x11c.utf8_string, XCB_ATOM_STRING, x11c.atom_text}) }
-	if .Html in fmts { collections.array_alloc_append(&list, x11c.mime_text_html) }
-	if .Image in fmts { collections.array_alloc_append(&list, x11c.mime_image_png) }
+	list := collections.array_make(Xcb_Atom, 0, context.temp_allocator)
+	collections.append_slice(&list, []Xcb_Atom{x11c.targets, x11c.atom_timestamp, x11c.atom_multiple})
+	if .Text in fmts { collections.append_slice(&list, []Xcb_Atom{x11c.utf8_string, XCB_ATOM_STRING, x11c.atom_text}) }
+	if .Html in fmts { collections.append(&list, x11c.mime_text_html) }
+	if .Image in fmts { collections.append(&list, x11c.mime_image_png) }
 	if .Files in fmts {
-		collections.array_alloc_append_slice(&list, []Xcb_Atom{x11c.mime_uri_list, x11c.mime_gnome_files})
-		if clip_store_files_cut() { collections.array_alloc_append(&list, x11c.mime_kde_cut) }
+		collections.append_slice(&list, []Xcb_Atom{x11c.mime_uri_list, x11c.mime_gnome_files})
+		if clip_store_files_cut() { collections.append(&list, x11c.mime_kde_cut) }
 	}
-	return collections.array_alloc_slice(&list)
+	return collections.to_slice(&list)
 }
 
 // The bytes for a target atom (temp allocator), nil when we do not offer it. Reads the store under its lock.
@@ -94,15 +94,15 @@ x11_offer_targets :: proc() -> []Xcb_Atom {
 x11_bytes_for_target :: proc(target: Xcb_Atom) -> (data: []u8, ok: bool) {
 	switch target {
 	case x11c.utf8_string, XCB_ATOM_STRING, x11c.atom_text:
-		return transmute([]u8)strings.clone_or_empty(context.temp_allocator, x11c.clip_text), true
+		return transmute([]u8)(strings.clone(x11c.clip_text, context.temp_allocator) or_else ""), true
 	case x11c.mime_text_html:
 		sync_lock_clip(); defer sync_unlock_clip()
-		return transmute([]u8)strings.clone_or_empty(context.temp_allocator, clip_html_locked()), clip_html_locked() != ""
+		return transmute([]u8)(strings.clone(clip_html_locked(), context.temp_allocator) or_else ""), clip_html_locked() != ""
 	case x11c.mime_image_png:
 		sync_lock_clip(); defer sync_unlock_clip()
 		png := clip_png_locked()
 		if len(png) == 0 { return nil, false }
-		out := memory.allocator_make_slice(context.temp_allocator, u8, len(png)); copy(out, png); return out, true
+		out, _ := memory.make_slice(u8, len(png), context.temp_allocator); copy(out, png); return out, true
 	case x11c.mime_uri_list:
 		sync_lock_clip(); defer sync_unlock_clip()
 		return transmute([]u8)clip_uris_locked(), true
@@ -112,7 +112,7 @@ x11_bytes_for_target :: proc(target: Xcb_Atom) -> (data: []u8, ok: bool) {
 		return transmute([]u8)s, s != ""
 	case x11c.mime_kde_cut:
 		sync_lock_clip(); defer sync_unlock_clip()
-		return transmute([]u8)strings.clone_or_empty(context.temp_allocator, "1"), clip_files_cut_locked()
+		return transmute([]u8)(strings.clone("1", context.temp_allocator) or_else ""), clip_files_cut_locked()
 	}
 	return nil, false
 }
@@ -199,9 +199,9 @@ x11_start_incr :: proc(requestor: Xcb_Window, property, target: Xcb_Atom, data: 
 	size := u32(len(data))
 	xcb.change_property(x11c.c, XCB_PROP_MODE_REPLACE, requestor, property, x11c.atom_incr, X11_FORMAT_32, 1, &size)
 	// keep a copy that outlives the temp allocator
-	buf := memory.allocator_make_slice(context.allocator, u8, len(data))
+	buf, _ := memory.make_slice(u8, len(data), context.allocator)
 	copy(buf, data)
-	collections.array_alloc_append(&x11c.incr_sends, X11_Incr_Send{requestor = requestor, property = property, target = target, data = buf, heard = os.tick_now()})
+	collections.append(&x11c.incr_sends, X11_Incr_Send{requestor = requestor, property = property, target = target, data = buf, heard = time.monotonic_now()})
 	xcb.flush(x11c.c)
 }
 
@@ -209,17 +209,17 @@ x11_start_incr :: proc(requestor: Xcb_Window, property, target: Xcb_Atom, data: 
 // handler on a PropertyNotify (state delete) for a requestor we stream to.
 @(private)
 x11_incr_on_property_delete :: proc(window: Xcb_Window, property: Xcb_Atom) {
-	for &s, i in collections.array_alloc_slice(&x11c.incr_sends) {
+	for &s, i in collections.to_slice(&x11c.incr_sends) {
 		if s.requestor != window || s.property != property { continue }
-		s.heard = os.tick_now()
+		s.heard = time.monotonic_now()
 		remaining := len(s.data) - s.offset
 		chunk := min(remaining, X11_INCR_THRESHOLD)
 		xcb.change_property(x11c.c, XCB_PROP_MODE_REPLACE, window, property, s.target, X11_FORMAT_8, u32(chunk), chunk > 0 ? raw_data(s.data[s.offset:]) : nil)
 		s.offset += chunk
 		xcb.flush(x11c.c)
 		if chunk == 0 {   // the terminating empty property: transfer done
-			memory.allocator_free_slice(context.allocator, s.data)
-			collections.array_alloc_unordered_remove(&x11c.incr_sends, i)
+			memory.free(s.data, context.allocator)
+			collections.unordered_remove(&x11c.incr_sends, i)
 		}
 		return
 	}
@@ -230,9 +230,9 @@ x11_incr_on_property_delete :: proc(window: Xcb_Window, property: Xcb_Atom) {
 x11_incr_give_up :: proc(gone: Xcb_Window = 0) {
 	for i := x11c.incr_sends.count - 1; i >= 0; i -= 1 {
 		s := &x11c.incr_sends.data[i]
-		if s.requestor != gone && time.duration_milliseconds(os.tick_since(s.heard)) < X11_INCR_SILENCE_MS { continue }
-		memory.allocator_free_slice(context.allocator, s.data)
-		collections.array_alloc_unordered_remove(&x11c.incr_sends, i)
+		if s.requestor != gone && time.duration_milliseconds(time.monotonic_since(s.heard)) < X11_INCR_SILENCE_MS { continue }
+		memory.free(s.data, context.allocator)
+		collections.unordered_remove(&x11c.incr_sends, i)
 	}
 }
 
@@ -249,13 +249,13 @@ x11_selection_read :: proc(w: ^Window, selection: Xcb_Atom, mime: string, alloca
 	target := x11_target_for_mime(mime)
 	if target == 0 { return nil }
 	r := &st.paste
-	collections.array_alloc_clear(&r.buf)
+	collections.clear(&r.buf)
 	r.phase = .Waiting
 	r.selection, r.target, r.property = selection, target, x11c.wren_selection
 	defer r.phase = .Idle
 	x11_convert_selection(st.id, selection, target, r.property)
 	xcb.flush(x11c.c)
-	last := os.tick_now()
+	last := time.monotonic_now()
 	size := 0
 	for r.phase != .Done {
 		if ev := xcb.poll_for_event(x11c.c); ev != nil {
@@ -266,15 +266,15 @@ x11_selection_read :: proc(w: ^Window, selection: Xcb_Atom, mime: string, alloca
 			if x11c.link != .Connected { return nil }
 			poll_fd_wait(x11c.fd, X11_SELECTION_POLL_MS)
 		}
-		if r.buf.count != size { size = r.buf.count; last = os.tick_now() }
-		if r.phase != .Done && time.duration_milliseconds(os.tick_since(last)) > wait_ms {
-			collections.array_alloc_clear(&r.buf)
+		if r.buf.count != size { size = r.buf.count; last = time.monotonic_now() }
+		if r.phase != .Done && time.duration_milliseconds(time.monotonic_since(last)) > wait_ms {
+			collections.clear(&r.buf)
 			return nil
 		}
 	}
 	if r.buf.count == 0 { return nil }
-	out := memory.allocator_make_slice(allocator, u8, r.buf.count)
-	copy(out, collections.array_alloc_slice(&r.buf))
+	out, _ := memory.make_slice(u8, r.buf.count, allocator)
+	copy(out, collections.to_slice(&r.buf))
 	return out
 }
 
@@ -288,7 +288,7 @@ x11_request_start :: proc(w: ^Window, mime: string) {
 	target := x11_target_for_mime(mime)
 	if target == 0 { return }
 	r := &st.request
-	collections.array_alloc_clear(&r.buf)
+	collections.clear(&r.buf)
 	r.phase = .Waiting
 	r.selection, r.target, r.property = x11c.clipboard, target, x11c.request_selection
 	x11_convert_selection(st.id, r.selection, r.target, r.property)
@@ -309,10 +309,10 @@ x11_request_take :: proc(w: ^Window) -> (data: []u8, done: bool, size: int) {
 	}
 	r.phase = .Idle
 	if r.buf.count > 0 {
-		data = memory.allocator_make_slice(context.allocator, u8, r.buf.count)
-		copy(data, collections.array_alloc_slice(&r.buf))
+		data, _ = memory.make_slice(u8, r.buf.count, context.allocator)
+		copy(data, collections.to_slice(&r.buf))
 	}
-	collections.array_alloc_clear(&r.buf)
+	collections.clear(&r.buf)
 	return data, true, 0
 }
 
@@ -322,7 +322,7 @@ x11_request_stop :: proc(w: ^Window) {
 	st := x11_state(w)
 	if st == nil { return }
 	st.request.phase = .Idle
-	collections.array_alloc_clear(&st.request.buf)
+	collections.clear(&st.request.buf)
 }
 
 // What another client's CLIPBOARD offers (its TARGETS): read again when the clipboard changed hands; without the notice of
@@ -331,9 +331,9 @@ x11_request_stop :: proc(w: ^Window) {
 x11_foreign_formats :: proc(w: ^Window) -> Clipboard_Formats {
 	f := &x11c.foreign_formats
 	told := x11c.xfixes_event != 0 && !f.silent   // (XFIXES says when it changes: until then what was read holds)
-	if f.read && f.seq == clipboard_sequence() && (told || time.duration_milliseconds(os.tick_since(f.at)) < X11_FORMATS_CACHE_MS) { return f.formats }
+	if f.read && f.seq == clipboard_sequence() && (told || time.duration_milliseconds(time.monotonic_since(f.at)) < X11_FORMATS_CACHE_MS) { return f.formats }
 	names, answered := x11_read_targets(w)
-	f^ = {clipboard_formats_from_mimes(names), os.tick_now(), clipboard_sequence(), true, !answered}
+	f^ = {clipboard_formats_from_mimes(names), time.monotonic_now(), clipboard_sequence(), true, !answered}
 	return f.formats
 }
 
@@ -347,11 +347,11 @@ x11_foreign_targets :: proc(w: ^Window) -> []string {
 @(private = "file")
 x11_read_targets :: proc(w: ^Window) -> (names: []string, answered: bool) {
 	b := x11_selection_read(w, x11c.clipboard, "TARGETS", context.temp_allocator, X11_TEXT_READ_WAIT_MS)
-	list := collections.array_alloc_make(context.temp_allocator, string, 0)
+	list := collections.array_make(string, 0, context.temp_allocator)
 	for i in 0 ..< len(b) / size_of(u32) {
-		collections.array_alloc_append(&list, x11_atom_name(Xcb_Atom(get_u32(raw_data(b[i * size_of(u32):])))))
+		collections.append(&list, x11_atom_name(Xcb_Atom(get_u32(raw_data(b[i * size_of(u32):])))))
 	}
-	return collections.array_alloc_slice(&list), b != nil
+	return collections.to_slice(&list), b != nil
 }
 
 @(private)

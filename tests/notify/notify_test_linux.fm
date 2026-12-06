@@ -8,7 +8,6 @@
 
 libc :: #import "std:sys/posix"
 fmt :: #import "std:format"
-virtual :: #import "std:os"
 #import "std:os"
 #import "std:text/strconv"
 #import "std:strings"
@@ -22,6 +21,7 @@ time :: #import "std:temporal"
 #import "trame:png"
 #import "std:collections"
 #import "std:memory"
+#import "base:intrinsics"
 
 @(private = "file") SERVICE :: "org.freedesktop.Notifications"
 @(private = "file") PATH :: "/org/freedesktop/Notifications"
@@ -31,7 +31,7 @@ time :: #import "std:temporal"
 BUS_CONFIG :: `<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN" "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
 <busconfig>
   <type>session</type>
-  <listen>unix:path=%s</listen>
+  <listen>unix:path={}</listen>
   <auth>EXTERNAL</auth>
   <policy context="default">
     <allow send_destination="*" eavesdrop="true"/>
@@ -54,7 +54,7 @@ Command :: struct {
 Fake :: struct {
 	address:  string,
 	mutex:    sync.Mutex,
-	arena:    virtual.Growing_Arena,   // what the fake keeps (its thread writes, under the mutex)
+	arena:    memory.Growing_Arena,   // what the fake keeps (its thread writes, under the mutex)
 	calls:    collections.Array(Notify_Call),
 	commands: collections.Array(Command),
 	next_id:  u32,
@@ -68,20 +68,20 @@ fake_run :: proc(f: ^Fake) {
 	c := dbus.connect_bus_address(f.address)
 	if c == nil || !dbus.request_name(c, SERVICE) {
 		f.failed = true
-		sync.atomic_store(&f.ready, true)
+		intrinsics.atomic_store(&f.ready, true)
 		return
 	}
 	defer dbus.conn_close(c)
 	dbus.export_object(c, PATH, fake_handler, f)
-	sync.atomic_store(&f.ready, true)
-	for !sync.atomic_load(&f.stop) {
+	intrinsics.atomic_store(&f.ready, true)
+	for !intrinsics.atomic_load(&f.stop) {
 		pfd := posix.pollfd{fd = posix.FD(dbus.conn_fd(c)), events = posix.POLLIN}
 		posix.poll(&pfd, 1, 10)
 		dbus.dispatch(c)
 		sync.mutex_lock(&f.mutex)
-		commands := collections.array_alloc_slice(&f.commands)
+		commands := collections.to_slice(&f.commands)
 		for cmd in commands { fake_emit(c, cmd) }
-		collections.array_alloc_clear(&f.commands)
+		collections.clear(&f.commands)
 		sync.mutex_unlock(&f.mutex)
 	}
 }
@@ -93,10 +93,10 @@ fake_emit :: proc(c: ^dbus.Conn, cmd: Command) {
 	switch cmd.member {
 	case "ActionInvoked", "ActivationToken":
 		dbus.w_string(&w, cmd.text)
-		dbus.emit_signal(c, PATH, SERVICE, cmd.member, "us", collections.array_alloc_slice(&w.buf))
+		dbus.emit_signal(c, PATH, SERVICE, cmd.member, "us", collections.to_slice(&w.buf))
 	case "NotificationClosed":
 		dbus.w_u32(&w, cmd.code)
-		dbus.emit_signal(c, PATH, SERVICE, cmd.member, "uu", collections.array_alloc_slice(&w.buf))
+		dbus.emit_signal(c, PATH, SERVICE, cmd.member, "uu", collections.to_slice(&w.buf))
 	}
 }
 
@@ -109,18 +109,18 @@ fake_handler :: proc(user: rawptr, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
 		l, at := dbus.w_array_begin(&w, 4)
 		for cap in ([]string{"actions", "body", "body-markup", "persistence"}) { dbus.w_string(&w, cap) }
 		dbus.w_array_end(&w, l, at)
-		dbus.reply_return(c, msg, "as", collections.array_alloc_slice(&w.buf))
+		dbus.reply_return(c, msg, "as", collections.to_slice(&w.buf))
 		return true
 	case "Notify":
 		sync.mutex_lock(&f.mutex)
-		call := parse_notify(msg.body_bytes, msg.big, virtual.growing_arena_allocator(&f.arena))
-		collections.array_alloc_append(&f.calls, call)
+		call := parse_notify(msg.body_bytes, msg.big, memory.growing_arena_allocator(&f.arena))
+		collections.append(&f.calls, call)
 		id := call.replaces
 		if id == 0 { f.next_id += 1; id = f.next_id }
 		sync.mutex_unlock(&f.mutex)
 		w := dbus.body_writer()
 		dbus.w_u32(&w, id)
-		dbus.reply_return(c, msg, "u", collections.array_alloc_slice(&w.buf))
+		dbus.reply_return(c, msg, "u", collections.to_slice(&w.buf))
 		return true
 	case "CloseNotification":
 		r := dbus.msg_reader(msg)
@@ -135,7 +135,7 @@ fake_handler :: proc(user: rawptr, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
 @(private = "file")
 fake_send :: proc(f: ^Fake, cmd: Command) {
 	sync.mutex_lock(&f.mutex)
-	collections.array_alloc_append(&f.commands, cmd)
+	collections.append(&f.commands, cmd)
 	sync.mutex_unlock(&f.mutex)
 }
 
@@ -151,11 +151,11 @@ last_call :: proc(f: ^Fake) -> (c: Notify_Call, n: int) {
 // Pumps the windows until `w` received an event of `kind` (true), or for WAIT. Every event of `w` is kept in `seen`.
 @(private = "file")
 wait_for :: proc(w: ^platform.Window, kind: platform.Event_Kind, seen: ^collections.Array(platform.Event), limit := WAIT) -> (platform.Event, bool) {
-	start := os.tick_now()
-	for os.tick_since(start) < limit {
+	start := time.monotonic_now()
+	for time.monotonic_since(start) < limit {
 		for e in platform.poll_events(w, true, 20) {
 			if e.kind < .Notification_Click { continue }
-			collections.array_alloc_append(seen, e)
+			collections.append(seen, e)
 			if e.kind == kind { return e, true }
 		}
 	}
@@ -171,30 +171,30 @@ Bus :: struct {
 // A dbus-daemon of the test's own, with no service directory.
 @(private = "file")
 bus_start :: proc(t: ^testing.T) -> (b: Bus, ok: bool) {
-	b.dir = fmt.printf_alloc(context.temp_allocator, "/tmp/gt-notify-test-%d", fmt.value(posix.getpid()))
-	os.make_directory_err(b.dir)
-	socket := fmt.printf_alloc(context.temp_allocator, "%s/bus", fmt.value(b.dir))
+	b.dir = fmt.temp("/tmp/gt-notify-test-{}", posix.getpid())
+	os.make_directory(b.dir)
+	socket := fmt.temp("{}/bus", b.dir)
 	os.remove(socket)
-	config := fmt.printf_alloc(context.temp_allocator, "%s/bus.conf", fmt.value(b.dir))
-	if !os.write_entire_file(config, transmute([]u8)(fmt.printf_alloc(context.temp_allocator, BUS_CONFIG, fmt.value(socket)))) { return }
-	pidfile := fmt.printf_alloc(context.temp_allocator, "%s/pid", fmt.value(b.dir))
-	cmd := fmt.printf_alloc(context.temp_allocator, "dbus-daemon --config-file=%s --fork --print-pid > %s", fmt.value(config), fmt.value(pidfile))
-	if c_system(strings.clone_to_cstring(context.temp_allocator, cmd)) != 0 {
+	config := fmt.temp("{}/bus.conf", b.dir)
+	if os.write_entire_file(config, transmute([]u8)(fmt.temp(BUS_CONFIG, socket))) != .None { return }
+	pidfile := fmt.temp("{}/pid", b.dir)
+	cmd := fmt.temp("dbus-daemon --config-file={} --fork --print-pid > {}", config, pidfile)
+	if c_system((strings.clone_to_cstring(cmd, context.temp_allocator) or_else nil)) != 0 {
 		testing.fail_now(t, "dbus-daemon did not start (nix develop has it)")
 	}
-	text, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, pidfile)
+	text, err := os.read_entire_file(pidfile, context.temp_allocator)
 	if err != .None { return }
 	pid, parsed := strconv.parse_int(strings.trim_space(string(text)))
 	if !parsed { return }
 	b.pid = posix.pid_t(pid)
-	b.address = fmt.printf_alloc(context.temp_allocator, "unix:path=%s", fmt.value(socket))
+	b.address = fmt.temp("unix:path={}", socket)
 	return b, true
 }
 
 @(private = "file")
 bus_stop :: proc(b: Bus) {
 	if b.pid > 0 { posix.kill(b.pid, .SIGTERM) }
-	os.remove_tree(b.dir)
+	os.remove_all(b.dir)
 }
 
 @(test)
@@ -203,7 +203,7 @@ a_notification_round_trip_on_a_private_bus :: proc(t: ^testing.T) {
 	if !testing.expect(t, ok, "a bus of the test's own") { return }
 	defer bus_stop(b)
 	// (before the first use of the session bus on this thread: the platform connects to this one)
-	_ = os.set_env(string("DBUS_SESSION_BUS_ADDRESS"), string(strings.clone_to_cstring(context.temp_allocator, b.address)))
+	_ = os.set_env(string("DBUS_SESSION_BUS_ADDRESS"), string((strings.clone_to_cstring(b.address, context.temp_allocator) or_else nil)))
 	defer _ = os.unset_env(string("DBUS_SESSION_BUS_ADDRESS"))
 	platform.set_app_id("gt-notify-test")
 	platform.notify_set_app({name = "Notify Test"})
@@ -218,18 +218,19 @@ a_notification_round_trip_on_a_private_bus :: proc(t: ^testing.T) {
 	_, shown := platform.notify(w, {title = "nobody hears"})
 	testing.expect(t, !shown)
 
-	f := memory.allocator_new(context.allocator, Fake)
-	defer { virtual.growing_arena_destroy(&f.arena); memory.allocator_free_ptr(context.allocator, f) }
+	f := (memory.new(Fake) or_else nil)
+	f.arena = memory.growing_arena_make(os.heap_allocator())
+	defer { memory.growing_arena_destroy(&f.arena); memory.free(f) }
 	f.address = b.address
 	runner := thread.create_and_start_with_poly_data(f, fake_run)
 	defer {
-		sync.atomic_store(&f.stop, true)
+		intrinsics.atomic_store(&f.stop, true)
 		thread.join(runner)
 		thread.destroy(runner)
-		collections.array_alloc_destroy(&f.calls)
-		collections.array_alloc_destroy(&f.commands)
+		collections.destroy(&f.calls)
+		collections.destroy(&f.commands)
 	}
-	for !sync.atomic_load(&f.ready) { thread.sleep_milliseconds(i64(time.Millisecond) / 1_000_000) }
+	for !intrinsics.atomic_load(&f.ready) { thread.sleep(time.Millisecond) }
 	if !testing.expect(t, !f.failed, "the fake server owns its name") { return }
 	testing.expect(t, platform.notify_supported())
 
@@ -245,13 +246,13 @@ a_notification_round_trip_on_a_private_bus :: proc(t: ^testing.T) {
 	testing.expect_value(t, call.desktop_entry, "gt-notify-test")
 	testing.expect_value(t, call.summary, "Build <done>")
 	testing.expect_value(t, call.body, "a &amp; b")
-	testing.expect_value(t, (strings.join(context.temp_allocator, collections.array_alloc_slice(&call.actions), "|") or_else ""), "default||7|Open|9|Later")
+	testing.expect_value(t, (strings.join(collections.to_slice(&call.actions), "|", context.temp_allocator) or_else ""), "default||7|Open|9|Later")
 	testing.expect_value(t, call.urgency, 2)
 	testing.expect(t, call.silent)
 	testing.expect_value(t, call.image, [3]i32{2, 1, 8})
 
 	seen: collections.Array(platform.Event)
-	defer collections.array_alloc_destroy(&seen)
+	defer collections.destroy(&seen)
 
 	// a click on the body, with the activation token the server got for it (it comes first)
 	fake_send(f, {member = "ActivationToken", id = u32(id), text = "token-1"})
@@ -274,7 +275,7 @@ a_notification_round_trip_on_a_private_bus :: proc(t: ^testing.T) {
 	e, heard = wait_for(w, .Notification_Closed, &seen)
 	testing.expect(t, heard, "closed")
 	testing.expect_value(t, e.notification.reason, platform.Notification_Reason.Dismissed)
-	collections.array_alloc_clear(&seen)
+	collections.clear(&seen)
 	fake_send(f, {member = "ActionInvoked", id = u32(id), text = "default"})
 	_, heard = wait_for(w, .Notification_Click, &seen, 200 * time.Millisecond)
 	testing.expect(t, !heard, "nothing of a notification that closed")
@@ -294,7 +295,7 @@ a_notification_round_trip_on_a_private_bus :: proc(t: ^testing.T) {
 
 	// the other window heard none of it
 	others: collections.Array(platform.Event)
-	defer collections.array_alloc_destroy(&others)
+	defer collections.destroy(&others)
 	_, heard = wait_for(other, .Notification_Click, &others, 100 * time.Millisecond)
 	testing.expect_value(t, others.count, 0)
 }

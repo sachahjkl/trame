@@ -12,7 +12,6 @@
 
 #import "std:math"
 mem :: #import "std:memory"
-virtual :: #import "std:os"
 #import "std:text/strconv"
 #import "std:strings"
 ascii :: #import "../ascii"
@@ -27,7 +26,7 @@ Color :: [4]f32   // straight RGBA, 0..1
 Document :: struct {
 	view:   [4]f32,
 	items:  collections.Array(Item),
-	arena:  ^virtual.Growing_Arena,   // (on the heap: the document is returned and copied, its allocator must not point into a copy)
+	arena:  ^mem.Growing_Arena,   // (on the heap: the document is returned and copied, its allocator must not point into a copy)
 }
 
 Item :: union { Shape, Text }
@@ -64,13 +63,14 @@ Text :: struct {
 
 // Reads `src`. ok false: no <svg> element. The document's memory is its own: destroy frees it.
 parse :: proc(src: string) -> (doc: Document, ok: bool) {
-	doc.arena = mem.allocator_new(context.allocator, virtual.Growing_Arena)
-	if !virtual.growing_arena_init(doc.arena) { mem.allocator_free_ptr(context.allocator, doc.arena); doc.arena = nil; return }
-	a := virtual.growing_arena_allocator(doc.arena)
-	doc.items = collections.array_alloc_make(a, Item, 0)
+	doc.arena, _ = mem.new(mem.Growing_Arena, context.allocator)
+	if doc.arena == nil { return }
+	doc.arena^ = mem.growing_arena_make(os.page_allocator())
+	a := mem.growing_arena_allocator(doc.arena)
+	doc.items = collections.array_make(Item, 0, a)
 	p := Parser{src = src, doc = &doc, a = a}
-	p.markers = collections.map_alloc_make(context.temp_allocator, string, ^Node, 0)
-	p.rules = collections.array_alloc_make(context.temp_allocator, Css_Rule, 0)
+	p.markers = collections.map_make(string, ^Node, 0, context.temp_allocator)
+	p.rules = collections.array_make(Css_Rule, 0, context.temp_allocator)
 	root := read_tree(&p)
 	p.tree = root
 	svg := find_svg(root)
@@ -84,8 +84,8 @@ parse :: proc(src: string) -> (doc: Document, ok: bool) {
 
 destroy :: proc(doc: ^Document) {
 	if doc.arena != nil {
-		virtual.growing_arena_destroy(doc.arena)
-		mem.allocator_free_ptr(context.allocator, doc.arena)
+		mem.growing_arena_destroy(doc.arena)
+		mem.free(doc.arena, context.allocator)
 	}
 	doc^ = {}
 }
@@ -119,10 +119,10 @@ Parser :: struct {
 // The elements of `p.src` under one root (temp memory).
 @(private)
 read_tree :: proc(p: ^Parser) -> ^Node {
-	root := mem.allocator_new(context.temp_allocator, Node)
-	root.children = collections.array_alloc_make(context.temp_allocator, ^Node, 0)
-	stack := collections.array_alloc_make(context.temp_allocator, ^Node, 0)
-	collections.array_alloc_append(&stack, root)
+	root, _ := mem.new(Node, context.temp_allocator)
+	root.children = collections.array_make(^Node, 0, context.temp_allocator)
+	stack := collections.array_make(^Node, 0, context.temp_allocator)
+	collections.append(&stack, root)
 	s := p.src
 	for p.at < len(s) {
 		top := stack.data[stack.count - 1]
@@ -146,13 +146,13 @@ read_tree :: proc(p: ^Parser) -> ^Node {
 		case strings.has_prefix(rest, "</"):
 			end := strings.index_byte(rest, '>')
 			p.at = end < 0 ? len(s) : p.at + end + 1
-			if stack.count > 1 { collections.array_alloc_pop_or_zero(&stack) }
+			if stack.count > 1 { _, _ = collections.pop(&stack) }
 		case:
 			n, closed := read_tag(p)
 			if n == nil { return root }
 			n.parent = top
-			collections.array_alloc_append(&top.children, n)
-			if !closed { collections.array_alloc_append(&stack, n) }
+			collections.append(&top.children, n)
+			if !closed { collections.append(&stack, n) }
 		}
 	}
 	return root
@@ -165,10 +165,10 @@ read_tag :: proc(p: ^Parser) -> (n: ^Node, closed: bool) {
 	i := p.at + 1
 	start := i
 	for i < len(s) && !is_space(s[i]) && s[i] != '>' && s[i] != '/' { i += 1 }
-	n = mem.allocator_new(context.temp_allocator, Node)
+	n, _ = mem.new(Node, context.temp_allocator)
 	n.name = s[start:i]
-	n.attrs = collections.array_alloc_make(context.temp_allocator, [2]string, 0)
-	n.children = collections.array_alloc_make(context.temp_allocator, ^Node, 0)
+	n.attrs = collections.array_make([2]string, 0, context.temp_allocator)
+	n.children = collections.array_make(^Node, 0, context.temp_allocator)
 	for i < len(s) {
 		for i < len(s) && is_space(s[i]) { i += 1 }
 		if i >= len(s) { return nil, false }
@@ -190,7 +190,7 @@ read_tag :: proc(p: ^Parser) -> (n: ^Node, closed: bool) {
 				i += end + 2
 			}
 		}
-		if key != "" { collections.array_alloc_append(&n.attrs, [2]string{key, value}) } else { i += 1 }
+		if key != "" { collections.append(&n.attrs, [2]string{key, value}) } else { i += 1 }
 	}
 	return nil, false
 }
@@ -198,12 +198,16 @@ read_tag :: proc(p: ^Parser) -> (n: ^Node, closed: bool) {
 @(private)
 text_add :: proc(n: ^Node, raw: string) {
 	t := entities(raw)
-	n.text = n.text == "" ? t : (strings.concatenate(context.temp_allocator, []string{n.text, t}) or_else "")
+	if n.text == "" {
+		n.text = t
+	} else {
+		n.text, _ = strings.concatenate([]string{n.text, t}, context.temp_allocator)
+	}
 	// (a text's characters between its tspans go to it as a tspan of its own: their order is kept)
 	if n.name == "text" && n.children.count > 0 && strings.trim_space(t) != "" {
-		c := mem.allocator_new(context.temp_allocator, Node)
+		c, _ := mem.new(Node, context.temp_allocator)
 		c.name, c.text = "tspan", t
-		collections.array_alloc_append(&n.children, c)
+		collections.append(&n.children, c)
 	}
 }
 
@@ -214,41 +218,41 @@ is_space :: proc(c: u8) -> bool { return c == ' ' || c == '\t' || c == '\n' || c
 @(private)
 entities :: proc(s: string) -> string {
 	if strings.index_byte(s, '&') < 0 { return s }
-	b := strings.allocator_builder_make(context.temp_allocator)
+	b := strings.builder_make(0, context.temp_allocator)
 	for i := 0; i < len(s); {
-		if s[i] != '&' { strings.allocator_builder_append_byte(&b, s[i]); i += 1; continue }
+		if s[i] != '&' { strings.builder_write_byte(&b, s[i]); i += 1; continue }
 		end := strings.index_byte(s[i:], ';')
-		if end < 0 { strings.allocator_builder_append_byte(&b, s[i]); i += 1; continue }
+		if end < 0 { strings.builder_write_byte(&b, s[i]); i += 1; continue }
 		name := s[i + 1:][:end - 1]
 		switch {
-		case name == "lt":   strings.allocator_builder_append_byte(&b, '<')
-		case name == "gt":   strings.allocator_builder_append_byte(&b, '>')
-		case name == "amp":  strings.allocator_builder_append_byte(&b, '&')
-		case name == "quot": strings.allocator_builder_append_byte(&b, '"')
-		case name == "apos": strings.allocator_builder_append_byte(&b, '\'')
-		case name == "nbsp": strings.allocator_builder_append_rune(&b, u32(0xA0))
+		case name == "lt":   strings.builder_write_byte(&b, '<')
+		case name == "gt":   strings.builder_write_byte(&b, '>')
+		case name == "amp":  strings.builder_write_byte(&b, '&')
+		case name == "quot": strings.builder_write_byte(&b, '"')
+		case name == "apos": strings.builder_write_byte(&b, '\'')
+		case name == "nbsp": strings.builder_write_rune(&b, rune(0xA0))
 		case strings.has_prefix(name, "#x") || strings.has_prefix(name, "#X"):
-			if n, ok := strconv.parse_int(name[2:], 16); ok { strings.allocator_builder_append_rune(&b, u32(rune(n))) }
+			if n, ok := strconv.parse_int(name[2:], 16); ok { strings.builder_write_rune(&b, rune(n)) }
 		case strings.has_prefix(name, "#"):
-			if n, ok := strconv.parse_int(name[1:], 10); ok { strings.allocator_builder_append_rune(&b, u32(rune(n))) }
+			if n, ok := strconv.parse_int(name[1:], 10); ok { strings.builder_write_rune(&b, rune(n)) }
 		case:
-			strings.allocator_builder_append_string(&b, s[i:][:end + 1])
+			strings.builder_write_string(&b, s[i:][:end + 1])
 		}
 		i += end + 1
 	}
-	return strings.allocator_builder_to_string(&b)
+	return strings.to_string(&b)
 }
 
 @(private)
 attr :: proc(n: ^Node, key: string) -> (string, bool) {
-	for a in collections.array_alloc_slice(&n.attrs) { if a[0] == key { return a[1], true } }
+	for a in collections.to_slice(&n.attrs) { if a[0] == key { return a[1], true } }
 	return "", false
 }
 
 @(private)
 find_svg :: proc(n: ^Node) -> ^Node {
 	if n.name == "svg" { return n }
-	for c in collections.array_alloc_slice(&n.children) { if s := find_svg(c); s != nil { return s } }
+	for c in collections.to_slice(&n.children) { if s := find_svg(c); s != nil { return s } }
 	return nil
 }
 
@@ -267,10 +271,10 @@ view_of :: proc(svg: ^Node) -> [4]f32 {
 @(private)
 collect_markers :: proc(p: ^Parser, n: ^Node) {
 	if n.name == "marker" {
-		if id, ok := attr(n, "id"); ok { collections.map_alloc_set(&p.markers, id, n) }
+		if id, ok := attr(n, "id"); ok { collections.set(&p.markers, id, n) }
 		return
 	}
-	for c in collections.array_alloc_slice(&n.children) { collect_markers(p, c) }
+	for c in collections.to_slice(&n.children) { collect_markers(p, c) }
 }
 
 ////////////////////////////////
@@ -374,7 +378,7 @@ style_of :: proc(p: ^Parser, n: ^Node, parent: Style) -> Style {
 		case "fill-rule":        st.evenodd = v == "evenodd"
 		}
 	}
-	for a in collections.array_alloc_slice(&n.attrs) { set(&st, a[0], a[1]) }
+	for a in collections.to_slice(&n.attrs) { set(&st, a[0], a[1]) }
 	normal, important := sheet_decls(p, n)
 	for d in normal { set(&st, d.key, d.value) }
 	if css, ok := attr(n, "style"); ok {
@@ -405,7 +409,7 @@ color_of :: proc(v: string) -> (Color, bool) {
 	}
 	if strings.has_prefix(s, "#") {
 		h := s[1:]
-		digits := mem.allocator_make_slice(context.temp_allocator, int, len(h))
+		digits, _ := mem.make_slice(int, len(h), context.temp_allocator)
 		for i in 0 ..< len(h) {
 			d, ok := hex(h[i])
 			if !ok { return {}, false }
@@ -427,7 +431,7 @@ color_of :: proc(v: string) -> (Color, bool) {
 		open := strings.index_byte(s, '(')
 		close := strings.last_index_byte(s, ')')
 		if open < 0 || close < open { return {}, false }
-		parts := strings.split_alloc(context.temp_allocator, s[open + 1:close], ",")
+		parts, _ := strings.split(s[open + 1:close], ",", context.temp_allocator)
 		if len(parts) < 3 { return {}, false }
 		c := Color{0, 0, 0, 1}
 		for i in 0 ..< min(len(parts), 4) {
@@ -480,17 +484,17 @@ color_of :: proc(v: string) -> (Color, bool) {
 // The numbers of a list ("0 0 10 10", "1,2.5-3e2"), temp memory.
 @(private)
 numbers :: proc(s: string) -> []f32 {
-	out := collections.array_alloc_make(context.temp_allocator, f32, 0)
+	out := collections.array_make(f32, 0, context.temp_allocator)
 	i := 0
 	for i < len(s) {
 		for i < len(s) && !starts_number(s, i) { i += 1 }
 		if i >= len(s) { break }
 		n, used := number_at(s, i)
 		if used == 0 { i += 1; continue }
-		collections.array_alloc_append(&out, n)
+		collections.append(&out, n)
 		i += used
 	}
-	return collections.array_alloc_slice(&out)
+	return collections.to_slice(&out)
 }
 
 @(private)
@@ -555,7 +559,7 @@ walk :: proc(p: ^Parser, n: ^Node, m: Affine, parent: Style) {
 	if t, ok := attr(n, "transform"); ok { mm = mul(m, transform_of(t)) }
 	switch n.name {
 	case "svg", "g", "a", "switch":
-		for c in collections.array_alloc_slice(&n.children) { walk(p, c, mm, st) }
+		for c in collections.to_slice(&n.children) { walk(p, c, mm, st) }
 	case "use":
 		// (another element drawn again here, moved by x and y after this element's transform: a logo's six arms are one
 		// arm and five uses of it; a use of a use is followed USE_DEPTH deep, so that one naming itself ends)
@@ -604,10 +608,10 @@ walk :: proc(p: ^Parser, n: ^Node, m: Affine, parent: Style) {
 	case "polyline", "polygon":
 		pts, _ := attr(n, "points")
 		v := numbers(pts)
-		segs := collections.array_alloc_make(context.temp_allocator, Seg, 0)
-		for i := 0; i + 1 < len(v); i += 2 { collections.array_alloc_append(&segs, Seg{kind = i == 0 ? .Move : .Line, p = {v[i], v[i + 1]}}) }
-		if n.name == "polygon" && segs.count > 0 { collections.array_alloc_append(&segs, Seg{kind = .Close}) }
-		shape_add(p, n, collections.array_alloc_slice(&segs), mm, st)
+		segs := collections.array_make(Seg, 0, context.temp_allocator)
+		for i := 0; i + 1 < len(v); i += 2 { collections.append(&segs, Seg{kind = i == 0 ? .Move : .Line, p = {v[i], v[i + 1]}}) }
+		if n.name == "polygon" && segs.count > 0 { collections.append(&segs, Seg{kind = .Close}) }
+		shape_add(p, n, collections.to_slice(&segs), mm, st)
 	case "text":
 		text_items(p, n, mm, st)
 	}
@@ -623,7 +627,7 @@ gradient_colors :: proc(p: ^Parser, n: ^Node, st: ^Style) {
 		for _ in 0 ..< USE_DEPTH {
 			g := find_id(find_svg_root(p), id)
 			if g == nil { return nil }
-			for c in collections.array_alloc_slice(&g.children) {
+			for c in collections.to_slice(&g.children) {
 				if c.name != "stop" { continue }
 				if col, ok := property(c, "stop-color"); ok { if v, is_ := color_of(col); is_ { return v } }
 			}
@@ -647,7 +651,8 @@ gradient_colors :: proc(p: ^Parser, n: ^Node, st: ^Style) {
 @(private)
 property :: proc(n: ^Node, key: string) -> (value: string, ok: bool) {
 	if css, has := attr(n, "style"); has {
-		for decl in strings.split_alloc(context.temp_allocator, css, ";") {
+		decls, _ := strings.split(css, ";", context.temp_allocator)
+		for decl in decls {
 			colon := strings.index_byte(decl, ':')
 			if colon > 0 && strings.trim_space(decl[:colon]) == key { return strings.trim_space(decl[colon + 1:]), true }
 		}
@@ -663,7 +668,7 @@ find_svg_root :: proc(p: ^Parser) -> ^Node { return p.tree }
 find_id :: proc(n: ^Node, id: string) -> ^Node {
 	if n == nil { return nil }
 	if v, ok := attr(n, "id"); ok && v == id { return n }
-	for c in collections.array_alloc_slice(&n.children) { if f := find_id(c, id); f != nil { return f } }
+	for c in collections.to_slice(&n.children) { if f := find_id(c, id); f != nil { return f } }
 	return nil
 }
 
@@ -672,16 +677,16 @@ find_id :: proc(n: ^Node, id: string) -> ^Node {
 shape_add :: proc(p: ^Parser, n: ^Node, segs: []Seg, m: Affine, st: Style) {
 	if len(segs) == 0 { return }
 	sw := st.stroke_width * scale_of(m)
-	out := mem.allocator_make_slice(p.a, Seg, len(segs))
+	out, _ := mem.make_slice(Seg, len(segs), p.a)
 	for s, i in segs { out[i] = {s.kind, apply(m, s.c1), apply(m, s.c2), apply(m, s.p)} }
 	fill := alpha(st.fill, st.opacity * (st.fill_opacity == 0 ? 1 : st.fill_opacity))
 	stroke := alpha(st.stroke, st.opacity * (st.stroke_opacity == 0 ? 1 : st.stroke_opacity))
 	dash: []f32
 	if len(st.dash) > 0 {
-		dash = mem.allocator_make_slice(p.a, f32, len(st.dash))
+		dash, _ = mem.make_slice(f32, len(st.dash), p.a)
 		for d, i in st.dash { dash[i] = d * scale_of(m) }
 	}
-	collections.array_alloc_append(&p.doc.items, Shape{segs = out, fill = fill, stroke = stroke, stroke_width = sw, dash = dash, evenodd = st.evenodd})
+	collections.append(&p.doc.items, Shape{segs = out, fill = fill, stroke = stroke, stroke_width = sw, dash = dash, evenodd = st.evenodd})
 	markers_add(p, n, segs, m, st)
 }
 
@@ -711,7 +716,7 @@ markers_add :: proc(p: ^Parser, n: ^Node, segs: []Seg, m: Affine, st: Style) {
 		}
 		if !strings.has_prefix(ref, "url(#") { continue }
 		id := strings.trim_suffix(strings.trim_prefix(ref, "url(#"), ")")
-		mk := collections.map_alloc_get_or_zero(&p.markers, id)
+		mk, _ := collections.get(&p.markers, id)
 		if mk == nil { continue }
 		start := key == "marker-start"
 		at, dir := ends_of(segs, start)
@@ -740,7 +745,7 @@ markers_add :: proc(p: ^Parser, n: ^Node, segs: []Seg, m: Affine, st: Style) {
 		t = mul(t, Affine{1, 0, 0, 1, -rx, -ry})   // (refX, refY: in the marker's own coordinates, its viewBox's)
 		inner := style_of(p, mk, Style{fill = Color{0, 0, 0, 1}, stroke_width = 1, font_size = st.font_size, opacity = 1})
 		inner.opacity *= st.opacity
-		for c in collections.array_alloc_slice(&mk.children) { walk(p, c, t, inner) }
+		for c in collections.to_slice(&mk.children) { walk(p, c, t, inner) }
 	}
 }
 
@@ -771,35 +776,35 @@ ends_of :: proc(segs: []Seg, start: bool) -> (at, dir: Vec2) {
 
 @(private)
 rect_path :: proc(x, y, w, h, rx, ry: f32) -> []Seg {
-	segs := collections.array_alloc_make(context.temp_allocator, Seg, 0)
+	segs := collections.array_make(Seg, 0, context.temp_allocator)
 	if rx <= 0 || ry <= 0 {
-		collections.array_alloc_append_slice(&segs, []Seg{Seg{kind = .Move, p = {x, y}}, Seg{kind = .Line, p = {x + w, y}}, Seg{kind = .Line, p = {x + w, y + h}}, Seg{kind = .Line, p = {x, y + h}}, Seg{kind = .Close}})
-		return collections.array_alloc_slice(&segs)
+		collections.append_slice(&segs, []Seg{Seg{kind = .Move, p = {x, y}}, Seg{kind = .Line, p = {x + w, y}}, Seg{kind = .Line, p = {x + w, y + h}}, Seg{kind = .Line, p = {x, y + h}}, Seg{kind = .Close}})
+		return collections.to_slice(&segs)
 	}
 	K :: 0.5522848   // a quarter of a circle as one cubic
-	collections.array_alloc_append_slice(&segs, []Seg{Seg{kind = .Move, p = {x + rx, y}}, Seg{kind = .Line, p = {x + w - rx, y}}})
-	collections.array_alloc_append_slice(&segs, []Seg{Seg{.Cubic, {x + w - rx + rx * K, y}, {x + w, y + ry - ry * K}, {x + w, y + ry}}, Seg{kind = .Line, p = {x + w, y + h - ry}}})
-	collections.array_alloc_append_slice(&segs, []Seg{Seg{.Cubic, {x + w, y + h - ry + ry * K}, {x + w - rx + rx * K, y + h}, {x + w - rx, y + h}}, Seg{kind = .Line, p = {x + rx, y + h}}})
-	collections.array_alloc_append_slice(&segs, []Seg{Seg{.Cubic, {x + rx - rx * K, y + h}, {x, y + h - ry + ry * K}, {x, y + h - ry}}, Seg{kind = .Line, p = {x, y + ry}}})
-	collections.array_alloc_append_slice(&segs, []Seg{Seg{.Cubic, {x, y + ry - ry * K}, {x + rx - rx * K, y}, {x + rx, y}}, Seg{kind = .Close}})
-	return collections.array_alloc_slice(&segs)
+	collections.append_slice(&segs, []Seg{Seg{kind = .Move, p = {x + rx, y}}, Seg{kind = .Line, p = {x + w - rx, y}}})
+	collections.append_slice(&segs, []Seg{Seg{.Cubic, {x + w - rx + rx * K, y}, {x + w, y + ry - ry * K}, {x + w, y + ry}}, Seg{kind = .Line, p = {x + w, y + h - ry}}})
+	collections.append_slice(&segs, []Seg{Seg{.Cubic, {x + w, y + h - ry + ry * K}, {x + w - rx + rx * K, y + h}, {x + w - rx, y + h}}, Seg{kind = .Line, p = {x + rx, y + h}}})
+	collections.append_slice(&segs, []Seg{Seg{.Cubic, {x + rx - rx * K, y + h}, {x, y + h - ry + ry * K}, {x, y + h - ry}}, Seg{kind = .Line, p = {x, y + ry}}})
+	collections.append_slice(&segs, []Seg{Seg{.Cubic, {x, y + ry - ry * K}, {x + rx - rx * K, y}, {x + rx, y}}, Seg{kind = .Close}})
+	return collections.to_slice(&segs)
 }
 
 @(private)
 ellipse_path :: proc(cx, cy, rx, ry: f32) -> []Seg {
 	K :: 0.5522848
-	segs := collections.array_alloc_make(context.temp_allocator, Seg, 0)
-	collections.array_alloc_append(&segs, Seg{kind = .Move, p = {cx + rx, cy}})
-	collections.array_alloc_append(&segs, Seg{.Cubic, {cx + rx, cy + ry * K}, {cx + rx * K, cy + ry}, {cx, cy + ry}})
-	collections.array_alloc_append(&segs, Seg{.Cubic, {cx - rx * K, cy + ry}, {cx - rx, cy + ry * K}, {cx - rx, cy}})
-	collections.array_alloc_append(&segs, Seg{.Cubic, {cx - rx, cy - ry * K}, {cx - rx * K, cy - ry}, {cx, cy - ry}})
-	collections.array_alloc_append_slice(&segs, []Seg{Seg{.Cubic, {cx + rx * K, cy - ry}, {cx + rx, cy - ry * K}, {cx + rx, cy}}, Seg{kind = .Close}})
-	return collections.array_alloc_slice(&segs)
+	segs := collections.array_make(Seg, 0, context.temp_allocator)
+	collections.append(&segs, Seg{kind = .Move, p = {cx + rx, cy}})
+	collections.append(&segs, Seg{.Cubic, {cx + rx, cy + ry * K}, {cx + rx * K, cy + ry}, {cx, cy + ry}})
+	collections.append(&segs, Seg{.Cubic, {cx - rx * K, cy + ry}, {cx - rx, cy + ry * K}, {cx - rx, cy}})
+	collections.append(&segs, Seg{.Cubic, {cx - rx, cy - ry * K}, {cx - rx * K, cy - ry}, {cx, cy - ry}})
+	collections.append_slice(&segs, []Seg{Seg{.Cubic, {cx + rx * K, cy - ry}, {cx + rx, cy - ry * K}, {cx + rx, cy}}, Seg{kind = .Close}})
+	return collections.to_slice(&segs)
 }
 
 // A path's d: M L H V C S Q T A Z, absolute and relative, as segments in absolute coordinates (temp memory). Arcs become cubics.
 path_of :: proc(d: string) -> []Seg {
-	segs := collections.array_alloc_make(context.temp_allocator, Seg, 0)
+	segs := collections.array_make(Seg, 0, context.temp_allocator)
 	cur, start, last_ctrl: Vec2
 	last_cmd: u8
 	i := 0
@@ -810,7 +815,7 @@ path_of :: proc(d: string) -> []Seg {
 			cmd = c
 			i += 1
 			if c == 'Z' || c == 'z' {
-				collections.array_alloc_append(&segs, Seg{kind = .Close})
+				collections.append(&segs, Seg{kind = .Close})
 				cur = start
 				last_cmd = c
 				continue
@@ -855,34 +860,34 @@ path_of :: proc(d: string) -> []Seg {
 		case 'm':
 			cur = base + {v[0], v[1]}
 			start = cur
-			collections.array_alloc_append(&segs, Seg{kind = .Move, p = cur})
+			collections.append(&segs, Seg{kind = .Move, p = cur})
 			cmd = rel ? 'l' : 'L'   // (more pairs after M are lines)
 		case 'l':
 			cur = base + {v[0], v[1]}
-			collections.array_alloc_append(&segs, Seg{kind = .Line, p = cur})
+			collections.append(&segs, Seg{kind = .Line, p = cur})
 		case 'h':
 			cur = {(rel ? cur.x : 0) + v[0], cur.y}
-			collections.array_alloc_append(&segs, Seg{kind = .Line, p = cur})
+			collections.append(&segs, Seg{kind = .Line, p = cur})
 		case 'v':
 			cur = {cur.x, (rel ? cur.y : 0) + v[0]}
-			collections.array_alloc_append(&segs, Seg{kind = .Line, p = cur})
+			collections.append(&segs, Seg{kind = .Line, p = cur})
 		case 'c':
 			c1, c2, p := base + {v[0], v[1]}, base + {v[2], v[3]}, base + {v[4], v[5]}
-			collections.array_alloc_append(&segs, Seg{.Cubic, c1, c2, p})
+			collections.append(&segs, Seg{.Cubic, c1, c2, p})
 			last_ctrl, cur = c2, p
 		case 's':
 			c1 := (last_cmd | 0x20) == 'c' || (last_cmd | 0x20) == 's' ? 2 * cur - last_ctrl : cur
 			c2, p := base + {v[0], v[1]}, base + {v[2], v[3]}
-			collections.array_alloc_append(&segs, Seg{.Cubic, c1, c2, p})
+			collections.append(&segs, Seg{.Cubic, c1, c2, p})
 			last_ctrl, cur = c2, p
 		case 'q':
 			c1, p := base + {v[0], v[1]}, base + {v[2], v[3]}
-			collections.array_alloc_append(&segs, Seg{.Quad, c1, {}, p})
+			collections.append(&segs, Seg{.Quad, c1, {}, p})
 			last_ctrl, cur = c1, p
 		case 't':
 			c1 := (last_cmd | 0x20) == 'q' || (last_cmd | 0x20) == 't' ? 2 * cur - last_ctrl : cur
 			p := base + {v[0], v[1]}
-			collections.array_alloc_append(&segs, Seg{.Quad, c1, {}, p})
+			collections.append(&segs, Seg{.Quad, c1, {}, p})
 			last_ctrl, cur = c1, p
 		case 'a':
 			p := base + {v[5], v[6]}
@@ -891,7 +896,7 @@ path_of :: proc(d: string) -> []Seg {
 		}
 		last_cmd = cmd
 	}
-	return collections.array_alloc_slice(&segs)
+	return collections.to_slice(&segs)
 }
 
 // SVG's arc from `from` to `to` (radii, x-axis rotation in turns, flags) as cubics: the endpoint form to the centre form
@@ -899,7 +904,7 @@ path_of :: proc(d: string) -> []Seg {
 @(private)
 arc_add :: proc(segs: ^collections.Array(Seg), from: Vec2, rx_, ry_, rot: f32, large, sweep: bool, to: Vec2) {
 	rx, ry := rx_, ry_
-	if rx == 0 || ry == 0 || from == to { collections.array_alloc_append(segs, Seg{kind = .Line, p = to}); return }
+	if rx == 0 || ry == 0 || from == to { collections.append(segs, Seg{kind = .Line, p = to}); return }
 	sn, cs := turn.sincos(rot)
 	d := (from - to) * 0.5
 	x1 := cs * d.x + sn * d.y
@@ -938,7 +943,7 @@ arc_add :: proc(segs: ^collections.Array(Seg), from: Vec2, rx_, ry_, rot: f32, l
 		p0, p1 := point(c, rx, ry, cs, sn, a), point(c, rx, ry, cs, sn, b)
 		c1 := p0 + kk * deriv(rx, ry, cs, sn, a)
 		c2 := p1 - kk * deriv(rx, ry, cs, sn, b)
-		collections.array_alloc_append(segs, Seg{.Cubic, c1, c2, i == n - 1 ? to : p1})
+		collections.append(segs, Seg{.Cubic, c1, c2, i == n - 1 ? to : p1})
 		t = b
 	}
 }
@@ -965,13 +970,13 @@ text_items :: proc(p: ^Parser, n: ^Node, m: Affine, st: Style) {
 	y, _ := text_coord(n, "y", st.font_size)
 	if dy, ok := text_coord(n, "dy", st.font_size); ok { y += dy }
 	has_spans := false
-	for c in collections.array_alloc_slice(&n.children) { if c.name == "tspan" { has_spans = true; break } }
+	for c in collections.to_slice(&n.children) { if c.name == "tspan" { has_spans = true; break } }
 	if !has_spans {
 		item_text(p, n.text, {x, y}, m, st)
 		return
 	}
 	at := Vec2{x, y}
-	for c in collections.array_alloc_slice(&n.children) {
+	for c in collections.to_slice(&n.children) {
 		if c.name != "tspan" { continue }
 		cs := style_of(p, c, st)
 		cs.opacity *= st.opacity
@@ -980,11 +985,11 @@ text_items :: proc(p: ^Parser, n: ^Node, m: Affine, st: Style) {
 		if dy, ok := text_coord(c, "dy", cs.font_size); ok { at.y += dy }
 		line := c.text
 		words := 0
-		for w in collections.array_alloc_slice(&c.children) { if w.name == "tspan" { words += 1 } }
+		for w in collections.to_slice(&c.children) { if w.name == "tspan" { words += 1 } }
 		if words > 0 {
-			b := strings.allocator_builder_make(context.temp_allocator)
+			b := strings.builder_make(0, context.temp_allocator)
 			first := true
-			for w in collections.array_alloc_slice(&c.children) {
+			for w in collections.to_slice(&c.children) {
 				if w.name != "tspan" { continue }
 				if first {
 					// (the line's weight is its first word's)
@@ -992,9 +997,9 @@ text_items :: proc(p: ^Parser, n: ^Node, m: Affine, st: Style) {
 					cs.bold = ws.bold
 					first = false
 				}
-				strings.allocator_builder_append_string(&b, w.text)
+				strings.builder_write_string(&b, w.text)
 			}
-			line = strings.allocator_builder_to_string(&b)
+			line = strings.to_string(&b)
 		}
 		item_text(p, line, at, m, cs)
 	}
@@ -1006,5 +1011,6 @@ item_text :: proc(p: ^Parser, s: string, at: Vec2, m: Affine, st: Style) {
 	if t == "" { return }
 	col := st.fill.? or_else Color{0, 0, 0, 1}
 	col.a *= st.opacity * (st.fill_opacity == 0 ? 1 : st.fill_opacity)
-	collections.array_alloc_append(&p.doc.items, Text{at = apply(m, at), anchor = st.anchor, size = st.font_size * scale_of(m), bold = st.bold, color = col, text = strings.clone_or_empty(p.a, t)})
+	t_copy, _ := strings.clone(t, p.a)
+	collections.append(&p.doc.items, Text{at = apply(m, at), anchor = st.anchor, size = st.font_size * scale_of(m), bold = st.bold, color = col, text = t_copy})
 }

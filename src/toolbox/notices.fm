@@ -20,6 +20,7 @@ cli :: #import "../cli"
 #import "std:encoding/json"
 fmt :: #import "std:format"
 #import "std:os"
+filepath :: #import "std:path"
 #import "std:slice"
 #import "std:strings"
 #import "../ascii"
@@ -107,7 +108,8 @@ TOOLKIT_CRATE_LICENCES := [12]struct{ crate: string, files: []string }{
 // The `notices` command of a project's tool: `notices` writes THIRD-PARTY-NOTICES, `notices --check` fails when it is not
 // what it would write (`p` copied).
 notices_command :: proc(p: Project) -> Command {
-	return {name = "notices", usage = "[--check]: " + NOTICES_FILE + ", the licences of the toolkit, its fonts and icons, Formula's standard library, the program's works and the native libraries' crates", run_with = notices_run, user = (proc(_alloc: Allocator, _val: Project) -> ^Project { _p := memory.allocator_new(_alloc, Project); if _p != nil do _p^ = _val; return _p })(context.allocator, p)}
+	kept, _ := memory.new_clone(p, context.allocator)
+	return {name = "notices", usage = "[--check]: " + NOTICES_FILE + ", the licences of the toolkit, its fonts and icons, Formula's standard library, the program's works and the native libraries' crates", run_with = notices_run, user = kept}
 }
 
 @(private = "file")
@@ -119,44 +121,31 @@ notices_run :: proc(args: []string, user: rawptr) -> cli.Exit {
 // Reads Formula's MIT LICENSE from `FORMULA_ROOT` or beside the `formula` executable on `PATH`.
 @(private = "file")
 formula_licence_text :: proc() -> (text: string, path_tried: string, ok: bool) {
-	read_file :: proc(p: string) -> (string, bool) {
-		file, opened := os.file_open_handle(p, {.Read})
-		if !opened do return "", false
-		defer _ = os.file_close_handle(&file)
-		out := collections.array_alloc_make(context.temp_allocator, u8)
-		chunk: [4096]u8
-		for {
-			n, read_ok := os.file_read_handle(&file, chunk[:])
-			if !read_ok do return "", false
-			if n == 0 do break
-			if !collections.array_alloc_append_slice(&out, chunk[:n]) do return "", false
-		}
-		return string(collections.array_alloc_slice(&out)), true
+	candidates := collections.array_make(string, 8, context.temp_allocator)
+	if root := strings.trim_right(strings.trim_space(os.get_env("FORMULA_ROOT", context.temp_allocator)), "/\\"); root != "" {
+		collections.append(&candidates, fmt.temp("{}/LICENSE", root))
+		collections.append(&candidates, fmt.temp("{}/share/doc/formula/LICENSE", root))
 	}
-	candidates := collections.array_alloc_make(context.temp_allocator, string, 8)
-	if root := strings.trim_right(strings.trim_space(os.get_env(context.temp_allocator, "FORMULA_ROOT")), "/\\"); root != "" {
-		collections.array_alloc_append(&candidates, fmt.printf_alloc(context.temp_allocator, "%s/LICENSE", fmt.value(root)))
-		collections.array_alloc_append(&candidates, fmt.printf_alloc(context.temp_allocator, "%s/share/doc/formula/LICENSE", fmt.value(root)))
-	}
-	path_env := os.get_env(context.temp_allocator, "PATH")
+	path_env := os.get_env("PATH", context.temp_allocator)
 	sep := ":"
 	exe := "formula"
 	#if target.OS == .Windows {
 		sep = ";"
 		exe = "formula.exe"
 	}
-	for dir in strings.split_alloc(context.temp_allocator, path_env, sep) {
+	path_dirs, _ := strings.split(path_env, sep, context.temp_allocator)
+	for dir in path_dirs {
 		d := strings.trim_right(strings.trim_space(dir), "/\\")
 		if d == "" do continue
-		bin := fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(d), fmt.value(exe))
-		if !os.path_exists(bin) do continue
-		collections.array_alloc_append(&candidates, fmt.printf_alloc(context.temp_allocator, "%s/LICENSE", fmt.value(d)))
-		collections.array_alloc_append(&candidates, fmt.printf_alloc(context.temp_allocator, "%s/../share/doc/formula/LICENSE", fmt.value(d)))
+		bin := fmt.temp("{}/{}", d, exe)
+		if !os.exists(bin) do continue
+		collections.append(&candidates, fmt.temp("{}/LICENSE", d))
+		collections.append(&candidates, fmt.temp("{}/../share/doc/formula/LICENSE", d))
 		break
 	}
-	for c in collections.array_alloc_slice(&candidates) {
-		if data, got := read_file(c); got && len(data) > 0 {
-			return data, c, true
+	for c in collections.to_slice(&candidates) {
+		if data, err := os.read_entire_file(c, context.temp_allocator); err == .None && len(data) > 0 {
+			return string(data), c, true
 		}
 	}
 	tried := candidates.count > 0 ? candidates.data[0] : "FORMULA_ROOT/LICENSE"
@@ -168,10 +157,10 @@ formula_licence_text :: proc() -> (text: string, path_tried: string, ok: bool) {
 first_difference :: proc(old, new: string) -> string {
 	a, b := old, new
 	for n := 1; ; n += 1 {
-		la, more_a := strings.split_lines_iterator(&a)
-		lb, more_b := strings.split_lines_iterator(&b)
+		la, more_a := strings.lines_iterator(&a)
+		lb, more_b := strings.lines_iterator(&b)
 		if !more_a && !more_b { return "they differ in their ends of line" }
-		if la != lb || more_a != more_b { return fmt.printf_alloc(context.temp_allocator, "line %d is %q, would be %q", fmt.value(n), fmt.value(la), fmt.value(lb)) }
+		if la != lb || more_a != more_b { return fmt.temp("line {} is {:q}, would be {:q}", n, la, lb) }
 	}
 }
 
@@ -179,134 +168,138 @@ first_difference :: proc(old, new: string) -> string {
 // why: "" when it is written (or up to date).
 third_party_notices :: proc(p: Project, out: string, check_only: bool = false) -> (why: string) {
 	gt := toolkit_dir(p)
-	works := collections.array_alloc_make(context.temp_allocator, Notice_Work, 0)
+	works := collections.array_make(Notice_Work, 0, context.temp_allocator)
 	for f in TOOLKIT_NOTICES {
-		data, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(gt), fmt.value(f[2])))
-		if err != .None { return fmt.printf_alloc(context.temp_allocator, "%s/%s cannot be read", fmt.value(gt), fmt.value(f[2])) }
-		collections.array_alloc_append(&works, Notice_Work{f[0], f[1], slice.clone_or_nil(context.temp_allocator, []string{string(data)})})
+		data, err := os.read_entire_file(fmt.temp("{}/{}", gt, f[2]), context.temp_allocator)
+		if err != .None { return fmt.temp("{}/{} cannot be read", gt, f[2]) }
+		t_slice, _ := slice.clone([]string{string(data)}, context.temp_allocator)
+		collections.append(&works, Notice_Work{f[0], f[1], t_slice})
 	}
 	formula_text, formula_licence, formula_ok := formula_licence_text()
-	if !formula_ok { return fmt.printf_alloc(context.temp_allocator, "Formula's licence cannot be read (%s)", fmt.value(formula_licence)) }
-	collections.array_alloc_append(&works, Notice_Work{"Formula standard library", "MIT", slice.clone_or_nil(context.temp_allocator, []string{formula_text})})
+	if !formula_ok { return fmt.temp("Formula's licence cannot be read ({})", formula_licence) }
+	formula_slice, _ := slice.clone([]string{formula_text}, context.temp_allocator)
+	collections.append(&works, Notice_Work{"Formula standard library", "MIT", formula_slice})
 	for f in FEATURE_NOTICES {
 		if f.feature not_in p.features { continue }
-		data, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(gt), fmt.value(f.work[2])))
-		if err != .None { return fmt.printf_alloc(context.temp_allocator, "%s/%s cannot be read", fmt.value(gt), fmt.value(f.work[2])) }
-		collections.array_alloc_append(&works, Notice_Work{f.work[0], f.work[1], slice.clone_or_nil(context.temp_allocator, []string{string(data)})})
+		data, err := os.read_entire_file(fmt.temp("{}/{}", gt, f.work[2]), context.temp_allocator)
+		if err != .None { return fmt.temp("{}/{} cannot be read", gt, f.work[2]) }
+		f_slice, _ := slice.clone([]string{string(data)}, context.temp_allocator)
+		collections.append(&works, Notice_Work{f.work[0], f.work[1], f_slice})
 	}
-	given := collections.map_alloc_make(context.temp_allocator, string, string, 8)   // a crate's name: the licence text the program gives it
+	given := collections.map_make(string, string, 8, context.temp_allocator)   // a crate's name: the licence text the program gives it
 	for c in TOOLKIT_CRATE_LICENCES {
-		texts := collections.array_alloc_make(context.temp_allocator, string, 0)
+		texts := collections.array_make(string, 0, context.temp_allocator)
 		for f in c.files {
-			data, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(gt), fmt.value(f)))
-			if err != .None { return fmt.printf_alloc(context.temp_allocator, "%s/%s cannot be read", fmt.value(gt), fmt.value(f)) }
-			collections.array_alloc_append(&texts, string(data))
+			data, err := os.read_entire_file(fmt.temp("{}/{}", gt, f), context.temp_allocator)
+			if err != .None { return fmt.temp("{}/{} cannot be read", gt, f) }
+			collections.append(&texts, string(data))
 		}
-		collections.map_alloc_set(&given, c.crate, (strings.join(context.temp_allocator, collections.array_alloc_slice(&texts), "\n\n") or_else ""))
+		collections.set(&given, c.crate, (strings.join(collections.to_slice(&texts), "\n\n", context.temp_allocator) or_else ""))
 	}
 	for w in p.works {
-		if (w.file == "") == (w.text == "") { return fmt.printf_alloc(context.temp_allocator, "the work %s states neither or both of a licence file and a text", fmt.value(w.name)) }
+		if (w.file == "") == (w.text == "") { return fmt.temp("the work {} states neither or both of a licence file and a text", w.name) }
 		text := w.text
 		if w.file != "" {
-			data, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, w.file)
-			if err != .None { return fmt.printf_alloc(context.temp_allocator, "%s (the licence of %s) cannot be read", fmt.value(w.file), fmt.value(w.name)) }
+			data, err := os.read_entire_file(w.file, context.temp_allocator)
+			if err != .None { return fmt.temp("{} (the licence of {}) cannot be read", w.file, w.name) }
 			text = string(data)
 		}
-		if w.crate != "" { collections.map_alloc_set(&given, w.crate, text); continue }
-		collections.array_alloc_append(&works, Notice_Work{w.name, w.licence, slice.clone_or_nil(context.temp_allocator, []string{text})})
+		if w.crate != "" { collections.set(&given, w.crate, text); continue }
+		w_slice, _ := slice.clone([]string{text}, context.temp_allocator)
+		collections.append(&works, Notice_Work{w.name, w.licence, w_slice})
 	}
 
-	crates := collections.array_alloc_make(context.temp_allocator, Notice_Crate, 0)
+	crates := collections.array_make(Notice_Crate, 0, context.temp_allocator)
 	// The libraries as the file names them, and their manifests.
-	libraries := collections.array_alloc_make(context.temp_allocator, string, 0)
-	manifests := collections.array_alloc_make(context.temp_allocator, string, 0)
+	libraries := collections.array_make(string, 0, context.temp_allocator)
+	manifests := collections.array_make(string, 0, context.temp_allocator)
 	// (a program whose own library carries the toolkit's crates names them in its own manifests, p.crates: the toolkit's
 	// are not built, and their lock files want crates its vendoring does not have)
 	for dir in native_crates(p.features) {
 		if p.native_carried { break }
-		collections.array_alloc_append(&libraries, fmt.printf_alloc(context.temp_allocator, "Trame's %s", fmt.value(dir)))
-		collections.array_alloc_append(&manifests, fmt.printf_alloc(context.temp_allocator, "%s/%s/Cargo.toml", fmt.value(gt), fmt.value(dir)))
+		collections.append(&libraries, fmt.temp("Trame's {}", dir))
+		collections.append(&manifests, fmt.temp("{}/{}/Cargo.toml", gt, dir))
 	}
 	for m in p.crates {
-		collections.array_alloc_append(&libraries, dir_of(m))
-		collections.array_alloc_append(&manifests, m)
+		collections.append(&libraries, dir_of(m))
+		collections.append(&manifests, m)
 	}
-	for manifest in collections.array_alloc_slice(&manifests) {
-		cmd := collections.array_alloc_make(context.temp_allocator, string, 0)
+	for manifest in collections.to_slice(&manifests) {
+		cmd := collections.array_make(string, 0, context.temp_allocator)
 		// (not --offline: a system's build fetches only its own target's crates, and the file needs every target's)
-		collections.array_alloc_append_slice(&cmd, []string{"cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", manifest})
-		for target in NOTICES_TARGETS { collections.array_alloc_append_slice(&cmd, []string{"--filter-platform", target}) }
-		meta, mcode := capture(collections.array_alloc_slice(&cmd))
-		if mcode != 0 { return fmt.printf_alloc(context.temp_allocator, "cargo metadata of %s failed", fmt.value(manifest)) }
+		collections.append_slice(&cmd, []string{"cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", manifest})
+		for target in NOTICES_TARGETS { collections.append_slice(&cmd, []string{"--filter-platform", target}) }
+		meta, mcode := capture(collections.to_slice(&cmd))
+		if mcode != 0 { return fmt.temp("cargo metadata of {} failed", manifest) }
 		linked, cwhy := notices_crates(meta, given)
 		if cwhy != "" { return cwhy }
 		for c in linked {
 			seen := false
-			for x in collections.array_alloc_slice(&crates) { seen ||= x.name == c.name && x.version == c.version }
-			if !seen { collections.array_alloc_append(&crates, c) }
+			for x in collections.to_slice(&crates) { seen ||= x.name == c.name && x.version == c.version }
+			if !seen { collections.append(&crates, c) }
 		}
 	}
-	slice.sort_by(collections.array_alloc_slice(&crates), crate_less)
-	text := notices_text(p, collections.array_alloc_slice(&works), collections.array_alloc_slice(&crates), collections.array_alloc_slice(&libraries))
+	slice.sort_by(collections.to_slice(&crates), crate_less)
+	text := notices_text(p, collections.to_slice(&works), collections.to_slice(&crates), collections.to_slice(&libraries))
 	// (one file for every system: a licence read on Windows may end its lines with CRLF (Odin's own, in its Windows
 	// release), the same licence elsewhere with LF; the file is committed with LF)
-	text, _ = strings.replace_all(context.temp_allocator, text, "\r\n", "\n")
+	text, _ = strings.replace_all(text, "\r\n", "\n", context.temp_allocator)
 	if check_only {
-		old, err := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, out)
-		if err != .None { return fmt.printf_alloc(context.temp_allocator, "%s cannot be read (the notices command writes it)", fmt.value(out)) }
-		if string(old) != text { return fmt.printf_alloc(context.temp_allocator, "%s is not up to date (the notices command writes it): %s", fmt.value(out), fmt.value(first_difference(string(old), text))) }
-		_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "%s is up to date\n", fmt.value(out)))
+		old, err := os.read_entire_file(out, context.temp_allocator)
+		if err != .None { return fmt.temp("{} cannot be read (the notices command writes it)", out) }
+		if string(old) != text { return fmt.temp("{} is not up to date (the notices command writes it): {}", out, first_difference(string(old), text)) }
+		_ = os.write_standard_output(fmt.temp("{} is up to date\n", out))
 		return ""
 	}
-	if !os.write_entire_file(out, transmute([]u8)(text)) { return fmt.printf_alloc(context.temp_allocator, "%s cannot be written", fmt.value(out)) }
-	_ = os.write_standard_output(fmt.printf_alloc(context.allocator, "wrote %s\n", fmt.value(out)))
+	if os.write_entire_file(out, transmute([]u8)(text)) != .None { return fmt.temp("{} cannot be written", out) }
+	_ = os.write_standard_output(fmt.temp("wrote {}\n", out))
 	return ""
 }
 
 // The text of the notices: the list of the works and crates, then each work's texts, then each crate's text once with
 // the crates that ship it. libraries: the native libraries whose crates they are, as the list names them.
 notices_text :: proc(p: Project, works: []Notice_Work, crates: []Notice_Crate, libraries: []string) -> string {
-	b := strings.allocator_builder_make(context.temp_allocator)
-	strings.allocator_builder_append_string(&b, "Third-party notices\n\n")
-	fmt.printf_builder(&b, "%s is under the %s licence (LICENSE). Its executable also holds the works below, each under its own\n", fmt.value(p.name), fmt.value(p.licence != "" ? p.licence : "MIT"))
-	strings.allocator_builder_append_string(&b, "licence, whose text follows. This file is written by the notices command of the project's tool.\n\n")
-	for w in works { fmt.printf_builder(&b, "- %s: %s\n", fmt.value(w.name), fmt.value(w.licence)) }
+	b := strings.builder_make(0, context.temp_allocator)
+	strings.builder_write_string(&b, "Third-party notices\n\n")
+	fmt.write(&b, "{} is under the {} licence (LICENSE). Its executable also holds the works below, each under its own\n", p.name, p.licence != "" ? p.licence : "MIT")
+	strings.builder_write_string(&b, "licence, whose text follows. This file is written by the notices command of the project's tool.\n\n")
+	for w in works { fmt.write(&b, "- {}: {}\n", w.name, w.licence) }
 	if len(crates) > 0 {
-		fmt.printf_builder(&b, "- the Rust crates of the native libraries (%s):\n", fmt.value((strings.join(context.temp_allocator, libraries, ", ") or_else "")))
+		fmt.write(&b, "- the Rust crates of the native libraries ({}):\n", (strings.join(libraries, ", ", context.temp_allocator) or_else ""))
 		for c in crates {
-			fmt.printf_builder(&b, "  - %s %s: %s", fmt.value(c.name), fmt.value(c.version), fmt.value(c.licence))
-			if c.source != "" { fmt.printf_builder(&b, "; its source: %s", fmt.value(c.source)) }
-			strings.allocator_builder_append_byte(&b, '\n')
+			fmt.write(&b, "  - {} {}: {}", c.name, c.version, c.licence)
+			if c.source != "" { fmt.write(&b, "; its source: {}", c.source) }
+			strings.builder_write_byte(&b, '\n')
 		}
 	}
 	for w in works {
-		fmt.printf_builder(&b, "\n%s\n%s (%s)\n%s\n\n", fmt.value(NOTICE_RULE), fmt.value(w.name), fmt.value(w.licence), fmt.value(NOTICE_RULE))
+		fmt.write(&b, "\n{}\n{} ({})\n{}\n\n", NOTICE_RULE, w.name, w.licence, NOTICE_RULE)
 		for t, i in w.texts {
-			if i > 0 { strings.allocator_builder_append_string(&b, "\n----\n\n") }
-			strings.allocator_builder_append_string(&b, strings.trim_space(t))
-			strings.allocator_builder_append_byte(&b, '\n')
+			if i > 0 { strings.builder_write_string(&b, "\n----\n\n") }
+			strings.builder_write_string(&b, strings.trim_space(t))
+			strings.builder_write_byte(&b, '\n')
 		}
 	}
 	Group :: struct { text: string, names: collections.Array(string) }
-	groups := collections.array_alloc_make(context.temp_allocator, Group, 0)
-	at := collections.map_alloc_make(context.temp_allocator, string, int, 64)
+	groups := collections.array_make(Group, 0, context.temp_allocator)
+	at := collections.map_make(string, int, 64, context.temp_allocator)
 	for c in crates {
 		for t in c.texts {
 			key := sha256_hex(transmute([]u8)strings.trim_space(t))
-			k, seen := collections.map_alloc_get(&at, key)
+			k, seen := collections.get(&at, key)
 			if !seen {
 				k = groups.count
-				collections.map_alloc_set(&at, key, k)
-				collections.array_alloc_append(&groups, Group{text = t, names = collections.array_alloc_make(context.temp_allocator, string, 0)})
+				collections.set(&at, key, k)
+				collections.append(&groups, Group{text = t, names = collections.array_make(string, 0, context.temp_allocator)})
 			}
-			name := fmt.printf_alloc(context.temp_allocator, "%s %s", fmt.value(c.name), fmt.value(c.version))
-			if !slice.contains(collections.array_alloc_slice(&groups.data[k].names), name) { collections.array_alloc_append(&groups.data[k].names, name) }
+			name := fmt.temp("{} {}", c.name, c.version)
+			if !slice.contains(collections.to_slice(&groups.data[k].names), name) { collections.append(&groups.data[k].names, name) }
 		}
 	}
-	for g in collections.array_alloc_slice(&groups) {
-		fmt.printf_builder(&b, "\n%s\n%s\n%s\n\n%s\n", fmt.value(NOTICE_RULE), fmt.value((strings.join(context.temp_allocator, collections.array_alloc_slice(&g.names), ", ") or_else "")), fmt.value(NOTICE_RULE), fmt.value(strings.trim_space(g.text)))
+	for g in collections.to_slice(&groups) {
+		fmt.write(&b, "\n{}\n{}\n{}\n\n{}\n", NOTICE_RULE, (strings.join(collections.to_slice(&g.names), ", ", context.temp_allocator) or_else ""), NOTICE_RULE, strings.trim_space(g.text))
 	}
-	return strings.allocator_builder_to_string(&b)
+	return strings.to_string(&b)
 }
 
 // The crates a library links, from its `cargo metadata` (JSON): from its own package, the dependencies of the normal kind
@@ -314,84 +307,87 @@ notices_text :: proc(p: Project, works: []Notice_Work, crates: []Notice_Crate, l
 // named NOTICE_FILE_PREFIXES, every file of a LICENSES/ folder, and the file its manifest names), sorted by name; a crate that ships none takes the text
 // `given` holds for its name (Project_Work.crate). why: the metadata cannot be read, or crates ship no licence file and
 // none is given (every one named).
-notices_crates :: proc(metadata: string, given: collections.Map(string, string) = nil) -> (out: []Notice_Crate, why: string) {
-	root, err := json.parse_value(context.temp_allocator, transmute([]u8)(metadata))
+notices_crates :: proc(metadata: string, given: collections.Map(string, string) = {}) -> (out: []Notice_Crate, why: string) {
+	given_map := given
+	root, err := json.parse(metadata, {}, context.temp_allocator)
 	if err.kind != .None { return nil, "cargo metadata's output cannot be read" }
-	by_id := collections.map_alloc_make(context.temp_allocator, string, json.Value, 128)
-	_ra_0 := tk_json.array(root, "packages"); for p in json.array_slice(&_ra_0) { collections.map_alloc_set(&by_id, tk_json.text(p, "id"), p) }
-	nodes := collections.map_alloc_make(context.temp_allocator, string, json.Value, 128)
-	_ra_1 := tk_json.array(root, "resolve", "nodes"); for n in json.array_slice(&_ra_1) { collections.map_alloc_set(&nodes, tk_json.text(n, "id"), n) }
-	linked := collections.map_alloc_make(context.temp_allocator, string, bool, 128)
-	todo := collections.array_alloc_make(context.temp_allocator, string, 0)
-	collections.array_alloc_append(&todo, tk_json.text(root, "resolve", "root"))
+	by_id := collections.map_make(string, json.Value, 128, context.temp_allocator)
+	_ra_0 := tk_json.array(root, "packages"); for p in json.array_slice(&_ra_0) { collections.set(&by_id, tk_json.text(p, "id"), p) }
+	nodes := collections.map_make(string, json.Value, 128, context.temp_allocator)
+	_ra_1 := tk_json.array(root, "resolve", "nodes"); for n in json.array_slice(&_ra_1) { collections.set(&nodes, tk_json.text(n, "id"), n) }
+	linked := collections.map_make(string, bool, 128, context.temp_allocator)
+	todo := collections.array_make(string, 0, context.temp_allocator)
+	collections.append(&todo, tk_json.text(root, "resolve", "root"))
 	for todo.count > 0 {
-		id := collections.array_alloc_pop_or_zero(&todo)
-		_ra_2 := tk_json.array(collections.map_alloc_get_or_zero(&nodes, id), "deps"); for dep in json.array_slice(&_ra_2) {
+		id, _ := collections.pop(&todo)
+		node_val, _ := collections.get(&nodes, id)
+		_ra_2 := tk_json.array(node_val, "deps"); for dep in json.array_slice(&_ra_2) {
 			normal := false
 			_ra_3 := tk_json.array(dep, "dep_kinds"); for k in json.array_slice(&_ra_3) {
 				// (a normal dependency's kind is an explicit null; a missing kind is none)
 				if _, is_null := tk_json.get(k, "kind").(json.Null); is_null { normal = true }
 			}
 			pkg := tk_json.text(dep, "pkg")
+			pkg_val, _ := collections.get(&by_id, pkg)
 			// (a procedural macro runs in the compiler: none of it is linked)
-			if !normal || collections.map_alloc_get_or_zero(&linked, pkg) || proc_macro(collections.map_alloc_get_or_zero(&by_id, pkg)) { continue }
-			collections.map_alloc_set(&linked, pkg, true)
-			collections.array_alloc_append(&todo, pkg)
+			if !normal || collections.has(&linked, pkg) || proc_macro(pkg_val) { continue }
+			collections.set(&linked, pkg, true)
+			collections.append(&todo, pkg)
 		}
 	}
-	list := collections.array_alloc_make(context.temp_allocator, Notice_Crate, 0)
-	missing := collections.array_alloc_make(context.temp_allocator, string, 0)   // (all of them in one answer, not one per run)
+	list := collections.array_make(Notice_Crate, 0, context.temp_allocator)
+	missing := collections.array_make(string, 0, context.temp_allocator)   // (all of them in one answer, not one per run)
 	for _me0 in linked.entries { if _me0.state != .Occupied do continue; id := _me0.key;
-		p := collections.map_alloc_get_or_zero(&by_id, id)
+		p, _ := collections.get(&by_id, id)
 		// (a path crate has no source: the program's code or the toolkit's, whose licences the file gives already. Its
 		// crates were walked above. A third party's crate kept in a project is one of the program's works)
 		if tk_json.text(p, "source") == "" { continue }
-		folder := os.dir(tk_json.text(p, "manifest_path"))
-		names := collections.array_alloc_make(context.temp_allocator, string, 0)
+		folder := filepath.parent(tk_json.text(p, "manifest_path"))
+		names := collections.array_make(string, 0, context.temp_allocator)
 		licence_files :: proc(folder, under: string, names: ^collections.Array(string)) {
-			fis, ferr := os.read_directory_entries_err(context.temp_allocator, folder)
+			fis, ferr := os.read_directory(folder, context.temp_allocator)
 			if ferr != .None { return }
 			// (REUSE's LICENSES/ folder holds the texts by their identifier, EPL-2.0.txt: every file of it is one)
-			every := ascii.upper(os.base(folder)) == "LICENSES" || ascii.upper(os.base(folder)) == "LICENCES"
+			every := ascii.upper(filepath.base_name(folder)) == "LICENSES" || ascii.upper(filepath.base_name(folder)) == "LICENCES"
 			for fi in fis {
 				if fi.type == .Directory { continue }
 				up := ascii.upper(fi.name)
 				for prefix in NOTICE_FILE_PREFIXES {
-					if every || strings.has_prefix(up, prefix) { collections.array_alloc_append(names, under == "" ? fi.name : fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(under), fmt.value(fi.name))); break }
+					if every || strings.has_prefix(up, prefix) { collections.append(names, under == "" ? fi.name : fmt.temp("{}/{}", under, fi.name)); break }
 				}
 			}
 		}
 		licence_files(folder, "", &names)
 		// (a crate that carries another work keeps that work's licence with it, one level down, whatever its root has:
 		// libwebp-sys's vendor/COPYING and PATENTS, hayro-font's assets/LICENSE_FOXIT for the fonts it embeds)
-		if fis, ferr := os.read_directory_entries_err(context.temp_allocator, folder); ferr == .None {
-			for fi in fis { if fi.type == .Directory { licence_files(fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(folder), fmt.value(fi.name)), fi.name, &names) } }
+		if fis, ferr := os.read_directory(folder, context.temp_allocator); ferr == .None {
+			for fi in fis { if fi.type == .Directory { licence_files(fmt.temp("{}/{}", folder, fi.name), fi.name, &names) } }
 		}
-		if lf := tk_json.text(p, "license_file"); lf != "" && !slice.contains(collections.array_alloc_slice(&names), lf) { collections.array_alloc_append(&names, lf) }
-		slice.sort(collections.array_alloc_slice(&names))
-		texts := collections.array_alloc_make(context.temp_allocator, string, 0)
-		for n in collections.array_alloc_slice(&names) {
-			if data, rerr := (proc(allocator: Allocator, path: string) -> ([]u8, os.Error) { file, opened := os.file_open_handle(path, {.Read}); if !opened do return nil, .IO_Error; defer _ = os.file_close_handle(&file); out := collections.array_alloc_make(allocator, u8); chunk: [4096]u8; for { n, read_ok := os.file_read_handle(&file, chunk[:]); if !read_ok { collections.array_alloc_destroy(&out); return nil, .IO_Error }; if n == 0 do break; if !collections.array_alloc_append_slice(&out, chunk[:n]) { collections.array_alloc_destroy(&out); return nil, .IO_Error } }; return collections.array_alloc_slice(&out), .None })(context.temp_allocator, fmt.printf_alloc(context.temp_allocator, "%s/%s", fmt.value(folder), fmt.value(n))); rerr == .None { collections.array_alloc_append(&texts, string(data)) }
+		if lf := tk_json.text(p, "license_file"); lf != "" && !slice.contains(collections.to_slice(&names), lf) { collections.append(&names, lf) }
+		slice.sort(collections.to_slice(&names))
+		texts := collections.array_make(string, 0, context.temp_allocator)
+		for n in collections.to_slice(&names) {
+			if data, rerr := os.read_entire_file(fmt.temp("{}/{}", folder, n), context.temp_allocator); rerr == .None { collections.append(&texts, string(data)) }
 		}
 		if texts.count == 0 {
-			if text, ok := collections.map_alloc_get(&given, tk_json.text(p, "name")); ok {
-				collections.array_alloc_append(&texts, text)
+			if text, ok := collections.get(&given_map, tk_json.text(p, "name")); ok {
+				collections.append(&texts, text)
 			} else {
-				collections.array_alloc_append(&missing, fmt.printf_alloc(context.temp_allocator, "%s %s", fmt.value(tk_json.text(p, "name")), fmt.value(tk_json.text(p, "version"))))
+				collections.append(&missing, fmt.temp("{} {}", tk_json.text(p, "name"), tk_json.text(p, "version")))
 				continue
 			}
 		}
 		licence := tk_json.text(p, "license")
 		source := ""
 		for l in WEAK_COPYLEFT { if strings.contains(ascii.upper(licence), l) { source = tk_json.text(p, "repository") } }
-		collections.array_alloc_append(&list, Notice_Crate{tk_json.text(p, "name"), tk_json.text(p, "version"), licence != "" ? licence : "see its licence file", collections.array_alloc_slice(&texts), source})
+		collections.append(&list, Notice_Crate{tk_json.text(p, "name"), tk_json.text(p, "version"), licence != "" ? licence : "see its licence file", collections.to_slice(&texts), source})
 	}
 	if missing.count > 0 {
-		slice.sort(collections.array_alloc_slice(&missing))
-		return nil, fmt.printf_alloc(context.temp_allocator, "these crates ship no licence file (give each its text: a work with `crate`): %s", fmt.value((strings.join(context.temp_allocator, collections.array_alloc_slice(&missing), ", ") or_else "")))
+		slice.sort(collections.to_slice(&missing))
+		return nil, fmt.temp("these crates ship no licence file (give each its text: a work with `crate`): {}", (strings.join(collections.to_slice(&missing), ", ", context.temp_allocator) or_else ""))
 	}
-	slice.sort_by(collections.array_alloc_slice(&list), crate_less)
-	return collections.array_alloc_slice(&list), ""
+	slice.sort_by(collections.to_slice(&list), crate_less)
+	return collections.to_slice(&list), ""
 }
 
 @(private = "file")
