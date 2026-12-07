@@ -31,10 +31,6 @@
   [src/md/infrastructure/fast-start.md](src/md/infrastructure/fast-start.md).
 - **The file tree's operations under way, shown.** A long copy or move of a file tree shows its progress in its row
   and in the window's taskbar button, and can be stopped.
-- **opencode native becomes Tower.** Tower gives its earlier identity (`Setup_Options.earlier`) and calls
-  `setup.adopt_earlier` at its start; its release publishes the earlier feed (`toolbox.update_earlier`), with versions
-  above opencode native's. A person's install, settings and updates carry over. Intent:
-  [src/md/features/identity-change.md](src/md/features/identity-change.md).
 - **A picture's upload off the interface's thread.** A large picture's premultiplication and copy run on the decode's
   worker: Direct3D 11 makes the texture with its pixels there (a free-threaded device), Vulkan copies them from a
   buffer that worker fills; the interface's thread only registers it. The staged upload's 2 ms a frame goes too. Intent:
@@ -75,9 +71,8 @@
 - **X11's vblank timing seen on a real screen.** The Present extension's answers are read, but the virtual desktop's
   software renderer draws with PutImage and never answers: run the desktop test on an X11 session with a GPU to see
   frames start just in time there too. Intent: [src/md/infrastructure/vblank.md](src/md/infrastructure/vblank.md).
-- **Every program on the spacing scale.** Atelier (its own scale in `view.odin`), Tower and Wren stop
-  keeping values or scales of their own, as papier, classeur, inspecteur and cliche already do. Intent:
-  [src/md/features/spacing.md](src/md/features/spacing.md).
+- **Every program on the spacing scale.** Tower and Wren stop keeping values or scales of their own, as papier,
+  classeur, inspecteur, atelier and cliche already do. Intent: [src/md/features/spacing.md](src/md/features/spacing.md).
 - **The last settings that Wren copies.** Wren drops its `browser.frame.*` for the toolkit's `rendering.frame_rate`
   (`Standard_Targets.pacer`, since 0.269), and its own text backend, emoji and renderer settings. (The
   desktop's and the motion's are the standard `Session` and `Appearance` sets; the window's place and the rows' look are
@@ -85,13 +80,6 @@
 - **Wren's devtools fold by the toolkit's rule.** Wren's Network split becomes a `ui.Side_Panel`: it folds to a rail
   when the content would get less than its least, as papier's list, the settings and the views do. Intent:
   [src/md/features/side-panels.md](src/md/features/side-panels.md).
-- **Tower on the toolkit's pieces.** Its branch `toolkit-0.266` takes the toolkit's JSON, rich paste
-  (`ui.paste_answer`: its menu's Paste attaches an image as Ctrl+V does), kept zooms (`store.Kept`), context menus
-  (`ui.context_take`), window place and standard folders in place of its own; it waits for its merge and release.
-- **One image decoder.** Tower decodes pictures with the toolkit's `trame:image` instead of its Rust crate. The
-  switch is written (`ocn-views/build/gt-image-only.patch`), and WebP is now inside the toolkit's native library on
-  every system: it waits only for Tower to move up from toolkit 0.266. Intent:
-  [src/md/features/image-decode.md](src/md/features/image-decode.md).
 - **Platforms that plug in and out, toward macOS.** The toolkit's packages compile for macOS in its CI (`tk ci`,
   `-check:darwin_arm64`), and every portable file names the system's facts, not the system (`SYSTEM_DIRECT3D`,
   `font.SYSTEM_RASTERIZER`); papier, classeur, inspecteur and cliche check theirs for macOS. What is left: opencode
@@ -99,8 +87,6 @@
   `font/backend_native.odin` and `mermaid.odin`: a `foreign import` is its file's.) A window there draws with the
   Vulkan backend over MoltenVK, once it has a Metal surface (`VK_EXT_metal_surface`); until then macOS compiles and
   draws nothing.
-- **Colours by intent in Tower.** Its 85 `HEX_*` constants become the theme's intents and hues, so a theme
-  changes them all, as cliche's graph colours do since its 0.8.
 - **No test that crashes by chance on Linux.** Two CI runs stopped on an illegal instruction (an assertion or a bounds
   check) that no local run made again: once in `plugins`, twice in `process` (`each_signal_is_its_own`, each time
   while another test of the package started a child). Every start of the toolkit now goes through `process.start`'s
