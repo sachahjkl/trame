@@ -5,6 +5,22 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.386.0] - 2026-12-07 13:15
+
+### Added
+- **`trame:capture`: 24-bit shared-memory formats on Wayland (`BGR888`, `RGB888`)**, expanding packed 3-byte frames (such as wlroots' GLES renderer on NVIDIA) into BGRA output instead of rejecting them.
+- **Recordings on the graphics card** (`capture.Stream_Options.encode`, `Stream_Frame.gpu`, `h264.Frame.gpu`, the new package `trame:gpu_frame`): on Linux with an NVIDIA card, the frames of an output or a region go from the compositor to NVENC without leaving the card, through ext_image_copy_capture or wlr-screencopy dmabufs; at any failure the recording goes on in shared memory. The shared memory path no longer copies each frame before it is encoded. Frames are read after the compositor says they are ready and after the kernel's fences; a part of the screen that a compositor has not copied yet is seen on drivers that leave no fence, and the frame is asked again.
+
+### Changed
+- **Native crates, C ABI symbols, and build defines**: standardize the toolkit's native crates (`trame_text`, `trame_mermaid`, `trame_a11y`, `trame_webp`, `trame_pdf`, `trame_filesearch`, `trame_jpeg`), C symbols (`trame_*`, `TRAME_*`, `Trame*`), `#module base`, and build defines (`TRAME_VT`, `TRAME_PDF`, `TRAME_FILESEARCH`, `TRAME_THUMBNAIL_DLL`, `TRAME_CONSOLE_LAUNCHER`, `TRAME_CONSOLE_LAUNCHER_MARK`, `TRAME_AUMID`, `TRAME_ELEVATED_UNRESTRICTED`, `TRAME_ANY_FORMULA`, `TRAME_H264_NO_AVX2`, `TRAME_TEST_BUS`) under the `trame` namespace.
+- **`trame:debug`**: rename the Formula source formatting helper to `debug.formula_text`.
+- **`trame:toolbox`**: set `TRAME_DEFAULT` to `ext/trame` and `FLAKE_TOOLKIT_INPUT` to `trame`. Rename the compiler and test helpers to `FORMULA_PIN_FILE`, `formula_is_pinned`, `formula_pin_says`, `formula_command`, `formula_symbol`, `formula_target_check`, `TRAME_ANY_FORMULA`, `TRAME_TEST_THREADS`, `TRAME_TEST_NAMES`, and `TRAME_TEST_LOG_STATE_CHANGES`.
+- **`trame:toolbox`**: rename the compiler check step to `Check_Step.Formula_Check`, and run `check_steps`, `check_step`, and tool commands with Formula.
+- **`trame:toolbox`: headless sway sessions cannot orphan and accept a memory bound** (`Sway_Options.memory_max`, `sway_program_pid`, `cgroup_memory_limit`): `sway_start` and `sway_program` now run sway and its clients under `trame:process` process trees (keeper, life pipe, `setsid`, `PR_SET_PDEATHSIG`, `pidfd`) so they exit with the parent even on `SIGKILL`; setting `memory_max` (for example `"2G"`) wraps sway in a `systemd-run --user --scope` with `MemoryMax` and `MemorySwapMax=0`.
+
+### Fixed
+- **`trame:crash`**: report `0xC000001D` on Windows and `SIGILL` on Linux as a Formula assertion or bounds check.
+
 ## [0.385.1] - 2026-12-07 08:01
 
 ### Changed
@@ -5726,6 +5742,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.386.0]: https://github.com/sachahjkl/trame/releases/tag/v0.386.0
 [0.385.1]: https://github.com/sachahjkl/trame/releases/tag/v0.385.1
 [0.385.0]: https://github.com/sachahjkl/trame/releases/tag/v0.385.0
 [0.384.0]: https://github.com/sachahjkl/trame/releases/tag/v0.384.0
