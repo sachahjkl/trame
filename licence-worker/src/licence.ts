@@ -1,4 +1,4 @@
-// A program's licences, as the toolkit's licence package reads them (src/licence/licence.fm):
+// A program's licences, as the toolkit's licence package reads them:
 //
 //     <VERSION_TAG>.<payload>.<signature>
 //

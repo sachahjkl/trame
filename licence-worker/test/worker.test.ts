@@ -46,7 +46,7 @@ test("transaction.completed issues a licence, keeps it and mails it", async () =
 	assert.equal(env.LICENSES.data.get("order:SAMPLE-EEP4-4CYR-EWP9"), TXN);
 	assert.ok([...env.LICENSES.data.keys()].some((k) => k.startsWith("email:")));
 
-	// the licence: three parts, a payload with exactly the fields of src/licence/licence.fm, signed by our key
+	// the licence: three parts, a payload with the exact fields of the toolkit's licence package, signed by our key
 	const [tag, payload, sig] = stored.licence.split(".");
 	assert.equal(tag, "SAMPLE1");
 	assert.deepEqual(JSON.parse(new TextDecoder().decode(b64urlDecode(payload)!)), {

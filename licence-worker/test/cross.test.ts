@@ -1,6 +1,6 @@
-// The licences of the Worker against the toolkit's licence package: the texts its tests sign for the same fields
-// (src/licence/licence_test.fm), and, when Formula is there, the sample product's tool (test/sample_tool, the toolkit's
-// toolbox.licence_commands) run on what the Worker made.
+// The licences of the Worker against the toolkit's licence package: the texts its tests sign for the same fields,
+// and, when Formula is there, the sample product's tool (test/sample_tool, the toolkit's toolbox.licence_commands)
+// runs on what the Worker made.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";

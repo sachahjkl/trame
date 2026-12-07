@@ -1,10 +1,37 @@
 #module trame
 
-// Repository hygiene check: scans tracked text files for stale compiler names, legacy file extensions, old repository names, and legacy prefix tokens.
+// Repository hygiene checks and lexer-verified comment cleanup for source files.
 
-fmt :: #import "std:format"
-#import "std:strings"
 #import "std:collections"
+#import "std:encoding/json"
+fmt :: #import "std:format"
+#import "std:lang/lexer"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:strings"
+tk_json :: #import "../../src/json"
+toolbox :: #import "../../src/toolbox"
+
+Comment_Span :: struct {
+	start: int,
+	end:   int,
+	line:  int,
+}
+
+Comment_Edit :: struct {
+	start:       int,
+	end:         int,
+	replacement: string,
+}
+
+Comment_Entry :: struct {
+	file:    string,
+	line:    int,
+	start:   int,
+	end:     int,
+	comment: string,
+}
 
 @(private = "file")
 stale_ascii_lower :: proc(b: byte) -> byte {
@@ -72,6 +99,198 @@ stale_legacy_skip_path :: proc(rel: string) -> bool {
 }
 
 @(private = "file")
+find_closing_quote :: proc(s: string, open_at: int) -> (int, bool) {
+	i := open_at + 1
+	for i < len(s) {
+		if s[i] == '\\' { i += 2; continue }
+		if s[i] == '"' { return i + 1, true }
+		i += 1
+	}
+	return 0, false
+}
+
+@(private = "file")
+count_newlines :: proc(s: string) -> int {
+	n := 0
+	for i := 0; i < len(s); i += 1 {
+		if s[i] == '\n' { n += 1 }
+	}
+	return n
+}
+
+@(private = "file")
+scan_gap_comments :: proc(src: string, from, to: int, line_in: int, out: ^collections.Array(Comment_Span)) -> int {
+	line := line_in
+	p := from
+	for p < to {
+		if p + 1 < to && src[p] == '/' && src[p + 1] == '/' {
+			e := p + 2
+			for e < to && src[e] != '\n' && src[e] != '\r' { e += 1 }
+			_ = collections.append(out, Comment_Span{start = p, end = e, line = line})
+			p = e
+			continue
+		}
+		if p + 1 < to && src[p] == '/' && src[p + 1] == '*' {
+			depth := 1
+			p += 2
+			for p < to && depth > 0 {
+				if p + 1 < to && src[p] == '/' && src[p + 1] == '*' {
+					depth += 1
+					p += 2
+				} else if p + 1 < to && src[p] == '*' && src[p + 1] == '/' {
+					depth -= 1
+					p += 2
+				} else {
+					if src[p] == '\n' { line += 1 }
+					p += 1
+				}
+			}
+			continue
+		}
+		if src[p] == '\n' { line += 1 }
+		p += 1
+	}
+	return line
+}
+
+// Fallback scanner for synthetic or incomplete snippets that `std:lang/lexer` refuses.
+@(private = "file")
+fallback_comment_spans :: proc(src: string, allocator := context.temp_allocator) -> []Comment_Span {
+	out := collections.array_make(Comment_Span, 0, allocator)
+	line := 1
+	i := 0
+	n := len(src)
+	for i < n {
+		c := src[i]
+		if c == '"' || c == '\'' {
+			q := c
+			i += 1
+			for i < n && src[i] != '\n' {
+				if src[i] == '\\' { i += 2; continue }
+				if src[i] == q { i += 1; break }
+				i += 1
+			}
+			continue
+		}
+		if c == '`' {
+			i += 1
+			for i < n && src[i] != '`' {
+				if src[i] == '\n' { line += 1 }
+				i += 1
+			}
+			if i < n { i += 1 }
+			continue
+		}
+		if c == '/' && i + 1 < n && src[i + 1] == '/' {
+			e := i + 2
+			for e < n && src[e] != '\n' && src[e] != '\r' { e += 1 }
+			_ = collections.append(&out, Comment_Span{start = i, end = e, line = line})
+			i = e
+			continue
+		}
+		if c == '/' && i + 1 < n && src[i + 1] == '*' {
+			depth := 1
+			i += 2
+			for i < n && depth > 0 {
+				if i + 1 < n && src[i] == '/' && src[i + 1] == '*' {
+					depth += 1
+					i += 2
+				} else if i + 1 < n && src[i] == '*' && src[i + 1] == '/' {
+					depth -= 1
+					i += 2
+				} else {
+					if src[i] == '\n' { line += 1 }
+					i += 1
+				}
+			}
+			continue
+		}
+		if c == '\n' { line += 1 }
+		i += 1
+	}
+	return collections.to_slice(&out)
+}
+
+// Extracts every `//...` comment span in inter-token gaps using `std:lang/lexer`.
+comment_spans :: proc(src: string, allocator := context.temp_allocator) -> (spans: []Comment_Span, lexed: bool) {
+	need := max((len(src) + 4) * size_of(lexer.Token) + 4096, 8192)
+	buf, alloc_err := memory.make_slice(u8, need, os.heap_allocator())
+	if alloc_err != .None { return fallback_comment_spans(src, allocator), false }
+	defer memory.free(buf, os.heap_allocator())
+	arena := memory.arena_make(buf)
+	list, ok := lexer.tokenize(&arena, src)
+	if !ok { return fallback_comment_spans(src, allocator), false }
+
+	out := collections.array_make(Comment_Span, 0, allocator)
+	prev_end := 0
+	line := 1
+	for tok in list.tokens[:list.count] {
+		gap_end := clamp(int(tok.start), prev_end, len(src))
+		if gap_end > prev_end {
+			line = scan_gap_comments(src, prev_end, gap_end, line, &out)
+		}
+		tok_end := clamp(int(tok.start) + int(tok.length), gap_end, len(src))
+		if tok_end > gap_end {
+			line += count_newlines(src[gap_end:tok_end])
+		}
+		prev_end = tok_end
+	}
+	if prev_end < len(src) {
+		_ = scan_gap_comments(src, prev_end, len(src), line, &out)
+	}
+	return collections.to_slice(&out), true
+}
+
+// Verifies that two versions of a Formula source have an identical non-comment token stream.
+tokens_match :: proc(old_src, new_src: string) -> bool {
+	need_a := max((len(old_src) + 4) * size_of(lexer.Token) + 4096, 8192)
+	buf_a, err_a := memory.make_slice(u8, need_a, os.heap_allocator())
+	if err_a != .None { return false }
+	defer memory.free(buf_a, os.heap_allocator())
+	arena_a := memory.arena_make(buf_a)
+	list_a, ok_a := lexer.tokenize(&arena_a, old_src)
+	if !ok_a { return false }
+
+	need_b := max((len(new_src) + 4) * size_of(lexer.Token) + 4096, 8192)
+	buf_b, err_b := memory.make_slice(u8, need_b, os.heap_allocator())
+	if err_b != .None { return false }
+	defer memory.free(buf_b, os.heap_allocator())
+	arena_b := memory.arena_make(buf_b)
+	list_b, ok_b := lexer.tokenize(&arena_b, new_src)
+	if !ok_b { return false }
+
+	if list_a.count != list_b.count { return false }
+	toks_a := list_a.tokens[:list_a.count]
+	toks_b := list_b.tokens[:list_b.count]
+	for i in 0 ..< int(list_a.count) {
+		if toks_a[i].kind != toks_b[i].kind { return false }
+		if lexer.token_text(old_src, toks_a[i]) != lexer.token_text(new_src, toks_b[i]) { return false }
+	}
+	return true
+}
+
+// Reports whether `comment` contains an unquoted `[A-Za-z0-9_]+` source filename token outside double-quoted examples.
+comment_has_source_filename :: proc(comment: string) -> bool {
+	if !strings.has_prefix(comment, "//") { return false }
+	i := 2
+	for i < len(comment) {
+		if comment[i] == '"' {
+			if close_at, closed := find_closing_quote(comment, i); closed {
+				i = close_at
+				continue
+			}
+		}
+		if comment[i] == '.' && i + 3 <= len(comment) && comment[i + 1] == 'f' && comment[i + 2] == 'm' {
+			stem_ok := i > 2 && is_word_byte(comment[i - 1])
+			end_ok := i + 3 == len(comment) || !is_word_byte(comment[i + 3])
+			if stem_ok && end_ok { return true }
+		}
+		i += 1
+	}
+	return false
+}
+
+@(private = "file")
 line_has_stale_ref :: proc(rel, line: string) -> (reason: string, found: bool) {
 	skip_compiler := strings.has_prefix(rel, "src/syntax/")
 	for i := 0; i < len(line); i += 1 {
@@ -104,16 +323,39 @@ line_has_stale_ref :: proc(rel, line: string) -> (reason: string, found: bool) {
 stale_legacy_lines :: proc(rel, text: string, allocator := context.temp_allocator) -> []string {
 	if stale_legacy_skip_path(rel) || strings.index_byte(text, 0) >= 0 { return nil }
 	out := collections.array_make(string, 0, allocator)
+	seen_lines := collections.map_make(int, bool, 8, context.temp_allocator)
+
 	rest := text
 	n := 1
 	for raw in strings.lines_iterator(&rest) {
 		line := strings.trim_suffix(raw, "\r")
 		if reason, bad := line_has_stale_ref(rel, line); bad {
+			collections.set(&seen_lines, n, true)
 			_ = collections.append(&out, fmt.to_string("{}:{}: {}: {}", rel, n, reason, line, allocator = allocator))
 		}
 		n += 1
 	}
+
+	if strings.has_suffix(rel, ".fm") {
+		spans, _ := comment_spans(text, context.temp_allocator)
+		for s in spans {
+			if collections.has(&seen_lines, s.line) { continue }
+			if comment_has_source_filename(text[s.start:s.end]) {
+				collections.set(&seen_lines, s.line, true)
+				_ = collections.append(&out, fmt.to_string("{}:{}: source filename in comment: {}", rel, s.line, line_at(text, s.start), allocator = allocator))
+			}
+		}
+	}
 	return collections.to_slice(&out)
+}
+
+@(private = "file")
+line_at :: proc(text: string, offset: int) -> string {
+	s := clamp(offset, 0, len(text))
+	for s > 0 && text[s - 1] != '\n' { s -= 1 }
+	e := clamp(offset, 0, len(text))
+	for e < len(text) && text[e] != '\n' && text[e] != '\r' { e += 1 }
+	return text[s:e]
 }
 
 // Scans every git-tracked file under `root` for stale legacy references outside allowed paths.
@@ -131,4 +373,371 @@ stale_legacy_check :: proc(root: string) -> (problems: []string, why: string) {
 		}
 	}
 	return collections.to_slice(&out), ""
+}
+
+////////////////////////////////
+// Deterministic comment cleanup + JSON patch pipeline
+
+@(private = "file")
+is_path_ref_byte :: proc(b: byte) -> bool {
+	return is_word_byte(b) || b == '/' || b == '-' || b == '*' || b == '.'
+}
+
+// Checks whether `part` is solely a source path reference (with optional backticks and leading connector words).
+@(private = "file")
+is_pure_filename_ref :: proc(part: string) -> bool {
+	s := strings.trim_space(part)
+	s = strings.trim_suffix(s, ".")
+	s = strings.trim_space(s)
+	connectors := [?]string{"see also ", "defined in ", "defined at ", "also in ", "see ", "in ", "from ", "at ", "was "}
+	for prefix in connectors {
+		if strings.has_prefix(s, prefix) {
+			s = strings.trim_space(s[len(prefix):])
+			break
+		}
+	}
+	if len(s) >= 2 && s[0] == '`' && s[len(s) - 1] == '`' {
+		s = strings.trim_space(s[1:len(s) - 1])
+	}
+	if len(s) < 4 || !strings.has_suffix(s, ".fm") { return false }
+	stem_prev := s[len(s) - 4]
+	if !is_word_byte(stem_prev) { return false }
+	for i := 0; i < len(s); i += 1 {
+		if !is_path_ref_byte(s[i]) { return false }
+	}
+	return true
+}
+
+// Checks for `"<pure_ref>: <rest>"` where only the leading label is a source path.
+@(private = "file")
+strip_leading_ref_colon :: proc(inner: string) -> (rest: string, ok: bool) {
+	s := strings.trim_space(inner)
+	for i := 0; i < len(s); i += 1 {
+		if s[i] != ':' { continue }
+		if i + 1 < len(s) && s[i + 1] == ':' { i += 1; continue }
+		head := strings.trim_space(s[:i])
+		if len(head) >= 2 && head[0] == '`' && head[len(head) - 1] == '`' {
+			head = head[1:len(head) - 1]
+		}
+		if !is_pure_filename_ref(head) { return "", false }
+		tail := strings.trim_space(s[i + 1:])
+		if tail == "" { return "", false }
+		return tail, true
+	}
+	return "", false
+}
+
+// Cleans one parenthetical expression `(inner)` deterministically; returns `replacement, drop_leading_space, changed`.
+@(private = "file")
+clean_paren_group :: proc(inner: string) -> (replacement: string, drop_leading_space: bool, changed: bool) {
+	if !strings.contains(inner, ".fm") { return "", false, false }
+	// Quoted examples are intentional and left untouched.
+	if strings.index_byte(inner, '"') >= 0 { return "", false, false }
+
+	if rest, colon_ok := strip_leading_ref_colon(inner); colon_ok {
+		return fmt.temp("({})", rest), false, true
+	}
+
+	sep := ""
+	parts: []string
+	if strings.index_byte(inner, ';') >= 0 {
+		sep = "; "
+		parts, _ = strings.split(inner, ";", context.temp_allocator)
+	} else {
+		sep = ", "
+		parts, _ = strings.split(inner, ",", context.temp_allocator)
+	}
+
+	kept := collections.array_make(string, 0, context.temp_allocator)
+	dropped := 0
+	for p in parts {
+		trimmed := strings.trim_space(p)
+		if is_pure_filename_ref(trimmed) {
+			dropped += 1
+		} else if trimmed != "" {
+			_ = collections.append(&kept, trimmed)
+		}
+	}
+	if dropped == 0 { return "", false, false }
+	if len(kept) == 0 { return "", true, true }
+	joined, _ := strings.join(collections.to_slice(&kept), sep, context.temp_allocator)
+	return fmt.temp("({})", joined), false, true
+}
+
+@(private = "file")
+collapse_double_spaces :: proc(s: string) -> string {
+	b := strings.builder_make(len(s), context.temp_allocator)
+	prev_space := false
+	for i := 0; i < len(s); i += 1 {
+		c := s[i]
+		if c == ' ' {
+			if prev_space { continue }
+			prev_space = true
+		} else {
+			prev_space = false
+		}
+		_ = strings.builder_write_byte(&b, c)
+	}
+	return strings.to_string(&b)
+}
+
+// Strips unambiguous parenthetical source filenames from one `//...` comment.
+clean_comment_text :: proc(comment: string, allocator := context.temp_allocator) -> (out: string, empty: bool, changed: bool) {
+	if !comment_has_source_filename(comment) { return comment, false, false }
+	body := comment[2:]
+	bytes := collections.array_make(u8, len(body), context.temp_allocator)
+	did := false
+	i := 0
+	for i < len(body) {
+		if body[i] == '"' {
+			if close_at, closed := find_closing_quote(body, i); closed {
+				_ = collections.append_slice(&bytes, transmute([]u8)body[i:close_at])
+				i = close_at
+				continue
+			}
+		}
+		if body[i] == '(' {
+			depth := 1
+			j := i + 1
+			has_quote := false
+			for j < len(body) && depth > 0 {
+				if body[j] == '"' {
+					has_quote = true
+					if close_at, closed := find_closing_quote(body, j); closed {
+						j = close_at
+						continue
+					}
+				}
+				if body[j] == '(' { depth += 1 } else if body[j] == ')' { depth -= 1 }
+				j += 1
+			}
+			if depth == 0 && !has_quote {
+				inner := body[i + 1:j - 1]
+				if rep, drop_space, ok := clean_paren_group(inner); ok {
+					did = true
+					if rep == "" && drop_space {
+						if bytes.count > 0 && bytes.data[bytes.count - 1] == ' ' {
+							bytes.count -= 1
+						}
+					} else {
+						_ = collections.append_slice(&bytes, transmute([]u8)rep)
+					}
+					i = j
+					continue
+				}
+			}
+		}
+		_ = collections.append(&bytes, body[i])
+		i += 1
+	}
+	if !did { return comment, false, false }
+
+	collapsed := strings.trim_right(collapse_double_spaces(string(collections.to_slice(&bytes))), " \t")
+	trimmed := strings.trim_space(collapsed)
+	if trimmed == "" || trimmed == "." || trimmed == ":" || trimmed == ";" || trimmed == "-" {
+		return "", true, true
+	}
+	// Preserve at most one leading space after `//`.
+	body_clean := collapsed
+	for strings.has_prefix(body_clean, "  ") { body_clean = body_clean[1:] }
+	result := (strings.concatenate({"//", body_clean}, allocator) or_else "")
+	return result, false, result != comment
+}
+
+// Applies sorted non-overlapping byte edits to `src`.
+@(private = "file")
+apply_edits :: proc(src: string, edits: []Comment_Edit, allocator := context.temp_allocator) -> (out: string, ok: bool) {
+	if len(edits) == 0 { return src, true }
+	sorted, _ := memory.make_slice(Comment_Edit, len(edits), context.temp_allocator)
+	copy(sorted, edits)
+	slice.sort_by(sorted, proc(a, b: Comment_Edit) -> bool {
+		if a.start != b.start { return a.start < b.start }
+		return a.end < b.end
+	})
+	b := strings.builder_make(len(src), allocator)
+	cursor := 0
+	for e in sorted {
+		if e.start < cursor || e.end < e.start || e.end > len(src) { return "", false }
+		_, _ = strings.write(&b, src[cursor:e.start])
+		_, _ = strings.write(&b, e.replacement)
+		cursor = e.end
+	}
+	_, _ = strings.write(&b, src[cursor:])
+	return strings.to_string(&b), true
+}
+
+// Expands an empty comment deletion cleanly to remove a standalone comment line or preceding spaces before a trailing comment.
+@(private = "file")
+empty_comment_edit :: proc(src: string, s: Comment_Span) -> Comment_Edit {
+	line_start := s.start
+	for line_start > 0 && (src[line_start - 1] == ' ' || src[line_start - 1] == '\t') {
+		line_start -= 1
+	}
+	is_standalone := line_start == 0 || src[line_start - 1] == '\n'
+	at_line_end := s.end == len(src) || src[s.end] == '\n' || src[s.end] == '\r'
+	if is_standalone && at_line_end {
+		end := s.end
+		if end + 1 < len(src) && src[end] == '\r' && src[end + 1] == '\n' {
+			end += 2
+		} else if end < len(src) && (src[end] == '\n' || src[end] == '\r') {
+			end += 1
+		}
+		return Comment_Edit{start = line_start, end = end, replacement = ""}
+	}
+	return Comment_Edit{start = line_start, end = s.end, replacement = ""}
+}
+
+// Deterministically fixes parenthetical source-filename comments in `src`, verifying token-stream equality.
+fix_comments_in_source :: proc(src: string, allocator := context.temp_allocator) -> (out: string, fixed: int, changed: bool, why: string) {
+	spans, _ := comment_spans(src, context.temp_allocator)
+	edits := collections.array_make(Comment_Edit, 0, context.temp_allocator)
+	for s in spans {
+		orig := src[s.start:s.end]
+		if !comment_has_source_filename(orig) { continue }
+		cleaned, empty, did := clean_comment_text(orig, context.temp_allocator)
+		if !did { continue }
+		fixed += 1
+		if empty {
+			_ = collections.append(&edits, empty_comment_edit(src, s))
+		} else {
+			_ = collections.append(&edits, Comment_Edit{start = s.start, end = s.end, replacement = cleaned})
+		}
+	}
+	if len(edits) == 0 { return src, 0, false, "" }
+	patched, app_ok := apply_edits(src, collections.to_slice(&edits), allocator)
+	if !app_ok { return "", 0, false, "overlapping comment edits" }
+	if !tokens_match(src, patched) { return "", 0, false, "token stream changed after comment cleanup" }
+	return patched, fixed, patched != src, ""
+}
+
+@(private = "file")
+tracked_fm_files :: proc(root: string) -> (files: []string, why: string) {
+	all, ok := tracked(root)
+	if !ok { return nil, fmt.temp("{}: git ls-files failed", root) }
+	out := collections.array_make(string, 0, context.temp_allocator)
+	for raw_rel in all {
+		rel, _ := strings.replace_all(raw_rel, "\\", "/", context.temp_allocator)
+		if stale_legacy_skip_path(rel) || !strings.has_suffix(rel, ".fm") { continue }
+		_ = collections.append(&out, rel)
+	}
+	return collections.to_slice(&out), ""
+}
+
+// CLI entrypoint: `trame hygiene [-fix-comments | -dump-comments | -apply-comments:<file>] [<dir>]`.
+run_hygiene :: proc(args: []string) -> string {
+	fix_mode := toolbox.has_flag(args, "fix-comments")
+	dump_mode := toolbox.has_flag(args, "dump-comments")
+	apply_path := toolbox.flag_value(args, "apply-comments")
+	modes := (fix_mode ? 1 : 0) + (dump_mode ? 1 : 0) + (apply_path != "" ? 1 : 0)
+	if modes > 1 { return "choose at most one of -fix-comments, -dump-comments, -apply-comments:<file>" }
+
+	plain := toolbox.plain_args(args)
+	root := len(plain) > 0 ? plain[0] : toolkit_root()
+	norm_root, _ := strings.replace_all(root, "\\", "/", context.temp_allocator)
+
+	if !fix_mode && !dump_mode && apply_path == "" {
+		problems, why := stale_legacy_check(norm_root)
+		if why != "" { return why }
+		for p in problems { _ = os.write_standard_output(fmt.temp("{}\n", p)) }
+		if len(problems) > 0 { return fmt.temp("{} stale reference(s)", len(problems)) }
+		_ = os.write_standard_output("hygiene ok\n")
+		return ""
+	}
+
+	if fix_mode {
+		files, why := tracked_fm_files(norm_root)
+		if why != "" { return why }
+		total_fixed := 0
+		total_files := 0
+		for rel in files {
+			full := join({norm_root, rel})
+			text, rok := read_text(full)
+			if !rok { continue }
+			patched, fixed, did, fwhy := fix_comments_in_source(text, context.temp_allocator)
+			if fwhy != "" { return fmt.temp("{}: {}", rel, fwhy) }
+			if !did { continue }
+			if os.write_entire_file(full, transmute([]u8)patched) != .None { return fmt.temp("{}: write failed", rel) }
+			total_fixed += fixed
+			total_files += 1
+		}
+		_ = os.write_standard_output(fmt.temp("fixed {} comment(s) across {} file(s)\n", total_fixed, total_files))
+		return ""
+	}
+
+	if dump_mode {
+		files, why := tracked_fm_files(norm_root)
+		if why != "" { return why }
+		b := strings.builder_make(0, context.temp_allocator)
+		_ = strings.builder_write_byte(&b, '[')
+		id := 0
+		for rel in files {
+			text, rok := read_text(join({norm_root, rel}))
+			if !rok { continue }
+			spans, _ := comment_spans(text, context.temp_allocator)
+			for s in spans {
+				c := text[s.start:s.end]
+				if !comment_has_source_filename(c) { continue }
+				if id > 0 { _ = strings.builder_write_byte(&b, ',') }
+				_, _ = fmt.write(&b, "\n  {{\"id\":{},\"file\":{},\"line\":{},\"start\":{},\"end\":{},\"comment\":{}}}",
+					id, tk_json.quote(rel), s.line, s.start, s.end, tk_json.quote(c))
+				id += 1
+			}
+		}
+		if id > 0 { _ = strings.builder_write_byte(&b, '\n') }
+		_, _ = strings.write(&b, "]\n")
+		_ = os.write_standard_output(strings.to_string(&b))
+		return ""
+	}
+
+	// -apply-comments:<file>
+	raw, rok := read_text(apply_path)
+	if !rok { return fmt.temp("{}: cannot read", apply_path) }
+	parsed, jerr := json.parse(transmute([]u8)raw, {}, context.temp_allocator)
+	if jerr.kind != .None { return fmt.temp("{}: invalid JSON", apply_path) }
+	arr, is_arr := parsed.(json.Array)
+	if !is_arr { return fmt.temp("{}: JSON array expected", apply_path) }
+
+	by_file := collections.map_make(string, collections.Array(Comment_Edit), 64, context.temp_allocator)
+	file_order := collections.array_make(string, 0, context.temp_allocator)
+	for item in json.array_slice(&arr) {
+		rel := tk_json.text(item, "file")
+		start := int(tk_json.integer(item, "start", default = -1))
+		end := int(tk_json.integer(item, "end", default = -1))
+		rep := tk_json.text(item, "comment")
+		if rel == "" || start < 0 || end < start { return fmt.temp("{}: invalid patch item for '{}'", apply_path, rel) }
+		if !strings.has_prefix(rep, "//") || strings.index_byte(rep, '\n') >= 0 || strings.index_byte(rep, '\r') >= 0 {
+			return fmt.temp("{}: replacement for {}:{} must start with // and contain no newline", apply_path, rel, start)
+		}
+		if !collections.has(&by_file, rel) {
+			collections.set(&by_file, rel, collections.array_make(Comment_Edit, 4, context.temp_allocator))
+			_ = collections.append(&file_order, rel)
+		}
+		list, _ := collections.get(&by_file, rel)
+		_ = collections.append(&list, Comment_Edit{start = start, end = end, replacement = rep})
+		collections.set(&by_file, rel, list)
+	}
+
+	applied := 0
+	for rel in collections.to_slice(&file_order) {
+		full := join({norm_root, rel})
+		text, tok := read_text(full)
+		if !tok { return fmt.temp("{}: cannot read target", rel) }
+		edits_dyn, _ := collections.get(&by_file, rel)
+		edits := collections.to_slice(&edits_dyn)
+		for e in edits {
+			if e.end > len(text) || !strings.has_prefix(text[e.start:e.end], "//") {
+				return fmt.temp("{}: span {}:{} is not a comment", rel, e.start, e.end)
+			}
+			if strings.index_byte(text[e.start:e.end], '\n') >= 0 {
+				return fmt.temp("{}: span {}:{} crosses newline", rel, e.start, e.end)
+			}
+		}
+		patched, aok := apply_edits(text, edits, context.temp_allocator)
+		if !aok { return fmt.temp("{}: overlapping or out-of-range edits", rel) }
+		if !tokens_match(text, patched) { return fmt.temp("{}: token stream changed after patch", rel) }
+		if os.write_entire_file(full, transmute([]u8)patched) != .None { return fmt.temp("{}: write failed", rel) }
+		applied += len(edits)
+	}
+	_ = os.write_standard_output(fmt.temp("applied {} comment patch(es) across {} file(s)\n", applied, len(file_order)))
+	return ""
 }
