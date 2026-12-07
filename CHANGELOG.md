@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.387.0] - 2026-12-07 14:44
+
+### Removed
+- **Remove redundant `trame:utf8`, `trame:ascii`, and `trame:json` wrappers in favor of Formula v0.11.0 stdlib.** Upgrade the pinned Formula compiler to `v0.11.0` and migrate all toolkit modules, tools, and tests to `std:text/utf8`, `std:text/ascii`, `std:encoding/json`, `std:crypto/*`, `std:hash/blake3`, `std:compress/*`, `std:media/image/*`, and allocator-based `std:lang/*`.
+
 ## [0.386.0] - 2026-12-07 13:15
 
 ### Added
@@ -5742,6 +5747,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.387.0]: https://github.com/sachahjkl/trame/releases/tag/v0.387.0
 [0.386.0]: https://github.com/sachahjkl/trame/releases/tag/v0.386.0
 [0.385.1]: https://github.com/sachahjkl/trame/releases/tag/v0.385.1
 [0.385.0]: https://github.com/sachahjkl/trame/releases/tag/v0.385.0
