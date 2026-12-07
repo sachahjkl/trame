@@ -84,10 +84,7 @@ Terminal :: struct {
 	view:      term.View,
 	core:      ^Core,
 	allocator: Allocator,
-	// Where it was last built (a Group reads them): a grid not built in a build has neither the keys nor the pointer
 	group:     ^Group,
-	shown:     bool,          // built since the group's begin
-	built_in:  ^ui.State,     // the window it was built in last
 }
 
 // What the threads and the posts share with the interface. Its memory is the heap's: the last reference frees it on
@@ -159,11 +156,8 @@ start :: proc(s: ^ui.State, o: Options, allocator: Allocator = context.allocator
 // child wrote is fed before the build, when the posts run.
 build :: proc(t: ^Terminal, style: term.Style, take_focus: bool = false, zoom_key: string = "") -> (box: ^ui.Box, sig: ui.Signal) {
 	box, sig = term.build(&t.view, style, take_focus, zoom_key)
-	t.shown, t.built_in = true, ui.current_state()
-	// (a paste asked by the group's Ctrl+Shift+V: the clipboard's owner may answer a build later)
-	if a, ok := ui.paste_answer(t.view.box, {.Text}); ok { term.paste(&t.view, a.text) }
 	if g := t.group; g != nil {
-		if ui.focus_key() == t.view.box && t.view.box != 0 { g.focused = t } else if g.focused == t { g.focused = nil }
+		group_sync(g)
 	}
 	return
 }
@@ -549,11 +543,11 @@ keeper_run :: proc(d: rawptr) {
 ////////////////////////////////
 // A program's terminals and its windows' events
 
-// The terminals of a program, and who has the keys and the pointer: each window's input hook gives its events to
-// group_events before the interface sees them. The keys go to the grid with the keyboard, the pointer to the grid under
-// it, and the rest of a press (its moves and its release) to the grid that took the press, wherever the pointer goes.
-// A grid not built in its window's last build (its view closed, under another tab, in a folded stack) has neither.
+// The terminals of a program, and who has the keys and the pointer: delegates event routing to `term.Group` (all its
+// overlay, floating-window, shortcut and dialog-press rules apply here; a program with non-local grids uses `term.Group`
+// directly). `group_destroy` also destroys every local terminal still in the group.
 Group :: struct {
+	grids:   term.Group,
 	list:    collections.Array(^Terminal),
 	focused: ^Terminal,   // the grid whose box has the keyboard
 	pressed: ^Terminal,   // the grid that holds a press of the pointer
@@ -562,91 +556,74 @@ Group :: struct {
 	on_menu: proc(user: rawptr, t: ^Terminal, at: [2]f32),
 }
 
+@(private = "file")
+group_of_view :: proc(g: ^Group, v: ^term.View) -> ^Terminal {
+	if v == nil { return nil }
+	for t in collections.to_slice(&g.list) { if &t.view == v { return t } }
+	return nil
+}
+
+@(private = "file")
+group_sync :: proc(g: ^Group) {
+	g.focused = group_of_view(g, g.grids.focused)
+	g.pressed = group_of_view(g, g.grids.pressed)
+}
+
+@(private = "file")
+group_menu_forward :: proc(user: rawptr, v: ^term.View, at: [2]f32) {
+	g := (^Group)(user)
+	if g == nil || g.on_menu == nil { return }
+	if t := group_of_view(g, v); t != nil { g.on_menu(g.user, t, at) }
+}
+
 group_add :: proc(g: ^Group, t: ^Terminal) {
 	if t == nil || t.group == g { return }
 	t.group = g
 	collections.append(&g.list, t)
+	term.group_add(&g.grids, &t.view)
 }
 
 // (destroy calls it)
 group_remove :: proc(g: ^Group, t: ^Terminal) {
 	for x, i in collections.to_slice(&g.list) { if x == t { collections.ordered_remove(&g.list, i); break } }
-	if g.focused == t { g.focused = nil }
-	if g.pressed == t { g.pressed = nil }
+	term.group_remove(&g.grids, &t.view)
+	group_sync(g)
 	t.group = nil
 }
 
 group_destroy :: proc(g: ^Group) {
 	for g.list.count > 0 { destroy(g.list.data[g.list.count - 1]) }
+	term.group_destroy(&g.grids)
 	collections.destroy(&g.list)
 	g^ = {}
 }
 
 // Before a window's build: what it shows is shown again only if it is built.
 group_begin :: proc(g: ^Group, st: ^ui.State) {
-	for t in collections.to_slice(&g.list) { if t.built_in == st { t.shown = false } }
+	term.group_begin(&g.grids, st)
 }
 
 // After a window's build (its late views too): a grid of it that was not built loses the keys and the press.
 group_end :: proc(g: ^Group, st: ^ui.State) {
-	if t := g.pressed; t != nil && t.built_in == st && (!t.shown || ui.active_key() != t.view.box) {
-		term.press_end(&t.view)
-		g.pressed = nil
-	}
-	if t := g.focused; t != nil && t.built_in == st && !t.shown { g.focused = nil }
+	term.group_end(&g.grids, st)
+	group_sync(g)
 }
 
 // The grid of window `st` under `at` (nil: none).
 group_at :: proc(g: ^Group, st: ^ui.State, at: [2]f32) -> ^Terminal {
-	for t in collections.to_slice(&g.list) { if t.shown && t.built_in == st && term.contains(&t.view, at) { return t } }
-	return nil
+	return group_of_view(g, term.group_at(&g.grids, st, at))
 }
 
 // A window's events, before its interface sees them: those a grid took are gone from the slice returned (`events`'s
 // memory). Copy and paste are done here (the window's clipboard); a menu goes to on_menu.
 group_events :: proc(g: ^Group, st: ^ui.State, events: []platform.Event) -> []platform.Event {
-	keyboard := g.focused
-	if keyboard != nil && (keyboard.built_in != st || st.menus.count > 0) { keyboard = nil }
-	pressed := g.pressed
-	if pressed != nil && pressed.built_in != st { pressed = nil }
-	// (a dialog or a menu opened over a grid's press: its release will not come to it)
-	if pressed != nil && (st.modals_open.count > 0 || st.menus.count > 0) {
-		term.press_end(&pressed.view)
-		g.pressed, pressed = nil, nil
+	prev_user, prev_menu := g.grids.user, g.grids.on_menu
+	if g.on_menu != nil {
+		g.grids.user = g
+		g.grids.on_menu = group_menu_forward
 	}
-	kept := 0
-	for e in events {
-		out := term.Outcome.Ignored
-		t: ^Terminal
-		#partial switch e.kind {
-		case .Key_Press, .Key_Release, .Text:
-			t = keyboard
-			if t != nil { out = term.event(&t.view, e) }
-		case .Scroll, .Mouse_Press:
-			t = group_at(g, st, e.pos)
-			if t == nil { break }
-			out = term.event(&t.view, e)
-			if t.view.press != .None && g.pressed != t {
-				if g.pressed != nil { term.press_end(&g.pressed.view) }
-				g.pressed, pressed = t, t
-			}
-		case .Mouse_Release, .Mouse_Move:
-			t = pressed
-			if t == nil { t = group_at(g, st, e.pos) }
-			if t == nil { break }
-			out = term.event(&t.view, e)
-			if g.pressed == t && t.view.press == .None { g.pressed, pressed = nil, nil }
-		}
-		switch out {
-		case .Ignored, .Taken:
-		case .Copy:  platform.set_clipboard(st.window, term.selection_text(&t.view))
-		case .Paste: ui.paste_request(t.view.box)
-		case .Menu:  if g.on_menu != nil { g.on_menu(g.user, t, e.pos) }
-		}
-		if out == .Ignored {
-			events[kept] = e
-			kept += 1
-		}
-	}
-	return events[:kept]
+	kept := term.group_events(&g.grids, st, events)
+	g.grids.user, g.grids.on_menu = prev_user, prev_menu
+	group_sync(g)
+	return kept
 }

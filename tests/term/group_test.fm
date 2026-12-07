@@ -1,0 +1,180 @@
+#module term_test
+
+#import "std:testing"
+#import "std:collections"
+#import "std:memory"
+#import "trame:platform"
+#import "trame:term"
+#import "trame:testkit/session"
+#import "trame:ui"
+
+@(private = "file")
+Group_Harness :: struct {
+	group:         term.Group,
+	a:             term.View,
+	b:             term.View,
+	a_src:         Fake,
+	b_src:         Fake,
+	focus_a:       bool,
+	focus_b:       bool,
+	build_b:       bool,
+	covered:       bool,
+	keep_b_press:  bool,
+	pass_ctrl_t:   bool,
+	floating_over: bool,
+	menu_view:     ^term.View,
+	menu_at:       [2]f32,
+	copied_view:   ^term.View,
+	copied_text:   string,
+	focused_view:  ^term.View,
+}
+
+@(test)
+group_routes_any_views_with_floating_shortcut_and_overlay_rules :: proc(t: ^testing.T) {
+	h := (memory.new(Group_Harness) or_else nil)
+	defer memory.free(h)
+	h.build_b = true
+	h.a_src.lines = {"alpha one", "alpha two", "", ""}
+	h.a_src.dirty = .All
+	h.b_src.lines = {"beta one", "beta two", "", ""}
+	h.b_src.dirty = .All
+	defer collections.destroy(&h.a_src.out)
+	defer collections.destroy(&h.b_src.out)
+	term.init(&h.a, fake_source(&h.a_src), 80, 24)
+	term.init(&h.b, fake_source(&h.b_src), 80, 24)
+	defer term.destroy(&h.a)
+	defer term.destroy(&h.b)
+
+	h.group.user = h
+	h.group.on_menu = proc(user: rawptr, v: ^term.View, at: [2]f32) {
+		g := (^Group_Harness)(user)
+		g.menu_view, g.menu_at = v, at
+	}
+	h.group.on_copy = proc(user: rawptr, v: ^term.View, text: string) {
+		g := (^Group_Harness)(user)
+		g.copied_view, g.copied_text = v, text
+	}
+	h.group.on_focus = proc(user: rawptr, v: ^term.View) {
+		g := (^Group_Harness)(user)
+		g.focused_view = v
+	}
+	h.group.pass_key = proc(user: rawptr, v: ^term.View, e: platform.Event) -> bool {
+		g := (^Group_Harness)(user)
+		return g.pass_ctrl_t && e.kind == .Key_Press && e.key == .T && e.mods == {.Ctrl, .Shift}
+	}
+	h.group.is_covered = proc(user: rawptr, st: ^ui.State) -> bool {
+		g := (^Group_Harness)(user)
+		return g.covered || st.modals_open.count > 0 || st.menus.count > 0
+	}
+	h.group.keeps_press_when_covered = proc(user: rawptr, v: ^term.View) -> bool {
+		g := (^Group_Harness)(user)
+		return g.keep_b_press && v == &g.b
+	}
+
+	term.group_add(&h.group, &h.a)
+	term.group_add(&h.group, &h.b)
+	defer term.group_destroy(&h.group)
+
+	s := session.start(t, {user = h, size = {800, 400}, build = proc(s: ^session.Session) {
+		h := (^Group_Harness)(s.user)
+		style := term.Style{
+			fonts        = &s.own.fonts,
+			font         = s.own.mono_font,
+			font_bold    = s.own.mono_font,
+			font_size    = 14,
+			pad          = 4,
+			background   = {0, 0, 0, 1},
+			selection    = {0.2, 0.4, 0.8, 1},
+			faint        = 0.5,
+			cursor_alpha = 1,
+		}
+		term.group_begin(&h.group, s.state)
+		ui.next({width = ui.fill(), height = ui.fill()})
+		if ui.row(id = "###two") {
+			ui.next({width = ui.px(400), height = ui.fill()})
+			if ui.column(id = "###left") { term.build(&h.a, style, take_focus = h.focus_a) }
+			if h.build_b {
+				ui.next({width = ui.px(400), height = ui.fill()})
+				if ui.column(id = "###right") { term.build(&h.b, style, take_focus = h.focus_b) }
+			}
+		}
+		if h.floating_over {
+			ui.next({width = ui.px(300), height = ui.px(300)})
+			cover := ui.build_box({.Floating_X, .Floating_Y, .Clickable}, "cover_panel")
+			cover.fixed_pos = {40, 40}
+		}
+		term.group_end(&h.group, s.state)
+	}})
+
+	h.focus_a = true
+	session.frames(s, 2)
+	h.focus_a = false
+	testing.expect(t, h.group.focused == &h.a, "focused view tracked")
+	testing.expect(t, h.focused_view == &h.a, "on_focus fires")
+
+	// 1. Application shortcut passes through to the interface while normal text goes to the grid.
+	h.pass_ctrl_t = true
+	ev_keys := [2]platform.Event{
+		{kind = .Key_Press, key = .T, mods = {.Ctrl, .Shift}},
+		{kind = .Text, text = 'x'},
+	}
+	kept := term.group_events(&h.group, s.state, ev_keys[:])
+	testing.expect_value(t, len(kept), 1)
+	testing.expect_value(t, kept[0].key, platform.Key.T)
+	testing.expect_value(t, string(collections.to_slice(&h.a_src.out)), "x")
+
+	// 2. Right click fires on_menu with the grid under the pointer.
+	at_a := [2]f32{h.a.rect.min.x + 80, h.a.rect.min.y + 80}
+	ev_menu := [1]platform.Event{{kind = .Mouse_Press, button = .Right, pos = at_a, buttons = {.Right}}}
+	kept = term.group_events(&h.group, s.state, ev_menu[:])
+	testing.expect_value(t, len(kept), 0)
+	testing.expect(t, h.menu_view == &h.a, "on_menu receives target view")
+
+	// 3. A floating panel above a blocks pointer events to a underneath (ui.pointer_on_at).
+	h.floating_over = true
+	session.frames(s, 2)
+	testing.expect(t, term.group_at(&h.group, s.state, at_a) == nil, "floating panel blocks group_at underneath")
+	h.menu_view = nil
+	ev_blocked := [1]platform.Event{{kind = .Mouse_Press, button = .Right, pos = at_a, buttons = {.Right}}}
+	kept = term.group_events(&h.group, s.state, ev_blocked[:])
+	testing.expect_value(t, len(kept), 1)
+	testing.expect(t, h.menu_view == nil, "pointer under floating panel is not taken by grid")
+	h.floating_over = false
+	session.frames(s, 2)
+
+	// 4. Overlay coverage cancels a normal press, while a dialog-hosted grid keeps its press.
+	at_b := [2]f32{h.b.rect.min.x + 80, h.b.rect.min.y + 80}
+	ev_press_a := [1]platform.Event{{kind = .Mouse_Press, button = .Left, pos = at_a, buttons = {.Left}}}
+	_ = term.group_events(&h.group, s.state, ev_press_a[:])
+	testing.expect(t, h.group.pressed == &h.a, "press starts on a")
+	h.covered = true
+	_ = term.group_events(&h.group, s.state, nil)
+	testing.expect(t, h.group.pressed == nil, "covered window ends press on normal grid")
+	testing.expect_value(t, h.a.press, term.Press.None)
+
+	h.covered = false
+	h.keep_b_press = true
+	ev_press_b := [1]platform.Event{{kind = .Mouse_Press, button = .Left, pos = at_b, buttons = {.Left}}}
+	_ = term.group_events(&h.group, s.state, ev_press_b[:])
+	testing.expect(t, h.group.pressed == &h.b, "press starts on b")
+	h.covered = true
+	_ = term.group_events(&h.group, s.state, nil)
+	testing.expect(t, h.group.pressed == &h.b, "dialog grid keeps press while covered")
+
+	// 5. A read_only grid also keeps its press when covered.
+	h.keep_b_press = false
+	h.b.read_only = true
+	_ = term.group_events(&h.group, s.state, nil)
+	testing.expect(t, h.group.pressed == &h.b, "read_only grid keeps press while covered")
+	h.covered = false
+
+	// 6. Unbuilt grid drops focus and press in group_end.
+	h.focus_b = true
+	session.frames(s, 2)
+	h.focus_b = false
+	testing.expect(t, h.group.focused == &h.b, "b has focus")
+	h.build_b = false
+	session.frames(s, 2)
+	testing.expect(t, h.group.focused == nil, "unbuilt grid loses focus")
+	testing.expect(t, h.group.pressed == nil, "unbuilt grid loses press")
+}

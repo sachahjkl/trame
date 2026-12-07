@@ -101,6 +101,26 @@ reads. A grid moved to another window replays its pictures there (they upload in
   `REST_MS`, as for a box that moves: each new number wraps every row of the scrollback again. `build` asks for that
   frame itself.
 
+## Groups
+
+`term.Group` routes a window's events across any set of `^term.View`s (local terminals, remote shells, command outputs)
+before the interface sees them:
+
+```formula
+group: term.Group
+term.group_add(&group, &view)               // destroy(&view) removes it automatically
+
+// in each window's input hook:
+events = term.group_events(&group, &win.state, events)
+// around each window's build:
+term.group_begin(&group, &win.state); ...term.build(&view, ...)...; term.group_end(&group, &win.state)
+```
+
+Pointer hits check `ui.pointer_on_at`, so a floating panel or modal scrim blocks pointer events to grids underneath.
+Optional callbacks on `Group` (`on_menu`, `on_copy`, `on_focus`, `pass_key`, `is_covered`, `keeps_press_when_covered`)
+let an application pass global shortcuts through a focused shell, declare main-window overlays, or keep a press active
+inside a dialog-hosted grid (`read_only` grids keep their press automatically).
+
 ## Tests
 
 `tests/term` drives the widget on a screen of its own, without a window or a font: the row cache, the selection, the

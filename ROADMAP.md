@@ -2,14 +2,12 @@
 
 ## Now
 
-- **Tower and Wren drop their copies.** Each program is a thin layer over the toolkit: what it does again
-  that the toolkit has goes. Tower: its colour helpers, PNG read, JSON helpers, key/value rows, pill,
-  spinner, time words, segmented control, model picker (the palette's `#` source). Wren: its re-exporting `config` and
-  `i18n` packages, header parsing, size and duration words, JSON quoters and writer, crash bar and crash marker, command
-  line (`trame:cli`), licence, install, diagnostics and update pages and its own updater, syntax colours, changelog and
-  release tools. The smallest first; each session has the list with its files.
+- **Wren drops its last copies.** Each program is a thin layer over the toolkit: what it does again
+  that the toolkit has goes. Tower's copies are gone; Wren's remaining copies are its WHATWG `Headers` parsing,
+  sub-second DevTools duration words, `remote_methods` JSON writer, session-restore crash banner/marker, and
+  `wrentool` changelog/release tools.
 
-- **The programs' trees on `ui.tree`.** classeur's folders, galerie's albums, Wren's and Tower's outlines move onto
+- **The programs' trees on `ui.tree`.** classeur's folders, Wren's and Tower's outlines move onto
   `ui.tree` / `ui.file_tree` (as plume's side tree already does). A person sees one explorer in every program. Intent:
   [src/md/features/tree-view.md](src/md/features/tree-view.md).
 
@@ -19,16 +17,8 @@
   `sachahjkl/gui_toolkit` to `sachahjkl/trame` (with a classic English tombstone notice at the old name), update
   `froment.software` and `sacha.house` descriptions to reference Trame, and realign all 12 downstream programs onto
   `trame:` and `https://trame.froment.software/`.
-- **A group of any grids.** `terminal.Group` routes a window's events to the toolkit's local terminals only; a
-  program with grids of its own (Tower's remote shells and command outputs) keeps its own routing. A group of
-  `term.View`s, the local terminal one case of it, with Tower's rules: no pointer under a floating window or a veil, the
-  main window's overlays covering, an application's shortcut through the shell, a press in a shell shown in a dialog
-  that outlives the dialog.
 - **Suite-wide naming and documentation pass.** Uniformise program name casing across every program, README, site and
   Atelier's catalogue, and add the newest programs (Plume, Galerie, Ardoise) everywhere the suite is listed.
-- **The programs' probes of their start on `base.start_steps`.** plume's probe of its start opens through `host_open` and
-  reads the toolkit's steps, so it measures the start a person waits for, the device made early included. Intent:
-  [src/md/infrastructure/fast-start.md](src/md/infrastructure/fast-start.md).
 - **The file tree's operations under way, shown.** A long copy or move of a file tree shows its progress in its row
   and in the window's taskbar button, and can be stopped.
 - **A picture's upload off the interface's thread.** A large picture's premultiplication and copy run on the decode's
@@ -95,20 +85,16 @@
 
 - **The programs on the shared start, restart, order and status pieces.** Each program replaces its own copy:
   `process.run` and `process.start` for its children (socle, atelier, inspecteur, classeur), `host.restart_after_exit`
-  for its `launch_after`, `ui.Status_Line` for its `say`, and `ascii.compare_natural` for classeur's
+  for remaining `launch_after` copies, `ui.Status_Line` for remaining `say` copies, and `ascii.compare_natural` for classeur's
   `name_compare`. Intent: [src/md/features/child-processes.md](src/md/features/child-processes.md),
   [src/md/features/program-start.md](src/md/features/program-start.md).
-- **The programs on the shared second start, files, Mermaid, "Open with" and watcher.** Each program drops its own
-  copy: `instance.Launch` and `host.instance_serve` for its second start (seven programs),
-  `prefs_page.program_files` and `prefs_open` for its settings' start (six), `trame:markdown`'s Mermaid (papier,
-  Tower), `ui.Open_With` for its file menu (papier, classeur, feuille) and `fsx.Watch` for its folders
-  (classeur, feuille). Intent: [src/md/features/second-start.md](src/md/features/second-start.md),
+- **The programs on the shared second start, files, Mermaid, "Open with" and watcher.** Remaining programs drop their
+  own copy: `instance.Launch` and `host.instance_serve` for second start, `prefs_page.program_files` and `prefs_open`,
+  `trame:markdown`'s Mermaid (Tower), `ui.Open_With` (classeur) and `fsx.Watch` (classeur). Intent:
+  [src/md/features/second-start.md](src/md/features/second-start.md),
   [src/md/features/program-files.md](src/md/features/program-files.md).
-- **classeur moves to the trash with `platform.move_to_trash`.** Its `fs/trash_linux.odin` repeats the toolkit's
-  `volume_top`, `url_path` and local time word for word; a fix in one then reaches both. It keeps its trash listing
-  and its Recycle Bin records, or these move into `platform` too.
-- **Programs on `fsx.create_unique` / `fsx.write_unique`.** classeur, cliche, Tower, Wren and the toolkit's trash drop
-  their three free-name styles for `trame:fsx`'s atomic numbered creation.
+- **The toolkit's trash on `fsx.create_unique`.** classeur, cliche, Tower and Wren are migrated; the toolkit's Linux
+  trash helper drops its own numbered-file loop for `trame:fsx`'s atomic numbered creation.
 - **One report for the live tests.** (Developer) `toolbox.Checks` and `check` give every program's live test the
   same report and exit code; papier, inspecteur, atelier and Tower drop their own.
 - **A trackpad swipe reader.** A two-finger swipe goes back and forward in any program, as it does in Tower.
@@ -132,9 +118,6 @@
   time of a start's first frame: 0.4 to 0.7 s on a loaded lavapipe). A CPU frame on the window being shown, or the
   pipelines of before the rest made on the wake's thread, would hide it. Intent:
   [src/md/infrastructure/device-rest.md](src/md/infrastructure/device-rest.md).
-- **The other examples with their own loop on the CPU's first frame.** cursors, effects, markdown, panes, smoke, stream,
-  transforms and whatsnew call `render.init_window` themselves: each asks for the device first, for `cpu_first`, and for
-  its next frame while `render.cpu_stage_next` says it is owed, as fidget does.
 
 - **An install for everyone under an earlier name.** The setup offers to replace it, in the one prompt of an install
   for everyone: the new machine half, then the earlier one goes. Until then the adoption says that an administrator
@@ -189,8 +172,6 @@
   over `store.Kept` for feuille, classeur, the file picker and cliche's tray.
 - **Wren's crash stacks and poison allocator for every program.** A crash report with a named stack in every program,
   and freed memory caught in the checks. Wren's `crashtrace` and `poison.odin` move to `trame:crash` and `trame:testkit`.
-- **socle's disk size words from `timefmt.size`.** Its `size_words` gives way to the toolkit's, with a rounding
-  option if socle's "512 GB" needs one.
 - **papier's thumbnails on `ui.Thumb_Cache`.** papier keys a thumbnail by its content's hash: the cache takes a key
   that is not a path, and papier drops `thumbs.odin`.
 - **cliche's history grid on the table's cards.** Its grid and thumbnails become a `ui.Table` card view and
