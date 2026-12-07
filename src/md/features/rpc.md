@@ -19,7 +19,7 @@ messages to handle, and an end with its exit code and the tail of its standard e
 - A line ends at `\n`; a `\r` before it is dropped (a child on Windows). An empty line is skipped.
 - An outgoing message in `Lines` must hold no newline. JSON allows a raw newline only as whitespace between tokens
   (never inside a string), so the peer replaces `\n` and `\r` in the program's JSON text with spaces: an indented
-  `tk_json.Writer` output stays valid.
+  `json.Writer` output stays valid.
 - **Batches.** JSON-RPC 2.0 defines them; ACP and LSP never send them. An incoming array is taken apart and each
   element is handled as its own message; the answers to its requests go one by one, not as an array. An empty array
   is an invalid request. The peer never sends a batch.

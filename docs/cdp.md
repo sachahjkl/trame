@@ -54,7 +54,7 @@ cdp.shot(&c, "out.png")
   [debug.md](debug.md)): a value set by its path as text ("1, 2, 3"), an act pressed, every value listed. In a script:
   `debug-set <path> <value>` and `debug-press <path>`.
 - `screenshot` (the PNG's bytes) and `shot` (a file), optionally a `Clip` in CSS pixels. `window_size`.
-- `json.quote(text)` of `trame:json` ([json.md](json.md)) writes a string as JSON for a call's parameters. `number`,
+- `json.quote(text)` of `std:encoding/json` writes a string as JSON for a call's parameters. `number`,
   `integer` and `str` read a JSON value. `stringify` writes a value as
   `JSON.stringify` does, whole numbers without `.0`.
 
