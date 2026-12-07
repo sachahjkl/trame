@@ -132,6 +132,11 @@ if why != "" { return fail(why) }
 defer cdp.close(&c)
 ```
 
+## Live test reports
+
+`Checks`, `check(&c, ok, what, ..args)`, and `checks_report(&c, label = "live")` give every program's live test the same
+per-check lines (`  ok    ...` / `  FAIL  ...`), summary line (`live: N checks, M failed`), and `cli.Exit` code.
+
 ## Hashes
 
 `sha256_hex(data)` and `sha256_file(path)` give the SHA-256 as 64 lower-case hex digits. `sha256_file` returns ok = false

@@ -22,9 +22,9 @@ reads the same value: a change of zone or of daylight saving shows everywhere wi
 
 | Procedure | Result |
 |---|---|
-| `duration(ms, days_after_hours = 48)` | a span to the second, in its two largest units: "45s", "4m 12s", "1h 03m", from `days_after_hours` hours on "2d 05h"; a negative span is "0s" |
+| `duration(ms, days_after_hours = 48, style = .Compact)` | a span to the second: `.Compact` ("45s", "4m 12s", "1h 03m", from `days_after_hours` hours on "2d 05h") or `.Words` ("40 s", "5 min", "10 h 47 min", "3 days, 4 h 12 min"); a negative span is "0s" / "0 s" |
 | `stopwatch(ms, Stopwatch_Options{padded, days})` | a span as a stopwatch shows it: "0:07", "12:34", "1:02:03"; `padded`: "00:07" (the width stays while it runs); `days`: "3:04:12:09" (an uptime); the same in every language |
-| `size(bytes, Size_Options{decimal})` | a size as file managers say it, in powers of 1024: "512 B", "7.0 KB", "12 MB", "1.2 GB" (one decimal under 10); `decimal`: powers of 1000 and "kB", as browsers count network bytes |
+| `size(bytes, Size_Options{decimal, bits})` | a size as file managers say it, in powers of 1024: "512 B", "7.0 KB", "12 MB", "1.2 GB" (one decimal under 10); `decimal`: powers of 1000 and "kB"; `bits`: multiplies by 8 and uses SI bit units ("bit", "kbit", "Mbit", "Gbit") |
 | `rate(bytes_per_s, Size_Options)` | a size per second: "340 KB/s", "0 B/s" when nothing moves (a column that wants an empty cell tests the rate first) |
 | `write_size(buf, bytes, Size_Options)`, `write_rate(buf, bytes_per_s, Size_Options)` | the same, written into `buf` (`SIZE_TEXT_MOST` bytes), and the part written: no allocation, for a column that writes one per row per frame |
 | `age(ms)` | how old something is, in its largest whole unit: "now" under a minute (or in the future), "3m", "2h", "5d", "1w" |
