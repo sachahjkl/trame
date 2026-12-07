@@ -456,37 +456,45 @@ write_rest :: proc "contextless" (o: ^Out, named: int) {
 	process := win.GetCurrentProcess()
 	win.SymSetOptions(win.SYMOPT_LOAD_LINES | win.SYMOPT_DEFERRED_LOADS)
 	sym_ok := bool(win.SymInitialize(process, nil, true))
-	coff_buf, coff_len, coff_base := coff_open_main_image(process)
+	coff_buf, coff_len, coff_base, coff_size := coff_open_main_image(process)
 	defer if coff_buf != nil { win.VirtualFree(coff_buf, 0, win.MEM_RELEASE) }
 	raw: [size_of(win.SYMBOL_INFOW) + SYM_NAME_CHARS * 2]u8
 	for pc in sys.pcs[:named] {
-		resolved := false
+		mod_size := module_size_of(pc)
+		dbg_ok := false
+		dbg_disp: u64
+		sym := (^win.SYMBOL_INFOW)(&raw[0])
 		if sym_ok {
-			sym := (^win.SYMBOL_INFOW)(&raw[0])
 			sym.SizeOfStruct = size_of(win.SYMBOL_INFOW)
 			sym.MaxNameLen = SYM_NAME_CHARS
-			disp: u64
-			if win.SymFromAddrW(process, pc, &disp, sym) {
-				name: [SYM_NAME_CHARS * 3 + 24]u8
-				no := Out{buf = name[:]}
-				w := ([^]u16)(&sym.Name[0])[:min(int(sym.NameLen), SYM_NAME_CHARS)]
-				out_utf16(&no, w)
-				out_byte(&no, '+')
-				out_hex(&no, disp)
-				out_symbol(o, pc, string(name[:no.n]))
-				resolved = true
+			if win.SymFromAddrW(process, pc, &dbg_disp, sym) && sym.NameLen > 0 {
+				dbg_ok = true
 			}
 		}
-		if !resolved && coff_buf != nil && pc >= coff_base {
-			// Fallback to PE COFF symbol table (lld-link /DEBUG:SYMTAB) for static Formula procs without PDB entries.
-			if cname, cdisp, cok := coff_find_symbol(coff_buf[:coff_len], pc - coff_base); cok {
-				name: [SYM_NAME_CHARS * 3 + 24]u8
-				no := Out{buf = name[:]}
-				out_string(&no, cname)
-				out_byte(&no, '+')
-				out_hex(&no, cdisp)
-				out_symbol(o, pc, string(name[:no.n]))
-			}
+		coff_ok := false
+		coff_name := ""
+		coff_disp: u64
+		if coff_buf != nil && pc >= coff_base && pc < coff_base + coff_size {
+			// PE COFF symbol table (lld-link /DEBUG:SYMTAB) covers static Formula procs absent from or coarser in PDBs.
+			coff_name, coff_disp, coff_ok = coff_find_symbol(coff_buf[:coff_len], pc - coff_base)
+		}
+		switch pick_symbol_source(dbg_ok, dbg_disp, coff_ok, coff_disp, mod_size) {
+		case .Primary:
+			name: [SYM_NAME_CHARS * 3 + 24]u8
+			no := Out{buf = name[:]}
+			w := ([^]u16)(&sym.Name[0])[:min(int(sym.NameLen), SYM_NAME_CHARS)]
+			out_utf16(&no, w)
+			out_byte(&no, '+')
+			out_hex(&no, dbg_disp)
+			out_symbol(o, pc, string(name[:no.n]))
+		case .Fallback:
+			name: [SYM_NAME_CHARS * 3 + 24]u8
+			no := Out{buf = name[:]}
+			out_string(&no, coff_name)
+			out_byte(&no, '+')
+			out_hex(&no, coff_disp)
+			out_symbol(o, pc, string(name[:no.n]))
+		case .None:
 		}
 	}
 	out_section(o, "end")
@@ -501,32 +509,34 @@ coff_u16 :: proc "contextless" (b: []u8, o: int) -> u16 { return u16(b[o]) | u16
 coff_u32 :: proc "contextless" (b: []u8, o: int) -> u32 { return u32(b[o]) | u32(b[o + 1]) << 8 | u32(b[o + 2]) << 16 | u32(b[o + 3]) << 24 }
 
 @(private = "file")
-coff_open_main_image :: proc "contextless" (process: win.HANDLE) -> (buf: [^]u8, length: int, base: u64) {
+coff_open_main_image :: proc "contextless" (process: win.HANDLE) -> (buf: [^]u8, length: int, base, size: u64) {
 	main_mod := win.GetModuleHandleW(nil)
-	if main_mod == nil { return nil, 0, 0 }
+	if main_mod == nil { return nil, 0, 0, 0 }
+	_, img_size, img_ok := pe_stamp_and_size(uintptr(main_mod))
+	if !img_ok || img_size == 0 { return nil, 0, 0, 0 }
 	wide: [win.MAX_PATH * 2]u16
 	got := K32GetModuleFileNameExW(process, main_mod, &wide[0], len(wide))
-	if got == 0 || int(got) >= len(wide) { return nil, 0, 0 }
+	if got == 0 || int(got) >= len(wide) { return nil, 0, 0, 0 }
 	wide[got] = 0
 	fh := win.CreateFileW(win.wstring(&wide[0]), win.GENERIC_READ, win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE, nil, win.OPEN_EXISTING, win.FILE_ATTRIBUTE_NORMAL, nil)
-	if fh == win.INVALID_HANDLE_VALUE { return nil, 0, 0 }
+	if fh == win.INVALID_HANDLE_VALUE { return nil, 0, 0, 0 }
 	defer win.CloseHandle(fh)
 	fsize: win.LARGE_INTEGER
-	if !win.GetFileSizeEx(fh, &fsize) || fsize <= 0 || fsize > 256 * 1024 * 1024 { return nil, 0, 0 }
+	if !win.GetFileSizeEx(fh, &fsize) || fsize <= 0 || fsize > 256 * 1024 * 1024 { return nil, 0, 0, 0 }
 	total := int(fsize)
 	mem := ([^]u8)(win.VirtualAlloc(nil, uint(total), win.MEM_COMMIT | win.MEM_RESERVE, win.PAGE_READWRITE))
-	if mem == nil { return nil, 0, 0 }
+	if mem == nil { return nil, 0, 0, 0 }
 	pos := 0
 	for pos < total {
 		chunk := min(total - pos, 16 * 1024 * 1024)
 		got_bytes: win.DWORD
 		if !win.ReadFile(fh, &mem[pos], win.DWORD(chunk), &got_bytes, nil) || got_bytes == 0 {
 			win.VirtualFree(mem, 0, win.MEM_RELEASE)
-			return nil, 0, 0
+			return nil, 0, 0, 0
 		}
 		pos += int(got_bytes)
 	}
-	return mem, total, u64(uintptr(main_mod))
+	return mem, total, u64(uintptr(main_mod)), u64(img_size)
 }
 
 @(private = "file")
@@ -689,6 +699,15 @@ module_of :: proc "contextless" (pc: u64) -> (name: string, base: u64) {
 		if pc >= m.base && pc < m.base + m.size { return string(sys.names[m.name_at:][:m.name_len]), m.base }
 	}
 	return "", 0
+}
+
+@(private = "file")
+module_size_of :: proc "contextless" (pc: u64) -> u64 {
+	for i in 0 ..< sys.module_count {
+		m := &sys.modules[i]
+		if pc >= m.base && pc < m.base + m.size { return m.size }
+	}
+	return 0
 }
 
 @(private = "file")
