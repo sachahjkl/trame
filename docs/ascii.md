@@ -15,6 +15,7 @@ User text (a search, type-ahead) folds by Unicode with `strings.to_lower`; `test
 | `has_prefix_fold(s, prefix)`, `contains_fold(hay, needle)` | the same tests, case ignored |
 | `compare_fold(a, b)` | the order of two names: case ignored first, then the bytes. Less than 0 when `a` comes first, 0 when the bytes are the same. A prefix comes first |
 | `compare_natural(a, b)` | the order a person reads: a run of digits by its value ("file 2" before "file 10"), the rest as `compare_fold`. Equal so far: fewer leading zeros first ("a1" before "a01"), then `compare_fold`. 0 only for the same bytes. A run is never made a number: any length compares. `ui.Table`'s text columns and the file picker sort by it |
+| `compare_natural_latin(a, b)` | sibling of `compare_natural` for display order that folds Latin-1 and Latin Extended-A accents and Unicode case ("été" before "Étude", "file 2" before "file 10"), breaking ties by leading zeros and raw bytes |
 | `lower_run(dst, s) -> int` | lowers the ASCII run at the start of `s` into `dst` and returns its length: it stops at the first byte >= 0x80 (where a Unicode fold takes over: `ui.fuzzy_text`) or at the end of the shorter of the two |
 | `index_any_byte(s, set, below = 0, non_ascii = false) -> int` | the index of the first byte of `s` that is in `set`, below `below` (0x20: the control characters) or, with `non_ascii`, >= 0x80; -1 when none is |
 

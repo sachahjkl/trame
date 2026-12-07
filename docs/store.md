@@ -102,3 +102,9 @@ merge :: proc(user: rawptr, disk: []byte, data: []byte, b: ^strings.Builder) { .
 store.writer_put_merged(&w, data, merge, &state)
 store.writer_close(&w)                     // waits for that write
 ```
+
+## Recent lists
+
+`Recent` keeps a capped newest-first list of documents or folders persisted over `Kept` (`recent_load(&r, &s, cap)`,
+`recent_add(&r, id)`, `recent_remove(&r, id)`, `recent_clear(&r)`, `recent_items(&r)`, `recent_destroy(&r)`).
+`recent_items` returns the in-memory slice newest first without allocations or disk calls.
