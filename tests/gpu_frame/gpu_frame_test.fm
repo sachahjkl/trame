@@ -1,0 +1,103 @@
+// trame:gpu_frame, trame:capture and trame:h264 together: a recording whose pictures stay on the graphics card.
+//   ./build/run_tests gpu_frame                  the pure parts (every system, CI)
+//   GPU_FRAME_LIVE=1 ...                         with NVIDIA's driver on Linux: see docs/gpu_frame.md
+#module gpu_frame_test
+
+#import "std:os"
+#import "std:testing"
+capture :: #import "trame:capture"
+gpu_frame :: #import "trame:gpu_frame"
+
+// The shader's map of a view is the turn capture makes on the processor, for each turn, each size, each part.
+@(test)
+view_map_is_captures_turn :: proc(t: ^testing.T) {
+	sizes := [?][2]i32{{1, 1}, {2, 3}, {5, 4}, {7, 7}, {16, 9}}
+	for size in sizes {
+		w, h := size.x, size.y
+		src := [16 * 9 * 4]u8{}
+		for i in 0 ..< int(w * h) { src[i * 4], src[i * 4 + 1], src[i * 4 + 2] = u8(i), u8(i >> 8), 7 }
+		src_slice := src[:int(w * h) * 4]
+		for turn in capture.Turn {
+			for invert in ([2]bool{false, true}) {
+				f := capture.frame_from_buffer(src_slice, w, h, w * 4, .BGRA, turn, invert, true, context.temp_allocator)
+				for part in ([?][2]i32{{0, 0}, {min(2, f.width - 1), min(1, f.height - 1)}}) {
+					v := gpu_frame.View{x = part.x, y = part.y, width = f.width - part.x, height = f.height - part.y, turn = u8(turn), y_invert = invert}
+					to_x, to_y := gpu_frame.view_map(v, w, h)
+					for y in 0 ..< v.height {
+						for x in 0 ..< v.width {
+							at := [2]i32{x * to_x[0] + y * to_x[1] + to_x[2], x * to_y[0] + y * to_y[1] + to_y[2]}
+							inside := at.x >= 0 && at.y >= 0 && at.x < w && at.y < h
+							testing.expectf(t, inside, "{} {}: {} of {} is at {}", turn, invert, [2]i32{x, y}, size, at)
+							if !inside { return }
+							got := src_slice[(at.y * w + at.x) * 4:][:2]
+							want := f.pixels[((y + part.y) * f.width + x + part.x) * 4:][:2]
+							testing.expectf(t, got[0] == want[0] && got[1] == want[1], "{} {}: {} of {}", turn, invert, [2]i32{x, y}, size)
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+@(test)
+modifiers_keep_the_first_lists_order :: proc(t: ^testing.T) {
+	common := gpu_frame.modifiers_common({0x0300000000606015, 0x0300000000606014, 0}, {0, 0x0300000000606014, 7})
+	testing.expect_value(t, len(common), 2)
+	if len(common) == 2 {
+		testing.expect_value(t, common[0], u64(0x0300000000606014))
+		testing.expect_value(t, common[1], u64(0))
+	}
+	testing.expect_value(t, len(gpu_frame.modifiers_common({1, 2}, {3})), 0)
+}
+
+// A system without it says so, and what takes a nil does nothing.
+@(test)
+no_card_is_an_answer :: proc(t: ^testing.T) {
+	d, ok := gpu_frame.device_open(0, .No_Vulkan)
+	testing.expect(t, !ok && d == nil)
+	gpu_frame.device_release(nil)
+	gpu_frame.pool_free(nil)
+	gpu_frame.target_free(nil)
+	gpu_frame.refuse(nil)
+	gpu_frame.unfinished(nil)
+	gpu_frame.finished(nil)
+	testing.expect(t, !gpu_frame.refused(nil))
+	testing.expect(t, !gpu_frame.again_take(nil))
+}
+
+// R1: transient unfinished frames ask the frame again without leaving the card; a finished frame resets the run;
+// UNFINISHED_MAX consecutive unfinished frames leave the card; refuse leaves it at once.
+@(test)
+unfinished_retries_before_refusing :: proc(t: ^testing.T) {
+	pool: gpu_frame.Pool
+	img := &pool.images[0]
+	img.pool = &pool
+
+	for _ in 0 ..< gpu_frame.UNFINISHED_MAX - 1 {
+		gpu_frame.unfinished(img)
+		testing.expect(t, !gpu_frame.refused(&pool), "transient unfinished must not leave the card")
+		testing.expect(t, gpu_frame.again_take(&pool), "transient unfinished asks the frame again")
+		testing.expect(t, !gpu_frame.again_take(&pool), "again_take clears after one read")
+	}
+
+	// A finished frame resets the consecutive counter.
+	gpu_frame.finished(img)
+	for _ in 0 ..< gpu_frame.UNFINISHED_MAX - 1 {
+		gpu_frame.unfinished(img)
+		testing.expect(t, !gpu_frame.refused(&pool), "counter was reset by finished")
+		testing.expect(t, gpu_frame.again_take(&pool), "asks again after reset")
+	}
+
+	// The UNFINISHED_MAX-th consecutive unfinished leaves the card.
+	gpu_frame.unfinished(img)
+	testing.expect(t, gpu_frame.refused(&pool), "consecutive unfinished frames leave the card")
+	testing.expect(t, !gpu_frame.again_take(&pool), "leaving the card does not ask again")
+
+	// Direct refusal leaves the card at once.
+	pool2: gpu_frame.Pool
+	img2 := &pool2.images[0]
+	img2.pool = &pool2
+	gpu_frame.refuse(img2)
+	testing.expect(t, gpu_frame.refused(&pool2))
+}

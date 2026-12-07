@@ -11,6 +11,7 @@
 time :: #import "std:temporal"
 #import "std:collections"
 #import "std:memory"
+#import "../gpu_frame"
 
 // An encoder of the system.
 Backend :: enum u8 {
@@ -38,12 +39,14 @@ Pixel_Format :: enum u8 {
 	RGBA,   // bytes R, G, B, A
 }
 
-// One picture: rows top to bottom, `stride` bytes apart; the alpha channel is ignored.
+// One picture: rows top to bottom, `stride` bytes apart; the alpha channel is ignored. Or a picture on the graphics card
+// (`gpu`, a capture stream's Stream_Frame.gpu): the fields before it are then not read.
 Frame :: struct {
 	pixels:        []u8,
 	width, height: int,
 	stride:        int,
 	format:        Pixel_Format,
+	gpu:           gpu_frame.View,
 }
 
 // One access unit (all the NAL units of one picture) in Annex B: start codes, then each NAL unit. The first packet is a
@@ -130,8 +133,27 @@ open :: proc(width, height: int, fps: int, o: Encoder_Options = Encoder_Options{
 
 // Encodes one frame. The packets that came out (zero or more: an encoder with a delay gives them later) are valid until
 // the next call on `e`. Blocks.
+//
+// A picture on the graphics card (Frame.gpu) has any size: it is cut to the encoder's, black where it ends. If this encoder
+// cannot read it, it gives no packet and no error, and tells the picture's stream, whose next frame is pixels; if the
+// picture is not finished, its stream gives it again. The program sees nothing of either.
 encode :: proc(e: ^Encoder, frame: Frame, timestamp: time.Duration) -> ([]Packet, Error) {
 	packets_begin(e)
+	if frame.gpu.image != nil {
+		// (counted only when it was read: the keyframe due stays due)
+		status := gpu_frame.Status.Failed
+		if !gpu_frame.refused(frame.gpu.image.pool) { status = system_encode_gpu(e, frame.gpu, timestamp, e.frames % e.keyframe_frames == 0) }
+		switch status {
+		case .Done:
+			gpu_frame.finished(frame.gpu.image)
+			e.frames += 1
+			return packets_end(e), .None
+		case .Unfinished: gpu_frame.unfinished(frame.gpu.image)
+		case .Failed:     gpu_frame.refuse(frame.gpu.image)
+		}
+		packets_begin(e)
+		return nil, .None
+	}
 	if !frame_fits(frame, e.width, e.height) { return nil, .Bad_Frame }
 	keyframe := e.frames % e.keyframe_frames == 0
 	e.frames += 1

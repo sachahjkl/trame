@@ -19,6 +19,7 @@
 time :: #import "std:temporal"
 #import "std:collections"
 #import "std:memory"
+#import "../gpu_frame"
 
 // A whole output.
 Stream_Output :: struct { id: u64 }
@@ -35,12 +36,20 @@ STREAM_MAX_FPS :: 240
 Stream_Options :: struct {
 	fps:    int,    // the most frames a second (0: STREAM_DEFAULT_FPS); fewer come when the screen changes less
 	cursor: bool,   // the pointer drawn in the frames, where the backend can (Stream.cursor says whether it is)
+	// The frames go to an encoder (trame:h264) and are not looked at: what costs a copy for a program that reads pixels is
+	// left out. A frame is then a picture on the graphics card where the system can (Stream_Frame.gpu), else pixels in
+	// the system's own buffer: rows `stride` bytes apart, the alpha byte meaningless.
+	encode: bool,
+	// a test's: what fails on the way to the card; ext_image_copy_capture taken to offer no dmabuf (ShojiWM's case)
+	gpu_fault:  gpu_frame.Fault,
+	gpu_no_ext: bool,
 }
 
-// A frame of a stream. Its pixels are the stream's: valid until stream_next is called twice more (two buffers turn, so
-// the frame before the last one is still readable), and never freed by the caller.
+// A frame of a stream. Its pixels, or its picture on the card, are the stream's: valid until stream_next is called twice
+// more (the frame before the last one is still readable), and never freed by the caller.
 Stream_Frame :: struct {
 	using frame: Frame,
+	gpu:         gpu_frame.View,   // `encode` streams: the picture on the card when its image is not nil (`pixels` is then nil)
 	timestamp:   i64,   // nanoseconds since the stream's first frame (0 for it), strictly increasing
 	index:       int,   // 0 for the first frame, then 1, 2...
 }
@@ -138,6 +147,36 @@ stream_frame_finish :: proc(st: ^Stream, f: Frame, at_ns: i64) -> (out: Stream_F
 	}
 	frame.allocator = {}   // (the stream's: stream_close frees it)
 	out = Stream_Frame{frame = frame, timestamp = stream_pacer_stamp(&st.pacer, at_ns), index = st.frames}
+	st.frames += 1
+	return out, true
+}
+
+// The same for a frame read where the system wrote it (an `encode` stream): the region is a part of it, not a copy.
+@(private)
+stream_frame_in_place :: proc(st: ^Stream, f: Frame, at_ns: i64) -> (out: Stream_Frame, ok: bool) {
+	frame := f
+	if st.cropping {
+		x, y, w, h := crop_bounds(f, st.region) or_return
+		frame.width, frame.height, frame.origin = w, h, {st.region.x, st.region.y}
+		frame.pixels = f.pixels[int(y) * int(f.stride) + int(x) * 4:]
+	}
+	frame.allocator = {}
+	out = Stream_Frame{frame = frame, timestamp = stream_pacer_stamp(&st.pacer, at_ns), index = st.frames}
+	st.frames += 1
+	return out, true
+}
+
+// The same for a picture on the card: `f` has no pixels, `view` is the whole image.
+@(private)
+stream_frame_gpu :: proc(st: ^Stream, f: Frame, view: gpu_frame.View, at_ns: i64) -> (out: Stream_Frame, ok: bool) {
+	frame, part := f, view
+	part.x, part.y, part.width, part.height = 0, 0, f.width, f.height
+	if st.cropping {
+		part.x, part.y, part.width, part.height = crop_bounds(f, st.region) or_return
+		frame.width, frame.height, frame.origin = part.width, part.height, {st.region.x, st.region.y}
+	}
+	frame.stride = frame.width * 4
+	out = Stream_Frame{frame = frame, gpu = part, timestamp = stream_pacer_stamp(&st.pacer, at_ns), index = st.frames}
 	st.frames += 1
 	return out, true
 }

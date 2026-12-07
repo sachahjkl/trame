@@ -98,6 +98,16 @@ for recording {
 capture.stream_close(st)
 ```
 
+A recorder to H.264 asks for `encode` and gives each frame as it came:
+
+```formula
+st, err := capture.stream_open(s, source, {fps = 30, cursor = true, encode = true})
+...
+packets, encode_err := h264.encode(e, {
+	pixels = f.pixels, width = int(f.width), height = int(f.height), stride = int(f.stride), gpu = f.gpu,
+}, time.Duration(f.timestamp))
+```
+
 - **Sources.** `Stream_Output{id}` is a whole output. `Stream_Window{id}` is one window. `Stream_Region{rect}` is a
   rectangle of the desktop, logical: the frames of the output that holds most of it, cut to it (a region across two
   outputs gives the part on one of them).
@@ -106,9 +116,16 @@ capture.stream_close(st)
   again. An error ends the stream.
 - **Timestamps.** `timestamp` is in nanoseconds since the first frame, which is 0. It always increases. It is the time
   the compositor presented the frame where the backend says it, else the time the frame came.
-- **Pixels.** A frame is BGRA, opaque, rows packed (`stride = width * 4`). Its pixels belong to the stream: do not free
-  them. They stay valid until `stream_next` is called twice more: two buffers are used in turn, so the frame before the
-  last one can still be read while the next one is made.
+- **For an encoder.** `o.encode` says the frames go to `trame:h264` and nobody looks at them: what costs a copy is left out.
+  On Linux with an NVIDIA card, a frame of an output or of a region is then a picture on the card (`f.gpu.image` is not
+  nil, `f.pixels` is nil): pass `f.gpu` to `h264.encode`. Else its pixels are read in the compositor's own buffer: rows
+  `f.stride` bytes apart, the alpha byte meaningless. A stream can go from the first to the second at any frame, by
+  itself, when the card or the encoder fails; the program sees nothing but `f.gpu`. The card opened is the compositor's own,
+  and only it (`zwp_linux_dmabuf_v1` 4 or ext's session names it). It stays open for the process from the first recording
+  on; a recording's pictures are freed with it.
+- **Pixels.** A frame is BGRA, opaque, rows packed (`stride = width * 4`), unless the stream is for an encoder. Its pixels
+  belong to the stream: do not free them. They stay valid until `stream_next` is called twice more: the frame before the
+  last one can still be read while the next one is made. A picture on the card has the same life.
 - **Size.** The frames of an output or a region keep one size while the output's mode does not change. A window's
   frames keep the size it had at the start on Windows and on X11 (cut or padded with black); on Wayland they follow the
   window's size.

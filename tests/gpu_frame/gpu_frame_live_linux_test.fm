@@ -1,0 +1,939 @@
+#+build linux
+#module gpu_frame_test
+
+#import "base:intrinsics"
+crypto :: #import "std:crypto"
+#import "std:collections"
+fmt :: #import "std:format"
+#import "std:log"
+mem :: #import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:strings"
+thread :: #import "std:threads"
+time :: #import "std:temporal"
+#import "std:sys/linux"
+#import "std:sys/posix"
+#import "std:testing"
+capture :: #import "trame:capture"
+gpu_frame :: #import "trame:gpu_frame"
+h264 :: #import "trame:h264"
+tk_process :: #import "trame:process"
+toolbox :: #import "trame:toolbox"
+
+// Maximum cgroup memory bound accepted for GPU_FRAME_LIVE=1 (refuses unbounded runs).
+@(private = "file") LIVE_MEMORY_MAX :: u64(8) * 1024 * 1024 * 1024
+// Per-sway systemd user scope limit: bounds headless sway even if the driver leaks.
+@(private = "file") SWAY_MEMORY_MAX :: "2G"
+
+// Whether a cgroup memory limit satisfies the live suite's safety guard.
+@(private)
+live_memory_bound_ok :: proc(bytes: u64, bounded: bool) -> bool {
+	return bounded && bytes > 0 && bytes <= LIVE_MEMORY_MAX
+}
+
+@(private)
+live :: proc(t: ^testing.T, loc := #caller_location) -> bool {
+	v, _ := os.lookup_env("GPU_FRAME_LIVE", context.temp_allocator)
+	if v != "1" { log.info("skipped: GPU_FRAME_LIVE is not 1"); return false }
+	limit, bounded := toolbox.cgroup_memory_limit()
+	if !live_memory_bound_ok(limit, bounded) {
+		testing.expectf(t, false, "GPU_FRAME_LIVE=1 refused: no cgroup memory bound <= {} MiB (run inside systemd-run --user --scope -q -p MemoryMax=6G -p MemorySwapMax=0)", LIVE_MEMORY_MAX / (1024 * 1024), loc = loc)
+		return false
+	}
+	return true
+}
+
+// The machine's card. Asked for (GPU_FRAME_LIVE), it must be there.
+@(private)
+card :: proc(t: ^testing.T, fault: gpu_frame.Fault = .None, loc := #caller_location) -> (d: ^gpu_frame.Device, ok: bool) {
+	d, ok = gpu_frame.device_open(0, fault)
+	testing.expect(t, ok, "no NVIDIA card opens", loc)
+	return
+}
+
+@(private)
+noise :: proc(w, h: int, allocator: Allocator = context.allocator) -> []u8 {
+	p, _ := mem.make_slice(u8, w * h * 4, allocator)
+	crypto.rand_bytes(p)
+	return p
+}
+
+// The target's bytes against to_nv12's of the same frame.
+@(private)
+expect_nv12 :: proc(t: ^testing.T, target: ^gpu_frame.Target, frame: h264.Frame, what: string) {
+	got, _ := mem.make_slice(u8, target.pitch * target.rows * 3 / 2, context.allocator)
+	defer mem.free(got, context.allocator)
+	testing.expect(t, gpu_frame.target_read(target, got))
+	w, h := h264.even_size(frame.width, frame.height)
+	luma, _ := mem.make_slice(u8, w * h, context.allocator)
+	chroma, _ := mem.make_slice(u8, w * h / 2, context.allocator)
+	defer { mem.free(luma, context.allocator); mem.free(chroma, context.allocator) }
+	h264.to_nv12(frame, luma, w, chroma, w)
+	same := true
+	for y in 0 ..< h { if !slice.equal(got[y * target.pitch:][:w], luma[y * w:][:w]) { same = false } }
+	for y in 0 ..< h / 2 { if !slice.equal(got[(h + y) * target.pitch:][:w], chroma[y * w:][:w]) { same = false } }
+	testing.expectf(t, same, "{}: the card's NV12 is not to_nv12's", what)
+}
+
+// The conversion is to_nv12's, byte for byte: every small size, some large ones, parts of a picture, the turns.
+@(test)
+conversion_is_to_nv12 :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	d, ok := card(t)
+	if !ok { return }
+	defer gpu_frame.device_release(d)
+	sizes := collections.array_make([2]int, 0, context.allocator)
+	defer collections.destroy(&sizes)
+	for w in 1 ..= 19 { for h in 1 ..= 5 { collections.append(&sizes, [2]int{w, h}) } }
+	collections.append_slice(&sizes, [][2]int{{33, 17}, {255, 257}, {641, 481}, {1366, 768}, {2560, 1440}, {3839, 2161}})
+	for size in collections.to_slice(&sizes) {
+		w, h := size.x, size.y
+		pixels := noise(w, h)
+		defer mem.free(pixels, context.allocator)
+		pool, pool_ok := gpu_frame.pool_make(d, i32(w), i32(h), gpu_frame.FOURCC_XRGB8888, d.modifiers)
+		testing.expectf(t, pool_ok, "no pool of {}", size)
+		if !pool_ok { continue }
+		defer gpu_frame.pool_free(pool)
+		image := &pool.images[0]
+		testing.expect(t, gpu_frame.image_prepare(image) && gpu_frame.image_write(image, pixels, w * 4))
+		target, target_ok := gpu_frame.target_make(d, w, h)
+		testing.expect(t, target_ok)
+		if !target_ok { continue }
+		defer gpu_frame.target_free(target)
+		testing.expect_value(t, gpu_frame.target_convert(target, {image = image, width = i32(w), height = i32(h)}), gpu_frame.Status.Done)
+		expect_nv12(t, target, {pixels = pixels, width = w, height = h, stride = w * 4}, fmt.temp("{}", size))
+		// a part of it, at odd places; each turn
+		if w < 33 { continue }
+		for turn in capture.Turn {
+			f := capture.frame_from_buffer(pixels, i32(w), i32(h), i32(w) * 4, .BGRA, turn, turn == .Rot90, true, context.allocator)
+			defer capture.frame_destroy(&f)
+			x, y, pw, ph := 5, 3, int(f.width) - 12, int(f.height) - 8
+			part, part_ok := gpu_frame.target_make(d, pw, ph)
+			testing.expect(t, part_ok)
+			if !part_ok { continue }
+			defer gpu_frame.target_free(part)
+			v := gpu_frame.View{image = image, x = i32(x), y = i32(y), width = i32(pw), height = i32(ph), turn = u8(turn), y_invert = turn == .Rot90}
+			testing.expect_value(t, gpu_frame.target_convert(part, v), gpu_frame.Status.Done)
+			expect_nv12(t, part, {pixels = f.pixels[(y * int(f.width) + x) * 4:], width = pw, height = ph, stride = int(f.stride)}, fmt.temp("{} {}", size, turn))
+		}
+		mem.free_all(context.temp_allocator)
+	}
+}
+
+// A view of another size than the encoder's: cut, black where it ends.
+@(test)
+another_size_is_cut_or_black :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	d, ok := card(t)
+	if !ok { return }
+	defer gpu_frame.device_release(d)
+	W, H :: 40, 30
+	pixels := noise(W, H)
+	defer mem.free(pixels, context.allocator)
+	pool, pool_ok := gpu_frame.pool_make(d, W, H, gpu_frame.FOURCC_XRGB8888, d.modifiers)
+	testing.expect(t, pool_ok)
+	if !pool_ok { return }
+	defer gpu_frame.pool_free(pool)
+	testing.expect(t, gpu_frame.image_write(&pool.images[0], pixels, W * 4))
+	for size in ([?][2]int{{20, 12}, {61, 44}, {20, 44}}) {
+		want, _ := mem.make_slice(u8, size.x * size.y * 4, context.allocator)
+		defer mem.free(want, context.allocator)
+		for y in 0 ..< min(size.y, H) {
+			intrinsics.mem_copy(&want[y * size.x * 4], &pixels[y * W * 4], min(size.x, W) * 4)
+		}
+		target, _ := gpu_frame.target_make(d, size.x, size.y)
+		defer gpu_frame.target_free(target)
+		testing.expect_value(t, gpu_frame.target_convert(target, {image = &pool.images[0], width = W, height = H}), gpu_frame.Status.Done)
+		expect_nv12(t, target, {pixels = want, width = size.x, height = size.y, stride = size.x * 4}, fmt.temp("{}", size))
+	}
+}
+
+// What the colour check sees, and what it does not: a guard for a compositor that copies its screen and says so too early,
+// with a driver that leaves no fence. It is no synchronisation.
+@(test)
+unfinished_is_seen :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	d, ok := card(t)
+	if !ok { return }
+	defer gpu_frame.device_release(d)
+	for size in ([?][2]int{{640, 360}, {1366, 768}, {641, 361}, {3, 3}}) {
+		w, h := size.x, size.y
+		pool, pool_ok := gpu_frame.pool_make(d, i32(w), i32(h), gpu_frame.FOURCC_XRGB8888, d.modifiers)
+		target, target_ok := gpu_frame.target_make(d, w, h)
+		testing.expect(t, pool_ok && target_ok)
+		defer gpu_frame.pool_free(pool)
+		defer gpu_frame.target_free(target)
+		if !pool_ok || !target_ok { continue }
+		image := &pool.images[0]
+		v := gpu_frame.View{image = image, width = i32(w), height = i32(h)}
+		testing.expect(t, gpu_frame.image_prepare(image))
+		testing.expect_value(t, gpu_frame.target_convert(target, v), gpu_frame.Status.Unfinished)
+		poison := [4]u8{image.poison[2], image.poison[1], image.poison[0], image.poison[3]}
+		// a part of it still as it was filled: x, y, width, height
+		holes := [?][4]int{{0, 0, w, 1}, {0, h - 1, w, 1}, {w / 4 / 2 * 4, h / 2, 4, 1}, {w - 1, 0, 1, 1}, {w - 1, 0, 1, h}, {w &~ 3, h - 1, w & 3, 1}, {0, 0, w, h / 2}}
+		for hole in holes {
+			// (a width that is a multiple of 4 has no short column: its last four are one group)
+			if hole.z <= 0 || hole.w <= 0 || (w & 3 == 0 && hole.z == 1) || (hole.z == 1 && w & 3 != 1) { continue }
+			pixels := noise(w, h)
+			defer mem.free(pixels, context.allocator)
+			for i in 0 ..< w * h { pixels[i * 4 + 3] = 255 }
+			for y in hole.y ..< hole.y + hole.w {
+				for x in hole.x ..< min(hole.x + hole.z, w) {
+					p := poison
+					intrinsics.mem_copy(&pixels[(y * w + x) * 4], &p[0], 4)
+				}
+			}
+			testing.expect(t, gpu_frame.image_write(image, pixels, w * 4))
+			got := gpu_frame.target_convert(target, v)
+			testing.expectf(t, got == .Unfinished, "{}: the hole {} is not seen ({})", size, hole, got)
+		}
+		// drawn whole, the colour among it: the alpha a screen has tells it apart
+		pixels := noise(w, h)
+		defer mem.free(pixels, context.allocator)
+		for i in 0 ..< w * h { pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2], pixels[i * 4 + 3] = poison[0], poison[1], poison[2], 255 }
+		testing.expect(t, gpu_frame.image_write(image, pixels, w * 4))
+		testing.expect_value(t, gpu_frame.target_convert(target, v), gpu_frame.Status.Done)
+		// not seen: cleared by the compositor, and nothing drawn over it yet
+		for &p in pixels { p = 0 }
+		for i in 0 ..< w * h { pixels[i * 4 + 3] = 255 }
+		testing.expect(t, gpu_frame.image_write(image, pixels, w * 4))
+		testing.expect_value(t, gpu_frame.target_convert(target, v), gpu_frame.Status.Done)
+	}
+}
+
+// The card asked for is the one opened: no other vendor's, no layout that a second card shares.
+@(test)
+only_the_compositors_card :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	d, ok := card(t)
+	if !ok { return }
+	defer gpu_frame.device_release(d)
+	for m in d.modifiers { testing.expect(t, m != 0, "LINEAR is offered") }
+	// (/dev/null, 1:3; and a render node that is not there)
+	for dev in ([?]u64{1 << 8 | 3, 226 << 8 | 250}) {
+		other, opened := gpu_frame.device_open(dev)
+		testing.expectf(t, !opened, "the device {} opened", dev)
+		gpu_frame.device_release(other)
+	}
+	stat: linux.Stat
+	testing.expect(t, linux.stat("/dev/dri/renderD128", &stat) == .NONE)
+	same, opened := gpu_frame.device_open(u64(stat.rdev))
+	testing.expect(t, opened && gpu_frame.same_card(d, same), "the render node's own card does not open, or is another")
+	gpu_frame.device_release(same)
+}
+
+// A job that runs on past its time: what it uses is destroyed once it has ended, or never; nothing waits without a bound,
+// and the card works again when the job was only late.
+@(test)
+late_jobs :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	for fault in ([?]gpu_frame.Fault{.Late, .Stuck}) {
+		d, ok := card(t, fault)
+		if !ok { return }
+		pool, pool_ok := gpu_frame.pool_make(d, 8192, 8192, gpu_frame.FOURCC_XRGB8888, d.modifiers)
+		target, target_ok := gpu_frame.target_make(d, 8192, 8192)
+		testing.expect(t, pool_ok && target_ok)
+		if !pool_ok || !target_ok { return }
+		image := &pool.images[0]
+		testing.expect(t, gpu_frame.image_prepare(image))
+		v := gpu_frame.View{image = image, width = 8192, height = 8192}
+		for _ in 1 ..< gpu_frame.FAULT_AT { testing.expect_value(t, gpu_frame.target_convert(target, v), gpu_frame.Status.Unfinished) }
+		testing.expect_value(t, gpu_frame.target_convert(target, v), gpu_frame.Status.Failed)
+		testing.expect(t, gpu_frame.device_busy(d), "the job was not late: nothing is tested")
+		start := time.monotonic_now()
+		gpu_frame.target_free(target)
+		gpu_frame.pool_free(pool)
+		took := time.monotonic_since(start)
+		testing.expectf(t, took < 5 * time.Second, "{}: the end took {} ns", fault, i64(took))
+		testing.expectf(t, d.leaked == (fault == .Late ? 0 : 2), "{}: {} left to the driver", fault, d.leaked)
+		next, next_ok := card(t)
+		if !next_ok { return }
+		testing.expectf(t, gpu_frame.same_card(d, next), "{}: the next recording's card", fault)
+		again, again_ok := gpu_frame.pool_make(next, 64, 64, gpu_frame.FOURCC_XRGB8888, next.modifiers)
+		testing.expectf(t, again_ok && gpu_frame.image_prepare(&again.images[0]), "{}: the next recording's card does no job", fault)
+		gpu_frame.pool_free(again)
+		gpu_frame.device_release(next)
+		gpu_frame.device_release(d)
+	}
+}
+
+// A recording beside two others that keep the card busy: it does not wait for their turns (the card's lock is held for a
+// submission only).
+@(test)
+recordings_side_by_side :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	d, ok := card(t)
+	if !ok { return }
+	defer gpu_frame.device_release(d)
+	pool, _ := gpu_frame.pool_make(d, 640, 360, gpu_frame.FOURCC_XRGB8888, d.modifiers)
+	defer gpu_frame.pool_free(pool)
+	target, _ := gpu_frame.target_make(d, 640, 360)
+	defer gpu_frame.target_free(target)
+	if pool == nil || target == nil { testing.expect(t, false, "pool or target nil"); return }
+	l: Load
+	load_start(&l)
+	defer load_stop(&l)
+	for i in 0 ..< 60 {
+		start := time.monotonic_now()
+		image := &pool.images[i % gpu_frame.POOL_IMAGES]
+		testing.expect(t, gpu_frame.image_prepare(image))
+		testing.expect(t, gpu_frame.target_convert(target, {image = image, width = 640, height = 360}) != .Failed)
+		took := time.monotonic_since(start)
+		testing.expectf(t, took < time.Second, "frame {} took {} ns beside two recordings", i, i64(took))
+	}
+	testing.expect(t, intrinsics.atomic_load(&l.done) > 0)
+}
+
+// Recordings that end, each in a thread that ends with it, beside others: NVIDIA's vkDestroyDevice deadlocked here.
+@(test)
+ends_beside_threads :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	for _ in 0 ..< 6 {
+		threads: [4]^thread.Thread
+		for &th in threads {
+			th = thread.create_and_start(proc() {
+				d, ok := gpu_frame.device_open(0)
+				if !ok { return }
+				pool, _ := gpu_frame.pool_make(d, 640, 480, gpu_frame.FOURCC_XRGB8888, d.modifiers)
+				target, _ := gpu_frame.target_make(d, 640, 480)
+				if pool != nil && target != nil {
+					_ = gpu_frame.image_prepare(&pool.images[0])
+					for _ in 0 ..< 20 { _ = gpu_frame.target_convert(target, {image = &pool.images[0], width = 640, height = 480}) }
+				}
+				gpu_frame.target_free(target)
+				gpu_frame.pool_free(pool)
+				gpu_frame.device_release(d)
+			})
+		}
+		for th in threads { thread.join(th); thread.destroy(th) }
+	}
+}
+
+@(private)
+solid_frames :: proc(t: ^testing.T, e: ^h264.Encoder, pool: ^gpu_frame.Pool, count: int) -> (packets: int) {
+	w, h := int(pool.images[0].width), int(pool.images[0].height)
+	pixels := noise(w, h)
+	defer mem.free(pixels, context.allocator)
+	for i in 0 ..< count {
+		image := &pool.images[i % gpu_frame.POOL_IMAGES]
+		if !gpu_frame.image_prepare(image) || !gpu_frame.image_write(image, pixels, w * 4) { gpu_frame.refuse(image) }
+		out, err := h264.encode(e, {gpu = {image = image, width = i32(w), height = i32(h)}}, time.Duration(i) * time.Second / 30)
+		testing.expect_value(t, err, h264.Error.None)
+		for p in out {
+			if packets == 0 { testing.expect(t, p.keyframe, "the first packet is no keyframe") }
+			packets += 1
+		}
+	}
+	return
+}
+
+// Opened and closed again and again in one process, in each order, the encoder after its stream's pool and device.
+@(test)
+open_and_close_again :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	for i in 0 ..< 12 {
+		d, ok := card(t)
+		if !ok { return }
+		pool, _ := gpu_frame.pool_make(d, 320, 240, gpu_frame.FOURCC_XRGB8888, d.modifiers)
+		e, err := h264.open(320, 240, 30, {backend = .Hardware})
+		testing.expect_value(t, err, h264.Error.None)
+		if err != .None || pool == nil { return }
+		testing.expect_value(t, h264.backend_of(e), h264.Backend.Nvenc)
+		testing.expect_value(t, solid_frames(t, e, pool, 4), 4)
+		// a second recording of the same encoder, on another device
+		if i % 3 == 0 {
+			d2, d2_ok := card(t)
+			if !d2_ok { return }
+			pool2, pool2_ok := gpu_frame.pool_make(d2, 200, 300, gpu_frame.FOURCC_XRGB8888, d2.modifiers)
+			gpu_frame.device_release(d2)
+			testing.expect(t, pool2_ok)
+			if !pool2_ok { return }
+			image := &pool2.images[0]
+			pixels := noise(200, 300)
+			defer mem.free(pixels, context.allocator)
+			testing.expect(t, gpu_frame.image_write(image, pixels, 800))
+			out, _ := h264.encode(e, {gpu = {image = image, width = 200, height = 300}}, time.Second)
+			testing.expect_value(t, len(out), 1)
+			gpu_frame.pool_free(pool2)
+		}
+		if i % 2 == 0 {
+			gpu_frame.pool_free(pool)
+			gpu_frame.device_release(d)
+			h264.close(e)
+		} else {
+			h264.close(e)
+			gpu_frame.device_release(d)
+			gpu_frame.pool_free(pool)
+		}
+	}
+}
+
+// More openings than a driver loaded each time can bear (it was 20).
+@(test)
+many_openings :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	first: ^gpu_frame.Device
+	defer gpu_frame.device_release(first)
+	for i in 0 ..< 60 {
+		d, ok := gpu_frame.device_open(0)
+		testing.expectf(t, ok, "opening {}", i)
+		if !ok { return }
+		if i == 0 { first = d; gpu_frame.device_retain(d) }
+		testing.expect(t, gpu_frame.same_card(first, d), "another card: it was not kept")
+		gpu_frame.device_release(d)
+	}
+}
+
+// What the encoder's side refuses: no packet, no error, the pool told, and the pixels after it are encoded, the keyframe
+// still due given first.
+@(test)
+encoder_goes_on_after_a_fault :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	for fault in ([?]gpu_frame.Fault{.Import, .Device_Lost, .Unfinished}) {
+		d, ok := card(t, fault)
+		if !ok { return }
+		pool, _ := gpu_frame.pool_make(d, 320, 240, gpu_frame.FOURCC_XRGB8888, d.modifiers)
+		e, err := h264.open(320, 240, 30, {backend = .Hardware})
+		testing.expect_value(t, err, h264.Error.None)
+		given := solid_frames(t, e, pool, 6)
+		testing.expectf(t, given == (fault == .Import ? 0 : gpu_frame.FAULT_AT - 1), "{}: {} packets on the card", fault, given)
+		testing.expect(t, gpu_frame.refused(pool))
+		gpu_frame.pool_free(pool)
+		gpu_frame.device_release(d)
+		pixels := noise(320, 240)
+		defer mem.free(pixels, context.allocator)
+		for i in 0 ..< 3 {
+			out, e2 := h264.encode(e, {pixels = pixels, width = 320, height = 240, stride = 1280}, time.Second + time.Duration(i) * time.Second / 30)
+			testing.expect_value(t, e2, h264.Error.None)
+			testing.expect_value(t, len(out), 1)
+			if given == 0 && i == 0 && len(out) == 1 { testing.expect(t, out[0].keyframe, "the keyframe due was lost") }
+		}
+		testing.expectf(t, e.frames == given + 3, "{}: {} frames counted, {} encoded", fault, e.frames, given + 3)
+		h264.close(e)
+	}
+	// and an encoder that reads no picture of the card
+	if e, err := h264.open(320, 240, 30, {backend = .Software}); err == .None {
+		defer h264.close(e)
+		d, d_ok := card(t)
+		if !d_ok { return }
+		defer gpu_frame.device_release(d)
+		pool, pool_ok := gpu_frame.pool_make(d, 320, 240, gpu_frame.FOURCC_XRGB8888, d.modifiers)
+		testing.expect(t, pool_ok)
+		if !pool_ok { return }
+		defer gpu_frame.pool_free(pool)
+		testing.expect_value(t, solid_frames(t, e, pool, 2), 0)
+		testing.expect(t, gpu_frame.refused(pool))
+	}
+}
+
+////////////////////////////////
+// recordings of a headless sway
+
+@(private = "file") libc_env :: #foreign "system:c"
+#foreign libc_env {
+	setenv :: proc "c" (name, value: cstring, overwrite: i32) -> i32 ---
+	unsetenv :: proc "c" (name: cstring) -> i32 ---
+}
+
+// (a measure at another size: -define:GPU_FRAME_W=3840 -define:GPU_FRAME_H=2160)
+W :: #config(GPU_FRAME_W, 1280)
+H :: #config(GPU_FRAME_H, 720)
+
+@(private = "file")
+Saved_Env :: struct {
+	key:   string,
+	value: string,
+	found: bool,
+}
+
+@(private)
+Desk :: struct {
+	sway:        toolbox.Sway,
+	dir:         string,
+	numbers:     os.Process,
+	numbers_pid: int,   // real child pid of numbers (numbers.pid is the process-tree keeper)
+	saved_env:   [6]Saved_Env,
+	env_saved:   bool,
+}
+
+// Sway with no screen on the card's renderer, the numbers' window in it, and this process's environment its own. False:
+// no such sway here. Nothing is captured unless the session's one output is the headless one (record checks it).
+@(private)
+desk_open :: proc(t: ^testing.T, d: ^Desk, renderer: string, layers: string = "") -> bool {
+	d.dir = fmt.to_string("/tmp/gt_gpu_frame_{}", os.pid(), allocator = context.allocator)
+	// (the socket's path has 108 bytes at most: not under a build folder)
+	program := fmt.temp("{}/numbers", os.get_env("GPU_FRAME_BIN", context.temp_allocator))
+	if !os.exists(program) {
+		log.error("GPU_FRAME_BIN holds no built tests/gpu_frame/numbers")
+		testing.expect(t, false, "GPU_FRAME_BIN holds no built tests/gpu_frame/numbers")
+		return false
+	}
+	// Each sway runs in its own process tree (dies even on SIGKILL) and 2 GiB systemd user scope.
+	if why := toolbox.sway_start(&d.sway, d.dir, {output = fmt.temp("{}x{}@60Hz", W, H), renderer = renderer, config = "default_border none\n", memory_max = SWAY_MEMORY_MAX}); why != "" {
+		testing.expectf(t, false, "sway with {}: {}", renderer, why)
+		desk_close(d)
+		return false
+	}
+	pairs := [6][2]string{
+		{"XDG_RUNTIME_DIR", d.sway.runtime},
+		{"WAYLAND_DISPLAY", d.sway.display},
+		{"SWAYSOCK", d.sway.ipc},
+		{"HYPRLAND_INSTANCE_SIGNATURE", ""},
+		{"DISPLAY", ""},
+		{"DBUS_SESSION_BUS_ADDRESS", "unix:path=/nonexistent"},
+	}
+	// Save original environment so desk_close restores XDG_RUNTIME_DIR and DBUS_SESSION_BUS_ADDRESS for the next sway's systemd-run.
+	for pair, i in pairs {
+		old, found := os.lookup_env(pair[0], context.allocator)
+		d.saved_env[i] = {key = pair[0], value = old, found = found}
+		_ = os.set_env(pair[0], pair[1])
+		k := (strings.clone_to_cstring(pair[0], context.temp_allocator) or_else nil)
+		v := (strings.clone_to_cstring(pair[1], context.temp_allocator) or_else nil)
+		_ = setenv(k, v, 1)
+	}
+	d.env_saved = true
+	command := [2]string{program, layers}
+	p, why := toolbox.sway_program(&d.sway, layers == "" ? command[:1] : command[:])
+	if why != "" { testing.expect(t, false, why); desk_close(d); return false }
+	d.numbers = p
+	d.numbers_pid = toolbox.sway_program_pid(&d.sway, p)
+	return true
+}
+
+@(private)
+desk_close :: proc(d: ^Desk) {
+	toolbox.sway_stop(&d.sway)
+	if d.env_saved {
+		for s in d.saved_env {
+			key_c := (strings.clone_to_cstring(s.key, context.temp_allocator) or_else nil)
+			if s.found {
+				_ = os.set_env(s.key, s.value)
+				val_c := (strings.clone_to_cstring(s.value, context.temp_allocator) or_else nil)
+				_ = setenv(key_c, val_c, 1)
+				mem.free(s.value, context.allocator)
+			} else {
+				_ = os.unset_env(s.key)
+				_ = unsetenv(key_c)
+			}
+		}
+	}
+	_ = os.remove_all(d.dir)
+	mem.free(d.dir, context.allocator)
+	d^ = {}
+}
+
+@(private)
+Recorded :: struct {
+	frames, on_card, packets, again: int,   // (again: conversions made once more)
+	bytes:                           collections.Array(u8),
+	sizes:                           collections.Array([2]i32),
+	cpu_ms, seconds:                 f64,
+	ended:                           capture.Error,
+}
+
+@(private)
+Record_Options :: struct {
+	frames:    int,
+	stream:    capture.Stream_Options,
+	region:    bool,
+	resize_at: int,      // swaymsg changes the mode at this frame
+	sway:      ^toolbox.Sway,
+	limit:     time.Duration,   // (0: 40 s)
+}
+
+// What cliche does: a stream, an encoder of the first frame's size, each frame given to it as it came.
+@(private)
+record :: proc(t: ^testing.T, o: Record_Options) -> (r: Recorded, ok: bool) {
+	r.bytes = collections.array_make(u8, 0, context.allocator)
+	r.sizes = collections.array_make([2]i32, 0, context.allocator)
+	s, err := capture.open()
+	testing.expect_value(t, err, capture.Error.None)
+	if err != .None { return }
+	defer capture.close(s)
+	outs := capture.outputs(s)
+	if len(outs) != 1 || outs[0].name != "HEADLESS-1" { testing.expect(t, false, "not the headless session"); return }
+	source: capture.Stream_Source = capture.Stream_Output{outs[0].id}
+	if o.region { source = capture.Stream_Region{{0, 0, 2 * W / 2, 2 * H / 5 * 2 + 1}} }
+	options := o.stream
+	options.encode = true
+	st, stream_err := capture.stream_open(s, source, options)
+	testing.expect_value(t, stream_err, capture.Error.None)
+	if stream_err != .None { return }
+	defer capture.stream_close(st)
+	e: ^h264.Encoder
+	defer h264.close(e)
+	start := time.monotonic_now()
+	cpu, cpu_from := cpu_ms(), 0
+	last := i64(-1)
+	// the frame before, held over one more call as its life allows: its first row as it was
+	held: capture.Stream_Frame
+	row := collections.array_make(u8, 0, context.allocator)
+	defer collections.destroy(&row)
+	for r.frames < o.frames && time.monotonic_since(start) < (o.limit > 0 ? o.limit : 40 * time.Second) {
+		f, got, next_err := capture.stream_next(st, 100 * time.Millisecond)
+		if next_err != .None { r.ended = next_err; break }
+		if !got { continue }
+		row_s := collections.to_slice(&row)
+		if held.pixels != nil && !slice.equal(held.pixels[int(held.height / 2) * int(held.stride):][:len(row_s)], row_s) {
+			testing.expect(t, false, "a frame changed before two more calls")
+		}
+		held = f
+		collections.clear(&row)
+		if f.pixels != nil { collections.append_slice(&row, f.pixels[int(f.height / 2) * int(f.stride):][:int(f.width) * 4]) }
+		testing.expect(t, f.timestamp > last, "the timestamps go back")
+		last = f.timestamp
+		if r.frames == 10 { cpu, cpu_from = cpu_ms(), 10 }   // (the opening of the card and of the encoder is not a frame's)
+		if e == nil {
+			open_err: h264.Error
+			e, open_err = h264.open(int(f.width), int(f.height), options.fps > 0 ? options.fps : 30, {qp = 18})
+			testing.expect_value(t, open_err, h264.Error.None)
+			if open_err != .None { return }
+		}
+		if r.sizes.count == 0 || r.sizes.data[r.sizes.count - 1] != ([2]i32{f.width, f.height}) { collections.append(&r.sizes, [2]i32{f.width, f.height}) }
+		if f.gpu.image != nil { r.on_card += 1; r.again = gpu_frame.image_device(f.gpu.image).conversions - r.on_card + 1 }
+		frame := h264.Frame{pixels = f.pixels, width = int(f.width), height = int(f.height), stride = int(f.stride), gpu = f.gpu}
+		fit: []u8
+		if f.gpu.image == nil && (int(f.width) != e.width || int(f.height) != e.height) {
+			// (what cliche's copy_fit does with pixels of another size)
+			fit, _ = mem.make_slice(u8, e.width * e.height * 4, context.allocator)
+			for y in 0 ..< min(e.height, int(f.height)) {
+				intrinsics.mem_copy(&fit[y * e.width * 4], &f.pixels[y * int(f.stride)], min(e.width, int(f.width)) * 4)
+			}
+			frame = {pixels = fit, width = e.width, height = e.height, stride = e.width * 4}
+		}
+		out, encode_err := h264.encode(e, frame, time.Duration(f.timestamp))
+		if fit != nil { mem.free(fit, context.allocator) }
+		testing.expect_value(t, encode_err, h264.Error.None)
+		for p in out { collections.append_slice(&r.bytes, p.data); r.packets += 1 }
+		r.frames += 1
+		if o.resize_at > 0 && r.frames == o.resize_at {
+			_ = tk_process.run({"swaymsg", "output", "HEADLESS-1", "mode", "1024x600@60Hz"}, {env = o.sway.env}, context.temp_allocator)
+		}
+		mem.free_all(context.temp_allocator)
+	}
+	r.cpu_ms = (cpu_ms() - cpu) / f64(max(r.frames - cpu_from, 1))
+	r.seconds = time.duration_seconds(time.monotonic_since(start))
+	return r, true
+}
+
+@(private)
+cpu_ms :: proc() -> f64 {
+	ts: posix.timespec
+	_ = posix.clock_gettime(.PROCESS_CPUTIME_ID, &ts)
+	return f64(ts.tv_sec) * 1e3 + f64(ts.tv_nsec) / 1e6
+}
+
+@(private)
+recorded_free :: proc(r: ^Recorded) { collections.destroy(&r.bytes); collections.destroy(&r.sizes) }
+
+// The stream decoded (ffmpeg): each picture shows one number in all its bands, and the numbers only grow.
+@(private)
+expect_numbers :: proc(t: ^testing.T, dir: string, r: ^Recorded, w, h: int, bands_seen: int, what: string) -> (first, last: int) {
+	path, raw := fmt.temp("{}/r.h264", dir), fmt.temp("{}/r.gray", dir)
+	defer { _ = os.remove(path); _ = os.remove(raw) }
+	_ = os.write_entire_file(path, collections.to_slice(&r.bytes))
+	run := tk_process.run({"ffmpeg", "-v", "error", "-y", "-i", path, "-vsync", "passthrough", "-pix_fmt", "gray", "-f", "rawvideo", raw}, {}, context.temp_allocator)
+	testing.expectf(t, run.ok, "{}: ffmpeg does not decode it", what)
+	data, read_err := os.read_entire_file(raw, context.allocator)
+	defer mem.free(data, context.allocator)
+	testing.expect(t, read_err == .None)
+	count := len(data) / (w * h)
+	testing.expectf(t, count == r.packets, "{}: {} pictures of {} packets", what, count, r.packets)
+	previous := 0
+	for i in 0 ..< count {
+		picture := data[i * w * h:][:w * h]
+		number := -1
+		blank := true
+		for band in 0 ..< bands_seen {
+			y := (2 * band + 1) * H / 10
+			n := 0
+			for bit in 0 ..< 16 {
+				luma := picture[y * w + (2 * bit + 1) * W / 32]
+				on := luma > 128
+				if on { blank = false }
+				if on != (band & 1 != 0) { n |= 1 << uint(bit) }
+			}
+			if number < 0 { number = n }
+			testing.expectf(t, n == number || blank, "{}: picture {} shows {} and {}", what, i, number, n)
+		}
+		if blank || number == 0 || number == 0xffff { continue }   // (before the window was there)
+		testing.expectf(t, number > previous || (number == previous && i > 0), "{}: picture {} shows {} after {}", what, i, number, previous)
+		if first == 0 { first = number }
+		previous = number
+	}
+	return first, previous
+}
+
+// Work for the card while a test records: conversions of a large picture, in turn, until told to stop.
+@(private)
+Load :: struct { stop: bool, done: int, workers: [2]Load_Worker }
+@(private)
+Load_Worker :: struct { load: ^Load, thread: ^thread.Thread, device: ^gpu_frame.Device, pool: ^gpu_frame.Pool, target: ^gpu_frame.Target }
+
+@(private)
+load_start :: proc(l: ^Load) {
+	for &w in l.workers {
+		w.load = l
+		w.device, _ = gpu_frame.device_open(0)
+		if w.device == nil { continue }
+		w.pool, _ = gpu_frame.pool_make(w.device, 4096, 4096, gpu_frame.FOURCC_XRGB8888, w.device.modifiers)
+		w.target, _ = gpu_frame.target_make(w.device, 4096, 4096)
+		if w.pool == nil || w.target == nil { continue }
+		_ = gpu_frame.image_prepare(&w.pool.images[0])
+		w.thread = thread.create_and_start_with_poly_data(&w, proc(w: ^Load_Worker) {
+			for !intrinsics.atomic_load(&w.load.stop) {
+				_ = gpu_frame.target_convert(w.target, {image = &w.pool.images[0], width = 4096, height = 4096})
+				_ = intrinsics.atomic_add(&w.load.done, 1)
+			}
+		})
+	}
+}
+
+// (the threads end before any device closes: see the intent, NVIDIA's vkDestroyDevice)
+@(private)
+load_stop :: proc(l: ^Load) {
+	intrinsics.atomic_store(&l.stop, true)
+	for &w in l.workers {
+		if w.thread != nil { thread.join(w.thread); thread.destroy(w.thread) }
+	}
+	for &w in l.workers {
+		gpu_frame.target_free(w.target)
+		gpu_frame.pool_free(w.pool)
+		gpu_frame.device_release(w.device)
+	}
+}
+
+// Recordings of a compositor on the card, under load: every picture one whole number, in order, whichever path it took.
+@(test)
+recordings_of_sway :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	renderers := [?]string{"vulkan", "gles2"}
+	for renderer in renderers {
+		d: Desk
+		if !desk_open(t, &d, renderer) { continue }
+		defer desk_close(&d)
+		for no_ext in ([?]bool{false, true}) {
+			for loaded in ([?]bool{false, true}) {
+				l: Load
+				if loaded { load_start(&l) }
+				r, ok := record(t, {frames = 90, stream = {fps = 60, gpu_no_ext = no_ext}})
+				if loaded { load_stop(&l) }
+				defer recorded_free(&r)
+				if !ok { continue }
+				what := fmt.temp("{}, {}{}", renderer, no_ext ? "screencopy" : "ext", loaded ? fmt.temp(", loaded ({} jobs)", l.done) : "")
+				first, last := expect_numbers(t, d.dir, &r, W, H, 5, what)
+				log.infof("{}: {} frames, {} on the card, {} packets, numbers {}..{}, {:.2f} ms cpu a frame", what, r.frames, r.on_card, r.packets, first, last, r.cpu_ms)
+				testing.expectf(t, r.frames == 90 && r.packets >= 88, "{}: {}", what, r.ended)
+				// (a compositor of ours that is not finished at "ready" is seen, and the card left: else every frame is on it)
+				testing.expectf(t, r.on_card == 90, "{}: {} on the card", what, r.on_card)
+			}
+		}
+		// a region, two recordings in a row
+		for _ in 0 ..< 2 {
+			r, ok := record(t, {frames = 30, stream = {fps = 60}, region = true})
+			defer recorded_free(&r)
+			if !ok { continue }
+			_, _ = expect_numbers(t, d.dir, &r, W, 578, 4, "region")
+			testing.expect_value(t, r.frames, 30)
+		}
+	}
+}
+
+// Each failure on the way to the card, and after it: the recording goes on in shared memory, nothing torn, nothing lost
+// but the frame that failed.
+@(test)
+recordings_go_on_after_faults :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	for renderer in ([?]string{"vulkan", "pixman"}) {
+		d: Desk
+		if !desk_open(t, &d, renderer) { continue }
+		defer desk_close(&d)
+		for fault in gpu_frame.Fault {
+			r, ok := record(t, {frames = 30, stream = {fps = 60, gpu_fault = fault}})
+			defer recorded_free(&r)
+			if !ok { continue }
+			what := fmt.temp("{}, {}", renderer, fault)
+			first, last := expect_numbers(t, d.dir, &r, W, H, 5, what)
+			log.infof("{}: {} frames, {} on the card, {} packets, numbers {}..{}, {:.2f} ms cpu a frame", what, r.frames, r.on_card, r.packets, first, last, r.cpu_ms)
+			testing.expectf(t, r.frames == 30 && r.packets >= (fault == .Unfinished ? 26 : 28), "{}: {} frames, {} packets, {}", what, r.frames, r.packets, r.ended)
+			if renderer == "pixman" { testing.expect_value(t, r.on_card, 0) }
+			#partial switch fault {
+			case .None: if renderer == "vulkan" { testing.expectf(t, r.on_card == 30, "{}: {} on the card", what, r.on_card) }
+			case .No_Vulkan, .No_Modifier, .Pool, .Buffer_Refused, .Buffer_Late: testing.expect_value(t, r.on_card, 0)
+			case .Import, .Device_Lost, .Late, .Stuck: testing.expectf(t, r.on_card <= gpu_frame.FAULT_AT, "{}: {} on the card", what, r.on_card)
+			case .Unfinished: testing.expectf(t, r.on_card <= gpu_frame.FAULT_AT + gpu_frame.UNFINISHED_MAX, "{}: {} on the card", what, r.on_card)
+			case .Unfinished_Once: if renderer == "vulkan" { testing.expectf(t, r.on_card == 30 && r.packets == 29, "{}: {} on the card, {} packets", what, r.on_card, r.packets) }
+			}
+		}
+	}
+}
+
+// One frame taken for unfinished, of a screen that then stays still: it is asked again and is in the file, on the card.
+@(test)
+unfinished_once_of_a_still_screen :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	for renderer in ([?]string{"vulkan", "gles2"}) {
+		for no_ext in ([?]bool{false, true}) {
+			d: Desk
+			if !desk_open(t, &d, renderer) { return }
+			defer desk_close(&d)
+			// (the window stands before it is stopped: a recording that shows a number says so)
+			before, shown := record(t, {frames = 20, stream = {fps = 60}})
+			recorded_free(&before)
+			_ = linux.kill(linux.Pid(d.numbers_pid), .SIGSTOP)
+			r, ok := record(t, {frames = 3, limit = 3 * time.Second, stream = {fps = 60, gpu_fault = .Unfinished_Once, gpu_no_ext = no_ext}})
+			_ = linux.kill(linux.Pid(d.numbers_pid), .SIGCONT)
+			defer recorded_free(&r)
+			if !ok || !shown { testing.expect(t, false, "record failed"); continue }
+			first, _ := expect_numbers(t, d.dir, &r, W, H, 5, renderer)
+			log.infof("still, {}, {}: {} frames, {} on the card, {} packets, number {}", renderer, no_ext, r.frames, r.on_card, r.packets, first)
+			testing.expectf(t, r.packets >= 1 && first > 0 && r.on_card == r.frames, "{} {}: {} packets, number {}", renderer, no_ext, r.packets, first)
+		}
+	}
+}
+
+// A still screen whose only frame the card refuses: it comes again in shared memory, at once.
+@(test)
+refusal_of_a_still_screen :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	for renderer in ([?]string{"vulkan", "gles2"}) {
+		for no_ext in ([?]bool{false, true}) {
+			d: Desk
+			if !desk_open(t, &d, renderer) { return }
+			defer desk_close(&d)
+			before, shown := record(t, {frames = 20, stream = {fps = 60}})
+			recorded_free(&before)
+			_ = linux.kill(linux.Pid(d.numbers_pid), .SIGSTOP)
+			r, ok := record(t, {frames = 2, limit = 3 * time.Second, stream = {fps = 60, gpu_fault = .Import, gpu_no_ext = no_ext}})
+			_ = linux.kill(linux.Pid(d.numbers_pid), .SIGCONT)
+			defer recorded_free(&r)
+			if !ok || !shown { testing.expect(t, false, "record failed"); continue }
+			first, _ := expect_numbers(t, d.dir, &r, W, H, 5, renderer)
+			log.infof("still, refused, {}, {}: {} frames, {} on the card, {} packets, number {}", renderer, no_ext ? "screencopy" : "ext", r.frames, r.on_card, r.packets, first)
+			testing.expectf(t, r.on_card == 1 && r.packets >= 1 && first > 0, "{} {}: {} packets, number {}", renderer, no_ext, r.packets, first)
+		}
+	}
+}
+
+// The channels are in their places on each path: a still, a recording on the card, one in shared memory (24 bits a pixel with
+// GLES), of a screen of one colour.
+@(test)
+colours_of_each_path :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	for renderer in ([?]string{"vulkan", "gles2", "pixman"}) {
+		d: Desk
+		if !desk_open(t, &d, renderer) { return }
+		defer desk_close(&d)
+		_ = linux.kill(linux.Pid(d.numbers_pid), .SIGKILL)
+		_ = tk_process.run({"swaymsg", "output", "HEADLESS-1", "bg", "#ff8000", "solid_color"}, {env = d.sway.env}, context.temp_allocator)
+		// (the window goes and the background comes when they do)
+		seen := [3]u8{}
+		for start := time.monotonic_now(); time.monotonic_since(start) < 10 * time.Second && seen != ([3]u8{0xff, 0x80, 0}); {
+			s, err := capture.open()
+			testing.expect_value(t, err, capture.Error.None)
+			if err != .None { return }
+			defer capture.close(s)
+			outs := capture.outputs(s)
+			if len(outs) != 1 || outs[0].name != "HEADLESS-1" { testing.expect(t, false, "not the headless session"); return }
+			f, shot := capture.output(s, outs[0].id)
+			testing.expect_value(t, shot, capture.Error.None)
+			if shot != .None { return }
+			p := f.pixels[(int(f.height) / 2 * int(f.width) + int(f.width) / 2) * 4:]
+			seen = {p[2], p[1], p[0]}
+			capture.frame_destroy(&f)
+			thread.sleep(20 * time.Millisecond)
+		}
+		testing.expectf(t, seen == ([3]u8{0xff, 0x80, 0}), "{}: a still shows {}", renderer, seen)
+		for fault in ([?]gpu_frame.Fault{.None, .No_Vulkan}) {
+			r, ok := record(t, {frames = 1, limit = 3 * time.Second, stream = {fps = 60, gpu_fault = fault}})
+			defer recorded_free(&r)
+			if !ok || r.packets < 1 { testing.expectf(t, false, "{}, {}: no packet", renderer, fault); continue }
+			path, raw := fmt.temp("{}/c.h264", d.dir), fmt.temp("{}/c.rgb", d.dir)
+			defer { _ = os.remove(path); _ = os.remove(raw) }
+			_ = os.write_entire_file(path, collections.to_slice(&r.bytes))
+			_ = tk_process.run({"ffmpeg", "-v", "error", "-y", "-i", path, "-pix_fmt", "rgb24", "-f", "rawvideo", raw}, {}, context.temp_allocator)
+			data, _ := os.read_entire_file(raw, context.allocator)
+			defer mem.free(data, context.allocator)
+			if len(data) < W * H * 3 { testing.expectf(t, false, "{}, {}: not decoded", renderer, fault); continue }
+			p := data[(H / 2 * W + W / 2) * 3:][:3]
+			near := abs(int(p[0]) - 255) <= 4 && abs(int(p[1]) - 128) <= 4 && int(p[2]) <= 4
+			log.infof("colours, {}, {}: {} on the card, {}", renderer, fault, r.on_card, p)
+			testing.expectf(t, near, "{}, {}: the file shows {}", renderer, fault, p)
+		}
+	}
+}
+
+// A compositor with much to draw on its graphics queue, whose driver leaves no fence (GLES on NVIDIA): every picture of the
+// file is one whole number. (Its source says "ready" after a flush only. With 800 layers at 4096 x 2304, 50 ms of the card a
+// frame, it was still never early: what it would do then is unfinished_is_seen's.)
+@(test)
+recordings_of_a_busy_compositor :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	// (not sway's Vulkan renderer: it does not draw so many layers, and it leaves the kernel its fence)
+	for renderer in ([?]string{"gles2"}) {
+		d: Desk
+		if !desk_open(t, &d, renderer, fmt.temp("{}", LAYERS)) { return }
+		defer desk_close(&d)
+		for no_ext in ([?]bool{false, true}) {
+			r, ok := record(t, {frames = 40, limit = 12 * time.Second, stream = {fps = 60, gpu_no_ext = no_ext}})
+			defer recorded_free(&r)
+			if !ok { testing.expect(t, false, "record failed"); continue }
+			what := fmt.temp("busy {}, {}", renderer, no_ext ? "screencopy" : "ext")
+			first, last := expect_numbers(t, d.dir, &r, W, H, 5, what)
+			log.infof("{}: {} frames in {:.1f} s, {} on the card, {} packets, {} looked at again, numbers {}..{}", what, r.frames, r.seconds, r.on_card, r.packets, r.again, first, last)
+			testing.expectf(t, r.frames == 40 && r.on_card == 40 && last > first, "{}: {} frames, {} on the card", what, r.frames, r.on_card)
+		}
+	}
+}
+LAYERS :: #config(GPU_FRAME_LAYERS, 400)
+
+@(private) Resize :: struct { fault: gpu_frame.Fault, no_ext: bool }
+
+// The shared memory a stream takes: three pictures for an encoder, which reads them where they are, two for a program that
+// is given copies.
+@(test)
+buffers_of_a_stream :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	d: Desk
+	if !desk_open(t, &d, "pixman") { return }
+	defer desk_close(&d)
+	for encode in ([?]bool{false, true}) {
+		s, err := capture.open()
+		testing.expect_value(t, err, capture.Error.None)
+		if err != .None { return }
+		defer capture.close(s)
+		outs := capture.outputs(s)
+		if len(outs) != 1 || outs[0].name != "HEADLESS-1" { testing.expect(t, false, "not the headless session"); return }
+		st, stream_err := capture.stream_open(s, capture.Stream_Output{outs[0].id}, {fps = 60, encode = encode})
+		testing.expect_value(t, stream_err, capture.Error.None)
+		if stream_err != .None { return }
+		defer capture.stream_close(st)
+		for got := 0; got < 4; {
+			_, ok, next_err := capture.stream_next(st, time.Second)
+			testing.expect_value(t, next_err, capture.Error.None)
+			if next_err != .None { return }
+			if ok { got += 1 }
+		}
+		maps, _ := os.read_entire_file("/proc/self/maps", context.allocator)
+		defer mem.free(maps, context.allocator)
+		testing.expect_value(t, strings.count(string(maps), "memfd:gt-capture"), encode ? 3 : 2)
+	}
+}
+
+// The screen changes size in the middle: the file keeps its size, the recording goes on.
+@(test)
+recording_of_a_resized_screen :: proc(t: ^testing.T) {
+	if !live(t) { return }
+	for how in ([?]Resize{{}, {no_ext = true}, {fault = .No_Vulkan}}) {
+		fault := how.fault
+		d: Desk
+		if !desk_open(t, &d, "vulkan") { return }
+		defer desk_close(&d)
+		r, ok := record(t, {frames = 60, stream = {fps = 60, gpu_fault = fault, gpu_no_ext = how.no_ext}, resize_at = 20, sway = &d.sway})
+		defer recorded_free(&r)
+		if !ok { continue }
+		log.infof("resize, {}: {} frames, {} on the card, {} packets, sizes {}, {}", how, r.frames, r.on_card, r.packets, collections.to_slice(&r.sizes), r.ended)
+		testing.expectf(t, r.frames == 60 && r.packets >= 57 && r.sizes.count == 2 && r.on_card == (fault == .No_Vulkan ? 0 : 60), "{}", r.ended)
+	}
+}

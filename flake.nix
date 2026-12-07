@@ -250,7 +250,7 @@
       # (libwebp: cwebp, which trame screenshots and trame site_build make the site's pictures light with)
       # (patchelf: trame file_picker_package gives the Linux release's binary the system's interpreter)
       # (unzip: trame fetch_shokado and trame fetch_d3d12 unpack pinned zip archives)
-      packages = [formulaPkg shokado] ++ (with pkgs; [clang lld cargo rustc dbus curl libwebp patchelf unzip]) ++ desktops ++ preCommitCheck.enabledPackages;
+      packages = [formulaPkg shokado] ++ (with pkgs; [clang lld cargo rustc dbus curl libwebp patchelf unzip glslang]) ++ desktops ++ preCommitCheck.enabledPackages;
       buildInputs = [pkgs.fontconfig];
       # (nix develop clears LD_LIBRARY_PATH when it is an attribute)
       shellHook =

@@ -65,13 +65,17 @@ Nothing of the person's desktop is reached:
   `<dir>/cache`.
 
 `o.config` adds lines to sway's config (`for_window [app_id="x"] floating enable`); `o.renderer` is `pixman`
-(the CPU, default) or `vulkan`. `sway_config(o)` is that config. The session's fields: `dir`, `runtime`, `display`
+(the CPU, default) or `vulkan`; `o.memory_max` (e.g. `"2G"`) runs sway inside its own systemd user scope with
+`MemoryMax` and `MemorySwapMax=0`. `sway_config(o)` is that config. The session's fields: `dir`, `runtime`, `display`
 (`WAYLAND_DISPLAY`), `ipc` (`SWAYSOCK`) and `env`, what a program in the session gets.
 
-`sway_program(&s, command, env, log)` starts a program in the session, in a group of its own, with `s.env` and `env`
-("NAME=value", over it). Its output goes to `log` (`""`: `<dir>/<program>.log`). `sway_wait(&s, p, limit)` waits at most
-`limit` for it to end (a quit asked): `ended` and its `state`, what it left in its group killed. `sway_stop(&s)` stops the session's programs, then sway, each with all it started, and frees the
-session. On another system, `sway_start` returns why it does not run.
+`sway_program(&s, command, env, log)` starts a program in the session, in a process tree of its own (`trame:process`), with
+`s.env` and `env` ("NAME=value", over it). Sway and its programs run under process-tree keepers so they die with the tool
+even on `SIGKILL`. Its output goes to `log` (`""`: `<dir>/<program>.log`). `sway_program_pid(&s, p)` is the child's own
+pid; `sway_wait(&s, p, limit)` waits at most `limit` for it to end (a quit asked): `ended` and its `state`, what it left
+in its group killed. `sway_stop(&s)` stops the session's programs, then sway, each with all it started, and frees the
+session. `cgroup_memory_limit()` reports this process's finite cgroup v2 memory bound on Linux. On another system,
+`sway_start` returns why it does not run.
 
 ```formula
 s: toolbox.Sway

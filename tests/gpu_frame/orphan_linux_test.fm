@@ -1,0 +1,267 @@
+#+build linux
+#module gpu_frame_test
+
+// Pure CPU unit tests proving the GPU-recording test harness cannot orphan a compositor or its clients, and enforces
+// cgroup v2 memory bounds. Uses this test binary itself as dummy processes standing for sway, swaybg, and numbers:
+// no GPU, no Vulkan, no sway.
+
+#import "std:collections"
+fmt :: #import "std:format"
+#import "std:log"
+mem :: #import "std:memory"
+#import "std:os"
+strconv :: #import "std:text/strconv"
+#import "std:strings"
+#import "std:sys/linux"
+#import "std:testing"
+time :: #import "std:temporal"
+thread :: #import "std:threads"
+tk_process :: #import "trame:process"
+toolbox :: #import "trame:toolbox"
+
+@(private = "file") ORPHAN_ENV :: "GT_GPU_ORPHAN_TEST"
+@(private = "file") SCOPED_MARKER :: "GT_SCOPED_MARKER"
+@(private = "file") HOST_LEAK_ENV :: "GT_HOST_LEAK"
+@(private = "file") ORPHAN_BOUND :: 30 * time.Second
+@(private = "file") END_BOUND :: 10 * time.Second
+@(private = "file") SCOPED_LIMIT_STR :: "256M"
+@(private = "file") SCOPED_LIMIT_BYTES :: u64(256) * 1024 * 1024
+
+@(init, private = "file")
+orphan_child_main :: proc "contextless" () {
+	context = Context{allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	mode, ok := os.lookup_env(ORPHAN_ENV, context.temp_allocator)
+	if !ok { return }
+	exe := tk_process.executable_path()
+	switch mode {
+	case "parent", "parent_scoped":
+		scoped := mode == "parent_scoped"
+		sway_r, sway_w, err1 := tk_process.pipe()
+		client_r, client_w, err2 := tk_process.pipe()
+		if err1 != .None || err2 != .None { os.exit(11) }
+
+		sway_env := orphan_env_with("dummy_sway", scoped)
+		sway_cmd: []string = {exe}
+		launch_env: []string = sway_env
+		if scoped {
+			sway_cmd = toolbox.scoped_command(SCOPED_LIMIT_STR, {exe}, sway_env, context.temp_allocator)
+			launch_env = nil
+		}
+		sway_tree, serr := tk_process.tree_start({command = sway_cmd, env = launch_env, stdout = sway_w})
+		_ = os.close(sway_w)
+		if serr != .None { os.exit(12) }
+		_ = sway_tree
+
+		client_tree, cerr := tk_process.tree_start({command = {exe}, env = orphan_env_with("dummy_client", false), stdout = client_w})
+		_ = os.close(client_w)
+		if cerr != .None { os.exit(13) }
+		_ = client_tree
+
+		sway_line, sok := read_line(sway_r)
+		_ = os.close(sway_r)
+		client_line, cok := read_line(client_r)
+		_ = os.close(client_r)
+		if !sok || !cok { os.exit(14) }
+		msg := fmt.to_string("{} {}\n", sway_line, client_line, allocator = context.temp_allocator)
+		_ = os.write_standard_output(msg)
+		orphan_idle()
+
+	case "dummy_sway":
+		// Stands for sway: spawns a grandchild (standing for swaybg), reports pids, cgroup memory bound, and env isolation.
+		sub, err := tk_process.start({command = {exe}, env = orphan_env_with("dummy_sub", false)})
+		if err != .None { os.exit(21) }
+		limit, bounded := toolbox.cgroup_memory_limit()
+		marker, _ := os.lookup_env(SCOPED_MARKER, context.temp_allocator)
+		_, leaked := os.lookup_env(HOST_LEAK_ENV, context.temp_allocator)
+		env_ok := marker == "isolated" && !leaked
+		msg := fmt.to_string("{} {} {} {} {}\n", os.pid(), int(sub.pid), limit, bounded ? 1 : 0, env_ok ? 1 : 0, allocator = context.temp_allocator)
+		_ = os.write_standard_output(msg)
+		orphan_idle()
+
+	case "dummy_client":
+		// Stands for numbers: reports its pid and waits.
+		msg := fmt.to_string("{}\n", os.pid(), allocator = context.temp_allocator)
+		_ = os.write_standard_output(msg)
+		orphan_idle()
+
+	case "dummy_sub":
+		orphan_idle()
+	}
+	os.exit(99)
+}
+
+@(private = "file")
+orphan_idle :: proc() -> ! {
+	for { thread.sleep(time.Hour) }
+}
+
+@(private = "file")
+orphan_env_with :: proc(mode: string, isolated: bool) -> []string {
+	if isolated {
+		out, _ := mem.make_slice(string, 2, context.temp_allocator)
+		out[0] = fmt.temp("{}={}", ORPHAN_ENV, mode)
+		out[1] = fmt.temp("{}=isolated", SCOPED_MARKER)
+		return out
+	}
+	parent, _ := os.environ_list(context.temp_allocator)
+	env := collections.array_make(string, 0, context.temp_allocator)
+	for e in parent {
+		if strings.has_prefix(e, fmt.temp("{}=", ORPHAN_ENV)) || strings.has_prefix(e, fmt.temp("{}=", SCOPED_MARKER)) { continue }
+		collections.append(&env, e)
+	}
+	collections.append(&env, fmt.temp("{}={}", ORPHAN_ENV, mode))
+	collections.append(&env, fmt.temp("{}=isolated", SCOPED_MARKER))
+	return collections.to_slice(&env)
+}
+
+@(private = "file")
+read_line :: proc(f: os.File) -> (string, bool) {
+	line := collections.array_make(u8, 0, context.temp_allocator)
+	b: [1]u8
+	for {
+		n, err := os.read(f, b[:])
+		if err != .None || n <= 0 { return "", false }
+		if b[0] == '\n' { break }
+		collections.append(&line, b[0])
+	}
+	return string(collections.to_slice(&line)), true
+}
+
+@(private = "file")
+pid_alive :: proc(pid: int) -> bool {
+	if pid <= 0 { return false }
+	if linux.kill(linux.Pid(pid), linux.Signal(0)) == .ESRCH { return false }
+	stat, err := os.read_entire_file(fmt.temp("/proc/{}/stat", pid), context.temp_allocator)
+	if err != .None { return false }
+	text := string(stat)
+	close_paren := strings.last_index_byte(text, ')')
+	if close_paren < 0 || close_paren + 2 >= len(text) { return true }
+	return text[close_paren + 2] != 'Z'
+}
+
+@(private = "file")
+pid_ends_within :: proc(pid: int, bound: time.Duration) -> bool {
+	deadline := time.monotonic_advance(time.monotonic_now(), bound)
+	for time.monotonic_diff(time.monotonic_now(), deadline) > 0 {
+		if !pid_alive(pid) { return true }
+		thread.sleep(10 * time.Millisecond)
+	}
+	return !pid_alive(pid)
+}
+
+@(private = "file")
+run_orphan_check :: proc(t: ^testing.T, mode: string, expect_scope: bool) {
+	testing.set_fail_timeout(t, ORPHAN_BOUND)
+	r, w, perr := tk_process.pipe()
+	if !testing.expect(t, perr == .None, "pipe") { return }
+
+	parent_env := collections.array_make(string, 0, context.temp_allocator)
+	base_env, _ := os.environ_list(context.temp_allocator)
+	for e in base_env {
+		if strings.has_prefix(e, fmt.temp("{}=", ORPHAN_ENV)) || strings.has_prefix(e, fmt.temp("{}=", HOST_LEAK_ENV)) { continue }
+		collections.append(&parent_env, e)
+	}
+	collections.append(&parent_env, fmt.temp("{}={}", ORPHAN_ENV, mode))
+	collections.append(&parent_env, fmt.temp("{}=1", HOST_LEAK_ENV))
+
+	parent, serr := tk_process.start({command = {tk_process.executable_path()}, env = collections.to_slice(&parent_env), stdout = w})
+	_ = os.close(w)
+	if !testing.expect(t, serr == .None, "parent starts") { _ = os.close(r); return }
+	line, ok := read_line(r)
+	_ = os.close(r)
+	if !testing.expect(t, ok, "parent reports child pids") {
+		_ = os.process_kill(&parent)
+		_, _ = os.process_wait(&parent, END_BOUND)
+		return
+	}
+	parts, _ := strings.fields(line, context.temp_allocator)
+	if !testing.expectf(t, len(parts) == 6, "expected 6 fields, got {}", line) {
+		_ = os.process_kill(&parent)
+		_, _ = os.process_wait(&parent, END_BOUND)
+		return
+	}
+	sway_pid, ok1 := strconv.parse_int(parts[0])
+	sub_pid, ok2 := strconv.parse_int(parts[1])
+	mem_limit, ok3 := strconv.parse_u64(parts[2])
+	mem_bounded, ok4 := strconv.parse_int(parts[3])
+	env_ok, ok5 := strconv.parse_int(parts[4])
+	client_pid, ok6 := strconv.parse_int(parts[5])
+	testing.expect(t, ok1 && ok2 && ok3 && ok4 && ok5 && ok6)
+	testing.expect(t, pid_alive(sway_pid) && pid_alive(sub_pid) && pid_alive(client_pid), "dummy sway, grandchild, and client are running")
+	if expect_scope {
+		testing.expect(t, mem_bounded == 1, "scoped dummy sway has a cgroup memory bound")
+		testing.expect_value(t, mem_limit, SCOPED_LIMIT_BYTES)
+		testing.expect(t, env_ok == 1, "env -i isolated scoped child from host env")
+	}
+
+	// Kill parent with SIGKILL: no signal handler or defer can run.
+	_ = os.process_kill(&parent)
+	_, _ = os.process_wait(&parent, END_BOUND)
+
+	testing.expect(t, pid_ends_within(sway_pid, END_BOUND), "dummy sway died with parent SIGKILL")
+	testing.expect(t, pid_ends_within(sub_pid, END_BOUND), "dummy sway grandchild died with parent SIGKILL")
+	testing.expect(t, pid_ends_within(client_pid, END_BOUND), "dummy client died with parent SIGKILL")
+}
+
+// Even when the test process dies from SIGKILL, its dummy sway, sway's grandchild, and its client all die immediately.
+@(test)
+sway_and_clients_cannot_orphan :: proc(t: ^testing.T) {
+	run_orphan_check(t, "parent", false)
+}
+
+// The same when dummy sway runs inside a systemd user scope (MemoryMax=256M, MemorySwapMax=0, isolated env -i).
+@(test)
+scoped_sway_is_bounded_and_cannot_orphan :: proc(t: ^testing.T) {
+	if !toolbox.systemd_user_available() {
+		log.info("skipped: systemd-run --user --scope is unavailable on this host")
+		return
+	}
+	run_orphan_check(t, "parent_scoped", true)
+}
+
+// Cgroup v2 path and memory.max parsing: unbounded ("max"), ancestor bound, and tighter nested bound.
+@(test)
+cgroup_memory_limit_parsing :: proc(t: ^testing.T) {
+	path, ok := toolbox.cgroup_v2_path("0::/user.slice/user-1000.slice/app.slice/run.scope\n")
+	testing.expect(t, ok && path == "/user.slice/user-1000.slice/app.slice/run.scope")
+	_, bad := toolbox.cgroup_v2_path("1:name=systemd:/foo\n")
+	testing.expect(t, !bad)
+
+	root, derr := os.make_directory_temp("", "gt-cg-*", context.temp_allocator)
+	if !testing.expect(t, derr == .None, "temp cgroup dir") { return }
+	defer _ = os.remove_all(root)
+
+	leaf := fmt.temp("{}/a/b", root)
+	testing.expect(t, os.make_directory_all(leaf) == .None)
+	testing.expect(t, os.write_entire_file(fmt.temp("{}/memory.max", root), transmute([]u8)string("max\n")) == .None)
+	testing.expect(t, os.write_entire_file(fmt.temp("{}/a/memory.max", root), transmute([]u8)string("max\n")) == .None)
+	testing.expect(t, os.write_entire_file(fmt.temp("{}/a/b/memory.max", root), transmute([]u8)string("max\n")) == .None)
+	_, b0 := toolbox.cgroup_memory_limit_at(root, "/a/b")
+	testing.expect(t, !b0, "all max is unbounded")
+
+	testing.expect(t, os.write_entire_file(fmt.temp("{}/a/memory.max", root), transmute([]u8)string("6442450944\n")) == .None)
+	v1, b1 := toolbox.cgroup_memory_limit_at(root, "/a/b")
+	testing.expect(t, b1 && v1 == 6442450944, "ancestor limit applies")
+
+	testing.expect(t, os.write_entire_file(fmt.temp("{}/a/b/memory.max", root), transmute([]u8)string("2147483648\n")) == .None)
+	v2, b2 := toolbox.cgroup_memory_limit_at(root, "/a/b")
+	testing.expect(t, b2 && v2 == 2147483648, "tighter leaf limit wins")
+
+	// Also verify scoped_command produces the expected systemd-run + env -i argv.
+	cmd := toolbox.scoped_command("2G", {"sway", "-c", "sway.conf"}, {"A=1", "", "B=2"}, context.temp_allocator)
+	testing.expect_value(t, len(cmd), 16)
+	testing.expect_value(t, cmd[0], "systemd-run")
+	testing.expect_value(t, cmd[5], "MemoryMax=2G")
+	testing.expect_value(t, cmd[7], "MemorySwapMax=0")
+	testing.expect_value(t, cmd[9], "env")
+	testing.expect_value(t, cmd[10], "-i")
+	testing.expect_value(t, cmd[11], "A=1")
+	testing.expect_value(t, cmd[12], "B=2")
+	testing.expect_value(t, cmd[13], "sway")
+
+	// Verify the live suite's memory-bound gate accepts <= 8 GiB and refuses unbounded or oversized limits.
+	testing.expect(t, !live_memory_bound_ok(0, false), "unbounded must be refused")
+	testing.expect(t, !live_memory_bound_ok(0, true), "zero limit must be refused")
+	testing.expect(t, !live_memory_bound_ok(u64(16) * 1024 * 1024 * 1024, true), "16 GiB exceeds cap")
+	testing.expect(t, live_memory_bound_ok(u64(6) * 1024 * 1024 * 1024, true), "6 GiB scope accepted")
+}

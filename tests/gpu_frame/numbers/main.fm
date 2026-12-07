@@ -1,0 +1,233 @@
+#+build linux
+#module numbers
+
+// A window that fills the screen with a number, one more each frame: 16 blocks side by side, white for a 1 and black for a
+// 0, in BANDS bands whose blocks are inverted in turn. A picture made of two frames has bands that disagree. A plain
+// Wayland client (wl_shm, xdg_toplevel), so that what is recorded depends on no renderer. It ends when it is killed.
+// With an argument, that many clear layers lie over the number, each as large as the window: the compositor's card is
+// late with each frame, as on a busy desktop.
+
+#import "base:intrinsics"
+#import "std:os"
+strconv :: #import "std:text/strconv"
+#import "std:sys/linux"
+#import "std:sys/posix"
+
+Proxy :: distinct rawptr
+Wl_Message :: struct { name, signature: cstring, types: [^]^Wl_Interface }
+Wl_Interface :: struct { name: cstring, version, method_count: i32, methods: [^]Wl_Message, event_count: i32, events: [^]Wl_Message }
+
+BANDS :: 5
+BITS :: 16
+
+marshal: proc "c" (p: Proxy, opcode: u32, interface: ^Wl_Interface, version, flags: u32, #c_vararg args: ..any) -> Proxy
+add_listener: proc "c" (p: Proxy, l, data: rawptr) -> i32
+version_of: proc "c" (p: Proxy) -> u32
+proxy_destroy: proc "c" (p: Proxy)
+i_registry, i_compositor, i_surface, i_shm, i_pool, i_buffer, i_callback, i_subcompositor, i_subsurface: ^Wl_Interface
+
+none: [8]^Wl_Interface
+xdg_surface_i, xdg_toplevel_i, wm_base_i, viewporter_i, viewport_i: Wl_Interface
+t_get_viewport: [2]^Wl_Interface
+vp_methods: [2]Wl_Message
+v_methods: [3]Wl_Message
+t_get_surface, t_get_toplevel: [2]^Wl_Interface
+wm_methods: [4]Wl_Message
+wm_events: [1]Wl_Message
+xs_methods: [5]Wl_Message
+xs_events: [1]Wl_Message
+xt_methods: [14]Wl_Message
+xt_events: [2]Wl_Message
+
+compositor, shm, wm_base, surface, subcompositor, viewporter: Proxy
+layers: int
+layered: [2]i32   // the size the layers have
+children: [4096]struct{ surface, viewport: Proxy }
+size := [2]i32{640, 480}
+asked: [2]i32
+configured: bool
+number: int
+Buffer :: struct { proxy: Proxy, pixels: []u32, size: [2]i32, busy: bool }
+buffers: [3]Buffer
+
+registry_listener := struct {
+	global: proc "c" (data: rawptr, r: Proxy, name: u32, iface: cstring, version: u32),
+	remove: proc "c" (data: rawptr, r: Proxy, name: u32),
+}{
+	proc "c" (data: rawptr, r: Proxy, name: u32, iface: cstring, version: u32) {
+		switch string(iface) {
+		case "wl_compositor":    compositor = marshal(r, 0, i_compositor, 4, 0, name, i_compositor.name, u32(4), nil)
+		case "wl_subcompositor": subcompositor = marshal(r, 0, i_subcompositor, 1, 0, name, i_subcompositor.name, u32(1), nil)
+		case "wp_viewporter":    viewporter = marshal(r, 0, &viewporter_i, 1, 0, name, viewporter_i.name, u32(1), nil)
+		case "wl_shm":           shm = marshal(r, 0, i_shm, 1, 0, name, i_shm.name, u32(1), nil)
+		case "xdg_wm_base":      wm_base = marshal(r, 0, &wm_base_i, 1, 0, name, wm_base_i.name, u32(1), nil)
+		}
+	},
+	proc "c" (data: rawptr, r: Proxy, name: u32) {},
+}
+wm_listener := struct { ping: proc "c" (data: rawptr, p: Proxy, serial: u32) }{
+	proc "c" (data: rawptr, p: Proxy, serial: u32) { _ = marshal(p, 3, nil, version_of(p), 0, serial) },
+}
+surface_listener := struct { configure: proc "c" (data: rawptr, p: Proxy, serial: u32) }{
+	proc "c" (data: rawptr, p: Proxy, serial: u32) {
+		_ = marshal(p, 4, nil, version_of(p), 0, serial)
+		if asked.x > 0 && asked.y > 0 { size = asked }
+		if !configured { configured = true; draw() }
+	},
+}
+toplevel_listener := struct {
+	configure: proc "c" (data: rawptr, p: Proxy, w, h: i32, states: rawptr),
+	close:     proc "c" (data: rawptr, p: Proxy),
+}{
+	proc "c" (data: rawptr, p: Proxy, w, h: i32, states: rawptr) { asked = {w, h} },
+	proc "c" (data: rawptr, p: Proxy) { linux.exit_group(0) },
+}
+buffer_listener := struct { release: proc "c" (data: rawptr, p: Proxy) }{
+	proc "c" (data: rawptr, p: Proxy) { (^Buffer)(data).busy = false },
+}
+frame_listener := struct { done: proc "c" (data: rawptr, p: Proxy, time: u32) }{
+	proc "c" (data: rawptr, p: Proxy, time: u32) { proxy_destroy(p); draw() },
+}
+
+// Clear pictures over the whole window, one above the other: each one pixel, scaled (a compositor keeps a texture for each,
+// and whole ones would fill the card's memory).
+layers_make :: proc "contextless" () {
+	if layers == 0 || subcompositor == nil || viewporter == nil || layered == size { return }
+	layered = size
+	if children[0].surface == nil {
+		fd, err := linux.memfd_create("layer", {})
+		if err != .NONE { return }
+		_ = posix.ftruncate(posix.FD(fd), 4)
+		pool := marshal(shm, 0, i_pool, 1, 0, nil, i32(fd), i32(4))
+		clear := marshal(pool, 0, i_buffer, 1, 0, nil, i32(0), i32(1), i32(1), i32(4), u32(0))
+		_ = marshal(pool, 1, nil, 1, 1)
+		_ = linux.close(fd)
+		for &child in children[:min(layers, len(children))] {
+			child.surface = marshal(compositor, 0, i_surface, version_of(compositor), 0, nil)
+			_ = marshal(subcompositor, 1, i_subsurface, 1, 0, nil, child.surface, surface)
+			child.viewport = marshal(viewporter, 1, &viewport_i, 1, 0, nil, child.surface)
+			_ = marshal(child.surface, 1, nil, version_of(child.surface), 0, clear, i32(0), i32(0))
+		}
+	}
+	for &child in children[:min(layers, len(children))] {
+		_ = marshal(child.viewport, 2, nil, 1, 0, size.x, size.y)
+		_ = marshal(child.surface, 2, nil, version_of(child.surface), 0, i32(0), i32(0), size.x, size.y)
+		_ = marshal(child.surface, 6, nil, version_of(child.surface), 0)
+	}
+}
+
+buffer_take :: proc "contextless" () -> ^Buffer {
+	for &b in buffers {
+		if b.busy { continue }
+		if b.size == size { return &b }
+		if b.proxy != nil {
+			_ = marshal(b.proxy, 0, nil, 1, 1)
+			_ = posix.munmap(raw_data(b.pixels), uint(len(b.pixels) * 4))
+		}
+		bytes := int(size.x) * int(size.y) * 4
+		fd, err := linux.memfd_create("numbers", {})
+		if err != .NONE { return nil }
+		if posix.ftruncate(posix.FD(fd), posix.off_t(bytes)) != .OK { _ = linux.close(fd); return nil }
+		at := posix.mmap(nil, uint(bytes), {.READ, .WRITE}, {.SHARED}, posix.FD(fd), 0)
+		if at == posix.MAP_FAILED { _ = linux.close(fd); return nil }
+		pool := marshal(shm, 0, i_pool, 1, 0, nil, i32(fd), i32(bytes))
+		b = {proxy = marshal(pool, 0, i_buffer, 1, 0, nil, i32(0), size.x, size.y, size.x * 4, u32(1)), pixels = ([^]u32)(at)[:bytes / 4], size = size}
+		_ = add_listener(b.proxy, &buffer_listener, &b)
+		_ = marshal(pool, 1, nil, 1, 1)
+		_ = linux.close(fd)
+		return &b
+	}
+	return nil
+}
+
+draw :: proc "contextless" () {
+	layers_make()
+	callback := marshal(surface, 3, i_callback, version_of(surface), 0, nil)
+	_ = add_listener(callback, &frame_listener, nil)
+	if b := buffer_take(); b != nil {
+		number += 1
+		w, h := int(size.x), int(size.y)
+		for y in 0 ..< h {
+			band := min(y * BANDS / h, BANDS - 1)
+			row := b.pixels[y * w:][:w]
+			if y > 0 && min((y - 1) * BANDS / h, BANDS - 1) == band {
+				intrinsics.mem_copy(raw_data(row), raw_data(b.pixels[(y - 1) * w:]), w * 4)
+				continue
+			}
+			for x in 0 ..< w {
+				on := number >> uint(min(x * BITS / w, BITS - 1)) & 1 != band & 1
+				row[x] = on ? 0xffffffff : 0xff000000
+			}
+		}
+		b.busy = true
+		_ = marshal(surface, 1, nil, version_of(surface), 0, b.proxy, i32(0), i32(0))
+		_ = marshal(surface, 2, nil, version_of(surface), 0, i32(0), i32(0), size.x, size.y)
+	}
+	_ = marshal(surface, 6, nil, version_of(surface), 0)
+}
+
+main :: proc() {
+	lib := posix.dlopen("libwayland-client.so.0", posix.RTLD_NOW)
+	if lib == nil { lib = posix.dlopen("libwayland-client.so", posix.RTLD_NOW) }
+	if lib == nil { os.exit(1) }
+	sym :: proc(lib: posix.Symbol_Table, name: cstring) -> rawptr {
+		p := posix.dlsym(lib, name)
+		if p == nil { os.exit(1) }
+		return p
+	}
+	connect := transmute(proc "c" (name: cstring) -> Proxy)(sym(lib, "wl_display_connect"))
+	roundtrip := transmute(proc "c" (d: Proxy) -> i32)(sym(lib, "wl_display_roundtrip"))
+	dispatch := transmute(proc "c" (d: Proxy) -> i32)(sym(lib, "wl_display_dispatch"))
+	marshal = transmute(proc "c" (p: Proxy, opcode: u32, interface: ^Wl_Interface, version, flags: u32, #c_vararg args: ..any) -> Proxy)(sym(lib, "wl_proxy_marshal_flags"))
+	add_listener = transmute(proc "c" (p: Proxy, l, data: rawptr) -> i32)(sym(lib, "wl_proxy_add_listener"))
+	version_of = transmute(proc "c" (p: Proxy) -> u32)(sym(lib, "wl_proxy_get_version"))
+	proxy_destroy = transmute(proc "c" (p: Proxy))(sym(lib, "wl_proxy_destroy"))
+	i_registry = cast(^Wl_Interface)(sym(lib, "wl_registry_interface"))
+	i_compositor = cast(^Wl_Interface)(sym(lib, "wl_compositor_interface"))
+	i_surface = cast(^Wl_Interface)(sym(lib, "wl_surface_interface"))
+	i_shm = cast(^Wl_Interface)(sym(lib, "wl_shm_interface"))
+	i_pool = cast(^Wl_Interface)(sym(lib, "wl_shm_pool_interface"))
+	i_buffer = cast(^Wl_Interface)(sym(lib, "wl_buffer_interface"))
+	i_callback = cast(^Wl_Interface)(sym(lib, "wl_callback_interface"))
+	i_subcompositor = cast(^Wl_Interface)(sym(lib, "wl_subcompositor_interface"))
+	i_subsurface = cast(^Wl_Interface)(sym(lib, "wl_subsurface_interface"))
+	if len(os.args) > 1 { layers, _ = strconv.parse_int(os.args[1]) }
+
+	t := raw_data(none[:])
+	t_get_viewport = {&viewport_i, i_surface}
+	vp_methods = {{"destroy", "", nil}, {"get_viewport", "no", raw_data(t_get_viewport[:])}}
+	viewporter_i = {"wp_viewporter", 1, 2, raw_data(vp_methods[:]), 0, nil}
+	v_methods = {{"destroy", "", nil}, {"set_source", "ffff", t}, {"set_destination", "ii", t}}
+	viewport_i = {"wp_viewport", 1, 3, raw_data(v_methods[:]), 0, nil}
+	t_get_surface = {&xdg_surface_i, i_surface}
+	t_get_toplevel = {&xdg_toplevel_i, nil}
+	wm_methods = {{"destroy", "", nil}, {"create_positioner", "n", t}, {"get_xdg_surface", "no", raw_data(t_get_surface[:])}, {"pong", "u", t}}
+	wm_events = {{"ping", "u", t}}
+	wm_base_i = {"xdg_wm_base", 1, 4, raw_data(wm_methods[:]), 1, raw_data(wm_events[:])}
+	xs_methods = {{"destroy", "", nil}, {"get_toplevel", "n", raw_data(t_get_toplevel[:])}, {"get_popup", "n?oo", t}, {"set_window_geometry", "iiii", t}, {"ack_configure", "u", t}}
+	xs_events = {{"configure", "u", t}}
+	xdg_surface_i = {"xdg_surface", 1, 5, raw_data(xs_methods[:]), 1, raw_data(xs_events[:])}
+	xt_methods = {
+		{"destroy", "", nil}, {"set_parent", "?o", t}, {"set_title", "s", t}, {"set_app_id", "s", t}, {"show_window_menu", "ouii", t}, {"move", "ou", t}, {"resize", "ouu", t},
+		{"set_max_size", "ii", t}, {"set_min_size", "ii", t}, {"set_maximized", "", nil}, {"unset_maximized", "", nil}, {"set_fullscreen", "?o", t}, {"unset_fullscreen", "", nil},
+		{"set_minimized", "", nil},
+	}
+	xt_events = {{"configure", "iia", t}, {"close", "", nil}}
+	xdg_toplevel_i = {"xdg_toplevel", 1, 14, raw_data(xt_methods[:]), 2, raw_data(xt_events[:])}
+
+	display := connect(nil)
+	if display == nil { os.exit(1) }
+	registry := marshal(display, 1, i_registry, 1, 0, nil)
+	_ = add_listener(registry, &registry_listener, nil)
+	_ = roundtrip(display)
+	if compositor == nil || shm == nil || wm_base == nil { os.exit(1) }
+	_ = add_listener(wm_base, &wm_listener, nil)
+	surface = marshal(compositor, 0, i_surface, version_of(compositor), 0, nil)
+	xdg := marshal(wm_base, 2, &xdg_surface_i, 1, 0, nil, surface)
+	_ = add_listener(xdg, &surface_listener, nil)
+	toplevel := marshal(xdg, 1, &xdg_toplevel_i, 1, 0, nil)
+	_ = add_listener(toplevel, &toplevel_listener, nil)
+	_ = marshal(toplevel, 11, nil, 1, 0, nil)
+	_ = marshal(surface, 6, nil, version_of(surface), 0)
+	for dispatch(display) >= 0 {}
+}

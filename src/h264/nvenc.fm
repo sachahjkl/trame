@@ -12,6 +12,9 @@
 // Synchronous mode, P pictures only, no lookahead: each picture comes out before encode returns, so one input buffer and
 // one bitstream buffer are enough.
 //
+// A process that ends with a session open hangs in the driver's exit handlers (measured: driver 595; nvEncDestroyEncoder
+// alone cures it, the CUDA context's end does not): the program closes its encoder before it exits.
+//
 // The CUDA context is current on the calling thread only during each call of this file (pushed, then popped): the
 // encoder may move from one thread to another between calls, and the thread keeps no context of ours.
 
@@ -22,9 +25,11 @@ time :: #import "std:temporal"
 @(private)
 Nvenc_Encoder :: struct {
 	cuda_context: rawptr,
+	device:       i32,      // CUDA's
 	session:      rawptr,
 	input:        rawptr,   // NV12, the stream's size
 	bitstream:    rawptr,
+	gpu:          Nvenc_Gpu,   // pictures already on the card (nvenc_gpu_<system>.fm)
 }
 
 @(private)
@@ -63,11 +68,17 @@ nvenc_encode :: proc(e: ^Encoder, n: ^Nvenc_Encoder, frame: Frame, timestamp: ti
 	to_nv12(frame, planes[:pitch * rows], pitch, planes[pitch * rows:pitch * rows + pitch * (rows / 2)], pitch)
 	if nvenc_api.unlock_input_buffer(n.session, n.input) != NV_ENC_SUCCESS { return .Failed }
 
+	return picture_encode(e, n, n.input, pitch, timestamp, keyframe)
+}
+
+// The picture in `input` (NV12, rows `pitch` bytes apart) encoded and its packet taken; the CUDA context is current.
+@(private)
+picture_encode :: proc(e: ^Encoder, n: ^Nvenc_Encoder, input: rawptr, pitch: int, timestamp: time.Duration, keyframe: bool) -> Error {
 	params: NV_Pic_Params
 	params.version = NV_ENC_PIC_PARAMS_VER
 	params.input_width, params.input_height = u32(e.stream_width), u32(e.stream_height)
 	params.input_pitch = u32(pitch)
-	params.input_buffer = n.input
+	params.input_buffer = input
 	params.output_bitstream = n.bitstream
 	params.buffer_format = NV_ENC_BUFFER_FORMAT_NV12
 	params.picture_struct = NV_ENC_PIC_STRUCT_FRAME
@@ -118,7 +129,7 @@ session_open :: proc() -> (n: Nvenc_Encoder, ok: bool) {
 		status := nvenc_api.open_encode_session_ex(&params, &session)
 		if status == NV_ENC_SUCCESS && session != nil && encodes_h264(session) {
 			cuda_pop()
-			return {cuda_context = cuda_context, session = session}, true
+			return {cuda_context = cuda_context, device = device, session = session}, true
 		}
 		// (NVENC asks for the session to be destroyed even when it failed to open)
 		if session != nil { nvenc_api.destroy_encoder(session) }
@@ -132,6 +143,7 @@ session_open :: proc() -> (n: Nvenc_Encoder, ok: bool) {
 session_close :: proc(n: ^Nvenc_Encoder) {
 	if n.cuda_context == nil { return }
 	cuda_push(n)
+	nvenc_gpu_close(n)
 	if n.session != nil {
 		if n.input != nil { nvenc_api.destroy_input_buffer(n.session, n.input) }
 		if n.bitstream != nil { nvenc_api.destroy_bitstream_buffer(n.session, n.bitstream) }
@@ -246,10 +258,10 @@ take_output :: proc(e: ^Encoder, n: ^Nvenc_Encoder) -> Error {
 	return .None
 }
 
-@(private = "file")
+@(private)
 cuda_push :: proc(n: ^Nvenc_Encoder) { cuda.ctx_push_current(n.cuda_context) }
 
-@(private = "file")
+@(private)
 cuda_pop :: proc() {
 	popped: rawptr
 	cuda.ctx_pop_current(&popped)

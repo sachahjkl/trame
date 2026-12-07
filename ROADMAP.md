@@ -94,6 +94,17 @@
   [src/md/features/second-start.md](src/md/features/second-start.md),
   [src/md/features/program-files.md](src/md/features/program-files.md).
 - **A trackpad swipe reader.** A two-finger swipe goes back and forward in any program, as it does in Tower.
+- **Recordings on the card for AMD and Intel.** The same path through VA-API: its RGB surface exported to the compositor
+  (`vaExportSurfaceHandle`), VAProcPipeline for the NV12, the kernel's fences for the wait. Intent:
+  [src/md/features/gpu-recording.md](src/md/features/gpu-recording.md).
+- **Recordings on the card on Windows.** Windows.Graphics.Capture's texture to a D3D11 video processor (NV12, BT.709), then
+  NVENC or Media Foundation on that device: a recording no longer reads each frame back through a staging texture.
+  Intent: [src/md/features/gpu-recording.md](src/md/features/gpu-recording.md).
+- **ShojiWM's capture without a readback.** Four changes of the compositor: dmabufs in ext_image_copy_capture's
+  constraints (windows can then be recorded on the card), the capture mirror kept between frames, a shared memory copy
+  that waits for its fence off the render thread, and damage for outputs. Every recorder then stops slowing the desktop.
+- **cliche records on the card.** It opens its MP4 streams with `encode` and passes `f.gpu`; it keeps the file when the
+  encoder fails in the middle. A recording then leaves the desktop's pace alone.
 
 ## Later
 
