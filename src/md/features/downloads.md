@@ -39,7 +39,7 @@ each useful alone. The API is in [docs/http.md](../../../docs/http.md) (`http.re
   the head alone would be a second callback type for one value. An answer that is not 2xx gives no chunk and no Error,
   as `events`: a 404 page never lands in the target file. The Response comes back without its body (headers, URL).
 - **Windows: the asynchronous job of the streams, not the synchronous calls of `request`.** A stop must not wait for a
-  read that never returns; `stream_windows.odin`'s job already waits on an event with a stop. The request's body
+  read that never returns; `stream_windows.fm`'s job already waits on an event with a stop. The request's body
   (a POST) goes with `WinHttpSendRequest`, as the job sends it.
 - **Linux: the easy handle comes from the pool of `request`** (http-connections.md): a download reuses the connection
   that listed the folder. A stream (`events`) does not, because it holds its handle for hours.

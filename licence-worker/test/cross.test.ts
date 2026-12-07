@@ -1,5 +1,5 @@
 // The licences of the Worker against the toolkit's licence package: the texts its tests sign for the same fields
-// (src/licence/licence_test.odin), and, when Odin is there, the sample product's tool (test/sample_tool, the toolkit's
+// (src/licence/licence_test.fm), and, when Formula is there, the sample product's tool (test/sample_tool, the toolkit's
 // toolbox.licence_commands) run on what the Worker made.
 
 import assert from "node:assert/strict";
@@ -14,22 +14,22 @@ import { loadSigner, normalize, productOf } from "../src/licence.ts";
 import type { Fields } from "../src/licence.ts";
 import { DEV_PUBLIC_KEY, DEV_SEED, OTHER_DEV_SEED, PRICE_PATRON, SAMPLE, TXN, fakeNetwork, fixture, jsonResponse, makeEnv, publicKeyOf, repoRoot, waiter, webhookRequest } from "./helpers.ts";
 
-const odinTest = readFileSync(join(repoRoot, "src", "licence", "licence_test.odin"), "utf8");
-function odinConstant(name: string): string {
+const formulaTest = readFileSync(join(repoRoot, "src", "licence", "licence_test.fm"), "utf8");
+function formulaConstant(name: string): string {
 	// (a constant's line may start with its attribute: `@(private = "file") NAME :: "..."`)
-	const m = odinTest.match(new RegExp(`(?:^|\\s)${name}\\s*::\\s*"([^"]+)"`, "m"));
-	if (!m) throw new Error(`${name} not found in src/licence/licence_test.odin`);
+	const m = formulaTest.match(new RegExp(`(?:^|\\s)${name}\\s*::\\s*"([^"]+)"`, "m"));
+	if (!m) throw new Error(`${name} not found in src/licence/licence_test.fm`);
 	return m[1];
 }
 
-test("the fixture's product is the Odin tests' product: the same pair, the same texts", () => {
-	assert.equal(odinConstant("DEV_SEED"), SAMPLE.dev_seed);
-	assert.equal(odinConstant("DEV_PUBLIC_KEY"), SAMPLE.dev_public_key);
-	assert.equal(odinConstant("OTHER_SEED"), SAMPLE.other_seed);
-	assert.equal(odinConstant("SAMPLE_VECTOR"), SAMPLE.vector.text);
-	assert.equal(odinConstant("SAMPLE_VECTOR_UPDATES"), SAMPLE.vector.text_with_updates);
-	assert.equal(odinConstant("WREN_VECTOR"), SAMPLE.wren.text);
-	assert.equal(odinConstant("WREN_DEV_SEED"), SAMPLE.wren.dev_seed);
+test("the fixture's product is the Formula tests' product: the same pair, the same texts", () => {
+	assert.equal(formulaConstant("DEV_SEED"), SAMPLE.dev_seed);
+	assert.equal(formulaConstant("DEV_PUBLIC_KEY"), SAMPLE.dev_public_key);
+	assert.equal(formulaConstant("OTHER_SEED"), SAMPLE.other_seed);
+	assert.equal(formulaConstant("SAMPLE_VECTOR"), SAMPLE.vector.text);
+	assert.equal(formulaConstant("SAMPLE_VECTOR_UPDATES"), SAMPLE.vector.text_with_updates);
+	assert.equal(formulaConstant("WREN_VECTOR"), SAMPLE.wren.text);
+	assert.equal(formulaConstant("WREN_DEV_SEED"), SAMPLE.wren.dev_seed);
 });
 
 test("the development pair is the one the Worker signs with (independently derived)", () => {
@@ -38,7 +38,7 @@ test("the development pair is the one the Worker signs with (independently deriv
 	assert.equal(publicKeyOf(Uint8Array.from(Buffer.from(SAMPLE.wren.dev_seed, "base64url"))), SAMPLE.wren.dev_public_key);
 });
 
-test("the Worker signs the very text the Odin package signs, with and without years of updates", async () => {
+test("the Worker signs the very text the Formula package signs, with and without years of updates", async () => {
 	const p = productOf(makeEnv());
 	const signer = await loadSigner(b64urlEncode(DEV_SEED), DEV_PUBLIC_KEY, p);
 	assert.equal(await signer.sign(SAMPLE.vector.fields), SAMPLE.vector.text);
@@ -51,18 +51,26 @@ test("the Worker signs the very text the Odin package signs, with and without ye
 	assert.ok(!(await signer.verify(SAMPLE.wren.text)), "another product's text");
 });
 
-// The sample product's tool: SAMPLE_TOOL names a built one, else it is built now if Odin is there.
+// The sample product's tool: SAMPLE_TOOL names a built one, else it is built now if Formula is there.
 function sampleTool(): string | null {
 	const named = process.env.SAMPLE_TOOL;
 	if (named) return existsSync(named) ? named : null;
 	const out = join(repoRoot, "build", process.platform === "win32" ? "licence_sample_tool.exe" : "licence_sample_tool");
 	mkdirSync(join(repoRoot, "build"), { recursive: true });
-	const built = spawnSync("odin", ["build", join("licence-worker", "test", "sample_tool"), "-vet", `-out:${out}`], { cwd: repoRoot, encoding: "utf8" });
-	return built.status === 0 && existsSync(out) ? out : null;
+	const pkg = join("licence-worker", "test", "sample_tool");
+	if (process.platform === "win32") {
+		const built = spawnSync("formula", ["build", pkg, "-o", out], { cwd: repoRoot, encoding: "utf8" });
+		return built.status === 0 && existsSync(out) ? out : null;
+	}
+	const obj = `${out}.o`;
+	const built = spawnSync("formula", ["build", "--emit-obj", pkg, "-o", obj], { cwd: repoRoot, encoding: "utf8" });
+	if (built.status !== 0 || !existsSync(obj)) return null;
+	const linked = spawnSync("cc", ["-no-pie", obj, "-lm", "-ldl", "-lpthread", "-o", out], { cwd: repoRoot, encoding: "utf8" });
+	return linked.status === 0 && existsSync(out) ? out : null;
 }
 
 const exe = sampleTool();
-const skip = exe ? false : "the sample tool is not available (no SAMPLE_TOOL, and Odin cannot build licence-worker/test/sample_tool)";
+const skip = exe ? false : "the sample tool is not available (no SAMPLE_TOOL, and Formula cannot build licence-worker/test/sample_tool)";
 const tmp = mkdtempSync(join(process.env.TEMP ?? process.env.TMPDIR ?? ".", "licence-worker-"));
 
 function tool(...args: string[]) {

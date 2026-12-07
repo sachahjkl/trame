@@ -1,6 +1,6 @@
 # The setup screen: intent
 
-The setup's view (`src/setup/dialog.odin`) is the first screen a person sees of a program, before it is even
+The setup's view (`src/setup/dialog.fm`) is the first screen a person sees of a program, before it is even
 installed. It shows the program first, what it will do second, and its maker last.
 
 ## The problem
@@ -43,7 +43,7 @@ Refused:
 
 ## Subtle points
 
-- The settings' Installation page (`src/setup/page.odin`) keeps its own denser layout: it lives inside the settings,
+- The settings' Installation page (`src/setup/page.fm`) keeps its own denser layout: it lives inside the settings,
   which have their own header.
 - The ids the tests and the programs' automation find stay (`setup_install`, `setup_uninstall`, `setup_tile_<k>`,
   `setup_choice_<k>`, `setup_logo`, `setup_by_*`); `Dialog.at` marks Uninstall from the details' line.

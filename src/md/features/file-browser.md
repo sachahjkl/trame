@@ -95,7 +95,7 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
   "protected operating system files", a second toggle; one Hidden files toggle shows them with the others (they carry
   `HIDDEN`). The attribute comes from `FindFirstFileW` / `FindNextFileW`'s records: `std:os`'s `File_Info` drops it
   (and opens each entry to stat it), and a `GetFileAttributesW` per entry would be one more call per entry of a walk of
-  200 000. Refused: a `when target.OS` in `file_local.odin` (the system's code is in `fsx_<os>.odin`), and a second read
+  200 000. Refused: a `when target.OS` in `file_local.fm` (the system's code is in `fsx_<os>.fm`), and a second read
   of each folder for the attributes alone (two readings that can disagree).
 - **`File_Place` is in `platform`.** `platform.File_Dialog` stays the one options struct, with `places`, and with
   `row_actions`: a program's acts in a row's context menu (downloads.md says why data of the options and why the

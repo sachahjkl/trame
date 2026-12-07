@@ -37,7 +37,7 @@ the toolkit that starts, opens, installs, updates or loads something asks it, so
   `host.program_start`, `setup.command_run` and `setup.task_manager_start` do it first. A command-line tool made with
   the toolkit (tk, run_tests, a program's tool) does not: it runs what the person typed, as any command of an
   administrator's console or of root does. Restricting every process broke them where they always run elevated: a
-  Windows CI runner is an administrator, and the Pages build runs as root in a container (bare `odin`, `cwebp`).
+  Windows CI runner is an administrator, and the Pages build runs as root in a container (bare `formula`, `cwebp`).
 
 - **Fail closed.** A token that cannot be read counts as elevated: a doubt never hands the process's rights to the
   user's code.
@@ -46,7 +46,7 @@ the toolkit that starts, opens, installs, updates or loads something asks it, so
   its own image and writes the machine's places, which are then the system's own whatever the options and the
   environment say. `desktop.machine_install` and `machine_remove` are the only writes allowed there.
 - **The refusals say this system's words.** "As administrator" on Windows, "as root" on Linux, whole sentences in
-  `base.restricted_words` (trust_words_<os>.odin), translated as such: a language puts those words where its grammar
+  `base.restricted_words` (trust_words_<os>.fm), translated as such: a language puts those words where its grammar
   wants them.
 - **Trusted folders by path.** A file directly in System32 or SysWOW64, or in System32's WindowsPowerShell\v1.0,
   anything under Program Files and Program Files (x86). System32, SysWOW64 and the Windows
@@ -68,7 +68,7 @@ the toolkit that starts, opens, installs, updates or loads something asks it, so
   never comes from the working folder or the PATH. The program's folder stays: a program that ships a library beside
   it needs it, and for an install for everyone that folder is Program Files.
 - **Tests.** CI runners run as administrator. A test build (`#config(TEST, false)`), or a build with
-  `-define:GT_ELEVATED_UNRESTRICTED=true` for such a runner (tk's builds with the devtools endpoint, which a tool drives),
+  `-define:TRAME_ELEVATED_UNRESTRICTED=true` for such a runner (tk's builds with the devtools endpoint, which a tool drives),
   is not restricted by its elevation alone. The toolbox's `build release` refuses that define: a release never has it. An explicit
   `restrict` counts in every build: tests/restricted restricts its own process and checks each place above.
 - **Nothing lifts it.** `restrict` keeps the first reason. A process that became restricted stays so.

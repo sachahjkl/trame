@@ -2,7 +2,7 @@
 
 Every text that a person reads as content can be selected and copied, in every program: a drag selects across lines
 and boxes, Ctrl+C copies, a drag near an edge scrolls ([drag-autoscroll.md](drag-autoscroll.md)). The code is
-`src/ui/selection.odin`; a box takes part when it has `.Selectable`.
+`src/ui/selection.fm`; a box takes part when it has `.Selectable`.
 
 ## Content and controls
 

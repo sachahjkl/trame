@@ -2,7 +2,7 @@
 
 `trame:filesearch` finds files and folders by name as the user types, with typo tolerance, background watching, and
 frecency ranking backed by LMDB (`fff-search` in `native/filesearch`). A program that enables
-`toolbox.Feature.Filesearch` links it in (`-define:GT_FILESEARCH=true`); without that define, `filesearch.available()`
+`toolbox.Feature.Filesearch` links it in (`-define:TRAME_FILESEARCH=true`); without that define, `filesearch.available()`
 is false and `filesearch.open` returns `.Unavailable`.
 
 None of these calls belong on the interface thread: call `filesearch.open`, `filesearch.search`,
@@ -26,7 +26,7 @@ if err == .None {
 
 | Symbol | What it does |
 |---|---|
-| `filesearch.available()` | true when built with `GT_FILESEARCH=true` |
+| `filesearch.available()` | true when built with `TRAME_FILESEARCH=true` |
 | `filesearch.open(o)` | opens an `filesearch.Index` over `o.root` (`filesearch.Open_Options`), starting background scan and optional watcher |
 | `filesearch.close(idx)` | stops the watcher and frees the index (safe on 0 or twice) |
 | `filesearch.wait_ready(idx, timeout_ms)` | waits up to `timeout_ms` for the initial scan |

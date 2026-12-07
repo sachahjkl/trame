@@ -26,7 +26,7 @@ vt.feed(t, bytes_read)   // on the interface's thread: what a reader thread post
 
 A program declares `toolbox.Feature.Vt` in its `Project` ([toolbox.md](toolbox.md#features)):
 
-- the define `-define:GT_VT=true`;
+- the define `-define:TRAME_VT=true`;
 - the native part `vt`: `trame build_native -features:vt` puts `libghostty-vt.a` (Windows: `ghostty-vt-static.lib`) in the
   toolkit's `build/native`, beside `libtrame_native.a`;
 - on Windows, `toolbox.vt_dedup`: Zig's `compiler_rt` in libghostty-vt and Rust's `compiler_builtins` in the native library

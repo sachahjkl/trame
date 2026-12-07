@@ -25,7 +25,7 @@ a child started from a worker dies with that worker.
 So each tree has a keeper: a small process between the program and the child.
 
 ```
-program --(life pipe)--> keeper (the program's executable again, --gt-process-keeper)
+program --(life pipe)--> keeper (the program's executable again, --trame-process-keeper)
                            \--fork--> child (setsid: group = its pid; PDEATHSIG = SIGKILL) --> grandchildren
 ```
 
@@ -72,7 +72,7 @@ drives agents there yet.
 ## Every start: the name resolved first; on Windows our own CreateProcessW
 
 - **A bare name is found in `PATH`, never in the current folder.** `CreateProcessW` with no application name searches
-  the current folder first, and Odin's `os.process_start` on Linux falls back to `./name`: a `git` dropped in a
+  the current folder first, and Formula's `os.process_start` on Linux falls back to `./name`: a `git` dropped in a
   folder that the program opens would run. The name is resolved before the spawn, in each absolute folder of `PATH`
   (the child's `PATH` when its environment is given, else the program's). A relative or empty entry of `PATH` names
   the current folder: it is skipped. On Windows each extension of `PATHEXT` (`.COM;.EXE;.BAT;.CMD` when unset) is

@@ -1,5 +1,4 @@
-//! A fast JPEG decoder, a part of the toolkit's native library (native/trame, feature jpeg): the two calls
-//! src/image/jpeg_native.odin makes. A picture at its size is zune-jpeg's (pure Rust, SIMD); at 1/2, 1/4 or 1/8 of it,
+//! A fast JPEG decoder, a part of the toolkit's native library (native/trame, feature jpeg): the two exported calls. A picture at its size is zune-jpeg's (pure Rust, SIMD); at 1/2, 1/4 or 1/8 of it,
 //! jpeg-decoder's scaled IDCT (a block of 8 x 8 coefficients becomes 4 x 4, 2 x 2 or one pixel), so a first view or a
 //! thumbnail of a 24-megapixel photo never makes its 96 MB of RGBA. A file of four components (CMYK, YCCK) is
 //! jpeg-decoder's at every scale (zune_reads). Every entry point catches panics: a damaged file is
@@ -34,7 +33,7 @@ fn zune_reads(data: &[u8]) -> bool {
     }
 }
 
-/// The size of the picture at 1/`scale` (1, 2, 4 or 8; another value is 1), as gt_jpeg_decode_rgba makes it. 0 when the
+/// The size of the picture at 1/`scale` (1, 2, 4 or 8; another value is 1), as trame_jpeg_decode_rgba makes it. 0 when the
 /// headers cannot be read.
 fn scaled_size(data: &[u8], scale: usize) -> Option<(usize, usize)> {
     if scale <= 1 && zune_reads(data) {
@@ -104,7 +103,7 @@ fn decode(data: &[u8], scale: usize, out: &mut [u8]) -> Option<(usize, usize)> {
 /// The size of the JPEG at `data` decoded at 1/`scale` (1, 2, 4, 8) in `*width`, `*height`: 1, or 0 when its headers
 /// cannot be read.
 #[no_mangle]
-pub unsafe extern "C" fn gt_jpeg_size(data: *const u8, size: usize, scale: c_int, width: *mut c_int, height: *mut c_int) -> c_int {
+pub unsafe extern "C" fn trame_jpeg_size(data: *const u8, size: usize, scale: c_int, width: *mut c_int, height: *mut c_int) -> c_int {
     if data.is_null() || width.is_null() || height.is_null() { return 0 }
     let bytes = std::slice::from_raw_parts(data, size);
     match catch_unwind(|| scaled_size(bytes, scale.max(1) as usize)) {
@@ -114,9 +113,9 @@ pub unsafe extern "C" fn gt_jpeg_size(data: *const u8, size: usize, scale: c_int
 }
 
 /// The JPEG at `data` decoded at 1/`scale` (1, 2, 4, 8) as straight RGBA8 into `out` (`out_len` bytes: at least the
-/// size gt_jpeg_size says, times 4), its size in `*width`, `*height`: 1, or 0 when it cannot be read or does not fit.
+/// size trame_jpeg_size says, times 4), its size in `*width`, `*height`: 1, or 0 when it cannot be read or does not fit.
 #[no_mangle]
-pub unsafe extern "C" fn gt_jpeg_decode_rgba(data: *const u8, size: usize, scale: c_int, out: *mut u8, out_len: usize, width: *mut c_int, height: *mut c_int) -> c_int {
+pub unsafe extern "C" fn trame_jpeg_decode_rgba(data: *const u8, size: usize, scale: c_int, out: *mut u8, out_len: usize, width: *mut c_int, height: *mut c_int) -> c_int {
     if data.is_null() || out.is_null() || width.is_null() || height.is_null() { return 0 }
     let bytes = std::slice::from_raw_parts(data, size);
     let pixels = std::slice::from_raw_parts_mut(out, out_len);

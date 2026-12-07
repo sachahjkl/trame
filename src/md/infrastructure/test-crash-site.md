@@ -4,7 +4,7 @@ Two CI runs stopped on an illegal instruction with nothing in the log but the te
 module, no thread. On Windows `trame:testkit/unwatched` catches the exception and names its module and offset. Linux
 had nothing. `trame:testkit/crashsite` gives the same fact there.
 
-## What Odin's runner does
+## What the test runner does
 
 `std:testing` installs one handler for `SIGILL`, `SIGFPE` and `SIGSEGV` (`libc.signal`), in `main`, before the
 first test. On a test's own thread it stops the test and logs the signal. On any other thread (a worker, a chore,

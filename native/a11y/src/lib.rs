@@ -1,12 +1,12 @@
-//! gt_a11y: the toolkit's accessibility adapter. The toolkit (platform/a11y_accesskit.odin) builds a flat description
-//! of the nodes that changed (GtUpdate: nodes, child ids, properties, strings) and hands it over here; this library
+//! trame_a11y: the toolkit's accessibility adapter. The toolkit builds a flat description
+//! of the nodes that changed (TrameUpdate: nodes, child ids, properties, strings) and hands it over here; this library
 //! turns it into an AccessKit TreeUpdate for the platform adapter (UI Automation on Windows). Requests of assistive
-//! technologies (click, focus, set value, scroll...) are queued and taken by the toolkit's loop (gt_a11y_take_action),
+//! technologies (click, focus, set value, scroll...) are queued and taken by the toolkit's loop (trame_a11y_take_action),
 //! which a wake callback tells.
 //!
 //! Every entry point catches panics. AccessKit panics on an update that breaks the tree's invariants (a node no parent
 //! reaches, a child that does not exist, a duplicate child): a mirror of the tree's structure checks each update before
-//! AccessKit sees it, and an update that fails the check is refused (GT_A11Y_INVALID) instead of poisoning the adapter.
+//! AccessKit sees it, and an update that fails the check is refused (TRAME_A11Y_INVALID) instead of poisoning the adapter.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::c_void;
@@ -19,17 +19,17 @@ use accesskit::{
     TextAlign, TextDirection, TextPosition, TextSelection, Toggled, TreeId, TreeInfo, TreeUpdate, Uuid, VerticalOffset,
 };
 
-pub const GT_A11Y_ABI: u32 = 1;
+pub const TRAME_A11Y_ABI: u32 = 1;
 
-pub const GT_A11Y_APPLIED: i32 = 1;
-pub const GT_A11Y_INACTIVE: i32 = 0;
-pub const GT_A11Y_INVALID: i32 = -1;
-pub const GT_A11Y_PANIC: i32 = -2;
-pub const GT_A11Y_DEAD: i32 = -3;
+pub const TRAME_A11Y_APPLIED: i32 = 1;
+pub const TRAME_A11Y_INACTIVE: i32 = 0;
+pub const TRAME_A11Y_INVALID: i32 = -1;
+pub const TRAME_A11Y_PANIC: i32 = -2;
+pub const TRAME_A11Y_DEAD: i32 = -3;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct GtNode {
+pub struct TrameNode {
     pub id: u64,
     pub role: u32,
     pub flags: u32,
@@ -44,7 +44,7 @@ pub struct GtNode {
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-pub struct GtProp {
+pub struct TrameProp {
     pub kind: u32,
     pub len: u32,
     pub a: u64,
@@ -52,12 +52,12 @@ pub struct GtProp {
 }
 
 #[repr(C)]
-pub struct GtUpdate {
-    pub nodes: *const GtNode,
+pub struct TrameUpdate {
+    pub nodes: *const TrameNode,
     pub node_count: usize,
     pub ids: *const u64,
     pub id_count: usize,
-    pub props: *const GtProp,
+    pub props: *const TrameProp,
     pub prop_count: usize,
     pub bytes: *const u8,
     pub byte_count: usize,
@@ -75,7 +75,7 @@ pub struct GtUpdate {
 }
 
 #[repr(C)]
-pub struct GtAction {
+pub struct TrameAction {
     pub action: u32,
     pub data_kind: u32,
     pub target_node: u64,
@@ -83,19 +83,19 @@ pub struct GtAction {
     pub num: f64,
     pub x: f64,
     pub y: f64,
-    pub value: *const u8, // valid until the next gt_a11y_take_action
+    pub value: *const u8, // valid until the next trame_a11y_take_action
     pub value_len: usize,
     pub sel: [u64; 4], // anchor node, anchor index, focus node, focus index
 }
 
-// GtNode.flags
+// TrameNode.flags
 const F_HAS_BOUNDS: u32 = 1 << 24;
 const F_HAS_EXPANDED: u32 = 1 << 20;
 const F_EXPANDED: u32 = 1 << 21;
 const F_HAS_SELECTED: u32 = 1 << 22;
 const F_SELECTED: u32 = 1 << 23;
 
-// GtProp.kind
+// TrameProp.kind
 mod prop {
     pub const LABEL: u32 = 1;
     pub const DESCRIPTION: u32 = 2;
@@ -202,9 +202,9 @@ fn action_from(bit: u32) -> Option<Action> {
 
 /// The arrays of one update, bounds-checked.
 struct View<'a> {
-    nodes: &'a [GtNode],
+    nodes: &'a [TrameNode],
     ids: &'a [u64],
-    props: &'a [GtProp],
+    props: &'a [TrameProp],
     bytes: &'a [u8],
     floats: &'a [f32],
 }
@@ -233,10 +233,10 @@ impl<'a> View<'a> {
         let off = usize::try_from(off).ok()?;
         self.floats.get(off..off.checked_add(len as usize)?)
     }
-    fn children(&self, n: &GtNode) -> Option<&'a [u64]> {
+    fn children(&self, n: &TrameNode) -> Option<&'a [u64]> {
         self.ids(n.children_off as u64, n.children_len)
     }
-    fn node_props(&self, n: &GtNode) -> Option<&'a [GtProp]> {
+    fn node_props(&self, n: &TrameNode) -> Option<&'a [TrameProp]> {
         let off = n.props_off as usize;
         self.props.get(off..off.checked_add(n.props_len as usize)?)
     }
@@ -247,7 +247,7 @@ fn ids_vec(v: &[u64]) -> Vec<NodeId> {
 }
 
 /// Builds an AccessKit node from its flat description; None when an offset is out of bounds.
-fn make_node(v: &View, n: &GtNode) -> Option<Node> {
+fn make_node(v: &View, n: &TrameNode) -> Option<Node> {
     let mut node = Node::new(role_from(n.role));
     let f = n.flags;
     macro_rules! flag {
@@ -661,7 +661,7 @@ impl ActivationHandler for Handler {
     }
 }
 
-pub struct GtAdapter {
+pub struct TrameAdapter {
     #[cfg(windows)]
     adapter: Mutex<accesskit_windows::Adapter>,
     shared: Arc<Shared>,
@@ -684,16 +684,16 @@ fn guard<T>(dead: Option<&std::sync::atomic::AtomicBool>, fallback: T, f: impl F
     }
 }
 
-/// The ABI version (GT_A11Y_ABI): the toolkit refuses a library of another one.
+/// The ABI version (TRAME_A11Y_ABI): the toolkit refuses a library of another one.
 #[no_mangle]
-pub extern "C" fn gt_a11y_abi() -> u32 {
-    GT_A11Y_ABI
+pub extern "C" fn trame_a11y_abi() -> u32 {
+    TRAME_A11Y_ABI
 }
 
 /// Makes the adapter of a window (an HWND on Windows). Not while handling WM_GETOBJECT. `wake` is called (from any
 /// thread) when the toolkit's loop has something to do: an assistive technology asked for the tree, or for an action.
 #[no_mangle]
-pub extern "C" fn gt_a11y_new(window: *mut c_void, focused: i32, wake: extern "C" fn(*mut c_void), wake_user: *mut c_void) -> *mut GtAdapter {
+pub extern "C" fn trame_a11y_new(window: *mut c_void, focused: i32, wake: extern "C" fn(*mut c_void), wake_user: *mut c_void) -> *mut TrameAdapter {
     guard(None, std::ptr::null_mut(), || {
         let shared = Arc::new(Shared {
             actions: Mutex::new(VecDeque::new()),
@@ -705,7 +705,7 @@ pub extern "C" fn gt_a11y_new(window: *mut c_void, focused: i32, wake: extern "C
         let adapter = accesskit_windows::Adapter::new(accesskit_windows::HWND(window), focused != 0, Handler(Arc::clone(&shared)));
         #[cfg(not(windows))]
         let _ = (window, focused);
-        Box::into_raw(Box::new(GtAdapter {
+        Box::into_raw(Box::new(TrameAdapter {
             #[cfg(windows)]
             adapter: Mutex::new(adapter),
             shared,
@@ -719,7 +719,7 @@ pub extern "C" fn gt_a11y_new(window: *mut c_void, focused: i32, wake: extern "C
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gt_a11y_free(a: *mut GtAdapter) {
+pub unsafe extern "C" fn trame_a11y_free(a: *mut TrameAdapter) {
     if a.is_null() {
         return;
     }
@@ -729,7 +729,7 @@ pub unsafe extern "C" fn gt_a11y_free(a: *mut GtAdapter) {
 /// WM_GETOBJECT: 1 and *result set when the adapter answered (return *result from the window procedure), 0 when the
 /// window procedure passes the message on to DefWindowProc.
 #[no_mangle]
-pub unsafe extern "C" fn gt_a11y_wm_getobject(a: *mut GtAdapter, wparam: usize, lparam: isize, result: *mut isize) -> i32 {
+pub unsafe extern "C" fn trame_a11y_wm_getobject(a: *mut TrameAdapter, wparam: usize, lparam: isize, result: *mut isize) -> i32 {
     let Some(a) = a.as_ref() else { return 0 };
     if a.dead.load(std::sync::atomic::Ordering::SeqCst) || result.is_null() {
         return 0;
@@ -764,7 +764,7 @@ pub unsafe extern "C" fn gt_a11y_wm_getobject(a: *mut GtAdapter, wparam: usize, 
 /// 0: no assistive technology asked for the tree yet (build nothing); 1: one asked since the last update (send the
 /// whole tree); 2: active (send what changed).
 #[no_mangle]
-pub unsafe extern "C" fn gt_a11y_state(a: *const GtAdapter) -> i32 {
+pub unsafe extern "C" fn trame_a11y_state(a: *const TrameAdapter) -> i32 {
     let Some(a) = a.as_ref() else { return 0 };
     if a.dead.load(std::sync::atomic::Ordering::SeqCst) {
         return 0;
@@ -775,16 +775,16 @@ pub unsafe extern "C" fn gt_a11y_state(a: *const GtAdapter) -> i32 {
     if a.sent_any.load(std::sync::atomic::Ordering::SeqCst) { 2 } else { 0 }
 }
 
-/// Applies an update (GT_A11Y_APPLIED), raising the events it makes; GT_A11Y_INACTIVE when no assistive technology
-/// asked for the tree; GT_A11Y_INVALID when the update breaks the tree (nothing applied: send the whole tree again).
+/// Applies an update (TRAME_A11Y_APPLIED), raising the events it makes; TRAME_A11Y_INACTIVE when no assistive technology
+/// asked for the tree; TRAME_A11Y_INVALID when the update breaks the tree (nothing applied: send the whole tree again).
 #[no_mangle]
-pub unsafe extern "C" fn gt_a11y_update(a: *mut GtAdapter, u: *const GtUpdate) -> i32 {
-    let Some(a) = a.as_ref() else { return GT_A11Y_DEAD };
-    let Some(u) = u.as_ref() else { return GT_A11Y_INVALID };
+pub unsafe extern "C" fn trame_a11y_update(a: *mut TrameAdapter, u: *const TrameUpdate) -> i32 {
+    let Some(a) = a.as_ref() else { return TRAME_A11Y_DEAD };
+    let Some(u) = u.as_ref() else { return TRAME_A11Y_INVALID };
     if a.dead.load(std::sync::atomic::Ordering::SeqCst) {
-        return GT_A11Y_DEAD;
+        return TRAME_A11Y_DEAD;
     }
-    guard(Some(&a.dead), GT_A11Y_PANIC, || {
+    guard(Some(&a.dead), TRAME_A11Y_PANIC, || {
         let v = View {
             nodes: slice(u.nodes, u.node_count),
             ids: slice(u.ids, u.id_count),
@@ -796,7 +796,7 @@ pub unsafe extern "C" fn gt_a11y_update(a: *mut GtAdapter, u: *const GtUpdate) -
         let mut nodes = Vec::with_capacity(v.nodes.len());
         let mut shape = Vec::with_capacity(v.nodes.len());
         for n in v.nodes {
-            let Some(node) = make_node(&v, n) else { return GT_A11Y_INVALID };
+            let Some(node) = make_node(&v, n) else { return TRAME_A11Y_INVALID };
             shape.push((n.id, node.children().iter().map(|c| c.0).collect::<Vec<u64>>(), node.tree_id()));
             nodes.push((NodeId(n.id), node));
         }
@@ -831,7 +831,7 @@ pub unsafe extern "C" fn gt_a11y_update(a: *mut GtAdapter, u: *const GtUpdate) -
         // (what this update makes of it, which stands only if it is applied; this tree says where its focus is now)
         let mut deferred = a.deferred_focus.lock().ok().and_then(|d| *d).filter(|(t, _)| *t != tree_id);
         let checked = {
-            let Ok(m) = a.mirror.lock() else { return GT_A11Y_DEAD };
+            let Ok(m) = a.mirror.lock() else { return TRAME_A11Y_DEAD };
             let graft_of_focus = shape.iter().find(|s| s.0 == focus).map(|s| s.2).unwrap_or_else(|| {
                 m.trees.get(&tree_id).and_then(|t| t.grafts.get(&focus).copied())
             });
@@ -843,16 +843,16 @@ pub unsafe extern "C" fn gt_a11y_update(a: *mut GtAdapter, u: *const GtUpdate) -
             }
             m.check(tree_id, tree.as_ref().map(|t| t.root.0), focus, &shape)
         };
-        let Some(next) = checked else { return GT_A11Y_INVALID };
+        let Some(next) = checked else { return TRAME_A11Y_INVALID };
         let update = TreeUpdate { nodes, tree, tree_id, focus: NodeId(focus) };
         #[cfg(windows)]
         {
             let events = {
-                let Ok(mut ad) = a.adapter.lock() else { return GT_A11Y_DEAD };
+                let Ok(mut ad) = a.adapter.lock() else { return TRAME_A11Y_DEAD };
                 let mut update = Some(update);
                 let ev = ad.update_if_active(|| update.take().unwrap());
                 if update.is_some() {
-                    return GT_A11Y_INACTIVE; // (not active: the factory was not called)
+                    return TRAME_A11Y_INACTIVE; // (not active: the factory was not called)
                 }
                 ev
             };
@@ -877,7 +877,7 @@ pub unsafe extern "C" fn gt_a11y_update(a: *mut GtAdapter, u: *const GtUpdate) -
                 });
                 if let Some((parent, node)) = pending {
                     let events = {
-                        let Ok(mut ad) = a.adapter.lock() else { return GT_A11Y_APPLIED };
+                        let Ok(mut ad) = a.adapter.lock() else { return TRAME_A11Y_APPLIED };
                         ad.update_if_active(|| TreeUpdate { nodes: vec![], tree: None, tree_id: parent, focus: NodeId(node) })
                     };
                     if let Some(ev) = events {
@@ -885,19 +885,19 @@ pub unsafe extern "C" fn gt_a11y_update(a: *mut GtAdapter, u: *const GtUpdate) -
                     }
                 }
             }
-            GT_A11Y_APPLIED
+            TRAME_A11Y_APPLIED
         }
         #[cfg(not(windows))]
         {
             let _ = (update, next, deferred);
-            GT_A11Y_INACTIVE
+            TRAME_A11Y_INACTIVE
         }
     })
 }
 
 /// The window gained or lost the keyboard focus.
 #[no_mangle]
-pub unsafe extern "C" fn gt_a11y_window_focus(a: *mut GtAdapter, focused: i32) {
+pub unsafe extern "C" fn trame_a11y_window_focus(a: *mut TrameAdapter, focused: i32) {
     let Some(a) = a.as_ref() else { return };
     if a.dead.load(std::sync::atomic::Ordering::SeqCst) {
         return;
@@ -919,7 +919,7 @@ pub unsafe extern "C" fn gt_a11y_window_focus(a: *mut GtAdapter, focused: i32) {
 /// Takes the oldest action an assistive technology asked for: 1 and *out filled, 0 when there is none. out.value stays
 /// valid until the next call.
 #[no_mangle]
-pub unsafe extern "C" fn gt_a11y_take_action(a: *mut GtAdapter, out: *mut GtAction) -> i32 {
+pub unsafe extern "C" fn trame_a11y_take_action(a: *mut TrameAdapter, out: *mut TrameAction) -> i32 {
     let Some(a) = a.as_ref() else { return 0 };
     let Some(out) = out.as_mut() else { return 0 };
     guard(None, 0, || {
@@ -932,7 +932,7 @@ pub unsafe extern "C" fn gt_a11y_take_action(a: *mut GtAdapter, out: *mut GtActi
         };
         let Ok(mut last) = a.last_value.lock() else { return 0 };
         last.clear();
-        *out = GtAction {
+        *out = TrameAction {
             action: req.action as u32,
             data_kind: 0,
             target_node: req.target_node.0,

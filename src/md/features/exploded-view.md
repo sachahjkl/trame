@@ -15,10 +15,10 @@ browser's 3D view of its layers shows them. It is the author's tool, as the wire
   The alpha, fade and squish of its ancestors are not applied: each plane shows its boxes at full strength.
 - Each plane is a layer (`draw.push_plane` over the window's rect, at the window's own scale), drawn through a matrix:
   moved along z by `depth × spread`, the stack centred on z = 0, turned by `yaw` (about y) and `pitch` (about x)
-  round the window's centre, shrunk to fit, with a perspective. `draw.draw_planes` orders them (bsp.odin): parallel
+  round the window's centre, shrunk to fit, with a perspective. `draw.draw_planes` orders them (bsp.fm): parallel
   planes never cut each other, so the painter's order holds and nothing is split.
 - Overlays are boxes of the tree: menus, toasts and tooltips come out on their own depths. A view drawn in another
-  window (a view window, views.odin) has its own state and its own exploded view: one window shows only its own tree.
+  window (a view window, views.fm) has its own state and its own exploded view: one window shows only its own tree.
 
 ## Modes
 

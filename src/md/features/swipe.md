@@ -1,7 +1,7 @@
 # Swipe
 
 A viewer goes to the next or the previous picture when a person swipes two fingers across the touchpad. The code is
-`src/ui/swipe.odin`; the source of a scroll is in `src/platform`.
+`src/ui/swipe.fm`; the source of a scroll is in `src/platform`.
 
 ## The step
 

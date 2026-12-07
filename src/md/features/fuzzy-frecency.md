@@ -1,8 +1,8 @@
 # SIMD fuzzy matching and frecency
 
 Two pieces ported from modus (`work/fuzzymatch`) into `trame:ui`:
-1. **A portable SIMD vector fast path** (`src/ui/fuzzy_vectors.odin`) for `ui.fuzzy_score` (`fuzzy_score_folded`).
-2. **A storage-independent frecency model** (`src/ui/frecency.odin`: `ui.Frecency`), matching modus's exact rules so
+1. **A portable SIMD vector fast path** (`src/ui/fuzzy_vectors.fm`) for `ui.fuzzy_score` (`fuzzy_score_folded`).
+2. **A storage-independent frecency model** (`src/ui/frecency.fm`: `ui.Frecency`), matching modus's exact rules so
    both systems rank frequent and recent choices the same way.
 
 ## Vector fuzzy match
@@ -25,7 +25,7 @@ a 200 000-input deterministic fuzz test in `tests/fuzzy`.
 ## The frecency model
 
 Follows modus's `src/md/features/fuzzy_match.md` ("## The frecency model") verbatim so one model works with modus's
-private palette store and `gui_toolkit`'s program/LMDB stores:
+private palette store and Trame's program/LMDB stores:
 - **Key**: 64-bit FNV-1a hash of the name bytes (`0xCBF29CE484222325`, prime `0x100000001B3`), mapping 0 to 1.
 - **Use**: up to `FRECENCY_NAMES_PER_USE` (16) distinct non-empty names per use; destructive actions do not count;
   empty use still decays.

@@ -162,7 +162,7 @@ to date. `prune_generated` removes the pages the tool made (its name in their fi
 
 `render_markdown(source, &ctx)` gives the HTML of a document, its headings (`Heading`: level, text, unique `id`) and its plain
 text. It reads ATX headings (GitHub's ids, `heading_id`, each with its `#` anchor), paragraphs, hard breaks (two trailing
-spaces), `*emphasis*` and `_emphasis_` (not inside a word: `gui_toolkit`), `**strong**`, `` `code` ``, links with a title,
+spaces), `*emphasis*` and `_emphasis_` (not inside a word: `trame_ui`), `**strong**`, `` `code` ``, links with a title,
 pictures, `<autolinks>`, entities, backslash escapes, fenced code (` ``` ` or `~~~`), nested lists, blockquotes, thematic
 breaks, tables (aligned, in a `div.table-box`; a `|` in a code span does not split a cell) and HTML blocks that start with a
 known tag (copied). `Markdown_Context.link` says what a link's address becomes (`""`: as written). `markdown_title(md)` is the

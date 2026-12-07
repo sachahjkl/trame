@@ -50,7 +50,7 @@ given on the CPU, rasterises each frame on the CPU and gives the pixels to the w
   fidget's 1180 x 780 first screen took 346 ms on one core of a loaded machine, 31 to 90 ms in bands, 9 to 17 ms with
   the plain pixels skipped. Its first picture then shows at 87 to 175 ms (median 106) from the process's start, where
   the GPU's came at 270 to 470 ms (median 285), on lavapipe and Xvfb.
-- **The rasteriser is the shaders, in Odin.** `cpu_raster.odin` evaluates rect.wgsl's `ps_main` and slug.wgsl's
+- **The rasteriser is the shaders, in Formula.** `cpu_raster.fm` evaluates rect.wgsl's `ps_main` and slug.wgsl's
   `ps_slug` and `ps_slug_dual` per pixel, with the same formulas: the rounded rectangle's distance with the corner
   smoothing, the borders, the soft shapes, the analytic shadows, the gradients, the atlas glyphs with their text
   correction, the Slug coverage with its supersampling and its colour stripes, the clip shapes. It covers the pixels the
@@ -94,7 +94,7 @@ given on the CPU, rasterises each frame on the CPU and gives the pixels to the w
   `TOOLKIT_EARLY_DEVICE=0`. A loop that waits for the device (`host.ahead_due`) attaches its wake to it
   (`render.preload_when_done`).
   Refused: an `@(init)` of `host`, before main. Every process of the program's executable ran it, and most open no
-  window. Measured on lavapipe: a plugin's child (`--gt-plugin-host`) held 89 MB instead of 6 MB; a command that
+  window. Measured on lavapipe: a plugin's child (`--trame-plugin-host`) held 89 MB instead of 6 MB; a command that
   answers in 5 ms ended in 22 ms; a headless window (software device) opened in 383 to 674 ms instead of 122 to
   167 ms, because it waited for the early device of the other kind before it made its own. On a machine with a
   graphics card, each of them loaded its driver. hello's own gain was within the noise.

@@ -1,7 +1,7 @@
 # Tabs reordered by dragging (`Tabs_Options.reorder`): intent
 
-The code is `tabs_ex` (`src/ui/widgets_ext.odin`) on the pieces of `src/ui/reorder.odin` and one of the strip
-(`strip_nudge`, `src/ui/strip.odin`). How a program uses it: [docs/widgets.md](../../../docs/widgets.md).
+The code is `tabs_ex` (`src/ui/widgets_ext.fm`) on the pieces of `src/ui/reorder.fm` and one of the strip
+(`strip_nudge`, `src/ui/strip.fm`). How a program uses it: [docs/widgets.md](../../../docs/widgets.md).
 
 ## The request
 
@@ -12,14 +12,14 @@ own strip of boxes with `tab_face` (classeur, Wren) and its own drag.
 ## What exists, and why there is no second implementation
 
 - **The views' and the dock's strips do not reorder in place.** A drag of a view's tab lifts the view into an internal
-  window (`view_panel_drag`); a dock's tab shows the drop targets (`docking.odin`), its menu moves it along the strip.
+  window (`view_panel_drag`); a dock's tab shows the drop targets (`docking.fm`), its menu moves it along the strip.
   Neither slides tabs inside the strip, so nothing was there to share.
 - **`ui.Tab_Out` is a program's machine**, not `tabs_ex`'s: the program registers its bars, gives each tab's id and
   decides what a drop means (tab-drag-out.md). `tabs_ex` has labels and indices, no ids, no windows. The two do not
   meet: a program that drags tabs out of their window builds its own strip with `tab_face` and `Tab_Out`. A reorder
   starts only along the strip (`reorder_moved(…, .X, across = false)`), so a strip that later takes `Tab_Out` too keeps
   the move across the strip free for it.
-- **The geometry and the press are `reorder.odin`'s**: `reorder_begin` (the threshold, the grab),
+- **The geometry and the press are `reorder.fm`'s**: `reorder_begin` (the threshold, the grab),
   `reorder_item_pos` (where the held tab is), `reorder_slot_sized` (tabs of different widths), `reorder_edge_scroll`,
   `reorder_index_after` (what `list_move` returns). Tabs needed three things the list did not have, added there for
   every list: a cancel (`reorder_cancel`), the release of a drag (`reorder_released`) and whether a press dragged at

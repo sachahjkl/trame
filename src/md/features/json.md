@@ -35,9 +35,9 @@ that is no UTF-8 (raw or U+FFFD), a float read as an integer. One package fixes 
 
 ## Refused alternatives
 
-- **A JSON parser of our own, or a typed tree.** `std:encoding/json` parses correctly and is maintained with Odin.
+- **A JSON parser of our own, or a typed tree.** `std:encoding/json` parses correctly and is maintained with Formula.
 - **`json.marshal` / `json.unmarshal` for every case.** They fit a struct that mirrors the document. The protocols that
-  the programs speak have optional fields, unions by a `type` field and names that are not Odin names; a path read and
+  the programs speak have optional fields, unions by a `type` field and names that are not Formula names; a path read and
   a writer fit them better. A program can still use them where they fit.
 - **Reads that return `(value, ok)`.** Every caller wanted a default, and a pair cannot be used inside an expression;
   `get` and the explicit `default` cover the rare case that must know.
@@ -53,7 +53,7 @@ that is no UTF-8 (raw or U+FFFD), a float read as an integer. One package fixes 
 
 - The order of a parsed object's keys is lost (`json.Object` is a map). `write_value` writes them sorted, so the same
   value gives the same bytes.
-- The paths use Odin's implicit conversion into the `Step` union: a string literal is a key and an integer literal an
+- The paths use Formula's implicit conversion into the `Step` union: a string literal is a key and an integer literal an
   index, in one variadic list.
 - `tk_site`'s search index keeps its own string writer: it drops control characters on purpose (an index of plain
   text), which is no general JSON quoting.

@@ -1,9 +1,9 @@
 # The command palette: intent
 
 One palette for every program: the same look, the same keys, the same prefixes. The palette is `ui.Command_Palette`
-(`src/ui/palette.odin`), its commands and moves sources are in `src/ui/palette_sources.odin`, its settings source in
-`src/prefs_page/palette.odin`. It ranks with `ui.rank` (`src/ui/rank.odin`) and remembers with `ui.Choice_Memory`
-(`src/ui/choices.odin`). The API is in [docs/palette.md](../../../docs/palette.md). The keys of a command and the
+(`src/ui/palette.fm`), its commands and moves sources are in `src/ui/palette_sources.fm`, its settings source in
+`src/prefs_page/palette.fm`. It ranks with `ui.rank` (`src/ui/rank.fm`) and remembers with `ui.Choice_Memory`
+(`src/ui/choices.fm`). The API is in [docs/palette.md](../../../docs/palette.md). The keys of a command and the
 window commands are in [commands.md](commands.md). The views' moves are in [views.md](views.md).
 
 ## The problem
@@ -15,9 +15,9 @@ The programs have three palettes. They diverged.
   (`ui.View_Commands`). Then each program decodes the chosen index by ranges: `i < len(Action)`, then the settings,
   then the moves. Four copies of the same code. Each copy breaks when the table is made again between the choice and
   its reading.
-- **opencode native's palette** (`ocn/src/palette.odin`) has its own items, its own row, its own stamp and five
+- **opencode native's palette** (`ocn/src/palette.fm`) has its own items, its own row, its own stamp and five
   prefixes: `>` commands, `@` sessions and agents, `/` the server's commands, `#` models, `:` settings.
-- **Wren's palette** (`wren/src/browser/palette.odin`, 800 lines) has its own sources and prefixes: `>` commands,
+- **Wren's palette** (`wren/src/browser/palette.fm`, 800 lines) has its own sources and prefixes: `>` commands,
   `@` tabs, `:` preferences, `/` pages, `$` the vault. It also has nine settings of its own.
 
 The same character means different things: `/` is a server command in opencode native and a page in Wren; `@` is a
@@ -240,7 +240,7 @@ that the palette already has: a session deleted since is not listed.
 - **Wren**: its registry stays its own type (a name, a condition, an action around `ui.Command`). It gives a
   `[]ui.Command` table to the commands source at each registry version. Its sources: `@` the tabs and the closed tabs,
   `/` the visited pages and the bookmarks (alternate: "Open in a new tab"), `:` its own source over `about:config`, `$`
-  the vault. `palette.odin` goes, with its nine settings: the view remembers the width, the toolkit's constants give the
+  the vault. `palette.fm` goes, with its nine settings: the view remembers the width, the toolkit's constants give the
   rest.
 
 ## Decisions
@@ -386,8 +386,8 @@ the toolkit lacked. The answers, one API per need:
    `prefs_page.palette_commands` went; fidget uses the toolkit's palette.
 2. papier, inspecteur, cliche: the toolkit's sources, their decoding removed; cliche's add palette as a chooser.
 3. classeur: `@`, `/`, the alternates.
-4. opencode native: its sources; its `palette.odin` goes. `/` files after.
-5. Wren: the registry's table, its sources; its `palette.odin` goes.
+4. opencode native: its sources; its `palette.fm` goes. `/` files after.
+5. Wren: the registry's table, its sources; its `palette.fm` goes.
 
 ## The tests that break the design on day one
 

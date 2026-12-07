@@ -41,7 +41,7 @@ opencode native's grid of a shell, an optimised build, the interface's thread (t
 | At rest | 0.21 ms | 0.009–0.019 ms |
 | A line printed (one row records, the rest move) | 0.66 ms | 0.47 ms |
 
-The toolkit's bench (`tests/term/bench_test.odin`, opt-in): 40 rows of 120 cells of coloured words, the box's draw alone,
+The toolkit's bench (`tests/term/bench_test.fm`, opt-in): 40 rows of 120 cells of coloured words, the box's draw alone,
 an optimised build, the median of 300 draws over three runs. "Printing" includes reading the 4800 cells of the screen
 again (`refresh`).
 

@@ -7,7 +7,7 @@ built into the program: nothing ships beside it. The design and its refused alte
 
 ## Building it in
 
-Give the program's `toolbox.Project` the feature `Pdf`. Its build commands get `--define GT_PDF=true`, `build_native`
+Give the program's `toolbox.Project` the feature `Pdf`. Its build commands get `--define TRAME_PDF=true`, `build_native`
 builds the native library with the part `pdf`, and the notices name hayro and its crates (with the Foxit fonts it
 embeds for the standard fonts). Without the define, `pdf.available()` is false and `pdf.open` says `.Unavailable`.
 

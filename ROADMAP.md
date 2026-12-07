@@ -13,8 +13,8 @@
 
 ## Next
 
-- **Realign `froment.software`, `sacha.house`, downstream repos, and GitHub repository rename.** Rename
-  `sachahjkl/gui_toolkit` to `sachahjkl/trame` (with a classic English tombstone notice at the old name), update
+- **Realign `froment.software`, `sacha.house`, downstream repos, and GitHub repository rename.** Rename the legacy
+  repository to `sachahjkl/trame` (with a classic English tombstone notice at the old name), update
   `froment.software` and `sacha.house` descriptions to reference Trame, and realign all 12 downstream programs onto
   `trame:` and `https://trame.froment.software/`.
 - **Suite-wide naming and documentation pass.** Uniformise program name casing across every program, README, site and
@@ -29,7 +29,7 @@
   the installed program elevated (`--system update <file>`), which checks the signature again with its own key and
   places the file, in one prompt per update. Until then such an install says that an administrator updates it. Intent:
   [src/md/features/install-scope.md](src/md/features/install-scope.md).
-- **The programs offer the install for everyone.** Each program takes the new gui_toolkit: most change nothing
+- **The programs offer the install for everyone.** Each program takes the new Trame: most change nothing
   (`Setup_Options.scopes` is every scope by default); a task manager calls `task_manager_start(args)` and drops its
   hand-off; a program that must stay per person gives `scopes = {.User}`. `--install --everyone` on the command line
   comes with it. Intent: [src/md/features/install-scope.md](src/md/features/install-scope.md).
@@ -74,7 +74,7 @@
   `-check:darwin_arm64`), and every portable file names the system's facts, not the system (`SYSTEM_DIRECT3D`,
   `font.SYSTEM_RASTERIZER`); papier, classeur, inspecteur and cliche check theirs for macOS. What is left: opencode
   native and Wren check theirs. (The native library's links stay beside their `foreign` blocks, in
-  `font/backend_native.odin` and `mermaid.odin`: a `foreign import` is its file's.) A window there draws with the
+  `font/backend_native.fm` and `mermaid.fm`: a `foreign import` is its file's.) A window there draws with the
   Vulkan backend over MoltenVK, once it has a Metal surface (`VK_EXT_metal_surface`); until then macOS compiles and
   draws nothing.
 - **No test that crashes by chance on Linux.** Two CI runs stopped on an illegal instruction (an assertion or a bounds
@@ -150,15 +150,15 @@
   crop, turn and mark it. `trame:image`'s decoders, the thumbnails and the picture cache are there; it sits between cliche
   (capturing) and classeur (filing). After the launcher.
 - **An archive as a file source.** A zip or a tar opens as a folder in every program's file dialog, and its files are
-  copied out. classeur already browses zip, tar and tar.gz read-only over `trame:archive` (`fs/archive.odin`); the
+  copied out. classeur already browses zip, tar and tar.gz read-only over `trame:archive` (`fs/archive.fm`); the
   toolkit side is a `ui.File_Source` wrapper over another source, its reads off the interface's thread. Intent to
   write: the formats, read only or written, the index of a large archive.
 - **Tab tear-off and a tab dropped on another window.** A tab dragged out of its row opens in a new window; dropped on
-  another window's row, it moves there. `ui/reorder.odin` says when a drag leaves the row and where it lands; where
+  another window's row, it moves there. `ui/reorder.fm` says when a drag leaves the row and where it lands; where
   positions are not known (Wayland), a system drag carries the tab. classeur and Wren drop their own.
 - **A dock's tab dragged out of the window, and back.** A dock stack's tab dragged past the window's edge becomes a
   window of its own that follows the pointer, and dropped on a stack's strip of any window it docks there again, its
-  content's state kept. Borrowed from Wren's tab drag (`browser/tab_drag.odin`: the captured pointer, the window held
+  content's state kept. Borrowed from Wren's tab drag (`browser/tab_drag.fm`: the captured pointer, the window held
   where the tab was, xdg-toplevel-drag on Wayland or a system drag where positions are not known); today a dock's tab
   only floats inside its window.
 - **Places, volumes and network locations in the file picker.** The places column shows the drives with their free
@@ -173,16 +173,16 @@
 - **Name patterns.** A file name made from a pattern ({name}, {ext}, {n:3}, {date}, {time}) the same way in cliche's
   saves, classeur's batch rename, papier's Save as and feuille's page extracts.
 - **Wren's crash stacks and poison allocator for every program.** A crash report with a named stack in every program,
-  and freed memory caught in the checks. Wren's `crashtrace` and `poison.odin` move to `trame:crash` and `trame:testkit`.
+  and freed memory caught in the checks. Wren's `crashtrace` and `poison.fm` move to `trame:crash` and `trame:testkit`.
 - **papier's thumbnails on `ui.Thumb_Cache`.** papier keys a thumbnail by its content's hash: the cache takes a key
-  that is not a path, and papier drops `thumbs.odin`.
+  that is not a path, and papier drops `thumbs.fm`.
 - **cliche's history grid on the table's cards.** Its grid and thumbnails become a `ui.Table` card view and
   `ui.Thumb_Cache`.
 - **feuille's marks on `trame:marks`.** Once the mark editor is in, feuille's text and shapes on a page use it, in page
   points, and its PDF writer stamps them.
 - **Wren on the toolkit's lints, test scheduler and DevTools server.** Wren drops its globals and case lints, its test
   scheduler and its CDP server for `tests/globals`, `tools/run_tests` and `trame:devtools`.
-- **classeur's tab reorder on `ui/reorder.odin`.** Its own slot and drag code goes; its drop onto another panel stays,
+- **classeur's tab reorder on `ui/reorder.fm`.** Its own slot and drag code goes; its drop onto another panel stays,
   with the tear-off above.
 
 - **A node graph's links from the keyboard and in the accessibility tree.** A selected node's links listed for a screen

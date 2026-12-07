@@ -15,7 +15,7 @@ client now uses this package; opencode native can drop ureq and tungstenite for 
   the connection open.
 - **On Linux the WebSocket is ours, over curl's raw connection.** `CURLOPT_CONNECT_ONLY` = 1, then `curl_easy_send` and
   `curl_easy_recv` (libcurl 7.18.1): we write the upgrade, check `Sec-WebSocket-Accept` and speak the frames
-  (`frame.odin`). Distributions build libcurl without its WebSocket API (nixpkgs: `websocketSupport ? false`; before
+  (`frame.fm`). Distributions build libcurl without its WebSocket API (nixpkgs: `websocketSupport ? false`; before
   8.11 it was off by default), and `trame:cdp` drives every program's automation through this socket: a dependency on that
   API breaks them on such a machine.
 - **A `ws://` socket to this machine is a TCP connection of our own, with no libcurl (Linux).** The host is a loopback
@@ -25,8 +25,8 @@ client now uses this package; opencode native can drop ureq and tungstenite for 
   whose shell did not list curl lost its live tests: `ws_connect` answered `.No_Client`. The connection is non-blocking,
   bounded by `connect_bound`, with `TCP_NODELAY` as libcurl sets it (a call and its answer are small writes: Nagle's
   wait and the delayed acknowledgement add 40 ms to each). `localhost` goes through libcurl: it is a name to look up.
-- **One codec in the toolkit.** `frame.odin` is the codec `trame:cdp` had, moved here and made private; its tests came with
-  it. `trame:cdp` uses `ws_*`. The devtools server (`src/devtools/server.odin`) speaks the server's side and keeps its own.
+- **One codec in the toolkit.** `frame.fm` is the codec `trame:cdp` had, moved here and made private; its tests came with
+  it. `trame:cdp` uses `ws_*`. The devtools server (`src/devtools/server.fm`) speaks the server's side and keeps its own.
 - **TLS asks for HTTP/1.1.** `CURL_HTTP_VERSION_1_1` keeps ALPN from agreeing on HTTP/2, where an upgrade does not
   exist. A proxy is a tunnel (`HTTPPROXYTUNNEL`): it carries the bytes and answers nothing for the server.
 - **Every call blocks, on a worker.** As `request`. A stream or a socket lives on a thread of its own, never the

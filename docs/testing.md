@@ -3,8 +3,8 @@
 `./build/run_tests` runs every test package of this system, side by side, each its own process (`-list` names them; the first lines of
 `tools/run_tests/main.fm` give the flags). On Windows it runs itself on a desktop of its own: what a test opens can take nobody's focus, mouse or keyboard.
 `./build/run_tests <name>` runs one package with what its line gives it: its defines, one test at a time when it
-builds an interface, the failure hooks, and on Linux the native text library. A bare `formula build --test tests/<name>`
--collection:trame=src` (the tests import the toolkit as `trame:`) has none of these, so a test that draws text or drives the ui package's state fails there for no fault of its own: use `run_tests`.
+builds an interface, the failure hooks, and on Linux the native text library. A bare `formula build --test tests/<name>
+--collection trame=src --collection vendor=vendor` (the tests import the toolkit as `trame:`) has none of these, so a test that draws text or drives the ui package's state fails there for no fault of its own: use `run_tests`.
 A new package is a line of the list in
 `tools/run_tests/main.fm`.
 
@@ -15,7 +15,7 @@ and `WAYLAND_DISPLAY` go, the session bus is one where nothing answers, Vulkan's
 implicit layers off, EGL's vendor is Mesa's, VA-API finds no driver. A test that needs a display starts its own server
 and names it in `TRAME_TEST_DISPLAY` (X11's `DISPLAY`, or the Wayland socket's path): `trame desktop_tests` and
 `toolbox.sway_start` do. One that needs a bus starts a `dbus-daemon` and sets `DBUS_SESSION_BUS_ADDRESS` itself, or names
-it in `GT_TEST_BUS` for its children. A test of a machine without a driver keeps what it names (files that do not exist).
+it in `TRAME_TEST_BUS` for its children. A test of a machine without a driver keeps what it names (files that do not exist).
 The programs that the tools start (program sessions, `tk` screenshots, the timeline test) get the same environment. Why:
 [src/md/infrastructure/test-isolation.md](../src/md/infrastructure/test-isolation.md).
 
@@ -79,7 +79,7 @@ The rules:
   `session.capture_float` gives its values as they are stored (`render.read_pixels_float`), and
   `session.out_of_range(img, least_alpha, margin)` finds a value that is not finite or out of [0, 1], or an alpha under
   `least_alpha` (`1 - margin` for a scene that must be opaque). `tests/partial_redraw` runs its scenes in both formats.
-- **What blocks the window**: with `TOOLKIT_BLOCKING_CHECK` (a program's tests have it: `toolbox.odin_command`), a session
+- **What blocks the window**: with `TOOLKIT_BLOCKING_CHECK` (a program's tests have it: `toolbox.formula_command`), a session
   counts the calls that wait on the system in its frames (`Session.blocking`) and the test fails at its end for any;
   `session.allow_blocking(s)` for a test of a step meant to wait ([tasks.md](tasks.md), "Finding what blocks").
 - **Partial redraw**: `session.damage_verify(s)` turns partial redraw on and draws each partial frame whole on the side;
@@ -88,7 +88,7 @@ The rules:
   frame differed from the whole one or the last frame is not opaque (`session.expect_opaque`). On a software device the
   verify draws each frame twice: keep a package of such scenes small (`tests/partial_redraw`,
   `tests/partial_redraw_layers`, each a process of its own under the CI's 420 s; when one grows past it, its scenes
-  split into two steps of `tools/run_tests` by `#config(TEST, false)_NAMES`, as `partial_redraw_buttons`).
+  split into two steps of `tools/run_tests` by `TRAME_TEST_NAMES`, as `partial_redraw_buttons`).
 - **The globals**: `tests/globals` reads the packages' sources (next to it, not from the working directory) and checks every package-level variable against `tools/globals_allowed.txt` (getting-started.md, "Where state lives").
 - **The case of names**: `tests/unicode_case` reads the sources the same way and fails on a call of `strings.to_lower` / `to_upper` / `equal_fold` or `unicode.to_lower` / `to_upper` that `tools/unicode_case_allowed.txt` does not list with why: they fold by Unicode (the Kelvin sign U+212A is `k` to them), names and protocols take `ascii.lower`, `ascii.equal_fold`...
 - **What needs a real window** stays in `tests/window`, `tests/cursors`, `tests/tray`: hidden windows, fed the system's messages, on the runner's desktop. **What needs a real server** on Linux: `trame desktop_tests`. Each server and the test program run in a process group of their own, stopped whole when they end, on a failure, a time limit or a signal to `tk`; their output goes to files, the test program's printed when it ends.

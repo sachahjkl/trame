@@ -1,6 +1,6 @@
 # The middle press: a box or autoscroll
 
-A middle press in a scroll area starts autoscroll (`src/ui/autoscroll_region.odin`, [docs/autoscroll.md](../../../docs/autoscroll.md)).
+A middle press in a scroll area starts autoscroll (`src/ui/autoscroll_region.fm`, [docs/autoscroll.md](../../../docs/autoscroll.md)).
 A box that takes the middle button keeps it, as in a browser: a link opens in a new tab, a tab closes.
 
 The box says it with `.Middle_Click`. A middle press on such a box, or on a box inside it, starts no autoscroll; the

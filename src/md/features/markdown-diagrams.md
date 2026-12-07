@@ -46,7 +46,7 @@ out the blocks with `trame:mermaid`, for each theme lightness, and kept the draw
   (`Diagram.why`) is for a program that wants to say it.
 
 - **The engine is merman** (native/mermaid), Mermaid's parser, layouts and SVG ported to Rust. Its labels are SVG text
-  (`htmlLabels: false`), in the classic look; its colours are in a style sheet, which the svg package reads (css.odin).
+  (`htmlLabels: false`), in the classic look; its colours are in a style sheet, which the svg package reads (css.fm).
   On a flowchart of nested subgraphs it took 4 ms.
 
 ## Refused

@@ -41,7 +41,7 @@ with a text that is no diagram. `mermaid.to_svg` gives the SVG itself.
 
 The layout is [merman](https://github.com/Latias94/merman)'s (Mermaid's parser, layouts and SVG in Rust, MIT or Apache-2.0; native/mermaid), built by `tools/trame build_native` (its part `mermaid`) into
 `build/native/trame_native.lib` (`libtrame_native.a` on Linux), which the package links. A program that has a Rust library of
-its own builds `gt_mermaid` into it (`gt_mermaid = { path = "…/native/mermaid" }`, its `gt_mermaid_*` functions stay
+its own builds `trame_mermaid` into it (`trame_mermaid = { path = "…/native/mermaid" }`, its `trame_mermaid_*` functions stay
 exported) and builds with `-define:MERMAID_NATIVE_LINK=false`, as for the text backend.
 
 ### A graph laid out in another direction

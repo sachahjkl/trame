@@ -1,6 +1,6 @@
 # Tool bars
 
-One bar API (`ui.toolbar`, `src/ui/toolbar.odin`) for every bar of tools that a window can be too narrow for. The
+One bar API (`ui.toolbar`, `src/ui/toolbar.fm`) for every bar of tools that a window can be too narrow for. The
 program declares each tool once. The toolkit shows it in the bar, or elsewhere when the bar has no room for it.
 
 ## Purpose

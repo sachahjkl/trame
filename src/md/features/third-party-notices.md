@@ -6,7 +6,7 @@ writes.
 
 ## What a program states
 
-The toolkit knows its own works (its licence, fonts, icons, Odin's core library) and its native libraries
+The toolkit knows its own works (its licence, fonts, icons, Formula's standard library) and its native libraries
 (`native_crates(features)`). A program states the rest in its `Project`:
 
 - `crates`: the Cargo manifests of its own Rust libraries (opencode native's `native/ocn_native/Cargo.toml`).
@@ -14,7 +14,7 @@ The toolkit knows its own works (its licence, fonts, icons, Odin's core library)
   the licence's file in the project or its text.
 
 One file per project. A program's crates and the toolkit's are deduplicated by name and version: a program that builds
-the toolkit's crates into its own library (gt_webp, gt_mermaid by path) lists each crate once.
+the toolkit's crates into its own library (trame_webp, trame_mermaid by path) lists each crate once.
 
 ## One file for every target
 

@@ -66,7 +66,7 @@ calls `raise_window_token(w, token)` (Windows: `raise_window`). Windows: `raise_
 The desktop finds the program's `<id>.desktop` by it, for the icon and the name in a task bar. Without a call, the id is
 the executable's file name. On Windows it does nothing. There, every window of the program (main, secondary, overlay) takes
 the executable's icon (resource 1, at the sizes of the taskbar and of the title: `hIcon` and `hIconSm` of the window
-class), and the process declares the AppUserModelID of its build (`-define:GT_AUMID`, `project_aumid` of trame:toolbox)
+class), and the process declares the AppUserModelID of its build (`-define:TRAME_AUMID`, `project_aumid` of trame:toolbox)
 before the first window, unless the program declared one already (`desktop.set_process_identity`, `notify_set_app`). `app_user_model_id(publisher, name)` is
 the rule both derive the id with: each in PascalCase of ASCII letters and digits, joined by a dot (`Froment Software`,
 `opencode native`: `FromentSoftware.OpencodeNative`).

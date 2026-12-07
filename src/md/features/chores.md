@@ -24,7 +24,7 @@ dialogs, the picker's reads). `ui.chores_stop` ends it at a program's end.
 
 ## The test that breaks it
 
-`tests/post/task_test.odin`, `a_task_after_an_app_that_stopped_the_chores_answers`: two apps in turn in one process,
+`tests/post/task_test.fm`, `a_task_after_an_app_that_stopped_the_chores_answers`: two apps in turn in one process,
 each stops the chores as a program ends; the second's task must answer.
 `a_chore_that_asks_for_more_while_the_chores_stop_is_refused`: a chore running at the stop asks for one more; it must be
 refused and never run.

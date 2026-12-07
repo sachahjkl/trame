@@ -44,8 +44,8 @@ administrator, elevated) runs it. That is a privilege escalation from the user t
   `<registry_mark>Previous` keeps it in the same key, and `<registry_mark>` (the AppUserModelID) marks the key as
   the program's. Off does not touch a Debugger that another program set after ours: only the marks go.
 - An Uninstall gives Task Manager back first, in the machine half. If the person declines, nothing is removed.
-- The rules on the values are pure (`image_options_on`, `image_options_off` in task_manager.odin) and tested on
-  every system. task_manager_windows.odin reads and writes the key.
+- The rules on the values are pure (`image_options_on`, `image_options_off` in task_manager.fm) and tested on
+  every system. task_manager_windows.fm reads and writes the key.
 - The key is the machine's and so is the install: an uninstall takes the part away for every account.
 
 ### The command line that Windows gives

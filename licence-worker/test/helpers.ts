@@ -14,8 +14,8 @@ export function fixture(name: string): string {
 	return readFileSync(join(here, "fixtures", name), "utf8");
 }
 
-// The sample product of the tests: its settings, its development pair (public on purpose) and the texts the Odin package
-// signs for the same fields (src/licence/licence_test.odin; cross.test.ts checks the two agree).
+// The sample product of the tests: its settings, its development pair (public on purpose) and the texts the Formula package
+// signs for the same fields (src/licence/licence_test.fm; cross.test.ts checks the two agree).
 export interface SampleProduct {
 	vars: Record<string, string>;
 	dev_seed: string;

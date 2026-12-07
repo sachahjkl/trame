@@ -1,6 +1,6 @@
 # Commands: a key that types text, the window's commands
 
-A program names its commands once, in a table of `ui.Command` (`src/ui/commands.odin`). The table gives the keys, the
+A program names its commands once, in a table of `ui.Command` (`src/ui/commands.fm`). The table gives the keys, the
 menus' and the tooltips' key texts, the palette's commands source and the sheet. This file records two rules of that
 table: what a key that types text may do, and where a window command's key works. The API is in
 [docs/commands.md](../../../docs/commands.md).

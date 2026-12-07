@@ -62,12 +62,12 @@ centred under the whole row, read as the form's and not the field's.
 
 ## The tests
 
-`tests/scenarios/form_row_test.odin`:
+`tests/scenarios/form_row_test.fm`:
 
 - Three rows (a dropdown 150 px wide, a `fill()` line edit, a text edit 120 px tall): every field starts at one x,
   at the end of its label; every label's top is its field's top; the longest label's words end one `CONTROL_GAP`
   (± 1 px) before its field; the row of the text edit is as tall as the text edit.
-- `tests/examples/fidget_test.odin`, `fidget_field_notes_start_at_their_field`: a note's box starts at its field's
+- `tests/examples/fidget_test.fm`, `fidget_field_notes_start_at_their_field`: a note's box starts at its field's
   x, under it, and the field is named by its row's label.
 - A form 360 px wide with a label longer than its cap: the label wraps on more than one line, the column is within
   40 % of the form, the fields still start at one x.

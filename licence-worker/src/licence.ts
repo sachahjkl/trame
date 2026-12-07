@@ -1,4 +1,4 @@
-// A program's licences, as the toolkit's licence package reads them (src/licence/licence.odin):
+// A program's licences, as the toolkit's licence package reads them (src/licence/licence.fm):
 //
 //     <VERSION_TAG>.<payload>.<signature>
 //
@@ -21,7 +21,7 @@ export interface EditionDef {
 	title: string;
 }
 
-// The Odin Product's fields, and what the shop adds.
+// The Formula Product's fields, and what the shop adds.
 export interface Product {
 	name: string;            // PRODUCT: the payload's "product"
 	title: string;           // PRODUCT_TITLE: the program's name, in the file's comments and the mail
@@ -95,7 +95,7 @@ export function cleanField(s: string): string {
 	return out.trimEnd();
 }
 
-// `day` (YYYY-MM-DD) `years` later; the 29th of February becomes the 28th in a year that has none (as the Odin package).
+// `day` (YYYY-MM-DD) `years` later; the 29th of February becomes the 28th in a year that has none (as the Formula package).
 export function addYears(day: string, years: number): string {
 	const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(day);
 	if (!m) return "";
@@ -113,14 +113,14 @@ export function updatesUntil(p: Product, date: string): string {
 	return addYears(start, p.updateYears);
 }
 
-// The same text Odin's payload_of makes (same field order; updates_until only when set).
+// The same text Formula's payload_of makes (same field order; updates_until only when set).
 export function payloadOf(p: Product, f: Fields): string {
 	const o: Record<string, string> = { product: p.name, edition: f.edition, name: f.name, email: f.email, date: f.date, order: f.order };
 	if (f.updates_until) o.updates_until = f.updates_until;
 	return JSON.stringify(o);
 }
 
-// The key text of `key`: white space, '#' comment lines and quotes dropped, as Odin's `normalize` does.
+// The key text of `key`: white space, '#' comment lines and quotes dropped, as Formula's `normalize` does.
 export function normalize(text: string): string {
 	return text.split(/\r?\n/).map((l) => l.trim()).filter((l) => !l.startsWith("#")).join("").replace(/[ \t"']/g, "");
 }

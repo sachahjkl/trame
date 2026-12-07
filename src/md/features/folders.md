@@ -26,7 +26,7 @@ Apple's guide: settings, data and state in `~/Library/Application Support/<vendo
 program's own files, not `~/Library/Preferences`' plists), its cache in `~/Library/Caches/<vendor>/<Title>`, its logs
 in `~/Library/Logs/<vendor>/<Title>` (where Console.app looks), its runtime files in the user's `$TMPDIR`. These are
 said already, for the setup's field and `user_dir`; the bundle itself waits for a Mac to test it
-(`src/desktop/integration_darwin.odin`).
+(`src/desktop/integration_darwin.fm`).
 
 ## A program's folder: its vendor's, then its own
 

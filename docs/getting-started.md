@@ -18,16 +18,16 @@ The default Windows build (Direct3D 12, DirectWrite, no AccessKit) uses only For
 ```sh
 mkdir myapp && cd myapp
 git init
-git submodule add https://github.com/sachahjkl/gui_toolkit ext/gui_toolkit
-git -C ext/gui_toolkit tag -l                # list published versions
-git -C ext/gui_toolkit checkout vX.Y.Z       # pin to a release tag
+git submodule add https://github.com/sachahjkl/trame ext/trame
+git -C ext/trame tag -l                # list published versions
+git -C ext/trame checkout vX.Y.Z       # pin to a release tag
 mkdir -p app build                           # create the output directory before compiling
 ```
 
 `examples/hello/main.fm` is the smallest complete application: a label, a text field, and a button that counts clicks. Copy it into `app/main.fm`, change `#module hello` to `#module myapp`, and compile it using the `trame` and `vendor` collections:
 
 ```sh
-formula build --emit-obj --collection trame=ext/gui_toolkit/src --collection vendor=ext/gui_toolkit/vendor app -o build/myapp.o
+formula build --emit-obj --collection trame=ext/trame/src --collection vendor=ext/trame/vendor app -o build/myapp.o
 cc -no-pie build/myapp.o -lm -ldl -lpthread -o build/myapp
 ./build/myapp                  # open the window
 ./build/myapp --frames=3       # render three hidden frames, print box count, and exit 0
@@ -148,7 +148,7 @@ Run `./build/trame build <example> [-debug]` (or `./build.sh` / `build.bat`) ins
 | Define | Values | Requirements |
 |---|---|---|
 | `TOOLKIT_RENDER` | `auto` (Windows default: Direct3D 12 with Vulkan fallback; embeds the Agility SDK fetched by `trame fetch_d3d12`), `d3d12` (Windows Direct3D 12 only), `vulkan` (Linux default; optional on Windows, see [rendering.md](rendering.md)) | Vulkan 1.3 driver on Linux or Windows Vulkan fallback. |
-| `FONT_BACKEND` | `dwrite` (Windows default), `native` (required on Linux) | `native` requires `./build/trame build_native -features:text`, producing `ext/gui_toolkit/build/native/trame_native.lib` or `libtrame_native.a`. |
+| `FONT_BACKEND` | `dwrite` (Windows default), `native` (required on Linux) | `native` requires `./build/trame build_native -features:text`, producing `ext/trame/build/native/trame_native.lib` or `libtrame_native.a`. |
 | `A11Y_ACCESSKIT` | `false` (default), `true` | `true` requires `./build/trame build_native -features:a11y`. |
 | `FONT_TEXT_RENDERER` | `atlas` (Windows default), `slug` (Linux default and optional on Windows) | No external dependency; Slug renders glyph outlines directly on the GPU. |
 | `TRAME_DEVTOOLS` | `true` in `-debug` builds and tests, `false` in release builds | Enables the CDP endpoint of `devtools.start_from_env` in release builds ([devtools.md](devtools.md)). |
@@ -200,5 +200,5 @@ All per-window and per-application state belongs in caller-owned structs (`platf
 - **Hit-testing non-button boxes**: use `ui.pointer_on(box)` instead of checking raw rectangle bounds, because `ui.pointer_on` accounts for overlapping siblings and floating panels. For batched per-event positions, use `ui.pointer_on_at(box, p)` and `ui.hit_box_at(p)`.
 - **Per-frame temporary allocations**: call `free_all(context.temp_allocator)` at the end of every frame, and call `ui.line_edit_destroy` when discarding owned `Line_Edit` structs.
 - **Asserts in Windows tests**: catch expected assertions on a dedicated thread as shown in `tests/ui_robust/nested_build_test.fm`.
-- **Stale native libraries**: after updating `ext/gui_toolkit`, run `./build/trame build_native` so `libtrame_native.a` / `trame_native.lib` matches the updated Formula declarations.
+- **Stale native libraries**: after updating `ext/trame`, run `./build/trame build_native` so `libtrame_native.a` / `trame_native.lib` matches the updated Formula declarations.
 - **Hidden console output on Windows**: redirect standard output to a file or omit `/SUBSYSTEM:WINDOWS` while debugging.

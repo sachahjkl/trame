@@ -7,8 +7,8 @@ empty cell is a bug to fix or a decision written below. How a program uses the w
 
 ## The table
 
-Read from the code of `src/ui` (widgets.odin, widgets_ext.odin, line_edit.odin, text_edit.odin, color_picker.odin,
-hotkey_field.odin, split.odin). "gen." is the rule every box has: a tooltip is the program's from the box's signal
+Read from the code of `src/ui` (widgets.fm, widgets_ext.fm, line_edit.fm, text_edit.fm, color_picker.fm,
+hotkey_field.fm, split.fm). "gen." is the rule every box has: a tooltip is the program's from the box's signal
 (`hover_tip`, `label_tip`), and `push_disabled` fades any widget and takes its presses.
 
 | Widget | Wheel | Keys | Tab stop | Screen reader | Context menu | Disabled | Tooltip | Shift step | Typed value | Reset (double click) |

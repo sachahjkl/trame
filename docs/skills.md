@@ -22,11 +22,11 @@ Add the Trame skill catalog URL to `opencode.json` in your project or in `~/.con
 
 OpenCode fetches the skill catalog from that URL and refreshes it whenever the toolkit release version changes.
 
-Alternatively, download `trame-skills.zip` from the [latest release](https://github.com/sachahjkl/gui_toolkit/releases/latest) and unpack its `trame/` directory into `~/.config/opencode/skills`.
+Alternatively, download `trame-skills.zip` from the [latest release](https://github.com/sachahjkl/trame/releases/latest) and unpack its `trame/` directory into `~/.config/opencode/skills`.
 
 ## Install in Claude Code
 
-Download `trame-skills.zip` from the [latest release](https://github.com/sachahjkl/gui_toolkit/releases/latest) and unpack `trame/` into `~/.claude/skills` for all projects, or into `.claude/skills` inside one repository.
+Download `trame-skills.zip` from the [latest release](https://github.com/sachahjkl/trame/releases/latest) and unpack `trame/` into `~/.claude/skills` for all projects, or into `.claude/skills` inside one repository.
 
 ## Pin to a release version
 

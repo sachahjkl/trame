@@ -44,7 +44,7 @@ font: the glyphs of the characters, `.notdef` and the parts of a composite glyph
 a new character map, no glyph names, no ligatures (GSUB).
 
 A program's tool does both with `.Lucide_Subset` in `Project.features`: `build_native` writes the file, and
-`odin_command` passes the define to every command but `check` once the file is there. whatsnew: 25 icons, 10 KB
+`formula_command` passes the define to every command but `check` once the file is there. whatsnew: 25 icons, 10 KB
 instead of 917 KB.
 
 ## A program's own icons

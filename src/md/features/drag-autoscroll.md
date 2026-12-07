@@ -1,7 +1,7 @@
 # Drag autoscroll
 
 A selection that a person drags to the edge of a scroll view scrolls that view, so a selection can span several
-screens. The code is `src/ui/drag_autoscroll.odin`.
+screens. The code is `src/ui/drag_autoscroll.fm`.
 
 ## The mechanism
 

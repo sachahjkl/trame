@@ -62,4 +62,4 @@ if !base.may_start(path) { ... }                                // process.start
 | `trusted_program(path) -> bool` | a full path in an administrator's folder: a file directly in System32 or SysWOW64 (their subfolders are not: some are the users'), System32's `WindowsPowerShell\v1.0`, anything under Program Files and Program Files (x86), never a path with a stream (`:`); Linux: the Nix store, `/run/current-system/sw`, `/usr`, `/bin`, `/sbin`, `/lib`. Never a bare name |
 | `may_start(path) -> bool` | not restricted, or `trusted_program` |
 | `dll_search_restrict()` | Windows: a library loaded by name comes from the program's folder or System32 only (SetDefaultDllDirectories); `host.program_start` calls it first |
-| `GT_ELEVATED_UNRESTRICTED` | `#config`, on in test builds and in tk's builds with the devtools endpoint: `restrict_if_elevated` does nothing (CI runners are administrators or root); the toolbox's `build release` refuses it |
+| `TRAME_ELEVATED_UNRESTRICTED` | `#config`, on in test builds and in tk's builds with the devtools endpoint: `restrict_if_elevated` does nothing (CI runners are administrators or root); the toolbox's `build release` refuses it |

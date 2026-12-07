@@ -16,7 +16,7 @@ a renderer uses.
 
 Direct3D 12 needs shader model 6.9. The program carries the Agility SDK's runtime compressed with `trame:flate`
 (`D3D12Core.dll.zlib`, embedded and pinned by the raw DLL's SHA-256): the first device of a process verifies an existing copy
-in `%LOCALAPPDATA%\gui_toolkit\d3d12\<sha256>\` by SHA-256 without decompressing, or decompresses and writes it once (flushed
+in `%LOCALAPPDATA%\trame\d3d12\<sha256>\` by SHA-256 without decompressing, or decompresses and writes it once (flushed
 with `FlushFileBuffers` before closing), and loads it through `ID3D12SDKConfiguration1::CreateDeviceFactory`. No DLL stands
 beside the program. Adapter enumeration checks DXGI descriptions and `EnumOutputs(0)` before creating a device so sleeping
 Optimus discrete GPUs are not woken and display-driving GPUs are preferred over display-less iGPUs. If hardware Direct3D 12

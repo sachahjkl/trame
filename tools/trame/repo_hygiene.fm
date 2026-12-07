@@ -1,0 +1,134 @@
+#module trame
+
+// Repository hygiene check: scans tracked text files for stale compiler names, legacy file extensions, old repository names, and legacy prefix tokens.
+
+fmt :: #import "std:format"
+#import "std:strings"
+#import "std:collections"
+
+@(private = "file")
+stale_ascii_lower :: proc(b: byte) -> byte {
+	if b >= 'A' && b <= 'Z' { return b + 32 }
+	return b
+}
+
+@(private = "file")
+is_alnum :: proc(b: byte) -> bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+@(private = "file")
+is_word_byte :: proc(b: byte) -> bool {
+	return is_alnum(b) || b == '_'
+}
+
+@(private = "file")
+is_legacy_prefix_at :: proc(s: string, at: int) -> bool {
+	if at + 4 > len(s) { return false }
+	if at > 0 && is_word_byte(s[at - 1]) { return false }
+	n := s[at + 3]
+	if s[at] == 'g' && s[at + 1] == 't' {
+		if s[at + 2] == '_' { return (n >= 'a' && n <= 'z') || (n >= '0' && n <= '9') || n == '_' }
+		if s[at + 2] == ':' { return (n >= 'a' && n <= 'z') || n == '_' }
+		return false
+	}
+	if s[at] == 'G' && s[at + 2] == '_' {
+		if s[at + 1] == 'T' { return (n >= 'A' && n <= 'Z') || (n >= '0' && n <= '9') || n == '_' }
+		if s[at + 1] == 't' { return is_word_byte(n) }
+	}
+	return false
+}
+
+@(private = "file")
+is_legacy_name_at :: proc(s: string, at: int) -> bool {
+	if at + 4 > len(s) { return false }
+	return stale_ascii_lower(s[at]) == 'o' &&
+		stale_ascii_lower(s[at + 1]) == 'd' &&
+		stale_ascii_lower(s[at + 2]) == 'i' &&
+		stale_ascii_lower(s[at + 3]) == 'n'
+}
+
+@(private = "file")
+is_legacy_repo_at :: proc(s: string, at: int) -> bool {
+	if at + 11 > len(s) { return false }
+	return stale_ascii_lower(s[at]) == 'g' &&
+		stale_ascii_lower(s[at + 1]) == 'u' &&
+		stale_ascii_lower(s[at + 2]) == 'i' &&
+		s[at + 3] == '_' &&
+		stale_ascii_lower(s[at + 4]) == 't' &&
+		stale_ascii_lower(s[at + 5]) == 'o' &&
+		stale_ascii_lower(s[at + 6]) == 'o' &&
+		stale_ascii_lower(s[at + 7]) == 'l' &&
+		stale_ascii_lower(s[at + 8]) == 'k' &&
+		stale_ascii_lower(s[at + 9]) == 'i' &&
+		stale_ascii_lower(s[at + 10]) == 't'
+}
+
+// Excludes generated changelogs and third-party trees.
+stale_legacy_skip_path :: proc(rel: string) -> bool {
+	return rel == "CHANGELOG.md" ||
+		strings.has_prefix(rel, "ext/") ||
+		strings.has_prefix(rel, "vendor/")
+}
+
+@(private = "file")
+line_has_stale_ref :: proc(rel, line: string) -> (reason: string, found: bool) {
+	skip_compiler := strings.has_prefix(rel, "src/syntax/")
+	for i := 0; i < len(line); i += 1 {
+		if is_legacy_repo_at(line, i) {
+			return "stale repository name", true
+		}
+		if is_legacy_prefix_at(line, i) {
+			return "stale legacy prefix", true
+		}
+		if skip_compiler { continue }
+		if line[i] == '.' && i + 5 <= len(line) && is_legacy_name_at(line, i + 1) {
+			if i + 5 == len(line) || !is_alnum(line[i + 5]) {
+				return "stale file extension", true
+			}
+		}
+		if !is_legacy_name_at(line, i) { continue }
+		left_ok := i == 0 || !is_alnum(line[i - 1])
+		right_ok := i + 4 == len(line) || !is_alnum(line[i + 4])
+		if !left_ok || !right_ok { continue }
+		// docs/syntax.md documents language support in src/syntax using the exact "..., Formula" list form.
+		if rel == "docs/syntax.md" && line[i] == 'O' && line[i + 1] == 'd' && line[i + 2] == 'i' && line[i + 3] == 'n' && strings.has_prefix(line[i + 4:], ", Formula") {
+			continue
+		}
+		return "stale compiler reference", true
+	}
+	return "", false
+}
+
+// Returns "<file>:<line>: <reason>" for each offending line in `text` of `rel`. Binary content is skipped.
+stale_legacy_lines :: proc(rel, text: string, allocator := context.temp_allocator) -> []string {
+	if stale_legacy_skip_path(rel) || strings.index_byte(text, 0) >= 0 { return nil }
+	out := collections.array_make(string, 0, allocator)
+	rest := text
+	n := 1
+	for raw in strings.lines_iterator(&rest) {
+		line := strings.trim_suffix(raw, "\r")
+		if reason, bad := line_has_stale_ref(rel, line); bad {
+			_ = collections.append(&out, fmt.to_string("{}:{}: {}: {}", rel, n, reason, line, allocator = allocator))
+		}
+		n += 1
+	}
+	return collections.to_slice(&out)
+}
+
+// Scans every git-tracked file under `root` for stale legacy references outside allowed paths.
+stale_legacy_check :: proc(root: string) -> (problems: []string, why: string) {
+	files, ok := tracked(root)
+	if !ok { return nil, fmt.temp("{}: git ls-files failed", root) }
+	out := collections.array_make(string, 0, context.temp_allocator)
+	for raw_rel in files {
+		rel, _ := strings.replace_all(raw_rel, "\\", "/", context.temp_allocator)
+		if stale_legacy_skip_path(rel) { continue }
+		text, read_ok := read_text(join({root, rel}))
+		if !read_ok { continue }
+		for p in stale_legacy_lines(rel, text, context.temp_allocator) {
+			_ = collections.append(&out, p)
+		}
+	}
+	return collections.to_slice(&out), ""
+}

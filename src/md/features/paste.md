@@ -3,7 +3,7 @@
 A paste gives a widget what the clipboard holds: text, files or an image, as one answer. The widget says which kinds it
 takes; the toolkit asks the clipboard, decides which kind wins once the clipboard has answered, and decodes an image on
 the chores when the widget asks for its pixels. Before this, the toolkit's paste knew only text, and opencode native
-asked the files, the image and the text itself (`attachments.odin`, `Composer_Paste`).
+asked the files, the image and the text itself (`attachments.fm`, `Composer_Paste`).
 
 ## What a paste gives
 

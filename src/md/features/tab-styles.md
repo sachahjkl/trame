@@ -1,8 +1,8 @@
 # The tabs' styles and the surface they frame: intent
 
-The code is `src/ui/tab_style.odin` (`Tab_Style`, `Tab_Surface`, `tabs_over`, every style's draw), `tab_face.odin` (the
-face of a tab, a Folder's chosen silhouette: [tabs.md](tabs.md)), `tab_panel.odin` (`ui.tab_panel`) and `ui.tabs_ex`
-(`widgets_ext.odin`). How a program uses them: [docs/widgets.md](../../../docs/widgets.md) ("Tabs over a surface of their
+The code is `src/ui/tab_style.fm` (`Tab_Style`, `Tab_Surface`, `tabs_over`, every style's draw), `tab_face.fm` (the
+face of a tab, a Folder's chosen silhouette: [tabs.md](tabs.md)), `tab_panel.fm` (`ui.tab_panel`) and `ui.tabs_ex`
+(`widgets_ext.fm`). How a program uses them: [docs/widgets.md](../../../docs/widgets.md) ("Tabs over a surface of their
 own"), [docs/docking.md](../../../docs/docking.md).
 
 ## The fault

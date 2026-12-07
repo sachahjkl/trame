@@ -6,7 +6,7 @@ drops its Rust `image` crate for it (ROADMAP, "One image decoder").
 
 ## Decisions
 
-- **The decoders.** PNG is `trame:png`; JPEG and BMP are the Odin core's; WebP is libwebp, built into the program; GIF is
+- **The decoders.** PNG is `trame:png`; JPEG and BMP are `std:media/image`'s; WebP is libwebp, built into the program; GIF is
   `trame:gif` (`gif.decode`), pure Formula. GIF is the toolkit's own because the core has no GIF decoder and `trame:gif`
   already holds its LZW and its block format (the encoder); a native library for it was refused: one more library to
   ship on Windows, for 200 lines.
@@ -40,7 +40,7 @@ drops its Rust `image` crate for it (ROADMAP, "One image decoder").
   the picture cache ask for it, as browsers show a photo.
 - **The core's cap stays a define.** `std:media/image`'s PNG, JPEG and BMP decoders refuse more than `MAX_DIMENSIONS` (8192
   x 8192) whatever the caller says; it is a `#config`, so a program raises it with `-define:MAX_DIMENSIONS=n` in
-  `toolbox.Project.defines` (every odin command of the program gets them). `DECODE_MAX_PIXELS` is that value, so the
+  `toolbox.Project.defines` (every compiler command of the program gets them). `DECODE_MAX_PIXELS` is that value, so the
   toolkit's default and the core's never disagree. Refused: a copy of the core's decoders without the cap.
 - **The gate: a process's byte budget for large decodes.** A cache's decoders, a viewer's and the chores decode at
   once; four 200-megapixel photos held together ended the process. Each decode acquires the bytes it will hold
@@ -62,9 +62,9 @@ drops its Rust `image` crate for it (ROADMAP, "One image decoder").
   47; jpeg-decoder 94, 134, 46). Refused: libjpeg-turbo (C and assembly: a C compiler and NASM in every build, on Windows
   too), the zgx-zune-jpeg fork with a scaled IDCT (a month old, one publisher, 246 downloads when it was looked at),
   zune-jpeg whole then a resize for a thumbnail (138 ms plus a pass, and the 96 MB held). The calls are
-  `gt_jpeg_size` and `gt_jpeg_decode_rgba` into the caller's buffer: the pixels are made once, in the caller's
+  `trame_jpeg_size` and `trame_jpeg_decode_rgba` into the caller's buffer: the pixels are made once, in the caller's
   allocator. The limits were checked against `file_dimensions`' walk to the first frame header, not the decoder's
-  own parse: a size from `gt_jpeg_size` other than that one (a crafted file the two walks read apart) is refused
+  own parse: a size from `trame_jpeg_size` other than that one (a crafted file the two walks read apart) is refused
   before the buffer is made. Both decoders refuse a second frame header, so a file with two cannot pass.
 - **The camera's own thumbnail at once.** A camera embeds a small JPEG (often 160 x 120) in IFD1; `exif.thumbnail`
   finds it with no allocation, so a viewer shows it before the picture decodes. It is not used for a thumbnail of the
@@ -78,7 +78,7 @@ drops its Rust `image` crate for it (ROADMAP, "One image decoder").
 - The LZW decoder writes each string from its last index to its first along its chain of prefixes. A prefix is always a
   smaller code, so the walk ends; the code equal to the next free one is the string being defined (the previous string
   and its own first index). The width grows when the next free code reaches `1 << width`, below 12 bits; at 4096 codes
-  the table stops growing until a clear code, as the encoder expects (`src/gif/lzw.odin`).
+  the table stops growing until a clear code, as the encoder expects (`src/gif/lzw.fm`).
 - The decoder stops reading as soon as its frame is full: the end code, the terminator and the trailer are not needed.
   A file cut after its last pixel's code reads.
 - WebP is libwebp, built into the program on every system: a program is standalone, with no DLL beside it and no
@@ -86,7 +86,7 @@ drops its Rust `image` crate for it (ROADMAP, "One image decoder").
   (libwebp-sys, pinned by Cargo.lock), as the part `webp` of the one static native library `trame_native`. A program asks
   for it with `toolbox.Feature.Webp`: the part in `tk build_native` and `-define:IMAGE_WEBP=true`. Without the define,
   `trame:image` links nothing and `webp_available` is false: a program that does not write WebP does not pay for libwebp.
-  Its calls are `gt_webp_*`, never libwebp's names: another libwebp linked into the same program never clashes with
+  Its calls are `trame_webp_*`, never libwebp's names: another libwebp linked into the same program never clashes with
   them. Refused: Google's prebuilt archive (its static `libwebp.lib` calls `SharpYuv*`, and `libsharpyuv.lib` is not in
   it); loading at run time (a DLL beside the program on Windows, the system's libwebp on Linux: one more file to ship,
   and a program that says WebP is not available on a system without it); and a pure Formula WebP codec (libwebp's lossy

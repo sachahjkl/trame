@@ -138,8 +138,8 @@ launcher must contain `launcher_mark`, which is how removal tells it from anothe
 The toolkit has the launcher: `tools/console_launcher` (what it does: `src/console_launcher`). For a console command it
 waits for the program, hands it its standard input, output and error, and ends with its exit code; for the rest (a window
 that stays) it lets go of it. A program writes nothing for it: its tool's build (trame:toolbox, `build_windows`) makes
-`<name>.com` with the mark `(<name> console launcher)` and the rules of `Project.launcher`, and `odin_command` embeds it
-here (`-define:GT_CONSOLE_LAUNCHER=<file>`, `GT_CONSOLE_LAUNCHER_MARK=<mark>`). That launcher and its mark are the
+`<name>.com` with the mark `(<name> console launcher)` and the rules of `Project.launcher`, and `formula_command` embeds it
+here (`-define:TRAME_CONSOLE_LAUNCHER=<file>`, `TRAME_CONSOLE_LAUNCHER_MARK=<mark>`). That launcher and its mark are the
 defaults of `Integration_Options.launcher` and `Identity.launcher_mark` (`launcher_bytes(o)`, `launcher_mark_of(id)`);
 options that give their own bytes and mark (a test) take those.
 
@@ -291,7 +291,7 @@ o.thumbnail_clsid = "{0b6a3f3e-2d1c-4b8e-9a7f-5c4d3e2f1a0b}"   // Windows: the p
 |---|---|
 | `thumbnails` | the part is asked (with no document type there is nothing to draw: no part) |
 | `thumbnail_clsid` | Windows: the CLSID of the program's provider, `"{8-4-4-4-12}"`, the one its DLL gives to `shell_thumbnail.set`; required on Windows, checked everywhere (`clsid_valid`) |
-| `thumbnail_dll` | Windows: the provider's bytes; none: the ones the build embedded (`-define:GT_THUMBNAIL_DLL=<file>`, `thumbnail_dll_bytes`) |
+| `thumbnail_dll` | Windows: the provider's bytes; none: the ones the build embedded (`-define:TRAME_THUMBNAIL_DLL=<file>`, `thumbnail_dll_bytes`) |
 | `thumbnail_arguments` | Linux: what the file managers run the program with; `""`: `THUMBNAIL_ARGUMENTS_DEFAULT`, `--thumbnail %i %o %s` |
 | `thumbnailers_dir` | Linux: where the `.thumbnailer` goes (default `$XDG_DATA_HOME/thumbnailers`; `<prefix>THUMBNAILERS_DIR`) |
 
@@ -449,7 +449,7 @@ if th, ok := desktop.thumbnail(path, 256); ok {
 
 | System | Where the thumbnail comes from |
 |---|---|
-| Linux | The freedesktop.org Thumbnail Managing Standard. The cache is `$XDG_CACHE_HOME/thumbnails` (default `~/.cache/thumbnails`): `normal` (128 pixels), `large` (256), `x-large` (512), `xx-large` (1024); a file's thumbnail is the MD5 of its `file://` URI (escaped as GLib does) in hex, `.png`. It is valid while its `Thumb::URI` and `Thumb::MTime` (the file's date in seconds) are the file's. The folder of the size asked is read, then the larger ones (reduced). On a miss, the thumbnailer of the file's type (its name's MIME type, then the types it is a kind of): the `*.thumbnailer` files under `thumbnailers/` of each data directory (`[Thumbnailer Entry]`: `TryExec`, `Exec` with `%i` `%u` `%o` `%s` `%%`, `MimeType`). It runs at most 30 seconds; its PNG goes to the cache with `Thumb::URI`, `Thumb::MTime`, `Thumb::Size` and `Software` (`THUMBNAIL_SOFTWARE`), 0600 in 0700 folders, through a file renamed onto its name. A thumbnailer that fails leaves `fail/gui_toolkit/<name>.png`: it is not run again for that file until the file changes. A type with no thumbnailer has none. |
+| Linux | The freedesktop.org Thumbnail Managing Standard. The cache is `$XDG_CACHE_HOME/thumbnails` (default `~/.cache/thumbnails`): `normal` (128 pixels), `large` (256), `x-large` (512), `xx-large` (1024); a file's thumbnail is the MD5 of its `file://` URI (escaped as GLib does) in hex, `.png`. It is valid while its `Thumb::URI` and `Thumb::MTime` (the file's date in seconds) are the file's. The folder of the size asked is read, then the larger ones (reduced). On a miss, the thumbnailer of the file's type (its name's MIME type, then the types it is a kind of): the `*.thumbnailer` files under `thumbnailers/` of each data directory (`[Thumbnailer Entry]`: `TryExec`, `Exec` with `%i` `%u` `%o` `%s` `%%`, `MimeType`). It runs at most 30 seconds; its PNG goes to the cache with `Thumb::URI`, `Thumb::MTime`, `Thumb::Size` and `Software` (`THUMBNAIL_SOFTWARE`), 0600 in 0700 folders, through a file renamed onto its name. A thumbnailer that fails leaves `fail/trame/<name>.png`: it is not run again for that file until the file changes. A type with no thumbnailer has none. |
 | Windows | The shell's: `IShellItemImageFactory::GetImage` with `SIIGBF_THUMBNAILONLY` (a thumbnail, never the type's icon: `file_icon` gives that), from the system's thumbnail cache or made by the type's handler; `thumbnail_cached` adds `SIIGBF_INCACHEONLY`. A handler with no thumbnail of that size is asked for a larger one, reduced. The bitmap's premultiplied BGRA is read back as straight RGBA. COM is started on each thread that asks. `thumbnail_store` writes nothing (the shell fills its own cache). |
 | Other systems | None (`ok` false). |
 

@@ -96,7 +96,7 @@ thumbnails and the picture cache. Each drew nothing after a recovery: a latent b
   (their budget is the GPU's). At a new generation they drop their textures, and their entries are asked again: the
   next build asks, the chores decode again. Refused: a CPU copy of each (the memory twice).
 - **Who did it already**: `trame:draw`'s glyph pages (`draw.begin_frame`), the licence card's textures
-  (`licence_card_kept.odin`), a staged upload (`render.Upload`), a LUT (`draw.lut_texture`: the program's, as said
+  (`licence_card_kept.fm`), a staged upload (`render.Upload`), a LUT (`draw.lut_texture`: the program's, as said
   there).
 
 ## Measured

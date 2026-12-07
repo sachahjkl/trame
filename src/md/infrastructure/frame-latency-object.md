@@ -50,7 +50,7 @@ The debt counted only the lowering surplus. Each frame of a resize spam in the s
 without a wait, then set it to 1 again. The lowering was paid back; the present without a wait was not. After the spam
 the object held one surplus count for each such frame. Every later wait returned at once, and the chain queued frames as
 deep as the system allows: the window showed each later resize about half a second late, for the rest of the session.
-The pacer's choice not to answer input at once (`pacer.odin`: "Input after a rest is not shown at once") was measured
+The pacer's choice not to answer input at once (`pacer.fm`: "Input after a rest is not shown at once") was measured
 against the same leak: one input answer left the chain one frame deeper for good.
 
 ## Refused
@@ -67,5 +67,5 @@ against the same leak: one input answer left the chain one frame deeper for good
 
 ## The Vulkan backend
 
-Vulkan has no latency object: the present mode paces the frames, and `wait_frame_slot` returns at once (`vk_present.odin`).
+Vulkan has no latency object: the present mode paces the frames, and `wait_frame_slot` returns at once (`vk_present.fm`).
 It uses `slot_taken` with the same meaning, and never has a debt.

@@ -5,7 +5,7 @@ wait for the person (a count), and that it wants to be looked at (attention). Th
 sessions running are a progress, its sessions waiting for the person are a count, a session that just stopped to ask is
 attention. How to call it: [docs/platform.md](../../../docs/platform.md#taskbar-button).
 
-```odin
+```formula
 platform.taskbar_progress(w, .Indeterminate)
 ui.taskbar_badge(w, 3, "3 sessions are waiting for you")   // the theme's accent
 platform.taskbar_attention(w, true)

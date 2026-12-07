@@ -1,7 +1,7 @@
 # The scroll bar: intent
 
 How a program uses it is in [docs/scroll-bar.md](../../../docs/scroll-bar.md). This file keeps the reasons. The code is
-`src/ui/scrollbar.odin`; a text area places its own bars (`src/ui/text_edit.odin`) and draws them with the same code.
+`src/ui/scrollbar.fm`; a text area places its own bars (`src/ui/text_edit.fm`) and draws them with the same code.
 
 ## Purpose
 

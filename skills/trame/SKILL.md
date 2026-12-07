@@ -1,6 +1,6 @@
 ---
 name: trame
-description: Build or change a program in Formula on Trame, the immediate-mode GUI toolkit (papier, classeur, inspecteur, cliche, atelier, opencode native, Wren, or a new program with Trame as its ext/gui_toolkit submodule). Use this skill whenever Formula code imports trame packages (#import "trame:ui", trame:host, trame:platform, trame:testkit/session), builds with --collection trame=..., or touches ui. immediate-mode widgets, host.Host, ui.task or ui.post, prefs_page, the standard settings, ui.vlist and tables, views, dialogs and panels, the command palette, commands and keys, themes, a program's tool (toolbox.Project), its changelog fragments, or a headless test of its interface.
+description: Build or change a program in Formula on Trame, the immediate-mode GUI toolkit (papier, classeur, inspecteur, cliche, atelier, opencode native, Wren, or a new program with Trame as its ext/trame submodule). Use this skill whenever Formula code imports trame packages (#import "trame:ui", trame:host, trame:platform, trame:testkit/session), builds with --collection trame=..., or touches ui. immediate-mode widgets, host.Host, ui.task or ui.post, prefs_page, the standard settings, ui.vlist and tables, views, dialogs and panels, the command palette, commands and keys, themes, a program's tool (toolbox.Project), its changelog fragments, or a headless test of its interface.
 ---
 
 # A program on Trame
@@ -28,7 +28,7 @@ documentation: read the reference before you write code in its subject.
 
 ## The collection
 
-A program has the toolkit as its submodule `ext/gui_toolkit`. It imports the packages through the collection `trame`:
+A program has the toolkit as its submodule `ext/trame`. It imports the packages through the collection `trame`:
 
 ```formula
 #import "trame:ui"
@@ -37,10 +37,10 @@ A program has the toolkit as its submodule `ext/gui_toolkit`. It imports the pac
 ```
 
 ```
-formula build --emit-obj --collection trame=ext/gui_toolkit/src --collection vendor=ext/gui_toolkit/vendor app -o build/myapp.o
+formula build --emit-obj --collection trame=ext/trame/src --collection vendor=ext/trame/vendor app -o build/myapp.o
 ```
 
-- Never import the toolkit by a relative path (`"../ext/gui_toolkit/src/ui"`). The collection is the one form.
+- Never import the toolkit by a relative path (`"../ext/trame/src/ui"`). The collection is the one form.
 - Every module's `#module` name matches its directory leaf name (`host`, `base`, `log`, `json`). When a file imports
   both a `std:` module and a `trame:` module with the same leaf name, alias one locally (`tlog :: #import "trame:log"`).
 - The output folder must exist before `formula build`: the compiler does not make it.

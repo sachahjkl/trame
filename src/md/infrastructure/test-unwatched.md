@@ -11,7 +11,7 @@ the test's time limit to 0 and slept for ever. The runner then ended the test's 
 allocator) was never freed, and the runner reported it as a leak. A program saw the test block, then the leak.
 
 The time limit of 0 stays the way to end a test's own thread: `testing.fail_now` there raises a signal, and the
-runner's handling of a second signal waits for ever (`session/stop_windows.odin`).
+runner's handling of a second signal waits for ever (`session/stop_windows.fm`).
 
 ## The design
 
@@ -40,7 +40,7 @@ The body's deferred statements do not run when it ends early, as with `fail_now`
 
 ## Tested
 
-`tests/testkit/unwatched_windows_test.odin` runs on Windows only. A body calls `end_body` after it registers a
+`tests/testkit/unwatched_windows_test.fm` runs on Windows only. A body calls `end_body` after it registers a
 cleanup that frees memory. The test checks that the body stops there, and that the cleanup runs on the body's thread.
 The runner's leak check covers the `Thread` and the memory. The exception path and `fail_now` path end the test failed,
 so no passing test covers them.

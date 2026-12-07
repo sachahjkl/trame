@@ -7,9 +7,9 @@ commands from the program's `Project` and a `Build_Options`; the program keeps o
 
 ## The steps
 
-`build [release]`, `test [names]` and `check` all start with what an odin command of the program needs: `build_native`
+`build [release]`, `test [names]` and `check` all start with what a compiler command of the program needs: `build_native`
 (on Windows its resource and console launcher; the toolkit's native library; the Lucide subset), then the program's
-`prepare` (papier's SQLite), then the `build` folder (odin makes no folder for its output).
+`prepare` (papier's SQLite), then the `build` folder (Formula makes no folder for its output).
 
 - `build`: `-debug -o:none` while iterating (the fastest build), `-o:speed` for a release; on Windows a release has no
   console of its own (`-subsystem:windows`): its text goes through the console launcher, `<name>.com`.
@@ -17,7 +17,7 @@ commands from the program's `Project` and a `Build_Options`; the program keeps o
   said as it starts (the tests that take the toolkit's one test session; the CI's log names the test that hangs). Names
   given (`test pkg.test_a,pkg.test_b`): those tests of the program's package alone, in that order, on one thread.
 - `check`, in this order, cheapest first, so a fault in a fragment is said in a second and not after a release build:
-  the changelog and the roadmap, the scopes, the program's own checks, every catalogue, the notices, `odin check` for
+  the changelog and the roadmap, the scopes, the program's own checks, every catalogue, the notices, `formula check` for
   this system, for the other systems of the program (`Project.systems`; from Linux: Windows and macOS; from macOS:
   Windows), of the tool (`-vet`), the tests, a release build, and on Windows its launcher (`check_launcher`: off Windows
   it has nothing to check).
@@ -37,8 +37,8 @@ release.
   `-vet` alone: it links no native library and takes none of the program's defines.
 - **The notices are an option**, not the presence of the file: a program that ships them says so once, and a deleted
   file then fails its check instead of passing in silence.
-- **The other systems from Windows: none.** A check of another system runs on an Odin root of links (`odin_check`),
-  which Windows does not make without privileges. The Linux job checks Windows and macOS; a program's own part of the
+- **The other systems from Windows: none.** A cross-target check runs through `toolbox.formula_target_check` (`formula check --target ...`).
+  The Linux job checks Windows and macOS; a program's own part of the
   other system on Windows (classeur's `src/fs` for Linux) is one of its `checks`.
 - Refused: a step list the program builds itself (the drift again), a `Build_Options` per command (the three share
   every field), a hook before each step (no program needs more than `prepare` and `checks`).
@@ -46,23 +46,22 @@ release.
 ## The options of a build
 
 opencode native built itself by hand: defines on every system, its own linker flags, a third build mode, a build that
-cannot overwrite the running program, a pinned Odin. Each is an option of the one path above, off by default, so
+cannot overwrite the running program, a pinned compiler version. Each is an option of the one path above, off by default, so
 papier, classeur, inspecteur and cliche build as they did.
 
-- **`Project.defines`**: what every odin command of the program gets, on every system (`IMAGE_WEBP_NATIVE_LINK=false`:
+- **`Project.defines`**: what every compiler command of the program gets, on every system (`IMAGE_WEBP_NATIVE_LINK=false`:
   a program that links a part inside its own Rust library). They go to `check` too, and to the check of another
   system, because a define changes what compiles. `linux_defines` stays for the defines of one system.
-- **`Project.link`**: what the linker gets. Odin keeps only the last `-extra-linker-flags`, so `linker_flag(p, target,
+- **`Project.link`**: what the linker gets. The compiler driver keeps only the last `-extra-linker-flags`, so `linker_flag(p, target,
   verb, release)` makes the one flag of a command from every source: Linux's `--allow-multiple-definition` and
   `--gc-sections` (always, stripping unused crates from the all-features prebuilt `libtrame_native.a` to match MSVC `/OPT:REF`),
   Linux's `-s` in a release with `strip` (the symbol table is a quarter of the file, and a panic says its place from
   `#caller_location`), Windows' static C runtime with `static_vcruntime` (no `vcruntime140.dll` to ship). A flag that
   each source appended would lose all but one in silence. `check` links nothing and gets none.
-- **`Build_Mode`**: `Debug` (`-debug -o:none`, the console on Windows), `Dev` (`-o:minimal`: Odin keeps the modules
-  apart and between builds, a second at most), `Release` (`-o:speed`). `Build_Options.iterate` is the build with no
+- **`Build_Mode`**: `Debug` (`-debug -o:none`, the console on Windows), `Dev` (`-o:minimal`, no console on Windows), `Release` (`--release`). `Build_Options.iterate` is the build with no
   word; `Debug` is its default. `build debug` and `build release` ask for the others. Every mode but `Debug` has no
   console of its own on Windows: the console launcher gives its text.
-- **The mode file.** Every build writes its mode to `<program>.mode` (`build_mode_of`). Odin writes nothing in the
+- **The mode file.** Every build writes its mode to `<program>.mode` (`build_mode_of`). The binary says nothing in the
   executable that says how it was built, and a program's tool must know: a package refuses what is not a release, a
   measure of speed reads only a release. One small file in `build/` is the cost for the programs that do not read it.
 - **`Build_Options.fresh`**: the build goes to `<dir>/<name>-new`, then takes the program's place (`swap_in`). Windows
@@ -70,10 +69,10 @@ papier, classeur, inspecteur and cliche build as they did.
   the program's path, and `<name>-old` is removed when nothing runs it (else by the next build). On Linux the same
   renames are harmless. A failed build leaves the program as it was. A Windows `-debug` build's `.pdb` keeps the name
   `<name>-new.pdb`: the executable names it, and a renamed `.pdb` would not be found.
-- **`Build_Options.pinned_odin`**: before a build, a test or a check, `odin version` must hold the text of
-  `odin.version` (the root mark). A version that is a prefix of the found one holds (`dev-2026-11` in `dev-2026-11a`),
-  as opencode native's tool did. `GT_ANY_ODIN=1` builds anyway: a try of a new Odin needs no edit.
-- Refused: a `build_line` the program writes itself (the second build routine again); one list of extra odin flags
+- **`Build_Options.pinned_formula`**: before a build, a test or a check, `formula version` must hold the text of
+  `formula.version` (`FORMULA_PIN_FILE`). A version that is a prefix of the found one holds (`dev-2026-11` in `dev-2026-11a`),
+  as opencode native's tool did. `TRAME_ANY_FORMULA=1` builds anyway: trying a new compiler needs no edit.
+- Refused: a `build_line` the program writes itself (the second build routine again); one list of extra compiler flags
   (the linker flags would overwrite each other, and the toolkit could not test what each option gives); the swap on
   every program by default (it changes what is in `build/` for programs that did not ask); a `strip` step after the
   link (a second program to run and to find, where the linker's `-s` does the same).
@@ -85,11 +84,11 @@ built the toolkit's Rust library (`native/trame`) that it does not link. Its own
 toolkit's crates (text on Linux, Mermaid, WebP), so the toolkit's library was two uncached minutes in its CI for
 nothing, and failed in the Nix sandbox: `native/trame`'s `Cargo.lock` wants crates that the program's vendored set lacks.
 
-- **`Project.systems`**: the systems the program is built for, a `Systems` (`bit_set` of `runtime.Odin_OS_Type`).
+- **`Project.systems`**: the systems the program is built for, a `Systems` (`bit_set` of `target.Os`).
   Empty is `SYSTEMS_DEFAULT` (Windows, Linux, macOS): the programs that do not set it check what they checked.
   `check_steps` reads it through `project_systems(p)`: the check of another system is a step only for a system in the
   set. The check of this system does not read it: a check on a system the program does not name fails at its first
-  odin step, which says so better than a skip.
+  compiler step, which says so better than a skip.
 - **`Project.native_carried`**: the program's own Rust library (one of `crates`) carries the toolkit's native crates.
   `build_native` then builds no part of the toolkit's library; it still makes what the program needs from the toolkit
   apart from Rust: on Windows the resource and the console launcher (`build_windows`), and the Lucide subset.

@@ -111,9 +111,9 @@ uses the server's activation token, so the compositor gives the window the focus
 - The toast is the `ToastGeneric` template (`toast_xml`): the title and the body as two texts, the icon as the app logo,
   at most 5 buttons, `<audio silent="true"/>` for `silent`, `duration="long"` for `Critical`. `Low` goes to the
   notification centre with no popup (`SuppressPopup`).
-- An icon is written to `%TEMP%\gt_notify\<hash>.png`: a toast reads its picture from a file. The files stay there for
+- An icon is written to `%TEMP%\trame_notify\<hash>.png`: a toast reads its picture from a file. The files stay there for
   the notification centre.
-- The toast's `Tag` is the id and its `Group` is `"gt"`: a toast with the same tag replaces the earlier one.
+- The toast's `Tag` is the id and its `Group` is `"trame"`: a toast with the same tag replaces the earlier one.
 - A progress bar is `<progress value="{progressValue}" status="{progressStatus}"/>`, bound to the toast's
   `NotificationData` (`toast_progress_values`). A replace of the same shape (`notification_shape`: everything but the
   progress) updates the data with `IToastNotifier2.UpdateWithTagAndGroup`; another shape, or an update the system

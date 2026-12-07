@@ -2,7 +2,7 @@
 
 Every gap and every inset of a program's page is a step of one scale, given by the toolkit. A program names the role
 of a gap (a card's inset, the gap between two groups) and the role gives its step. Atelier had this alone, in its
-`view.odin`; the toolkit takes it, with the blocks that use it: the card, the list card and its rows, the well.
+`view.fm`; the toolkit takes it, with the blocks that use it: the card, the list card and its rows, the well.
 
 ## The problem
 

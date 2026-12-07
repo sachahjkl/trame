@@ -225,7 +225,7 @@ must live as long as the tool).
 
 Every program gets the same Windows resource from its `Project`, with no `.rc` file and no manifest of its own.
 `build_windows(p)` (which `build_native` runs first) writes them in `WINDOWS_RESOURCE_DIR` (`build/windows`), each file
-only when it changes, and `odin_command` passes the script to the linker (`-resource:`):
+only when it changes, and `formula_command` passes the script to the linker (`-resource:`):
 
 | Resource | From | What shows it |
 |---|---|---|
@@ -325,7 +325,7 @@ plain arguments (-1: none or one). A command not checked reads its own arguments
 
 1. reads the line, each `-name:` and its value joined again (`args_joined`: PowerShell 7 splits `-name:value` typed after
    `--` into two arguments);
-2. with a `root_mark` (`ROOT_MARK_DEFAULT`: `odin.version`), finds the project's root, the first folder from the working
+2. with a `root_mark` (`ROOT_MARK_DEFAULT`: `flake.nix`), finds the project's root, the first folder from the working
    directory up that holds it (`project_root(start, mark)`), and works there; none: `.Usage`;
 3. runs the command (`dispatch(program, commands, args) -> cli.Exit`) and ends with it (`cli.exit`).
 
@@ -370,7 +370,7 @@ that are not flags; a lone `-` is plain).
 | `version_file`, `version_line` | the source of the version (the program's main file) and its line's start (`APP_VERSION :: `) |
 | `program` | the release build (`build/classeur`) |
 | `src` | the program's package (`""`: `src`) |
-| `toolkit` | the toolkit's checkout (`""`: `$TRAME`, else `TRAME_DEFAULT`, `ext/gui_toolkit`) |
+| `toolkit` | the toolkit's checkout (`""`: `$TRAME`, else `TRAME_DEFAULT`, `ext/trame`) |
 | `collections` | more collections than `trame`: a name and its folder |
 | `defines` | what every build, test and check command of the program gets, on every system |
 | `linux_defines` | what every build, test and check command of the program gets on Linux |
@@ -381,7 +381,7 @@ that are not flags; a lone `-` is plain).
 | `features` | what it takes of the toolkit beyond the core, a `Features` (below) |
 | `crates` | its own Rust libraries, for its notices: their `Cargo.toml`, relative to its root (`rust/core/Cargo.toml`) |
 | `native_carried` | one of its own Rust libraries carries the toolkit's native crates: `build_native` builds none of the toolkit's (`native_parts`), and the notices read only the program's `crates`; its `defines` say which it carries (`FONT_NATIVE_LINK=false`, `MERMAID_NATIVE_LINK=false`...) |
-| `systems` | the systems it is built for, a `Systems` (`bit_set` of `runtime.Odin_OS_Type`; `{}`: `SYSTEMS_DEFAULT`, Windows, Linux and macOS): its check checks each other one |
+| `systems` | the systems it is built for, a `Systems` (`bit_set` of `target.Os`; `{}`: `SYSTEMS_DEFAULT`, Windows, Linux and macOS): its check checks each other one |
 | `works` | what else it links or embeds, for its notices: `Project_Work`s (Third-party notices, below) |
 | `title`, `description`, `publisher`, `copyright`, `icon` | what Windows shows of it: its resource (above) |
 
@@ -399,7 +399,7 @@ returned, then `check` read freed lists and crashed).
   `opencode native` give `FromentSoftware.OpencodeNative`). `desktop.Identity` derives the same from its `vendor` and its
   `name`, so the windows group with the shortcuts in the taskbar. No `publisher`: `""`, no id (the taskbar groups by the
   executable).
-- `odin_command(p, verb, pkg = "", extra = nil, release = false)` builds the project's command line with collections,
+- `formula_command(p, verb, pkg = "", extra = nil, release = false)` builds the project's command line with collections,
   feature defines, `defines`, on Windows `windows_flags`, on Linux `linux_defines`, the
   linker flag (`linker_flag`), then `extra`. `pkg` `""`: the program's. `release`: the command of a release build.
 - `linker_flag(p, target, verb, release)` is the one `-extra-linker-flags` of a command for `target` (`""`: none). Only
@@ -435,9 +435,9 @@ returned, then `check` read freed lists and crashed).
   `coff_overlapping_builtins(rust, vt)` (the rule), `coff_archive_without(data, members)` (the archive written again,
   both linker members, without `lib.exe`, on any system), `coff_archive_symbols(data)`.
 - `windows_flags(p, linked)` is what `build_windows` made, for a Windows build command: the console launcher
-  (`-define:GT_CONSOLE_LAUNCHER=<file>` and `GT_CONSOLE_LAUNCHER_MARK`: trame:desktop embeds it and writes it with the PATH
-  entry), the thumbnail provider with `thumbnailer` (`-define:GT_THUMBNAIL_DLL=<file>`: trame:desktop embeds it and writes
-  it with the Thumbnails part), `-define:GT_AUMID=<project_aumid(p)>` (trame:platform declares it before the first window) and, when `linked`, the resource.
+  (`-define:TRAME_CONSOLE_LAUNCHER=<file>` and `TRAME_CONSOLE_LAUNCHER_MARK`: trame:desktop embeds it and writes it with the PATH
+  entry), the thumbnail provider with `thumbnailer` (`-define:TRAME_THUMBNAIL_DLL=<file>`: trame:desktop embeds it and writes
+  it with the Thumbnails part), `-define:TRAME_AUMID=<project_aumid(p)>` (trame:platform declares it before the first window) and, when `linked`, the resource.
   A file not made yet is left out: a check from Linux builds without them. A tool that builds the program with its own build
   command (opencode native's) runs `build_windows` and appends these.
 - `build_native(p)` builds what the program needs before compiling: on Windows `build_windows(p)` (the resource and
@@ -447,7 +447,7 @@ returned, then `check` read freed lists and crashed).
   Windows, the thumbnail provider (`build_thumbnailer(p, release)`). `build_native(p, release = true)`: what it builds
   is optimised too (`program_build` passes it for a release). To avoid rebuilding Rust in downstream CI and dev builds,
   `trame build_native` resolves the library in order: (1) `TRAME_NATIVE_PREBUILT` (a Nix store path such as
-  `gui_toolkit.packages.x86_64-linux.native`) when its `STAMP` matches `native/`, (2) existing `build/native/` when its
+  `trame.packages.x86_64-linux.native`) when its `STAMP` matches `native/`, (2) existing `build/native/` when its
   `STAMP` matches, (3) the prebuilt GitHub Release archive `trame-native-<os>-x64.<ext>` for the checkout's `ui.VERSION`
   after verifying `.sha256` and the extracted `STAMP` (skipped when `TRAME_NATIVE_BUILD_LOCAL=1` is set), and (4) local
   `cargo build` (`-profile:ci` without fat LTO when `release = false`, full release fat LTO when `release = true`; see
@@ -478,14 +478,14 @@ the crates of the notices (`native_crates(features)`) follow from it. What each 
 | `Lucide_Subset` | `LUCIDE_SUBSET=<path>`, once the file is made, but for `check` | `lucide_subset(p)` | |
 | `No_Fallback_Fonts` | `FONT_EMBED_FALLBACK=false` | | |
 | `Webp` | `IMAGE_WEBP=true` | `trame build_native`, part `webp`: libwebp inside the program, every system | `native/webp` (libwebp, BSD) |
-| `Vt` | `GT_VT=true` | `trame build_native`, part `vt`: libghostty-vt, a Zig library of its own beside `trame_native` ([vt.md](vt.md)); Windows: `vt_dedup` strips the Rust library's builtins that libghostty-vt defines | none: libghostty-vt (MIT) as a work |
+| `Vt` | `TRAME_VT=true` | `trame build_native`, part `vt`: libghostty-vt, a Zig library of its own beside `trame_native` ([vt.md](vt.md)); Windows: `vt_dedup` strips the Rust library's builtins that libghostty-vt defines | none: libghostty-vt (MIT) as a work |
 
 ```formula
 p := toolbox.Project{name = "classeur", src = "src", program = "build/classeur", features = {.Mermaid, .Lucide_Subset},
 	title = "Classeur", description = "A fast file manager.", publisher = "Froment Software"}
 
 if !toolbox.build_native(p) { return "the native parts failed" }
-if !toolbox.run(toolbox.odin_command(p, "build", extra = {"-o:speed", "-out:build/classeur"})) { return "the build failed" }
+if !toolbox.run(toolbox.formula_command(p, "build", extra = {"-o:speed", "-out:build/classeur"})) { return "the build failed" }
 ```
 
 ## A program's build, test and check
@@ -505,7 +505,7 @@ steps in every program ([the intent](../src/md/infrastructure/build-commands.md)
 | `checks` | `[]Build_Check` (`proc(p: Project) -> bool`): the program's own checks, each says why it fails |
 | `iterate` | the `Build_Mode` of `build` with no word: `Debug` (the default) or `Dev` |
 | `fresh` | built into `<dir>/<name>-new`, then swapped in: a running program's file is never written (Windows refuses it) |
-| `pinned_odin` | compiler version pin file (`ODIN_PIN_FILE`); `GT_ANY_ODIN=1` builds anyway |
+| `pinned_formula` | compiler version pin file (`FORMULA_PIN_FILE`: `formula.version`); `TRAME_ANY_FORMULA=1` builds anyway |
 
 Its slices must outlive the tool's commands: package arrays (`@(rodata) TESTS := [?]toolbox.Test_Package{...}`), not a
 literal in the procedure that makes the options.
@@ -518,43 +518,43 @@ A `Build_Mode` is how the program is compiled:
 | `Dev` | minimal optimization, `/SUBSYSTEM:WINDOWS` | fast incremental iteration |
 | `Release` | `--release`, `/SUBSYSTEM:WINDOWS`, `link.strip` | what ships, what alone is measured for speed |
 
-- `program_build(o, release = false, debug = false) -> bool`: checks the compiler pin when `pinned_odin` is set, then
+- `program_build(o, release = false, debug = false) -> bool`: checks the compiler pin when `pinned_formula` is set, then
   `build_native`, `prepare`, then the program at `Project.program` in its mode (`Release`, `Debug`, else `iterate`).
   With `fresh`, the build goes to `<dir>/<name>-new`; the program moves to `<name>-old` (Windows lets a running
   executable be renamed, not written), the fresh file takes its place, and `<name>-old` is removed when nothing runs
   it. Every build writes its mode beside the program, `<program>.mode` (`MODE_SUFFIX`).
 - `build_mode_of(program) -> (mode, known)`: the mode the program was built in, from its mode file (`known = false`:
   built otherwise). A tool's package command refuses what is not a `Release`; a measure of speed reads only one.
-- `odin_pin_says(pinned, found) -> string`: `""` when `found` (the compiler's printed version) holds `pinned`, else why.
+- `formula_pin_says(pinned, found) -> string`: `""` when `found` (the compiler's printed version) holds `pinned`, else why.
 - `program_test(o, names = "") -> bool`: each test package to `build/test_<path>`; `names`
   (`pkg.test_a,pkg.test_b`): those tests of the program's package alone, in that order, on one thread.
 - `program_check(o) -> bool`: the steps of `check_steps(o, target.OS)` in the order of `Check_Step`: `Changelog`, `Scopes`,
-  `Checks`, `Catalogues`, `Notices`, `Flake_Toolkit` (below), `Odin_Check`, `Check_Windows` and `Check_Darwin` (from
+  `Checks`, `Catalogues`, `Notices`, `Flake_Toolkit` (below), `Formula_Check`, `Check_Windows` and `Check_Darwin` (from
   another system, when `project_systems` holds it),
   `Tool`, `Tests`, `Release_Build`, `Launcher` (Windows). The first that fails ends it.
 
 ### The flake's toolkit
 
 `nix run github:owner/program` fetches the program as a tarball: a tarball holds no submodule, whatever
-`inputs.self.submodules` says, and `ext/gui_toolkit` is empty. The package of a program's flake therefore takes the
+`inputs.self.submodules` says, and `ext/trame` is empty. The package of a program's flake therefore takes the
 toolkit from an input, pinned to the submodule's commit:
 
 ```nix
-inputs.gui_toolkit = {
-  url = "github:sachahjkl/gui_toolkit/<the submodule's commit>";
+inputs.trame = {
+  url = "github:sachahjkl/trame/<the submodule's commit>";
   flake = false;
 };
-# in the package: the program's tree without ext/gui_toolkit, the input copied there
+# in the package: the program's tree without ext/trame, the input copied there
 postUnpack = ''
-  cp -r ${gui_toolkit} $sourceRoot/ext/gui_toolkit
-  chmod -R u+w $sourceRoot/ext/gui_toolkit
+  cp -r ${trame} $sourceRoot/ext/trame
+  chmod -R u+w $sourceRoot/ext/trame
 '';
-cargoDeps = pkgs.rustPlatform.importCargoLock {lockFile = "${gui_toolkit}/native/trame/Cargo.lock";};
+cargoDeps = pkgs.rustPlatform.importCargoLock {lockFile = "${trame}/native/trame/Cargo.lock";};
 ```
 
-The commit is then said twice. `Flake_Toolkit` holds them equal: `flake.lock`'s `nodes.gui_toolkit.locked.rev` must be
+The commit is then said twice. `Flake_Toolkit` holds them equal: `flake.lock`'s `nodes.trame.locked.rev` must be
 the commit checked out in the toolkit's folder (`toolkit_dir`), else the check says which url to set. A bump of the
-submodule sets the input's url too, then `nix flake lock`. A program whose `flake.lock` has no `gui_toolkit` node, or a
+submodule sets the input's url too, then `nix flake lock`. A program whose `flake.lock` has no `trame` node, or a
 tool pointed at another checkout (`$TRAME`), passes.
 
 - `flake_toolkit_pin(lock_text) -> (rev, ok)`: the commit `flake.lock` pins the toolkit to.
@@ -599,7 +599,7 @@ steps ([lucide.md](lucide.md)).
   program (trame:release). `check_launcher(p)` checks a release build: it carries its icon, `<launcher> version` says
   `<name> <version>`, and with `refuses_exit`, an unknown command ends with that code.
 - `check_windows(p)` and `check_darwin(p)` run cross-target checks of the program for Windows (`windows_amd64`) and macOS
-  (`darwin_arm64`), from any system (`odin_check`).
+  (`darwin_arm64`), from any system (`formula_target_check`).
 
 ## Builds made once
 

@@ -34,7 +34,7 @@ alone takes 50 ms on the same server. The font loads in 0.1 ms (the embedded fac
   measures the start a person has; plume's `--probe-start` skipped the device made early, its `main` asked for it.
 - **A frame never waits for a compile it does not need.** A window's depth pipelines, when its device has none, come from
   a pre-warming thread that works on copies of the device's objects; the frame takes them once they are made
-  (`vk_prewarm.odin`).
+  (`vk_prewarm.fm`).
 - **The shaders go with their device.** A window whose surface the device made early cannot present to releases that
   device and makes its own; the shaders and pipelines made with the first one are released with it (`tests/no_graphics`,
   `a_driver_opens_the_window`, under sway, found it with wgpu).
@@ -45,7 +45,7 @@ its first GPU picture 2.6 s with no cache at all, 0.33 s with it, on NVIDIA). wg
 The first picture no longer waits for the device at all on Linux: it is drawn on the CPU while the device comes
 ([cpu-first-frames.md](cpu-first-frames.md)). What this file measures is now the time of the first picture on the GPU.
 
-The test that breaks the design: `src/render/device_preload_test.odin` checks that the device made early holds the
+The test that breaks the design: `src/render/device_preload_test.fm` checks that the device made early holds the
 shaders and the early pipelines started, that a pipeline of another format is made without them, and that the
 renderer's pipeline of their format is the one made early. `early_pipelines_are_made_in_the_window_s_format` checks the
 prediction.

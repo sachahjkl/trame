@@ -1,8 +1,8 @@
 # Find in a view: intent
 
 How a program uses it is in [docs/find.md](../../../docs/find.md). This file keeps the reasons. The code is
-`src/ui/find.odin` (the model, the matches, the painting) and `src/ui/find_bar.odin` (the bar); the ticks on the scroll bar are
-drawn by `src/ui/scrollbar.odin`; a lazy column feeds the model from `src/ui/lazy.odin`.
+`src/ui/find.fm` (the model, the matches, the painting) and `src/ui/find_bar.fm` (the bar); the ticks on the scroll bar are
+drawn by `src/ui/scrollbar.fm`; a lazy column feeds the model from `src/ui/lazy.fm`.
 
 ## Purpose
 
@@ -222,7 +222,7 @@ Enter go to a prompt that says the word, lit, counted. A scope applies to rows o
 
 ## The look of a match
 
-The code is `find_draw` (`src/ui/find.odin`) and the `Find_Edge` and `Find_Fill` slots (`theme_default.odin`).
+The code is `find_draw` (`src/ui/find.fm`) and the `Find_Edge` and `Find_Fill` slots (`theme_default.fm`).
 
 - **A light fill and an edge, the letters in their own colours.** Every match is a fill of the theme's `find_match
   background` inside a 1 px edge of its `find_match border`; the current match has a 2 px edge (`find_current`), and its

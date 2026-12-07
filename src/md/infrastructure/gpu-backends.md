@@ -1,6 +1,6 @@
 # GPU backends of our own: Vulkan and Direct3D 12
 
-The renderer reaches the GPU through backends of our own, written in Odin against the APIs directly. Vulkan is the
+The renderer reaches the GPU through backends of our own, written in Formula against the APIs directly. Vulkan is the
 renderer on Linux, the only one there (step 5 for Linux, below). Direct3D 12 is Windows' renderer (step 5 for Windows);
 Direct3D 11, its HLSL translation and the Windows-only DXBC step (`shaders.yml`) are gone. WebGPU through wgpu-native
 was the renderer of Linux before Vulkan, and is gone.
@@ -16,9 +16,9 @@ was the renderer of Linux before Vulkan, and is gone.
 
 ## The boundary
 
-`frame_walk.odin` decides the order of a frame: batches, target changes, the partial redraw's cut, scissors, Slug's
+`frame_walk.fm` decides the order of a frame: batches, target changes, the partial redraw's cut, scissors, Slug's
 split. It is parametric over the backend's submit type (`D12_Submit` or `Vk_Submit`) and dispatches its `walk_*` steps at
-compile time with zero runtime overhead per batch. A backend implements those steps and the `api.odin` calls (device,
+compile time with zero runtime overhead per batch. A backend implements those steps and the `api.fm` calls (device,
 textures, surfaces, present, capture, read-back, video, application shaders, GPU times).
 
 `RENDER_BACKEND` (`TOOLKIT_RENDER`) controls which backends are compiled into the binary: `"auto"` (Windows' default:
@@ -69,7 +69,7 @@ Vulkan when Direct3D 12 cannot run Shader Model 6.9 and `vulkan_can_draw` succee
 
 ## Step 1 as built
 
-`vk_core.odin` and `vk_frame.odin`, offscreen renderers only. Where it differs from the decisions above, or decides what they
+`vk_core.fm` and `vk_frame.fm`, offscreen renderers only. Where it differs from the decisions above, or decides what they
 leave open:
 
 - **Every image is in the GENERAL layout** from its creation (zeroed then: what is never written reads transparent). No layout is tracked; a
@@ -93,7 +93,7 @@ leave open:
 
 ## Step 2 as built
 
-`vk_window.odin` and `vk_surface_linux.odin`: Linux's windows, Wayland and X11 (XCB).
+`vk_window.fm` and `vk_surface_linux.fm`: Linux's windows, Wayland and X11 (XCB).
 
 - **A window draws into a frame image of its own, kept from frame to frame**, as an offscreen renderer does; `frame_end` draws
   it into the image the swap chain gives and presents that. Partial redraw, capture and read-back are then one path for both,
@@ -153,31 +153,31 @@ leave open:
   frame format is the frame image's, known before the window.
 - **The CPU first-frame stage** is kept: its end makes the window, then gives the textures and heaps their GPU objects.
 - **No latency object**: `wait_frame_slot` returns at once; the frame statistics come from the compositor's answers
-  (`present_done_estimate`, `vk_present.odin`).
+  (`present_done_estimate`, `vk_present.fm`).
 
 ## Step 3 as built
 
-`vk_profile.odin`, `vk_video.odin`, `vk_app.odin`, `vk_pipeline_cache.odin`, and the Vulkan side of `rest.odin`.
+`vk_profile.fm`, `vk_video.fm`, `vk_app.fm`, `vk_pipeline_cache.fm`, and the Vulkan side of `rest.fm`.
 
 - **GPU times**: a timestamp query pool of `GPU_QUERY_FRAMES` slots, written in the frame's command buffer (`vkCmdWriteTimestamp2`):
   the submit's start, one after each step (a target's draws, a clear, a copy, a filter pass), the end. A slot is reset in the
   command buffer that writes it, and read `GPU_QUERY_FRAMES` timed submits later with `vkGetQueryPoolResults` without the wait
   flag: the CPU never waits, a slot not ready is read later. Supported when the queue family's `timestampValidBits` is not 0;
-  ticks become milliseconds by `timestampPeriod`. The steps and the profile are `gpu_profile.odin`'s, shared with Direct3D 11.
+  ticks become milliseconds by `timestampPeriod`. The steps and the profile are `gpu_profile.fm`'s, shared with Direct3D 11.
 - **Video planes**: the planes come from memory (I420, NV12, and P010 / I420_10 when the device samples 16-bit normalized
   formats), each an image of its own kept between pictures (made again when its size or format changes, the old one through the
   garbage list), written through the frame's ring, then `video.bento` (its SPIR-V beside the others) draws the picture into the
   target's level 0 in the open command buffer; the target's mips are drawn before it is next sampled. A decoder's texture
   (`gpu_texture`) is refused: no Direct3D 11 device to share it with.
-- **Application shaders**: a program's Bento module `app`, linked with `app.bento`'s `ps_app` ahead of time by Shokado (`odin run
-  tools/shaders -- app <name> <file.bento> <dir>` writes `<name>.spv`, `<name>.dxil` and `<name>.sha256`), given as
+- **Application shaders**: a program's Bento module `app`, linked with `app.bento`'s `ps_app` ahead of time by Shokado (`./build/shaders_tool
+  app <name> <file.bento> <dir>` writes `<name>.spv`, `<name>.dxil` and `<name>.sha256`), given as
   `App_Shader_Desc.spirv`, refused when the SHA-256 of its sources differs; the vertex stage is the frame's `vs_main`. Set 0 is the
   frame's tables and the parameters' table (binding 10), allocated at most once per submit and reused across all app draws via
   dynamic offsets; set 1 the four textures (bindings 5 to 8), pushed; set 2 the samplers. One pipeline per target format and blend
   mode; destroyed app pipelines retire through `Vk_Garbage`.
 - **The pipeline cache**: one `VkPipelineCache` per device, loaded from disk only off the UI thread: synchronously when created on
   the early-device worker, or asynchronously on a background thread and merged via `vkMergePipelineCaches` (when prewarm is idle)
-  when created on the UI thread. The file is `<cache>/gui_toolkit/vulkan/<uuid>-<vendor>-<device>-
+  when created on the UI thread. The file is `<cache>/trame/vulkan/<uuid>-<vendor>-<device>-
   <driver>-<shaders>.bin` in the user's cache folder (`XDG_CACHE_HOME`): the toolkit's pipelines are the same in every program,
   and a cache is what may be deleted. `<uuid>` is the driver's `pipelineCacheUUID`; `<shaders>` hashes the embedded SPIR-V. The
   driver checks the blob's header again; a file it refuses is ignored. Written when new pipelines were made since the last write:
@@ -195,7 +195,7 @@ leave open:
   early or made then, without a window when the renderer's own is hidden.
 - **The window's depth pass**: a window draws with the depth pass once its pipelines are made, asked or not. The device made
   early makes them after the first frame's. A device with none (a recovery, a wake, a window opened with no device made early)
-  gets them from a pre-warming thread (`vk_prewarm.odin`): `vk_frame_submit` starts it when a window wants the depth pass and
+  gets them from a pre-warming thread (`vk_prewarm.fm`): `vk_frame_submit` starts it when a window wants the depth pass and
   its pipelines are missing; the thread makes them with copies of the device's objects (`vk_pipeline_make`), and a later frame
   takes them. A frame never waits for it; a device that refuses them is not asked again (`prewarm_failed`).
 
@@ -203,11 +203,11 @@ leave open:
 
 Vulkan is Linux's only renderer, and wgpu-native is gone from every system.
 
-- **Removed**: the `wgpu_*.odin` backend and `damage_wgpu.odin`, `USE_WGPU` and every branch on it, `TOOLKIT_WGPU_BACKEND`,
-  `TOOLKIT_WGPU_TRACE`, `TOOLKIT_WGPU_DX12_COMPILER`, the GL fallback and its Xlib connection (`linux_lib.odin`), `tk fetch_wgpu`
-  and DXC's download, wgpu-native in the flake's Odin, the WebGPU CI jobs (eleven groups on Windows' WARP), `run_tests`'s
+- **Removed**: the `wgpu_*.fm` backend and `damage_wgpu.fm`, `USE_WGPU` and every branch on it, `TOOLKIT_WGPU_BACKEND`,
+  `TOOLKIT_WGPU_TRACE`, `TOOLKIT_WGPU_DX12_COMPILER`, the GL fallback and its Xlib connection (`linux_lib.fm`), `tk fetch_wgpu`
+  and DXC's download, wgpu-native in the flake, the WebGPU CI jobs (eleven groups on Windows' WARP), `run_tests`'s
   `-backend`, `-group` and shards, `tests/gl_fallback`, wgpu-native's licence in THIRD-PARTY-NOTICES, `docs/webgpu.md`.
-  `toolbox.odin_check` needs no Odin root of its own for another system's check: no package needs another system's library.
+  `toolbox.formula_target_check` needs no separate sysroot for another system's check: no package needs another system's library.
 - **naga runs when the toolkit is built only** (`tools/shaders`), for Direct3D 11's HLSL then DXBC: Vulkan's SPIR-V is Shokado's
   ([shaders.md](shaders.md)). No program compiles a shader. `shaders.yml` stays: Direct3D 11's DXBC needs D3DCompile, which only Windows has.
 - **The software device is named for what it is**: `init_offscreen(software = true)`, `preload_device(software = true)`,
@@ -226,7 +226,7 @@ Vulkan is Linux's only renderer, and wgpu-native is gone from every system.
 Vulkan is Windows' fallback where Direct3D 12 lacks what the shaders need (Shader Model 6.9, which the DXIL of the next shaders
 requires). The Direct3D 12 work defines the procedure that picks the backend when a program starts; the Vulkan side is ready for it.
 
-- **The surface** (`vk_surface_windows.odin`): `VK_KHR_win32_surface` from the HWND and the module of `Surface_Handles`; the instance
+- **The surface** (`vk_surface_windows.fm`): `VK_KHR_win32_surface` from the HWND and the module of `Surface_Handles`; the instance
   asks for the extension where the loader offers it (`vk_process.win32`). The rest of the window path is Linux's: the frame image of
   the window's own, kept across frames and never released by a shrink (`vk_frame_allocation`), drawn into the swap chain's image; a
   swap chain made again at a new size, a new present mode or when it is out of date. Present modes: FIFO for vsync, MAILBOX or
@@ -258,20 +258,20 @@ requires). The Direct3D 12 work defines the procedure that picks the backend whe
   Vulkan's WSI does not offer).
 - **Tested on the Windows machine without a GPU**: Mesa's lavapipe for Windows (pal1000/mesa-dist-win 26.2.6, MSVC build) and LunarG's
   Vulkan loader 1.4.309, in one folder, the driver and Khronos' validation layer registered under `HKLM\SOFTWARE\Khronos\Vulkan` (an
-  elevated process's loader ignores `VK_DRIVER_FILES` and `VK_LAYER_PATH`). `odin run tools/run_tests -- -define:TOOLKIT_RENDER=vulkan`
+  elevated process's loader ignores `VK_DRIVER_FILES` and `VK_LAYER_PATH`). `./build/run_tests -define:TOOLKIT_RENDER=vulkan`
   runs the Windows list on it, under validation.
 
 ## Step 4 as built: Direct3D 12
 
-`TOOLKIT_RENDER=d3d12`, Windows. `d12_core.odin` (device, queue, frames in flight, memory, descriptors, textures, heaps,
-root signatures, pipelines, loss), `d12_frame.odin` (the frame's walk, its operations, filter passes, mips, read-back,
-capture), `d12_window.odin` (swap chains, DirectComposition, present, latency, surfaces), `d12_video.odin`, `d12_app.odin`,
-`d12_profile.odin`, `d12_pipeline_cache.odin`. It takes Vulkan's shape (steps 1 to 3) wherever the APIs allow; where it
+`TOOLKIT_RENDER=d3d12`, Windows. `d12_core.fm` (device, queue, frames in flight, memory, descriptors, textures, heaps,
+root signatures, pipelines, loss), `d12_frame.fm` (the frame's walk, its operations, filter passes, mips, read-back,
+capture), `d12_window.fm` (swap chains, DirectComposition, present, latency, surfaces), `d12_video.fm`, `d12_app.fm`,
+`d12_profile.fm`, `d12_pipeline_cache.fm`. It takes Vulkan's shape (steps 1 to 3) wherever the APIs allow; where it
 differs:
 
 - **Shaders come from Bento and Shokado** (DXIL and SPIR-V written directly, the real validator hash, shader model
   6.9). Refused: naga's HLSL compiled by DXC, and SPIR-V to DXIL (Mesa's `spirv_to_dxil`): two translators more, when
-  Shokado writes both targets. `d12_shader_code` (`d12_shaders.odin`) gives a module's DXIL: Shokado's blobs in
+  Shokado writes both targets. `d12_shader_code` (`d12_shaders.fm`) gives a module's DXIL: Shokado's blobs in
   `src/render/shaders/*.dxil`, the ones `tools/shaders` writes beside the SPIR-V.
 - **Bento's bindings, one root signature per shader family**: `constant(0)` Globals and `constant(1)` Replay are root
   CBVs `b0`, `b1`; `storage(0..7)` (xforms, clips, points, grads, slots, rclips, rpoints, rgrads) a table of UAVs
@@ -284,9 +284,9 @@ differs:
   unordered access, read in `UNORDERED_ACCESS` (the instance heap as a vertex buffer). A buffer decays to `COMMON`
   after `ExecuteCommandLists`: each submit forgets the tracked state of every heap and ring.
 - **The Agility SDK, compressed inside the program**: no DLL stands beside a released program. `tk fetch_d3d12` compresses
-  `D3D12Core.dll` with `trame:flate` (zlib) into `build/D3D12/D3D12Core.dll.zlib`, and `d12_agility.odin` embeds that compressed
+  `D3D12Core.dll` with `trame:flate` (zlib) into `build/D3D12/D3D12Core.dll.zlib`, and `d12_agility.fm` embeds that compressed
   blob (`#load`, pinned by the raw DLL's SHA-256). On the first device of a process, on the device's thread, it checks an
-  existing `%LOCALAPPDATA%\gui_toolkit\d3d12\<sha256>\D3D12Core.dll` by SHA-256 directly (zero decompression on warm starts,
+  existing `%LOCALAPPDATA%\trame\d3d12\<sha256>\D3D12Core.dll` by SHA-256 directly (zero decompression on warm starts,
   freeing the read buffer immediately from the heap). On a cold start or mismatch, it decompresses the embedded blob, verifies
   its SHA-256, writes to a temporary file, calls `FlushFileBuffers` before closing (avoiding a ~1.3 s dirty-page flush stall
   on `LoadLibraryW`), and renames it atomically with `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)`. The device comes from
@@ -340,7 +340,7 @@ differs:
 - **Loss**: `DXGI_ERROR_DEVICE_REMOVED` / `RESET` from a present, a fence that reads `UINT64_MAX`, or
   `GetDeviceRemovedReason` after a submit: `r.lost`, then the recovery of Vulkan's shape (the new device first, the old
   one kept when none comes).
-- **The 2D canvas** (`d12_canvas.odin`): the replay of `canvas.odin`, whose states, pools and layers both backends
+- **The 2D canvas** (`d12_canvas.fm`): the replay of `canvas.fm`, whose states, pools and layers both backends
   share. One root signature on `canvas.bento`'s bindings serves the quads and the filter passes. A submit reserves at its
   start everything its replay writes in the slot (instances, tables, constants, texels, descriptors, mips), so nothing
   submits the slot mid-replay and the bindings stay valid. A read-back is a READBACK buffer and the serial of its copy;
@@ -348,12 +348,12 @@ differs:
   own tables: Direct3D 11's buffers kept the last submit's paints, and a test that named them without sending them again
   passed by chance.
 - **Pipeline cache**: an `ID3D12PipelineLibrary` per device, a pipeline stored under its key's name; the file is
-  `%LOCALAPPDATA%\gui_toolkit\d3d12\<vendor>-<device>-<driver>-<shaders>.bin`, refused by the runtime when the driver
+  `%LOCALAPPDATA%\trame\d3d12\<vendor>-<device>-<driver>-<shaders>.bin`, refused by the runtime when the driver
   changed (then empty). Written by a thread when pipelines were added; kept in memory in a test build.
 - **Validation**: `TOOLKIT_D3D12_DEBUG=1` (and a debug build) turns the debug layer on, when `d3d12SDKLayers.dll`
   exists (the Agility SDK's, copied into the runtime's cache folder from the executable's `D3D12\` folder or beside it),
   and DRED with it: a removed device says the last operations of its command lists; its messages are muted for a debugger and read from the info queue: an exception
-  raised for `OutputDebugString` ends an Odin test. Errors are said as `log` errors on the thread whose call made
+  raised for `OutputDebugString` ends a Formula test. Errors are said as `log` errors on the thread whose call made
   them, which fails the test there, as Vulkan's; `TOOLKIT_D3D12_DEBUG=all` says the warnings too.
 - **Waiting before a release**: `d12_idle` signals the fence after the last submit and waits for it, so that the
   presents DXGI queued are done too. A resize, a destroy and a recovery go through it, a lost renderer included: a

@@ -1,6 +1,6 @@
 # The desktop's background
 
-The code is `src/platform/wallpaper*.odin` and `src/ui/wallpaper.odin`; a program's author reads
+The code is `src/platform/wallpaper*.fm` and `src/ui/wallpaper.fm`; a program's author reads
 [docs/platform.md](../../../docs/platform.md), "The desktop's background".
 
 ## Why

@@ -27,7 +27,7 @@ presentation per view id. Every view accepts the four presentations,
 confirmations too. The toolkit has no special case and no program logic.
 
 `ui.modal`, `Modal_Options`, `dialog_header` and `modal_corner` stop being public. `if ui.modal(...) { ... }` goes from
-every program. The programs' side panes and their window code (ocn `detached.odin`, inspecteur's journal and Mission
+every program. The programs' side panes and their window code (ocn `detached.fm`, inspecteur's journal and Mission
 windows, Wren's developer tools window) become views in this work. No compatibility layer is kept.
 
 Contents:
@@ -59,17 +59,17 @@ the program.
 
 | Site | Holds | Data | Result | Size |
 |---|---|---|---|---|
-| `src/ui/palette.odin` `palette_view` | the command palette: a search band, the ranked items of its sources, the hint row | `^Command_Palette` and its sources (palette.md). It reads Up/Down/Page keys before its field. It opens with `palette_open`. | `palette_chosen -> (Palette_Choice, ok)` | resizable `PALETTE_WIDTH_EM`×`PALETTE_HEIGHT_EM`, `top = PALETTE_TOP`; the views keep its size |
-| `src/ui/commands.odin:637` `shortcuts_sheet` | the list of the keys, by group | `^Shortcuts_Sheet` and `commands` at each frame. It opens with `sheet.open = true`. | none | `SHEET_WIDTH_EM`. Its height is the content, at most `SHEET_HEIGHT` of the window. |
-| `src/ui/confirm.odin:47` `confirm` | a title, a note, the lines it acts on, Cancel and the act | `Confirm_Options` at each frame. It opens with `open^ = true`. | `Confirm_Answer`: `.Confirmed`, `.Cancelled` once, else `.None` | grows from `width_em` up to `DIALOG_MAX_WIDTH_EM` |
-| `src/ui/confirm.odin:126` `prompt` | a title, a note, one field, Cancel and OK | `^Line_Edit` (the program's) and `Prompt_Options` | `Confirm_Answer`. The text stays in the field. | grows from `width_em` |
-| `src/setup/dialog.odin:371` `setup.dialog` | the install dialog: the location, the options, the disk | `^setup.Dialog` (`setup.open`, `:88`), worker jobs (`job_collect`) | `setup.Event` returned at each frame | resizable `DIALOG_EM`, min `DIALOG_MIN_EM`, `d.size` |
-| `src/prefs_page/install.odin:10` `install_frame` | the setup dialog of each program, offered at a start | `Install` (`install_open`, `:11`) | `setup.Event` (`.Launched`) | the setup dialog's |
-| `src/ui/docking.odin:145` `dock_begin` | the dock: stacks of tabs, splits, floating panels, "Open in a window" (`Dock_Options.windows`, `:107`) | the program's `Dock` and its panel ids | `Dock_Result.closed`, `.windowed` | the dock's layout text, saved by `on_save` |
-| `examples/fidget/settings_ui.odin:107`, `shell.odin:270`, `:340`, `:390` | the settings, a palette, a confirmation, About | `app.*_open` | mutates | `top` 0.10, 0.11, 0.16 |
-| `examples/showcase/shell.odin:247`, `:255`, `:262`, `scenes.odin:418` | the palette, `confirm`, `prompt`, a resizable dialog (export) | `app.*_open` | as in the toolkit | `app.dialog_size` |
+| `src/ui/palette.fm` `palette_view` | the command palette: a search band, the ranked items of its sources, the hint row | `^Command_Palette` and its sources (palette.md). It reads Up/Down/Page keys before its field. It opens with `palette_open`. | `palette_chosen -> (Palette_Choice, ok)` | resizable `PALETTE_WIDTH_EM`×`PALETTE_HEIGHT_EM`, `top = PALETTE_TOP`; the views keep its size |
+| `src/ui/commands.fm:637` `shortcuts_sheet` | the list of the keys, by group | `^Shortcuts_Sheet` and `commands` at each frame. It opens with `sheet.open = true`. | none | `SHEET_WIDTH_EM`. Its height is the content, at most `SHEET_HEIGHT` of the window. |
+| `src/ui/confirm.fm:47` `confirm` | a title, a note, the lines it acts on, Cancel and the act | `Confirm_Options` at each frame. It opens with `open^ = true`. | `Confirm_Answer`: `.Confirmed`, `.Cancelled` once, else `.None` | grows from `width_em` up to `DIALOG_MAX_WIDTH_EM` |
+| `src/ui/confirm.fm:126` `prompt` | a title, a note, one field, Cancel and OK | `^Line_Edit` (the program's) and `Prompt_Options` | `Confirm_Answer`. The text stays in the field. | grows from `width_em` |
+| `src/setup/dialog.fm:371` `setup.dialog` | the install dialog: the location, the options, the disk | `^setup.Dialog` (`setup.open`, `:88`), worker jobs (`job_collect`) | `setup.Event` returned at each frame | resizable `DIALOG_EM`, min `DIALOG_MIN_EM`, `d.size` |
+| `src/prefs_page/install.fm:10` `install_frame` | the setup dialog of each program, offered at a start | `Install` (`install_open`, `:11`) | `setup.Event` (`.Launched`) | the setup dialog's |
+| `src/ui/docking.fm:145` `dock_begin` | the dock: stacks of tabs, splits, floating panels, "Open in a window" (`Dock_Options.windows`, `:107`) | the program's `Dock` and its panel ids | `Dock_Result.closed`, `.windowed` | the dock's layout text, saved by `on_save` |
+| `examples/fidget/settings_ui.fm:107`, `shell.fm:270`, `:340`, `:390` | the settings, a palette, a confirmation, About | `app.*_open` | mutates | `top` 0.10, 0.11, 0.16 |
+| `examples/showcase/shell.fm:247`, `:255`, `:262`, `scenes.fm:418` | the palette, `confirm`, `prompt`, a resizable dialog (export) | `app.*_open` | as in the toolkit | `app.dialog_size` |
 | `examples/docking`, `examples/panes` | the dock and the panes | their own | none | their own |
-| `src/ui/file_dialog.odin` `file_dialog_view` (merged from 0.255–0.259 as a modal of its own) | the toolkit's file picker (`ui.file_picker`): the path bar, the places, the list, the preview, Save's question | `^File_Dialog_Host` (`State.files.dialog`), opened by `ui.file_dialog` | `done(Dialog_Result)`, once; the person's close is Cancel (`View_Kind.on_end`) | resizable `FILE_DIALOG_WIDTH_EM`×`FILE_DIALOG_HEIGHT_EM`, also kept per `remember_id` |
+| `src/ui/file_dialog.fm` `file_dialog_view` (merged from 0.255–0.259 as a modal of its own) | the toolkit's file picker (`ui.file_picker`): the path bar, the places, the list, the preview, Save's question | `^File_Dialog_Host` (`State.files.dialog`), opened by `ui.file_dialog` | `done(Dialog_Result)`, once; the person's close is Cancel (`View_Kind.on_end`) | resizable `FILE_DIALOG_WIDTH_EM`×`FILE_DIALOG_HEIGHT_EM`, also kept per `remember_id` |
 
 Now a view: `"file_dialog"`, one instance per owner window, built by the views (no pass of its own in `end_build`),
 its header the views' (title, icon), its Save question a confirmation over it (`confirm_open` with the browser's
@@ -79,111 +79,111 @@ instance). See `file-browser.md`.
 
 | Site | Holds | Data | Result | Size |
 |---|---|---|---|---|
-| `src/qr.odin:51` `qr_build` | a QR code and its text | `app.qr.text`, cloned by `qr_open` (`qr.odin:36`) | none | the width comes from the window (`side / em + 3`) |
-| `src/actions.odin:213` | the toolkit's palette | the table of `ACTIONS` | an action (its move to sources: palette.md) | the palette's view |
-| `src/actions.odin:217` | `ui.shortcuts_sheet` | `ACTIONS` | none | the sheet's |
-| `src/setup_view.odin:60` | `install_frame` | `app.install` | `.Launched`: quit | the setup's |
+| `src/qr.fm:51` `qr_build` | a QR code and its text | `app.qr.text`, cloned by `qr_open` (`qr.fm:36`) | none | the width comes from the window (`side / em + 3`) |
+| `src/actions.fm:213` | the toolkit's palette | the table of `ACTIONS` | an action (its move to sources: palette.md) | the palette's view |
+| `src/actions.fm:217` | `ui.shortcuts_sheet` | `ACTIONS` | none | the sheet's |
+| `src/setup_view.fm:60` | `install_frame` | `app.install` | `.Launched`: quit | the setup's |
 
-The settings of papier are a page (`src/settings_view.odin:66`), not a dialog. The list and the view of papier
-(`src/view.odin:405`, a `splitter`) are its content, not a side pane (section 1.9).
+The settings of papier are a page (`src/settings_view.fm:66`), not a dialog. The list and the view of papier
+(`src/view.fm:405`, a `splitter`) are its content, not a side pane (section 1.9).
 
 ### 1.3 classeur
 
 | Site | Holds | Data | Result | Size |
 |---|---|---|---|---|
-| `src/layouts.odin:159` | `ui.prompt`: the name of a layout | `l.naming`, `l.field` | `.Confirmed`: `layout_save`. An empty name opens the prompt again. | default |
-| `src/goto.odin:218` `goto_build` | "Go to": a field and the rows that match, Tab completes | `app.goto`, rows computed before the modal (`goto_rows`) | mutates (`go_to`) | `pw / em`, `top = 0.12` |
-| `src/options.odin:60` `options_build` | the settings (`prefs_page.build`) | `app.options`, `prefs_page.show` | mutates the preferences. Close undoes a preview (`options_unpreview`). | resizable `OPTIONS_PREFERRED_EM`, `o.size` |
-| `src/dialogs.odin:69` `confirm_build` | `ui.confirm`: delete or empty the trash | `app.confirm` (paths, names), set by `confirm_delete` | `.Confirmed`: `job_add(.Delete)` | default |
-| `src/dialogs.odin:102` `conflict_build` | "a name taken": two files, a checkbox, four buttons | the job that asks (`job_asking`). The dialog is open while a job asks. | a `Conflict` choice (Skip, Keep both, Replace, Cancel the job) sent to the job | `CONFLICT_WIDTH_EM` |
-| `src/batch.odin:264` `batch_build` | batch rename: three fields, options, the list of new names | `app.batch` (`batch_open`, `:90`), names computed before the modal | mutates and applies | `pw / em`, `top = 0.1` |
-| `src/palette.odin:209` | `ui.shortcuts_sheet` | `p.sheet_list` | none | the sheet's |
-| `src/palette.odin:222` | the toolkit's palette, its settings among its items | `palette_list` | a choice and its modifiers: run, record keys, alias (its move to sources: palette.md) | the palette's view |
-| `src/palette.odin:262` `palette_recorder` | the recorder of a command's keys (`ui.key_take`) | `p.recording` | mutates the keymap | default |
-| `src/view.odin:91` | `install_frame` | `app.install` | `setup.Event` | the setup's |
+| `src/layouts.fm:159` | `ui.prompt`: the name of a layout | `l.naming`, `l.field` | `.Confirmed`: `layout_save`. An empty name opens the prompt again. | default |
+| `src/goto.fm:218` `goto_build` | "Go to": a field and the rows that match, Tab completes | `app.goto`, rows computed before the modal (`goto_rows`) | mutates (`go_to`) | `pw / em`, `top = 0.12` |
+| `src/options.fm:60` `options_build` | the settings (`prefs_page.build`) | `app.options`, `prefs_page.show` | mutates the preferences. Close undoes a preview (`options_unpreview`). | resizable `OPTIONS_PREFERRED_EM`, `o.size` |
+| `src/dialogs.fm:69` `confirm_build` | `ui.confirm`: delete or empty the trash | `app.confirm` (paths, names), set by `confirm_delete` | `.Confirmed`: `job_add(.Delete)` | default |
+| `src/dialogs.fm:102` `conflict_build` | "a name taken": two files, a checkbox, four buttons | the job that asks (`job_asking`). The dialog is open while a job asks. | a `Conflict` choice (Skip, Keep both, Replace, Cancel the job) sent to the job | `CONFLICT_WIDTH_EM` |
+| `src/batch.fm:264` `batch_build` | batch rename: three fields, options, the list of new names | `app.batch` (`batch_open`, `:90`), names computed before the modal | mutates and applies | `pw / em`, `top = 0.1` |
+| `src/palette.fm:209` | `ui.shortcuts_sheet` | `p.sheet_list` | none | the sheet's |
+| `src/palette.fm:222` | the toolkit's palette, its settings among its items | `palette_list` | a choice and its modifiers: run, record keys, alias (its move to sources: palette.md) | the palette's view |
+| `src/palette.fm:262` `palette_recorder` | the recorder of a command's keys (`ui.key_take`) | `p.recording` | mutates the keymap | default |
+| `src/view.fm:91` | `install_frame` | `app.install` | `setup.Event` | the setup's |
 
-The main window is `host_open` (`src/app.odin:358`). Its side panes are in section 1.9.
+The main window is `host_open` (`src/app.fm:358`). Its side panes are in section 1.9.
 
 ### 1.4 inspecteur
 
 | Site | Holds | Data | Result | Size |
 |---|---|---|---|---|
-| `src/props_view.odin:21` `props_build` | Properties of a process: tabs, a filter, actions | `app.props` (pid, start, tab). It reads the sampler at each frame. Its keys are read inside it. | mutates. It opens the kill confirmation and the affinity over itself. | resizable `PROPS_W_EM`×`PROPS_H_EM`, `pp.size` |
-| `src/affinity_view.odin:82` | the processors of a process | `app.affinity` | `act_start(.Affinity_Set)` | `AFFINITY_W_EM` |
-| `src/diagnosis.odin:168` | the findings of a diagnosis | `app.diagnosis_open` and the findings | none | `DIAG_W_EM` |
-| `src/menu.odin:427` `confirm_build` | `ui.confirm`: kill, signal, stop a service, dump | `app.menu.confirm`, set by `confirm_service` (`:409`) and others | `.Confirmed`: `confirm_act` | default, `enter_confirms` |
-| `src/commands.odin:278`, `:301` | the palette and the sheet | the command table | an index | the palette's |
-| `src/view.odin:89` | `install_frame` | `app.install` | `.Launched` | the setup's |
+| `src/props_view.fm:21` `props_build` | Properties of a process: tabs, a filter, actions | `app.props` (pid, start, tab). It reads the sampler at each frame. Its keys are read inside it. | mutates. It opens the kill confirmation and the affinity over itself. | resizable `PROPS_W_EM`×`PROPS_H_EM`, `pp.size` |
+| `src/affinity_view.fm:82` | the processors of a process | `app.affinity` | `act_start(.Affinity_Set)` | `AFFINITY_W_EM` |
+| `src/diagnosis.fm:168` | the findings of a diagnosis | `app.diagnosis_open` and the findings | none | `DIAG_W_EM` |
+| `src/menu.fm:427` `confirm_build` | `ui.confirm`: kill, signal, stop a service, dump | `app.menu.confirm`, set by `confirm_service` (`:409`) and others | `.Confirmed`: `confirm_act` | default, `enter_confirms` |
+| `src/commands.fm:278`, `:301` | the palette and the sheet | the command table | an index | the palette's |
+| `src/view.fm:89` | `install_frame` | `app.install` | `.Launched` | the setup's |
 
-`view.odin:47` computes `free_keys` from seven booleans of dialogs. This is an implicit state machine that the views
+`view.fm:47` computes `free_keys` from seven booleans of dialogs. This is an implicit state machine that the views
 remove (section 3.5). The journal and Mission Control windows are in section 1.9.
 
 ### 1.5 cliche
 
 | Site | Holds | Data | Result | Size |
 |---|---|---|---|---|
-| `src/editor.odin:2094` | the palette of the editor (to sources: palette.md) | `EDITOR_ACTIONS`, `disabled` | `editor_action` | the palette's |
-| `src/editor.odin:2096` | `ui.shortcuts_sheet` | `EDITOR_ACTIONS` | none | the sheet's |
-| `src/editor.odin:2097` | `ui.confirm`: drop the changes | `ed.asking` | `.Confirmed`: `ed.close_due` | default |
-| `src/editor.odin:2133` `editor_size_dialog` | resize the picture, or add margins: number fields, swatches | `ed.size_dialog`, filled by `editor_size_dialog_open` (`:2105`) | apply: one undo step | `width_em = 24` |
-| `src/history_view.odin:1182`, `:1192` | the palette and the sheet of the history window | tables | an action | the palette's |
-| `src/history_view.odin:1200` | `ui.confirm`: delete files | `hw.delete_ids` | `worker_send(History_Delete)` | default |
-| `src/workflow_view.odin:615` | the add palette, a chooser (palette.md) | `m.add_table` | `workflow_add_chosen` | the palette's |
-| `src/workflow_view.odin:660` | `ui.confirm`: delete a workflow | `m.delete_id` | `workflows_remove` | default |
-| `src/history_view.odin:553` | `install_frame` | `app.install` | `.Launched` | the setup's |
+| `src/editor.fm:2094` | the palette of the editor (to sources: palette.md) | `EDITOR_ACTIONS`, `disabled` | `editor_action` | the palette's |
+| `src/editor.fm:2096` | `ui.shortcuts_sheet` | `EDITOR_ACTIONS` | none | the sheet's |
+| `src/editor.fm:2097` | `ui.confirm`: drop the changes | `ed.asking` | `.Confirmed`: `ed.close_due` | default |
+| `src/editor.fm:2133` `editor_size_dialog` | resize the picture, or add margins: number fields, swatches | `ed.size_dialog`, filled by `editor_size_dialog_open` (`:2105`) | apply: one undo step | `width_em = 24` |
+| `src/history_view.fm:1182`, `:1192` | the palette and the sheet of the history window | tables | an action | the palette's |
+| `src/history_view.fm:1200` | `ui.confirm`: delete files | `hw.delete_ids` | `worker_send(History_Delete)` | default |
+| `src/workflow_view.fm:615` | the add palette, a chooser (palette.md) | `m.add_table` | `workflow_add_chosen` | the palette's |
+| `src/workflow_view.fm:660` | `ui.confirm`: delete a workflow | `m.delete_id` | `workflows_remove` | default |
+| `src/history_view.fm:553` | `install_frame` | `app.install` | `.Launched` | the setup's |
 
-cliche has several owner windows: the history window (`history_view.odin:345`), one editor per picture
-(`editor.odin:437`), the overlays and the pins. A dialog belongs to the window whose build opens it.
+cliche has several owner windows: the history window (`history_view.fm:345`), one editor per picture
+(`editor.fm:437`), the overlays and the pins. A dialog belongs to the window whose build opens it.
 
 ### 1.6 opencode native
 
-All dialogs are built in one place, `src/views.odin:44`–`61`, after the page. `App_Context.open: [Dialog]bool`
-(`constants.odin:216`) opens them. `dialog_options` (`settings.odin:668`) gives the sizes. `dialogs_track`
-(`settings.odin:641`) keeps them in the preference `layout.dialogs`, by position in `DIALOGS_SIZED`.
+All dialogs are built in one place, `src/views.fm:44`–`61`, after the page. `App_Context.open: [Dialog]bool`
+(`constants.fm:216`) opens them. `dialog_options` (`settings.fm:668`) gives the sizes. `dialogs_track`
+(`settings.fm:641`) keeps them in the preference `layout.dialogs`, by position in `DIALOGS_SIZED`.
 
 | Site | Holds | Data | Result | Size |
 |---|---|---|---|---|
-| `src/settings.odin:749` | the settings (`prefs_page`, server pages) | `settings_open` (`:713`) | mutates the preferences | `DIALOG_PREFERRED_EM[.Settings]`, resizable |
-| `src/commands.odin:189` | Help, the keys | `cx.open[.Help]` | none | resizable |
-| `src/session_tools.odin:471` `changes_modal` | what a prompt changed, go back | `Changes_State` (a union, `:174`), `changes_open` (`:237`) | posts to the server | resizable |
-| `src/files.odin:476` | the files of the project | `files_open` (`:392`) | mutates, opens a diff | resizable |
-| `src/schedules.odin:219` | the schedules of a session, a form | `schedules_open` (`:87`) | posts to the server | `top = SCHEDULES_TOP` |
-| `src/schedules.odin:606` | the artifacts | `artifacts_open` (`:382`) | none | resizable |
-| `src/diff_full.odin:48` | a whole diff | `diff_full_open` (`:24`) | none | resizable |
-| `src/output_view.odin:411` | the output of a command, one per command (`OUTPUT_PANEL_BASE`) | `cx.outputs.shown`. It moves to a window already (`output_view_body(..., in_window)`). | none | resizable |
-| `src/palette.odin:248` | the program's own palette | `palette_open` (`:55`) | runs a command | resizable, `top = PALETTE_TOP` |
-| `src/sidebar_rows.odin:351` | `ui.confirm`: delete a session | `sidebar.delete_id` (`:336`) | `delete_session` | `width_em = 26` |
-| `src/images.odin:445`, `:474` | the image viewer, or its wait | `image_view_open` (`:352`) | none. A press around the picture closes it. | the size comes from the picture at each frame (`viewer_frame`) |
-| `src/servers.odin:570` | add or edit a server: three fields | `server_edit_open` (`:536`) | mutates `app.servers` | `top = SERVER_DIALOG_TOP` |
-| `src/pair.odin:89` | the pairing code | `pair_open` (`:27`) and a request | none | `width_em = 40` |
-| `src/context_menus.odin:353` | `ui.prompt`: rename a session | `cx.open[.Rename]`, `rename.field` | `rename_commit` | `width_em = 28` |
-| `src/missed_view.odin:128` | "What you missed" | `missed_view_open` (`missed.odin:442`) | marks the notices seen | resizable |
-| `src/diagrams.odin:274` | a diagram | `diagram_view_open` (`:239`) | none | resizable |
-| `src/setup.odin:78` | `install_frame` | `app.install` | `.Launched` | the setup's |
+| `src/settings.fm:749` | the settings (`prefs_page`, server pages) | `settings_open` (`:713`) | mutates the preferences | `DIALOG_PREFERRED_EM[.Settings]`, resizable |
+| `src/commands.fm:189` | Help, the keys | `cx.open[.Help]` | none | resizable |
+| `src/session_tools.fm:471` `changes_modal` | what a prompt changed, go back | `Changes_State` (a union, `:174`), `changes_open` (`:237`) | posts to the server | resizable |
+| `src/files.fm:476` | the files of the project | `files_open` (`:392`) | mutates, opens a diff | resizable |
+| `src/schedules.fm:219` | the schedules of a session, a form | `schedules_open` (`:87`) | posts to the server | `top = SCHEDULES_TOP` |
+| `src/schedules.fm:606` | the artifacts | `artifacts_open` (`:382`) | none | resizable |
+| `src/diff_full.fm:48` | a whole diff | `diff_full_open` (`:24`) | none | resizable |
+| `src/output_view.fm:411` | the output of a command, one per command (`OUTPUT_PANEL_BASE`) | `cx.outputs.shown`. It moves to a window already (`output_view_body(..., in_window)`). | none | resizable |
+| `src/palette.fm:248` | the program's own palette | `palette_open` (`:55`) | runs a command | resizable, `top = PALETTE_TOP` |
+| `src/sidebar_rows.fm:351` | `ui.confirm`: delete a session | `sidebar.delete_id` (`:336`) | `delete_session` | `width_em = 26` |
+| `src/images.fm:445`, `:474` | the image viewer, or its wait | `image_view_open` (`:352`) | none. A press around the picture closes it. | the size comes from the picture at each frame (`viewer_frame`) |
+| `src/servers.fm:570` | add or edit a server: three fields | `server_edit_open` (`:536`) | mutates `app.servers` | `top = SERVER_DIALOG_TOP` |
+| `src/pair.fm:89` | the pairing code | `pair_open` (`:27`) and a request | none | `width_em = 40` |
+| `src/context_menus.fm:353` | `ui.prompt`: rename a session | `cx.open[.Rename]`, `rename.field` | `rename_commit` | `width_em = 28` |
+| `src/missed_view.fm:128` | "What you missed" | `missed_view_open` (`missed.fm:442`) | marks the notices seen | resizable |
+| `src/diagrams.fm:274` | a diagram | `diagram_view_open` (`:239`) | none | resizable |
+| `src/setup.fm:78` | `install_frame` | `app.install` | `.Launched` | the setup's |
 
-`Picker` (`picker.odin:96`) is a popup anchored to a button, not a dialog. Menus, pickers and tooltips stay popups.
-`overlay_open` (`commands.odin:138`) gathers every open dialog for the keys behind them. The panels and
-`detached.odin` are in section 1.9.
+`Picker` (`picker.fm:96`) is a popup anchored to a button, not a dialog. Menus, pickers and tooltips stay popups.
+`overlay_open` (`commands.fm:138`) gathers every open dialog for the keys behind them. The panels and
+`detached.fm` are in section 1.9.
 
 ### 1.7 Wren (read-only)
 
-Wren builds its dialogs in the frame of each browser window (`windows.odin`). Each browser window is an owner.
-Wren does not use `trame:host`: it has its own loop (`src/host/loop.odin`) and its own windows.
+Wren builds its dialogs in the frame of each browser window (`windows.fm`). Each browser window is an owner.
+Wren does not use `trame:host`: it has its own loop (`src/host/loop.fm`) and its own windows.
 
 | Site | Holds | Data | Result | Size |
 |---|---|---|---|---|
-| `src/browser/confirm_shell.odin:88` | `ui.confirm` of the shell (delete a bookmark folder, a download, history) | `app.confirm`, set by `confirm_ask` and the `*_asked` procedures | a `kind` switch on `.Confirmed` | default |
-| `src/browser/fs_shell.odin:134` | a page asks for files | the head of `app.ask_state.queue`, queued by a page (`fs_shell_ask`) | `page.fs_ask_done(req, granted)` | `width_em = 30` |
-| `src/browser/notification_shell.odin:191` | a page asks for notifications | the head of `app.notes.asks` | the page's callback | `width_em = 30` |
-| `src/browser/storage_access_shell.odin:45` | a page asks for storage access | the head of `app.sa_queue` | the page's callback | `width_em = 32` |
-| `src/browser/passkey_choice.odin:164` | choose a passkey | `app.passkey_choice`. It closes when the page ends its request. | the Vault's ticket | resizable, `c.size` |
-| `src/browser/webauthn_shell.odin:103`, `:163`, `:216` | a security key: PIN, account, touch | the WebAuthn request. One question at a time. | the request's answer | resizable |
-| `src/browser/vault_shell.odin:721`, `:1047` | `ui.confirm`: log out, fill an insecure page | `s.logout_ask`, `s.ask_open` | mutates the Vault | default |
-| `src/browser/vault_shell.odin:777` | the Vault's login, unlock, approval | `app.vault` | mutates the Vault | resizable, `s.dialog_size` |
-| `src/browser/vault_shell.odin:997` | set a PIN | `s.pin_dialog`. It closes when the Vault locks. | mutates | resizable, `s.pin_size` |
-| `src/browser/vault_save.odin:270` | the password generator | `s.gen_dialog` | copies the password | resizable, `s.gen_size` |
-| `src/browser/qr_shell.odin:27` | the QR code of the page | `app.qr_url` (`qr_open`, `:15`) | none | `QR_SIDE_EM + 6` |
-| `src/browser/bookmarks_ui.odin:171` | edit a bookmark or a folder | `app.bview`. It closes when the bookmark goes. | mutates | `width_em = 28` |
+| `src/browser/confirm_shell.fm:88` | `ui.confirm` of the shell (delete a bookmark folder, a download, history) | `app.confirm`, set by `confirm_ask` and the `*_asked` procedures | a `kind` switch on `.Confirmed` | default |
+| `src/browser/fs_shell.fm:134` | a page asks for files | the head of `app.ask_state.queue`, queued by a page (`fs_shell_ask`) | `page.fs_ask_done(req, granted)` | `width_em = 30` |
+| `src/browser/notification_shell.fm:191` | a page asks for notifications | the head of `app.notes.asks` | the page's callback | `width_em = 30` |
+| `src/browser/storage_access_shell.fm:45` | a page asks for storage access | the head of `app.sa_queue` | the page's callback | `width_em = 32` |
+| `src/browser/passkey_choice.fm:164` | choose a passkey | `app.passkey_choice`. It closes when the page ends its request. | the Vault's ticket | resizable, `c.size` |
+| `src/browser/webauthn_shell.fm:103`, `:163`, `:216` | a security key: PIN, account, touch | the WebAuthn request. One question at a time. | the request's answer | resizable |
+| `src/browser/vault_shell.fm:721`, `:1047` | `ui.confirm`: log out, fill an insecure page | `s.logout_ask`, `s.ask_open` | mutates the Vault | default |
+| `src/browser/vault_shell.fm:777` | the Vault's login, unlock, approval | `app.vault` | mutates the Vault | resizable, `s.dialog_size` |
+| `src/browser/vault_shell.fm:997` | set a PIN | `s.pin_dialog`. It closes when the Vault locks. | mutates | resizable, `s.pin_size` |
+| `src/browser/vault_save.fm:270` | the password generator | `s.gen_dialog` | copies the password | resizable, `s.gen_size` |
+| `src/browser/qr_shell.fm:27` | the QR code of the page | `app.qr_url` (`qr_open`, `:15`) | none | `QR_SIDE_EM + 6` |
+| `src/browser/bookmarks_ui.fm:171` | edit a bookmark or a folder | `app.bview`. It closes when the bookmark goes. | mutates | `width_em = 28` |
 
 Most of Wren's dialogs use a local `open := true` and close by their own rule (the queue empty, the Vault locked).
 
@@ -206,21 +206,21 @@ navigation sidebar of `SIDEBAR_EM`, ocn's conversation).
 
 | Program | Site | Holds | Data | Today | Its view |
 |---|---|---|---|---|---|
-| classeur | `src/view.odin:372` | the sidebar (places, folders) | `app.sidebar` (shown), `app.sidebar_px` | a `splitter` at the left, a preference for its width | `"sidebar"`, home Panel left of the frame |
-| classeur | `src/inspector.odin:304` | the inspector of the selected item | `app.inspector`, its `ui.Pane` kept in `inspector.width`; `inspector_ask` | a `pane_split` beside the list that has the keyboard, folded to a strip | `"inspector"`, home Panel right of the frame |
-| cliche | `src/history_view.odin:573` | the preview of the selected capture | `hw.preview_open`, preference `history.preview_width` | a `splitter` at the right of the history window | `"preview"`, home Panel right of the history window's frame |
-| inspecteur | `src/services_view.odin:57` | the details and the journal of the selected service | `app.services.pane`, preference `services.details_height` | a `splitter` under the list of services | `"service"`, home Panel bottom of the dock space `"services"` |
-| inspecteur | `src/journal_window.odin:32` | a service's journal in its own window, one per service | `Journal_Window` (manager, name, its own `Journal_View`) | a `host.Host` with its own title bar, `JOURNAL_WINDOW_SIZE` | `"journal"`, an instance per service, home Panel bottom of the frame, first External |
-| inspecteur | `src/mission_control.odin:119` | the eight Mission Control panels (`Mission_Panel`, `:22`) | `app.mission.dock`, its text saved by `mission_save` | `ui.dock_begin` in the Mission Control section, `windows = true` | `"mission/<panel>"`, home Panel in the dock space `"mission"` |
-| inspecteur | `src/mission_window.odin:28` | a Mission Control panel in its own window | `Mission_Window`; reopened at the next start (`mission.windows`) | a `host.Host` | the External presentation of `"mission/<panel>"` |
-| ocn | `src/views.odin:37` | the sessions' sidebar | `app.sidebar` (`hidden`, `width`) | a `splitter` at the left | `"sidebar"`, home Panel left of the frame |
-| ocn | `src/preview.odin:564` | the dock: Conversation, Preview, Terminals, Stats (`Panel`, `preview.odin:21`) | `app.dock`, `dock_setup` (`:186`), preference `layout.dock` | `ui.dock_begin` around the conversation | the conversation is the frame's content; `"preview"`, `"stats"`, `"terminal"` (an instance per shell, `TERM_PANEL_BASE`) are views, home Panel right |
-| ocn | `src/detached.odin:88` `panel_detach` | a dock panel in its own window | `Detached`: a `host.Host`, `detached_style`, `detached_asks`, the terminal's keys moved by the `input` hook (`:178`) | built after the main window in `main_after_frame` (`main.odin:409`) | the External presentation of each view. The file goes. |
-| ocn | `src/output_view.odin:411` | a command's output, dialog or window | `cx.outputs`, `OUTPUT_PANEL_BASE` | its own `in_window` path | `"output"`, an instance per command, home Dialog |
-| Wren | `src/browser/devtools.odin:554`, `main.odin:1117`–`1129` | the developer tools, docked left, right or bottom of the page | `Window_Own.devtools`, `dev().size` | a `pane_split` beside the page | `"devtools"`, an instance per browser window, home Panel bottom |
-| Wren | `src/browser/devtools_window.odin` | the developer tools in their own window | `Dev_Window` | its own window code on Wren's loop | the External presentation of `"devtools"` |
+| classeur | `src/view.fm:372` | the sidebar (places, folders) | `app.sidebar` (shown), `app.sidebar_px` | a `splitter` at the left, a preference for its width | `"sidebar"`, home Panel left of the frame |
+| classeur | `src/inspector.fm:304` | the inspector of the selected item | `app.inspector`, its `ui.Pane` kept in `inspector.width`; `inspector_ask` | a `pane_split` beside the list that has the keyboard, folded to a strip | `"inspector"`, home Panel right of the frame |
+| cliche | `src/history_view.fm:573` | the preview of the selected capture | `hw.preview_open`, preference `history.preview_width` | a `splitter` at the right of the history window | `"preview"`, home Panel right of the history window's frame |
+| inspecteur | `src/services_view.fm:57` | the details and the journal of the selected service | `app.services.pane`, preference `services.details_height` | a `splitter` under the list of services | `"service"`, home Panel bottom of the dock space `"services"` |
+| inspecteur | `src/journal_window.fm:32` | a service's journal in its own window, one per service | `Journal_Window` (manager, name, its own `Journal_View`) | a `host.Host` with its own title bar, `JOURNAL_WINDOW_SIZE` | `"journal"`, an instance per service, home Panel bottom of the frame, first External |
+| inspecteur | `src/mission_control.fm:119` | the eight Mission Control panels (`Mission_Panel`, `:22`) | `app.mission.dock`, its text saved by `mission_save` | `ui.dock_begin` in the Mission Control section, `windows = true` | `"mission/<panel>"`, home Panel in the dock space `"mission"` |
+| inspecteur | `src/mission_window.fm:28` | a Mission Control panel in its own window | `Mission_Window`; reopened at the next start (`mission.windows`) | a `host.Host` | the External presentation of `"mission/<panel>"` |
+| ocn | `src/views.fm:37` | the sessions' sidebar | `app.sidebar` (`hidden`, `width`) | a `splitter` at the left | `"sidebar"`, home Panel left of the frame |
+| ocn | `src/preview.fm:564` | the dock: Conversation, Preview, Terminals, Stats (`Panel`, `preview.fm:21`) | `app.dock`, `dock_setup` (`:186`), preference `layout.dock` | `ui.dock_begin` around the conversation | the conversation is the frame's content; `"preview"`, `"stats"`, `"terminal"` (an instance per shell, `TERM_PANEL_BASE`) are views, home Panel right |
+| ocn | `src/detached.fm:88` `panel_detach` | a dock panel in its own window | `Detached`: a `host.Host`, `detached_style`, `detached_asks`, the terminal's keys moved by the `input` hook (`:178`) | built after the main window in `main_after_frame` (`main.fm:409`) | the External presentation of each view. The file goes. |
+| ocn | `src/output_view.fm:411` | a command's output, dialog or window | `cx.outputs`, `OUTPUT_PANEL_BASE` | its own `in_window` path | `"output"`, an instance per command, home Dialog |
+| Wren | `src/browser/devtools.fm:554`, `main.fm:1117`–`1129` | the developer tools, docked left, right or bottom of the page | `Window_Own.devtools`, `dev().size` | a `pane_split` beside the page | `"devtools"`, an instance per browser window, home Panel bottom |
+| Wren | `src/browser/devtools_window.fm` | the developer tools in their own window | `Dev_Window` | its own window code on Wren's loop | the External presentation of `"devtools"` |
 
-The developer tools' own dock (`devtools_layout.odin:142`, `devtools_elements.odin:493`) is their content. It stays
+The developer tools' own dock (`devtools_layout.fm:142`, `devtools_elements.fm:493`) is their content. It stays
 a `ui.dock_begin` inside the view.
 
 Facts that constrain the design:
@@ -241,11 +241,11 @@ Facts that constrain the design:
 
 ## 2. The API
 
-The file is `src/ui/views.odin`, in package `ui`. The external window backend is in `src/host/views.odin`.
+The file is `src/ui/views.fm`, in package `ui`. The external window backend is in `src/host/views.fm`.
 
 ### 2.1 Types
 
-```odin
+```formula
 // How a view is shown, from the most attached to the least.
 View_Presentation :: enum u8 { Dialog, Panel, Internal, External }
 
@@ -321,7 +321,7 @@ so nothing is called before the first view:
 - The ready-made views take no `Views`: `confirm_open(id, o)`, `palette_open(p)`, `setup.open(d, o)`... use
   `views()`. The host (step 4) gives its program's Views to each window it opens.
 
-```odin
+```formula
 state_views   :: proc(s: ^State) -> ^Views            // its own, unless set_views gave one
 views         :: proc() -> ^Views                     // of the State in use
 set_views     :: proc(s: ^State, vs: ^Views)          // the program's, shared by its windows
@@ -718,7 +718,7 @@ panels, and the dock spaces built this frame. The content of the frame is not a 
 `ui.confirm`, `ui.prompt`, the palette, the shortcuts sheet and the setup dialog become views, home Dialog. Their
 procedures register the view the first time and clone what they are given.
 
-```odin
+```formula
 // All of them are views of views(): the Views of the window being built.
 // A question (pattern A). Its options are cloned: the strings and the lines can be temporary.
 confirm_open   :: proc(id: string, o: Confirm_Options, instance := "")
@@ -804,7 +804,7 @@ window resized keeps it filling. Its grips are not built: nothing resizes it. Re
 One machine per instance (id and instance). It is a pure value: `view_step(m, event) -> (View_Machine, View_Effects)`.
 The toolkit's builds and windows apply the effects. The tests drive the machine with no State and no window.
 
-```odin
+```formula
 View_State :: enum u8 { Closed, Opening, Shown, Moving, Dragged }
 
 View_Machine :: struct {
@@ -980,12 +980,12 @@ When the focus moves with a view (Moving), the focused box's key is carried over
 every State (section 4.4).
 
 `views_hold_keys` answers what programs compute today from their own booleans: inspecteur's `free_keys`
-(`view.odin:47`), ocn's `overlay_open` (`commands.odin:138`). These booleans go.
+(`view.fm:47`), ocn's `overlay_open` (`commands.fm:138`). These booleans go.
 
 ### 3.6 What is remembered, and where
 
 In a `trame:store` file in the program's state folder. The program gives the path in `Views_Options.path`, beside its
-other stores (as ocn's `stores.odin:37`). One line per view id, and one per dock space:
+other stores (as ocn's `stores.fm:37`). One line per view id, and one per dock space:
 
 ```
 props	v1 as=external open=0 dialog=58x40 internal=120,80,700,480 window=1180x760 at=212,96,0
@@ -1042,7 +1042,7 @@ after `views_init`.
 
 `ui` cannot open a window: it does not know the renderer's surfaces or the host's loop. The `Views` get a backend:
 
-```odin
+```formula
 // What opens and closes an external window. host.view_windows gives it for a host.Host program.
 View_Windows :: struct {
 	open:  proc(user: rawptr, o: View_Window_Ask) -> (state: ^State, win: ^platform.Window, handle: rawptr),  // hidden; nil: refused
@@ -1142,7 +1142,7 @@ View_Window_Ask :: struct { title: string, size: [2]int, at: Maybe([2]int), owne
     owner's clock (`set_clock` of the root owner, read through `style_owner`: a test's `advance` moves a tooltip there
     too). Its show activates it and its close gives the owner the activation back, as a test backend's.
 
-`src/host/views.odin` implements it:
+`src/host/views.fm` implements it:
 
 - `host.view_windows(sh: ^Shared) -> ui.View_Windows`: one backend for every window of the program, set once. The ask
   names the owner State (`View_Window_Ask.owner_state`); the backend finds that Host among `Shared.hosts` and makes
@@ -1159,8 +1159,8 @@ View_Window_Ask :: struct { title: string, size: [2]int, at: Maybe([2]int), owne
 Wren has its own loop. It implements `View_Windows` with its own windows. This is the only part of the views that
 Wren writes for itself.
 
-ocn's `detached.odin`, inspecteur's `journal_window.odin` and `mission_window.odin`, and Wren's
-`devtools_window.odin` go. Their panels are views, and their windows are this backend's.
+ocn's `detached.fm`, inspecteur's `journal_window.fm` and `mission_window.fm`, and Wren's
+`devtools_window.fm` go. Their panels are views, and their windows are this backend's.
 
 ### 4.2 Platform limits
 
@@ -1169,13 +1169,13 @@ ocn's `detached.odin`, inspecteur's `journal_window.odin` and `mission_window.od
 | Place a window | `set_placement`: kept and given back | `move_window`, `set_placement`: kept and given back | Not possible. The compositor places it. `at` is not written. |
 | A drag released outside the owner | known (the pointer is captured) | known (the pointer is grabbed) | not reported: a drag out stays an Internal window |
 | An external window dragged onto the owner's targets | the toolkit reads the pointer during the system's move (`WM_MOVING`) | the toolkit moves the window itself and reads the pointer | not possible: the Dock menu does it |
-| Parent hint | owner window (`GWLP_HWNDPARENT`) | `WM_TRANSIENT_FOR` | `xdg_toplevel.set_parent` (in `wl_protocol_linux.odin:305`) |
+| Parent hint | owner window (`GWLP_HWNDPARENT`) | `WM_TRANSIENT_FOR` | `xdg_toplevel.set_parent` (in `wl_protocol_linux.fm:305`) |
 | Least size | `WM_GETMINMAXINFO` | `WM_NORMAL_HINTS` | `xdg_toplevel.set_min_size` |
 | Activation | `SetForegroundWindow` with the input rules | `_NET_ACTIVE_WINDOW` | `xdg-activation-v1` with the owner's last input token |
 
 New platform procedures:
 
-```odin
+```formula
 set_window_owner :: proc(w, owner: ^Window)          // the parent hint of each system
 set_min_size     :: proc(w: ^Window, size: [2]int)   // logical pixels
 pointer_screen   :: proc(w: ^Window) -> (pos: [2]int, ok: bool)   // during a drag; ok false on Wayland
@@ -1188,7 +1188,7 @@ No external window is modal, so xdg-dialog-v1 is not needed.
 - **Scale**: each window has its own `dpi_scale` (its monitor's), in its `Build_Params`. The sizes in ems follow it.
 - **Theme**: one `ui.Theme` for the program (`Shared.theme`). Each window gets `platform.set_dark_title` from it.
 - **Style**: zoom, density, rounding, scrollbars, feel, animations, smooth scroll, fonts and families come from the
-  owner's State at each frame. This is ocn's `detached_style` (`detached.odin:48`), moved into the toolkit as
+  owner's State at each frame. This is ocn's `detached_style` (`detached.fm:48`), moved into the toolkit as
   `ui.style_follow(dst, src: ^State)`. inspecteur's `window_params` does the same work; it goes too.
 - **Inactive**: an external window that is not the active window is built with `Build_Params.inactive`.
 
@@ -1204,7 +1204,7 @@ copies the persistent fields of these boxes, and the focus if it was inside (`st
 A native child window (ocn's Preview) follows by `View_Options.moved`: the toolkit calls it with the new OS window
 after each move to another State. ocn's `preview_move` becomes this procedure.
 
-ocn's terminals read their keys through the host's `input` hook (`detached.odin:178`: `s.only`, `s.focused`). As a
+ocn's terminals read their keys through the host's `input` hook (`detached.fm:178`: `s.only`, `s.focused`). As a
 view, a terminal's build reads the events of the State it is built in. The program's keyboard owner (`terms.focused`)
 is the terminal whose view has the focus.
 
@@ -1215,7 +1215,7 @@ is the terminal whose view has the focus.
 - **Its own builder, not the dock's floating panel.** The first plan put an internal window in the frame's dock space
   as a `dock_float`. Refused in step 2: the dock space of the frame is step 3's, an internal window must work in a
   program that never docks, and a dock's floating panel is built inside the program's layout, while an internal window
-  is a layer above it. The builder (`views.odin`, `view_internal_build`) takes the dock's look: the `floating` tags, the
+  is a layer above it. The builder (`views.fm`, `view_internal_build`) takes the dock's look: the `floating` tags, the
   frame with its shadow, `DOCK_FLOAT_MIN_EM`, the corner grip (`resize_grip_paint`). Step 3 docks it through the same
   machine (`Drop` on a dock target), not through `dock_float`.
 - Internal windows are built at the end of the build (`end_build`), before the dialogs: above the content and the
@@ -1290,7 +1290,7 @@ in one frame.
 
 Programs do not add a dock to their layout. `views_frame` makes the owner window's dock space:
 
-```odin
+```formula
 build :: proc(h: ^host.Host, size: host.Vec2) {
 	app := (^App)(h.user)
 	if ui.views_frame(&app.views) {
@@ -1301,7 +1301,7 @@ build :: proc(h: ^host.Host, size: host.Vec2) {
 ```
 
 **Decision of step 3: zones, not the dock's tree.** A dock space has four zones, one per edge (left, right, top,
-bottom), around its content. Each zone is one stack of views. The first plan laid out a `Dock` (`dock_model.odin`)
+bottom), around its content. Each zone is one stack of views. The first plan laid out a `Dock` (`dock_model.fm`)
 with the content as a fixed leaf. Refused: a dock leaf always draws its tab strip and its menu button (rule 1 forbids
 both for a lone panel), its drags know only its own tabs (a dialog or an internal window dropped on it must dock), and
 it has no fixed leaf. A zone has what the chrome rules need and nothing else. The `Dock` widget stays for a program's
@@ -1326,7 +1326,7 @@ content (the frame, `{content = true}`) has none: its centre is the program's.
 1. It settles the views of its State (`views_settle_all`, once per build): a dialog, an internal window or a panel
    that opens or moves is decided before anything of this frame is built.
 2. It lays out the frame's space: its four zones around the content, as far across as its corners say (section
-   6.1b), each zone with its handle (the `splitter` of `split.odin`) on its content side. A zone with no view is not
+   6.1b), each zone with its handle (the `splitter` of `split.fm`) on its content side. A zone with no view is not
    built: a window with no panel has its content and one box around it.
 3. It builds the panels into their zones, then the internal windows. Their code runs before the content's code, so
    they read keys first (section 6.5). The internal windows are children of the root, after the program's first box:
@@ -1578,11 +1578,11 @@ an opening changes the list.
 
 ### 7.1 Dialogs: the old forms and the new forms
 
-**A question (pattern A).** classeur `src/dialogs.odin:69`.
+**A question (pattern A).** classeur `src/dialogs.fm:69`.
 
 Old:
 
-```odin
+```formula
 confirm_delete :: proc(app: ^App, paths: []string, ...) { ...; c.open = true }
 
 confirm_build :: proc(app: ^App, em: f32) {           // each frame, after the page
@@ -1595,7 +1595,7 @@ confirm_build :: proc(app: ^App, em: f32) {           // each frame, after the p
 
 New:
 
-```odin
+```formula
 confirm_delete :: proc(app: ^App, paths: []string, ...) {
 	...   // the paths kept in app.confirm, as today
 	ui.confirm_open("confirm_delete", {title = title, note = note, lines = names, act = act})
@@ -1608,11 +1608,11 @@ dialogs_answers :: proc(app: ^App) {                  // each frame, anywhere in
 
 The title and the note are made once, when the question opens.
 
-**A question with the program's own answers (pattern A, F).** classeur `src/dialogs.odin:102`, the conflict. (The
+**A question with the program's own answers (pattern A, F).** classeur `src/dialogs.fm:102`, the conflict. (The
 examples below use the program's shared Views, `app.views`, given to its windows with `set_views`; a program of one
 window can use `ui.views()` instead.)
 
-```odin
+```formula
 ui.view_register(&app.views, "conflict", conflict_view, {title = i18n.later("A name is taken"), icon = lucide.FILES, width_em = CONFLICT_WIDTH_EM})
 
 conflict_view :: proc(v: ^ui.View, c: ^Conflict_View) {
@@ -1636,9 +1636,9 @@ if code, ok := ui.view_ended(&app.views, "conflict"); ok {
 }
 ```
 
-**A typed answer (pattern B).** cliche `src/editor.odin:2133`, the size of the picture.
+**A typed answer (pattern B).** cliche `src/editor.fm:2133`, the size of the picture.
 
-```odin
+```formula
 ui.view_register(&app.views, "editor_size", editor_size_view, {title = i18n.later("Resize the picture"), icon = lucide.SCALING, width_em = 24})
 
 editor_size_dialog_open :: proc(ed: ^Editor, margins: bool) {
@@ -1658,9 +1658,9 @@ editor_size_view :: proc(v: ^ui.View, d: ^Size_Dialog) {
 if code, ok := ui.view_ended(&app.views, "editor_size", ed.name); ok && code != ui.VIEW_CANCELLED { editor_size_apply(ed) }
 ```
 
-**A chooser (pattern C).** papier `src/actions.odin:213`.
+**A chooser (pattern C).** papier `src/actions.fm:213`.
 
-```odin
+```formula
 ui.palette_commands(&app.palette, ACTIONS[:], disabled, {version = app.can_version})   // the commands source (palette.md)
 ui.palette_keys(&app.palette)   // Ctrl+K
 if c, ok := ui.palette_chosen(&app.palette); ok {
@@ -1668,9 +1668,9 @@ if c, ok := ui.palette_chosen(&app.palette); ok {
 }
 ```
 
-**A viewer (pattern D).** papier `src/qr.odin:51`.
+**A viewer (pattern D).** papier `src/qr.fm:51`.
 
-```odin
+```formula
 ui.view_register(&app.views, "qr", qr_view, {title = i18n.later("QR code"), icon = lucide.QR_CODE})
 
 qr_view :: proc(v: ^ui.View, q: ^Qr) {
@@ -1680,29 +1680,29 @@ qr_view :: proc(v: ^ui.View, q: ^Qr) {
 }
 ```
 
-**A long-lived tool (pattern E).** inspecteur `src/props_view.odin:21`.
+**A long-lived tool (pattern E).** inspecteur `src/props_view.fm:21`.
 
 - `props_build` becomes `props_view :: proc(v: ^ui.View, pp: ^Props)`.
 - The guard `if !app.menu.confirm.open && !app.affinity.open && !ui.menu_any_open() { props_keys(app) }` goes. Its
   keys reach it while it has the focus, in every presentation.
-- `pp.size` goes. `free_keys` in `view.odin:47` goes; `ui.views_hold_keys` answers it.
+- `pp.size` goes. `free_keys` in `view.fm:47` goes; `ui.views_hold_keys` answers it.
 
-**Wren's request prompts (pattern F).** `fs_shell.odin:134`: the head of the queue opens the view with the request as
+**Wren's request prompts (pattern F).** `fs_shell.fm:134`: the head of the queue opens the view with the request as
 data, `instance` = the browser window's id. When the page ends its request, the shell calls `view_close`. The answer
 goes to the page when the shell takes it (`view_ended`).
 
 **opencode native's dialogs.** `Dialog`, `App_Context.open`, `DIALOGS_SIZED`, `DIALOG_PREFERRED_EM`,
-`DIALOG_MIN_EM`, `dialog_options` and `dialogs_track` go. Each dialog of `views.odin:44`–`61` is a `view_register` at
+`DIALOG_MIN_EM`, `dialog_options` and `dialogs_track` go. Each dialog of `views.fm:44`–`61` is a `view_register` at
 start-up, with its sizes in its `View_Options`. `overlay_open` is `ui.views_hold_keys` and the menus' state. The
-debug assertion of `views.odin:64` goes: a view cannot be built without being open.
+debug assertion of `views.fm:64` goes: a view cannot be built without being open.
 
 ### 7.2 Panes and windows: the old forms and the new forms
 
-**A side pane.** classeur `src/view.odin:372`, the sidebar.
+**A side pane.** classeur `src/view.fm:372`, the sidebar.
 
 Old:
 
-```odin
+```formula
 if app.sidebar {
 	ui.next({width = ui.px(app.sidebar_px * scale), height = ui.fill()})
 	sidebar_build(app, em)
@@ -1712,29 +1712,29 @@ if app.sidebar {
 
 New:
 
-```odin
+```formula
 ui.view_register(&app.views, "sidebar", sidebar_view, {title = i18n.later("Places"), icon = lucide.FOLDER_TREE,
 	home = .Panel, home_place = {edge = .Left}, extent_em = 16, min_width_em = SIDEBAR_MIN_EM})
 ui.view_restore(&app.views, "sidebar", app, first_start_open = true)   // at start-up: open at the first start, then as the user left it
 // the command "Show the sidebar": open it, or close it
 ```
 
-`app.sidebar`, `app.sidebar_px` and their preferences go. The inspector (`inspector.odin:304`) is the same, at the
+`app.sidebar`, `app.sidebar_px` and their preferences go. The inspector (`inspector.fm:304`) is the same, at the
 right: its `ui.Pane` and `inspector.width` go, and it reads the current tab's selection through its data.
 
-**A program's dock.** ocn `src/preview.odin:564`.
+**A program's dock.** ocn `src/preview.fm:564`.
 
 - The conversation is the frame's content. `Panel`, `dock_setup`, `DOCK_DEFAULT`, `layout.dock`, `panel_title`,
   `panel_closable` and `dock_save` go.
 - `"preview"`, `"stats"` and `"terminal"` (an instance per shell) are views, home Panel at the frame's right. Their
   first default layout is their home places; the memory's `#` line keeps what the user made.
 - The strip's look (`strip_look`, `panel_tab`) becomes the build's `view_header_tools` and the theme's.
-- `detached.odin` goes: "Open in a window" is the External presentation. `output_view.odin`'s `in_window` path goes.
+- `detached.fm` goes: "Open in a window" is the External presentation. `output_view.fm`'s `in_window` path goes.
 - `preview_move` becomes the Preview's `moved` procedure.
 
-**A dock space inside a section.** inspecteur `src/mission_control.odin:119`.
+**A dock space inside a section.** inspecteur `src/mission_control.fm:119`.
 
-```odin
+```formula
 for p in Mission_Panel {
 	ui.view_register(&app.views, mission_view_id(p), mission_view, {title = MISSION_TITLES[p], home = .Panel, home_place = {space = "mission"}})
 }
@@ -1742,10 +1742,10 @@ for p in Mission_Panel {
 if ui.views_dock(&app.views, "mission", {}) {}
 ```
 
-`mission_window.odin` and `mission.windows` go. The Mission layout's text goes into the views' memory. The services'
-details pane (`services_view.odin:57`) is `"service"` in the space `"services"`, with the list as its content.
+`mission_window.fm` and `mission.windows` go. The Mission layout's text goes into the views' memory. The services'
+details pane (`services_view.fm:57`) is `"service"` in the space `"services"`, with the list as its content.
 
-**A window of its own.** inspecteur `src/journal_window.odin`.
+**A window of its own.** inspecteur `src/journal_window.fm`.
 
 - `Journal_Window` keeps its `Journal_View`, its manager and its name. It loses its `host.Host` and its title bar code.
 - `journal_window_open` becomes `ui.view_open(&app.views, "journal", w, instance = name)`, with
@@ -1753,8 +1753,8 @@ details pane (`services_view.odin:57`) is `"service"` in the space `"services"`,
 - Its system close re-attaches it at the bottom of the main window, as tabs per service.
 
 **Wren's developer tools.** `"devtools"`, an instance per browser window, home Panel at the bottom. The
-`pane_split` of `devtools.odin:554` and the docking code of `main.odin:1117`–`1129` go; the left, right and bottom
-choices are the frame's edges. `devtools_window.odin` goes: External is Wren's `View_Windows`.
+`pane_split` of `devtools.fm:554` and the docking code of `main.fm:1117`–`1129` go; the left, right and bottom
+choices are the frame's edges. `devtools_window.fm` goes: External is Wren's `View_Windows`.
 
 ### 7.3 Order of work
 
@@ -1781,14 +1781,14 @@ Each step ships as a toolkit version, and each step leaves every program working
 6. **classeur**: its dialogs, its sidebar and its inspector.
 7. **cliche**: several owners (editors, history), instances, the preview pane.
 8. **inspecteur**: nested views, Mission Control's space, the Services space, the journal.
-9. **opencode native**: its dialogs, its sidebar, its dock, `detached.odin`.
+9. **opencode native**: its dialogs, its sidebar, its dock, `detached.fm`.
 10. **Wren**: its dialogs, its developer tools, its own `View_Windows`.
 
 Each program changes in one release: all its dialogs and panes move together.
 
 ### 7.4 Tests to write
 
-In `tests/views` (the toolkit). Each test that builds runs with `#config(TEST, false)_THREADS=1`.
+In `tests/views` (the toolkit). Each test that builds runs with `TRAME_TEST_THREADS=1`.
 
 1. **The machine**: one table test per row of section 3.2.
 2. **One build, four presentations**: the same build procedure in each. Its body's boxes exist, its title is in the
@@ -1825,13 +1825,13 @@ In `tests/views` (the toolkit). Each test that builds runs with `#config(TEST, f
 17. **No chrome at rest**: a panel alone in its zone adds no tab strip and no extra border: its body's first box starts
     at the zone's top edge, and no box of the dock is drawn between them. Its strip shows only after a rest at its top
     edge (rule 2), and pushes the body down: no control of the panel over the body's (a strip's arrow in the body keeps
-    its click: tests/views/panel_test.odin, a_strip_in_a_panel_s_band_keeps_its_scroll). A pointer that goes down
+    its click: tests/views/panel_test.fm, a_strip_in_a_panel_s_band_keeps_its_scroll). A pointer that goes down
     across the band to a control near the top (the fold button) moves nothing on its way and clicks that control
     (a_pointer_travelling_to_the_fold_button_moves_nothing). A dialog's header has the title, the Detach icon and the
     close cross, and nothing else.
 18. **One head**: a view alone and a stack of tabs side by side in one zone: their heads have the same height, their
     hairlines lie on the same row of pixels (a capture), their words share a baseline and a size (the drawn text's
-    marks), their controls are the same size (tests/views/panel_test.odin, a_lone_head_and_a_tab_head_line_up).
+    marks), their controls are the same size (tests/views/panel_test.fm, a_lone_head_and_a_tab_head_line_up).
 
 Each program adds tests for its own views: the answer acts (classeur deletes, inspecteur kills), the pattern F views
 close when their request ends, the side panes reopen at start.

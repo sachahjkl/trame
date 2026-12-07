@@ -2,7 +2,7 @@
 
 What a program sees and the API are in [docs/file-browser.md](../../../docs/file-browser.md) (section "Thumbnails").
 This file keeps the reasons. The cards of a table's grid ([view-modes.md](view-modes.md)) show a picture of each
-file: classeur made them first (its `thumbs.odin`); the toolkit's file browser and classeur now share one way.
+file: classeur made them first (its `thumbs.fm`); the toolkit's file browser and classeur now share one way.
 
 ## Decisions
 

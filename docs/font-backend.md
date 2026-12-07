@@ -43,16 +43,16 @@ gray glyph bitmaps of the atlas and color glyphs still come from DirectWrite / D
 
 ## The native library (`native/text`)
 
-C ABI, one call per run (`gt_shape`), per paragraph (`gt_bidi_levels`, `gt_line_breaks`, `gt_scripts`) or per glyph
-(`gt_glyph_outline`, `gt_glyph_box`); a call whose buffer is too small returns the size it needs. Also
-`gt_face_coverage` (code point ranges), `gt_face_table` (raw table bytes: COLR / CPAL for the package's own COLR
-interpreter, the same on every platform), `gt_color_glyph` (COLR v0 / v1), `gt_palette` (CPAL colors). Every entry
+C ABI, one call per run (`trame_shape`), per paragraph (`trame_bidi_levels`, `trame_line_breaks`, `trame_scripts`) or per glyph
+(`trame_glyph_outline`, `trame_glyph_box`); a call whose buffer is too small returns the size it needs. Also
+`trame_face_glyphs` (code points to glyphs), `trame_face_table` (raw table bytes: COLR / CPAL for the package's own COLR
+interpreter, the same on every platform), `trame_color_glyph` (COLR v0 / v1), `trame_palette` (CPAL colors). Every entry
 point catches panics (`panic = "unwind"`): a font the library cannot read is a face without glyphs, not a dead program.
 Faces are immutable and shared by threads; shape plans are cached per face (32), buffers per thread.
 
 **One Rust static library per program.** Each Rust static library carries its own copy of Rust's standard library: two
 in one program collide at link time (`std::panicking::EMPTY_PANIC` multiply defined). A program with Rust code of its own
-builds `native/text` into its library as a dependency (the `gt_*` functions stay exported) and builds with
+builds `native/text` into its library as a dependency (the `trame_*` functions stay exported) and builds with
 `-define:FONT_NATIVE_LINK=false`: the `font` package then links nothing itself. An application that links its own Rust library
 adds the crate to it this way.
 
@@ -61,11 +61,11 @@ The recipe, for an application with a crate of its own (Tower does it for Linux)
 ```toml
 # your crate's Cargo.toml
 [dependencies]
-gt_text = { path = "../../ext/gui_toolkit/native/text" }
+trame_text = { path = "../../ext/trame/native/text" }
 ```
 ```rust
-// its lib.rs: the gt_* functions are exported from your library
-pub extern crate gt_text;
+// its lib.rs: the trame_* functions are exported from your library
+pub extern crate trame_text;
 ```
 and build the program with `-define:FONT_BACKEND=native -define:FONT_NATIVE_LINK=false`.
 
@@ -90,7 +90,7 @@ no COLR color glyphs yet.
 
 The Linux service runs in the CI and on real desktops. The macOS one is written against the documented C API and has
 never run on a Mac. A face of a macOS collection (.ttc) is found by its PostScript name
-(`gt_face_postscript_name`, `gt_file_face_count`). On Linux and macOS `cargo build --release --locked --lib --target-dir ../../build/native/target`
+(`trame_face_postscript_name`, `trame_file_face_count`). On Linux and macOS `cargo build --release --locked --lib --target-dir ../../build/native/target`
 in `native/trame` with `--features text`, then a copy of `libtrame_native.a` to `build/native/` (`trame build_native` does it, on Windows and Linux).
 
 ## Comparing the backends

@@ -25,7 +25,7 @@ drone_debug :: proc(app: ^App) {
 	debug.color("body", &d.body)
 	debug.plot("height", &app.height)                   // the program pushes into it each frame
 	debug.value("world", &app.world)                    // any Formula value, by reflection
-	if debug.act("Print") { fmt.println(debug.odin_text(d^)) }
+	if debug.act("Print") { fmt.println(debug.formula_text(d^)) }
 }
 
 debug.panel(&h.state, "Drone", drone_debug, app)        // once, after the window opens
@@ -54,7 +54,7 @@ debug.panel(&h.state, "Drone", drone_debug, app)        // once, after the windo
 | `section(label, open)` | `if debug.section("Transform") { ... }`: a group that opens and closes |
 | `note(words)` | a line of words in the window |
 | `value(label, &x)` | any value by reflection (see below) |
-| `odin_text(x)` | a value written as Formula source, to paste back (works in a release build too) |
+| `formula_text(x)` | a value written as Formula source, to paste back (works in a release build too) |
 
 Each call that edits returns true when the value changed, by a person or by a tool: the program's code under it runs
 then. An act takes no arguments: show the arguments as values before it. Acts one after another share a row, as many
@@ -136,7 +136,7 @@ debug.easing("land", &d.land)
 | `Playback` | `time`, `speed` (0: 1), `paused`, `once` (else it loops): the program's clock, shown and changed by the editor |
 | `playback_step(&p, dt, span)` | one frame: the time moves at its speed, loops over `span` or stops at its end; returns it |
 | `curve_insert(&c, key)`, `curve_remove(&c, i)`, `curve_smooth(&c, i)` | a key at its time (its index, -1 when full), a key gone, smooth handles (its neighbours' slope, a third of each segment) |
-| `curve_text(c)`, `curves_text(cs)` | Formula source to paste back: `debug.Curve{count = 2, keys = {0 = {...}, 1 = {...}}}` (the keys by index); `odin_text` writes a curve so too |
+| `curve_text(c)`, `curves_text(cs)` | Formula source to paste back: `debug.Curve{count = 2, keys = {0 = {...}, 1 = {...}}}` (the keys by index); `formula_text` writes a curve so too |
 
 ### The editor
 

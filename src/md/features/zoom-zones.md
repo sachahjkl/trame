@@ -3,7 +3,7 @@
 A program can have more than one zoom: the interface's (the window's `State.zoom`), and the zoom of one area (a
 conversation, a document, a terminal's grid). The person has one set of keys for all of them: the standard zoom keys
 act on the zoom of what they work in. The area's zoom belongs to the thing it shows (a session, a shell), and comes
-back with it. The code is `src/ui/zoom_zone.odin`; the routing is in `process_events` (`src/ui/events.odin`).
+back with it. The code is `src/ui/zoom_zone.fm`; the routing is in `process_events` (`src/ui/events.fm`).
 
 ## The model
 

@@ -4,7 +4,7 @@ The toolkit's Rust static library (`native/trame` -> `trame_native.lib` on Windo
 
 ## Source stamp
 
-The canonical source stamp (`native_source_stamp`, `STAMP`) is the SHA-256 of every `src/**`, `Cargo.toml`, and `Cargo.lock` across the eight crates under `native/` (sorted by path) followed by the OS default feature list (`NATIVE_DEFAULT`). Because it excludes `tools/trame/native.odin` and machine paths, the same 64-hex stamp is produced by:
+The canonical source stamp (`native_source_stamp`, `STAMP`) is the SHA-256 of every `src/**`, `Cargo.toml`, and `Cargo.lock` across the eight crates under `native/` (sorted by path) followed by the OS default feature list (`NATIVE_DEFAULT`). Because it excludes `tools/trame/native.fm` and machine paths, the same 64-hex stamp is produced by:
 
 - `flake.nix` (`packages.x86_64-linux.native`, restricted to `./native` via `lib.fileset`)
 - `tk native_package` (GitHub Release archives)
@@ -23,18 +23,18 @@ Because `trame_native` is a static archive, an archive compiled with all OS defa
 
 - **Windows**: `release.yml` builds `trame-native-windows-x64.zip` (`trame_native.lib` + `STAMP`) and `.sha256` with `TRAME_NATIVE_BUILD_LOCAL=1` and full release fat LTO.
 - **Linux**: `release.yml` compiles `libtrame_native.a` inside `debian:bookworm` (glibc 2.36) so the static archive links on Ubuntu 22.04+, Debian 12+, NixOS, Arch, and Fedora without newer glibc symbol dependencies, then packages `trame-native-linux-x64.tar.gz` (`libtrame_native.a` + `STAMP`) and `.sha256`.
-- **Nix**: `ci.yml` builds and pushes `.#odin`, `.#shokado`, `.#native`, `.#test-fonts`, and `devShells.default` to `https://cache.froment.software` so Nix flakes reuse exact store paths without building Rust.
+- **Nix**: `ci.yml` builds and pushes `.#formula`, `.#shokado`, `.#native`, `.#test-fonts`, and `devShells.default` to `https://cache.froment.software` so Nix flakes reuse exact store paths without building Rust.
 
 ## The part vt: libghostty-vt
 
 `trame:vt`'s emulation is Ghostty's, a Zig library: `tk build_native -features:vt` makes `libghostty-vt.a`
-(`ghostty-vt-static.lib`) beside `trame_native` in `build/native` (tools/trame/native_vt.odin).
+(`ghostty-vt-static.lib`) beside `trame_native` in `build/native` (tools/trame/native_vt.fm).
 
 - **Its own library, not a part of trame_native.** Zig builds it, not cargo: one archive would tie a change of a crate to a
   rebuild of Ghostty, and the reverse. A program links both: Zig's `compiler_rt` and Rust's `compiler_builtins` define the
   same builtins. Linux takes them once already (`--allow-multiple-definition`). Windows does not: see the next point.
 - **Windows: the program links a copy of the Rust library without the builtins libghostty-vt defines**
-  (`toolbox.vt_dedup`, after the program's `prepare`, before every odin command of a program with `Feature.Vt`). LLVM writes these builtins in COFF as weak
+  (`toolbox.vt_dedup`, after the program's `prepare`, before every compiler command of a program with `Feature.Vt`). LLVM writes these builtins in COFF as weak
   externals (`.weak.<symbol>.default` records): radlink refuses the second one (Error 024) and link.exe stops (LNK1227),
   `/FORCE:MULTIPLE` or not. The rule, Tower's (where it was found): a `compiler_builtins-*` member of the
   Rust library goes when one of its symbols is one of libghostty-vt's, constant pools (`__xmm@`, `__real@`...), weak
@@ -62,17 +62,17 @@ Because `trame_native` is a static archive, an archive compiled with all OS defa
     stamp is removed, the temp file is renamed over the copy, then the stamp is written. A build stopped halfway leaves
     a copy without a stamp, which the next build writes again; never a stamp beside a copy it does not describe. A
     change of the strip rule raises `VT_DEDUP_VERSION`.
-  - **The link names the copy through a define and a collection.** Odin gives the linker each foreign import as a full
+  - **The link names the copy through a define and a collection.** Formula gives the linker each foreign import as a full
     path, so a library path (`/LIBPATH`) cannot stand in for it, and a foreign import refuses an absolute path. Each
     foreign import of a Rust library reads its path from a define named after the file, `<STEM>_LIB` (`TRAME_NATIVE_LIB`,
     `TOWER_NATIVE_LIB`), whose default is the original's relative path. For each copy made, `windows_flags` gives
     `-collection:trame_vt_dedup=<absolute build/vt_dedup>` and `-define:<STEM>_LIB=trame_vt_dedup:<name>.lib`. A collection
     path is the one path a define can give that resolves the same from every package. Without `Feature.Vt`, on Linux,
-    or in an odin line without `windows_flags`, the original links as before.
-  - **A program's own library (`Link.rust_libs`) reads its define the same way.** If it does not, Odin warns that the
+    or in a build command without `windows_flags`, the original links as before.
+  - **A program's own library (`Link.rust_libs`) reads its define the same way.** If it does not, Formula warns that the
     define is unused and the link stops on the builtins (LNK1227).
   - **An executable that links the copy links libghostty-vt too**: the builtins taken out are there only. Only the
-    program's own odin commands get `windows_flags`. The thumbnail provider (`thumbnailer_command`) links the
+    program's own build commands get `windows_flags`. The thumbnail provider (`thumbnailer_command`) links the
     original, whose builtins are whole, and needs no `trame:vt`; one that imported `trame:vt` would link both and fail.
   - **No `/FORCE:MULTIPLE` with `Feature.Vt`.** It covers only strong duplicates, and the builtins are the only
     duplicates of the two libraries; Tower links without it since the strip. Kept, it would hide a real duplicate

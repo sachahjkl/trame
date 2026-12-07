@@ -126,7 +126,7 @@ shape with one gesture (Ctrl+wheel, Ctrl+= and Ctrl+-, a control of the program)
   already holds the measured text width.
 - Selecting immediately on an empty-part press and reverting on drag: loses pre-press multi-selection on Escape and
   flashes the selection before the drag threshold.
-- Wrapping `list_row` in an outer container to create empty margins: breaks joined selection pills (`row_face.odin`) and
+- Wrapping `list_row` in an outer container to create empty margins: breaks joined selection pills (`row_face.fm`) and
   accessibility tree geometry.
 - Adding `end_space` to `vlist_total`: shifts row-extent calculations and breaks `item_band_touches`.
 

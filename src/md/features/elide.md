@@ -1,6 +1,6 @@
 # A text cut to a width
 
-One cutter (`ui.elide`, `src/ui/elide.odin`) cuts a text to a width with an ellipsis: the boxes' text (`draw_box_text`
+One cutter (`ui.elide`, `src/ui/elide.fm`) cuts a text to a width with an ellipsis: the boxes' text (`draw_box_text`
 through `truncate`), the last line of a mark's card, and what a program draws itself (a crumb, a tile's name, a node of
 a tree). Before it, the toolkit had three cutters and the programs wrote four more, each with its own cost and its own
 bugs.
@@ -32,6 +32,6 @@ bugs.
 
 ## Not here
 
-- **The rich text's ellipsis** (`rich_text.odin`, a cut last line) stays its own: its line is fragments of several faces
+- **The rich text's ellipsis** (`rich_text.fm`, a cut last line) stays its own: its line is fragments of several faces
   and sizes, already laid out, and it cuts the last fragments back. `elide` takes one font and one size.
 - **A text cut to a number of wrapped lines** (classeur's tile names) is not a width: it wraps, then counts lines.

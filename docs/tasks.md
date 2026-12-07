@@ -64,7 +64,7 @@ toolkit: fsx.write_atomic on the interface's thread (<program>/prefs.fm:88): it 
 `base.blocking_count()` counts them for the process, `base.blocking_count_here()` for this thread. `ui.begin_build` marks
 its thread; a call before the first build (the start-up's reads) is not said.
 
-A program's tests run with the check (`toolbox.odin_command` gives `--define TOOLKIT_BLOCKING_CHECK=true` to test builds),
+A program's tests run with the check (`toolbox.formula_command` gives `--define TOOLKIT_BLOCKING_CHECK=true` to test builds),
 and a `testkit/session` counts the calls made in its frames (`Session.blocking`): the test fails at its end when there
 are any, so the CI finds a disk, process or D-Bus call in a build. What the test does between frames (its fixtures) is
 not counted. A test of a step meant to wait (an install, a dialog of the system) says so with `session.allow_blocking(s)`.

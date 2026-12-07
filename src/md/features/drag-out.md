@@ -1,6 +1,6 @@
 # A box dragged out
 
-The code is `src/ui/drag_out.odin`; a program's author reads [docs/dragdrop.md](../../../docs/dragdrop.md).
+The code is `src/ui/drag_out.fm`; a program's author reads [docs/dragdrop.md](../../../docs/dragdrop.md).
 
 ## Why
 

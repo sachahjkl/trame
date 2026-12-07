@@ -42,11 +42,11 @@ names, so a program can say it. Extended attributes and POSIX ACLs are not copie
 
 ## What each program drops
 
-- plume: `write_keeping` and `keep_owner` (`io.odin`, `io_unix.odin`, `io_windows.odin`) become
+- plume: `write_keeping` and `keep_owner` (`io.fm`, `io_unix.fm`, `io_windows.fm`) become
   `fsx.write_atomic(path, bytes, fsx.DOCUMENT, &rep)`; Windows gains the access list it lost.
-- galerie: `write_beside` (`edits.odin`) becomes the same call; it gains the owner, the sync of file and folder, and
+- galerie: `write_beside` (`edits.fm`) becomes the same call; it gains the owner, the sync of file and folder, and
   a temporary file that is not readable meanwhile.
-- feuille: `os.write_entire_file` over the document (`edits.odin` Save and Extract, `signature_view.odin`) wrote in
+- feuille: `os.write_entire_file` over the document (`edits.fm` Save and Extract, `signature_view.fm`) wrote in
   place: a full disk or a crash left a cut PDF. `fsx.DOCUMENT` replaces it.
 - classeur: nothing. It writes no document over another: its copy makes a new file (`O_EXCL`) and keeps the source's
   mode and times, which is a copy's work, not a save's.

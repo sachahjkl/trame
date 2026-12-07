@@ -40,5 +40,5 @@ connection and a TLS handshake per request, dozens of requests per screen.
 
 ## The test
 
-`connection_test.odin`: a server on the loopback that keeps its connections open and counts the sockets it accepts.
+`connection_test.fm`: a server on the loopback that keeps its connections open and counts the sockets it accepts.
 Five requests in a row open one connection. Four threads that make five requests each open four connections at most.

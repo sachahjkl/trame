@@ -22,7 +22,7 @@ Not fragmented, the track's `samples` own every sample until the end.
 
 ## The test
 
-`tests/mux/freed_test.odin` gives the muxer an allocator that fills a freed block, never gives it out again and checks
+`tests/mux/freed_test.fm` gives the muxer an allocator that fills a freed block, never gives it out again and checks
 the fill at the end. An address sanitizer finds the same fault. The allocator finds it on every system and in the plain
 test run.
 

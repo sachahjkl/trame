@@ -6,7 +6,7 @@ geometry, in every finish. No state is a translucent layer laid over the widget.
 ## Why
 
 The toolkit drew every state of a `.Draw_Hot_Effects` box as one translucent fill over the box's rect (`hover_fill`,
-`press_fill`, draw_ui.odin). Two faults came out of that:
+`press_fill`, draw_ui.fm). Two faults came out of that:
 
 - **The layer was not the widget.** A check box's row carried the flag, so the fill covered the row: the spacer before
   the mark, the mark, the spacer after it, the label. In a narrow cell of a list (a check box with no label), that was a
@@ -41,7 +41,7 @@ are not (a row is flat).
 
 ### A face that is translucent at rest
 
-A selected row's accent tint is translucent at rest (it is tuned for the blend space, theme_default.odin). In a state it
+A selected row's accent tint is translucent at rest (it is tuned for the blend space, theme_default.fm). In a state it
 is first made opaque over what is under it, in the frame's blend space, then stepped: a hovered selected row is a
 lighter selected row, not a selected row with a grey veil on it.
 
@@ -69,7 +69,7 @@ Some widgets draw their face in a custom draw. Each takes the states of its clic
 
 A row of a list, of a table, of a menu, of the palette, of a file browser's places, of a sidebar (`.Row`) drew its hover
 and its selection as a rectangle from edge to edge, square, flat. The owner's verdict: "too plain and square, sharp
-angle". A row now draws its face as a control does, inside its box (row_face.odin):
+angle". A row now draws its face as a control does, inside its box (row_face.fm):
 
 - **Inset.** The face is `ROW_FACE_INSET_EM` (0.3 em) in from each side and `ROW_FACE_GAP_PX` (1 px) in from the top and
   the bottom: two rows under the pointer one after the other, or a row under the pointer under a selected one, read as

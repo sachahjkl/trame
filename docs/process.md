@@ -107,7 +107,7 @@ process.tree_close(&tree)                     // kills what is left, waits TREE_
 | `process` | what ends with the child: Linux its keeper (below), Windows the child; its `handle` (a pidfd, a process handle) can be waited on with others |
 | `ended`, `end` | once `tree_wait` saw the end: `end.code` (the exit code, or the signal when `end.signaled`) |
 
-- **Linux.** `tree_start` starts the program's own executable again as the tree's *keeper* (`--gt-process-keeper`,
+- **Linux.** `tree_start` starts the program's own executable again as the tree's *keeper* (`--trame-process-keeper`,
   run by `trame:process`'s `@(init)` before `main`: nothing to ship). The keeper forks the child into a session (and a
   process group) of its own with `PR_SET_PDEATHSIG(SIGKILL)`, so no terminal of the program's stops it, then waits
   on the child and on a pipe whose other end only the program holds. The pipe closes when the program ends, however it ends: the keeper kills the group and ends. When the child

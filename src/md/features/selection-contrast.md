@@ -13,7 +13,7 @@ matched letters through `ui.label_fuzzy`):
 - matched letters on `match_bg` (`#B68565`): **1.29:1**, and `match_bg` against the row 1.69:1 (the highlight is the
   accent at 0.18, invisible on a selection that is itself a tint of the accent).
 
-The toolkit's palette (`palette.odin`) had the same pattern: a weak detail line inside a selected row.
+The toolkit's palette (`palette.fm`) had the same pattern: a weak detail line inside a selected row.
 
 A second fault surfaced when testing every theme: in Old Head (light), `find_text` was fixed to black on the find bar's
 matches (`.Warn`, olive `#808000`, at 0.62 and 0.85) over its navy selection (`#000080`), dropping to 3.60:1 and 4.45:1.
@@ -21,7 +21,7 @@ Since 0.364 a find's match no longer changes its letters' colour (see below).
 
 ## Decisions
 
-- **Inks computed on the selection's own ground** (`src/ui/selection_ink.odin`): when a `.Chosen` box is built, its face
+- **Inks computed on the selection's own ground** (`src/ui/selection_ink.fm`): when a `.Chosen` box is built, its face
   at rest (`ground`) and under the pointer (`hot`) are resolved over what is under it. `selection_ink(ground, hot, fg, share)`
   produces:
   - `text`: `fg` made readable at `SELECTION_INK_RATIO` (4.5:1) on both `ground` and `hot`; if the two grounds pull it
@@ -50,7 +50,7 @@ Since 0.364 a find's match no longer changes its letters' colour (see below).
   carried its own ink (`find_text`, checked against the composite by `find_match_ink`); it went with the tint.
 - **Off a selection, weak text on the page is held to 3:1** (WCAG AA for non-text / large text): weak text on the page
   is a hint beside a title that already reads at 4.5:1, and keeping a clear step below the main text is its point.
-- **Checked on every theme** (`tests/theme_look/selection_contrast_test.odin`): walks every theme in `ui.THEMES` (dark
+- **Checked on every theme** (`tests/theme_look/selection_contrast_test.fm`): walks every theme in `ui.THEMES` (dark
   and light) across all four selection styles (`list_row` selected and weak_selected, `menu_item` selected and nav),
   checking titles, weak, faint, error, `label_fuzzy`, `match_runs` and `find` matches.
 

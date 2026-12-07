@@ -29,10 +29,10 @@ width, which is worse than the speed. So `Pointer_Info.measured` says whether th
 
 ## Wayland's tablet
 
-- Version 1 of tablet-unstable-v2. Its tables are by hand, as every protocol's here (`wl_protocol_linux.odin`). The
+- Version 1 of tablet-unstable-v2. Its tables are by hand, as every protocol's here (`wl_protocol_linux.fm`). The
   tablets and pads have tables too: the seat announces them with new ids, and libwayland must have an interface to
   make their objects. Nothing of them is read but their removal.
-- The facts of a tool come one by one, then `frame`. `tablet_tool.odin` keeps them and gives the steps of the frame in
+- The facts of a tool come one by one, then `frame`. `tablet_tool.fm` keeps them and gives the steps of the frame in
   order (move, down, up, cancel, leave). It touches no system, so a test drives it. A proximity out with the tip still
   down (no up came) cancels the press: the release is `lost`, as when a capture is taken away.
 - The tip is the left button. Its press on the integrated title bar moves the window, with the down's serial.
@@ -43,8 +43,8 @@ width, which is worse than the speed. So `Pointer_Info.measured` says whether th
 
 ## X11
 
-The X11 backend loads `libxcb-xinput.so.0` optionally by `dlopen` (`x11_pen_linux.odin`) and negotiates XInput 2.0.
-Device parsing and event decoding live in pure, system-free code (`x11_pen.odin`, tested in `x11_pen_test.odin`):
+The X11 backend loads `libxcb-xinput.so.0` optionally by `dlopen` (`x11_pen_linux.fm`) and negotiates XInput 2.0.
+Device parsing and event decoding live in pure, system-free code (`x11_pen.fm`, tested in `x11_pen_test.fm`):
 
 - **Pen detection**: `XIQueryDevice(XIAllDevices)` keeps enabled slave pointers that expose an `Abs Pressure`
   valuator (`max > min`), have no `XITouchClass`, and are not named `touchpad`/`trackpad`. Devices whose name

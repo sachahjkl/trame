@@ -8,7 +8,7 @@ desktop or the window behind shows there.
 ## The decision
 
 A frame is opaque when its ground is: `frame_opaque(clear)`, the alpha of `render.frame_begin`'s colour is 1
-(`src/render/window_alpha.odin`). The clear is the only ground. The interface paints none of its own (`ui.draw_tree`),
+(`src/render/window_alpha.fm`). The clear is the only ground. The interface paints none of its own (`ui.draw_tree`),
 a translucent theme's page is a clear of alpha < 1 (`Palette.translucent`: `bg` has alpha < 1, `host.background` takes it),
 and an overlay is cleared to transparent. So the renderer needs no word from the theme, the host or the program: the
 colour it is given at each frame says it.

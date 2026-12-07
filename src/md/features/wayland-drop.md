@@ -1,7 +1,7 @@
 # A drop on a Wayland window
 
 A drag over a window comes as a `wl_data_offer` with `wl_data_device.enter`, `motion`, `leave` and `drop`
-(`src/platform/dragdrop_wl_linux.odin`). The protocol has rules a client breaks only once, because the compositor then
+(`src/platform/dragdrop_wl_linux.fm`). The protocol has rules a client breaks only once, because the compositor then
 ends its connection. This file records them and how the toolkit keeps them.
 
 ## The life of an offer

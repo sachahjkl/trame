@@ -54,7 +54,7 @@ unsafe fn bytes_to_str<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
 }
 
 #[repr(C)]
-pub struct GtFilesearchOpen {
+pub struct TrameFilesearchOpen {
     pub root: *const u8,
     pub root_len: usize,
     pub frecency_dir: *const u8,
@@ -63,7 +63,7 @@ pub struct GtFilesearchOpen {
 }
 
 #[no_mangle]
-pub extern "C" fn gt_filesearch_open(opts: *const GtFilesearchOpen, out_id: *mut u32) -> i32 {
+pub extern "C" fn trame_filesearch_open(opts: *const TrameFilesearchOpen, out_id: *mut u32) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         if opts.is_null() || out_id.is_null() {
             return FAILED;
@@ -139,7 +139,7 @@ pub extern "C" fn gt_filesearch_open(opts: *const GtFilesearchOpen, out_id: *mut
 }
 
 #[no_mangle]
-pub extern "C" fn gt_filesearch_close(id: u32) {
+pub extern "C" fn trame_filesearch_close(id: u32) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         let entry = {
             let Ok(mut map) = indices().lock() else {
@@ -159,7 +159,7 @@ pub extern "C" fn gt_filesearch_close(id: u32) {
 }
 
 #[no_mangle]
-pub extern "C" fn gt_filesearch_wait(id: u32, timeout_ms: u32) -> bool {
+pub extern "C" fn trame_filesearch_wait(id: u32, timeout_ms: u32) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let Some((picker, _, _)) = get_entry(id) else {
             return false;
@@ -170,7 +170,7 @@ pub extern "C" fn gt_filesearch_wait(id: u32, timeout_ms: u32) -> bool {
 }
 
 #[no_mangle]
-pub extern "C" fn gt_filesearch_state(
+pub extern "C" fn trame_filesearch_state(
     id: u32,
     out_scanning: *mut u8,
     out_watching: *mut u8,
@@ -214,7 +214,7 @@ fn push_i32(buf: &mut Vec<u8>, v: i32) {
 }
 
 #[no_mangle]
-pub extern "C" fn gt_filesearch_search(
+pub extern "C" fn trame_filesearch_search(
     id: u32,
     query: *const u8,
     query_len: usize,
@@ -307,7 +307,7 @@ pub extern "C" fn gt_filesearch_search(
 }
 
 #[no_mangle]
-pub extern "C" fn gt_filesearch_note_opened(id: u32, path: *const u8, path_len: usize) -> bool {
+pub extern "C" fn trame_filesearch_note_opened(id: u32, path: *const u8, path_len: usize) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let Some((shared_picker, shared_frecency, base_path)) = get_entry(id) else {
             return false;
@@ -340,7 +340,7 @@ pub extern "C" fn gt_filesearch_note_opened(id: u32, path: *const u8, path_len: 
 }
 
 #[no_mangle]
-pub extern "C" fn gt_filesearch_free(ptr: *mut u8, len: usize) {
+pub extern "C" fn trame_filesearch_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;
     }

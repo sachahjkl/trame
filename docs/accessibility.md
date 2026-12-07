@@ -14,7 +14,7 @@ The adapter is Rust (AccessKit), linked statically:
 formula build --emit-obj --collection trame=src --collection vendor=vendor --define A11Y_ACCESSKIT=true examples/fidget -o build/fidget.o
 ```
 
-A program that has a Rust static library of its own builds `native/a11y` into it (a dependency: its `gt_a11y_*`
+A program that has a Rust static library of its own builds `native/a11y` into it (a dependency: its `trame_a11y_*`
 functions stay exported; one Rust library per program, as each carries Rust's standard library) and builds with
 `-define:A11Y_ACCESSKIT=true -define:A11Y_NATIVE_LINK=false`.
 

@@ -7,7 +7,7 @@ Asked by the user on 2026-11-16: what a buyer of Wren gets, every program gives.
   `site/thanks/index.html`).
 - **In the program**, the licence as a card: a dark foil engraved like a banknote, iridescent, a light that sweeps across
   it, the card that tilts towards the pointer, a gold-and-enamel seal in relief, the person's name raised in brushed
-  silver, and a back to turn it over to (Wren's `about_card*.odin`, its `card-foil` and `card-seal` shaders).
+  silver, and a back to turn it over to (Wren's `about_card*.fm`, its `card-foil` and `card-seal` shaders).
 
 Wren made both for itself, its card in its page engine's CSS. The toolkit makes them once, natively, for every program;
 Wren then shows the toolkit's card, so one card exists.
@@ -48,12 +48,12 @@ The card is two faces and a thickness, composed in 3D with the toolkit's planes 
 
 - **The front**: a plane drawn by an application shader (`render.create_app_shader`, `draw.app_shader`): the module
   `licence_card.bento` (Wren's `card_foil.wgsl` ported to Bento), in its three modes (the card, the seal, the back).
-- **The relief**: a normal map made natively (Wren's `about_card_relief.odin`): a guilloche of two rosettes, a lipped
+- **The relief**: a normal map made natively (Wren's `about_card_relief.fm`): a guilloche of two rosettes, a lipped
   frame with a groove, micro-lettering of the product's name in the frame, a grain. 2x the card's size at 100 %.
 - **The lettering**: the product, the edition, the name, the e-mail, the date and the order, rasterised from the
-  glyphs' outlines and raised with a bevel (Wren's `about_card_engrave.odin`): silver, lit with the card's lights.
+  glyphs' outlines and raised with a bevel (Wren's `about_card_engrave.fm`): silver, lit with the card's lights.
 - **The seal**: a medal stuck on the card, its own plane a few pixels above it with a cast shadow (Wren's
-  `about_card_seal.odin`): a reeded gold edge, a domed green face with fine rings, CERTIFIED and a tick raised.
+  `about_card_seal.fm`): a reeded gold edge, a domed green face with fine rings, CERTIFIED and a tick raised.
 - **The back**: the front's relief inside out, the program's logo raised in the middle (its picture, taken as a height
   field), a line of lettering with the vendor's name, a QR code engraved at the bottom right (below: The engraved
   code). Nothing of the person is on this side.
@@ -157,7 +157,7 @@ card carries the same code, since the hunt spans the programs; a program sets no
   degrees.
 - **Only how it is drawn changes with the angle**: the cells and the quiet zone come from the same matrix, at the same
   place, at every angle; the shader reads the matrix exactly (one bit a module, in the draw's parameters: no texture to
-  blur its edges). The Odin side (`licence_card_seal_reveal`) and the shader compute the same ramp from the same
+  blur its edges). The Formula side (`licence_card_seal_reveal`) and the shader compute the same ramp from the same
   numbers, which the draw passes. An edge is smoothed over about three quarters of a pixel on each side, from the card's
   pixels per unit.
 - **With less motion** the card cannot be turned over: the back and its code are never shown. The code stays an enigma

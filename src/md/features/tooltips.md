@@ -1,6 +1,6 @@
 # Where a tooltip goes
 
-A tooltip (`src/ui/popups.odin`) is a floating box over everything, not clickable, measured on the frame it opens and
+A tooltip (`src/ui/popups.fm`) is a floating box over everything, not clickable, measured on the frame it opens and
 shown on the next. Three calls place it; all keep it inside the window.
 
 - `tooltip()`: below the pointer, right of its arrow; above it when it does not fit below. For a box the pointer rests

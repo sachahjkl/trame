@@ -1,10 +1,10 @@
 # The curve editor
 
 A program's value animated over time, edited in the debug window (debug-panel.md): keys on a timeline, Bézier handles
-dragged, the curve played on the program's object while it is edited, printed as Odin source to paste back. Beside it, an
+dragged, the curve played on the program's object while it is edited, printed as Formula source to paste back. Beside it, an
 easing editor for one transition from 0 to 1 (CSS's cubic-bezier), the form `ui.tween_curve` plays.
 
-```odin
+```formula
 Drone :: struct {
 	hover: debug.Curve,          // the height over time
 	turn:  [3]debug.Curve,       // a lean and a turn, one channel per axis
@@ -33,11 +33,11 @@ in and an out handle, and the interpolation of the segment that leaves it. `curv
 every build: a release animates its objects with them. Only the editor (`curve`, `curves`, `easing`) is empty without the
 devtools, as every other call of the package.
 
-Why `trame:debug` and not a package of its own: the curve is what the editor makes, its Print is the package's Odin text,
+Why `trame:debug` and not a package of its own: the curve is what the editor makes, its Print is the package's Formula text,
 and one import gives both. A curve does not depend on the surface; `trame:debug` in a release costs its few procedures.
 
 A fixed array, not a dynamic one: a key list that allocates cannot be a constant, and Print gives a literal the program
-pastes as a constant (`HOVER :: debug.Curve{count = 3, keys = {0 = {...}, 1 = {...}, 2 = {...}}}`). Odin refuses an
+pastes as a constant (`HOVER :: debug.Curve{count = 3, keys = {0 = {...}, 1 = {...}, 2 = {...}}}`). Formula refuses an
 array literal with fewer items than the array: the keys are written by index. 32 keys cover a hand-made animation;
 more is a recorded one, another tool. The editor refuses a key past the limit.
 
@@ -152,9 +152,9 @@ is one more kind of value.
 
 ### Print
 
-The head's Print writes the curves as Odin source (`debug.curve_text`) to the standard output and the clipboard: a
+The head's Print writes the curves as Formula source (`debug.curve_text`) to the standard output and the clipboard: a
 `debug.Curve{...}` or, for several, a `[N]debug.Curve{...}`. A key writes its time and value, then only what is not
-zero. `debug.odin_text` writes a curve the same way inside a program's struct.
+zero. `debug.formula_text` writes a curve the same way inside a program's struct.
 
 ## Cost
 

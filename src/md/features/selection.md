@@ -1,9 +1,9 @@
 # Item selection
 
 Every list whose rows can be selected has the same selection: the one a person knows from a file manager. One model,
-`ui.Item_Selection` (`src/ui/item_selection.odin`), holds it. `list`, `vlist`, `list_row` and `Table` use it through
+`ui.Item_Selection` (`src/ui/item_selection.fm`), holds it. `list`, `vlist`, `list_row` and `Table` use it through
 `List_State`. A program that builds its own grid or list (a thumbnail grid) uses the same procedures. The selection of
-text in labels (`src/ui/selection.odin`) is another concept, with another name.
+text in labels (`src/ui/selection.fm`) is another concept, with another name.
 
 ## The model
 

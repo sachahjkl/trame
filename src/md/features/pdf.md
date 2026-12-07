@@ -82,7 +82,7 @@ Helvetica line: the place and the date). They are part of the stamp, not separat
 turns and measures as one thing; `measure` gives the box with the tilt inside it.
 
 The page's content is wrapped: `q`, its streams, `Q`, then the stamps, so a page that leaves its graphics state
-changed does not move them. Their font resources take names no page uses (`GtStamp…`).
+changed does not move them. Their font resources take names no page uses (`TrameStamp…`).
 
 A page with stamps is rendered by writing it alone as a PDF and rendering that: the same writer, the same picture.
 
@@ -95,9 +95,9 @@ in a box stays readable.
 
 A colour less than opaque is laid over the page by multiplication (`/BM /Multiply`, the alpha in `/ca` and `/CA`):
 a highlighter. Over black it stays black, over white it is its colour, so the words under it stay readable; an
-ordinary blend would grey them. One graphics state per alpha used, named `GtAlpha<alpha>`.
+ordinary blend would grey them. One graphics state per alpha used, named `TrameAlpha<alpha>`.
 
-A pen's ink (an Outline) is the exception: it is laid normally (`/BM /Normal`, `GtInk<alpha>`). trame:ink draws a
+A pen's ink (an Outline) is the exception: it is laid normally (`/BM /Normal`, `TrameInk<alpha>`). trame:ink draws a
 stroke as stacked levels whose alphas are computed for source over; multiplied, the levels came out a fifth darker,
 and the PDF differed from the program's own drawing of the same ink. A translucent ink over printed words covers
 them a little, as real ink does.

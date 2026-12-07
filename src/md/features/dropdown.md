@@ -15,7 +15,7 @@ button and the list show their words whole and spend no width on nothing.
   ones a quarter em and a column of 1 em). The check stays at the left in every density: at the right end it sat on
   the row's edge and spilled past the list.
 - **The list is a dense list under a dense button** (`Menu_Level.dense`): the scope's text and inset, rows a dense row
-  high, no least width. Elsewhere a menu is a menu: the window's style (popups.odin).
+  high, no least width. Elsewhere a menu is a menu: the window's style (popups.fm).
 - **Never narrower than what it holds.** The list is as wide as its widest row and its field's hint
   (`search_band_width`), and at least as wide as its button; wider than the button when they need it. A list cut to
   its button's width cut its hint to "Type t…".
@@ -32,4 +32,4 @@ button and the list show their words whole and spend no width on nothing.
 
 ## Not here
 
-- The list's filter, keys and placement above or below: popups.odin's menus, shared by every menu.
+- The list's filter, keys and placement above or below: popups.fm's menus, shared by every menu.

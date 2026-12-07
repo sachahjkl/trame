@@ -1,8 +1,8 @@
 # Personal keys and aliases: intent
 
 A person sets a key or an alias for a command in any program, the same way: in the palette, Ctrl+Enter records a key
-for the chosen command, and Alt+Enter makes the letters typed its alias. Classeur had this alone (`classeur/src/keymap.odin`
-and its recorder in `palette.odin`). The toolkit takes it: `ui.Keymap` in `src/ui/keymap.odin`, its recorder view, its
+for the chosen command, and Alt+Enter makes the letters typed its alias. Classeur had this alone (`classeur/src/keymap.fm`
+and its recorder in `palette.fm`). The toolkit takes it: `ui.Keymap` in `src/ui/keymap.fm`, its recorder view, its
 two standard settings in `prefs_page`. A command's keys and the window commands are in [commands.md](commands.md). The
 palette is in [palette.md](palette.md).
 
@@ -210,7 +210,7 @@ and no person asked. If a person asks, the sheet's lines get the remove button, 
 1. **The toolkit, with tests** (done: `tests/keymap`). `Command.id`, `Keymap`, the reading in `command_pressed`, the
    recorder, the commands source's alternates and aliases, the key texts, the sheet, the two settings. `names`, `keys`
    and `first` leave `Palette_Commands_Options`. Fidget gives ids.
-2. **classeur.** `keymap.odin` goes, its recorder, its second tables for the palette and the sheet, `window_keys`'s
+2. **classeur.** `keymap.fm` goes, its recorder, its second tables for the palette and the sheet, `window_keys`'s
    pending reset, `bindings_pressed`, and its two `Def`s. Its `Command` keeps `run`, `enabled` and `in_text` around a
    `ui.Command` with its ids unchanged: the stored values stay valid.
 3. **papier, inspecteur, cliche.** An `id` on each line of their tables, `command_ids_check` in their tests,

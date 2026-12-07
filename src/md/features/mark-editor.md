@@ -54,7 +54,7 @@ The widget has two more machines of its own:
   4K screenshot. Pixelate and Blur read the picture as it came, as the screen shows them: a shape under a blurred box
   is hidden by it, not blurred into it.
 - **Text: outlines taken on the interface's thread, filled on a chore.** The font state is the interface thread's (as
-  `licence_card_engrave.odin` knows). At Done, the widget shapes each text and takes its glyphs' outlines into paths in
+  `licence_card_engrave.fm` knows). At Done, the widget shapes each text and takes its glyphs' outlines into paths in
   the picture's pixels: a few dozen glyphs, once. The chore fills them. The measure of a text (its box, its hit test)
   is a procedure that the program's font answers (`Measure`), so the model knows no font.
 - **The pen is `trame:ink`.** A pen shape keeps its samples (position, time, pressure, tilt). The model keeps its ink
@@ -149,19 +149,19 @@ magnifier, the pictures pasted or inserted, the mouse pointer, the stickers, the
 
 | cliche | The toolkit |
 |---|---|
-| `editor_model.odin` (`Edit_Model`, `edit_step`, the undo) | `trame:marks` (`Model`, `step`, `undo`, `redo`) |
-| `editor_model_test.odin` | `src/marks/marks_test.odin` (ported); cliche keeps the tests of what it adds |
-| `editor_export.odin` (the painting, the GPU export, the mosaics, the blurred copies) | `marks.figures`, `marks.flatten`, `marks.mosaic_make`, `marks.blur_make`; the screen's painting is the widget's |
-| `editor.odin` (the canvas, its input, the text field, the tool and property bars) | `ui.mark_editor` in cliche's window; cliche keeps its title bar, palette, menus and actions bar |
-| `editor_output.odin` (Save as, Upload, Print, the files dropped) | cliche's own: it starts from the result of `.Done` |
+| `editor_model.fm` (`Edit_Model`, `edit_step`, the undo) | `trame:marks` (`Model`, `step`, `undo`, `redo`) |
+| `editor_model_test.fm` | `src/marks/marks_test.fm` (ported); cliche keeps the tests of what it adds |
+| `editor_export.fm` (the painting, the GPU export, the mosaics, the blurred copies) | `marks.figures`, `marks.flatten`, `marks.mosaic_make`, `marks.blur_make`; the screen's painting is the widget's |
+| `editor.fm` (the canvas, its input, the text field, the tool and property bars) | `ui.mark_editor` in cliche's window; cliche keeps its title bar, palette, menus and actions bar |
+| `editor_output.fm` (Save as, Upload, Print, the files dropped) | cliche's own: it starts from the result of `.Done` |
 
 The steps:
 
 1. cliche builds its window around `ui.mark_editor` with `hide_end_buttons`. Its own actions (Copy, Save, Done...)
    call `mark_editor_done` and remember which action asked; the result of `.Done` goes to that action.
 2. Its saved tool and styles (`edit_choices_*`) read and write `Mark_Editor.model.tool` and `.styles`.
-3. It deletes `editor_model.odin`, `editor_model_test.odin`, `editor_export.odin` and the canvas parts of
-   `editor.odin`. What it gives up (the list above) waits for `trame:marks` to have it.
+3. It deletes `editor_model.fm`, `editor_model_test.fm`, `editor_export.fm` and the canvas parts of
+   `editor.fm`. What it gives up (the list above) waits for `trame:marks` to have it.
 
 ## Refused
 

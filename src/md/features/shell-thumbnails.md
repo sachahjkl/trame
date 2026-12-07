@@ -19,18 +19,18 @@ types are the program's `document_types`: one list says what the program opens a
   `<type>\ShellEx\{e357fccd-a995-4576-b01f-234630154e96}`, whose `InprocServer32` is a DLL that implements
   `IThumbnailProvider`. An executable cannot be one. Refused: a local server (`LocalServer32`, an executable that
   serves COM): the shell does not ask one for thumbnails.
-- The DLL is the program's own: a small Odin package of the program (`src/thumbnailer`), built with
+- The DLL is the program's own: a small Formula module of the program (`src/thumbnailer`), built with
   `-build-mode:dll`, that gives its render procedure to `trame:shell_thumbnail` and exports `DllGetClassObject` and
   `DllCanUnloadNow`. The toolkit's package does the COM plumbing: the class factory, `IInitializeWithStream`,
   `IThumbnailProvider`, the counts. The render is the program's, so the thumbnail is the page the program shows.
-- Odin's runtime gives a DLL its `DllMain`, which runs the `@(init)` procedures at `DLL_PROCESS_ATTACH`, under the
+- Formula's runtime gives a DLL its `DllMain`, which runs the `@(init)` procedures at `DLL_PROCESS_ATTACH`, under the
   loader's lock. So `set` only stores two values there; the render runs later, in a COM call. Each COM entry makes its
-  own Odin context (`runtime.default_context()`): the caller is the shell's thread, which has none.
+  own Formula context (`runtime.default_context()`): the caller is the shell's thread, which has none.
 
 ## Embedded, then written by the install
 
 - The release stays one file. `trame:toolbox` builds the DLL before the program and passes
-  `-define:GT_THUMBNAIL_DLL=<file>`; `trame:desktop` `#load`s it, as it does the console launcher (`GT_CONSOLE_LAUNCHER`).
+  `-define:TRAME_THUMBNAIL_DLL=<file>`; `trame:desktop` `#load`s it, as it does the console launcher (`TRAME_CONSOLE_LAUNCHER`).
   A check from Linux has no DLL and builds without one.
 - The install writes it beside the executable: `<install folder>\<executable's stem>_thumbnails.dll`
   (`thumbnail_dll_file`). A constant rule: removal and status find it from the executable alone.
@@ -79,4 +79,4 @@ The freedesktop.org thumbnailers are programs, not libraries: a `.thumbnailer` f
 executable is that command (`thumbnail_arguments`, default `--thumbnail %i %o %s`): nothing more to build or ship.
 The file carries a marker comment (`# <name> thumbnailer`), and removal deletes only a file that has it. `TryExec` is
 the executable, so a file left by a program that was deleted is ignored by the readers, trame:desktop's included
-(`thumbnail_linux.odin`).
+(`thumbnail_linux.fm`).

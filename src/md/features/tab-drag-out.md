@@ -2,8 +2,8 @@
 
 A person holds a tab and drags it. At every moment, on every system, they see two things: what they carry (it follows
 the pointer) and where it lands (a marker in a bar, or a new window). Before this piece each program had its own drag:
-Wren `src/browser/tab_drag.odin`, classeur `src/tab_drag.odin`, and the views' docking (`ui/docking.odin`,
-`ui/views_external.odin`). On Wayland without xdg-toplevel-drag, Wren started a system drag with no icon. No frame ran
+Wren `src/browser/tab_drag.fm`, classeur `src/tab_drag.fm`, and the views' docking (`ui/docking.fm`,
+`ui/views_external.fm`). On Wayland without xdg-toplevel-drag, Wren started a system drag with no icon. No frame ran
 while the drag blocked the thread, so nothing moved and no bar showed a marker.
 
 ## The irreducible constraints
@@ -104,7 +104,7 @@ reads it, and the system reads it during a system drag.
 
 ## The API
 
-```odin
+```formula
 app.tab_out = {program = {payload = p, open = o, frame = f, ended = e, user = app}, renderer = &app.renderer}
 // each build of each bar: its box and its tabs' edges (n + 1, client pixels, as laid out without the drag)
 ui.tab_out_bar(&app.tab_out, win, bar_id, bar.rect, edges, vertical)

@@ -10,7 +10,7 @@ pub enum Kind {
     Line,
     Arrow,
     Ink,
-    /// Closed outlines filled with the non-zero rule: a pen's ink as gt:ink gives it, its width changing along the
+    /// Closed outlines filled with the non-zero rule: a pen's ink as trame:ink gives it, its width changing along the
     /// stroke. A point whose x is NaN starts the next outline (a signature's strokes are one shape).
     Outline,
 }
@@ -61,7 +61,7 @@ fn channel(v: u8) -> f32 {
 
 impl Shape {
     /// The blending of its translucent colours: a pen's ink (Outline) is laid over what is under it as ink over ink,
-    /// so its stacked levels compose to the density gt:ink gives (multiplied, they came out darker); a highlighter's
+    /// so its stacked levels compose to the density trame:ink gives (multiplied, they came out darker); a highlighter's
     /// colour multiplies, so the words under it stay readable.
     pub fn blend(&self) -> Blend {
         if self.kind == Kind::Outline {

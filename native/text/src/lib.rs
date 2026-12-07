@@ -1,10 +1,10 @@
 //! The toolkit's native text backend: faces (read-fonts' font model: Fontations), shaping (HarfRust), line breaks
 //! (ICU4X's segmenter, with its LSTM model for Thai, Lao, Khmer and Myanmar) and bidi levels (unicode-bidi on
-//! ICU4X's property data), behind a C ABI called by font/backend_native.odin.
+//! ICU4X's property data), behind a C ABI.
 //!
 //! Calls take whole runs (one shape call per run of one face, script and direction) and fill caller buffers; a call
 //! whose buffer is too small returns the size it needs and writes nothing else. Every entry point catches panics: a
-//! font the library cannot read gives no glyphs, never a dead application. Faces are immutable after `gt_face_open*`
+//! font the library cannot read gives no glyphs, never a dead application. Faces are immutable after `trame_face_open*`
 //! and may be used from any number of threads at once.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
@@ -19,7 +19,7 @@ use skrifa::instance::{LocationRef, Size};
 use skrifa::outline::{DrawSettings, Engine, HintingInstance, HintingOptions, SmoothMode, Target};
 use skrifa::MetadataProvider;
 
-/// Bytes a face reads: a memory-mapped file or memory the caller keeps alive until gt_face_close.
+/// Bytes a face reads: a memory-mapped file or memory the caller keeps alive until trame_face_close.
 struct Borrowed {
     ptr: *const u8,
     len: usize,
@@ -45,13 +45,13 @@ pub struct Face {
 }
 
 #[repr(C)]
-pub struct GtAxis {
+pub struct TrameAxis {
     pub tag: [u8; 4],
     pub value: f32,
 }
 
 #[repr(C)]
-pub struct GtFeature {
+pub struct TrameFeature {
     pub tag: [u8; 4],
     pub value: u32,
 }
@@ -59,7 +59,7 @@ pub struct GtFeature {
 /// One shaped glyph, font units. `cluster`: byte offset in the run's UTF-8 text of its cluster's first character.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-pub struct GtGlyph {
+pub struct TrameGlyph {
     pub id: u32,
     pub cluster: u32,
     pub x_advance: f32,
@@ -75,7 +75,7 @@ pub struct GtGlyph {
 /// hhea); the raw tables follow for callers that want another rule.
 #[repr(C)]
 #[derive(Default)]
-pub struct GtMetrics {
+pub struct TrameMetrics {
     pub upem: i32,
     pub ascent: i32,
     pub descent: i32,
@@ -100,7 +100,7 @@ pub struct GtMetrics {
 
 #[repr(C)]
 #[derive(Default)]
-pub struct GtGlyphBox {
+pub struct TrameGlyphBox {
     pub advance: f32,
     pub x_min: f32,
     pub y_min: f32,
@@ -113,7 +113,7 @@ pub struct GtGlyphBox {
 /// p1 controls, p2 end), 4 close.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-pub struct GtPathEl {
+pub struct TramePathEl {
     pub verb: u32,
     pub p: [[f32; 2]; 3],
 }
@@ -121,7 +121,7 @@ pub struct GtPathEl {
 /// A run of one script: UTF-8 bytes [start, end) and its ISO 15924 tag.
 #[repr(C)]
 #[derive(Default, Clone, Copy)]
-pub struct GtScriptRun {
+pub struct TrameScriptRun {
     pub start: u32,
     pub end: u32,
     pub tag: [u8; 4],
@@ -139,7 +139,7 @@ unsafe fn text<'a>(ptr: *const u8, len: usize) -> Option<&'a str> {
     std::str::from_utf8(bytes(ptr, len)).ok()
 }
 
-fn make_face(data: Arc<dyn AsRef<[u8]> + Send + Sync>, index: u32, axes: &[GtAxis]) -> Option<Box<Face>> {
+fn make_face(data: Arc<dyn AsRef<[u8]> + Send + Sync>, index: u32, axes: &[TrameAxis]) -> Option<Box<Face>> {
     let blob: Arc<dyn AsRef<[u8]> + Send + Sync> = data.clone();
     let base = Font::new(blob, index)?;
     let font = if axes.is_empty() {
@@ -151,10 +151,10 @@ fn make_face(data: Arc<dyn AsRef<[u8]> + Send + Sync>, index: u32, axes: &[GtAxi
     Some(Box::new(Face { data, index, font, plans: Mutex::new(Vec::new()), hinters: Mutex::new(Vec::new()) }))
 }
 
-/// A face of font data the caller keeps alive (and unchanged) until gt_face_close. `axes`: user-space variation
+/// A face of font data the caller keeps alive (and unchanged) until trame_face_close. `axes`: user-space variation
 /// values (CSS font-variation-settings), none for the default instance. Null when the data holds no such face.
 #[no_mangle]
-pub unsafe extern "C" fn gt_face_open_memory(data: *const u8, len: usize, index: u32, axes: *const GtAxis, n_axes: usize) -> *mut Face {
+pub unsafe extern "C" fn trame_face_open_memory(data: *const u8, len: usize, index: u32, axes: *const TrameAxis, n_axes: usize) -> *mut Face {
     guard(std::ptr::null_mut(), || {
         if data.is_null() || len == 0 { return std::ptr::null_mut(); }
         let axes = if axes.is_null() { &[][..] } else { std::slice::from_raw_parts(axes, n_axes) };
@@ -165,7 +165,7 @@ pub unsafe extern "C" fn gt_face_open_memory(data: *const u8, len: usize, index:
 
 /// A face of a font file (UTF-8 path), memory-mapped for the life of the face.
 #[no_mangle]
-pub unsafe extern "C" fn gt_face_open_file(path: *const u8, path_len: usize, index: u32, axes: *const GtAxis, n_axes: usize) -> *mut Face {
+pub unsafe extern "C" fn trame_face_open_file(path: *const u8, path_len: usize, index: u32, axes: *const TrameAxis, n_axes: usize) -> *mut Face {
     guard(std::ptr::null_mut(), || {
         let Some(path) = text(path, path_len) else { return std::ptr::null_mut() };
         let Ok(file) = std::fs::File::open(path) else { return std::ptr::null_mut() };
@@ -178,19 +178,19 @@ pub unsafe extern "C" fn gt_face_open_file(path: *const u8, path_len: usize, ind
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gt_face_close(face: *mut Face) {
+pub unsafe extern "C" fn trame_face_close(face: *mut Face) {
     if face.is_null() { return; }
     let _ = catch_unwind(AssertUnwindSafe(|| drop(Box::from_raw(face))));
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gt_face_metrics(face: *const Face, out: *mut GtMetrics) -> i32 {
+pub unsafe extern "C" fn trame_face_metrics(face: *const Face, out: *mut TrameMetrics) -> i32 {
     guard(0, || {
         let (Some(face), Some(out)) = (face.as_ref(), out.as_mut()) else { return 0 };
         let m = face.font.metrics();
         let sm = face.font.style_metrics();
         let r = |v: f64| v.round() as i32;
-        let mut g = GtMetrics { upem: m.units_per_em as i32, num_glyphs: m.num_glyphs as i32, ..Default::default() };
+        let mut g = TrameMetrics { upem: m.units_per_em as i32, num_glyphs: m.num_glyphs as i32, ..Default::default() };
         if let Some(h) = m.hhea_line {
             g.hhea_ascent = r(h.ascender.to_f64());
             g.hhea_descent = r(-h.descender.to_f64());
@@ -232,7 +232,7 @@ pub unsafe extern "C" fn gt_face_metrics(face: *const Face, out: *mut GtMetrics)
 
 /// The glyphs of `count` code points (0: none), into `out`. Returns 1.
 #[no_mangle]
-pub unsafe extern "C" fn gt_face_glyphs(face: *const Face, cps: *const u32, count: usize, out: *mut u32) -> i32 {
+pub unsafe extern "C" fn trame_face_glyphs(face: *const Face, cps: *const u32, count: usize, out: *mut u32) -> i32 {
     guard(0, || {
         let Some(face) = face.as_ref() else { return 0 };
         if count == 0 { return 1; }
@@ -248,12 +248,12 @@ pub unsafe extern "C" fn gt_face_glyphs(face: *const Face, cps: *const u32, coun
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn gt_glyph_box(face: *const Face, gid: u32, out: *mut GtGlyphBox) -> i32 {
+pub unsafe extern "C" fn trame_glyph_box(face: *const Face, gid: u32, out: *mut TrameGlyphBox) -> i32 {
     guard(0, || {
         let (Some(face), Some(out)) = (face.as_ref(), out.as_mut()) else { return 0 };
         let gm = face.font.glyph_metrics();
         let g = GlyphId::new(gid);
-        let mut b = GtGlyphBox { advance: gm.h_advance(g), empty: 1, ..Default::default() };
+        let mut b = TrameGlyphBox { advance: gm.h_advance(g), empty: 1, ..Default::default() };
         if let Some(e) = gm.extents(g) {
             if e.width != 0.0 && e.height != 0.0 {
                 // extents (read-fonts 0.46): y_bearing is the top above the baseline, height counts downward from it
@@ -273,31 +273,31 @@ pub unsafe extern "C" fn gt_glyph_box(face: *const Face, gid: u32, out: *mut GtG
 }
 
 struct PathOut {
-    els: Vec<GtPathEl>,
+    els: Vec<TramePathEl>,
 }
 
 impl PathSink for PathOut {
     fn move_to(&mut self, x: f32, y: f32) {
-        self.els.push(GtPathEl { verb: 0, p: [[x, y], [0.0; 2], [0.0; 2]] });
+        self.els.push(TramePathEl { verb: 0, p: [[x, y], [0.0; 2], [0.0; 2]] });
     }
     fn line_to(&mut self, x: f32, y: f32) {
-        self.els.push(GtPathEl { verb: 1, p: [[x, y], [0.0; 2], [0.0; 2]] });
+        self.els.push(TramePathEl { verb: 1, p: [[x, y], [0.0; 2], [0.0; 2]] });
     }
     fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
-        self.els.push(GtPathEl { verb: 2, p: [[cx0, cy0], [x, y], [0.0; 2]] });
+        self.els.push(TramePathEl { verb: 2, p: [[cx0, cy0], [x, y], [0.0; 2]] });
     }
     fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
-        self.els.push(GtPathEl { verb: 3, p: [[cx0, cy0], [cx1, cy1], [x, y]] });
+        self.els.push(TramePathEl { verb: 3, p: [[cx0, cy0], [cx1, cy1], [x, y]] });
     }
     fn close(&mut self) {
-        self.els.push(GtPathEl { verb: 4, p: [[0.0; 2]; 3] });
+        self.els.push(TramePathEl { verb: 4, p: [[0.0; 2]; 3] });
     }
 }
 
 /// The unhinted outline of a glyph in font units (y up) into `out`. Returns the number of elements (more than `cap`:
 /// call again with that much room), or -1 when the face has no outline for it.
 #[no_mangle]
-pub unsafe extern "C" fn gt_glyph_outline(face: *const Face, gid: u32, out: *mut GtPathEl, cap: usize) -> isize {
+pub unsafe extern "C" fn trame_glyph_outline(face: *const Face, gid: u32, out: *mut TramePathEl, cap: usize) -> isize {
     guard(-1, || {
         let Some(face) = face.as_ref() else { return -1 };
         let glyphs = face.font.outline_glyphs();
@@ -313,9 +313,9 @@ pub unsafe extern "C" fn gt_glyph_outline(face: *const Face, gid: u32, out: *mut
 
 /// The outline of a glyph hinted for `ppem` pixels per em, in pixels (y up), into `out`: the auto-hinter in its light
 /// mode (vertical only: the baseline, the x-height and horizontal stems land on whole pixels, the horizontal shapes and
-/// advances stay as designed), the same whatever the font's own instructions. Returns as gt_glyph_outline does.
+/// advances stay as designed), the same whatever the font's own instructions. Returns as trame_glyph_outline does.
 #[no_mangle]
-pub unsafe extern "C" fn gt_glyph_outline_hinted(face: *const Face, gid: u32, ppem: f32, out: *mut GtPathEl, cap: usize) -> isize {
+pub unsafe extern "C" fn trame_glyph_outline_hinted(face: *const Face, gid: u32, ppem: f32, out: *mut TramePathEl, cap: usize) -> isize {
     guard(-1, || {
         let Some(face) = face.as_ref() else { return -1 };
         if !(ppem > 0.0) { return -1; }
@@ -350,7 +350,7 @@ pub unsafe extern "C" fn gt_glyph_outline_hinted(face: *const Face, gid: u32, pp
 /// The raw bytes of a table of the face (`tag` as 4 bytes): the COLR / CPAL tables the toolkit's own COLR interpreter
 /// reads, the same on every platform. 0: no such table. The pointer lives as long as the face.
 #[no_mangle]
-pub unsafe extern "C" fn gt_face_table(face: *const Face, tag: *const [u8; 4], data: *mut *const u8, len: *mut usize) -> i32 {
+pub unsafe extern "C" fn trame_face_table(face: *const Face, tag: *const [u8; 4], data: *mut *const u8, len: *mut usize) -> i32 {
     guard(0, || {
         let (Some(face), Some(tag), Some(data), Some(len)) = (face.as_ref(), tag.as_ref(), data.as_mut(), len.as_mut()) else { return 0 };
         let bytes = (*face.data).as_ref();
@@ -365,7 +365,7 @@ pub unsafe extern "C" fn gt_face_table(face: *const Face, tag: *const [u8; 4], d
 
 /// Color glyph format of a glyph: 0 none, 1 COLR v0 layers, 2 COLR v1 paint graph.
 #[no_mangle]
-pub unsafe extern "C" fn gt_color_glyph(face: *const Face, gid: u32) -> i32 {
+pub unsafe extern "C" fn trame_color_glyph(face: *const Face, gid: u32) -> i32 {
     guard(0, || {
         let Some(face) = face.as_ref() else { return 0 };
         let Ok(fr) = face.font_ref() else { return 0 };
@@ -379,7 +379,7 @@ pub unsafe extern "C" fn gt_color_glyph(face: *const Face, gid: u32) -> i32 {
 
 /// Colors of a CPAL palette as RGBA bytes into `out`. Returns the number of entries (more than `cap`: call again).
 #[no_mangle]
-pub unsafe extern "C" fn gt_palette(face: *const Face, palette: u32, out: *mut [u8; 4], cap: usize) -> usize {
+pub unsafe extern "C" fn trame_palette(face: *const Face, palette: u32, out: *mut [u8; 4], cap: usize) -> usize {
     guard(0, || {
         let Some(face) = face.as_ref() else { return 0 };
         let Some(p) = face.font.palettes().get(palette) else { return 0 };
@@ -422,9 +422,9 @@ thread_local! {
 /// right), positions in font units. Returns the number of glyphs (more than `cap`: nothing written, call again with
 /// that much room), or -1 on failure.
 #[no_mangle]
-pub unsafe extern "C" fn gt_shape(
+pub unsafe extern "C" fn trame_shape(
     face: *const Face, text_ptr: *const u8, text_len: usize, script: *const [u8; 4], lang_ptr: *const u8, lang_len: usize,
-    rtl: i32, feats: *const GtFeature, n_feats: usize, with_ink: i32, out: *mut GtGlyph, cap: usize,
+    rtl: i32, feats: *const TrameFeature, n_feats: usize, with_ink: i32, out: *mut TrameGlyph, cap: usize,
 ) -> isize {
     guard(-1, || {
         let Some(face) = face.as_ref() else { return -1 };
@@ -456,7 +456,7 @@ pub unsafe extern "C" fn gt_shape(
                     let empty = gm.as_ref().map_or(false, |m| {
                         m.extents(GlyphId::new(i.glyph_id)).map_or(true, |e| e.width == 0.0 || e.height == 0.0)
                     });
-                    *o = GtGlyph {
+                    *o = TrameGlyph {
                         id: i.glyph_id, cluster: i.cluster,
                         x_advance: p.x_advance as f32, y_advance: p.y_advance as f32,
                         x_offset: p.x_offset as f32, y_offset: p.y_offset as f32,
@@ -473,10 +473,10 @@ pub unsafe extern "C" fn gt_shape(
 /// Script runs of UTF-8 `text`: characters of the Common and Inherited scripts join the run around them (the one
 /// before, else the one after). Returns the number of runs (more than `cap`: call again).
 #[no_mangle]
-pub unsafe extern "C" fn gt_scripts(text_ptr: *const u8, text_len: usize, out: *mut GtScriptRun, cap: usize) -> usize {
+pub unsafe extern "C" fn trame_scripts(text_ptr: *const u8, text_len: usize, out: *mut TrameScriptRun, cap: usize) -> usize {
     guard(0, || {
         let Some(s) = text(text_ptr, text_len) else { return 0 };
-        let mut runs: Vec<GtScriptRun> = Vec::new();
+        let mut runs: Vec<TrameScriptRun> = Vec::new();
         let common = |t: Tag| t == Script::COMMON.tag() || t == Script::INHERITED.tag() || t == Script::UNKNOWN.tag();
         for (i, c) in s.char_indices() {
             let t = harfrust::unicode::script(c as u32).tag();
@@ -485,7 +485,7 @@ pub unsafe extern "C" fn gt_scripts(text_ptr: *const u8, text_len: usize, out: *
                 Some(r) if common(t) => r.end = end,
                 Some(r) if Tag::new(&r.tag) == t => r.end = end,
                 Some(r) if common(Tag::new(&r.tag)) => { r.tag = t.to_be_bytes(); r.end = end; }
-                _ => runs.push(GtScriptRun { start: i as u32, end, tag: t.to_be_bytes() }),
+                _ => runs.push(TrameScriptRun { start: i as u32, end, tag: t.to_be_bytes() }),
             }
         }
         if !out.is_null() && runs.len() <= cap {
@@ -498,7 +498,7 @@ pub unsafe extern "C" fn gt_scripts(text_ptr: *const u8, text_len: usize, out: *
 /// UAX #9 embedding levels of every byte of UTF-8 `text` (one paragraph or more: each takes `base`: 0 left to right,
 /// 1 right to left, 255 from its first strong character) into `levels` (`text_len` bytes). Returns 1.
 #[no_mangle]
-pub unsafe extern "C" fn gt_bidi_levels(text_ptr: *const u8, text_len: usize, base: u8, levels: *mut u8) -> i32 {
+pub unsafe extern "C" fn trame_bidi_levels(text_ptr: *const u8, text_len: usize, base: u8, levels: *mut u8) -> i32 {
     guard(0, || {
         let Some(s) = text(text_ptr, text_len) else { return 0 };
         if levels.is_null() { return 0; }
@@ -526,7 +526,7 @@ fn segmenter() -> &'static icu_segmenter::LineSegmenterBorrowed<'static> {
 /// before which a line may break, without 0 and the end; bit 31 set for a mandatory break. Returns the count (more than
 /// `cap`: call again).
 #[no_mangle]
-pub unsafe extern "C" fn gt_line_breaks(text_ptr: *const u8, text_len: usize, out: *mut u32, cap: usize) -> usize {
+pub unsafe extern "C" fn trame_line_breaks(text_ptr: *const u8, text_len: usize, out: *mut u32, cap: usize) -> usize {
     guard(0, || {
         let Some(s) = text(text_ptr, text_len) else { return 0 };
         let mut v: Vec<u32> = Vec::new();
@@ -546,7 +546,7 @@ pub unsafe extern "C" fn gt_line_breaks(text_ptr: *const u8, text_len: usize, ou
 /// The PostScript name of a face (UTF-8) into `out`. Returns its length (more than `cap`: nothing written), 0: none.
 /// Used where the system names a font by its PostScript name and a file holds several faces (macOS' .ttc files).
 #[no_mangle]
-pub unsafe extern "C" fn gt_face_postscript_name(face: *const Face, out: *mut u8, cap: usize) -> usize {
+pub unsafe extern "C" fn trame_face_postscript_name(face: *const Face, out: *mut u8, cap: usize) -> usize {
     guard(0, || {
         let Some(face) = face.as_ref() else { return 0 };
         let Ok(fr) = face.font_ref() else { return 0 };
@@ -566,7 +566,7 @@ pub unsafe extern "C" fn gt_face_postscript_name(face: *const Face, out: *mut u8
 
 /// The number of faces in a font file (a collection: several; 0: not a font).
 #[no_mangle]
-pub unsafe extern "C" fn gt_file_face_count(path: *const u8, path_len: usize) -> u32 {
+pub unsafe extern "C" fn trame_file_face_count(path: *const u8, path_len: usize) -> u32 {
     guard(0, || {
         let Some(path) = text(path, path_len) else { return 0 };
         let Ok(file) = std::fs::File::open(path) else { return 0 };
@@ -579,9 +579,9 @@ pub unsafe extern "C" fn gt_file_face_count(path: *const u8, path_len: usize) ->
     })
 }
 
-/// Version of the library's API (the Odin side checks it at start).
+/// Version of the library's API (the Formula side checks it at start).
 #[no_mangle]
-pub extern "C" fn gt_text_version() -> u32 {
+pub extern "C" fn trame_text_version() -> u32 {
     2
 }
 
@@ -590,8 +590,8 @@ mod tests {
     use super::*;
 
     fn runs(text: &str) -> Vec<(u32, u32, Tag)> {
-        let mut out = vec![GtScriptRun { start: 0, end: 0, tag: [0; 4] }; 8];
-        let n = unsafe { gt_scripts(text.as_ptr(), text.len(), out.as_mut_ptr(), out.len()) };
+        let mut out = vec![TrameScriptRun { start: 0, end: 0, tag: [0; 4] }; 8];
+        let n = unsafe { trame_scripts(text.as_ptr(), text.len(), out.as_mut_ptr(), out.len()) };
         out[..n].iter().map(|r| (r.start, r.end, Tag::new(&r.tag))).collect()
     }
 
@@ -610,14 +610,14 @@ mod tests {
     fn lstm_line_breaks_latin_and_thai() {
         let mut buf = [0u32; 32];
         let latin = "hello world\nnext";
-        let n = unsafe { gt_line_breaks(latin.as_ptr(), latin.len(), buf.as_mut_ptr(), buf.len()) };
+        let n = unsafe { trame_line_breaks(latin.as_ptr(), latin.len(), buf.as_mut_ptr(), buf.len()) };
         assert_eq!(n, 2);
         assert_eq!(buf[0], 6); // after "hello "
         assert_eq!(buf[1], 12 | (1 << 31)); // mandatory break after "\n"
 
         // Thai has no spaces: the LSTM model must still find internal word boundaries.
         let thai = "ภาษาไทยทดสอบ";
-        let nt = unsafe { gt_line_breaks(thai.as_ptr(), thai.len(), buf.as_mut_ptr(), buf.len()) };
+        let nt = unsafe { trame_line_breaks(thai.as_ptr(), thai.len(), buf.as_mut_ptr(), buf.len()) };
         assert!(nt >= 2, "expected Thai word boundaries from LSTM segmenter, got {nt}");
         for &b in &buf[..nt] {
             let idx = (b & 0x7FFF_FFFF) as usize;

@@ -1,7 +1,7 @@
 # The look of a tab: intent
 
-The code is `src/ui/tab_face.odin` (`tab_box`, `tab_body`, `tab_draw`, `tab_line_draw`). Every row of tabs of the
-toolkit is built with it: `ui.tabs`, a dock's stack (`docking.odin`), a stack of views (`views_panels.odin`), a dense
+The code is `src/ui/tab_face.fm` (`tab_box`, `tab_body`, `tab_draw`, `tab_line_draw`). Every row of tabs of the
+toolkit is built with it: `ui.tabs`, a dock's stack (`docking.fm`), a stack of views (`views_panels.fm`), a dense
 view's header (the debug window). Each strip has a style and frames a surface ([tab-styles.md](tab-styles.md)): this
 file is the Folder's, the chosen tab joined to its page (`ui.tabs`, documents); a dock's and a view's stacks are
 Underlines. How a row of tabs scrolls is the strip's ([strip.md](strip.md)). How a program uses
@@ -19,7 +19,7 @@ room before its first tab ("and the void? wtf").
 
 - **One face, public.** `tab_face(b, on, mark)` applies the look to any box: `tab_box` (the toolkit's rows) is a
   box and `tab_face`, so a program's own strip (classeur's tabs: a fixed width, drags, drop zones, its own content)
-  draws the same pixels as `ui.tabs` (`tests/scenarios/tab_face_test.odin`), with no second path. `tab_body` and
+  draws the same pixels as `ui.tabs` (`tests/scenarios/tab_face_test.fm`), with no second path. `tab_body` and
   `tab_strip_start` are public with it. `mark`: classeur's accent on the focused panel's tab, drawn inside the
   shape along its top. Refused: a `tab_box` with options for every program's needs (the box is the program's), the
   look copied in each program (it drifted with every change of the face).
@@ -84,10 +84,10 @@ A tab is the label of the panel under it, and one shape with it.
   the menu) since 0.366 and was drawn as one big button (Tower's bottom terminal); its presses now go to a box with no
   face inside the ground. The dock's strips have the same ground.
 - **An unchosen tab draws nothing on the line**: its hover fill ends a pixel above it.
-- `tests/docking/dock_tab_look_test.odin` reads the columns round each foot at every scale (nothing below the line,
+- `tests/docking/dock_tab_look_test.fm` reads the columns round each foot at every scale (nothing below the line,
   nothing beside the fillet, no line under the curve, the right foot the mirror of the left) on a dock of Folders;
-  `tests/scenarios/tab_face_test.odin` checks every column of the line in a program's row;
-  `tests/scenarios/tab_styles_test.odin` the junction of each style in a `tab_panel`.
+  `tests/scenarios/tab_face_test.fm` checks every column of the line in a program's row;
+  `tests/scenarios/tab_styles_test.fm` the junction of each style in a `tab_panel`.
 - Every stroke of a tab is opaque, its colour mixed over what it lies on (`face_over`): a translucent `path_stroke` draws
   through a layer of its own.
 - The chosen tab's fill is the surface the strip frames (`tabs_over`, `Dock_Options.surface`, `tab_panel`): a panel
@@ -123,5 +123,5 @@ A tab is the label of the panel under it, and one shape with it.
   silhouette says both. (A dock's stacks took an accent bar later, on their panel's surface: tab-styles.md.)
 - **A margin round a pane, a padding before the first tab beyond its foot's room**: room lost for nothing.
 - **A straight side at the strip's ends**: the first tab glued to the pane's edge, its shape cut.
-- **A look drawn by each row of tabs** (dock, views, `ui.tabs`): the styles are drawn in one place (`tab_face.odin`,
-  `tab_style.odin`) and a strip only names its style, so a program's tabs and the toolkit's agree.
+- **A look drawn by each row of tabs** (dock, views, `ui.tabs`): the styles are drawn in one place (`tab_face.fm`,
+  `tab_style.fm`) and a strip only names its style, so a program's tabs and the toolkit's agree.

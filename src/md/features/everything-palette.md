@@ -168,7 +168,7 @@ and its hint row does not offer it.
 
 ### Layer 2, as built: the run mode
 
-The run mode is a state of the palette (`ui.Palette_Run`, `src/ui/palette_run.odin`), apart from what a value is:
+The run mode is a state of the palette (`ui.Palette_Run`, `src/ui/palette_run.fm`), apart from what a value is:
 
 ```
 List ──Enter on an item that runs──▶ Control (a setting's value)        ──Enter: kept──▶ List
@@ -182,7 +182,7 @@ any level ──its item gone from its source's answer──▶ List, nothing pu
 
 - **The palette owns the levels and the keys; a runner owns the values** (`ui.Palette_Runner`: open, text, build,
   write, undo, values, close). The settings source's runner and the commands' forms runner are `prefs_page`'s
-  (`prefs_page/palette_run.odin`): only it has the control table. `ui` imports `config` for `Command.arguments`
+  (`prefs_page/palette_run.fm`): only it has the control table. `ui` imports `config` for `Command.arguments`
   (`config` imports no package of the interface).
 - **The palette's field keeps the keyboard.** Its text is the control's filter (a family, a theme, any closed list) or
   the value's text (a number, a colour, keys, a field), set when the control opens; the query is kept and put back at
@@ -211,7 +211,7 @@ any level ──its item gone from its source's answer──▶ List, nothing pu
   (`color_picker`'s `text = false`): the palette's field is that text, said once. **Keys**: the text, or the recorder
   under it. **A free field** (a path, an address, a size): its text, written at Enter; a value refused stays in the
   field, its reason under it.
-- **A path completes** (`prefs_page/palette_path.odin`). Under the field, the entries of the folder typed (the text up to
+- **A path completes** (`prefs_page/palette_path.fm`). Under the field, the entries of the folder typed (the text up to
   its last separator; `~` is the home folder) that start with its last part, folders first, each group by name; a name
   that starts with a dot shows only when the part typed does. Up and Down choose one, Tab (or a click) puts it in the
   field, a folder with its separator, so the next Tab goes on inside it; Enter keeps the field's text. The folder is

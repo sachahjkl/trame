@@ -135,7 +135,7 @@ size; 0: 1).
 
 ## Layer 6: relief as data (built)
 
-`Relief` (`src/ui/relief.odin`) says how raised and sunken surfaces are drawn. `Theme.relief` is the one drawn:
+`Relief` (`src/ui/relief.fm`) says how raised and sunken surfaces are drawn. `Theme.relief` is the one drawn:
 `apply_palette` sets it from `Theme_Look.relief` when the theme gives one, else from the program's finish
 (`relief_of(finish)`). Every test of the finish in the drawing now asks the relief; no code compares a `Finish` any more.
 
@@ -153,7 +153,7 @@ A relief is two parts.
   `relief_lines` draws a groove, each ring a line.
 
 `extra` names the code a preset draws by, beside or in place of rings. A relief of rings has none (`extra = .None`,
-`carved`): every primitive of `machined.odin` (`machined_bevel`, `machined_well`, `machined_groove`, the plate and its
+`carved`): every primitive of `machined.fm` (`machined_bevel`, `machined_well`, `machined_groove`, the plate and its
 frame, `machined_box`'s rimmed bar) then draws its rings.
 
 `Finish` stays: its values are the names of the presets `RELIEF_FLAT` (the zero value), `RELIEF_GRADIENT`,
@@ -205,7 +205,7 @@ Old Head is one `THEMES` entry and nothing else: its colours (one grey `#c0c0c0`
 - a slider's knob a key on a well, a switch a check box (layer 11).
 
 Its finish is nil: its relief wins over whatever finish the program asks. `Finish.Bevel` and its `bevel()` tests, the
-experiment's, do not exist. Its film (`tools/film/oldhead.odin`, `tk film oldhead`) shows the showcase in it.
+experiment's, do not exist. Its film (`tools/film/oldhead.fm`, `tk film oldhead`) shows the showcase in it.
 
 ## Layer 8: the scroll bar's form (built)
 
@@ -292,7 +292,7 @@ Layer 10 gave a slider's knob and a switch the relief's colours, not their form:
 disc on a lit run and the switch a rounded channel, where 1995 had a rectangular thumb and a check box. Two fields of
 `Theme_Look`, each with its zero value the form of before:
 
-- `knob: Knob_Form`. `Standard`: the round knob of [the slider](../../ui/widgets_ext.odin) as it was. `Keys`: a key of
+- `knob: Knob_Form`. `Standard`: the round knob of [the slider](../../ui/widgets_ext.fm) as it was. `Keys`: a key of
   the relief (`machined_bevel`, radius 0), 0.6 em wide and 1.1 em tall on whole pixels (`slider_key_rect`), on a well
   of the relief 4 logical pixels tall (`slider_key_track`) with no lit run: the value is the key's place. The key does
   not grow under the pointer nor sink while it is dragged (Windows' thumb did neither; the scroll bar's `Keys` thumb is

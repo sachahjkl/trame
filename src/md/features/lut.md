@@ -1,6 +1,6 @@
 # A table per channel
 
-The code is `src/image/lut.odin` (the tables, applied on the CPU), `src/draw/effects.odin` (`filter_lut`) and
+The code is `src/image/lut.fm` (the tables, applied on the CPU), `src/draw/effects.fm` (`filter_lut`) and
 `src/render/filter.wgsl` (the `Lut` pass). A program's author reads [docs/draw.md](../../../docs/draw.md) and
 [docs/image.md](../../../docs/image.md).
 

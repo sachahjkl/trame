@@ -47,7 +47,7 @@ struct FaceOut {
 
 impl FaceOut {
     fn resource(&self) -> String {
-        format!("GtFace{}", self.id)
+        format!("TrameFace{}", self.id)
     }
 
     fn encode(&self, line: &str) -> Vec<u8> {
@@ -284,7 +284,7 @@ impl<'a> Writer<'a> {
             }
             for base in bases {
                 if !fonts.iter().any(|(_, b)| *b == base) {
-                    fonts.push((format!("GtStamp{}", fonts.len()), base));
+                    fonts.push((format!("TrameStamp{}", fonts.len()), base));
                 }
             }
         }
@@ -429,8 +429,8 @@ impl<'a> Writer<'a> {
 // The graphics state of a shape's alpha and blending: a name no page uses.
 fn alpha_name(alpha: u8, blend: Blend) -> String {
     match blend {
-        Blend::Multiply => format!("GtAlpha{alpha}"),
-        Blend::Normal => format!("GtInk{alpha}"),
+        Blend::Multiply => format!("TrameAlpha{alpha}"),
+        Blend::Normal => format!("TrameInk{alpha}"),
     }
 }
 

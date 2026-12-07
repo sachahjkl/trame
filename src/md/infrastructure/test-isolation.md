@@ -18,7 +18,7 @@ EGL, VA-API). Each is found through the environment. So the toolkit rewrites the
   - the displays go, unless they name a server that the test or the tool started itself (`TRAME_TEST_DISPLAY`: X11's
     `DISPLAY`, or the Wayland socket's path, since a person's `wayland-1` and a session's `wayland-1` differ only by
     `XDG_RUNTIME_DIR`);
-  - the session bus is the test's own (`GT_TEST_BUS`), else an address where nothing answers: always set, so the
+  - the session bus is the test's own (`TRAME_TEST_BUS`), else an address where nothing answers: always set, so the
     default in `XDG_RUNTIME_DIR` is never tried;
   - Vulkan's drivers are lavapipe's manifest alone and the implicit layers are off (NVIDIA's optimus layer loads its
     driver into every Vulkan program); EGL's vendor is Mesa's file alone; VA-API finds no driver (`trame:h264` then
@@ -26,7 +26,7 @@ EGL, VA-API). Each is found through the environment. So the toolkit rewrites the
     that do not exist, and an isolation that widened it would give it Mesa.
   `gpu` (a demo a person watches, `Program_Options.gpu`) keeps the drivers and still isolates the display and the bus.
 - **A test process isolates itself before its main** (`base`'s `@(init)`, when `#config(TEST, false)`). `base` is in every
-  test of the toolkit, whatever started it: `run_tests`, `odin test` by hand, a test's own child (`tests/no_graphics`
+  test of the toolkit, whatever started it: `run_tests`, `formula build --test` by hand, a test's own child (`tests/no_graphics`
   starts itself again in a sway). Refused: the runner alone setting the environment of its children. A test started by
   hand, from a shell of the person's desktop, then escaped it.
 - **A tool isolates the programs it starts.** `toolbox.program_session_start` (on its own sway, which names itself in
@@ -35,7 +35,7 @@ EGL, VA-API). Each is found through the environment. So the toolkit rewrites the
 - **A test that needs a display or a bus starts its own**: `tk desktop_tests`, `toolbox.sway_start`, the dbus-daemons
   of `tests/notify`, `tests/taskbar` and `tests/file_request`. A bus set after the start (`setenv` in the test) is the
   test's affair: the policy runs once, before main.
-- **lavapipe's lookup moved to `base`** (`software_vulkan.odin`), beside Mesa's EGL lookup: the policy needs them and
+- **lavapipe's lookup moved to `base`** (`software_vulkan.fm`), beside Mesa's EGL lookup: the policy needs them and
   `base` needs nothing else.
 
 ## Subtle points

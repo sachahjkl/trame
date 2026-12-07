@@ -67,7 +67,7 @@ if ev.selection_changed { show_details(app, ui.file_picker_selected(&app.picker)
 
 ```
 ┌ Title ───────────────────────────────────────────────────────────── × ┐
-│ ← → ↑  [/home / sacha / Projects / gui_toolkit       ]  [⌕ filter  ] │
+│ ← → ↑  [/home / sacha / Projects / trame             ]  [⌕ filter  ] │
 │ ┌────────────┐ ┌───────────────────────────────────────┐ ┌─────────┐ │
 │ │ PLACES     │ │ Name ▲           Size      Modified    │ │ preview │ │
 │ │ ⌂ Home     │ │ 📁 docs                    14:02       │ │         │ │

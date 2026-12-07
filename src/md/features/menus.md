@@ -1,7 +1,7 @@
 # Every menu filters what is typed
 
 A program's author reads [docs/menus.md](../../../docs/menus.md). This file keeps why the menus type as they do
-(`src/ui/popups.odin`).
+(`src/ui/popups.fm`).
 
 ## The decision
 
@@ -25,7 +25,7 @@ A program's author reads [docs/menus.md](../../../docs/menus.md). This file keep
 
 ## The menu bar's keys
 
-`menu_bar_button` (`src/ui/menu_bar.odin`) takes the keyboard as Windows' and GTK's bars do: galerie's bar had only the
+`menu_bar_button` (`src/ui/menu_bar.fm`) takes the keyboard as Windows' and GTK's bars do: galerie's bar had only the
 pointer, and a person who works with the keys could not reach its menus.
 
 - **Access letters** come from the words: `&` marks one (Windows' and GTK's own mark: "&File", "Ed&it"); without it,
@@ -58,7 +58,7 @@ pointer, and a person who works with the keys could not reach its menus.
   swallowed. Right on an item with a submenu still opens it. **Escape** closes the menu and leaves its entry lit, the
   keys the bar's; a second Escape gives them back (Windows').
 - The implicit state machine: Idle, Lit (`bar.focus`), Open (a menu of the bar); the transitions are in the head of
-  `menu_bar.odin`.
+  `menu_bar.fm`.
 
 ## Refused
 

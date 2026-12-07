@@ -7,10 +7,10 @@ text with a separator, read by the helpers of `file_source.fm` (`file_path_root`
 
 ```
  ┌──────────────────────────────────────────────────────┐
- │ … / Projects / gui_toolkit / docs                    │   at rest: a part's click goes there
+ │ … / Projects / trame / docs                          │   at rest: a part's click goes there
  └──────────────────────────────────────────────────────┘
  ┌──────────────────────────────────────────────────────┐
- │ /home/me/Projects/gui_toolkit/do▏                    │   typed: the folder's children, then the program's
+ │ /home/me/Projects/trame/do▏                          │   typed: the folder's children, then the program's
  ├──────────────────────────────────────────────────────┤
  │ 📁 docs                                              │
  │ 📁 dotfiles                                          │

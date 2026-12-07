@@ -1,7 +1,7 @@
 # When a picture reaches the screen: the vblank timing
 
 The pacer and the frame statistics need two facts from the screen: the time of a recent vblank and the period between
-two. Windows reads them from the compositor (`DwmGetCompositionTimingInfo`, `display_win32.odin`; DXGI's frame
+two. Windows reads them from the compositor (`DwmGetCompositionTimingInfo`, `display_win32.fm`; DXGI's frame
 statistics on Direct3D 11, `present_collect`). Linux read none: `measured_refresh_hz` was 0, `vblank_grid` said unknown,
 and a frame after a rest took the output's announced rate as its dt.
 
@@ -13,7 +13,7 @@ When a frame on time and a frame on the grid conflict, the frame on time wins.
   possible. The start is the next vblank minus the time the frame takes to build and draw, minus a margin.
 - **A late frame is shown as soon as it is ready.** It is never held a whole period to land on the grid: a frame held
   shows input one refresh older than it needs to. `frame_slot_wait` already does not catch up a late slot
-  (`frame_slots.odin`: "a frame later than a whole gap does not try to catch up"); the Wayland window presents in a
+  (`frame_slots.fm`: "a frame later than a whole gap does not try to catch up"); the Wayland window presents in a
   mailbox, which the compositor shows at its next repaint with no barrier (`vk_pick_present_mode`).
 - The vblank timing feeds that start. It never delays a frame by itself.
 
@@ -23,7 +23,7 @@ input waited there a whole period minus the build.
 
 ## The start just in time
 
-`frame_decision` (`platform/pacing.odin`, `jit_start`) times a frame of a continuous run (an animation, a scroll, a
+`frame_decision` (`platform/pacing.fm`, `jit_start`) times a frame of a continuous run (an animation, a scroll, a
 drag) to the deadline of the refresh after the previous picture's:
 
     start = vblank of the previous picture + period − lead − cost − margin
@@ -87,7 +87,7 @@ replaced it before any repaint, or the surface was not shown).
 - **The answer is kept in the window, as numbers** (`platform.Vblank_Timing`: the last vblank, its counter, the period,
   the lead, the counts of shown and discarded pictures). The time of each present is kept with its feedback, for the
   lead. The renderer reads them at its next present
-  (`platform.vblank_timing`, `compositor_timing` in `vk_present.odin`) and fills the fields Windows fills (`period_ns`, `sync_tick`,
+  (`platform.vblank_timing`, `compositor_timing` in `vk_present.fm`) and fills the fields Windows fills (`period_ns`, `sync_tick`,
   `sync_count`, `displayed`, `missed`).
 - **The answer ends no wait.** It changes nothing on screen and asks for no repaint: `wl_wait` returns only on what
   `wait_is_over` sees. A window at rest gets one answer for its last picture, then nothing.

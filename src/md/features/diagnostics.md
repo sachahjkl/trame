@@ -1,6 +1,6 @@
 # The Diagnostics page's source
 
-The settings' Diagnostics page (`prefs_page/diagnostics.odin`) says the adapter, the window and the last frames' times.
+The settings' Diagnostics page (`prefs_page/diagnostics.fm`) says the adapter, the window and the last frames' times.
 It read them from a `host.Host`. Wren has a loop of its own: its windows are no `host.Host`, and its renderer is a field
 of its App, not of a `host.Shared`. The page now reads a `Diagnostics_Source`: four plain fields, read at each build.
 

@@ -1,15 +1,15 @@
 # trame-file-picker
 
 Asks the person for files or a folder, and gives your program what they chose. Any program can call it: a shell
-script, a program in any language, a program built on gui_toolkit. On Linux it can also be the desktop's file chooser
+script, a program in any language, a program built on Trame. On Linux it can also be the desktop's file chooser
 for every program that asks the XDG desktop portal (GTK, Qt, Electron, Flatpak).
 
-It is the gui_toolkit file picker in a window of its own: places, a path bar with completion, a filter and a search in
+It is the Trame file picker in a window of its own: places, a path bar with completion, a filter and a search in
 subfolders, a preview, thumbnails, the keys of a file manager.
 
 ## Download
 
-Each release of gui_toolkit has it, on [its releases page](https://github.com/sachahjkl/gui_toolkit/releases):
+Each release of Trame has it, on [its releases page](https://github.com/sachahjkl/trame/releases):
 
 - `trame-file-picker-windows-x64.zip`: `trame-file-picker.exe`. It needs nothing beside it.
 - `trame-file-picker-linux-x64.tar.gz`: `bin/trame-file-picker` and the portal's files in `share/`.

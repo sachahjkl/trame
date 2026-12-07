@@ -1,7 +1,7 @@
 # The strip: intent
 
 How a program uses it is in [docs/strip.md](../../../docs/strip.md). This file keeps the reasons. The code is
-`src/ui/strip.odin`.
+`src/ui/strip.fm`.
 
 ## Purpose
 
@@ -118,7 +118,7 @@ the axis, a side is an axis and an end. Refused: a vertical strip as a second wi
 ## One look for every row of tabs
 
 `ui.tabs`, a dock's stack and a stack of views are three rows of tabs, each on a strip (a dock's stack: its tabs on a
-strip, its fold and menu buttons after it, always in view); they have one look, `tab_box` (`src/ui/widgets_ext.odin`),
+strip, its fold and menu buttons after it, always in view); they have one look, `tab_box` (`src/ui/widgets_ext.fm`),
 whose rule and history are in [tabs.md](tabs.md): the chosen tab rising out of the strip's line as one shape with its
 panel, the others a faint outline in the weak ink; each a Tab stop.
 

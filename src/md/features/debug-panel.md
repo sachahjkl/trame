@@ -5,15 +5,15 @@ live, its acts pressed, in a dense window beside the page. The same panels reach
 domain lists their values, sets one and presses an act by the same names. The view's tools (the wireframe, the
 exploded view, the box tree) show the page; this shows the program.
 
-```odin
+```formula
 soldier_debug :: proc(s: ^Soldier) {
 	debug.number("model", &s.model, lo = 0, hi = MODELS - 1)
 	if debug.section("Transform") {
 		debug.vector("rotation", &s.rotation, step = 0.01)
 		debug.vector("position", &s.position)
 	}
-	debug.value("look", &s.look)                   // any Odin value, by reflection
-	if debug.act("Print") { fmt.println(debug.odin_text(s^)) }
+	debug.value("look", &s.look)                   // any Formula value, by reflection
+	if debug.act("Print") { fmt.println(debug.formula_text(s^)) }
 }
 
 debug.panel(&app.state, "Soldier", soldier_debug, &app.soldier)   // once, at start
@@ -205,7 +205,7 @@ in a page of settings is the same trap.
   shows would be empty when one looks.
 - `curve`, `curves`, `easing`: a value over time and a transition's easing, in an editor as wide as the panel (keys,
   handles, a playhead on the program's clock). Their design is [curve-editor.md](curve-editor.md).
-- `value(label, &x)`: any Odin value by reflection. A struct is a section of its fields; a number, a bool, an enum, a
+- `value(label, &x)`: any Formula value by reflection. A struct is a section of its fields; a number, a bool, an enum, a
   string or a small vector is edited; an array or a slice shows `ITEMS_MAX` items and says how many more; a pointer is
   followed `DEPTH_MAX` levels deep; a map, a union, a procedure are watched as text. A field's tag says more:
   `debug:"-"` hides it, `debug:"ro"` shows it read only, `debug:"0..360"` bounds it.
@@ -214,7 +214,7 @@ in a page of settings is the same trap.
 
 ### Not kept, printed
 
-A tweaked value is not saved: the program's defaults stay in its code. `debug.odin_text(x)` writes a value as Odin
+A tweaked value is not saved: the program's defaults stay in its code. `debug.formula_text(x)` writes a value as Formula
 source (`Soldier{model = 2, position = {0, 1.5, 0}}`), what the reference's Print gives, to paste back.
 
 ### The tools
@@ -264,7 +264,7 @@ Two defines:
 The cost, measured on `examples/hello` (Linux, `-o:speed`, stripped; hello does not import the devtools, so the
 difference is the debug window, its View tab, the curve editor and the wireframe's and exploded view's keys):
 34,492,224 bytes without, 36,121,224 with: +1,629,000 bytes (+4.7 %), in every program. A program that imports
-`trame:devtools` and opts in adds the server too (about 350 KB, `src/devtools/devtools.odin`). At run time, closed, it
+`trame:devtools` and opts in adds the server too (about 350 KB, `src/devtools/devtools.fm`). At run time, closed, it
 costs a surface per window and one key read per build.
 
 A person who presses the key by chance sees the window open, floating, with the focus in it: the key or Escape closes
@@ -282,6 +282,6 @@ Refused:
 - **A separate process or a web page** (a window of another toolkit, a page served by the devtools): the object is not
   beside its values, every value crosses a socket, and the program keeps a second interface in another technology.
   The devtools already give the tools the same panels.
-- **Values described by a generator**: Odin's reflection gives the fields and their tags at run time; a generator adds
+- **Values described by a generator**: Formula's reflection gives the fields and their tags at run time; a generator adds
   a build step for what `debug.value` does.
 - **Tweaks kept by default**: a value that comes back changed after a restart is a bug that nobody wrote.

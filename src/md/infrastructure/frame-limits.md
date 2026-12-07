@@ -34,7 +34,7 @@ refuses. A frame whose constants (one 256-byte entry per batch) pass the largest
 
 The last defence on wgpu was to skip a submit after an error reported since the last one (wgpu-native ended the process
 on a submit of invalid commands). Vulkan has no such state: each call that can fail returns its result, a buffer or a
-pipeline refused is not used, and a lost device is a recovery (`src/render/lost_submit_test.odin`: the first frame of a
+pipeline refused is not used, and a lost device is a recovery (`src/render/lost_submit_test.fm`: the first frame of a
 recovered device is drawn).
 
 ## The cull before the GPU
@@ -44,6 +44,6 @@ edge and a clip off the pixel grid), when nothing is recorded: a picture is repl
 program that draws a row per line of a long text stays bounded by what the view shows, with no cull of its own. Only
 the simple transform (scale and offset) is culled: a rotated rectangle's bounds cost more to compute than the instance.
 
-The test: `src/render/instance_pages_test.odin` draws a frame of 512 one-pixel rectangles from pages of 100 on the
+The test: `src/render/instance_pages_test.fm` draws a frame of 512 one-pixel rectangles from pages of 100 on the
 software device, and checks every pixel. `tests/layers` checks that a million rows under a clip of four make at most 8
 instances.

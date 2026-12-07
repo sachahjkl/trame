@@ -1,7 +1,7 @@
 # A row of cells (`ui.cell_row`)
 
 A horizontal row of equal cells of which only those in view are built. From galerie's strip under its picture
-(`src/strip.odin`): a folder of ten thousand pictures built ten thousand boxes a frame before it, and each asked for its
+(`src/strip.fm`): a folder of ten thousand pictures built ten thousand boxes a frame before it, and each asked for its
 thumbnail.
 
 ## Decisions
@@ -29,6 +29,6 @@ thumbnail.
 
 ## The test that breaks it
 
-`tests/scenarios/cell_row_test.odin`: of 10 000 cells, 600 pixels wide, at most 12 built; a wheel then three quiet frames
+`tests/scenarios/cell_row_test.fm`: of 10 000 cells, 600 pixels wide, at most 12 built; a wheel then three quiet frames
 must not pull the row back. A focused cell wheeled out of view must keep the focus, and a built cell must say its place
 in the whole row.

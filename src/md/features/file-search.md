@@ -4,7 +4,7 @@
 coming first. classeur searches a folder and what is under it with it; the palette gets a source of files; a launcher
 (ROADMAP.md) gets files for nothing. Content search (grep) comes after names, on the same index.
 
-Status: built (`native/filesearch`, `src/filesearch`, `ui.Palette_Files` in `src/ui/palette_files.odin`, `tests/filesearch`, `toolbox.Feature.Filesearch`). Linux measurements recorded below; classeur integration and Windows measurement next.
+Status: built (`native/filesearch`, `src/filesearch`, `ui.Palette_Files` in `src/ui/palette_files.fm`, `tests/filesearch`, `toolbox.Feature.Filesearch`). Linux measurements recorded below; classeur integration and Windows measurement next.
 
 ## The engine: fff
 
@@ -19,7 +19,7 @@ Written ourselves, the same would be months for less: the rule is an established
 ## Decisions
 
 - **A crate in the toolkit's native library, not fff's C library.** `native/filesearch` depends on the `fff-search` crate
-  and gives the C ABI the Odin package calls, as `native/pdf` does for hayro; it is the `filesearch` feature of
+  and gives the C ABI the Formula package calls, as `native/pdf` does for hayro; it is the `filesearch` feature of
   `trame_native`. fff's own `libfff_c` would be a second static library with a second copy of Rust's standard library
   (the reason `trame_native` is one library). fff's `zlob` feature (it needs Zig) is left off: a toolchain more for a few
   percent.
@@ -43,7 +43,7 @@ Written ourselves, the same would be months for less: the rule is an established
   for several processes reading and writing one database.
 - **The palette source owns the index of a folder** (`ui.palette_files_root`): it opens it on a chore when the folder
   changes, closes the old one on a chore, and closes it at its destroy. Each program had written this life again
-  (classeur's `deep_find.odin`); plume needed it too. The hard case is an answer that comes late: a folder asked
+  (classeur's `deep_find.fm`); plume needed it too. The hard case is an answer that comes late: a folder asked
   after it, or the source destroyed meanwhile. Each ask moves a serial; a job holds a counted link to the source, which
   the destroy cuts; a late answer is closed, never taken. Until the new index comes, the source answers nothing, never
   the old folder's files. `palette_files_set` stays for a caller that shares its own index (a search of its own on it).
@@ -52,7 +52,7 @@ Written ourselves, the same would be months for less: the rule is an established
 
 ## The API, as planned
 
-```odin
+```formula
 idx := filesearch.open({roots = {home}, watch = true})       // the scan starts on fff's threads
 filesearch.search(idx, "shcema", {limit = 50}, on_page, user) // on a chore; on_page on the interface's thread
 filesearch.note_opened(idx, path)                            // frecency

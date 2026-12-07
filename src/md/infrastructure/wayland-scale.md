@@ -53,7 +53,7 @@ is during \`wl_open\`'s roundtrip, before any frame: there the guess is replaced
 
 ## The test that breaks it
 
-\`src/platform/scale_wl_linux_test.odin\`: a fake compositor with one output of 3000×1800 pixels, 1600×960 logical (integer
+\`src/platform/scale_wl_linux_test.fm\`: a fake compositor with one output of 3000×1800 pixels, 1600×960 logical (integer
 scale 2), that sends 225 only after the first attach: the first buffer is 800×600 × 1.875, and stays. With two outputs
 (1440p at 1 first, 4K at 1.875 second): an enter, a preferred buffer scale, the pointer on a window of the second output
 (two other windows on the first), the last preferred scale, the most windows: each gives 1.875. Before this rule: 1600×1200

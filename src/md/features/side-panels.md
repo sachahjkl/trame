@@ -2,7 +2,7 @@
 
 A side panel stands beside a content and folds to a rail: a narrow column of icons or marks. The views' side zones
 (`views.md`, Minimise), the settings' sidebar (`prefs_page`) and any split of a program (papier's list beside its
-preview, Wren's devtools) use one mechanism, in `src/ui/side_panel.odin`:
+preview, Wren's devtools) use one mechanism, in `src/ui/side_panel.fm`:
 
 - `Side_Fold`: the state machine below, two bits. A program keeps it and saves it (`side_fold_format`, `side_fold_parse`).
 - `side_fold_follow`: it reads the room once per build and applies the rule.
@@ -36,7 +36,7 @@ A side panel folds when, open at its width, it leaves the content less than the 
 A space can have a side at the left and a side at the right: opencode native's sessions' sidebar at the left, its /btw
 panel of 32 em (448 px at its 14 px font) at the right, both views docked in the frame's zones. Each side once read the
 rule alone, on the whole space: under about 52 em, each side passed, the sum did not, and the right zone ran past
-the window's edge. The rule now reads both sides together (`view_sides_fit`, views_panels.odin), in one order:
+the window's edge. The rule now reads both sides together (`view_sides_fit`, views_panels.fm), in one order:
 
 1. **The right side gives way first, then the left.** The left is a program's navigation (sessions, places, pages),
    the right a tool or an aside beside the content.

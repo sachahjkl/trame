@@ -61,7 +61,7 @@ compiler runs in the build: no naga, no DXC, no FXC.
   `app.bento` included.
 - **No WGSL is left.** Direct3D 11, the last user of naga's HLSL and FXC's DXBC, is gone: both backends load Shokado's
   blobs, Vulkan the `.spv`, Direct3D 12 the `.dxil`.
-- **The canvas** (`canvas.bento`) is drawn by Direct3D 12 (`d12_canvas.odin`).
+- **The canvas** (`canvas.bento`) is drawn by Direct3D 12 (`d12_canvas.fm`).
 
 ## Parity with the WGSL build
 

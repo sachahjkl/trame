@@ -72,9 +72,9 @@ a migration of their stored orders.
 node --test "test/*.test.ts"        # no network
 ```
 
-They run with a sample product (`test/fixtures/sample-product.json`), whose constants are those of the Odin package's
-tests (`src/licence/licence_test.fm`): `cross.test.ts` checks that the Worker signs the very texts the Odin package
-signs, and, when Odin is there, runs the sample product's tool (`test/sample_tool`) on what the Worker made
+They run with a sample product (`test/fixtures/sample-product.json`), whose constants are those of the Formula package's
+tests (`src/licence/licence_test.fm`): `cross.test.ts` checks that the Worker signs the very texts the Formula package
+signs, and, when Formula is there, runs the sample product's tool (`test/sample_tool`) on what the Worker made
 (`SAMPLE_TOOL=<built tool>` names one already built).
 
 - `src/`: `handler.ts` (routes), `order.ts` (the `LicenseOrder` Durable Object: idempotence, the retry queue, the purge),

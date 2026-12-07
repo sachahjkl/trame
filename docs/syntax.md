@@ -5,7 +5,7 @@ classes, and the program colours each class: the site's code blocks (`site.write
 a file manager's preview of a text (runs of rich text). Pure Formula, any target.
 
 ```formula
-l, ok := syntax.language_of_file("main.fm")    // by its name or extension; or syntax.language("odin", project)
+l, ok := syntax.language_of_file("main.fm")    // by its name or extension; or syntax.language("formula", project)
 l, ok = syntax.guess(clipboard_text)             // a text with no name: by what it holds
 spans: [dynamic]syntax.Span
 syntax.spans(text, l, &spans)                    // {start, end, class}: in order, none overlapping, the plain left out
@@ -15,7 +15,7 @@ syntax.spans(text, l, &spans)                    // {start, end, class}: in orde
 |---|---|
 | `Keyword` | the language's `keywords`, a `[section]`, a tag's name, an `@rule` |
 | `Str` | a string or a character (`"`, `` ` ``, `'` when `char_quote`), cut at its line unless raw; a key's plain value |
-| `Comment` | `line_comment` to the end of its line, `block_open` to `block_close` (nested blocks with `block_nests`: Odin, formula) |
+| `Comment` | `line_comment` to the end of its line, `block_open` to `block_close` (nested blocks with `block_nests`: Odin, Formula) |
 | `Func` | a name followed by `(`, a directive (`sigil`), C's `#` lines (`preprocessor`); a name given a value: a key, an attribute, a property |
 | `Type` | the language's `types`, a number, a `$variable` (`variable`), a name that looks like a type (`Capital` then a small letter) |
 

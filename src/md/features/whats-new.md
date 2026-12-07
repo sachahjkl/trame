@@ -1,6 +1,6 @@
 # What's new: wide and stacked
 
-The What's new page (`prefs_page/changelog.odin`) shows a program's changelog as a timeline. It has two layouts. The
+The What's new page (`prefs_page/changelog.fm`) shows a program's changelog as a timeline. It has two layouts. The
 page chooses one from its own width at the last layout. Both build the same boxes in the same lazy column; only the
 card's inside and the rail differ.
 

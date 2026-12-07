@@ -41,7 +41,7 @@ the CSS Values `turn` unit.
 - **Radians in the toolkit, degrees at its edge** (most game engines): two units in one code base, the same `f32` for
   both, and a conversion at every call that crosses the edge. Godot's mixed API is the example people cite.
 - **Half turns** (CUDA's `sincospi`): one constant less in the library, a circle that is 2 for every reader.
-- **A distinct type** (`Turns :: distinct f32`): Odin would refuse a plain number where a turn is asked, so every
+- **A distinct type** (`Turns :: distinct f32`): Formula would refuse a plain number where a turn is asked, so every
   literal angle (`0.25`) would need a cast at every call. The name and the comment say the unit; the test holds it.
 - **Vectors instead of angles** (a rotation as cos and sin kept together): right inside geometry, and the toolkit does
   it there (an affine matrix holds no angle). But a person, a theme or a file gives an angle, and that angle is turns.

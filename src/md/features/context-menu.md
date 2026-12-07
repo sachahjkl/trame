@@ -34,20 +34,20 @@ A `desktop.Context_Menu` owns one lazy-started background worker thread (STA on 
 
 ## Per-system backends
 
-- **Windows (`context_menu_windows.odin`)**: `SHParseDisplayName` + `SHBindToParent` + `IShellFolder::GetUIObjectOf`
+- **Windows (`context_menu_windows.fm`)**: `SHParseDisplayName` + `SHBindToParent` + `IShellFolder::GetUIObjectOf`
   for selected items (or `SHBindToObject` + `CreateViewObject` for folder background), `CreatePopupMenu`,
   `QueryContextMenu`, `IContextMenu2/3::HandleMenuMsg(WM_INITMENUPOPUP)` before walking submenus (bounded by
   `CONTEXT_MENU_MAX_DEPTH`), `GetCommandString(GCS_VERBW)` for canonical verb filtering, `MIIM_BITMAP` icon extraction
   via `GetDIBits` (converted from top-down BGRA/PARGB to straight RGBA `File_Icon`, skipping `HBMMENU_*` sentinels),
   and `InvokeCommand` on click.
-- **Linux (`context_menu_linux.odin`)**: reads declarative file-manager action files on the worker using `xdg_roots()`
+- **Linux (`context_menu_linux.fm`)**: reads declarative file-manager action files on the worker using `xdg_roots()`
   and `mime_cache`:
   - KIO service menus (`<data>/kio/servicemenus/*.desktop` and `<data>/kservices5/ServiceMenus/*.desktop`),
   - Nemo actions (`<data>/nemo/actions/*.nemo_action`),
   - Thunar custom actions (`<config>/Thunar/uca.xml`).
   Matching actions expand their command lines, resolve declared `Icon` / `Icon-Name` / `<icon>` entries at 16 px via
   `theme_icon` (cached per query), and launch via `platform.launch_detached` on invoke.
-- **Other systems (`context_menu_other.odin`)**: returns an empty slice immediately.
+- **Other systems (`context_menu_other.fm`)**: returns an empty slice immediately.
 
 ## Toolkit widget (`ui.Shell_Menu`) and `ui.file_dialog`
 

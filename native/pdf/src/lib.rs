@@ -1,5 +1,5 @@
-//! The toolkit's PDF engine (src/pdf, src/md/features/pdf.md): open a file as a source, render a page, write a new
-//! file from a list of pages. hayro reads and renders, pdf-writer writes. The C API below is all `gt_pdf_*`; every
+//! The toolkit's PDF engine (src/md/features/pdf.md): open a file as a source, render a page, write a new
+//! file from a list of pages. hayro reads and renders, pdf-writer writes. The C API below is all `trame_pdf_*`; every
 //! entry point catches panics, so a page that fails is a page not drawn, never a dead program.
 
 mod afm;
@@ -35,7 +35,7 @@ fn source(id: u32) -> Option<Arc<Pdf>> {
     sources().lock().ok()?.open.get(&id).cloned()
 }
 
-/// What `gt_pdf_open` says: 0 opened, 1 not a PDF or damaged, 2 a password is needed or wrong, 3 an encryption hayro
+/// What `trame_pdf_open` says: 0 opened, 1 not a PDF or damaged, 2 a password is needed or wrong, 3 an encryption hayro
 /// does not know, 4 the engine failed.
 pub const OPENED: i32 = 0;
 pub const FORMAT: i32 = 1;
@@ -43,9 +43,9 @@ pub const PASSWORD: i32 = 2;
 pub const SECURITY: i32 = 3;
 pub const FAILED: i32 = 4;
 
-/// A stamp as the C API gives it (src/pdf/pdf.odin's Stamp).
+/// A stamp as the C API gives it.
 #[repr(C)]
-pub struct GtPdfStamp {
+pub struct TramePdfStamp {
     pub x: f32,
     pub y: f32,
     pub size: f32,
@@ -58,7 +58,7 @@ pub struct GtPdfStamp {
     pub background: u32,
     pub text: *const u8,
     pub text_len: usize,
-    /// A font `gt_pdf_font_add` gave (0: the standard `font`).
+    /// A font `trame_pdf_font_add` gave (0: the standard `font`).
     pub face: u32,
     /// Degrees the text rises to the right.
     pub tilt: f32,
@@ -73,21 +73,21 @@ pub struct GtPdfStamp {
 
 /// A page as the C API gives it: a page of source `source` (0: a blank page of `width` by `height` points).
 #[repr(C)]
-pub struct GtPdfPage {
+pub struct TramePdfPage {
     pub source: u32,
     pub index: u32,
     pub turns: u32,
     pub width: f32,
     pub height: f32,
-    pub stamps: *const GtPdfStamp,
+    pub stamps: *const TramePdfStamp,
     pub stamp_count: usize,
-    pub shapes: *const GtPdfShape,
+    pub shapes: *const TramePdfShape,
     pub shape_count: usize,
 }
 
-/// A shape as the C API gives it (src/pdf/pdf.odin's Shape).
+/// A shape as the C API gives it.
 #[repr(C)]
-pub struct GtPdfShape {
+pub struct TramePdfShape {
     /// 0 rectangle, 1 ellipse, 2 line, 3 arrow, 4 free line, 5 filled outlines (NaN x: the next one).
     pub kind: u32,
     /// 0xRRGGBBAA; alpha 0: none.
@@ -109,7 +109,7 @@ struct Page_ {
     shapes: Vec<Shape>,
 }
 
-unsafe fn shape_of(s: &GtPdfShape) -> Option<Shape> {
+unsafe fn shape_of(s: &TramePdfShape) -> Option<Shape> {
     let rgba = |v: u32| [(v >> 24) as u8, (v >> 16) as u8, (v >> 8) as u8, v as u8];
     let kind = Kind::from_code(s.kind)?;
     let flat = if s.points.is_null() || s.point_count == 0 { &[][..] } else { std::slice::from_raw_parts(s.points, s.point_count * 2) };
@@ -128,7 +128,7 @@ unsafe fn bytes<'a>(p: *const u8, n: usize) -> &'a [u8] {
     }
 }
 
-unsafe fn stamp_of(s: &GtPdfStamp) -> Stamp {
+unsafe fn stamp_of(s: &TramePdfStamp) -> Stamp {
     let rgb = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
     Stamp {
         x: s.x,
@@ -160,7 +160,7 @@ fn face(id: u32) -> Option<Arc<Face>> {
 
 /// Reads a TrueType or OpenType font in `data` (copied) for stamps to use; its id in `out`. False: not a font.
 #[no_mangle]
-pub unsafe extern "C" fn gt_pdf_font_add(data: *const u8, len: usize, out: *mut u32) -> bool {
+pub unsafe extern "C" fn trame_pdf_font_add(data: *const u8, len: usize, out: *mut u32) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(f) = Face::new(bytes(data, len).to_vec()) else { return false };
         let Ok(mut all) = faces().lock() else { return false };
@@ -175,7 +175,7 @@ pub unsafe extern "C" fn gt_pdf_font_add(data: *const u8, len: usize, out: *mut 
 }
 
 // The C pages with their sources held for as long as the work lasts.
-unsafe fn pages_of(pages: *const GtPdfPage, count: usize) -> Option<(Vec<Arc<Pdf>>, Vec<Page_>)> {
+unsafe fn pages_of(pages: *const TramePdfPage, count: usize) -> Option<(Vec<Arc<Pdf>>, Vec<Page_>)> {
     if pages.is_null() && count > 0 {
         return None;
     }
@@ -220,7 +220,7 @@ fn specs<'a>(held: &'a [Arc<Pdf>], pages: Vec<Page_>) -> Vec<PageSpec<'a>> {
 
 /// Opens the PDF in `data` (copied) with `password` (UTF-8, may be empty); its id in `out`.
 #[no_mangle]
-pub unsafe extern "C" fn gt_pdf_open(data: *const u8, len: usize, password: *const u8, password_len: usize, out: *mut u32) -> i32 {
+pub unsafe extern "C" fn trame_pdf_open(data: *const u8, len: usize, password: *const u8, password_len: usize, out: *mut u32) -> i32 {
     catch_unwind(AssertUnwindSafe(|| {
         let data = bytes(data, len).to_vec();
         let password = String::from_utf8_lossy(bytes(password, password_len)).into_owned();
@@ -248,7 +248,7 @@ pub unsafe extern "C" fn gt_pdf_open(data: *const u8, len: usize, password: *con
 
 /// Closes a source; a render or a write that holds it finishes first (it holds its own reference).
 #[no_mangle]
-pub extern "C" fn gt_pdf_close(id: u32) {
+pub extern "C" fn trame_pdf_close(id: u32) {
     let _ = catch_unwind(|| {
         if let Ok(mut s) = sources().lock() {
             s.open.remove(&id);
@@ -258,13 +258,13 @@ pub extern "C" fn gt_pdf_close(id: u32) {
 
 /// The pages of a source; -1 when it is not open.
 #[no_mangle]
-pub extern "C" fn gt_pdf_page_count(id: u32) -> i32 {
+pub extern "C" fn trame_pdf_page_count(id: u32) -> i32 {
     catch_unwind(|| source(id).map(|p| p.pages().len() as i32).unwrap_or(-1)).unwrap_or(-1)
 }
 
 /// A page's size in points as its source shows it (its own rotation applied, before turns).
 #[no_mangle]
-pub unsafe extern "C" fn gt_pdf_page_size(id: u32, index: u32, width: *mut f32, height: *mut f32) -> bool {
+pub unsafe extern "C" fn trame_pdf_page_size(id: u32, index: u32, width: *mut f32, height: *mut f32) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         let Some(pdf) = source(id) else { return false };
         let Some(page) = pdf.pages().get(index as usize) else { return false };
@@ -282,7 +282,7 @@ pub unsafe extern "C" fn gt_pdf_page_size(id: u32, index: u32, width: *mut f32, 
 
 /// Renders `page` into `out` (`width` * `height` * 4 bytes, RGBA), its annotations drawn when `layer`.
 #[no_mangle]
-pub unsafe extern "C" fn gt_pdf_render(page: *const GtPdfPage, width: u32, height: u32, layer: bool, out: *mut u8) -> bool {
+pub unsafe extern "C" fn trame_pdf_render(page: *const TramePdfPage, width: u32, height: u32, layer: bool, out: *mut u8) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         if page.is_null() || out.is_null() {
             return false;
@@ -296,9 +296,9 @@ pub unsafe extern "C" fn gt_pdf_render(page: *const GtPdfPage, width: u32, heigh
 }
 
 /// Writes the pages as a new PDF; with `base` (a source's id; 0: none) its catalog is kept. The bytes in `out` and
-/// their count returned (0: failed); free them with `gt_pdf_free`.
+/// their count returned (0: failed); free them with `trame_pdf_free`.
 #[no_mangle]
-pub unsafe extern "C" fn gt_pdf_write(pages: *const GtPdfPage, count: usize, base: u32, out: *mut *mut u8) -> usize {
+pub unsafe extern "C" fn trame_pdf_write(pages: *const TramePdfPage, count: usize, base: u32, out: *mut *mut u8) -> usize {
     catch_unwind(AssertUnwindSafe(|| {
         if out.is_null() || count == 0 {
             return 0;
@@ -322,9 +322,9 @@ pub unsafe extern "C" fn gt_pdf_write(pages: *const GtPdfPage, count: usize, bas
     .unwrap_or(0)
 }
 
-/// Frees what `gt_pdf_write` gave.
+/// Frees what `trame_pdf_write` gave.
 #[no_mangle]
-pub unsafe extern "C" fn gt_pdf_free(ptr: *mut u8, len: usize) {
+pub unsafe extern "C" fn trame_pdf_free(ptr: *mut u8, len: usize) {
     if ptr.is_null() {
         return;
     }
@@ -335,7 +335,7 @@ pub unsafe extern "C" fn gt_pdf_free(ptr: *mut u8, len: usize) {
 
 /// A stamp's box before its turns, in points.
 #[no_mangle]
-pub unsafe extern "C" fn gt_pdf_stamp_measure(stamp: *const GtPdfStamp, width: *mut f32, height: *mut f32) {
+pub unsafe extern "C" fn trame_pdf_stamp_measure(stamp: *const TramePdfStamp, width: *mut f32, height: *mut f32) {
     let _ = catch_unwind(AssertUnwindSafe(|| {
         if stamp.is_null() {
             return;
