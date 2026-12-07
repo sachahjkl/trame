@@ -25,8 +25,8 @@ syntax.spans(text, l, &spans)                    // {start, end, class}: in orde
 |---|---|
 | Code | Odin, Formula (`.fm`), Zig, C (and C++'s files), C#, Java, Kotlin, Swift, Dart, JavaScript and TypeScript, PHP, PowerShell, SQL, Rust, Nix, the shell, Ruby, Lua, Python, Go, Lex (`.lex`) |
 | Data and configuration | JSON, TOML, INI (`.ini`, `.cfg`, `.conf`, `.desktop`, systemd units), YAML, Dockerfile, Makefile |
-| Markup | HTML, XML (`.xml`, `.svg`, `.xaml`, `.csproj`, `.plist`...), CSS |
-| Known, not coloured | Markdown, Diff (`highlight = false`: a label only) |
+| Markup | HTML, XML (`.xml`, `.svg`, `.xaml`, `.csproj`, `.plist`...), CSS, Markdown (`.md`, `.markdown`) |
+| Known, not coloured | Diff (`highlight = false`: a label only) |
 
 A `Language` says its `names` (a code block's info string), its `extensions`, its whole `file_names` (`Dockerfile`,
 `Makefile`, `Gemfile`), its `label`, and its rules; a program gives its own to `language(name, project)` first.
@@ -57,6 +57,12 @@ not read):
   test works on one line of an editor). In a selector, an element is a `Keyword`, `.class` and `#id` a `Type`, `:hover` a
   `Func`; a property is a `Func`; in a value, a number with its unit and a `#colour` are a `Type`, `url()` a `Func`; an
   `@rule` and `!important` are a `Keyword`; `/* */` a `Comment`.
+- `.Markdown` (Markdown): ATX headings, list markers (`-`, `*`, `+`, `1.`), and strong emphasis (`**...**`, `__...__`)
+  are `Keyword`; fenced code info strings, task checkboxes (`[ ]`, `[x]`), and link targets `(url)` are `Type`; inline
+  code spans and untagged code blocks are `Str`; link/image labels (`[text]`, `![alt]`) and autolinks (`<https://...>`)
+  are `Func`; fence delimiters, thematic breaks, blockquotes (`>`), italic emphasis (`*...*`, `_..._`), and
+  strikethrough (`~~...~~`) are `Comment`. Fenced code blocks naming another highlighted language delegate their body to
+  that language's lexer.
 
 ## A text with no name
 
@@ -76,8 +82,8 @@ not read):
    start, a link `](http`, `**emphasis**`, a table's `| --- |`, a `> ` quote), or one of the last three with
    `` `inline code` ``. One sign is not enough: a note has a list, a script has `# ` comments.
 
-Diff and Markdown come back with `ok = true` and `highlight = false`: a program shows its label, or renders the
-Markdown, or colours the diff its own way; `spans` gives no runs for them.
+Diff comes back with `ok = true` and `highlight = false`: a program shows its label or colours the diff its own way;
+`spans` gives no runs for it. Markdown comes back with `highlight = true` and `markup = .Markdown`.
 
 Else each language with colours scores its `signs` found in the text (`GUESS_SIGN` each: pieces only its code is
 likely to hold, such as `":= proc"` or `"#include"`) and its keywords found as words (one each, those of three letters

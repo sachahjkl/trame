@@ -2,9 +2,6 @@
 
 ## Now
 
-- **Wren on the toolkit's licence card.** Wren shows `ui.licence_card` and the shop's thank-you page, as every other
-  program does since this toolkit version, and drops its `about_card*.odin` and its card shaders: one card. Intent:
-  [src/md/features/licence-card.md](src/md/features/licence-card.md).
 - **Tower and Wren drop their copies.** Each program is a thin layer over the toolkit: what it does again
   that the toolkit has goes. Tower: its colour helpers, PNG read, JSON helpers, key/value rows, pill,
   spinner, time words, segmented control, model picker (the palette's `#` source). Wren: its re-exporting `config` and
@@ -22,11 +19,6 @@
   `sachahjkl/gui_toolkit` to `sachahjkl/trame` (with a classic English tombstone notice at the old name), update
   `froment.software` and `sacha.house` descriptions to reference Trame, and realign all 12 downstream programs onto
   `trame:` and `https://trame.froment.software/`.
-- **Consistent Windows install folder across every Froment Software program.** Audit every program so each configures
-  `desktop.identity_of("Froment Software", ...)` (setting `vendor_key = "FromentSoftware"`) and installs cleanly under
-  `%LOCALAPPDATA%\Programs\FromentSoftware\<name>` rather than directly under `%LOCALAPPDATA%\Programs\`.
-- **Markdown syntax highlighting in `trame:syntax`.** Add a dedicated `Markup.Markdown` lexer for headings, fences,
-  inline code, links, emphasis, lists, and blockquotes so Plume and every editor highlight Markdown source natively.
 - **A group of any grids.** `terminal.Group` routes a window's events to the toolkit's local terminals only; a
   program with grids of its own (Tower's remote shells and command outputs) keeps its own routing. A group of
   `term.View`s, the local terminal one case of it, with Tower's rules: no pointer under a floating window or a veil, the
@@ -89,17 +81,9 @@
 - **X11's vblank timing seen on a real screen.** The Present extension's answers are read, but the virtual desktop's
   software renderer draws with PutImage and never answers: run the desktop test on an X11 session with a GPU to see
   frames start just in time there too. Intent: [src/md/infrastructure/vblank.md](src/md/infrastructure/vblank.md).
-- **Wren's profile in its vendor's folder.** As papier, classeur, inspecteur, cliche, atelier and Tower
-  do, Wren keeps its profile in `<config>/FromentSoftware/Wren` (today `<config>/Wren`), its old folder moved once
-  (`user_dirs_move`). Intent: [src/md/features/folders.md](src/md/features/folders.md).
 - **Every program on the spacing scale.** Atelier (its own scale in `view.odin`), Tower and Wren stop
   keeping values or scales of their own, as papier, classeur, inspecteur and cliche already do. Intent:
   [src/md/features/spacing.md](src/md/features/spacing.md).
-- **Wren answers --quit.** As papier, classeur, inspecteur, cliche and Tower do, it gives
-  `Setup_Options.quit` and takes `instance.MESSAGE_QUIT` in its handler: atelier then closes it cleanly before it
-  installs it, in place of ending its process. Intent: [src/md/features/quit.md](src/md/features/quit.md).
-- **What's new in Wren.** As the other programs do, it gives its changelog to the settings (`Page_Options.changelog`)
-  and calls `changelog_after_update` at start: after an update, a message that stays opens the page of what changed.
 - **The last settings that Wren copies.** Wren drops its `browser.frame.*` for the toolkit's `rendering.frame_rate`
   (`Standard_Targets.pacer`, since 0.269), and its own text backend, emoji and renderer settings. (The
   desktop's and the motion's are the standard `Session` and `Appearance` sets; the window's place and the rows' look are

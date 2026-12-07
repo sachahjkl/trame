@@ -6,7 +6,7 @@
 //	spans: [dynamic]syntax.Span
 //	syntax.spans(text, l, &spans)                       // byte ranges and their classes, in order, none overlapping
 //	l, ok = syntax.guess(clipboard_text)                // by what the text holds (a #! line, signs, keywords): no name
-//	                                                    // (Markdown and diffs too: l.highlight = false, the label only)
+//	                                                    // (diffs too: l.highlight = false, the label only)
 #module syntax
 
 #import "std:strings"
@@ -40,8 +40,8 @@ Language :: struct {
 	signs:        []string,
 }
 
-// A text that is not words and statements: tags (HTML, XML) or a style sheet's rules (CSS).
-Markup :: enum u8 { None, Tags, Rules }
+// A text that is not words and statements: tags (HTML, XML), a style sheet's rules (CSS), or Markdown.
+Markup :: enum u8 { None, Tags, Rules, Markdown }
 
 // What a run of characters is.
 Class :: enum u8 { Plain, Keyword, Str, Comment, Func, Type }
@@ -214,8 +214,8 @@ LANGUAGES := [33]Language{
 		names = {"lex"}, extensions = {"lex"}, label = "Lex", highlight = true, signs = {"|> ", " with {", "let\n", " MiB", " KiB"}, line_comment = "//",
 		keywords = {"let", "in", "with", "if", "then", "else", "match", "for", "true", "false"},
 	},
-	// Known by guess (markdown_like, diff_like), not coloured: a program shows them its own way.
-	{names = {"markdown", "md"}, extensions = {"md", "markdown"}, label = "Markdown"},
+	// Markdown has its own markup lexer; diffs stay label-only (programs colour diffs their own way).
+	{names = {"markdown", "md"}, extensions = {"md", "markdown"}, label = "Markdown", highlight = true, markup = .Markdown},
 	{names = {"diff", "patch"}, extensions = {"diff", "patch"}, label = "Diff"},
 	{names = {"text"}, label = ""},
 }
@@ -250,7 +250,7 @@ language_of_file :: proc(file_name: string) -> (l: Language, ok: bool) {
 
 // The language of a text that comes with no name (a copy, a paste). First the forms that are sure: a diff (Diff, even of
 // code), a #! line, "<?php", JSON, a text in tags (HTML or XML), [sections] of keys (TOML or INI), "key: value" lines
-// (YAML), Markdown's signs (Markdown). Diff and Markdown come with highlight = false: the label, no colours. Else the
+// (YAML), Markdown's signs (Markdown). Diff comes with highlight = false: the label, no colours. Else the
 // language whose signs and keywords it holds the most of, the project's languages first. ok = false: prose, or nothing
 // sure enough. Reads the first GUESS_READ bytes.
 guess :: proc(text: string, project: []Language = nil) -> (l: Language, ok: bool) {
@@ -580,8 +580,9 @@ yaml_key :: proc(t: string) -> bool {
 spans :: proc(src: string, l: Language, out: ^collections.Array(Span)) {
 	if !l.highlight { return }
 	switch l.markup {
-	case .Tags:  tag_spans(src, out); return
-	case .Rules: rule_spans(src, out); return
+	case .Tags:     tag_spans(src, out); return
+	case .Rules:    rule_spans(src, out); return
+	case .Markdown: markdown_spans(src, out); return
 	case .None:
 	}
 	i := 0
@@ -961,6 +962,333 @@ css_name_end :: proc(s: string, i: int) -> int {
 	j := i
 	for j < len(s) && (is_ident(s[j]) || s[j] == '-') { j += 1 }
 	return j
+}
+
+// The runs of Markdown source: ATX headings, list markers and strong emphasis are keywords; fenced code info strings,
+// task checkboxes and link targets are types; inline code and untagged code blocks are strings; link/image labels and
+// autolinks are calls; fences, thematic breaks, blockquotes, italic emphasis and strikethrough are comments. A fenced
+// block naming another highlighted language delegates its body to that language's lexer.
+@(private = "file")
+markdown_spans :: proc(src: string, out: ^collections.Array(Span)) {
+	n := len(src)
+	i := 0
+	for i < n {
+		nl := strings.index_byte(src[i:], '\n')
+		line_end := nl < 0 ? n : i + nl
+		content_end := line_end
+		if content_end > i && src[content_end - 1] == '\r' { content_end -= 1 }
+		next_i := line_end < n ? line_end + 1 : n
+
+		// Up to 3 leading spaces open block constructs (headings, fences, rules, blockquotes).
+		p := i
+		spaces := 0
+		for p < content_end && src[p] == ' ' && spaces < 3 { p += 1; spaces += 1 }
+
+		// Fenced code block (``` or ~~~, length >= 3).
+		if p < content_end && (src[p] == '`' || src[p] == '~') {
+			fence_ch := src[p]
+			flen := 0
+			for p + flen < content_end && src[p + flen] == fence_ch { flen += 1 }
+			info_start := p + flen
+			for info_start < content_end && (src[info_start] == ' ' || src[info_start] == '\t') { info_start += 1 }
+			info_end := content_end
+			for info_end > info_start && (src[info_end - 1] == ' ' || src[info_end - 1] == '\t') { info_end -= 1 }
+			valid_fence := flen >= 3 && (fence_ch != '`' || strings.index_byte(src[info_start:info_end], '`') < 0)
+			if valid_fence {
+				span(out, .Comment, p, p + flen)
+				info_word := ""
+				if info_end > info_start {
+					span(out, .Type, info_start, info_end)
+					w := info_start
+					for w < info_end && !is_space(src[w]) { w += 1 }
+					info_word = ascii.lower(src[info_start:w])
+				}
+				inner_lang: Language
+				has_inner := false
+				if info_word != "" {
+					if l, ok := language(info_word); ok && l.highlight && l.markup != .Markdown {
+						inner_lang = l
+						has_inner = true
+					}
+				}
+				body_start := next_i
+				scan := next_i
+				close_start := -1
+				close_p := 0
+				close_len := 0
+				close_next := n
+				for scan < n {
+					cnl := strings.index_byte(src[scan:], '\n')
+					cend := cnl < 0 ? n : scan + cnl
+					ccontent := cend
+					if ccontent > scan && src[ccontent - 1] == '\r' { ccontent -= 1 }
+					cnext := cend < n ? cend + 1 : n
+					cp := scan
+					csp := 0
+					for cp < ccontent && src[cp] == ' ' && csp < 3 { cp += 1; csp += 1 }
+					if cp < ccontent && src[cp] == fence_ch {
+						clen := 0
+						for cp + clen < ccontent && src[cp + clen] == fence_ch { clen += 1 }
+						rest := cp + clen
+						for rest < ccontent && (src[rest] == ' ' || src[rest] == '\t') { rest += 1 }
+						if clen >= flen && rest == ccontent {
+							close_start = scan
+							close_p = cp
+							close_len = clen
+							close_next = cnext
+							break
+						}
+					}
+					scan = cnext
+				}
+				body_end := close_start >= 0 ? close_start : n
+				if body_end > body_start {
+					if has_inner {
+						first := out.count
+						spans(src[body_start:body_end], inner_lang, out)
+						for &s in collections.to_slice(out)[first:] { s.start += body_start; s.end += body_start }
+					} else {
+						b := body_start
+						for b < body_end {
+							bnl := strings.index_byte(src[b:body_end], '\n')
+							bend := bnl < 0 ? body_end : b + bnl
+							bcontent := bend
+							if bcontent > b && src[bcontent - 1] == '\r' { bcontent -= 1 }
+							span(out, .Str, b, bcontent)
+							b = bend < body_end ? bend + 1 : body_end
+						}
+					}
+				}
+				if close_start >= 0 {
+					span(out, .Comment, close_p, close_p + close_len)
+					i = close_next
+				} else {
+					i = n
+				}
+				continue
+			}
+		}
+
+		// ATX heading (# .. ###### followed by space/tab or end of line).
+		if p < content_end && src[p] == '#' {
+			hashes := 0
+			for p + hashes < content_end && src[p + hashes] == '#' && hashes < 7 { hashes += 1 }
+			if hashes >= 1 && hashes <= 6 && (p + hashes == content_end || src[p + hashes] == ' ' || src[p + hashes] == '\t') {
+				span(out, .Keyword, p, content_end)
+				i = next_i
+				continue
+			}
+		}
+
+		// Thematic break (---, ***, ___).
+		if p < content_end && (src[p] == '-' || src[p] == '*' || src[p] == '_') {
+			ch := src[p]
+			count := 0
+			ok_rule := true
+			for k in p ..< content_end {
+				if src[k] == ch { count += 1 } else if src[k] != ' ' && src[k] != '\t' { ok_rule = false; break }
+			}
+			if ok_rule && count >= 3 {
+				span(out, .Comment, p, content_end)
+				i = next_i
+				continue
+			}
+		}
+
+		// Blockquote (> ...).
+		if p < content_end && src[p] == '>' {
+			bq := p
+			for bq < content_end {
+				if src[bq] == '>' { bq += 1 } else if src[bq] == ' ' && bq + 1 < content_end && src[bq + 1] == '>' { bq += 1 } else { break }
+			}
+			span(out, .Comment, p, bq)
+			body := bq
+			if body < content_end && (src[body] == ' ' || src[body] == '\t') { body += 1 }
+			markdown_inline_spans(src, body, content_end, out, .Comment)
+			i = next_i
+			continue
+		}
+
+		// Unordered (-, *, +) or ordered (1., 1)) list item, at any indent.
+		q := p
+		for q < content_end && (src[q] == ' ' || src[q] == '\t') { q += 1 }
+		if m_end, is_list := md_list_marker_end(src, q, content_end); is_list {
+			span(out, .Keyword, q, m_end)
+			rest := m_end
+			for rest < content_end && (src[rest] == ' ' || src[rest] == '\t') { rest += 1 }
+			// Optional task-list checkbox: [ ], [x], [X].
+			if rest + 3 <= content_end && src[rest] == '[' && src[rest + 2] == ']' && (src[rest + 1] == ' ' || src[rest + 1] == 'x' || src[rest + 1] == 'X') && (rest + 3 == content_end || src[rest + 3] == ' ' || src[rest + 3] == '\t') {
+				span(out, .Type, rest, rest + 3)
+				rest += 3
+			}
+			markdown_inline_spans(src, rest, content_end, out, .Plain)
+			i = next_i
+			continue
+		}
+
+		markdown_inline_spans(src, i, content_end, out, .Plain)
+		i = next_i
+	}
+}
+
+@(private = "file")
+md_list_marker_end :: proc(src: string, q, content_end: int) -> (end: int, ok: bool) {
+	if q >= content_end { return 0, false }
+	c := src[q]
+	if (c == '-' || c == '*' || c == '+') && q + 1 < content_end && (src[q + 1] == ' ' || src[q + 1] == '\t') {
+		return q + 1, true
+	}
+	if is_digit(c) {
+		k := q
+		for k < content_end && is_digit(src[k]) && k - q < 9 { k += 1 }
+		if k < content_end && (src[k] == '.' || src[k] == ')') && k + 1 < content_end && (src[k + 1] == ' ' || src[k + 1] == '\t') {
+			return k + 1, true
+		}
+	}
+	return 0, false
+}
+
+// Inline Markdown spans on one line `[from ..< to]`: inline code, links/images, autolinks, strong, strikethrough, italic.
+@(private = "file")
+markdown_inline_spans :: proc(src: string, from, to: int, out: ^collections.Array(Span), default_class: Class) {
+	i := from
+	plain_start := from
+	for i < to {
+		c := src[i]
+		// Backslash escape of ASCII punctuation.
+		if c == '\\' && i + 1 < to {
+			i += 2
+			continue
+		}
+		// Inline code span (`...` or ``...``).
+		if c == '`' {
+			ticks := 0
+			for i + ticks < to && src[i + ticks] == '`' { ticks += 1 }
+			k := i + ticks
+			found := -1
+			for k < to {
+				if src[k] == '`' {
+					run := 0
+					for k + run < to && src[k + run] == '`' { run += 1 }
+					if run == ticks { found = k + run; break }
+					k += run
+					continue
+				}
+				k += 1
+			}
+			if found > 0 {
+				span(out, default_class, plain_start, i)
+				span(out, .Str, i, found)
+				i = found
+				plain_start = i
+				continue
+			}
+			i += ticks
+			continue
+		}
+		// Image ![alt](url) or link [text](url).
+		if c == '[' || (c == '!' && i + 1 < to && src[i + 1] == '[') {
+			lb := c == '!' ? i + 1 : i
+			if rb, rp, ok := md_scan_link(src, lb, to); ok {
+				span(out, default_class, plain_start, i)
+				span(out, .Func, i, rb + 1)
+				span(out, .Type, rb + 1, rp + 1)
+				i = rp + 1
+				plain_start = i
+				continue
+			}
+		}
+		// Autolink <https://...> or <http://...>.
+		if c == '<' && (strings.has_prefix(src[i + 1:to], "https://") || strings.has_prefix(src[i + 1:to], "http://")) {
+			gt := i + 1
+			for gt < to && src[gt] != '>' && !is_space(src[gt]) { gt += 1 }
+			if gt < to && src[gt] == '>' {
+				span(out, default_class, plain_start, i)
+				span(out, .Func, i, gt + 1)
+				i = gt + 1
+				plain_start = i
+				continue
+			}
+		}
+		// Strong (**...**, __...__), strikethrough (~~...~~), italic (*...*, _..._).
+		if c == '*' || c == '_' || c == '~' {
+			dlen := 1
+			if i + 1 < to && src[i + 1] == c { dlen = 2 }
+			if c == '~' && dlen != 2 { i += 1; continue }
+			word_bound := c == '_'
+			if !word_bound || i == from || !is_ident(src[i - 1]) {
+				if close_end, ok := md_scan_delim(src, i, to, c, dlen, word_bound); ok {
+					cls := Class.Keyword if (dlen == 2 && c != '~') else Class.Comment
+					span(out, default_class, plain_start, i)
+					span(out, cls, i, close_end)
+					i = close_end
+					plain_start = i
+					continue
+				}
+			}
+		}
+		i += 1
+	}
+	span(out, default_class, plain_start, to)
+}
+
+@(private = "file")
+md_scan_link :: proc(src: string, lb, to: int) -> (rb, rp: int, ok: bool) {
+	k := lb + 1
+	for k < to {
+		if src[k] == '\\' && k + 1 < to { k += 2; continue }
+		if src[k] == '[' { return 0, 0, false }
+		if src[k] == ']' { break }
+		k += 1
+	}
+	if k >= to || src[k] != ']' || k + 1 >= to || src[k + 1] != '(' { return 0, 0, false }
+	rb = k
+	p := rb + 2
+	depth := 1
+	for p < to && depth > 0 {
+		if src[p] == '\\' && p + 1 < to { p += 2; continue }
+		if src[p] == '(' { depth += 1 } else if src[p] == ')' { depth -= 1; if depth == 0 { return rb, p, true } }
+		p += 1
+	}
+	return 0, 0, false
+}
+
+@(private = "file")
+md_scan_delim :: proc(src: string, start, to: int, ch: byte, dlen: int, word_bound: bool) -> (close_end: int, ok: bool) {
+	inner := start + dlen
+	if inner >= to || src[inner] == ' ' || src[inner] == '\t' || src[inner] == ch { return 0, false }
+	k := inner
+	for k + dlen <= to {
+		if src[k] == '\\' && k + 1 < to { k += 2; continue }
+		if src[k] == '`' {
+			// Skip inline code inside emphasis so `*a `b*c` d*` does not close early.
+			ticks := 0
+			for k + ticks < to && src[k + ticks] == '`' { ticks += 1 }
+			m := k + ticks
+			for m < to {
+				if src[m] == '`' {
+					run := 0
+					for m + run < to && src[m + run] == '`' { run += 1 }
+					if run == ticks { k = m + run; break }
+					m += run
+					continue
+				}
+				m += 1
+			}
+			if m >= to { k += ticks }
+			continue
+		}
+		if src[k] == ch && (dlen == 1 || src[k + 1] == ch) {
+			if src[k - 1] != ' ' && src[k - 1] != '\t' {
+				end := k + dlen
+				if !word_bound || end == to || !is_ident(src[end]) {
+					return end, true
+				}
+			}
+		}
+		k += 1
+	}
+	return 0, false
 }
 
 // The end of a string that starts at `i` with the quote `q`. A string other than a backtick one ends at its line, so an
