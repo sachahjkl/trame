@@ -1,0 +1,3 @@
+type: Added
+
+**Zero-RTTI compile-time `#for #fields(T)` inspector in `trame:designer` and Formula `v0.9.1` toolchain**: Added `designer.inspect`, `designer.inspect_state_destroy`, `designer.struct_fields_equal`, `designer.struct_dirty_count`, `designer.struct_patch_entries`, and `designer.enum_variant_name` powered by Formula `v0.9.1`'s compile-time `#for #fields(T)`, `#variants(E)`, `@(...)` note queries, and typed `v.(f)` field access with zero `std:reflect` or fixed field caps, showcased live in the standalone Designer's new **Struct** tab (`--view=struct`). Updated the toolkit's pinned Formula toolchain to `v0.9.1` (zero-C Windows bootstrap in CI).

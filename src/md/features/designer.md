@@ -12,7 +12,7 @@ A live GUI designer built directly on Formula's compile-time `@(...)` typed note
 
 ## Architecture
 
-### Layer 1: Typed notes and compile-time schema (`notes.fm`, `schema.fm`)
+### Layer 1: Typed notes and compile-time schema (`notes.fm`, `schema.fm`, `comptime_inspector.fm`)
 
 Notes are ordinary Formula structs in `trame:designer`:
 
@@ -25,7 +25,12 @@ Notes are ordinary Formula structs in `trame:designer`:
 - `@(designer.Rect_Handle{box_id = "card", axis = .Width})`: binds a scalar width/height/radius field to direct drag handles over the named `ui.Box`.
 - `@(designer.Hidden)` / `@(designer.Read_Only)`: omits a field or shows it read-only without patching.
 
-`designer.schema_of($T)` runs at compile time via `#run` and returns a fixed-capacity value `Schema` (`MAX_FIELDS :: 64`, `MAX_ENUM_VARIANTS :: 32`). Because `Schema` contains only plain values and static strings, the program stores `CARD_SCHEMA :: #run designer.schema_of(Card_Style)` with zero runtime heap allocation and zero code-generation strings.
+`comptime_inspector.fm` provides the zero-RTTI compile-time path powered by Formula's `#for f, idx in #fields(T)`, `#for ev, vi in #variants(E)`, `f.has_note(N)`, `f.note(N)`, and typed `v.(f)` lvalue field access:
+
+- `designer.inspect(target: ^$T, state: ^Inspect_State, baseline: ^T = nil)` unrolls every visible field of `T` directly into dense Trame inspector controls at check time. `@(designer.Hidden)` fields compile out completely, enum dropdowns unroll from `#variants(f.type)`, and edits mutate `&target.(f)` directly with zero `std:reflect`, zero `rawptr` casts, zero `#run schema_of` boilerplate, and no fixed `MAX_FIELDS` or `MAX_ENUM_VARIANTS` capacity limits.
+- `designer.struct_fields_equal`, `designer.struct_dirty_count`, `designer.struct_patch_entries`, and `designer.enum_variant_name` perform zero-RTTI equality checks, dirty counts, and Formula source-literal generation directly from `T` so callers can feed `designer.patch_source` without `std:reflect`.
+
+For full background file-sync sessions (`Session`) with canvas drag handles, `designer.schema_of($T)` still extracts a plain `Schema` value inside `#run` alongside `compiler.type_source_span(T)`.
 
 ### Layer 2: Pure identity-anchored AST patcher (`patch.fm`)
 

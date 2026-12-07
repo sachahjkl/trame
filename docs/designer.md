@@ -68,6 +68,23 @@ CARD_SCHEMA :: #run designer.schema_of(Card_Style)
 
 `designer.schema_of($T)` runs at compile time via `#run` and returns a plain `designer.Schema` value. That value stores the originating source path (`compiler.type_source_span(T)`), field byte offsets, types, enum variant names, and parsed note metadata with no runtime reflection overhead.
 
+### Zero-RTTI compile-time `#for #fields(T)` inspection
+
+When you want an inspector or `.fm` patch entries directly from a struct without `Session` or `#run schema_of`, call `designer.inspect` and `designer.struct_patch_entries`:
+
+```formula
+ist: designer.Inspect_State
+defer designer.inspect_state_destroy(&ist)
+
+res := designer.inspect(&card, &ist, &baseline)
+if res.changed {
+	entries := designer.struct_patch_entries(&card, &baseline, context.temp_allocator)
+	// feed `entries` to `designer.patch_source`
+}
+```
+
+`designer.inspect`, `designer.struct_fields_equal`, `designer.struct_dirty_count`, `designer.struct_patch_entries`, and `designer.enum_variant_name` unroll at compile time via Formula's `#for f, idx in #fields(T)`, `#for ev, vi in #variants(E)`, `f.has_note(N)`, `f.note(N)`, and typed `v.(f)` field access — with zero `std:reflect`, zero `rawptr` casts, and no fixed field-count limit. Open the **Struct** tab (or launch `./build/designer --view=struct`) in the standalone designer to see it live.
+
 ## 2. Run a designer session
 
 Initialize a `designer.Session` bound to a live struct instance, poll completed worker jobs each frame, build your target UI, and render the canvas overlay, inspector, source diff preview, and branching history panel:
