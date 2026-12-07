@@ -5,6 +5,16 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.385.0] - 2026-12-07 06:46
+
+### Added
+- **`ascii.compare_natural_latin` and `store.Recent`.** Added `ascii.compare_natural_latin` for accent-folding natural display order (`"été"` before `"Étude"`, `"file 2"` before `"file 10"`) and `store.Recent` over `store.Kept` for capped, newest-first persisted recent lists.
+- **`toolbox.Checks` for uniform live test reports and `timefmt` words/bits formatting.** Added `toolbox.Checks`, `toolbox.check`, and `toolbox.checks_report` for live integration tests, `timefmt.Duration_Style.Words` (`"3 days, 4 h 12 min"`), and `timefmt.Size_Options.bits` (`"0 bit/s"`, `"12 Mbit/s"`).
+- **`term.Group` for routing events across any terminal grids.** Added `term.Group` in `trame:term` so any set of `^term.View`s (local terminals, remote shells, command outputs) shares one event router with floating-window/scrim hit-testing (`ui.pointer_on_at`), application shortcut pass-through (`pass_key`), custom overlay detection (`is_covered`), dialog-hosted press preservation (`keeps_press_when_covered`), and copy/focus/menu hooks. `terminal.Group` now delegates to `term.Group`.
+
+### Fixed
+- **Designer theme surfaces and color picker popover**: fixed missing theme color tokens that rendered magenta surfaces on the Struct tab, diff context lines, and drag preview pills, and fixed inspector color picker popovers so clicking outside, pressing Escape, or clicking the swatch closes them cleanly while selecting or dragging inside updates the bound color.
+
 ## [0.384.0] - 2026-12-07 04:59
 
 ### Added
@@ -5705,6 +5715,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.385.0]: https://github.com/sachahjkl/trame/releases/tag/v0.385.0
 [0.384.0]: https://github.com/sachahjkl/trame/releases/tag/v0.384.0
 [0.383.1]: https://github.com/sachahjkl/trame/releases/tag/v0.383.1
 [0.383.0]: https://github.com/sachahjkl/trame/releases/tag/v0.383.0
