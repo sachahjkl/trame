@@ -29,6 +29,8 @@
 //	temp_dir       the directory for temporary files
 //	path_join      a name in a folder, by this system's separator or a given one (text only: no system call)
 //	safe_file_name a name with the characters a system refuses in a file name replaced (text only)
+//	create_unique  creates a new file with the next free numbered name in one step (O_EXCL / CREATE_NEW)
+//	write_unique   writes `data` to a new file with the next free numbered name (never overwrites)
 //	Writer         a file written in parts beside its target, renamed over it at the end or removed (writer.odin)
 #module fsx
 
@@ -225,6 +227,62 @@ safe_file_name :: proc(name, fallback: string, allocator: Allocator = context.te
 		if ascii.equal_fold(stem, r) { return (strings.concatenate([]string{"_", out}, allocator) or_else "") }
 	}
 	return (strings.clone(out, allocator) or_else "")
+}
+
+// Numbered candidate names tried by create_unique before giving up.
+CREATE_UNIQUE_TRIES :: 10_000
+
+@(private = "file")
+split_stem_ext :: proc(name: string) -> (stem, ext: string) {
+	// Keep leading-dot names (e.g. ".bashrc") whole so numbering appends " (2)" after the name.
+	for i := len(name) - 1; i > 0; i -= 1 {
+		if name[i] == '.' { return name[:i], name[i:] }
+	}
+	return name, ""
+}
+
+// Creates a new file in `dir` named `name`, or `stem (2)ext`, `stem (3)ext`, … in one atomic step (`O_EXCL` on
+// POSIX, `CREATE_NEW` on Windows) so a concurrent writer can never take the same path and an existing file is never
+// overwritten. Stops at once on any error other than an existing file (missing folder, denied permission).
+// Caller owns `path` (under `allocator`) and must close `file`.
+create_unique :: proc(dir, name: string, private: bool = false, allocator: Allocator = context.allocator, loc := #caller_location) -> (file: os.File, path: string, ok: bool) {
+	base.blocking("fsx.create_unique", loc)
+	if name == "" { return {}, "", false }
+	perm := private ? os.Permissions{.Read_User, .Write_User} : os.Permissions_Default_File
+	stem, ext := split_stem_ext(name)
+	for n in 1 ..= CREATE_UNIQUE_TRIES {
+		cand_name := name if n == 1 else fmt.temp("{} ({}){}", stem, n, ext)
+		cand := path_join(dir, cand_name)
+		f, err := os.open(cand, {.Write, .Create, .Excl}, perm)
+		if err == .None {
+			owned := (strings.clone(cand, allocator) or_else "")
+			return f, owned, true
+		}
+		if err != .Already_Exists { return {}, "", false }
+	}
+	return {}, "", false
+}
+
+// Creates a new file in `dir` with the next free numbered name (see `create_unique`) and writes all of `data` to it.
+// Removes the created file if writing, syncing or closing fails. Caller owns `path` (under `allocator`).
+write_unique :: proc(dir, name: string, data: []byte, flush: bool = false, private: bool = false, allocator: Allocator = context.allocator, loc := #caller_location) -> (path: string, ok: bool) {
+	f, out, made := create_unique(dir, name, private, allocator, loc)
+	if !made { return "", false }
+	wrote := true
+	at := 0
+	for at < len(data) {
+		n, err := os.write(f, data[at:min(len(data), at + IO_CHUNK_MAX_BYTES)])
+		if err != .None || n <= 0 { wrote = false; break }
+		at += n
+	}
+	if wrote && flush { wrote = os.sync(f) == .None }
+	if os.close(f) != .None { wrote = false }
+	if !wrote {
+		delete_file(out, loc)
+		memory.free(out, allocator)
+		return "", false
+	}
+	return out, true
 }
 
 // Whether `a` and `b` are the same entry (a case change of a name on a disk that ignores case, a hard link). False

@@ -188,10 +188,18 @@ folder with it ([file-browser.md](file-browser.md#sources)).
 path := fsx.path_join(dir, name)                  // name in dir, by this system's separator (temp memory by default)
 path = fsx.path_join(folder, name, source.sep)    // by a given one: a remote source's "\", or '/' for a site's relative paths
 name := fsx.safe_file_name(order, "licence")      // the characters a system refuses become "_"; the fallback when empty
+file, path, ok := fsx.create_unique(dir, "shot.png")        // creates shot.png, shot (2).png, … atomically (O_EXCL / CREATE_NEW)
+path, ok := fsx.write_unique(dir, "shot.png", data, flush = true) // same, writing all of data (removes on write failure)
 ```
 
-Both change text only: no system call, so the interface's thread may call them. `path_join` keeps a root whole ("/",
+`path_join` and `safe_file_name` change text only: no system call, so the interface's thread may call them. `path_join` keeps a root whole ("/",
 `C:\`), makes the separators that end `dir` one, and on a `\` path turns the `/` of `name` into `\` (a manifest's
 relative names use `/` on every system); an empty `dir` gives `name`. `safe_file_name` replaces `/ \ : * ? " < > |`, the
 control characters and DEL by `_`, and drops the spaces and dots at both ends (Windows drops the last ones without a
 word); text past ASCII stays, so a person's name for a thing stays readable in a folder.
+
+`create_unique` and `write_unique` create a new file with the first free name (`name`, then `stem (2)ext`, `stem (3)ext`,
+up to `CREATE_UNIQUE_TRIES`) in one atomic open (`O_EXCL` on POSIX, `CREATE_NEW` on Windows). An existing file is never
+overwritten, and two concurrent saves never claim the same path. Dotfiles without another dot (`.bashrc`) append ` (2)`
+at the end. Any error other than an existing file (such as a missing directory) stops immediately. Both block on the
+disk: call them off the interface's thread.

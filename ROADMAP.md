@@ -9,9 +9,9 @@
   line (`trame:cli`), licence, install, diagnostics and update pages and its own updater, syntax colours, changelog and
   release tools. The smallest first; each session has the list with its files.
 
-- **The programs' trees on `ui.tree`.** plume's side tree becomes `ui.file_tree` (its hand-made rows and their
-  indent in steps of the spacing scale go); classeur's folders, galerie's albums, Wren's and Tower's outlines follow. A
-  person sees one explorer in every program. Intent: [src/md/features/tree-view.md](src/md/features/tree-view.md).
+- **The programs' trees on `ui.tree`.** classeur's folders, galerie's albums, Wren's and Tower's outlines move onto
+  `ui.tree` / `ui.file_tree` (as plume's side tree already does). A person sees one explorer in every program. Intent:
+  [src/md/features/tree-view.md](src/md/features/tree-view.md).
 
 ## Next
 
@@ -26,12 +26,6 @@
   that outlives the dialog.
 - **Suite-wide naming and documentation pass.** Uniformise program name casing across every program, README, site and
   Atelier's catalogue, and add the newest programs (Plume, Galerie, Ardoise) everywhere the suite is listed.
-- **Every program on `ui.about_modal`.** Plume, Galerie, Ardoise, Tower, Feuille, Classeur, Cliche, Socle, Inspecteur,
-  Atelier, Papier and Wren show the shared About modal with built-in What's new first. Intent:
-  [src/md/features/about-modal.md](src/md/features/about-modal.md).
-- **The programs' own saves on `fsx.DOCUMENT`.** plume drops `write_keeping` and `keep_owner`, galerie `write_beside`,
-  feuille its writes in place of a PDF (a cut file after a crash or a full disk): a document keeps its mode, owner, access
-  list and link, and a hard link is said. Intent: [src/md/features/document-writes.md](src/md/features/document-writes.md).
 - **The programs' probes of their start on `base.start_steps`.** plume's probe of its start opens through `host_open` and
   reads the toolkit's steps, so it measures the start a person waits for, the device made early included. Intent:
   [src/md/infrastructure/fast-start.md](src/md/infrastructure/fast-start.md).
@@ -127,18 +121,11 @@
 - **classeur moves to the trash with `platform.move_to_trash`.** Its `fs/trash_linux.odin` repeats the toolkit's
   `volume_top`, `url_path` and local time word for word; a fix in one then reaches both. It keeps its trash listing
   and its Recycle Bin records, or these move into `platform` too.
-- **papier's size words from `timefmt.size`.** papier's `size_text` gives way to the toolkit's words, so a size reads
-  the same in every program.
-- **A free file name.** A saved or downloaded file never overwrites another, and its number looks the same in every
-  program. A procedure of `trame:fsx` creates the file with the next free number in one step (`O_EXCL`, `CREATE_NEW`); classeur, cliche,
-  Tower, Wren and the toolkit's trash drop their three styles.
+- **Programs on `fsx.create_unique` / `fsx.write_unique`.** classeur, cliche, Tower, Wren and the toolkit's trash drop
+  their three free-name styles for `trame:fsx`'s atomic numbered creation.
 - **One report for the live tests.** (Developer) `toolbox.Checks` and `check` give every program's live test the
   same report and exit code; papier, inspecteur, atelier and Tower drop their own.
 - **A trackpad swipe reader.** A two-finger swipe goes back and forward in any program, as it does in Tower.
-- **`ui.preview` leaves Shift+wheel to the program.** A program that scrolls sideways with Shift+wheel over a picture
-  keeps it.
-- **A middle click on a link opens it in a scroll area.** A clickable box (a link) wins the middle click over the
-  scroll area's autoscroll.
 
 ## Later
 
