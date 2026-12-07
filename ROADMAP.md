@@ -93,10 +93,6 @@
   `trame:markdown`'s Mermaid (Tower), `ui.Open_With` (classeur) and `fsx.Watch` (classeur). Intent:
   [src/md/features/second-start.md](src/md/features/second-start.md),
   [src/md/features/program-files.md](src/md/features/program-files.md).
-- **The toolkit's trash on `fsx.create_unique`.** classeur, cliche, Tower and Wren are migrated; the toolkit's Linux
-  trash helper drops its own numbered-file loop for `trame:fsx`'s atomic numbered creation.
-- **One report for the live tests.** (Developer) `toolbox.Checks` and `check` give every program's live test the
-  same report and exit code; papier, inspecteur, atelier and Tower drop their own.
 - **A trackpad swipe reader.** A two-finger swipe goes back and forward in any program, as it does in Tower.
 
 ## Later
@@ -134,9 +130,6 @@
   program on another machine through the devtools' `Toolkit.debug*` over `trame:remote`. Intent:
   [src/md/features/debug-panel.md](src/md/features/debug-panel.md).
 
-- **Natural order that folds Latin accents.** Names sort as a French reader expects ("été" before "Étude"): a
-  sibling of `ascii.compare_natural` folds Latin-1 and Latin Extended-A for display order, and classeur drops its own
-  `fs.name_compare`. It needs an entry in `tools/unicode_case_allowed.txt`.
 - **A launcher, a program of the suite.** One key, anywhere, opens a palette: a program, a file (`trame:filesearch`), a
   sum, a command of the suite's programs, papier's history; the first result in a few milliseconds and the keyboard
   never lost. It is worth doing only very well, so its design comes first, and a system each: the global key and the
@@ -168,8 +161,6 @@
   One view of `ui` for inspecteur's journal, Wren's console, socle's apply log and the toolkit's Diagnostics.
 - **Name patterns.** A file name made from a pattern ({name}, {ext}, {n:3}, {date}, {time}) the same way in cliche's
   saves, classeur's batch rename, papier's Save as and feuille's page extracts.
-- **A recent list.** Recent documents and folders: the newest first, capped, a removed item forgotten. `store.Recent`
-  over `store.Kept` for feuille, classeur, the file picker and cliche's tray.
 - **Wren's crash stacks and poison allocator for every program.** A crash report with a named stack in every program,
   and freed memory caught in the checks. Wren's `crashtrace` and `poison.odin` move to `trame:crash` and `trame:testkit`.
 - **papier's thumbnails on `ui.Thumb_Cache`.** papier keys a thumbnail by its content's hash: the cache takes a key
@@ -182,8 +173,6 @@
   scheduler and its CDP server for `tests/globals`, `tools/run_tests` and `trame:devtools`.
 - **classeur's tab reorder on `ui/reorder.odin`.** Its own slot and drag code goes; its drop onto another panel stays,
   with the tear-off above.
-- **inspecteur's duration words from `timefmt`.** Its `duration_words` and `bits_text` give way to
-  `timefmt.duration` and `timefmt.rate`, with a style for "3 days, 4 h 12 min" if `timefmt` lacks it.
 
 - **A node graph's links from the keyboard and in the accessibility tree.** A selected node's links listed for a screen
   reader, and a key that walks them and selects one (Delete removes it), as Alt+wheel does for the pointer. Intent:
