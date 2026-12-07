@@ -5,6 +5,17 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.385.1] - 2026-12-07 08:01
+
+### Changed
+- **Default 8 MiB stack reserve on Windows `--test` builds.** `toolbox.formula_build_plan` passes `/STACK:8388608` (`toolbox.WINDOWS_TEST_STACK`) to `lld-link` for Windows `--test` executables unless `extra_link_flags` already sets `/STACK:`, preventing stack overflows in large test packages.
+
+### Fixed
+- **Blocking-call warning leak, Windows crash symbol displacements, and batch uninstall paths.** Three bugs surfaced on Windows are fixed:
+  - `base.blocking` no longer leaks its formatted warning string on `context.allocator` in tracked builds.
+  - Windows crash reports reject wrapped or out-of-module `SymFromAddrW` displacements, check PE COFF symbols within the main image, and choose the smaller valid displacement.
+  - Windows deferred uninstall batch scripts convert `/` to `\` in file and folder paths, and `setup` joins paths with the native separator so `cmd.exe` does not treat manifest names as switches in `del` or `rmdir`.
+
 ## [0.385.0] - 2026-12-07 06:46
 
 ### Added
@@ -5715,6 +5726,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.385.1]: https://github.com/sachahjkl/trame/releases/tag/v0.385.1
 [0.385.0]: https://github.com/sachahjkl/trame/releases/tag/v0.385.0
 [0.384.0]: https://github.com/sachahjkl/trame/releases/tag/v0.384.0
 [0.383.1]: https://github.com/sachahjkl/trame/releases/tag/v0.383.1
