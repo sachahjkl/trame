@@ -5,6 +5,13 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.384.0] - 2026-12-07 04:59
+
+### Added
+- **Atomic unique file creation in `trame:fsx`.** Added `fsx.create_unique` and `fsx.write_unique` to create files under the next free numbered name (`name`, `stem (2)ext`, …) in one atomic step (`O_EXCL` / `CREATE_NEW`).
+- **Markdown syntax highlighting in `trame:syntax`.** `Markup.Markdown` highlights ATX headings, fenced code blocks (with embedded language highlighting), inline code, links, images, autolinks, strong/italic/strikethrough emphasis, lists, task checkboxes, thematic breaks, and blockquotes.
+- **Zero-RTTI compile-time `#for #fields(T)` inspector in `trame:designer` and Formula `v0.9.1` toolchain**: Added `designer.inspect`, `designer.inspect_state_destroy`, `designer.struct_fields_equal`, `designer.struct_dirty_count`, `designer.struct_patch_entries`, and `designer.enum_variant_name` powered by Formula `v0.9.1`'s compile-time `#for #fields(T)`, `#variants(E)`, `@(...)` note queries, and typed `v.(f)` field access with zero `std:reflect` or fixed field caps, showcased live in the standalone Designer's new **Struct** tab (`--view=struct`). Updated the toolkit's pinned Formula toolchain to `v0.9.1` (zero-C Windows bootstrap in CI).
+
 ## [0.383.1] - 2026-12-06 14:50
 
 ### Fixed
@@ -5698,6 +5705,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.384.0]: https://github.com/sachahjkl/trame/releases/tag/v0.384.0
 [0.383.1]: https://github.com/sachahjkl/trame/releases/tag/v0.383.1
 [0.383.0]: https://github.com/sachahjkl/trame/releases/tag/v0.383.0
 [0.382.2]: https://github.com/sachahjkl/trame/releases/tag/v0.382.2
