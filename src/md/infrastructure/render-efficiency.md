@@ -452,7 +452,13 @@ Total improvement from initial 180 Hz audit baseline -> after Round 2 (`NVIDIA G
    - `dense_app` 720p: **3.64 ms** (p95 **3.89 ms**, max **4.24 ms**, **274 Hz**).
    - `dense_app` 1080p: **3.82 ms** (p95 **4.40 ms**, max **5.18 ms**, **262 Hz**).
    - `dense_app` 1440p (2x): **3.72 ms** (p95 **4.73 ms**, max **5.30 ms**, **268 Hz**).
-8. **50 ms 2x cold-start spike diagnosed**: traced to `SLUG_ATLAS_FRAME_BUDGET :: 65536` (`src/font/slug_atlas.fm`), which spends ~50 ms/frame CPU-rasterizing 2x Slug glyphs for the first 6 frames before hitting 516 Hz steady state. Kept at `65536` for now (lowering to `2048`/`8192` drops the spike to `7–11 ms` but stretches warmup across 35–150 frames and breaks `tests/slug_atlas` single-frame cache assertions); moving Slug atlas rasterization to a background worker thread is the clean long-term fix.
+8. **50 ms 2x cold-start spike eliminated (`src/font/slug_atlas.fm`, `src/font/font.fm`)**: moved Slug atlas bitmap rasterization onto a dedicated background worker thread (`slug_atlas_worker`, cleanly joined by `slug_atlas_stop` in `font.destroy`, plus `font.slug_atlas_wait` for tests). The worker snapshots only the glyph's local band/curve slice under `rw_mutex_shared_lock(&a.mu)` (`< 1 µs`), unlocks immediately, and rasterizes with zero locks held so the UI thread never stalls while drawing identical pixels via GPU `KIND_SLUG`.
+   - `controls 2x`: `cpu_max` **53.81 ms → 3.04 ms (-94%)**, `p50` **2.28 ms (439 Hz)**
+   - `settings 2x`: `cpu_max` **46.15 ms → 3.76 ms (-92%)**, `p50` **3.68 ms (272 Hz)**
+   - `graph 2x`: `cpu_max` **50.34 ms → 2.90 ms (-94%)**, `p50` **2.26 ms (443 Hz)**
+   - `themes 2x`: `cpu_max` **48.38 ms → 2.57 ms (-95%)**, `p50` **2.45 ms (408 Hz)**
+   - `editor 2x`: `cpu_max` **50.87 ms → 3.08 ms (-94%)**, `p50` **2.27 ms (441 Hz)**
+   - `views 2x`: `cpu_max` **47.17 ms → 1.91 ms (-96%)**, `p50` **1.84 ms (544 Hz)**
 9. **Windows startup regression fixed (`src/host/host.fm`, `src/render/api.fm`, `src/render/d12_agility.fm`)**:
    - Root cause: `host_open` called `render.backend_choose(software = false)` synchronously on the main UI thread before `preload_device` and `CreateWindowExW`. `d12_probe` loaded/SHA-256-verified the 14 MB Agility SDK `D3D12Core.dll` and created a throwaway `ID3D12Device` (~400–600 ms) on the main thread, defeating `cpu_first` instant window startup even on single-backend D3D12 builds.
    - Fix: guarded `host_open`'s `backend_choose` call behind `#if render.DUAL_BACKEND`, and added a 32-byte adapter+driver+Agility probe cache (`%LOCALAPPDATA%\trame\d3d12\probe_v1.cache`) in `d12_probe` keyed by `(VendorId, DeviceId, SubSysId, Revision, UMDVersion, D12_AGILITY_SDK_VERSION, D12_SHADER_MODEL)` so warm Windows launches return in `< 1 ms` and restore instant `cpu_first` startup while `preload_device` builds the real D3D12 device on its background thread.
