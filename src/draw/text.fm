@@ -266,32 +266,36 @@ glyph_run :: proc(c: ^Context, size: f32, pos: Vec2, color: Color, glyphs: []fon
 	if c.rec != nil && small && unit_raster { picture_note_grid(c, xf.gpu, on_grid) }
 	lcd_side: f32 = !lcd || !slug || !(xf.simple || on_grid) ? 0 : (stripes == .Bgr ? -1 : 1)
 	use_slug_atlas := small && on_grid && !c.renderer.slug.failed && (!lcd || render.text_subpixel_supported(c.renderer, false))
-	// the text color as color glyphs with text-color layers are drawn in it (sRGB; the alpha is the image's tint)
+	// the text color as color glyphs with text-color layers are drawn in it (sRGB; computed only when an .Atlas color glyph is needed)
 	enc :: #force_inline proc(v: f32) -> u8 { return u8(clamp(render.linear_to_srgb(clamp(v, 0, 1)) * 255 + 0.5, 0, 255)) }
-	fg := [3]u8{enc(color.r), enc(color.g), enc(color.b)}
 	ready := font.color_ready_generation(c.fonts)
 	// What each glyph is drawn from, looked up for the whole run (the atlas lock taken once, shared with the other threads
 	// that draw): cached coverage atlas (for small static Slug text), Slug data, or regular atlas bitmaps.
 	n := len(glyphs)
-	pens := (memory.make_slice(f32, int(n), context.temp_allocator) or_else nil)
+	STACK_N :: 64
+	pens_buf: [STACK_N]f32
+	pens := n <= STACK_N ? pens_buf[:n] : (memory.make_slice(f32, int(n), context.temp_allocator) or_else nil)
 	if use_slug_atlas {
+		skip_buf: [STACK_N]bool
+		items_buf: [STACK_N]font.Slug_Atlas_Item
 		skip: []bool
 		cl: Rect
 		if c.rec == nil {
 			cl = c.clips.data[c.clips.count - 1].rect
-			skip = (memory.make_slice(bool, int(n), context.temp_allocator) or_else nil)
+			skip = n <= STACK_N ? skip_buf[:n] : (memory.make_slice(bool, int(n), context.temp_allocator) or_else nil)
 			margin := size * 2
 			for g, i in glyphs {
 				gx, gy := pos.x + g.x + o.x, pos.y + g.y + o.y
 				skip[i] = gx + margin <= cl.min.x || gx - margin >= cl.max.x || gy + margin <= cl.min.y || gy - margin >= cl.max.y
 			}
 		}
-		items := (memory.make_slice(font.Slug_Atlas_Item, int(n), context.temp_allocator) or_else nil)
+		items := n <= STACK_N ? items_buf[:n] : (memory.make_slice(font.Slug_Atlas_Item, int(n), context.temp_allocator) or_else nil)
 		font.slug_atlas_glyphs(c.fonts, glyphs, size, pos.x + o.x, lcd, pens, items, &c.slug_atlas_budget, skip)
 		need_atlas := false
 		for it in items { if it.kind == .Atlas { need_atlas = true; break } }
 		imgs: []font.Glyph_Image
 		if need_atlas {
+			fg := [3]u8{enc(color.r), enc(color.g), enc(color.b)}
 			reqs := (memory.make_slice(font.Glyph_Request, int(n), context.temp_allocator) or_else nil)
 			for g, i in glyphs {
 				if items[i].kind != .Atlas { continue }
@@ -307,6 +311,10 @@ glyph_run :: proc(c: ^Context, size: f32, pos: Vec2, color: Color, glyphs: []fon
 		// The pens are on the grid of the pixels (the screen's, or the picture's space): a slot's own units are that less
 		// its translation, which the replay adds back.
 		home := xf.simple ? Vec2{} : o
+		_ = collections.reserve(&c.insts, c.insts.count + n)
+		last_page := i32(-1)
+		last_lcd := false
+		last_tex: render.Texture = 0
 		for g, i in glyphs {
 			ly := pos.y + g.y
 			switch items[i].kind {
@@ -319,10 +327,14 @@ glyph_run :: proc(c: ^Context, size: f32, pos: Vec2, color: Color, glyphs: []fon
 				y0 := math.round(ly + o.y) + img.offset.y
 				dst := [4]f32{x0, y0, x0 + img.size.x, y0 + img.size.y}
 				if c.rec == nil && (dst[2] <= cl.min.x || dst[0] >= cl.max.x || dst[3] <= cl.min.y || dst[1] >= cl.max.y) { continue }
-				tex := glyph_texture(c, int(img.page))
-				if tex == 0 { continue }
+				if img.page != last_page || img.lcd != last_lcd {
+					last_tex = glyph_texture(c, int(img.page))
+					last_page = img.page
+					last_lcd = img.lcd
+					if last_tex != 0 { use_glyph_tex(c, last_tex, img.lcd) }
+				}
+				if last_tex == 0 { continue }
 				if c.rec != nil { picture_note_page(c.rec, img) }
-				use_glyph_tex(c, tex, img.lcd)
 				collections.append(&c.insts, render.Rect_Inst{
 					dst = dst - {home.x, home.y, home.x, home.y}, src = img.uv, colors = {col, col, col, col}, use_tex = render.KIND_GLYPH, soft = 1,
 					tex_size = page_size, xform = gpu, clip = shape, flags = img.lcd ? render.FLAG_LCD : 0,
@@ -385,6 +397,7 @@ glyph_run :: proc(c: ^Context, size: f32, pos: Vec2, color: Color, glyphs: []fon
 		reqs[i] = {g.face, g.id, u8(sub), lcd_bitmaps}
 	}
 	imgs := (memory.make_slice(font.Glyph_Image, int(n), context.temp_allocator) or_else nil)
+	fg := [3]u8{enc(color.r), enc(color.g), enc(color.b)}
 	font.glyph_images(c.fonts, raster, reqs, imgs, fg)
 	for g, i in glyphs {
 		lx, ly := pos.x + g.x, pos.y + g.y

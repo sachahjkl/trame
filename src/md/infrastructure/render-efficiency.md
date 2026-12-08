@@ -425,3 +425,22 @@ Measured before -> after on `NVIDIA GeForce RTX 4070 SUPER` (uninstrumented 60-f
 | `dense_app` 1440p (2x) | 5.08 / 6.29 | **4.78 / 5.61** | 197 -> **209 Hz** | `ui.build.colors` 462 -> **217 µs** (-53%) |
 | `controls` 720p / 1440p | 2.66 / 2.79 | **2.49 / 2.48** | 375/358 -> **401/403 Hz** | `ui.build_box` 1367 -> **1028 µs** (-25%) |
 | `settings` 720p (1x) | 4.65 / 5.02 | **4.23 / 4.60** | 215 -> **236 Hz** | `ui.draw.text` 1961 -> **1841 µs** (-6%) |
+
+### Round 2: Text Pipeline & Per-Box Shaped Glyph Cache (RTX 4070 SUPER, 60 frames)
+
+4. **Per-box shaped glyph cache (`src/ui/types.fm`, `src/ui/state.fm`, `src/ui/draw_ui.fm`, `src/font/shape.fm`)**: added `font.word_epoch` and `ui.State.text_cache` (`Map(Key, Box_Text_Cache)`, pruned when boxes die and freed in `ui.destroy`). Unchanged boxes reuse cached `{width, line_height, glyphs}` across both `build_box` and `draw_box_text` (and engraved machined labels shape once instead of twice).
+5. **Hot-loop text emission (`src/draw/text.fm`, `src/font/slug_atlas.fm`)**: deferred `linear_to_srgb` (`pow`) to the color-glyph `.Atlas` branch only, used 64-element stack buffers for short runs (`<= 64` glyphs), cached `last_face` / `last_touched_page` in `slug_atlas_glyphs`, and reserved `c.insts` + cached `last_page` / `last_lcd` in `glyph_run`.
+
+Total improvement from initial 180 Hz audit baseline -> after Round 2 (`NVIDIA GeForce RTX 4070 SUPER`, 60 frames, `partial_redraw = false`):
+
+| Scene | Baseline p50 / p95 (ms) | After Round 2 p50 / p95 (ms) | Speedup | Est. Hz | 180 Hz (p50 & p95) |
+|---|---:|---:|---:|---:|---|
+| `dense_app` 1080p (1x) | 5.40 / 5.76 | **3.94 / 4.27** (max 4.29) | **-27%** | **254 Hz** | PASS (even max!) |
+| `dense_app` 720p (1x) | 5.02 / 5.66 | **3.97 / 4.54** (max 4.86) | **-21%** | **252 Hz** | PASS (even max!) |
+| `dense_app` 1440p (2x) | 5.08 / 6.29 | **4.05 / 4.96** | **-20%** | **247 Hz** | PASS |
+| `controls` 720p / 1440p | 2.66 / 2.79 | **2.02 / 1.93** | **-24% / -31%** | **495 / 517 Hz** | PASS |
+| `settings` 720p / 1440p | 4.65 / 4.47 | **3.54 / 3.63** | **-24% / -19%** | **283 / 275 Hz** | PASS |
+| `graph` 720p / 1440p | 2.64 / 2.74 | **1.93 / 1.97** | **-27% / -28%** | **517 / 508 Hz** | PASS |
+| `themes` 720p / 1440p | 3.00 / 2.87 | **2.14 / 2.16** | **-29% / -25%** | **468 / 463 Hz** | PASS |
+| `editor` 720p / 1440p | 2.61 / 2.65 | **1.91 / 1.94** | **-27% / -27%** | **523 / 516 Hz** | PASS |
+| `views` 720p / 1440p | 2.35 / 2.27 | **1.57 / 1.57** | **-33% / -31%** | **639 / 638 Hz** | PASS |

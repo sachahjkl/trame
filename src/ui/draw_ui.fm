@@ -1,6 +1,9 @@
 #module ui
 
 #import "std:math"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
 trace :: #import "std:devenv/trace"
 #import "../draw"
 #import "../font"
@@ -456,6 +459,52 @@ backdrop_under :: proc(s: ^State, b: ^Box) -> Color {
 @(private = "file") ENGRAVE_LIGHT_ALPHA :: 0.20   // (more blurred dark text on a light face)
 
 @(private)
+@(private)
+text_cache_evict :: proc(s: ^State, key: Key) {
+	if tc, ok := collections.get(&s.text_cache, key); ok {
+		h := os.heap_allocator()
+		memory.free(tc.text, h)
+		memory.free(tc.glyphs, h)
+		collections.remove(&s.text_cache, key)
+	}
+}
+
+@(private)
+text_cache_destroy :: proc(s: ^State) {
+	h := os.heap_allocator()
+	for _me in s.text_cache.entries {
+		if _me.state != .Occupied { continue }
+		memory.free(_me.value.text, h)
+		memory.free(_me.value.glyphs, h)
+	}
+	collections.destroy(&s.text_cache)
+}
+
+@(private = "file")
+box_shaped_glyphs :: proc(s: ^State, b: ^Box, text: string) -> []font.Glyph_Pos {
+	if tc, ok := collections.get(&s.text_cache, b.key); ok && tc.font == b.font && tc.font_size == b.font_size && tc.epoch == s.font_epoch && tc.text == text {
+		return tc.glyphs
+	}
+	h := os.heap_allocator()
+	sh := font.shape(s.fonts, b.font, b.font_size, text, {}, h)
+	memory.free(sh.clusters, h)
+	if old, ok := collections.get(&s.text_cache, b.key); ok {
+		memory.free(old.text, h)
+		memory.free(old.glyphs, h)
+	}
+	owned := (strings.clone(text, h) or_else "")
+	collections.set(&s.text_cache, b.key, Box_Text_Cache{
+		text = owned,
+		font = b.font,
+		font_size = b.font_size,
+		epoch = s.font_epoch,
+		width = sh.width,
+		line_height = b.text_dim.y,
+		glyphs = sh.glyphs,
+	})
+	return sh.glyphs
+}
+
 draw_box_text :: proc(s: ^State, dc: ^draw.Context, b: ^Box) {
 	text := b.text
 	width := b.text_dim.x
@@ -480,6 +529,12 @@ draw_box_text :: proc(s: ^State, dc: ^draw.Context, b: ^Box) {
 			return
 		}
 	}
+	glyphs: []font.Glyph_Pos
+	if !cut && b.key != 0 {
+		glyphs = box_shaped_glyphs(s, b, text)
+	} else {
+		glyphs = font.shape(s.fonts, b.font, b.font_size, text, {}, context.temp_allocator).glyphs
+	}
 	// (engraved: the machined finish's alone; on a shaded face the text reads as on the plain colour)
 	if s.theme != nil && s.theme.relief.engrave {
 		if k := box_sheen(s, b); k > DRAW_INVISIBLE_EPS {
@@ -489,10 +544,10 @@ draw_box_text :: proc(s: ^State, dc: ^draw.Context, b: ^Box) {
 			lum :: proc(c: Color) -> f32 { return LUMA_R * c.r + LUMA_G * c.g + LUMA_B * c.b }
 			light := lum(tc) > lum(backdrop_under(s, b))
 			sc := tuned(light ? Color{0, 0, 0, ENGRAVE_SHADOW_ALPHA * k * tc.a} : Color{1, 1, 1, ENGRAVE_LIGHT_ALPHA * k * tc.a}, Color{b.bg.r, b.bg.g, b.bg.b, 1})
-			draw.text(dc, b.font, b.font_size, pos + {0, light ? -1 : 1}, sc, text)
+			draw.glyph_run(dc, b.font_size, pos + {0, light ? -1 : 1}, sc, glyphs)
 		}
 	}
-	draw.text(dc, b.font, b.font_size, pos, b.text_color, text)
+	draw.glyph_run(dc, b.font_size, pos, b.text_color, glyphs)
 }
 
 // `b.text` cut at its end so that it and TRUNC_ELLIPSIS fit in `avail` pixels (elide's cutter and its cache), and
