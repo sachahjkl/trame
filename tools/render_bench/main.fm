@@ -9,10 +9,12 @@ fmt :: #import "std:format"
 #import "std:slice"
 #import "std:text/strconv"
 #import "std:strings"
+trace :: #import "std:devenv/trace"
 time :: #import "std:temporal"
 #import "../../examples/showcase"
 #import "trame:draw"
 #import "trame:font"
+host :: #import "trame:host"
 png :: #import "trame:png"
 #import "trame:platform"
 #import "trame:render"
@@ -79,11 +81,18 @@ main :: proc() {
 	use_gpu := false
 	logical_size := LOGICAL_SIZE
 	shot_path := ""
+	trace_path := ""
+	do_profile := false
 
 	for a in os.args[1:] {
 		switch {
 		case a == "-gpu":
 			use_gpu = true
+		case a == "-profile":
+			do_profile = true
+		case strings.has_prefix(a, "-trace:"):
+			trace_path = a[len("-trace:"):]
+			do_profile = true
 		case strings.has_prefix(a, "-shot:"):
 			shot_path = a[len("-shot:"):]
 		case strings.has_prefix(a, "-size:"):
@@ -123,11 +132,12 @@ main :: proc() {
 			}
 			frames = n
 		case:
-			fmt.eprintln("render_bench: unknown flag {:q} (-only:a,b -scale:1|2|both -frames:N -size:WxH -shot:path -gpu)", a)
+			fmt.eprintln("render_bench: unknown flag {:q} (-only:a,b -scale:1|2|both -frames:N -size:WxH -shot:path -profile -trace:path -gpu)", a)
 			os.exit(2)
 		}
 	}
 
+	ticks_per_us := do_profile ? calibrate_ticks_per_us() : trace.Tick_Rate(1)
 	adapter_printed := false
 	rows := collections.array_make(Row, 0, context.allocator)
 	defer collections.destroy(&rows)
@@ -137,7 +147,7 @@ main :: proc() {
 		for si in 0 ..< 2 {
 			if !scales[si] { continue }
 			scale := si == 0 ? 1 : 2
-			row, info, ok := run_scene(sc, logical_size, scale, frames, use_gpu, shot_path)
+			row, info, ok := run_scene(sc, logical_size, scale, frames, use_gpu, shot_path, do_profile, trace_path, ticks_per_us)
 			if !ok {
 				fmt.eprintln("render_bench: scene {} @{}x failed", sc.name, scale)
 				os.exit(1)
@@ -187,18 +197,119 @@ percentile :: proc(xs: []f64, p: f64) -> f64 {
 }
 
 @(private = "file")
-run_scene :: proc(sc: Bench_Scene, logical_size: [2]int, scale, frames: int, use_gpu: bool, shot_path: string) -> (row: Row, info: render.Adapter_Info, ok: bool) {
+calibrate_ticks_per_us :: proc() -> trace.Tick_Rate {
+	t0 := time.monotonic_now()
+	c0 := u64(trace.trace_now())
+	for time.duration_milliseconds(time.monotonic_since(t0)) < 5.0 {}
+	c1 := u64(trace.trace_now())
+	elapsed_us := time.duration_milliseconds(time.monotonic_since(t0)) * 1000.0
+	if elapsed_us <= 0 || c1 <= c0 { return trace.Tick_Rate(1) }
+	rate := u64(f64(c1 - c0) / elapsed_us + 0.5)
+	return trace.Tick_Rate(max(rate, u64(1)))
+}
+
+@(private = "file")
+Zone_Stat :: struct {
+	name:     string,
+	category: string,
+	calls:    int,
+	ticks:    u64,
+}
+
+@(private = "file")
+print_trace_profile :: proc(scene: string, scale: int, n_frames: int, tracer: ^trace.Tracer, ticks_per_us: trace.Tick_Rate, trace_path: string) {
+	evs := collections.to_slice(&tracer.events)
+	if len(evs) == 0 { return }
+
+	Open_Zone :: struct {
+		name:  string,
+		start: u64,
+	}
+	stack := collections.array_make(Open_Zone, 32, context.allocator)
+	defer collections.destroy(&stack)
+	stats := collections.array_make(Zone_Stat, 32, context.allocator)
+	defer collections.destroy(&stats)
+
+	for ev in evs {
+		if ev.phase == .Begin {
+			collections.append(&stack, Open_Zone{name = ev.name, start = u64(ev.timestamp)})
+		} else if ev.phase == .End {
+			// Pop matching open zone (from top of stack).
+			for i := stack.count - 1; i >= 0; i -= 1 {
+				oz := collections.to_slice(&stack)[i]
+				if oz.name == ev.name {
+					dt := u64(ev.timestamp) > oz.start ? (u64(ev.timestamp) - oz.start) : 0
+					found := false
+					for &st in collections.to_slice(&stats) {
+						if st.name == ev.name {
+							st.calls += 1
+							st.ticks += dt
+							found = true
+							break
+						}
+					}
+					if !found {
+						collections.append(&stats, Zone_Stat{name = ev.name, category = ev.category, calls = 1, ticks = dt})
+					}
+					stack.count = i
+					break
+				}
+			}
+		}
+	}
+
+	ss := collections.to_slice(&stats)
+	// Simple insertion sort descending by total ticks.
+	for i in 1 ..< len(ss) {
+		key := ss[i]
+		j := i - 1
+		for j >= 0 && ss[j].ticks < key.ticks {
+			ss[j + 1] = ss[j]
+			j -= 1
+		}
+		ss[j + 1] = key
+	}
+
+	frame_ticks := u64(0)
+	for st in ss {
+		if st.name == "host.frame" { frame_ticks = st.ticks; break }
+	}
+	if frame_ticks == 0 && len(ss) > 0 { frame_ticks = ss[0].ticks }
+
+	fmt.println("\n[trace profile] {} @{}x ({} frames, {} ticks/us):", scene, scale, n_frames, u64(ticks_per_us))
+	fmt.println("  {:<26} {:<8} {:>7} {:>9} {:>7}", "zone", "cat", "calls/f", "us/frame", "%frame")
+	_ = os.write_standard_output("  --------------------------------------------------------------\n")
+	tpu := f64(max(u64(ticks_per_us), u64(1)))
+	nf := f64(max(n_frames, 1))
+	for st in ss {
+		us_per_frame := (f64(st.ticks) / tpu) / nf
+		pct := frame_ticks > 0 ? (f64(st.ticks) * 100.0 / f64(frame_ticks)) : 0.0
+		fmt.println("  {:<26} {:<8} {:7.1f} {:9.1f} {:6.1f}%", st.name, st.category, f64(st.calls) / nf, us_per_frame, pct)
+	}
+
+	if trace_path != "" {
+		json_text, err := trace.trace_to_json(tracer, context.allocator)
+		if err == .None && len(json_text) > 0 {
+			_ = os.write_entire_file(trace_path, transmute([]u8)json_text)
+			fmt.println("  wrote Perfetto JSON: {} ({} bytes, {} events)", trace_path, len(json_text), len(evs))
+			memory.free(json_text, context.allocator)
+		}
+	}
+}
+
+@(private = "file")
+run_scene :: proc(sc: Bench_Scene, logical_size: [2]int, scale, frames: int, use_gpu: bool, shot_path: string, do_profile: bool, trace_path: string, ticks_per_us: trace.Tick_Rate) -> (row: Row, info: render.Adapter_Info, ok: bool) {
 	if sc.kind == .Showcase {
-		return run_showcase(sc, scale, frames, use_gpu)
+		return run_showcase(sc, scale, frames, use_gpu, do_profile, trace_path, ticks_per_us)
 	}
 	if sc.kind == .Dense_App {
-		return run_dense_app(sc, logical_size, scale, frames, use_gpu, shot_path)
+		return run_dense_app(sc, logical_size, scale, frames, use_gpu, shot_path, do_profile, trace_path, ticks_per_us)
 	}
 	return run_synthetic(sc, logical_size, scale, frames, use_gpu)
 }
 
 @(private = "file")
-run_dense_app :: proc(sc: Bench_Scene, logical_size: [2]int, scale, frames: int, use_gpu: bool, shot_path: string) -> (row: Row, info: render.Adapter_Info, ok: bool) {
+run_dense_app :: proc(sc: Bench_Scene, logical_size: [2]int, scale, frames: int, use_gpu: bool, shot_path: string, do_profile: bool, trace_path: string, ticks_per_us: trace.Tick_Rate) -> (row: Row, info: render.Adapter_Info, ok: bool) {
 	app := dense_app_open(logical_size, use_gpu)
 	if app == nil { return {}, {}, false }
 	defer dense_app_close(app)
@@ -219,6 +330,16 @@ run_dense_app :: proc(sc: Bench_Scene, logical_size: [2]int, scale, frames: int,
 		if i == 0 { first_bytes = render.frame_stats(r).upload_bytes }
 	}
 
+	tracer: trace.Tracer
+	if do_profile {
+		tracer = trace.tracer_init(context.allocator, capacity = max(frames, 6) * 64, origin = trace.trace_now(), ticks_per_microsecond = ticks_per_us)
+		host.host_set_tracer(&app.main, &tracer)
+	}
+	defer if do_profile {
+		host.host_set_tracer(&app.main, nil)
+		trace.tracer_destroy(&tracer)
+	}
+
 	times := collections.array_make(f64, frames, context.allocator)
 	defer collections.destroy(&times)
 	n_run := max(frames, 6)
@@ -226,6 +347,10 @@ run_dense_app :: proc(sc: Bench_Scene, logical_size: [2]int, scale, frames: int,
 		t0 := time.monotonic_now()
 		dense_app_frame(app)
 		collections.append(&times, time.duration_milliseconds(time.monotonic_since(t0)))
+	}
+	if do_profile {
+		host.host_set_tracer(&app.main, nil)
+		print_trace_profile(sc.name, scale, n_run, &tracer, ticks_per_us, trace_path)
 	}
 	px := render.read_pixels(r)
 	if shot_path != "" && scale == 1 && len(px) == app.main.win.size.x * app.main.win.size.y * 4 {
@@ -267,7 +392,7 @@ fill_gpu_profile :: proc(row: ^Row, r: ^render.Renderer) {
 }
 
 @(private = "file")
-run_showcase :: proc(sc: Bench_Scene, scale, frames: int, use_gpu: bool) -> (row: Row, info: render.Adapter_Info, ok: bool) {
+run_showcase :: proc(sc: Bench_Scene, scale, frames: int, use_gpu: bool, do_profile: bool, trace_path: string, ticks_per_us: trace.Tick_Rate) -> (row: Row, info: render.Adapter_Info, ok: bool) {
 	app := showcase.open({args = sc.args, headless = true, gpu = use_gpu})
 	if app == nil { return {}, {}, false }
 	defer showcase.close(app)
@@ -290,6 +415,16 @@ run_showcase :: proc(sc: Bench_Scene, scale, frames: int, use_gpu: bool) -> (row
 		if i == 0 { first_bytes = render.frame_stats(r).upload_bytes }
 	}
 
+	tracer: trace.Tracer
+	if do_profile {
+		tracer = trace.tracer_init(context.allocator, capacity = max(frames, 6) * 64, origin = trace.trace_now(), ticks_per_microsecond = ticks_per_us)
+		host.host_set_tracer(&app.main, &tracer)
+	}
+	defer if do_profile {
+		host.host_set_tracer(&app.main, nil)
+		trace.tracer_destroy(&tracer)
+	}
+
 	// Heap-allocated because host_frame clears context.temp_allocator at the end of every frame.
 	times := collections.array_make(f64, frames, context.allocator)
 	defer collections.destroy(&times)
@@ -298,6 +433,10 @@ run_showcase :: proc(sc: Bench_Scene, scale, frames: int, use_gpu: bool) -> (row
 		t0 := time.monotonic_now()
 		showcase.frame(app)
 		collections.append(&times, time.duration_milliseconds(time.monotonic_since(t0)))
+	}
+	if do_profile {
+		host.host_set_tracer(&app.main, nil)
+		print_trace_profile(sc.name, scale, n_run, &tracer, ticks_per_us, trace_path)
 	}
 	// Flush GPU work so timestamp query maps complete before reading gpu_profile.
 	px := render.read_pixels(r)

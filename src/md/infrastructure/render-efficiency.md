@@ -388,3 +388,24 @@ Key takeaways:
 - **GPU has 7x–16x headroom at 1080p/1440p and 2.7x headroom at 4K** (`0.33–0.75 ms` at 720p–1440p, `2.02 ms` at 4K).
 - **CPU is the bottleneck on dense UIs (`~90%` of frame time).** `dense_app` passes 180 Hz on p50 (`5.02–5.40 ms`, 185–199 Hz) at all resolutions up to 4K, but p95 (`5.66–6.29 ms`) sits slightly above `5.56 ms` when every widget mutates on every frame without partial redraw.
 - **2x showcase cold-spike:** `controls`, `graph`, `themes`, `editor`, and `views` at 2x show a single `50–53 ms` `cpu_max` spike right after the 4 warmup frames (while `cpu_p95` stays `2.8–3.5 ms`), pointing to one-shot 2x glyph/SVG cache warmup.
+
+### CPU Frame Breakdown (`std:devenv/trace`, RTX 4070 SUPER, 60 frames)
+
+Instrumented `host`, `ui`, and `render` with zero-overhead optional `^trace.Tracer` (`host.host_set_tracer`, `tk render_bench -profile` / `-trace:<path.json>`):
+
+| Zone | `dense_app` 1080p (µs/frame) | % | `settings` 720p (µs/frame) | % | `controls` 720p (µs/frame) | % |
+|---|---:|---:|---:|---:|---:|---:|
+| `ui.draw_tree.boxes` | 2,497.7 | 46.3% | 1,844.6 | 41.6% | 1,317.1 | 49.0% |
+| `host.build_app` | 2,128.6 | 39.4% | 1,907.6 | 43.0% | 904.0 | 33.6% |
+| `vk.depth_plan` | 313.4 | 5.8% | 175.4 | 4.0% | 145.6 | 5.4% |
+| `ui.layout` | 222.9 | 4.1% | 292.7 | 6.6% | 133.8 | 5.0% |
+| `vk.frame_walk` | 63.7 | 1.2% | 23.8 | 0.5% | 42.6 | 1.6% |
+| `ui.end_build.trims` | 28.5 | 0.5% | 33.6 | 0.8% | 16.8 | 0.6% |
+| `ui.begin_build` | 27.0 | 0.5% | 33.2 | 0.8% | 20.6 | 0.8% |
+| `vk.upload_ring` | 18.6 | 0.3% | 7.4 | 0.2% | 8.9 | 0.3% |
+| `host.present` / `vk.frame_end` | 12.4 | 0.2% | 10.4 | 0.2% | 11.3 | 0.4% |
+| `ui.end_build.prune` | 9.9 | 0.2% | 8.4 | 0.2% | 4.3 | 0.2% |
+| `host.poll_events` | 3.3 | 0.1% | 3.0 | 0.1% | 3.7 | 0.1% |
+| **Total `host.frame`** | **5,399.9** | **100%** | **4,431.2** | **100%** | **2,688.5** | **100%** |
+
+`ui.draw_tree.boxes` and `host.build_app` together account for **83%–86%** of CPU frame time across all three apps. Vulkan command recording (`vk.frame_walk`), ring upload (`vk.upload_ring`), and present (`vk.frame_end`) combined take under `100 µs` (`< 2%`).
