@@ -362,3 +362,29 @@ Every step delivers a measured GPU, bandwidth or latency win on real hardware an
   a direct-drawing path: their parent rect is in screen units, which a replay does not move (1 of 255 on an edge row).
 - **SSH has no desktop.** The Windows VM runs a window's tests only in the console session of its user: a scheduled task
   (`schtasks /IT`) runs them there; over SSH every window test crashes, on the last green commit too.
+
+## 180 Hz Target Audit (Vulkan, Formula v0.14.1, RTX 4070 SUPER)
+
+Headless offscreen `tk render_bench -gpu -frames:60` on `NVIDIA GeForce RTX 4070 SUPER` (driver `620.73.04`, Vulkan backend, `partial_redraw = false`, `depth_pass = true`), including the live-mutating `dense_app` scene (`tools/render_bench/dense_app.fm`: toolbar + search input + 36-item sidebar tree + 6 tabs + 3-channel animated vector waveforms + 40-row live telemetry table with pills and progress bars + inspector controls + live log well + frosted-glass backdrop blur HUD). Target budget: `5.56 ms` (180 Hz).
+
+| scene | resolution | cpu_p50 (ms) | cpu_p95 (ms) | cpu_max (ms) | insts | drw | gpu_ms | est. Hz | 180 Hz (p50) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `dense_app` | 1280×720 (1x) | 5.02 | 5.66 | 6.40 | 1821 | 35 | 0.333 | 199 | PASS |
+| `dense_app` | 1920×1080 (1x) | 5.40 | 5.76 | 6.32 | 2402 | 28 | 0.464 | 185 | PASS |
+| `dense_app` | 2560×1440 (2x) | 5.08 | 6.29 | 7.16 | 1910 | 35 | 0.748 | 197 | PASS |
+| `dense_app` | 3840×2160 (4K) | 5.32 | 6.08 | 6.91 | 2509 | 28 | 2.015 | 188 | PASS |
+| `controls` | 1280×720 / 2560×1440 | 2.66 / 2.79 | 2.89 / 3.41 | 3.34 / 53.17 | 1326 / 1359 | 15 | 0.175 / 0.460 | 375 / 358 | PASS |
+| `settings` | 1280×720 / 2560×1440 | 4.65 / 4.47 | 5.02 / 4.54 | 5.64 / 25.86 | 1104 / 1136 | 30 | 0.099 / 0.292 | 215 / 224 | PASS |
+| `graph` | 1280×720 / 2560×1440 | 2.64 / 2.74 | 3.21 / 3.47 | 3.30 / 52.08 | 1656 / 1765 | 76 | 0.200 / 0.544 | 379 / 365 | PASS |
+| `themes` | 1280×720 / 2560×1440 | 3.00 / 2.87 | 3.11 / 3.50 | 3.12 / 51.05 | 1585 / 1634 | 12 | 0.143 / 0.310 | 333 / 348 | PASS |
+| `editor` | 1280×720 / 2560×1440 | 2.61 / 2.65 | 2.74 / 3.41 | 3.38 / 50.80 | 1258 / 1297 | 28 | 0.118 / 0.248 | 383 / 378 | PASS |
+| `views` | 1280×720 / 2560×1440 | 2.35 / 2.27 | 2.77 / 2.81 | 3.80 / 50.26 | 1095 / 1120 | 29 | 0.107 / 0.213 | 426 / 441 | PASS |
+| `rounded_rects` | 1280×720 / 2560×1440 | 0.08 / 0.25 | 0.31 / 0.32 | 0.62 / 1.00 | 180 | 2 | 0.071 / 0.232 | 11972 / 4061 | PASS |
+| `overdraw` | 1280×720 / 2560×1440 | 0.11 / 0.35 | 0.17 / 1.02 | 0.79 / 1.12 | 160 | 2 | 0.101 / 0.334 | 8743 / 2859 | PASS |
+| `polygons` | 1280×720 / 2560×1440 | 0.56 / 1.42 | 1.08 / 2.18 | 1.11 / 2.18 | 1560 | 48 | 0.428 / 1.413 | 1799 / 704 | PASS |
+| `blur` | 1280×720 / 2560×1440 | 0.15 / 0.35 | 0.28 / 1.10 | 0.78 / 1.10 | 82 | 4 | 0.137 / 0.330 | 6645 / 2874 | PASS |
+
+Key takeaways:
+- **GPU has 7x–16x headroom at 1080p/1440p and 2.7x headroom at 4K** (`0.33–0.75 ms` at 720p–1440p, `2.02 ms` at 4K).
+- **CPU is the bottleneck on dense UIs (`~90%` of frame time).** `dense_app` passes 180 Hz on p50 (`5.02–5.40 ms`, 185–199 Hz) at all resolutions up to 4K, but p95 (`5.66–6.29 ms`) sits slightly above `5.56 ms` when every widget mutates on every frame without partial redraw.
+- **2x showcase cold-spike:** `controls`, `graph`, `themes`, `editor`, and `views` at 2x show a single `50–53 ms` `cpu_max` spike right after the 4 warmup frames (while `cpu_p95` stays `2.8–3.5 ms`), pointing to one-shot 2x glyph/SVG cache warmup.

@@ -13,6 +13,7 @@ time :: #import "std:temporal"
 #import "../../examples/showcase"
 #import "trame:draw"
 #import "trame:font"
+png :: #import "trame:png"
 #import "trame:platform"
 #import "trame:render"
 #import "std:collections"
@@ -24,7 +25,7 @@ DPI_2X :: 192
 WARMUP_FRAMES :: 4
 DEFAULT_FRAMES :: 8
 
-Scene_Kind :: enum { Showcase, Rounded_Rects, Overdraw, Polygons, Blur }
+Scene_Kind :: enum { Showcase, Dense_App, Rounded_Rects, Overdraw, Polygons, Blur }
 
 Bench_Scene :: struct {
 	name: string,
@@ -32,11 +33,14 @@ Bench_Scene :: struct {
 	args: []string,
 }
 
-SCENES := [8]Bench_Scene{
+SCENES := [11]Bench_Scene{
+	{"dense_app",      .Dense_App,     nil},
 	{"controls",       .Showcase,      {"--scene=controls", "--theme=Midnight", "--size=1280x720"}},
 	{"settings",       .Showcase,      {"--scene=settings", "--theme=Graphite", "--page=appearance", "--size=1280x720"}},
 	{"graph",          .Showcase,      {"--scene=graph", "--theme=Graphite", "--size=1280x720"}},
 	{"themes",         .Showcase,      {"--scene=themes", "--theme=Graphite", "--size=1280x720"}},
+	{"editor",         .Showcase,      {"--scene=editor", "--theme=Graphite", "--size=1280x720"}},
+	{"views",          .Showcase,      {"--scene=views", "--theme=Graphite", "--size=1280x720"}},
 	{"rounded_rects",  .Rounded_Rects, nil},
 	{"overdraw",       .Overdraw,      nil},
 	{"polygons",       .Polygons,      nil},
@@ -47,6 +51,8 @@ Row :: struct {
 	scene:         string,
 	scale:         int,
 	cpu_ms:        f64,
+	cpu_p95:       f64,
+	cpu_max:       f64,
 	insts:         int,
 	slug_insts:    int,
 	opaque_insts:  int,
@@ -71,11 +77,29 @@ main :: proc() {
 	scales := [2]bool{true, true}
 	frames := DEFAULT_FRAMES
 	use_gpu := false
+	logical_size := LOGICAL_SIZE
+	shot_path := ""
 
 	for a in os.args[1:] {
 		switch {
 		case a == "-gpu":
 			use_gpu = true
+		case strings.has_prefix(a, "-shot:"):
+			shot_path = a[len("-shot:"):]
+		case strings.has_prefix(a, "-size:"):
+			v := a[len("-size:"):]
+			if x := strings.index_byte(v, 'x'); x > 0 {
+				w, wok := strconv.parse_int(v[:x])
+				h, hok := strconv.parse_int(v[x + 1:])
+				if !wok || !hok || w <= 0 || h <= 0 {
+					fmt.eprintln("render_bench: -size must be WxH (got {:q})", a)
+					os.exit(2)
+				}
+				logical_size = {w, h}
+			} else {
+				fmt.eprintln("render_bench: -size must be WxH (got {:q})", a)
+				os.exit(2)
+			}
 		case strings.has_prefix(a, "-only:"):
 			parts, _ := strings.split(a[len("-only:"):], ",", context.allocator)
 			for s in parts {
@@ -99,7 +123,7 @@ main :: proc() {
 			}
 			frames = n
 		case:
-			fmt.eprintln("render_bench: unknown flag {:q} (-only:a,b -scale:1|2|both -frames:N -gpu)", a)
+			fmt.eprintln("render_bench: unknown flag {:q} (-only:a,b -scale:1|2|both -frames:N -size:WxH -shot:path -gpu)", a)
 			os.exit(2)
 		}
 	}
@@ -113,7 +137,7 @@ main :: proc() {
 		for si in 0 ..< 2 {
 			if !scales[si] { continue }
 			scale := si == 0 ? 1 : 2
-			row, info, ok := run_scene(sc, scale, frames, use_gpu)
+			row, info, ok := run_scene(sc, logical_size, scale, frames, use_gpu, shot_path)
 			if !ok {
 				fmt.eprintln("render_bench: scene {} @{}x failed", sc.name, scale)
 				os.exit(1)
@@ -121,7 +145,7 @@ main :: proc() {
 			if !adapter_printed {
 				adapter_printed = true
 				note := info.software ? " (software: GPU ms indicative only)" : ""
-				fmt.println("render_bench: backend={} adapter={:q} api={}{} frames={}", render.backend_name(), info.name, info.api, note, frames)
+				fmt.println("render_bench: backend={} adapter={:q} api={}{} size={}x{} frames={}", render.backend_name(), info.name, info.api, note, logical_size.x, logical_size.y, frames)
 			}
 			memory.free(info.name, context.allocator)
 			memory.free(info.api, context.allocator)
@@ -130,13 +154,16 @@ main :: proc() {
 	}
 
 	_ = os.write_standard_output("\n")
-	fmt.println("{:<15} {:>3} | {:>7} | {:>6} {:>5} {:>5} {:>5} {:>4} {:>4} | {:>9} {:>9} {:>9} | {:>7} {:>7} {:>7} {:>7} {:>7} {:>7}", "scene", "dpi", "cpu_ms", "insts", "slug", "opaq", "cpts", "bat", "drw", "up_1st_B", "up_std_B", "inst_std", "gpu_ms", "frame", "layer", "filter", "cpy/clr", "upload")
-	_ = os.write_standard_output("----------------+-----+---------+-------------------------------------+-------------------------------+-----------------------------------------------\n")
+	fmt.println("{:<15} {:>3} | {:>7} {:>7} {:>7} | {:>6} {:>5} {:>4} | {:>9} | {:>7} {:>7} {:>7} | {:>6} {:>5}", "scene", "dpi", "cpu_p50", "cpu_p95", "cpu_max", "insts", "opaq", "drw", "up_std_B", "gpu_ms", "frame", "filter", "est_Hz", "180Hz")
+	_ = os.write_standard_output("----------------+-----+-------------------------+-------------------+-----------+-------------------------+-------------\n")
 	for r in collections.to_slice(&rows) {
+		bottleneck := r.gpu_ok ? max(r.cpu_ms, f64(r.gpu_ms)) : r.cpu_ms
+		est_hz := bottleneck > 0.001 ? 1000.0 / bottleneck : 0.0
+		verdict := bottleneck <= (1000.0 / 180.0) ? "PASS" : "MISS"
 		if r.gpu_ok {
-			fmt.println("{:<15} {:2d}x | {:7.2f} | {:6d} {:5d} {:5d} {:5d} {:4d} {:4d} | {:9d} {:9d} {:9d} | {:7.3f} {:7.3f} {:7.3f} {:7.3f} {:7.3f} {:7.3f}", r.scene, r.scale, r.cpu_ms, r.insts, r.slug_insts, r.opaque_insts, r.clip_points, r.batches, r.draw_calls, r.first_bytes, r.steady_bytes, r.steady_inst_b, r.gpu_ms, r.draw_frame_ms, r.draw_layer_ms, r.filter_ms, r.copy_clr_ms, r.upload_ms)
+			fmt.println("{:<15} {:2d}x | {:7.2f} {:7.2f} {:7.2f} | {:6d} {:5d} {:4d} | {:9d} | {:7.3f} {:7.3f} {:7.3f} | {:6.0f} {:>5}", r.scene, r.scale, r.cpu_ms, r.cpu_p95, r.cpu_max, r.insts, r.opaque_insts, r.draw_calls, r.steady_bytes, r.gpu_ms, r.draw_frame_ms, r.filter_ms, est_hz, verdict)
 		} else {
-			fmt.println("{:<15} {:2d}x | {:7.2f} | {:6d} {:5d} {:5d} {:5d} {:4d} {:4d} | {:9d} {:9d} {:9d} |     n/a     n/a     n/a     n/a     n/a     n/a", r.scene, r.scale, r.cpu_ms, r.insts, r.slug_insts, r.opaque_insts, r.clip_points, r.batches, r.draw_calls, r.first_bytes, r.steady_bytes, r.steady_inst_b)
+			fmt.println("{:<15} {:2d}x | {:7.2f} {:7.2f} {:7.2f} | {:6d} {:5d} {:4d} | {:9d} |     n/a     n/a     n/a | {:6.0f} {:>5}", r.scene, r.scale, r.cpu_ms, r.cpu_p95, r.cpu_max, r.insts, r.opaque_insts, r.draw_calls, r.steady_bytes, est_hz, verdict)
 		}
 	}
 }
@@ -148,20 +175,82 @@ contains :: proc(list: []string, s: string) -> bool {
 }
 
 @(private = "file")
-median :: proc(xs: []f64) -> f64 {
+percentile :: proc(xs: []f64, p: f64) -> f64 {
 	if len(xs) == 0 { return 0 }
 	tmp, _ := memory.make_slice(f64, len(xs), context.temp_allocator)
 	copy(tmp, xs)
 	slice.sort(tmp)
-	return tmp[len(tmp) / 2]
+	idx := int(f64(len(tmp) - 1) * p)
+	if idx < 0 { idx = 0 }
+	if idx >= len(tmp) { idx = len(tmp) - 1 }
+	return tmp[idx]
 }
 
 @(private = "file")
-run_scene :: proc(sc: Bench_Scene, scale, frames: int, use_gpu: bool) -> (row: Row, info: render.Adapter_Info, ok: bool) {
+run_scene :: proc(sc: Bench_Scene, logical_size: [2]int, scale, frames: int, use_gpu: bool, shot_path: string) -> (row: Row, info: render.Adapter_Info, ok: bool) {
 	if sc.kind == .Showcase {
 		return run_showcase(sc, scale, frames, use_gpu)
 	}
-	return run_synthetic(sc, scale, frames, use_gpu)
+	if sc.kind == .Dense_App {
+		return run_dense_app(sc, logical_size, scale, frames, use_gpu, shot_path)
+	}
+	return run_synthetic(sc, logical_size, scale, frames, use_gpu)
+}
+
+@(private = "file")
+run_dense_app :: proc(sc: Bench_Scene, logical_size: [2]int, scale, frames: int, use_gpu: bool, shot_path: string) -> (row: Row, info: render.Adapter_Info, ok: bool) {
+	app := dense_app_open(logical_size, use_gpu)
+	if app == nil { return {}, {}, false }
+	defer dense_app_close(app)
+
+	r := &app.shared.r
+	raw_info := render.adapter_info(r)
+	info = {name = (strings.clone(raw_info.name, context.allocator) or_else ""), api = (strings.clone(raw_info.api, context.allocator) or_else ""), software = raw_info.software}
+	dpi := scale == 2 ? DPI_2X : DPI_1X
+	platform.set_offscreen_dpi(app.main.win, dpi)
+	render.resize(r, app.main.win.size)
+	render.set_partial_redraw(r, false)
+	render.set_gpu_profile(r, true)
+	render.set_depth_pass(r, true)
+
+	first_bytes := 0
+	for i in 0 ..< WARMUP_FRAMES {
+		dense_app_frame(app)
+		if i == 0 { first_bytes = render.frame_stats(r).upload_bytes }
+	}
+
+	times := collections.array_make(f64, frames, context.allocator)
+	defer collections.destroy(&times)
+	n_run := max(frames, 6)
+	for _ in 0 ..< n_run {
+		t0 := time.monotonic_now()
+		dense_app_frame(app)
+		collections.append(&times, time.duration_milliseconds(time.monotonic_since(t0)))
+	}
+	px := render.read_pixels(r)
+	if shot_path != "" && scale == 1 && len(px) == app.main.win.size.x * app.main.win.size.y * 4 {
+		encoded := png.encode(px, app.main.win.size.x, app.main.win.size.y, .Fast, context.allocator)
+		if len(encoded) > 0 {
+			_ = os.write_entire_file(shot_path, encoded)
+			memory.free(encoded, context.allocator)
+		}
+	}
+	memory.free(px, context.allocator)
+	dense_app_frame(app)
+
+	st := render.frame_stats(r)
+	ts := collections.to_slice(&times)
+	row = Row{
+		scene = sc.name, scale = scale,
+		cpu_ms = percentile(ts, 0.50),
+		cpu_p95 = percentile(ts, 0.95),
+		cpu_max = percentile(ts, 1.00),
+		insts = st.insts, slug_insts = st.slug_insts, opaque_insts = st.opaque_insts,
+		clip_points = st.clip_points, batches = st.batches, draw_calls = st.draw_calls,
+		first_bytes = first_bytes, steady_bytes = st.upload_bytes, steady_inst_b = st.inst_bytes,
+	}
+	fill_gpu_profile(&row, r)
+	return row, info, true
 }
 
 @(private = "file")
@@ -216,9 +305,12 @@ run_showcase :: proc(sc: Bench_Scene, scale, frames: int, use_gpu: bool) -> (row
 	showcase.frame(app)
 
 	st := render.frame_stats(r)
+	ts := collections.to_slice(&times)
 	row = Row{
 		scene = sc.name, scale = scale,
-		cpu_ms = median(collections.to_slice(&times)),
+		cpu_ms = percentile(ts, 0.50),
+		cpu_p95 = percentile(ts, 0.95),
+		cpu_max = percentile(ts, 1.00),
 		insts = st.insts, slug_insts = st.slug_insts, opaque_insts = st.opaque_insts,
 		clip_points = st.clip_points, batches = st.batches, draw_calls = st.draw_calls,
 		first_bytes = first_bytes, steady_bytes = st.upload_bytes, steady_inst_b = st.inst_bytes,
@@ -228,8 +320,8 @@ run_showcase :: proc(sc: Bench_Scene, scale, frames: int, use_gpu: bool) -> (row
 }
 
 @(private = "file")
-run_synthetic :: proc(sc: Bench_Scene, scale, frames: int, use_gpu: bool) -> (row: Row, info: render.Adapter_Info, ok: bool) {
-	size := [2]int{LOGICAL_SIZE.x * scale, LOGICAL_SIZE.y * scale}
+run_synthetic :: proc(sc: Bench_Scene, logical_size: [2]int, scale, frames: int, use_gpu: bool) -> (row: Row, info: render.Adapter_Info, ok: bool) {
+	size := [2]int{logical_size.x * scale, logical_size.y * scale}
 	r: render.Renderer
 	if !render.init_offscreen(&r, size, software = !use_gpu) { return {}, {}, false }
 	defer render.destroy(&r)
@@ -330,9 +422,12 @@ run_synthetic :: proc(sc: Bench_Scene, scale, frames: int, use_gpu: bool) -> (ro
 	submit_one(&r, &dc, sc, size, scale)
 
 	st := render.frame_stats(&r)
+	ts := collections.to_slice(&times)
 	row = Row{
 		scene = sc.name, scale = scale,
-		cpu_ms = median(collections.to_slice(&times)),
+		cpu_ms = percentile(ts, 0.50),
+		cpu_p95 = percentile(ts, 0.95),
+		cpu_max = percentile(ts, 1.00),
 		insts = st.insts, slug_insts = st.slug_insts, opaque_insts = st.opaque_insts,
 		clip_points = st.clip_points, batches = st.batches, draw_calls = st.draw_calls,
 		first_bytes = first_bytes, steady_bytes = st.upload_bytes, steady_inst_b = st.inst_bytes,

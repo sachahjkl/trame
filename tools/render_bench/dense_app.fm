@@ -1,0 +1,504 @@
+// Dense live-updating Trame application scene for 180 Hz rendering benchmarks.
+// Combines real trame:ui widgets, a live 40-row telemetry table, a 36-item sidebar tree,
+// animated 3-channel vector waveforms, inspector controls, a live log well, and a
+// frosted-glass backdrop HUD overlay, mutating state every frame.
+#module render_bench
+
+fmt :: #import "std:format"
+#import "std:math"
+#import "std:memory"
+#import "std:strings"
+#import "trame:draw"
+host :: #import "trame:host"
+lucide :: #import "trame:lucide"
+#import "trame:platform"
+#import "trame:render"
+#import "trame:ui"
+
+Dense_App :: struct {
+	shared:      host.Shared,
+	main:        host.Host,
+	choice:      ui.Theme_Choice,
+	shown:       ui.Theme_Shown,
+	search:      ui.Line_Edit,
+	tick:        int,
+	active_tab:  int,
+	active_item: int,
+	quality:     int,
+	gain:        f32,
+	threshold:   f32,
+	mode:        int,
+}
+
+@(private = "file")
+DENSE_TABS := [6]string{
+	"Overview", "Telemetry", "Traces", "Memory", "Shaders", "Console",
+}
+
+@(private = "file")
+DENSE_FILES := [12]string{
+	"vk_frame.fm", "vk_core.fm", "depth_sort.fm", "inst_diff.fm",
+	"slug_atlas.fm", "layer_cache.fm", "damage.fm", "pacer.fm",
+	"layout.fm", "draw_ui.fm", "line_edit.fm", "docking.fm",
+}
+
+@(private = "file")
+DENSE_STATUS_LABELS := [4]string{"OK", "BUSY", "WARN", "IDLE"}
+
+@(private = "file")
+DENSE_STATUS_HUES := [4]ui.Hue{.Green, .Blue, .Yellow, .Purple}
+
+dense_app_open :: proc(size: [2]int, use_gpu: bool) -> ^Dense_App {
+	app, err := memory.new(Dense_App, context.allocator)
+	if err != nil || app == nil { return nil }
+	app.choice = {name = "Graphite", mode = .Dark, finish = .Machined, glow = 1}
+	app.quality = 84
+	app.gain = 0.62
+	app.threshold = 0.38
+	app.mode = 1
+
+	if !host.host_open(&app.main, &app.shared, {
+		title = "Trame Dense App Benchmark",
+		size = size,
+		headless = true,
+		headless_gpu = use_gpu,
+	}, dense_app_build, app) {
+		memory.free(app, context.allocator)
+		return nil
+	}
+	app.main.state.icon_font = ui.lucide_icons()
+	ui.set_animations(&app.main.state, .On)
+	app.main.params = dense_app_params
+	ui.line_edit_set(&app.search, "vk_frame")
+	return app
+}
+
+dense_app_close :: proc(app: ^Dense_App) {
+	if app == nil { return }
+	ui.line_edit_destroy(&app.search)
+	host.host_close(&app.main)
+	memory.free(app, context.allocator)
+}
+
+dense_app_frame :: proc(app: ^Dense_App) {
+	app.tick += 1
+	// Mutate live UI state every frame so text, layout, bars, and waveforms stay dynamic.
+	phase := f32(app.tick) * 0.08
+	app.gain = 0.5 + 0.35 * math.sin(phase)
+	app.threshold = 0.4 + 0.25 * math.cos(phase * 0.7)
+	app.quality = 60 + int(35.0 * (0.5 + 0.5 * math.sin(phase * 0.5)))
+	app.active_item = (app.tick / 8) % 36
+	app.active_tab = (app.tick / 30) % len(DENSE_TABS)
+	host.host_frame(&app.main)
+}
+
+@(private = "file")
+dense_app_params :: proc(h: ^host.Host, p: ^ui.Build_Params) {
+	app := (^Dense_App)(h.user)
+	if ui.theme_show(&app.shared.theme, ui.THEMES[:], app.choice, &app.shown, render.blend_space(&app.shared.r)) {
+		h.background = ui.theme_lookup(&app.shared.theme, {}, "background")
+	}
+}
+
+@(private = "file")
+dense_app_build :: proc(h: ^host.Host, size: host.Vec2) {
+	app := (^Dense_App)(h.user)
+	em := ui.font_size()
+
+	ui.next({width = ui.fill(), height = ui.fill(), axis = .Y})
+	if ui.column(id = "###dense_root") {
+		dense_toolbar(app, em)
+
+		ui.next({width = ui.fill(), height = ui.fill(), axis = .X})
+		if ui.row(id = "###dense_body") {
+			dense_sidebar(app, em)
+			dense_center(app, em)
+			dense_inspector(app, em)
+		}
+
+		dense_status_bar(app, em)
+	}
+
+	// Floating frosted-glass HUD overlay over live-moving content.
+	ui.next({
+		width = ui.px(math.round(em * 18)),
+		height = ui.px(math.round(em * 4.4)),
+	})
+	hud := ui.build_box({.Floating_X, .Floating_Y}, "###frosted_hud")
+	hud.fixed_pos = {math.round(em * 19.5), math.round(em * 5.0)}
+	hud.custom = dense_frosted_hud_draw
+	hud.custom_user = app
+}
+
+@(private = "file")
+dense_toolbar :: proc(app: ^Dense_App, em: f32) {
+	ui.next({
+		width = ui.fill(),
+		height = ui.px(math.round(em * 2.8)),
+		axis = .X,
+		cross = .Center,
+		gap = {math.round(em * 0.45), 0},
+		bg = ui.theme_lookup(&app.shared.theme, {}, "background"),
+	})
+	if ui.row(id = "###toolbar") {
+		ui.spacer(ui.px(em * 0.6))
+		ui.dot("###live_dot", math.round(em * 0.65), .Success)
+		ui.next({width = ui.text_size(), height = ui.text_size(), font_size = math.round(em * 1.05), text_pad = 0})
+		ui.label("Trame Profiler###app_title")
+		ui.spacer(ui.px(em * 0.8))
+
+		ui.button("###tb_run", "Run", lucide.PLAY, {intent = .Primary})
+		ui.button("###tb_trace", "Trace", lucide.ACTIVITY, {face = .Raised})
+		ui.button("###tb_filter", "Filter", lucide.FILTER, {face = .Toggled})
+		ui.button("###tb_export", "Export", lucide.DOWNLOAD, {face = .Raised})
+		ui.button("###tb_compare", "Compare", lucide.LAYOUT_DASHBOARD, {face = .Raised})
+
+		ui.spacer(ui.px(em * 0.4))
+		ui.next({width = ui.px(math.round(em * 14)), height = ui.px(ui.control_height())})
+		ui.line_edit("###tb_search", &app.search, {placeholder = "Filter modules..."})
+
+		ui.spacer(ui.fill())
+		fill, ink := ui.soft_pair(ui.hue_color(.Cyan))
+		ui.next({
+			width = ui.text_size(em * 0.8),
+			height = ui.px(math.round(em * 1.4)),
+			bg = fill, fg = ink,
+			radius = math.round(em * 0.7),
+			font = ui.mono_font(),
+			font_size = math.round(em * 0.84),
+			text_align = .Center,
+		})
+		ui.build_box({.Draw_Background, .Draw_Text, .No_Text_Trunc}, fmt.temp("frame #{:04d}###tb_frame", app.tick))
+		ui.spacer(ui.px(em * 0.6))
+	}
+}
+
+@(private = "file")
+dense_sidebar :: proc(app: ^Dense_App, em: f32) {
+	ui.next({
+		width = ui.px(math.round(em * 14.5)),
+		height = ui.fill(),
+		axis = .Y,
+		bg = ui.theme_lookup(&app.shared.theme, {}, "background"),
+	})
+	if ui.column(id = "###sidebar") {
+		ui.spacer(ui.px(em * 0.5))
+		ui.next({width = ui.fill(), height = ui.px(math.round(em * 1.6)), axis = .X, cross = .Center})
+		if ui.row(id = "###sb_hdr") {
+			ui.spacer(ui.px(em * 0.7))
+			if ui.tags("weak") {
+				ui.next({width = ui.fill(), height = ui.text_size(), font_size = math.round(em * 0.82), text_pad = 0})
+				ui.label("MODULES (36)###sb_title")
+			}
+		}
+
+		ui.next({width = ui.fill(), height = ui.fill(), axis = .Y})
+		if ui.scroll_y("###sb_scroll") {
+			for i in 0 ..< 36 {
+				name := DENSE_FILES[i % len(DENSE_FILES)]
+				selected := i == app.active_item
+				sel_fill, _ := ui.soft_pair(ui.hue_color(.Accent))
+				bg := selected ? sel_fill : draw.Color{0, 0, 0, 0}
+				ui.next({
+					width = ui.fill(),
+					height = ui.px(math.round(em * 1.75)),
+					axis = .X,
+					cross = .Center,
+					bg = bg,
+					radius = math.round(em * 0.3),
+				})
+				if ui.row(id = fmt.temp("###sb_item_{}", i)) {
+					ui.spacer(ui.px(em * 0.6 + f32(i % 3) * em * 0.55))
+					ui.next({width = ui.px(em * 1.1), height = ui.px(em * 1.1), font = ui.lucide_icons(), font_size = math.round(em * 0.9), text_align = .Center, text_pad = 0})
+					icon := (i % 3) == 0 ? lucide.FOLDER : lucide.FILE_CODE
+					ui.build_box({.Draw_Text, .No_Text_Trunc}, fmt.temp("{}###ico", icon))
+					ui.spacer(ui.px(em * 0.35))
+					ui.next({width = ui.fill(), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.84), text_pad = 0})
+					ui.label(fmt.temp("{:02d}_{}###lbl", i, name))
+					if ui.tags("weak") {
+						ui.next({width = ui.text_size(em * 0.3), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.78), text_pad = 0})
+						ui.label(fmt.temp("{}###cnt", 12 + ((i * 7 + app.tick) % 88)))
+					}
+					ui.spacer(ui.px(em * 0.5))
+				}
+			}
+		}
+	}
+}
+
+@(private = "file")
+dense_center :: proc(app: ^Dense_App, em: f32) {
+	ui.next({width = ui.fill(), height = ui.fill(), axis = .Y, gap = {0, math.round(em * 0.5)}})
+	if ui.column(id = "###center") {
+		// Tab bar
+		ui.next({
+			width = ui.fill(),
+			height = ui.px(math.round(em * 2.3)),
+			axis = .X,
+			cross = .Center,
+			gap = {math.round(em * 0.3), 0},
+		})
+		if ui.row(id = "###tabs") {
+			ui.spacer(ui.px(em * 0.5))
+			for tab, i in DENSE_TABS {
+				ui.button(fmt.temp("###tab_{}", i), tab, o = {face = app.active_tab == i ? .Toggled : .Raised})
+			}
+		}
+
+		// Live 3-channel vector waveform chart
+		ui.next({width = ui.fill(), height = ui.px(math.round(em * 10.5)), axis = .X})
+		if ui.row(id = "###chart_pad") {
+			ui.spacer(ui.px(em * 0.6))
+			ui.next({
+				width = ui.fill(),
+				height = ui.fill(),
+				bg = {0.07, 0.08, 0.10, 1},
+				radius = math.round(em * 0.5),
+			})
+			chart := ui.build_box({.Draw_Background, .Clip}, "###waveform_chart")
+			chart.custom = dense_waveform_draw
+			chart.custom_user = app
+			ui.spacer(ui.px(em * 0.6))
+		}
+
+		// Dense 40-row live telemetry table
+		ui.next({width = ui.fill(), height = ui.fill(), axis = .X})
+		if ui.row(id = "###table_pad") {
+			ui.spacer(ui.px(em * 0.6))
+			ui.next({width = ui.fill(), height = ui.fill(), axis = .Y})
+			if ui.column(id = "###table_wrap") {
+				// Table header
+				ui.next({width = ui.fill(), height = ui.px(math.round(em * 1.7)), axis = .X, cross = .Center})
+				if ui.row(id = "###tbl_hdr") {
+					if ui.tags("weak") {
+						ui.next({width = ui.px(em * 6.5), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.8), text_pad = 0})
+						ui.label("SERVICE###h0")
+						ui.next({width = ui.px(em * 4.8), height = ui.pct(1), font_size = math.round(em * 0.8), text_pad = 0})
+						ui.label("STATE###h1")
+						ui.next({width = ui.px(em * 5.8), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.8), text_pad = 0})
+						ui.label("LATENCY###h2")
+						ui.next({width = ui.fill(), height = ui.pct(1), font_size = math.round(em * 0.8), text_pad = 0})
+						ui.label("LOAD###h3")
+						ui.next({width = ui.px(em * 5.5), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.8), text_pad = 0})
+						ui.label("REQ/S###h4")
+					}
+				}
+
+				ui.next({width = ui.fill(), height = ui.fill(), axis = .Y})
+				if ui.scroll_y("###tbl_scroll") {
+					for i in 0 ..< 40 {
+						st_idx := (i + app.tick / 16) % 4
+						load := 0.15 + 0.8 * (0.5 + 0.5 * math.sin(f32(app.tick) * 0.07 + f32(i) * 0.45))
+						lat_ms := 0.4 + load * 4.2
+						reqs := 120 + int(load * 860.0)
+
+						ui.next({
+							width = ui.fill(),
+							height = ui.px(math.round(em * 1.7)),
+							axis = .X,
+							cross = .Center,
+							gap = {math.round(em * 0.4), 0},
+						})
+						if ui.row(id = fmt.temp("###row_{}", i)) {
+							ui.next({width = ui.px(em * 6.2), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.84), text_pad = 0})
+							ui.label(fmt.temp("svc-{:02d}###c0", i))
+
+							fill, ink := ui.soft_pair(ui.hue_color(DENSE_STATUS_HUES[st_idx]))
+							ui.next({
+								width = ui.px(em * 3.8),
+								height = ui.px(math.round(em * 1.2)),
+								bg = fill, fg = ink,
+								radius = math.round(em * 0.6),
+								font = ui.mono_font(),
+								font_size = math.round(em * 0.76),
+								text_align = .Center,
+							})
+							ui.build_box({.Draw_Background, .Draw_Text, .No_Text_Trunc}, fmt.temp("{}###c1", DENSE_STATUS_LABELS[st_idx]))
+
+							ui.next({width = ui.px(em * 5.4), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.84), text_pad = 0})
+							ui.label(fmt.temp("{:.2f} ms###c2", lat_ms))
+
+							ui.next({width = ui.fill(), height = ui.px(math.round(em * 0.45))})
+							ui.progress(fmt.temp("###bar_{}", i), load)
+
+							ui.next({width = ui.px(em * 5.2), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.84), text_pad = 0})
+							ui.label(fmt.temp("{}###c4", reqs))
+						}
+					}
+				}
+			}
+			ui.spacer(ui.px(em * 0.6))
+		}
+	}
+}
+
+@(private = "file")
+dense_inspector :: proc(app: ^Dense_App, em: f32) {
+	ui.next({
+		width = ui.px(math.round(em * 19.5)),
+		height = ui.fill(),
+		axis = .Y,
+		bg = ui.theme_lookup(&app.shared.theme, {}, "background"),
+	})
+	if ui.column(id = "###inspector") {
+		ui.next({width = ui.fill(), height = ui.fill(), axis = .Y})
+		if ui.scroll_y("###insp_scroll") {
+			ui.spacer(ui.px(em * 0.5))
+			ui.next({width = ui.fill(), height = ui.children_sum(), axis = .X})
+			if ui.row(id = "###insp_pad") {
+				ui.spacer(ui.px(em * 0.6))
+				ui.next({width = ui.fill(), height = ui.children_sum(), axis = .Y, gap = {0, math.round(em * 0.6)}})
+				if ui.column(id = "###insp_cards") {
+					if ui.card("Pipeline Controls", lucide.SLIDERS_HORIZONTAL) {
+						if ui.form_row("Quality") { ui.number("###insp_q", &app.quality, lo = 1, hi = 100, unit = "%", slider = true) }
+						if ui.form_row("Gain") { ui.slider("###insp_gain", &app.gain, 0, 1, 0.01, "{:.2f}") }
+						if ui.form_row("Threshold") { ui.slider("###insp_thr", &app.threshold, 0, 1, 0.01, "{:.2f}") }
+						if ui.form_row("Mode") {
+							modes := [3]string{"Fast", "Balanced", "Exact"}
+							ui.segmented("###insp_mode", modes[:], &app.mode)
+						}
+						ui.next({width = ui.fill(), height = ui.px(em * 1.8), axis = .X, cross = .Center, gap = {em * 0.5, 0}})
+						if ui.row(id = "###insp_busy") {
+							ui.spinner("###insp_spin", math.round(em * 1.0))
+							ui.next({width = ui.fill(), height = ui.px(math.round(em * 0.45))})
+							ui.progress("###insp_prog", app.gain)
+						}
+					}
+
+					if ui.card("Quick Actions", lucide.ZAP) {
+						ui.next({width = ui.fill(), height = ui.children_sum(), axis = .X, gap = {em * 0.35, em * 0.35}})
+						ui.push_parent(ui.build_box({.Wrap}, "###act_wrap"))
+						ui.button("###a1", "Capture", lucide.CAMERA, {intent = .Primary})
+						ui.button("###a2", "Reset", lucide.ROTATE_CCW, {intent = .Warning})
+						ui.button("###a3", "Save", lucide.SAVE, {intent = .Success})
+						ui.button("###a4", "Clear", lucide.TRASH_2, {intent = .Danger})
+						ui.pop_parent()
+
+						ui.next({width = ui.fill(), height = ui.px(em * 1.8), axis = .X, cross = .Center, gap = {em * 0.25, 0}})
+						if ui.row(id = "###insp_keys") {
+							ui.kbd("Ctrl")
+							ui.kbd("Shift")
+							ui.kbd("R")
+						}
+					}
+
+					if ui.card("Live Stream", lucide.TERMINAL) {
+						ui.next({width = ui.fill(), height = ui.children_sum(), radius = math.round(em * 0.4)})
+						if ui.well("###log_well") {
+							ui.spacer(ui.px(em * 0.35))
+							for i in 0 ..< 10 {
+								ev := app.tick + i
+								ui.next({width = ui.fill(), height = ui.px(em * 1.3), axis = .X})
+								if ui.row(id = fmt.temp("###log_{}", i)) {
+									ui.spacer(ui.px(em * 0.5))
+									ui.next({width = ui.fill(), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.78), text_pad = 0})
+									ui.label(fmt.temp("[{:04d}] pass={} ok###ll", ev, DENSE_FILES[ev % len(DENSE_FILES)]))
+								}
+							}
+							ui.spacer(ui.px(em * 0.35))
+						}
+					}
+				}
+				ui.spacer(ui.px(em * 0.6))
+			}
+			ui.spacer(ui.px(em * 0.6))
+		}
+	}
+}
+
+@(private = "file")
+dense_status_bar :: proc(app: ^Dense_App, em: f32) {
+	ui.next({
+		width = ui.fill(),
+		height = ui.px(math.round(em * 1.9)),
+		axis = .X,
+		cross = .Center,
+		gap = {math.round(em * 0.7), 0},
+		bg = ui.theme_lookup(&app.shared.theme, {}, "background"),
+	})
+	if ui.row(id = "###status_bar") {
+		ui.spacer(ui.px(em * 0.6))
+		ui.dot("###sb_dot", math.round(em * 0.55), .Info)
+		ui.next({width = ui.text_size(), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.8), text_pad = 0})
+		ui.label("vulkan:ready###st_vk")
+		ui.next({width = ui.text_size(), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.8), text_pad = 0})
+		ui.label(fmt.temp("target: 180 Hz (5.56 ms)###st_hz"))
+		ui.spacer(ui.fill())
+		ui.next({width = ui.text_size(), height = ui.pct(1), font = ui.mono_font(), font_size = math.round(em * 0.8), text_pad = 0})
+		ui.label(fmt.temp("tick={}  gain={:.2f}###st_tick", app.tick, app.gain))
+		ui.spacer(ui.px(em * 0.6))
+	}
+}
+
+@(private = "file")
+dense_waveform_draw :: proc(box: ^ui.Box, user: rawptr, dc: ^draw.Context) {
+	app := (^Dense_App)(user)
+	r := box.rect
+	w := r.max.x - r.min.x
+	h := r.max.y - r.min.y
+	if w <= 8 || h <= 8 { return }
+
+	// Background grid lines
+	for g in 1 ..< 5 {
+		y := r.min.y + h * (f32(g) / 5.0)
+		draw.rect(dc, {{r.min.x + 8, y}, {r.max.x - 8, y + 1}}, {1, 1, 1, 0.06})
+	}
+	for g in 1 ..< 8 {
+		x := r.min.x + w * (f32(g) / 8.0)
+		draw.rect(dc, {{x, r.min.y + 8}, {x + 1, r.max.y - 8}}, {1, 1, 1, 0.05})
+	}
+
+	// Three animated signal channels (filled area + stroked line)
+	stroke_cols := [3]draw.Color{
+		{0.32, 0.72, 1.0, 0.95},
+		{0.34, 0.88, 0.58, 0.90},
+		{0.96, 0.64, 0.28, 0.85},
+	}
+	fill_cols := [3]draw.Color{
+		{0.32, 0.72, 1.0, 0.14},
+		{0.34, 0.88, 0.58, 0.10},
+		{0.96, 0.64, 0.28, 0.08},
+	}
+
+	p_line := draw.path_make()
+	defer draw.path_destroy(&p_line)
+	p_area := draw.path_make()
+	defer draw.path_destroy(&p_area)
+
+	samples :: 48
+	t := f32(app.tick) * 0.12
+	for ch in 0 ..< 3 {
+		draw.path_clear(&p_line)
+		draw.path_clear(&p_area)
+		freq := 0.22 + f32(ch) * 0.11
+		amp := 0.24 - f32(ch) * 0.04
+		base_y := r.min.y + h * (0.42 + f32(ch) * 0.14)
+		for k in 0 ..< samples {
+			u := f32(k) / f32(samples - 1)
+			x := r.min.x + 10 + u * (w - 20)
+			y := base_y - (math.sin(t + f32(k) * freq) * 0.65 + math.cos(t * 0.6 + f32(k) * freq * 1.9) * 0.35) * (h * amp)
+			if k == 0 {
+				draw.path_move_to(&p_line, {x, y})
+				draw.path_move_to(&p_area, {x, r.max.y - 8})
+				draw.path_line_to(&p_area, {x, y})
+			} else {
+				draw.path_line_to(&p_line, {x, y})
+				draw.path_line_to(&p_area, {x, y})
+			}
+		}
+		draw.path_line_to(&p_area, {r.max.x - 10, r.max.y - 8})
+		draw.path_close(&p_area)
+		draw.path_fill(dc, &p_area, fill_cols[ch])
+		draw.path_stroke(dc, &p_line, 2.0, stroke_cols[ch])
+	}
+}
+
+@(private = "file")
+dense_frosted_hud_draw :: proc(box: ^ui.Box, user: rawptr, dc: ^draw.Context) {
+	r := box.rect
+	rad := f32(12)
+	f := [1]draw.Filter{draw.filter_blur(10)}
+	draw.backdrop(dc, r, {rad, rad, rad, rad}, f[:])
+	draw.rect(dc, r, {0.10, 0.13, 0.18, 0.55}, rad)
+	draw.rect(dc, r, {0.55, 0.72, 0.95, 0.35}, rad, border = 1)
+}
