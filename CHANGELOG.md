@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.388.0] - 2026-12-08 09:53
+
+### Changed
+- **Formula `v0.14.0` and scoped closures in `font`**: upgraded the pinned Formula compiler to `v0.14.0` (`24b4f2a`) and replaced the `user: rawptr` parameter on `font.atlas_sync_page` (`font.Upload_Proc`) and `font.slug_sync_page` (`font.Slug_Upload_Proc`) with non-allocating `proc[..]` scoped closures.
+
 ## [0.387.0] - 2026-12-07 14:44
 
 ### Removed
@@ -5747,6 +5752,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.388.0]: https://github.com/sachahjkl/trame/releases/tag/v0.388.0
 [0.387.0]: https://github.com/sachahjkl/trame/releases/tag/v0.387.0
 [0.386.0]: https://github.com/sachahjkl/trame/releases/tag/v0.386.0
 [0.385.1]: https://github.com/sachahjkl/trame/releases/tag/v0.385.1
