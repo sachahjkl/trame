@@ -409,3 +409,19 @@ Instrumented `host`, `ui`, and `render` with zero-overhead optional `^trace.Trac
 | **Total `host.frame`** | **5,399.9** | **100%** | **4,431.2** | **100%** | **2,688.5** | **100%** |
 
 `ui.draw_tree.boxes` and `host.build_app` together account for **83%–86%** of CPU frame time across all three apps. Vulkan command recording (`vk.frame_walk`), ring upload (`vk.upload_ring`), and present (`vk.frame_end`) combined take under `100 µs` (`< 2%`).
+
+### Trace-Driven CPU Optimizations (RTX 4070 SUPER, 60 frames)
+
+Inner-zone tracing (`ui.draw.text`, `ui.build.colors`, `vk.depth_plan`) identified three immediate hotspots:
+1. **`glyph_texture` (`src/draw/text.fm`)**: called `font.atlas_page_info` (which acquires `atlas_lock`) once per glyph (~2,400 locks/frame). Added per-frame `verified_frame` caching on `Glyph_Tex` (invalidated in `text_begin_frame` and `text_device_reset`) so each atlas page checks `atlas_page_info` at most once per frame.
+2. **`build_box` color lookup (`src/ui/state.fm`, `src/ui/types.fm`)**: called `color("background")`, `color("border")`, and `color("text")` on every box (~7 map lookups + 3 string hashes per box). Added a 1-slot `base_colors` cache on `ui.State` keyed by `tags_key` (cleared in `begin_build`).
+3. **`depth_plan_build` (`src/render/depth_sort.fm`)**: passed 144-byte `Rect_Inst` by value across 4 loops (~1.4 MB of stack copies per frame). Changed `inst_is_opaque` to take `^Rect_Inst` and indexed by pointer.
+
+Measured before -> after on `NVIDIA GeForce RTX 4070 SUPER` (uninstrumented 60-frame median / p95):
+
+| Scene | Before p50 / p95 (ms) | After p50 / p95 (ms) | Est. Hz (before -> after) | Zone impact |
+|---|---:|---:|---:|---|
+| `dense_app` 720p (1x) | 5.02 / 5.66 | **4.72 / 5.21** | 199 -> **212 Hz** (p95 now PASS) | `vk.depth_plan` 327 -> **121 µs** (-63%) |
+| `dense_app` 1440p (2x) | 5.08 / 6.29 | **4.78 / 5.61** | 197 -> **209 Hz** | `ui.build.colors` 462 -> **217 µs** (-53%) |
+| `controls` 720p / 1440p | 2.66 / 2.79 | **2.49 / 2.48** | 375/358 -> **401/403 Hz** | `ui.build_box` 1367 -> **1028 µs** (-25%) |
+| `settings` 720p (1x) | 4.65 / 5.02 | **4.23 / 4.60** | 215 -> **236 Hz** | `ui.draw.text` 1961 -> **1841 µs** (-6%) |
