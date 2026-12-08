@@ -444,3 +444,15 @@ Total improvement from initial 180 Hz audit baseline -> after Round 2 (`NVIDIA G
 | `themes` 720p / 1440p | 3.00 / 2.87 | **2.14 / 2.16** | **-29% / -25%** | **468 / 463 Hz** | PASS |
 | `editor` 720p / 1440p | 2.61 / 2.65 | **1.91 / 1.94** | **-27% / -27%** | **523 / 516 Hz** | PASS |
 | `views` 720p / 1440p | 2.35 / 2.27 | **1.57 / 1.57** | **-33% / -31%** | **639 / 638 Hz** | PASS |
+
+### Round 3: Scroll-Clipped Culling, Single-Lookup `build_box`, and Windows Startup Audit
+
+6. **Clipped-child culling (`src/ui/draw_ui.fm`)**: `draw_box` skips direct children of scroll-clipped containers (`.Clip` + `.View_Scroll_Y`/`.View_Scroll_X`) whose padded rect is disjoint from the clip rect.
+7. **Single-lookup `build_box` (`src/ui/state.fm`)**: eliminated the duplicate `s.boxes` map lookup between sibling collision check and `touch_box`.
+   - `dense_app` 720p: **3.64 ms** (p95 **3.89 ms**, max **4.24 ms**, **274 Hz**).
+   - `dense_app` 1080p: **3.82 ms** (p95 **4.40 ms**, max **5.18 ms**, **262 Hz**).
+   - `dense_app` 1440p (2x): **3.72 ms** (p95 **4.73 ms**, max **5.30 ms**, **268 Hz**).
+8. **50 ms 2x cold-start spike diagnosed**: traced to `SLUG_ATLAS_FRAME_BUDGET :: 65536` (`src/font/slug_atlas.fm`), which spends ~50 ms/frame CPU-rasterizing 2x Slug glyphs for the first 6 frames before hitting 516 Hz steady state. Kept at `65536` for now (lowering to `2048`/`8192` drops the spike to `7–11 ms` but stretches warmup across 35–150 frames and breaks `tests/slug_atlas` single-frame cache assertions); moving Slug atlas rasterization to a background worker thread is the clean long-term fix.
+9. **Windows startup regression fixed (`src/host/host.fm`, `src/render/api.fm`, `src/render/d12_agility.fm`)**:
+   - Root cause: `host_open` called `render.backend_choose(software = false)` synchronously on the main UI thread before `preload_device` and `CreateWindowExW`. `d12_probe` loaded/SHA-256-verified the 14 MB Agility SDK `D3D12Core.dll` and created a throwaway `ID3D12Device` (~400–600 ms) on the main thread, defeating `cpu_first` instant window startup even on single-backend D3D12 builds.
+   - Fix: guarded `host_open`'s `backend_choose` call behind `#if render.DUAL_BACKEND`, and added a 32-byte adapter+driver+Agility probe cache (`%LOCALAPPDATA%\trame\d3d12\probe_v1.cache`) in `d12_probe` keyed by `(VendorId, DeviceId, SubSysId, Revision, UMDVersion, D12_AGILITY_SDK_VERSION, D12_SHADER_MODEL)` so warm Windows launches return in `< 1 ms` and restore instant `cpu_first` startup while `preload_device` builds the real D3D12 device on its background thread.

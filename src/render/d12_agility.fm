@@ -431,6 +431,82 @@ d12_enumerate_hardware_adapters :: proc(factory: ^dxgi.IFactory4, allocator: All
 // GPU fits), and never falls back to WARP when a hardware adapter exists. WARP is probed only when `software` is requested or
 // when no hardware DXGI adapter exists at all (e.g. a GPU-less VM or CI runner).
 @(private)
+// Cached result of d12_probe(software = false) on this hardware adapter + driver + Agility SDK version.
+// Avoids a synchronous 400-600 ms Agility SDK load + throwaway D3D12CreateDevice on the main UI thread
+// before CreateWindowExW on every warm launch, restoring instant cpu_first startup.
+@(private)
+D12_Probe_Cache :: struct {
+	magic:           u32,
+	agility_version: u32,
+	shader_model:    u32,
+	vendor_id:       u32,
+	device_id:       u32,
+	subsys_id:       u32,
+	revision:        u32,
+	sm69_ok:         u32,
+	umd_version:     u64,
+}
+
+@(private) D12_PROBE_CACHE_MAGIC :: u32(0x544D5031) // "TMP1"
+
+@(private)
+d12_probe_cache_paths :: proc(allocator: Allocator) -> (dir, file: string, ok: bool) {
+	root := os.get_env("LOCALAPPDATA", allocator)
+	if root == "" { return "", "", false }
+	d, derr := strings.join([]string{root, "trame", "d3d12"}, "/", allocator)
+	if derr != .None { return "", "", false }
+	p, perr := strings.join([]string{d, "probe_v1.cache"}, "/", allocator)
+	return d, p, perr == .None
+}
+
+@(private)
+d12_adapter_probe_key :: proc(adapter: ^dxgi.IAdapter1) -> (key: D12_Probe_Cache, ok: bool) {
+	desc: dxgi.ADAPTER_DESC1
+	if hr_failed(adapter.GetDesc1(adapter, &desc)) { return {}, false }
+	umd: dxgi.LARGE_INTEGER
+	// IDXGIDevice UUID queries the installed user-mode display driver version without creating a D3D12 device.
+	if hr_failed(adapter.CheckInterfaceSupport(adapter, dxgi.IDevice_UUID, &umd)) { return {}, false }
+	return D12_Probe_Cache{
+		magic = D12_PROBE_CACHE_MAGIC,
+		agility_version = D12_AGILITY_SDK_VERSION,
+		shader_model = u32(D12_SHADER_MODEL),
+		vendor_id = desc.VendorId,
+		device_id = desc.DeviceId,
+		subsys_id = desc.SubSysId,
+		revision = desc.Revision,
+		umd_version = u64(umd),
+	}, true
+}
+
+@(private)
+d12_probe_cache_hit :: proc(adapter: ^dxgi.IAdapter1) -> (hit: bool, sm69_ok: bool) {
+	key, key_ok := d12_adapter_probe_key(adapter)
+	if !key_ok { return false, false }
+	_, p, p_ok := d12_probe_cache_paths(context.temp_allocator)
+	if !p_ok { return false, false }
+	raw, read_ok := os.read_entire_file(p, context.temp_allocator)
+	if !read_ok || len(raw) != size_of(D12_Probe_Cache) { return false, false }
+	saved := (^D12_Probe_Cache)(raw_data(raw))^
+	if saved.magic != key.magic || saved.agility_version != key.agility_version || saved.shader_model != key.shader_model ||
+		saved.vendor_id != key.vendor_id || saved.device_id != key.device_id || saved.subsys_id != key.subsys_id ||
+		saved.revision != key.revision || saved.umd_version != key.umd_version {
+		return false, false
+	}
+	return true, saved.sm69_ok != 0
+}
+
+@(private)
+d12_probe_cache_store :: proc(adapter: ^dxgi.IAdapter1, sm69_ok: bool) {
+	key, key_ok := d12_adapter_probe_key(adapter)
+	if !key_ok { return }
+	key.sm69_ok = sm69_ok ? 1 : 0
+	dir, p, p_ok := d12_probe_cache_paths(context.temp_allocator)
+	if !p_ok { return }
+	_ = os.make_directory_all(dir)
+	bytes := ([^]u8)(&key)[:size_of(D12_Probe_Cache)]
+	_ = os.write_entire_file(p, bytes)
+}
+
 d12_probe :: proc(software: bool) -> (ok: bool, err: Init_Error, why: string) {
 	if fault_hit(.D3D_Device) { return false, .No_Driver, "Direct3D 12 gives no device (fault)" }
 	factory: ^dxgi.IFactory4
@@ -457,13 +533,24 @@ d12_probe :: proc(software: bool) -> (ok: bool, err: Init_Error, why: string) {
 	adapters := d12_enumerate_hardware_adapters(factory, context.temp_allocator)
 	defer for a in adapters { a.Release(a) }
 	if len(adapters) > 0 {
+		use_cache := !fault_armed(.D3D_Device) && !fault_armed(.D3D_Shader_Model) && !d12_force_no_sm69()
+		if use_cache {
+			if hit, sm69_ok := d12_probe_cache_hit(adapters[0]); hit {
+				if sm69_ok { return true, .None, "" }
+				return false, .Shader_Model, fmt.temp("cached adapter lacks {}", d12_model_text(D12_SHADER_MODEL))
+			}
+		}
 		last_err := Init_Error.No_Driver
 		last_why := "Direct3D 12 gives no device"
-		for a in adapters {
+		for a, idx in adapters {
 			a_ok, a_err, a_why := probe_one(a)
-			if a_ok { return true, .None, "" }
+			if a_ok {
+				if use_cache && idx == 0 { d12_probe_cache_store(a, true) }
+				return true, .None, ""
+			}
 			if a_err == .Shader_Model || last_err != .Shader_Model { last_err, last_why = a_err, a_why }
 		}
+		if use_cache && last_err == .Shader_Model { d12_probe_cache_store(adapters[0], false) }
 		return false, last_err, last_why
 	}
 
