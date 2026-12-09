@@ -5,6 +5,19 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.389.0] - 2026-12-09 12:47
+
+### Added
+- **Optional `std:devenv/trace` frame instrumentation (`host.host_set_tracer`).** Attach a `trace.Tracer` to any `host.Host` to record zero-overhead CPU timeline zones across host, UI build/layout/draw, and Vulkan submission, and export Perfetto JSON via `tk render_bench -profile` or `-trace:<path>`.
+
+### Changed
+- **Pure-Formula HTTP and WebSocket client on Linux**: replaced libcurl `dlopen` in `trame:http` with Formula's `std:net/http` DNS resolution, non-blocking sockets, `std:net/tls` TLS 1.3, `std:compress` gzip/deflate decoding, and a native keep-alive connection pool.
+- **Shokado `0.1.1-alpha` shader compiler.** Upgraded the pinned Shokado shader compiler to `0.1.1-alpha` in the Nix flake, `tools/trame fetch_shokado`, and `render.SHOKADO_VERSION`, and recompiled all embedded shader blobs. Programs with custom Bento application shaders must recompile their blobs with `tools/shaders`.
+- **Faster Windows startup and dense-UI CPU rendering.** Cached the Direct3D 12 SM 6.9 probe by adapter and driver version (`probe_v1.cache`) and skipped `backend_choose` on single-backend builds so warm Windows launches no longer block the UI thread for 400-600 ms before `cpu_first` opens the window. Also added scroll-clipped child culling in `ui.draw_tree`, per-box shaped glyph caching, per-frame `glyph_texture` verification, `build_box` base-color caching, and pointer-based `depth_plan_build` (cutting `dense_app` 1080p CPU frame time from 5.40 ms to 3.82 ms, 262 Hz).
+
+### Fixed
+- **Command palette vertical positioning and 2x HiDPI cold-start stutter.** Typed `PALETTE_TOP` as `f32(0.12)` so `View_Options.top` (`Maybe(f32)`) places the command palette at 12% of the window height instead of clamping to the top edge over the title bar. Also offloaded Slug glyph atlas rasterization (`src/font/slug_atlas.fm`) to a lock-free background worker thread with `font.slug_atlas_wait`, eliminating the 50 ms cold-start frame stalls on 2x HiDPI displays (`cpu_max` 53.8 ms → 3.0 ms).
+
 ## [0.388.0] - 2026-12-08 09:53
 
 ### Changed
@@ -5752,6 +5765,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.389.0]: https://github.com/sachahjkl/trame/releases/tag/v0.389.0
 [0.388.0]: https://github.com/sachahjkl/trame/releases/tag/v0.388.0
 [0.387.0]: https://github.com/sachahjkl/trame/releases/tag/v0.387.0
 [0.386.0]: https://github.com/sachahjkl/trame/releases/tag/v0.386.0
