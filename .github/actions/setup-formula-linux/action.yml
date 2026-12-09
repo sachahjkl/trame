@@ -1,0 +1,83 @@
+name: Formula on Linux
+description: Formula (read from trame/flake.lock) on the PATH, clang, lld, and fontconfig
+
+runs:
+  using: composite
+  steps:
+    - name: clang, lld, fontconfig, jq
+      shell: bash
+      run: |
+        # (a runner has sudo; a container runs as root without it)
+        SUDO="$(command -v sudo || true)"
+        $SUDO apt-get update -qq
+        $SUDO apt-get install -y -qq clang lld libfontconfig-dev jq
+
+    - name: Read Formula revision from trame/flake.lock
+      id: pin
+      shell: bash
+      run: |
+        set -euo pipefail
+        lock="${{ github.action_path }}/../../../flake.lock"
+        rev="$(jq -r '.nodes.formula.locked.rev // empty' "$lock")"
+        ref="$(jq -r '.nodes.formula.original.ref // empty' "$lock")"
+        [ -n "$rev" ] || { echo "formula.locked.rev missing in $lock" >&2; exit 1; }
+        echo "rev=$rev" >> "$GITHUB_OUTPUT"
+        echo "ref=$ref" >> "$GITHUB_OUTPUT"
+
+    - name: Cache Formula (Linux x64)
+      id: cache-formula
+      uses: actions/cache@v6
+      with:
+        path: ${{ runner.temp }}/formula-dist
+        key: formula-linux-x64-${{ steps.pin.outputs.rev }}
+
+    - name: Install Formula (on cache miss)
+      if: steps.cache-formula.outputs.cache-hit != 'true'
+      shell: bash
+      env:
+        FORMULA_REV: ${{ steps.pin.outputs.rev }}
+        FORMULA_REF: ${{ steps.pin.outputs.ref }}
+      run: |
+        set -euo pipefail
+        dist="$RUNNER_TEMP/formula-dist"
+        rm -rf "$dist"
+        mkdir -p "$dist"
+
+        # Fast path: prebuilt release tarball when trame/flake.lock pins a release tag (vX.Y.Z).
+        if [[ "$FORMULA_REF" == v* ]]; then
+          ver="${FORMULA_REF#v}"
+          base="https://github.com/sachahjkl/formula/releases/download/$FORMULA_REF"
+          tarball="$RUNNER_TEMP/formula-$ver-linux-x64.tar.gz"
+          shafile="$RUNNER_TEMP/formula-$ver-linux-x64.tar.gz.sha256"
+          if curl -fsSL --retry 3 --retry-delay 5 "$base/formula-$ver-linux-x64.tar.gz" -o "$tarball" \
+             && curl -fsSL --retry 3 --retry-delay 5 "$base/formula-$ver-linux-x64.tar.gz.sha256" -o "$shafile"; then
+            want="$(awk '{print $1}' "$shafile")"
+            echo "$want  $tarball" | sha256sum -c -
+            tar -xzf "$tarball" --strip-components=1 -C "$dist"
+            rm -f "$tarball" "$shafile"
+            exit 0
+          fi
+        fi
+
+        # Fallback: zero-C bootstrap from the exact pinned commit in trame/flake.lock.
+        archive="$RUNNER_TEMP/formula-$FORMULA_REV.tar.gz"
+        src_root="$RUNNER_TEMP/formula-src"
+        curl -fsSL --retry 3 --retry-delay 5 "https://github.com/sachahjkl/formula/archive/$FORMULA_REV.tar.gz" -o "$archive"
+        rm -rf "$src_root"
+        mkdir -p "$src_root"
+        tar -xzf "$archive" -C "$src_root"
+        cd "$src_root/formula-$FORMULA_REV"
+        mkdir -p build/selfhost
+        bash bootstrap/seed/linux/bootstrap.sh build/selfhost
+        ./build/selfhost/stage1 --threads 1 build src/driver -o build/selfhost/stage2
+        ./build/selfhost/stage2 --release build src/driver -o "$dist/formula"
+        cp -r library "$dist/library"
+        cp LICENSE "$dist/LICENSE"
+
+    - name: Add Formula to PATH
+      shell: bash
+      run: |
+        dist="$RUNNER_TEMP/formula-dist"
+        echo "$dist" >> "$GITHUB_PATH"
+        echo "FORMULA_ROOT=$dist" >> "$GITHUB_ENV"
+        "$dist/formula" --version
