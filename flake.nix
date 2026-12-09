@@ -14,7 +14,7 @@
   inputs = {
     nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
     formula = {
-      url = "github:sachahjkl/formula/v0.14.1";
+      url = "github:sachahjkl/formula/aaea370";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     git-hooks = {
@@ -204,7 +204,6 @@
       librsvg # the SVG icons of the icon themes (desktop.file_icon)
       cairo
       glib
-      curl # trame:http on Linux (dlopen)
     ];
 
     # What trame desktop_tests starts and asks.
