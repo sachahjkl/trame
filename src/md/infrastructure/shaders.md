@@ -72,7 +72,7 @@ The difference is arithmetic order: Bento is strict IEEE (`NoContraction`), naga
 passed as it did with naga, and `retained` failed the same two tests as with naga. With the layouts on Shokado's numbering the
 suites pass again on lavapipe, on Linux and on Windows.
 
-## Shokado's open bugs (0.1.0-alpha)
+## Shokado's open bugs (0.1.1-alpha)
 
 Found while porting. Each one has its repro in the report of the work that found it.
 
@@ -80,11 +80,13 @@ Found while porting. Each one has its repro in the report of the work that found
   match usage" (declared and actual flags differ by bit 16). `vs_main` and `vs_slug` read the transform and slot tables. No
   workaround in our source: the D3D12 runtime does not run the validator, and every Direct3D 12 device supports UAVs at every
   stage.
-- **DXIL: a gap in the input locations writes a semantic index table the validator refuses** ("In 'SemanticIndexTable', '1' is
-  not used"). Workaround: `app.bento` declares every varying of `vs_main`, read or not.
-- **skd-link refuses a module: "alloca isn't with the allocas at the top of the body"**, for `canvas.bento`'s `shape_coverage`
-  with its local array declared after its early returns (bto-c takes it; smaller functions of the same shape link). Workaround:
-  the array is declared first.
+
+Fixed in `0.1.1-alpha` (the harmless workarounds in `app.bento` and `canvas.bento` remain in place):
+
+- **DXIL: a gap in the input locations wrote a semantic index table the validator refused** ("In 'SemanticIndexTable', '1' is
+  not used"). Fixed in Shokado `0.1.1-alpha` (`0993a897`).
+- **skd-link refused a module: "alloca isn't with the allocas at the top of the body"**, for `canvas.bento`'s `shape_coverage`
+  with its local array declared after its early returns. Fixed in Shokado `0.1.1-alpha` (`c2e5fd4c`).
 
 ## Refused
 

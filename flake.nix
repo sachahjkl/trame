@@ -43,12 +43,12 @@
     # distribution; a Nix build runs on its own glibc.)
     shokado = pkgs.stdenv.mkDerivation {
       pname = "shokado";
-      version = "0.1.0-alpha";
+      version = "0.1.1-alpha";
       src = pkgs.fetchFromGitHub {
         owner = "shokado";
         repo = "shokado";
-        tag = "0.1.0-alpha";
-        hash = "sha256-IxhxzMkg2C14SkWewXKm2UJGTkAOFkrQe2LqRiq/nuk=";
+        tag = "0.1.1-alpha";
+        hash = "sha256-Z3VhJNRnBJWhoJNSCsuA9lV5V/BAaSAjc+MkRMRMrAs=";
       };
       makeFlags = ["RELEASE=1" "PIN_GLIBC=true"];
       buildFlags = ["bin"];
