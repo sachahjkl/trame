@@ -12,7 +12,7 @@ each, and a program gives only what is its own.
 - **`meta_default(name, url, repository, tagline, theme, accent, card)`** is a program's `Meta` with the vendor's fields
   filled: the author, the author's site and the publisher (from `SELLER_FROMENT`, so the footer and the imprint cannot
   disagree), the publisher's mark, the code's licence, the schema.org type, the files every site keeps at the same place
-  (`CHANGELOG.md`, `img/logo.png`, `site/img/logo.png`) and `root_domain` off. A program changes a field after the call
+  (`CHANGELOG.md`, `img/logo.png`, `site/img/logo.png`). A program changes a field after the call
   when its site differs (opencode native's card title, its footer note).
 - **`NETWORK_UPDATES_ONLY`** is the privacy page's sentence for a program whose only connection is its updates. It says
   "It", not the program's name: the paragraph before it on the privacy page names the program, and a sentence without

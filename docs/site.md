@@ -93,7 +93,7 @@ word of every footer and of the page; the nav's entry is "Buy license", as Wren'
 `/` and `/index.html` are one page), its Open Graph and Twitter tags from its own title and description (the card's width and
 height read from the picture), and the home page its structured data (`m.ld_type`, `m.ld_fields`). A redirect or a page marked `noindex` is
 left alone. It writes `feed.xml` (Atom, the last 30 versions), `sitemap.xml`, `site.webmanifest`, `llms.txt`, a `404.html`
-when there is none, and with `m.root_domain` also `robots.txt` and `favicon.ico`. The sharing card (`m.card`) must be there:
+when there is none, and, when `m.url` is the root of its host, also `robots.txt` and `favicon.ico`. The sharing card (`m.card`) must be there:
 `draw_card(m, site)` draws it once, by hand, in a local Chromium (`CHROME`, or the usual places).
 
 ## Light pictures
@@ -204,7 +204,7 @@ its profile) is removed, and a run that cannot remove it fails.
 `meta_default(name, url, repository, tagline, theme, accent, card = "img/main.png") -> Meta` is a program's `Meta` with
 the vendor's fields filled: `author`, `author_url` and `publisher` from `SELLER_FROMENT` ([licence.md](licence.md)),
 `publisher_logo` (`img/froment-software-64.png`), `licence` (`"MIT"`), `ld_type` (`"SoftwareApplication"`), `changes`
-(`CHANGELOG.md`), `logo` (`img/logo.png`), `logo_file` (`site/img/logo.png`) and `root_domain` off. A site that differs
+(`CHANGELOG.md`), `logo` (`img/logo.png`) and `logo_file` (`site/img/logo.png`). A site that differs
 sets a field after the call; `ld_fields` and `shop` stay the program's.
 
 ```formula
