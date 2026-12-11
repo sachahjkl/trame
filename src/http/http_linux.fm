@@ -21,6 +21,7 @@ stdhttp :: #import "std:net/http"
 #import "std:strings"
 #import "std:sync"
 #import "std:sys/c"
+#import "std:sys/linux"
 #import "std:sys/posix"
 time :: #import "std:temporal"
 #import "std:text/ascii"
@@ -35,10 +36,36 @@ POOL_IDLE :: 8
 @(private)
 Conn :: struct {
 	fd:         posix.FD,
-	ssl:        rawptr,          // OpenSSL SSL* when system libssl is loaded
-	tls_stream: ^tls.Tls_Stream, // std:net/tls fallback when libssl is absent
+	tls_stream: ^tls.Tls_Stream,
 	is_tls:     bool,
 	origin:     string, // heap-allocated "http://host:port" or "https://host:port"
+}
+
+@(private = "file")
+Trust_Cache :: struct {
+	lock:   sync.Mutex,
+	loaded: bool,
+	ok:     bool,
+	store:  tls.Trust_Store,
+}
+
+@(private = "file") trust_cache: Trust_Cache
+
+@(private = "file")
+system_trust_store :: proc() -> ^tls.Trust_Store {
+	sync.mutex_lock(&trust_cache.lock)
+	defer sync.mutex_unlock(&trust_cache.lock)
+	if !trust_cache.loaded {
+		trust_cache.loaded = true
+		store, err := tls.trust_store_load_system(os.heap_allocator())
+		if err == .None {
+			trust_cache.store = store
+			trust_cache.ok = true
+		} else {
+			tls.trust_store_destroy(&store)
+		}
+	}
+	return trust_cache.ok ? &trust_cache.store : nil
 }
 
 @(private = "file")
@@ -59,11 +86,7 @@ origin_of :: proc(u: Url) -> string {
 @(private)
 conn_close :: proc(c: ^Conn) {
 	if c == nil { return }
-	if c.ssl != nil {
-		openssl_close(c.ssl)
-		c.ssl = nil
-		if c.fd >= 0 { posix.close(c.fd) }
-	} else if c.tls_stream != nil {
+	if c.tls_stream != nil {
 		tls.tls_close(c.tls_stream)
 		memory.free(c.tls_stream, os.heap_allocator())
 		c.tls_stream = nil
@@ -77,12 +100,8 @@ conn_close :: proc(c: ^Conn) {
 
 @(private)
 conn_tls_pending :: proc(c: ^Conn) -> bool {
-	if c == nil || !c.is_tls { return false }
-	if c.ssl != nil { return openssl_pending(c.ssl) > 0 }
-	if c.tls_stream != nil {
-		return c.tls_stream.rx_plain_offset < c.tls_stream.rx_plain_len || c.tls_stream.rx_wire_len > 0
-	}
-	return false
+	if c == nil || !c.is_tls || c.tls_stream == nil { return false }
+	return c.tls_stream.rx_plain_offset < c.tls_stream.rx_plain_end || c.tls_stream.rx_wire_len > 0
 }
 
 @(private)
@@ -94,26 +113,18 @@ conn_set_timeout :: proc(c: ^Conn, ms: int) {
 
 @(private)
 conn_tls_write :: proc(c: ^Conn, data: []u8) -> (written: int, ok: bool) {
-	if c == nil || !c.is_tls { return 0, false }
-	if c.ssl != nil { return openssl_write(c.ssl, data) }
-	if c.tls_stream != nil {
-		n, err := tls.tls_write(c.tls_stream, data)
-		return n, err == .None && n > 0
-	}
-	return 0, false
+	if c == nil || !c.is_tls || c.tls_stream == nil { return 0, false }
+	n, err := tls.tls_write(c.tls_stream, data)
+	return n, err == .None && n > 0
 }
 
 @(private)
 conn_tls_read :: proc(c: ^Conn, buf: []u8) -> (got: int, eof: bool, ok: bool) {
-	if c == nil || !c.is_tls { return 0, false, false }
-	if c.ssl != nil { return openssl_read(c.ssl, buf) }
-	if c.tls_stream != nil {
-		n, err := tls.tls_read(c.tls_stream, buf)
-		if err == .Closed || (err == .None && n == 0) { return 0, true, true }
-		if err != .None { return 0, false, false }
-		return n, false, true
-	}
-	return 0, false, false
+	if c == nil || !c.is_tls || c.tls_stream == nil { return 0, false, false }
+	n, err := tls.tls_read(c.tls_stream, buf)
+	if err == .Closed || (err == .None && n == 0) { return 0, true, true }
+	if err != .None { return 0, false, false }
+	return n, false, true
 }
 
 // Non-blocking liveness probe before reusing an idle pooled connection.
@@ -201,19 +212,19 @@ dial_conn :: proc(u: Url, bound: time.Duration, nonblocking_after_tls: bool = fa
 	one: c.int = 1
 	posix.setsockopt(fd, c.int(posix.Protocol.TCP), posix.Sock_Option(posix.TCP_NODELAY), &one, size_of(one))
 
-	r: posix.result
+	r: i64
 	switch addr_v in ip {
 	case net.Ip4:
 		sa := posix.sockaddr_in{sin_family = .INET, sin_port = posix.in_port_t(u.port)}
 		sa.sin_addr = transmute(posix.in_addr)addr_v
-		r = posix.connect(fd, (^posix.sockaddr)(&sa), size_of(sa))
+		r = linux.socket_connect(fd, &sa, size_of(sa))
 	case net.Ip6:
 		sa := posix.sockaddr_in6{sin6_family = .INET6, sin6_port = posix.in_port_t(u.port)}
 		sa.sin6_addr = transmute(posix.in6_addr)addr_v
-		r = posix.connect(fd, (^posix.sockaddr)(&sa), size_of(sa))
+		r = linux.socket_connect(fd, &sa, size_of(sa))
 	}
-	if r != .OK {
-		if posix.errno() != .EINPROGRESS { return nil, false }
+	if r < 0 {
+		if -r != i64(posix.Errno.EINPROGRESS) { return nil, false }
 		for {
 			pfd := posix.pollfd{fd = fd, events = posix.POLLOUT}
 			n := posix.poll(&pfd, 1, i32(ms_left(deadline, bounded)))
@@ -237,7 +248,7 @@ dial_conn :: proc(u: Url, bound: time.Duration, nonblocking_after_tls: bool = fa
 	}
 
 	if u.secure {
-		// Both OpenSSL and std:net/tls perform blocking socket I/O during handshake and record calls.
+		// std:net/tls performs blocking Tcp_Stream calls during handshake and record reads/writes.
 		_ = posix.fcntl(fd, posix.F_SETFL, int(flags & ~transmute(c.int)posix.O_Flags{.NONBLOCK}))
 		tcp := socket.Tcp_Stream{handle = socket.Socket_Handle{raw = uintptr(fd), open = true}}
 		if bounded {
@@ -249,31 +260,25 @@ dial_conn :: proc(u: Url, bound: time.Duration, nonblocking_after_tls: bool = fa
 			}
 			_ = socket.tcp_set_timeout(tcp, time.from_milliseconds(i64(left)))
 		}
-		if openssl_available() {
-			ssl, ssl_ok := openssl_connect(fd, host, true)
-			if !ssl_ok {
-				conn.fd = -1
-				conn_close(conn)
-				return nil, false
-			}
-			conn.ssl = ssl
-		} else {
-			ts := (memory.new(tls.Tls_Stream, os.heap_allocator()) or_else nil)
-			if ts == nil {
-				conn.fd = -1
-				conn_close(conn)
-				return nil, false
-			}
-			entropy: [64]u8
-			crypto.rand_bytes(entropy[:])
-			if tls.tls_connect(ts, tcp, host, entropy, .Tls_Aes_128_Gcm_Sha256, "http/1.1", false) != .None {
-				memory.free(ts, os.heap_allocator())
-				conn.fd = -1
-				conn_close(conn)
-				return nil, false
-			}
-			conn.tls_stream = ts
+		ts := (memory.new(tls.Tls_Stream, os.heap_allocator()) or_else nil)
+		if ts == nil {
+			conn.fd = -1
+			conn_close(conn)
+			return nil, false
 		}
+		entropy: [64]u8
+		crypto.rand_bytes(entropy[:])
+		store := system_trust_store()
+		now_unix, _ := time.instant_to_unix_seconds(time.instant_now())
+		hs_buf := memory.make_slice(u8, tls.HANDSHAKE_BUFFER_CAPACITY, os.heap_allocator()) or_else nil
+		defer memory.free_slice(hs_buf, os.heap_allocator())
+		if tls.tls_connect(ts, tcp, host, entropy, .Tls_Aes_128_Gcm_Sha256, "http/1.1", true, store, now_unix, hs_buf) != .None {
+			memory.free(ts, os.heap_allocator())
+			conn.fd = -1
+			conn_close(conn)
+			return nil, false
+		}
+		conn.tls_stream = ts
 		_ = socket.tcp_set_timeout(tcp, 0)
 		if nonblocking_after_tls {
 			_ = posix.fcntl(fd, posix.F_SETFL, int(flags | transmute(c.int)posix.O_Flags{.NONBLOCK}))
@@ -336,13 +341,13 @@ conn_write_all :: proc(c: ^Conn, data: []u8, deadline: time.Monotonic_Instant, b
 	at := 0
 	for at < len(data) {
 		if stop_asked(stop) { return .Stopped }
-		n := posix.send(c.fd, raw_data(data[at:]), uint(len(data) - at), {.NOSIGNAL})
+		n := linux.socket_send_to(c.fd, data[at:], transmute(i32)posix.Msg_Flags{.NOSIGNAL}, nil, 0)
 		if n > 0 {
 			at += int(n)
 			continue
 		}
 		if n == 0 { return .Unreachable }
-		#partial switch posix.errno() {
+		#partial switch posix.Errno(-n) {
 		case .EINTR: continue
 		case .EAGAIN:
 			if werr := wait_fd(c.fd, true, deadline, bounded, stop); werr != .None { return werr }
@@ -371,10 +376,10 @@ conn_read_some :: proc(c: ^Conn, buf: []u8, deadline: time.Monotonic_Instant, bo
 	}
 	for {
 		if stop_asked(stop) { return 0, false, .Stopped }
-		n := posix.recv(c.fd, raw_data(buf), uint(len(buf)), {})
+		n := linux.socket_receive_from(c.fd, buf, 0, nil, nil)
 		if n > 0 { return int(n), false, .None }
 		if n == 0 { return 0, true, .None }
-		#partial switch posix.errno() {
+		#partial switch posix.Errno(-n) {
 		case .EINTR: continue
 		case .EAGAIN:
 			if werr := wait_fd(c.fd, false, deadline, bounded, stop); werr != .None { return 0, false, werr }

@@ -14,7 +14,7 @@
   inputs = {
     nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
     formula = {
-      url = "github:sachahjkl/formula/0ae8045e84ece24062c925d3222dd4cd4e2919a1";
+      url = "github:sachahjkl/formula/6f1d03e7ec3dc51dd62abb03c86be29ba7738b96";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     git-hooks = {
@@ -201,7 +201,6 @@
       fontconfig
       freetype
       dbus
-      openssl # system TLS for HTTPS and WSS (trame:http)
       librsvg # the SVG icons of the icon themes (desktop.file_icon)
       cairo
       glib
