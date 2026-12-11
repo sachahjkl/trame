@@ -201,6 +201,7 @@
       fontconfig
       freetype
       dbus
+      openssl # system TLS for HTTPS and WSS (trame:http)
       librsvg # the SVG icons of the icon themes (desktop.file_icon)
       cairo
       glib

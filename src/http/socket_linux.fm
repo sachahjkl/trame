@@ -82,9 +82,9 @@ loopback_literal :: proc(host: string) -> bool {
 
 @(private = "file")
 transport_send :: proc(s: ^Socket, bytes: []u8) -> (sent: int, again: bool, ok: bool) {
-	if s.conn != nil && s.conn.is_tls && s.conn.tls_stream != nil {
-		n, err := tls.tls_write(s.conn.tls_stream, bytes)
-		if err != .None || n <= 0 { return 0, false, false }
+	if s.conn != nil && s.conn.is_tls {
+		n, wok := conn_tls_write(s.conn, bytes)
+		if !wok || n <= 0 { return 0, false, false }
 		return n, false, true
 	}
 	for {
@@ -100,20 +100,19 @@ transport_send :: proc(s: ^Socket, bytes: []u8) -> (sent: int, again: bool, ok: 
 
 @(private = "file")
 transport_recv :: proc(s: ^Socket, buf: []u8, deadline: time.Monotonic_Instant, bounded: bool) -> (got: int, again: bool, ok: bool) {
-	if s.conn != nil && s.conn.is_tls && s.conn.tls_stream != nil {
-		ts := s.conn.tls_stream
-		if ts.rx_plain_offset >= ts.rx_plain_len && ts.rx_wire_len == 0 {
-			// Poll socket + wake pipe before blocking inside tls_read.
+	if s.conn != nil && s.conn.is_tls {
+		if !conn_tls_pending(s.conn) {
+			// Poll socket + wake pipe before blocking inside a TLS read.
 			return 0, true, true
 		}
 		if bounded {
 			left := ms_left(deadline, true)
 			if left <= 0 { return 0, true, true }
-			_ = socket.tcp_set_timeout(ts.tcp, time.from_milliseconds(i64(left)))
+			conn_set_timeout(s.conn, left)
 		}
-		n, err := tls.tls_read(ts, buf)
-		if err == .Closed { return 0, false, true }
-		if err != .None { return 0, false, false }
+		n, is_eof, rok := conn_tls_read(s.conn, buf)
+		if is_eof { return 0, false, true }
+		if !rok { return 0, false, false }
 		return n, false, true
 	}
 	for {
@@ -237,16 +236,15 @@ read_more :: proc(s: ^Socket, deadline: time.Monotonic_Instant, bounded: bool) -
 			case .Ready:
 			}
 			// For TLS, now that the socket is readable, perform the record read directly.
-			if s.conn != nil && s.conn.is_tls && s.conn.tls_stream != nil {
+			if s.conn != nil && s.conn.is_tls {
 				sync.mutex_lock(&s.lock)
 				if bounded {
 					left := ms_left(deadline, true)
-					if left > 0 { _ = socket.tcp_set_timeout(s.conn.tls_stream.tcp, time.from_milliseconds(i64(left))) }
+					if left > 0 { conn_set_timeout(s.conn, left) }
 				}
-				n, terr := tls.tls_read(s.conn.tls_stream, chunk[:])
+				n, is_eof, rok := conn_tls_read(s.conn, chunk[:])
 				sync.mutex_unlock(&s.lock)
-				if terr == .Closed || (terr == .None && n == 0) { return .Closed }
-				if terr != .None { return .Closed }
+				if is_eof || !rok || n == 0 { return .Closed }
 				collections.append_slice(&s.input, chunk[:n])
 				return .None
 			}

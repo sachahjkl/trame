@@ -35,7 +35,8 @@ POOL_IDLE :: 8
 @(private)
 Conn :: struct {
 	fd:         posix.FD,
-	tls_stream: ^tls.Tls_Stream,
+	ssl:        rawptr,          // OpenSSL SSL* when system libssl is loaded
+	tls_stream: ^tls.Tls_Stream, // std:net/tls fallback when libssl is absent
 	is_tls:     bool,
 	origin:     string, // heap-allocated "http://host:port" or "https://host:port"
 }
@@ -58,7 +59,11 @@ origin_of :: proc(u: Url) -> string {
 @(private)
 conn_close :: proc(c: ^Conn) {
 	if c == nil { return }
-	if c.tls_stream != nil {
+	if c.ssl != nil {
+		openssl_close(c.ssl)
+		c.ssl = nil
+		if c.fd >= 0 { posix.close(c.fd) }
+	} else if c.tls_stream != nil {
 		tls.tls_close(c.tls_stream)
 		memory.free(c.tls_stream, os.heap_allocator())
 		c.tls_stream = nil
@@ -68,6 +73,47 @@ conn_close :: proc(c: ^Conn) {
 	c.fd = -1
 	if c.origin != "" { memory.free(c.origin, os.heap_allocator()) }
 	memory.free(c, os.heap_allocator())
+}
+
+@(private)
+conn_tls_pending :: proc(c: ^Conn) -> bool {
+	if c == nil || !c.is_tls { return false }
+	if c.ssl != nil { return openssl_pending(c.ssl) > 0 }
+	if c.tls_stream != nil {
+		return c.tls_stream.rx_plain_offset < c.tls_stream.rx_plain_len || c.tls_stream.rx_wire_len > 0
+	}
+	return false
+}
+
+@(private)
+conn_set_timeout :: proc(c: ^Conn, ms: int) {
+	if c == nil || c.fd < 0 { return }
+	tcp := socket.Tcp_Stream{handle = socket.Socket_Handle{raw = uintptr(c.fd), open = true}}
+	_ = socket.tcp_set_timeout(tcp, ms > 0 ? time.from_milliseconds(i64(ms)) : 0)
+}
+
+@(private)
+conn_tls_write :: proc(c: ^Conn, data: []u8) -> (written: int, ok: bool) {
+	if c == nil || !c.is_tls { return 0, false }
+	if c.ssl != nil { return openssl_write(c.ssl, data) }
+	if c.tls_stream != nil {
+		n, err := tls.tls_write(c.tls_stream, data)
+		return n, err == .None && n > 0
+	}
+	return 0, false
+}
+
+@(private)
+conn_tls_read :: proc(c: ^Conn, buf: []u8) -> (got: int, eof: bool, ok: bool) {
+	if c == nil || !c.is_tls { return 0, false, false }
+	if c.ssl != nil { return openssl_read(c.ssl, buf) }
+	if c.tls_stream != nil {
+		n, err := tls.tls_read(c.tls_stream, buf)
+		if err == .Closed || (err == .None && n == 0) { return 0, true, true }
+		if err != .None { return 0, false, false }
+		return n, false, true
+	}
+	return 0, false, false
 }
 
 // Non-blocking liveness probe before reusing an idle pooled connection.
@@ -191,7 +237,7 @@ dial_conn :: proc(u: Url, bound: time.Duration, nonblocking_after_tls: bool = fa
 	}
 
 	if u.secure {
-		// std:net/tls uses blocking Tcp_Stream calls during handshake and record reads/writes.
+		// Both OpenSSL and std:net/tls perform blocking socket I/O during handshake and record calls.
 		_ = posix.fcntl(fd, posix.F_SETFL, int(flags & ~transmute(c.int)posix.O_Flags{.NONBLOCK}))
 		tcp := socket.Tcp_Stream{handle = socket.Socket_Handle{raw = uintptr(fd), open = true}}
 		if bounded {
@@ -203,22 +249,32 @@ dial_conn :: proc(u: Url, bound: time.Duration, nonblocking_after_tls: bool = fa
 			}
 			_ = socket.tcp_set_timeout(tcp, time.from_milliseconds(i64(left)))
 		}
-		ts := (memory.new(tls.Tls_Stream, os.heap_allocator()) or_else nil)
-		if ts == nil {
-			conn.fd = -1
-			conn_close(conn)
-			return nil, false
-		}
-		entropy: [64]u8
-		crypto.rand_bytes(entropy[:])
-		if tls.tls_connect(ts, tcp, host, entropy, .Tls_Aes_128_Gcm_Sha256, "http/1.1", false) != .None {
-			memory.free(ts, os.heap_allocator())
-			conn.fd = -1
-			conn_close(conn)
-			return nil, false
+		if openssl_available() {
+			ssl, ssl_ok := openssl_connect(fd, host, true)
+			if !ssl_ok {
+				conn.fd = -1
+				conn_close(conn)
+				return nil, false
+			}
+			conn.ssl = ssl
+		} else {
+			ts := (memory.new(tls.Tls_Stream, os.heap_allocator()) or_else nil)
+			if ts == nil {
+				conn.fd = -1
+				conn_close(conn)
+				return nil, false
+			}
+			entropy: [64]u8
+			crypto.rand_bytes(entropy[:])
+			if tls.tls_connect(ts, tcp, host, entropy, .Tls_Aes_128_Gcm_Sha256, "http/1.1", false) != .None {
+				memory.free(ts, os.heap_allocator())
+				conn.fd = -1
+				conn_close(conn)
+				return nil, false
+			}
+			conn.tls_stream = ts
 		}
 		_ = socket.tcp_set_timeout(tcp, 0)
-		conn.tls_stream = ts
 		if nonblocking_after_tls {
 			_ = posix.fcntl(fd, posix.F_SETFL, int(flags | transmute(c.int)posix.O_Flags{.NONBLOCK}))
 		}
@@ -261,18 +317,18 @@ wait_fd :: proc(fd: posix.FD, write: bool, deadline: time.Monotonic_Instant, bou
 @(private = "file")
 conn_write_all :: proc(c: ^Conn, data: []u8, deadline: time.Monotonic_Instant, bounded: bool, stop: ^Stop) -> Error {
 	if len(data) == 0 { return .None }
-	if c.is_tls && c.tls_stream != nil {
+	if c.is_tls {
 		if stop_asked(stop) { return .Stopped }
 		if bounded {
 			left := ms_left(deadline, true)
 			if left <= 0 { return .Timed_Out }
-			_ = socket.tcp_set_timeout(c.tls_stream.tcp, time.from_milliseconds(i64(left)))
+			conn_set_timeout(c, left)
 		}
 		written := 0
 		for written < len(data) {
 			if stop_asked(stop) { return .Stopped }
-			n, err := tls.tls_write(c.tls_stream, data[written:])
-			if err != .None || n <= 0 { return .Unreachable }
+			n, ok := conn_tls_write(c, data[written:])
+			if !ok || n <= 0 { return .Unreachable }
 			written += n
 		}
 		return .None
@@ -299,18 +355,18 @@ conn_write_all :: proc(c: ^Conn, data: []u8, deadline: time.Monotonic_Instant, b
 
 @(private = "file")
 conn_read_some :: proc(c: ^Conn, buf: []u8, deadline: time.Monotonic_Instant, bounded: bool, stop: ^Stop) -> (got: int, eof: bool, err: Error) {
-	if c.is_tls && c.tls_stream != nil {
-		if c.tls_stream.rx_plain_offset >= c.tls_stream.rx_plain_len && c.tls_stream.rx_wire_len == 0 {
+	if c.is_tls {
+		if !conn_tls_pending(c) {
 			if werr := wait_fd(c.fd, false, deadline, bounded, stop); werr != .None { return 0, false, werr }
 		}
 		if bounded {
 			left := ms_left(deadline, true)
 			if left <= 0 { return 0, false, .Timed_Out }
-			_ = socket.tcp_set_timeout(c.tls_stream.tcp, time.from_milliseconds(i64(left)))
+			conn_set_timeout(c, left)
 		}
-		n, terr := tls.tls_read(c.tls_stream, buf)
-		if terr == .Closed || (terr == .None && n == 0) { return 0, true, .None }
-		if terr != .None { return 0, false, .Unreachable }
+		n, is_eof, ok := conn_tls_read(c, buf)
+		if is_eof { return 0, true, .None }
+		if !ok { return 0, false, .Unreachable }
 		return n, false, .None
 	}
 	for {
