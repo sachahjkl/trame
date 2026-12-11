@@ -128,17 +128,17 @@
     };
 
     # Ghostty's terminal emulation (libghostty-vt, trame:vt), as tools/trame/native_vt.fm builds it: the commit of its tag
-    # vt-1.0.0, ReleaseFast, for the target Formula links with. Its VT_STAMP is the one trame writes (VT_STAMP there).
-    ghosttyCommit = "0fa3d577a5614150ff8e2c152de5fb9d5c6d2dec";
+    # vt-1.1.0, ReleaseFast, for the target Formula links with. Its VT_STAMP is the one trame writes (VT_STAMP there).
+    ghosttyCommit = "58deb5fb92503433c9da25047f9e7932b0ef1a2c";
     ghosttySrc = pkgs.fetchFromGitHub {
       owner = "ghostty-org";
       repo = "ghostty";
       rev = ghosttyCommit;
-      hash = "sha256-XHatB+PU7Os1/inapleBdUThGCAGhRnqT0o0EWpNa3s=";
+      hash = "sha256-hRDIEARWdJJ46XNc8NIYT7jVFsB8dL/Vsye8zNywfoc=";
     };
     # The packages of its build.zig.zon, fetched once (a fixed output): its build makes no request.
     ghosttyDeps = pkgs.stdenvNoCC.mkDerivation {
-      name = "ghostty-vt-1.0.0-zig-packages";
+      name = "ghostty-vt-1.1.0-zig-packages";
       src = ghosttySrc;
       nativeBuildInputs = [zig];
       dontConfigure = true;
@@ -154,11 +154,11 @@
       '';
       outputHashMode = "recursive";
       outputHashAlgo = "sha256";
-      outputHash = "sha256-FCYhIMDe9KNa1Qz2iZ5cfK1U+QwDGt6DdP1Wa3DpiEI=";
+      outputHash = "sha256-8rq3OdironnEicvmqxkyski2+Qdo7fNd2eU3w/gJ+K4=";
     };
     vt = pkgs.stdenvNoCC.mkDerivation {
       pname = "libghostty-vt";
-      version = "1.0.0";
+      version = "1.1.0";
       src = ghosttySrc;
       nativeBuildInputs = [zig];
       dontConfigure = true;

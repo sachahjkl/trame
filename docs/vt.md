@@ -93,7 +93,7 @@ takes the first that works:
 2. `build/native`, when its `VT_STAMP` is the pin;
 3. the release archive `trame-vt-<os>-x64` of the checkout's version, checked by its `.sha256` and its `VT_STAMP` (not with
    `TRAME_NATIVE_BUILD_LOCAL=1` or `-force`);
-4. Zig 0.17.0 (pinned by SHA-256) fetched into `build/vt`, Ghostty's source at the commit of its tag `vt-1.0.0` fetched
+4. Zig 0.17.0 (pinned by SHA-256) fetched into `build/vt`, Ghostty's source at the commit of its tag `vt-1.1.0` fetched
    into `build/vt/ghostty`, then `zig build -Demit-lib-vt=true -Doptimize=ReleaseFast`. About four minutes.
 
 `VT_STAMP` is the pin itself: `ghostty <commit> zig <version> <target> ReleaseFast`. `trame vt_package` packs the archive a
