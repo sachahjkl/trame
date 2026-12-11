@@ -1,45 +1,35 @@
 #module toolbox
 
-// A program's Windows resource, made from its Project: what Explorer, Task Manager, the Start menu and every window of
-// the program show of it, and how Windows runs it. build_windows writes it before a build; formula_command passes it to the
-// linker (-resource). The program writes no .rc and no manifest of its own.
+// A program's Windows identity, derived from its Project: what Explorer, Task Manager, the Start menu and every
+// window of the program show of it, and how Windows runs it. `formula build` writes the `.rsrc$01`/`.rsrc$02` COFF
+// sections directly through `std:binary/pe`'s `pe.Program_Identity`, with no `.rc`, no manifest XML, and no
+// resource compiler (`rc.exe` or `llvm-rc`):
 //
-//	id 1, ICON         Project.icon: the file's icon, the shortcuts', the taskbar's and every window's (the platform's
-//	                   window class loads id 1, big and small)
-//	id 1, VERSIONINFO  the version (Project.version_file), title, description, publisher and copyright (Properties >
-//	                   Details; Task Manager names the process by the file's description)
-//	id 1, RT_MANIFEST  as the user who starts it, Windows 10 and 11, per-monitor DPI aware (v2), UTF-8 as the code page
-//	                   of the A functions and the C runtime, paths longer than MAX_PATH, the common controls of version 6
+//	id 1, ICON / GROUP_ICON  Project.icon: the file's icon, the shortcuts', the taskbar's and every window's
+//	                         (the platform's window class loads id 1, big and small)
+//	id 1, VERSIONINFO        the version (Project.version_file), title, description, publisher and copyright
+//	                         (Properties > Details; Task Manager names the process by FileDescription)
+//	id 1, RT_MANIFEST        as the user who starts it, Windows 10 and 11, per-monitor DPI aware (v2),
+//	                         UTF-8 as the active code page, long paths enabled
 
+pe :: #import "std:binary/pe"
 fmt :: #import "std:format"
+#import "std:memory"
 #import "std:os"
-#import "std:text/strconv"
 #import "std:strings"
-#import "../fsx"
-fm_target :: #import "base:target"
+#import "std:text/strconv"
 
-// Where build_windows writes the resource script and the manifest (<name>.rc, <name>.manifest), in the project.
-WINDOWS_RESOURCE_DIR :: "build/windows"
-
-// The resource script build_windows writes in `dir`, and compile_windows_resource compiles for the linker.
-windows_resource_path :: proc(p: Project, dir := WINDOWS_RESOURCE_DIR) -> string { return fmt.temp("{}/{}.rc", dir, p.name) }
-
-// The compiled Windows resource (.res) beside windows_resource_path(p, dir).
-windows_compiled_resource_path :: proc(p: Project, dir := WINDOWS_RESOURCE_DIR) -> string { return fmt.temp("{}/{}.res", dir, p.name) }
-
-// Compiles windows_resource_path(p, dir) into windows_compiled_resource_path(p, dir) on Windows using rc.exe or llvm-rc.
-// Returns the .res path on success, or "" when no resource script exists or on non-Windows systems.
-compile_windows_resource :: proc(p: Project, dir := WINDOWS_RESOURCE_DIR) -> (res: string, ok: bool) {
-	#if fm_target.OS == .Windows {
-		rc := windows_resource_path(p, dir)
-		if !os.exists(rc) { return "", true }
-		out := windows_compiled_resource_path(p, dir)
-		if run({"rc", "/nologo", "/fo", out, rc}, {echo = true}) { return out, true }
-		if run({"llvm-rc", "/fo", out, rc}, {echo = true}) { return out, true }
-		_ = os.write_standard_error(fmt.temp("{}: neither rc nor llvm-rc compiled {}\n", p.name, rc))
-		return "", false
-	}
-	return "", true
+// Windows identity options passed to `formula build` (--icon, --version, --product, --description, --publisher,
+// --copyright). When `name` is set, `formula_build_plan` names the Windows COFF object `<dir>/<name>.obj` so Formula
+// derives exact InternalName and OriginalFilename (even for `fresh` builds such as `<name>-new.exe`).
+Windows_Identity :: struct {
+	name:        string,
+	title:       string,
+	description: string,
+	publisher:   string,
+	copyright:   string,
+	version:     string, // four numbers "a.b.c.d" for --version
+	icon:        string, // path to an .ico or .png file for --icon
 }
 
 // The program's icon: Project.icon, else assets/<name>.ico (what a tool's logo command writes).
@@ -56,118 +46,71 @@ version_numbers :: proc(version: string) -> (n: [3]int, ok: bool) {
 		if part == "" { return }
 		for c in part { if c < '0' || c > '9' { return } }
 		n[i] = strconv.parse_int(part, 10) or_return
-		if n[i] > 65535 { return }   // (each is a 16-bit word of the VERSIONINFO)
+		if n[i] > 65535 { return }   // (each is a 16-bit word of VS_FIXEDFILEINFO)
 	}
 	return n, true
 }
 
-// The application manifest of the program at version `v`.
-windows_manifest :: proc(p: Project, v: [3]int, allocator: Allocator = context.temp_allocator) -> string {
-	// (the assembly's name: letters, digits, dots and hyphens; the AppUserModelID is such a name already)
-	aumid := project_aumid(p)
-	b := strings.builder_make(0, context.temp_allocator)
-	for c in (aumid != "" ? aumid : p.name) {
-		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' { strings.builder_write_rune(&b, c) }
-	}
-	identity := strings.to_string(&b)
-	if identity == "" { identity = "program" }
-	// (the name is put in by a plain replace, never by fmt: the supportedOS GUID's braces are fmt's argument indexes,
-	// and fmt.aprintf turned "{8e0f7a12-…}" into "%!(BAD ARGUMENT NUMBER)…": Windows refused the manifest, error 14001)
-	out, _ := strings.replace_all(WINDOWS_MANIFEST, MANIFEST_NAME_MARK, identity, allocator)
-	return out
-}
-
-@(private = "file")
-MANIFEST_NAME_MARK :: "{{name}}"
-
-// (the assembly's name at {{name}}. The manifest is the one papier and Wren start with on Windows: a version 1.0.0.0 on
-// amd64, run as the user, Windows 10 and 11, per-monitor DPI; the program's version is in the VERSIONINFO, where
-// Explorer reads it. Nothing of the toolkit needs Common Controls 6, and it calls the wide (UTF-16) functions.)
-@(private = "file")
-WINDOWS_MANIFEST :: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
-<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
-  <assemblyIdentity type="win32" name="{{name}}" version="1.0.0.0" processorArchitecture="amd64"/>
-  <trustInfo xmlns="urn:schemas-microsoft-com:asm.v3">
-    <security>
-      <requestedPrivileges>
-        <requestedExecutionLevel level="asInvoker" uiAccess="false"/>
-      </requestedPrivileges>
-    </security>
-  </trustInfo>
-  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
-    <application>
-      <!-- Windows 10 and 11 -->
-      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
-    </application>
-  </compatibility>
-  <application xmlns="urn:schemas-microsoft-com:asm.v3">
-    <windowsSettings>
-      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">true/pm</dpiAware>
-      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
-    </windowsSettings>
-  </application>
-</assembly>
-`
-
-// The resource script of the program at version `v`: its icon and its manifest are the files at `icon` and `manifest`
-// (absolute: rc.exe reads them from its working directory).
-windows_resource_script :: proc(p: Project, v: [3]int, icon, manifest: string, allocator: Allocator = context.temp_allocator) -> string {
-	b := strings.builder_make(0, allocator)
-	strings.builder_write_string(&b, "// Written by the project's tool (trame:toolbox, build_windows) from its Project: do not edit.\r\n")
-	strings.builder_write_string(&b, "#pragma code_page(65001)\r\n\r\n")   // (the texts are UTF-8)
-	fmt.write(&b, "1 ICON \"{}\"\r\n", rc_text(icon))
-	fmt.write(&b, "1 24 \"{}\"\r\n\r\n", rc_text(manifest))   // (24: RT_MANIFEST; 1: the manifest a process starts with)
-	fmt.write(&b, "1 VERSIONINFO\r\nFILEVERSION {},{},{},0\r\nPRODUCTVERSION {},{},{},0\r\n", v[0], v[1], v[2], v[0], v[1], v[2])
-	// (VOS_NT_WINDOWS32, VFT_APP)
-	strings.builder_write_string(&b, "FILEFLAGSMASK 0x3fL\r\nFILEFLAGS 0x0L\r\nFILEOS 0x40004L\r\nFILETYPE 0x1L\r\nFILESUBTYPE 0x0L\r\nBEGIN\r\n")
-	strings.builder_write_string(&b, "    BLOCK \"StringFileInfo\"\r\n    BEGIN\r\n        BLOCK \"040904B0\"\r\n        BEGIN\r\n")
-	version := fmt.temp("{}.{}.{}", v[0], v[1], v[2])
-	title := project_title(p)
-	values := [9][2]string{
-		{"CompanyName", p.publisher},
-		{"FileDescription", title},   // (Task Manager's name of the process)
-		{"FileVersion", version},
-		{"InternalName", p.name},
-		{"LegalCopyright", p.copyright},
-		{"OriginalFilename", fmt.temp("{}.exe", p.name)},
-		{"ProductName", title},
-		{"ProductVersion", version},
-		{"Comments", p.description},
-	}
-	for value in values {
-		if value[1] == "" { continue }
-		fmt.write(&b, "            VALUE \"{}\", \"{}\"\r\n", value[0], rc_text(value[1]))
-	}
-	strings.builder_write_string(&b, "        END\r\n    END\r\n")
-	// (U.S. English, Unicode: the strings above)
-	strings.builder_write_string(&b, "    BLOCK \"VarFileInfo\"\r\n    BEGIN\r\n        VALUE \"Translation\", 0x0409, 1200\r\n    END\r\nEND\r\n")
-	return strings.to_string(&b)
-}
-
-// `s` inside an rc string: a quote doubled, a backslash too (rc reads escapes in strings).
-@(private = "file")
-rc_text :: proc(s: string) -> string {
-	out, _ := strings.replace_all(s, "\\", "\\\\", context.temp_allocator)
-	out, _ = strings.replace_all(out, "\"", "\"\"", context.temp_allocator)
-	return out
-}
-
-// Writes the program's resource script and manifest in `dir`, each only when it changes (rc.exe does not run again).
-// why: "" when both are there.
-write_windows_resource :: proc(p: Project, dir := WINDOWS_RESOURCE_DIR) -> (why: string) {
+// Builds and validates a `pe.Program_Identity` from `p`, loading the icon bytes from `project_icon(p)` and checking
+// the version, icon file, and `pe.resources_layout`. Returns `why == ""` on success.
+project_program_identity :: proc(p: Project, allocator: Allocator = context.temp_allocator) -> (identity: pe.Program_Identity, why: string) {
 	version := project_version(p)
 	v, ok := version_numbers(version)
-	if !ok { return fmt.temp("{}: {:q} is not a version of three numbers", p.version_file, version) }
-	icon := project_icon(p)
-	if !os.exists(icon) { return fmt.temp("{} is not there: the tool's logo command writes it (Project.icon)", icon) }
-	icon_abs, err := os.absolute_path(icon, context.temp_allocator)
-	if err != .None { return fmt.temp("{}: {}", icon, int(err)) }
-	manifest := fmt.temp("{}/{}.manifest", dir, p.name)
-	if !fsx.make_dirs(dir) { return fmt.temp("{} cannot be made", dir) }
-	if !write_if_changed(manifest, windows_manifest(p, v)) { return fmt.temp("{} cannot be written", manifest) }
-	manifest_abs, merr := os.absolute_path(manifest, context.temp_allocator)
-	if merr != .None { return fmt.temp("{}: {}", manifest, int(merr)) }
-	script := windows_resource_path(p, dir)
-	if !write_if_changed(script, windows_resource_script(p, v, icon_abs, manifest_abs)) { return fmt.temp("{} cannot be written", script) }
+	if !ok { return {}, fmt.temp("{}: {:q} is not a version of three numbers", p.version_file, version) }
+	icon_path := project_icon(p)
+	if !os.exists(icon_path) { return {}, fmt.temp("{} is not there: the tool's logo command writes it (Project.icon)", icon_path) }
+	icon_bytes, err := os.read_entire_file(icon_path, allocator)
+	if err != .None { return {}, fmt.temp("{}: cannot be read ({})", icon_path, int(err)) }
+	icons, alloc_err := memory.make_slice([]u8, 1, allocator)
+	if alloc_err != .None {
+		memory.free(icon_bytes, allocator)
+		return {}, fmt.temp("{}: out of memory for icon", icon_path)
+	}
+	icons[0] = icon_bytes
+	identity = pe.Program_Identity{
+		name        = p.name,
+		title       = project_title(p),
+		description = p.description,
+		publisher   = p.publisher,
+		copyright   = p.copyright,
+		version     = {u16(v[0]), u16(v[1]), u16(v[2]), 0},
+		icon        = icons,
+	}
+	if _, layout_err := pe.resources_layout(identity); layout_err.problem != .None {
+		memory.free(icon_bytes, allocator)
+		memory.free(icons, allocator)
+		subject := layout_err.problem == .Version_Too_Long ? p.name : icon_path
+		return {}, fmt.temp("{}: invalid Windows identity ({})", subject, identity_problem_text(layout_err.problem))
+	}
+	return identity, ""
+}
+
+// Validates `p`'s version, icon file, and `pe.resources_layout`, returning the `Windows_Identity` options for
+// `formula_build_plan`. Returns `why == ""` on success.
+windows_identity :: proc(p: Project, allocator: Allocator = context.temp_allocator) -> (id: Windows_Identity, why: string) {
+	program_id, err := project_program_identity(p, context.temp_allocator)
+	if err != "" { return {}, err }
+	return Windows_Identity{
+		name        = strings.clone(program_id.name, allocator) or_else "",
+		title       = strings.clone(program_id.title, allocator) or_else "",
+		description = strings.clone(program_id.description, allocator) or_else "",
+		publisher   = strings.clone(program_id.publisher, allocator) or_else "",
+		copyright   = strings.clone(program_id.copyright, allocator) or_else "",
+		version     = fmt.to_string("{}.{}.{}.0", program_id.version[0], program_id.version[1], program_id.version[2], allocator = allocator),
+		icon        = strings.clone(project_icon(p), allocator) or_else "",
+	}, ""
+}
+
+@(private = "file")
+identity_problem_text :: proc(problem: pe.Identity_Problem) -> string {
+	switch problem {
+	case .None:                 return ""
+	case .Icon_Unknown_Format:  return "icon is neither a PNG nor an .ico file"
+	case .Icon_Truncated:       return "icon ends before its header"
+	case .Icon_Size:            return "PNG icon is not 1 to 256 pixels on each side"
+	case .Icon_Without_Images:  return ".ico file has no image"
+	case .Too_Many_Icon_Images: return "icon has more than 65,535 images"
+	case .Version_Too_Long:     return "version information exceeds 65,535 bytes"
+	}
 	return ""
 }

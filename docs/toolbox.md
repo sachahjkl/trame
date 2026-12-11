@@ -223,22 +223,27 @@ must live as long as the tool).
 
 ## A Windows executable's resource
 
-Every program gets the same Windows resource from its `Project`, with no `.rc` file and no manifest of its own.
-`build_windows(p)` (which `build_native` runs first) writes them in `WINDOWS_RESOURCE_DIR` (`build/windows`), each file
-only when it changes, and `formula_command` passes the script to the linker (`-resource:`):
+Every program gets the same Windows resources from its `Project` through Formula's `pe.Program_Identity`, with no `.rc`
+file, no hand-written manifest XML, and no `rc.exe` or `llvm-rc`. `build_windows(p)` (which `build_native` runs first)
+validates the identity via `windows_identity(p)`, and `program_build` passes `Formula_Build_Options.windows_identity`
+into `formula_build_plan`, which emits `--icon`, `--version`, `--product`, `--description`, `--publisher`, and
+`--copyright` to `formula build --emit obj --target windows` (producing `.rsrc$01`/`.rsrc$02` in the COFF object):
 
 | Resource | From | What shows it |
 |---|---|---|
-| id 1, `ICON` | `Project.icon` (`""`: `assets/<name>.ico`) | Explorer, the shortcuts, Settings > Apps, the taskbar, every window (the window class loads id 1, big and small) |
-| id 1, `VERSIONINFO` | the version (`version_file`), `title` (`""`: `name`), `description`, `publisher`, `copyright` | Properties > Details; Task Manager names the process by the file's description |
-| id 1, `RT_MANIFEST` | the version, `project_aumid(p)` (the assembly's name; else `name`) | runs as the user who starts it; Windows 10 and 11; per-monitor DPI aware (v2); UTF-8 as the code page of the A functions and the C runtime; paths longer than `MAX_PATH`; the common controls of version 6 |
+| id 1, `ICON` / `GROUP_ICON` | `Project.icon` (`""`: `assets/<name>.ico`) | Explorer, the shortcuts, Settings > Apps, the taskbar, every window (the window class loads id 1, big and small) |
+| id 1, `VERSIONINFO` | the version (`version_file`), `title` (`""`: `name`), `description`, `publisher`, `copyright` | Properties > Details; Task Manager names the process by `FileDescription` |
+| id 1, `RT_MANIFEST` | `pe.Program_Identity` default `pe.Manifest` | runs as the user who starts it (`asInvoker`); Windows 10 and 11; per-monitor DPI aware (v2); UTF-8 as the active code page; paths longer than `MAX_PATH` |
 
-- `write_windows_resource(p, dir = WINDOWS_RESOURCE_DIR)` writes `<dir>/<name>.rc` and `<dir>/<name>.manifest`. `why`
-  says what is wrong: the version is not three numbers of 16 bits, or the icon is not there (the tool's `logo` command
-  writes it).
-- `windows_resource_script(p, version, icon, manifest)` and `windows_manifest(p, version)` are their texts.
-  `version_numbers(version)` reads "x.y.z". `windows_resource_path(p)` is the script, `project_icon(p)` the icon,
-  `project_title(p)` the title.
+- `Windows_Identity` carries the identity fields (`name`, `title`, `description`, `publisher`, `copyright`, `version`,
+  `icon`) passed to `formula_build_plan`. When `name` is set, `formula_build_plan` names the Windows COFF object
+  `<dir>/<name>.obj` (stripping `.exe`, even for `fresh` builds such as `<name>-new.exe`) so Formula writes exact
+  `InternalName` and `OriginalFilename`.
+- `project_program_identity(p)` builds a `pe.Program_Identity` from `p` (loading `project_icon(p)` and converting
+  `version_numbers` to `[a, b, c, 0]`) and checks it with `pe.resources_layout`. `windows_identity(p)` validates `p` the
+  same way and returns `Windows_Identity`. `why` says what is wrong: the version is not three numbers of 16 bits, the
+  icon file is missing, or `pe.resources_layout` rejects the icon or version strings.
+- `version_numbers(version)` reads `"x.y.z"`. `project_icon(p)` is the icon path, and `project_title(p)` is the title.
 - `exe_has_icon(path)` (Windows) is true when the executable carries an icon group 1. `check_launcher` checks it.
 
 ## A program's update files
@@ -437,10 +442,11 @@ returned, then `check` read freed lists and crashed).
 - `windows_flags(p, linked)` is what `build_windows` made, for a Windows build command: the console launcher
   (`-define:TRAME_CONSOLE_LAUNCHER=<file>` and `TRAME_CONSOLE_LAUNCHER_MARK`: trame:desktop embeds it and writes it with the PATH
   entry), the thumbnail provider with `thumbnailer` (`-define:TRAME_THUMBNAIL_DLL=<file>`: trame:desktop embeds it and writes
-  it with the Thumbnails part), `-define:TRAME_AUMID=<project_aumid(p)>` (trame:platform declares it before the first window) and, when `linked`, the resource.
+  it with the Thumbnails part), and `-define:TRAME_AUMID=<project_aumid(p)>` (trame:platform declares it before the first window).
+  Windows resources come from `windows_identity(p)` through `formula_build_plan`, not `-resource:`.
   A file not made yet is left out: a check from Linux builds without them. A tool that builds the program with its own build
   command (opencode native's) runs `build_windows` and appends these.
-- `build_native(p)` builds what the program needs before compiling: on Windows `build_windows(p)` (the resource and
+- `build_native(p)` builds what the program needs before compiling: on Windows `build_windows(p)` (the identity check and
   the console launcher), then the toolkit's native library with `native_parts(p, target.OS)` (`trame build_native
   -features:...`), by the toolkit's own tool in the project's checkout of it (nothing when the library is up to date or
   there is no part), the Lucide subset with `Lucide_Subset` (`lucide_subset`, [lucide.md](lucide.md)), and last, on
@@ -455,7 +461,7 @@ returned, then `check` read freed lists and crashed).
 - `native_parts(p, target)` is the parts of the toolkit's native library a program built for `target` links: `text`
   off Windows, or with `Native_Text`; `a11y` on Windows with `Accessibility`; `mermaid` with `Mermaid`; `webp` with
   `Webp`; `pdf` with `Pdf`; `vt` with `Vt`. None of the Rust ones with `native_carried`: the program's own Rust
-  library carries them, and `build_native` makes only the resource, the launcher, the Lucide subset and `vt`.
+  library carries them, and `build_native` makes only the identity check, the launcher, the Lucide subset and `vt`.
 - `thumbnailer_path(p)` is the provider, `<name>_thumbnails.dll` beside `program` (the name trame:desktop gives it beside
   the installed executable). `thumbnailer_command(p, release)` builds `<thumbnailer>` as a DLL with the
   collections and the features' defines, optimized for a release, else unoptimized with debug info; not `windows_flags`: the DLL

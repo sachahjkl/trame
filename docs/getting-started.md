@@ -8,7 +8,7 @@ This guide walks through adding Trame to a Formula project, opening a window wit
 |---|---|---|
 | Windows 10/11 x64 or Linux x64 | Current drivers | Windows uses Win32 and Direct3D 12 (Shader Model 6.9) by default. Linux uses X11 or Wayland with Vulkan 1.3 (a GPU driver or Mesa lavapipe for headless software rendering). No macOS renderer exists. |
 | [Formula](https://github.com/sachahjkl/formula) | Pinned in `flake.nix` | Compiles all toolkit modules, tools, and tests. Use `nix develop` on Linux or `.github/actions/setup-formula` on Windows CI. |
-| MSVC + `lld-link` (Windows) or `cc`/`clang` (Linux) | System default | Links object files emitted by `formula build --emit-obj`. Windows uses `rc.exe` when embedding an application icon. |
+| MSVC + `lld-link` (Windows) or `cc`/`clang` (Linux) | System default | Links object files emitted by `formula build --emit-obj`. Formula embeds Windows icons, version info, and manifests directly via `pe.Program_Identity`. |
 | Rust toolchain ([rustup](https://rustup.rs)) | Stable | Required only when building optional native libraries locally (native text shaping on Linux, accessibility, Mermaid, PDF, or WebP). |
 
 The default Windows build (Direct3D 12, DirectWrite, no AccessKit) uses only Formula's standard library, vendored bindings, and OS libraries. Fallback fonts (Roboto, Paper Mono, and widget icons) are embedded directly in the executable unless disabled.
@@ -141,7 +141,7 @@ if ui.input_frame("###search") {
 
 ## 3. Building toolkit examples with `trame build`
 
-Run `./build/trame build <example> [-debug]` (or `./build.sh` / `build.bat`) inside the toolkit repository to compile `examples/<example>` into `build/<example>`. Release builds pass `--release` unless `-debug` or `-fast` is set. On Windows, `trame build` links `/SUBSYSTEM:WINDOWS` and embeds `examples/<example>/<example>.res` when present. On Linux, it ensures the native text library is built first.
+Run `./build/trame build <example> [-debug]` (or `./build.sh` / `build.bat`) inside the toolkit repository to compile `examples/<example>` into `build/<example>`. Release builds pass `--release` unless `-debug` or `-fast` is set. On Windows, `trame build` links `/SUBSYSTEM:WINDOWS` and passes `data/icon.ico` to Formula's `--icon` flag when present so Formula embeds Windows resources directly via `pe.Program_Identity`. On Linux, it ensures the native text library is built first.
 
 ## 4. Compile-time `--define` options
 

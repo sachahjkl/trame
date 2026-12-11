@@ -8,11 +8,18 @@ commands from the program's `Project` and a `Build_Options`; the program keeps o
 ## The steps
 
 `build [release]`, `test [names]` and `check` all start with what a compiler command of the program needs: `build_native`
-(on Windows its resource and console launcher; the toolkit's native library; the Lucide subset), then the program's
+(on Windows validating the program's Windows identity and building its console launcher; the toolkit's native library; the Lucide subset), then the program's
 `prepare` (papier's SQLite), then the `build` folder (Formula makes no folder for its output).
 
 - `build`: `-debug -o:none` while iterating (the fastest build), `-o:speed` for a release; on Windows a release has no
-  console of its own (`-subsystem:windows`): its text goes through the console launcher, `<name>.com`.
+  console of its own (`/SUBSYSTEM:WINDOWS`): its text goes through the console launcher, `<name>.com`. On Windows,
+  `program_build` validates the program's `Project` identity through `windows_identity` (`std:binary/pe`'s
+  `pe.Program_Identity` and `pe.resources_layout`) and passes `--icon`, `--version`, `--product`, `--description`,
+  `--publisher`, and `--copyright` to `formula build`. Formula emits `.rsrc$01`/`.rsrc$02` directly into the COFF
+  object (`RT_ICON`, `RT_GROUP_ICON`, `RT_VERSION`, `RT_MANIFEST`) with no `.rc`, no hand-written manifest XML, and
+  no `rc.exe` or `llvm-rc`. `formula_build_plan` names the Windows COFF object `<dir>/<name>.obj` (stripping `.exe`
+  and using `windows_identity.name` when set, including `fresh` builds) so Formula derives exact `InternalName` and
+  `OriginalFilename`.
 - `test`: each test package to `build/test_<path>`; a package with `one_thread` runs its tests one after the other, each
   said as it starts (the tests that take the toolkit's one test session; the CI's log names the test that hangs). Names
   given (`test pkg.test_a,pkg.test_b`): those tests of the program's package alone, in that order, on one thread.
@@ -91,7 +98,7 @@ nothing, and failed in the Nix sandbox: `native/trame`'s `Cargo.lock` wants crat
   compiler step, which says so better than a skip.
 - **`Project.native_carried`**: the program's own Rust library (one of `crates`) carries the toolkit's native crates.
   `build_native` then builds no part of the toolkit's library; it still makes what the program needs from the toolkit
-  apart from Rust: on Windows the resource and the console launcher (`build_windows`), and the Lucide subset.
+  apart from Rust: on Windows the identity validation and the console launcher (`build_windows`), and the Lucide subset.
   `native_parts(p, target)` is the list of parts, a pure procedure: the test reads it for each system and each option,
   with no build.
 - **One switch, not a set of carried parts.** The program's library carries every toolkit crate it links, or none: no
