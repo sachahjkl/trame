@@ -18,7 +18,7 @@ of design changes its intent file in the same commit. Documentation for a progra
 ## Build and test
 
 Every step is a command of `tools/trame` (the head of `tools/trame/main.fm` lists them), on Windows and Linux. Build `tools/trame` once:
-`formula build --emit-obj --collection trame=src --collection vendor=vendor tools/trame -o build/trame.o && cc -no-pie build/trame.o -lm -ldl -lpthread -o build/trame && rm -f build/trame.o`
+`formula build --emit obj --collection trame=src --collection vendor=vendor tools/trame -o build/trame.o && cc -no-pie build/trame.o -lm -ldl -lpthread -o build/trame && rm -f build/trame.o`
 (on Windows, pass `--target windows` and link with `lld-link`, or run `build.bat`).
 
 - `./build/trame build <example> [-debug]` builds an example. `build.bat` and `./build.sh` are its shortcuts.

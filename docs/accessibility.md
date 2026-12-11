@@ -11,7 +11,7 @@ The adapter is Rust (AccessKit), linked statically:
 
 ```
 ./build/trame build_native -features:a11y        # -> build/native/trame_native.lib (pinned crates, --locked)
-formula build --emit-obj --collection trame=src --collection vendor=vendor --define A11Y_ACCESSKIT=true examples/fidget -o build/fidget.o
+formula build --emit obj --collection trame=src --collection vendor=vendor --define A11Y_ACCESSKIT=true examples/fidget -o build/fidget.o
 ```
 
 A program that has a Rust static library of its own builds `native/a11y` into it (a dependency: its `trame_a11y_*`

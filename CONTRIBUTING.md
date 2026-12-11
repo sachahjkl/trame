@@ -25,7 +25,7 @@
   ```
 
   `type` is `Added`, `Changed`, `Deprecated`, `Removed`, `Fixed` or `Security`; the text is the one entry, as it will read in the list.
-  Build `tools/changelog` with `formula build --emit-obj --collection trame=src --collection vendor=vendor tools/changelog -o build/changelog.o && cc -no-pie build/changelog.o -lm -ldl -lpthread -o build/changelog` (or `--target windows` and `lld-link` on Windows).
+  Build `tools/changelog` with `formula build --emit obj --collection trame=src --collection vendor=vendor tools/changelog -o build/changelog.o && cc -no-pie build/changelog.o -lm -ldl -lpthread -o build/changelog` (or `--target windows` and `lld-link` on Windows).
   `./build/changelog -new -type:Added -subject:rich-paragraph "-text:..."` writes a fragment;
   `./build/changelog -check` (run by the CI) checks every fragment.
 - **The version is not a branch's business**: `src/ui/version.fm` and the README's badge say the last published version
@@ -35,7 +35,7 @@
 
 ## Publishing a version
 
-Build `tools/trame` (via `./build.sh` or `formula build --emit-obj --collection trame=src --collection vendor=vendor tools/trame`) and run `./build/trame release <patch|minor|major|x.y.z> "-summary:one-line summary"`, from any clean checkout (a branch,
+Build `tools/trame` (via `./build.sh` or `formula build --emit obj --collection trame=src --collection vendor=vendor tools/trame`) and run `./build/trame release <patch|minor|major|x.y.z> "-summary:one-line summary"`, from any clean checkout (a branch,
 a worktree, a detached HEAD), on Windows or Linux. It fetches origin, merges `master` in when HEAD lacks some of it and takes the next number after
 the last tag (`release.publish`, [docs/release.md](docs/release.md)), then:
 

@@ -63,7 +63,7 @@ function sampleTool(): string | null {
 		return built.status === 0 && existsSync(out) ? out : null;
 	}
 	const obj = `${out}.o`;
-	const built = spawnSync("formula", ["build", "--emit-obj", pkg, "-o", obj], { cwd: repoRoot, encoding: "utf8" });
+	const built = spawnSync("formula", ["build", "--emit", "obj", pkg, "-o", obj], { cwd: repoRoot, encoding: "utf8" });
 	if (built.status !== 0 || !existsSync(obj)) return null;
 	const linked = spawnSync("cc", ["-no-pie", obj, "-lm", "-ldl", "-lpthread", "-o", out], { cwd: repoRoot, encoding: "utf8" });
 	return linked.status === 0 && existsSync(out) ? out : null;

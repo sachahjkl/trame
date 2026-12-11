@@ -37,7 +37,7 @@ A program has the toolkit as its submodule `ext/trame`. It imports the packages 
 ```
 
 ```
-formula build --emit-obj --collection trame=ext/trame/src --collection vendor=ext/trame/vendor app -o build/myapp.o
+formula build --emit obj --collection trame=ext/trame/src --collection vendor=ext/trame/vendor app -o build/myapp.o
 ```
 
 - Never import the toolkit by a relative path (`"../ext/trame/src/ui"`). The collection is the one form.

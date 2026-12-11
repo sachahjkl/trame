@@ -27,7 +27,7 @@ On Windows it needs nothing beyond Formula's standard library, the vendored bind
     ./build.sh docking      # panels around the content: docked, tabbed, floated and docked back by a drag
     ./build.sh todo -debug
 
-`build.bat` and `./build.sh` build `tools/trame` (`formula build --emit-obj --collection trame=src --collection vendor=vendor tools/trame`) and run `trame build`. Every other step is a command of `./build/trame`: `ci`, `desktop_tests`,
+`build.bat` and `./build.sh` build `tools/trame` (`formula build --emit obj --collection trame=src --collection vendor=vendor tools/trame`) and run `trame build`. Every other step is a command of `./build/trame`: `ci`, `desktop_tests`,
 `release`, `cdp`, `screenshots`, `site_build`, `doc_check`... (the head of `tools/trame/main.fm`). On Linux, `nix develop` provides the pinned Formula compiler and build tools (`flake.nix`).
 
 Needs the Formula compiler (pinned in `flake.nix`) and, on Windows 10+, MSVC (Visual Studio or its Build Tools) and `lld-link`. **Linux**
@@ -288,7 +288,7 @@ Not there yet: a macOS backend; off Windows, color glyphs in SVG and sbix; on Li
 
 ## Testing
 
-Build `tools/run_tests` with `formula build --emit-obj --collection trame=src --collection vendor=vendor tools/run_tests -o build/run_tests.o && cc -no-pie build/run_tests.o -lm -ldl -lpthread -o build/run_tests` (on Windows, pass `--target windows` and link with `lld-link`). `./build/run_tests affine` runs the unit tests of the affine helpers. `./build/run_tests keyboard`
+Build `tools/run_tests` with `formula build --emit obj --collection trame=src --collection vendor=vendor tools/run_tests -o build/run_tests.o && cc -no-pie build/run_tests.o -lm -ldl -lpthread -o build/run_tests` (on Windows, pass `--target windows` and link with `lld-link`). `./build/run_tests affine` runs the unit tests of the affine helpers. `./build/run_tests keyboard`
 drives menus, submenus, lists, line edit history and wrapped text with synthetic input, without a window;
 `tests/status` the sample history (ring, resize, statistics, rates) and the frame graph's scale and hit testing;
 `tests/chrome` the integrated title bar's hit test (zones, edges, maximized) and regions, the virtualized list, the wrap

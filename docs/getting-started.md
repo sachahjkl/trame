@@ -8,7 +8,7 @@ This guide walks through adding Trame to a Formula project, opening a window wit
 |---|---|---|
 | Windows 10/11 x64 or Linux x64 | Current drivers | Windows uses Win32 and Direct3D 12 (Shader Model 6.9) by default. Linux uses X11 or Wayland with Vulkan 1.3 (a GPU driver or Mesa lavapipe for headless software rendering). No macOS renderer exists. |
 | [Formula](https://github.com/sachahjkl/formula) | Pinned in `flake.nix` | Compiles all toolkit modules, tools, and tests. Use `nix develop` on Linux or `.github/actions/setup-formula` on Windows CI. |
-| MSVC + `lld-link` (Windows) or `cc`/`clang` (Linux) | System default | Links object files emitted by `formula build --emit-obj`. Formula embeds Windows icons, version info, and manifests directly via `pe.Program_Identity`. |
+| MSVC + `lld-link` (Windows) or `cc`/`clang` (Linux) | System default | Links object files emitted by `formula build --emit obj`. Formula embeds Windows icons, version info, and manifests directly via `pe.Program_Identity`. |
 | Rust toolchain ([rustup](https://rustup.rs)) | Stable | Required only when building optional native libraries locally (native text shaping on Linux, accessibility, Mermaid, PDF, or WebP). |
 
 The default Windows build (Direct3D 12, DirectWrite, no AccessKit) uses only Formula's standard library, vendored bindings, and OS libraries. Fallback fonts (Roboto, Paper Mono, and widget icons) are embedded directly in the executable unless disabled.
@@ -27,7 +27,7 @@ mkdir -p app build                           # create the output directory befor
 `examples/hello/main.fm` is the smallest complete application: a label, a text field, and a button that counts clicks. Copy it into `app/main.fm`, change `#module hello` to `#module myapp`, and compile it using the `trame` and `vendor` collections:
 
 ```sh
-formula build --emit-obj --collection trame=ext/trame/src --collection vendor=ext/trame/vendor app -o build/myapp.o
+formula build --emit obj --collection trame=ext/trame/src --collection vendor=ext/trame/vendor app -o build/myapp.o
 cc -no-pie build/myapp.o -lm -ldl -lpthread -o build/myapp
 ./build/myapp                  # open the window
 ./build/myapp --frames=3       # render three hidden frames, print box count, and exit 0
@@ -190,8 +190,8 @@ All per-window and per-application state belongs in caller-owned structs (`platf
 
 ## 8. Common pitfalls
 
-- **Missing output directory**: create `build/` before running `formula build --emit-obj ... -o build/x.o`, because the compiler does not create parent folders.
-- **Reproducing flaky tests**: compile a standalone test binary with `formula build --emit-obj --test --collection trame=src --collection vendor=vendor tests/<name> -o build/<name>_test.o`, link it, and run it in a loop.
+- **Missing output directory**: create `build/` before running `formula build --emit obj ... -o build/x.o`, because the compiler does not create parent folders.
+- **Reproducing flaky tests**: compile a standalone test binary with `formula build --emit obj --test --collection trame=src --collection vendor=vendor tests/<name> -o build/<name>_test.o`, link it, and run it in a loop.
 - **Stack-copying `render.Surface`**: initialize secondary window surfaces in place with `render.surface_init(&r, &app.surface, hwnd, size)` instead of returning a large `render.Surface` by value.
 - **Nested UI builds on one thread**: calling `ui.begin_build` inside an active build (for example from a recursive `WM_PAINT`) triggers an assertion. Guard your frame callback with `ui.building()`, and remember that calling public `ui` procedures without an active `ui.State` stops with `ui.NO_STATE_MESSAGE`.
 - **Multiple windows**: give each window its own `ui.State` and set `Build_Params.inactive = true` for unfocused windows so text carets stop blinking (`ui.inactive()`).
