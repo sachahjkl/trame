@@ -727,7 +727,13 @@ releases and nixconfig updates follow their own successful checks. Do not treat 
 shaders, tools, tests and a package. The first pilot failed at `<toolkit>/build/trame.o`. A clean Classeur
 clone now builds and tests with `TRAME` pointing at a read-only Nix source archive. Compile the application
 tool with both collections from that archive. Verify package builds and transitive manifests before removing
-the checkout. Resolving Formula's Modus pin alone does not parse its nested `let`.
+the checkout. Resolution must follow the literal inputs inside Modus's nested `let`.
+
+Formula 0.19.2 can vendor its own source. Use `compiler` as its collection name because `formula` is reserved.
+In an empty project, add the compiler alone. A check must identify Modus as missing. Add the pinned Modus
+revision. The next check must identify lexpkgs, even though its declaration sits inside a computed catalogue.
+After adding lexpkgs, verify all three trees from the root lock. The nested lock can use an older hash format.
+Do not treat matching NAR hashes as proof that the vendor tree matches the root lock.
 
 **Package check without a submodule.** Classeur at `2c826e1` accepts a vendored Trame `v0.399.0` as its Nix input.
 The vendor tree and the GitHub archive have the same NAR hash. Use a fresh clone without submodules.
