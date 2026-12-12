@@ -183,6 +183,8 @@ The [catalogue extractor](../../toolbox/i18n.fm) reads the imported type's liter
 Only after these tests pass, reuse the descriptor in the property grid, Designer and the component catalogue.
 
 **Existing:** positive scoped builders use `#expand`. Keep the Trame lint until Formula rejects the same bad programs.
+Match a qualified call against the imported package, including explicit aliases. Classeur's `fs.parent`
+returns a path. Only `ui.parent` starts a scope. A shared spelling cannot establish a contract.
 The right-hand examples below describe required diagnostics, not existing language attributes.
 
 ```formula

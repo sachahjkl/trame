@@ -96,7 +96,7 @@ scope_names :: proc(sources: []string, allocator: Allocator = context.temp_alloc
 // `if ui.menu("m") == false { return }` close the scope at the end of the `if`, and what follows is built outside it.
 // A short-circuit operand can end its own scope before the body runs.
 // `local`: the scopes of the file's own package (called without a package's name);
-// `qualified`: every scope's name (called as `pkg.name`). A call assigned first (`open := ui.menu("m")`) is right:
+// `qualified`: imported scopes as `alias.name`. A call assigned first (`open := ui.menu("m")`) is right:
 // its scope is the block's. A line whose comment holds SCOPE_ON_PURPOSE is passed (a test of the misuse itself).
 scope_misuses :: proc(text: string, local, qualified: []string, allocator: Allocator = context.temp_allocator) -> []Scope_Misuse {
 	toks := lex_source(text) or { return nil }
@@ -124,8 +124,8 @@ scope_misuses :: proc(text: string, local, qualified: []string, allocator: Alloc
 	call_at :: proc(text: string, toks: []lexer.Token, k: int, local, qualified: []string) -> (call: string, paren: int) {
 		n := len(toks)
 		if k + 3 < n && toks[k].kind == .Identifier && toks[k + 1].kind == .Dot && toks[k + 2].kind == .Identifier && toks[k + 3].kind == .Left_Paren {
-			name := lexer.token_text(text, toks[k + 2])
-			if slice.contains(qualified, name) { return fmt.temp("{}.{}", lexer.token_text(text, toks[k]), name), k + 3 }
+			name := fmt.temp("{}.{}", lexer.token_text(text, toks[k]), lexer.token_text(text, toks[k + 2]))
+			if slice.contains(qualified, name) { return name, k + 3 }
 			return "", -1
 		}
 		if k + 1 < n && toks[k].kind == .Identifier && toks[k + 1].kind == .Left_Paren && (k == 0 || toks[k - 1].kind != .Dot) {
@@ -184,7 +184,7 @@ scopes_in :: proc(dirs: []string, allocator: Allocator = context.temp_allocator)
 	out := collections.array_make(Scope, 0, allocator)
 	for f in collections.to_slice(&files) {
 		data := os.read_entire_file(f, context.temp_allocator) or { continue }
-		dir, _ := strings.clone(filepath.parent(f), allocator)
+		dir := filepath.normalize(filepath.parent(f), allocator)
 		for name in scope_names({string(data)}) {
 			name_copy, _ := strings.clone(name, allocator)
 			s := Scope{name_copy, dir}
@@ -192,6 +192,29 @@ scopes_in :: proc(dirs: []string, allocator: Allocator = context.temp_allocator)
 		}
 	}
 	return collections.to_slice(&out)
+}
+
+@(private)
+imported_scopes :: proc(text, dir, toolkit: string, scopes: []Scope) -> []string {
+	toks := lex_source(text) or { return nil }
+	a := context.temp_allocator
+	names := collections.array_make(string, 0, a)
+	for i := 0; i + 1 < len(toks); i += 1 {
+		if toks[i].kind != .Directive || lexer.token_text(text, toks[i]) != "#import" { continue }
+		source, ok := i18n_literal(text, toks[i + 1:i + 2])
+		if !ok { continue }
+		root := dir
+		if strings.has_prefix(source, "trame:") {
+			root, source = toolkit, source[len("trame:"):]
+		} else if strings.contains(source, ":") { continue }
+		alias := filepath.base_name(source)
+		if i >= 2 && toks[i - 1].kind == .Colon_Colon { alias = lexer.token_text(text, toks[i - 2]) }
+		pkg := filepath.normalize(filepath.join(root, source, allocator = a), a)
+		for scope in scopes {
+			if scope.dir == pkg { collections.append(&names, fmt.temp("{}.{}", alias, scope.name)) }
+		}
+	}
+	return collections.to_slice(&names)
 }
 
 // Every .fm file under `src_dir` checked for unsafe conditions: the scopes of the toolkit's packages (read
@@ -204,15 +227,14 @@ check_scopes :: proc(src_dir: string, toolkit_dir := TOOLKIT_SRC_DEFAULT) -> boo
 	}
 	scopes := scopes_in({tk_dir, src_dir})
 	if len(scopes) == 0 { _ = os.write_standard_error(fmt.temp("check_scopes: no scope found in {}\n", tk_dir)); return false }
-	qualified := collections.array_make(string, 0, context.temp_allocator)
-	for s in scopes { if !slice.contains(collections.to_slice(&qualified), s.name) { collections.append(&qualified, s.name) } }
 	ok := true
 	for f in fm_files(src_dir) {
 		data := os.read_entire_file(f, context.temp_allocator) or { _ = os.write_standard_error(fmt.temp("{} cannot be read\n", f)); ok = false; continue }
-		dir := filepath.parent(f)
+		dir := filepath.normalize(filepath.parent(f), context.temp_allocator)
+		qualified := imported_scopes(string(data), dir, tk_dir, scopes)
 		local := collections.array_make(string, 0, context.temp_allocator)
 		for s in scopes { if s.dir == dir { collections.append(&local, s.name) } }
-		for m in scope_misuses(string(data), collections.to_slice(&local), collections.to_slice(&qualified)) {
+		for m in scope_misuses(string(data), collections.to_slice(&local), qualified) {
 			_ = os.write_standard_error(fmt.temp("{}:{}: use `if {}(...) {{ ... }}` in its own block. Keep negation and short-circuit operators outside the scope.\n", f, m.line, m.scope))
 			ok = false
 		}

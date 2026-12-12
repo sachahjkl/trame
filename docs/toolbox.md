@@ -667,8 +667,8 @@ Keep a scope out of the right side of `&&` and `||`. For example, write
 `check_scopes(src_dir, toolkit_dir = TOOLKIT_SRC_DEFAULT)` says each misuse in the `.fm` files under `src_dir`, with its
 file, its line and the right form, and is true when there is none. It is the `Scopes` step of `program_check`. The
 scopes are read from the sources of the toolkit's packages and of the program (`scope_names(sources)`), so a new
-scope is checked at once. A call `pkg.name(...)` is checked against every scope's name; a call `name(...)` only
-against its own package's. `scope_misuses(text, local, qualified)` is the check of one file's text. The toolkit runs
+scope is checked at once. A call `pkg.name(...)` is checked against the imported package, including aliases. A call `name(...)` is checked only
+against its own package. For `scope_misuses(text, local, qualified)`, pass qualified names such as `ui.parent`. The toolkit runs
 it on its own sources in the toolbox's tests.
 
 ## Third-party notices
