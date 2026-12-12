@@ -8,6 +8,11 @@ does not belong in a workspace. Store each layout in one entry under `/workspace
 with a slash. JSON keeps paths, spaces and separators distinct. Reuse the view and space memory formats.
 Parse the whole entry before changing a view. A broken entry must leave the current layout usable.
 
+Take the position from the live window's last move notification. A kind's stored position can belong to
+another instance. On X11 only a synthetic configure event gives root coordinates after reparenting.
+Subtract the frame inset from that client position. Omit unknown positions rather than querying the server
+during a build. On Windows keep the outer position before default processing sends client move events.
+
 Restore the tab order and active tab before the dock builds. A panel that settles later must not select
 itself over that tab. Keep screen coordinates optional. Let the window backend move and resize the window
 between builds. Applications restore their documents first, then apply a workspace to them.

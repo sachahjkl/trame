@@ -577,6 +577,7 @@ Call `views_workspace_remove(vs, name)` to forget one layout.
 
 In the Docking example, choose **View → Workspaces**. Save Editing and Review with different layouts.
 Switch between them to restore stack proportions, tab order, active tabs and detached windows.
+Each detached window saves its own last reported position. If the desktop supplies no position, only its size is restored.
 
 ## The header's menu
 
