@@ -35,6 +35,11 @@
 
 ## Publishing a version
 
+Push the candidate to master. Wait for CI and Pages to pass on that exact commit.
+Keep committed Tower and Classeur checkouts beside Trame. Run `./build/trame downstream` to test the candidate
+before publication. The release command repeats these checks after it synchronises with origin and before it
+assembles the changelog. If either consumer fails, the release stops before it creates a tag.
+
 Build `tools/trame` (via `./build.sh` or `formula build --emit obj --collection trame=src --collection vendor=vendor tools/trame`) and run `./build/trame release <patch|minor|major|x.y.z> "-summary:one-line summary"`, from any clean checkout (a branch,
 a worktree, a detached HEAD), on Windows or Linux. It fetches origin, merges `master` in when HEAD lacks some of it and takes the next number after
 the last tag (`release.publish`, [docs/release.md](docs/release.md)), then:

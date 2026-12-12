@@ -58,7 +58,9 @@ with `notes`' output (classeur's and papier's `.github/workflows/release.yml`).
    detached HEAD works; a branch's own merges stay as they are);
 2. the version: `version_next(last, asked)`, `last` the highest tag `v<x.y.z>` (or `Publish.floor`, the sources' version, when
    no tag says more); `asked` is `patch`, `minor`, `major` or an exact `x.y.z`, which must come after `last`;
-3. `Publish.write(version)` writes the release's files and gives the paths to commit and the subject (the checkout is reset
+3. If set, `Publish.check(head, user)` checks the candidate on each attempt. An error stops publication without a reset.
+   The writer only runs if HEAD and the clean checkout still match. Trame checks CI, Pages, Classeur and Tower.
+   `Publish.write(version)` writes the release's files and gives the paths to commit and the subject (the checkout is reset
    when it fails);
 4. a commit, the annotated tag `v<version>`, then `git push --atomic origin HEAD:refs/heads/master refs/tags/v<version>`.
 

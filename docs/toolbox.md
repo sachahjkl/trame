@@ -575,6 +575,14 @@ The columns show the Trame lock, the actual `ext/trame` checkout and the Formula
 For projects with `lexicon.lex`, the report also lists the copy states from Formula vendor.
 The command works offline. A difference or unreadable input returns a failure. A match does not imply passing tests.
 
+Run `./build/trame downstream` from Trame to test Classeur and Tower in sequence.
+For one application, run `./build/trame downstream classeur` or `./build/trame downstream tower`.
+The command tests the committed HEAD of each sibling checkout, including local commits.
+It clones the application and Trame into a temporary directory, builds the application tool and runs its test command.
+On Linux, the application shell uses the candidate as its Nix input. The first run can download dependencies.
+Each result identifies both commits. If a test fails, the command stops and returns a failure.
+GitHub CI checks a pinned Classeur commit. The release command checks both local applications.
+
 A tool's other commands call them (`live` builds with `program_build(build_options())`), and `release.commands` takes
 the check: `check = proc() -> cli.Exit { return toolbox.ended(toolbox.program_check(build_options())) }`.
 

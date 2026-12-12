@@ -16,6 +16,12 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
 - **22. Downstream checks before tags.** Test a Formula candidate against Trame, then Trame against application revisions
   in isolated directories. Start with Tower's tabs and Classeur's sidebar. Expand to every consumer. Run expensive jobs
   with bounded concurrency. A broken API must name the consumer and block publication. Never alter a developer checkout.
+  Run one consumer at a time in disposable Git clones. Test committed HEADs, including unpublished local commits.
+  Override the Nix input as well as the submodule so native libraries and the compiler follow the candidate.
+  Run inside the consumer's shell: Tower's renderer fails in the toolkit shell. Check again after a release merge.
+  Keep the check outside the writer. A failed check wrote no release files and must never reset concurrent edits.
+  Recheck HEAD and the working tree after testing, before handing control to the writer.
+  CI uses published application commits only. Start with Classeur. Tower's public tool still requires the old compiler.
 
 ## Commands and state
 
