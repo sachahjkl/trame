@@ -1,5 +1,9 @@
 # When a picture reaches the screen: the vblank timing
 
+Measure animation pacing over a fixed number of frames. A two-second window on a loaded software renderer
+once yielded only five frames. The cost estimator needs eight samples before it can schedule a delayed start.
+Include startup in the count and fail separately if the renderer cannot produce the sample within the deadline.
+
 The pacer and the frame statistics need two facts from the screen: the time of a recent vblank and the period between
 two. Windows reads them from the compositor (`DwmGetCompositionTimingInfo`, `display_win32.fm`; DXGI's frame
 statistics on Direct3D 11, `present_collect`). Linux read none: `measured_refresh_hz` was 0, `vblank_grid` said unknown,
