@@ -32,6 +32,8 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
   Windows demo archives do not depend on Designer. Upload the archives as soon as they are complete.
   A compiler failure on Designer must fail the release job without withholding completed downloads.
   A repair run for those archives uses the original tag and skips unrelated packages. Keep existing binaries intact.
+  For a compiler failure, prepare Formula from the workflow revision before checking out the original tag.
+  This keeps the released Designer sources exact while using the corrected compiler. Verify the checksum before upload.
 
 ## Commands and state
 
