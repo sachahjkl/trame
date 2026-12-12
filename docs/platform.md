@@ -425,8 +425,13 @@ reads `org.freedesktop.appearance color-scheme` and `watch_color_scheme(cb)` fir
 
 ### Accessibility, IME, and the smaller services
 
-- **Accessibility** (`a11y_linux.fm`): when `org.a11y.Status.IsEnabled` is true, each window connects to the bus
-  from `org.a11y.Bus.GetAddress`. It registers an application root with the desktop registry via `Socket.Embed`.
+- **Accessibility** (`a11y_linux.fm`): when `org.a11y.Status.IsEnabled` is true, each window starts an accessibility worker.
+  The worker connects to the bus from `org.a11y.Bus.GetAddress` and registers an application root via `Socket.Embed`.
+  It owns that connection, applies copies of published changes and wakes the window for actions.
+  The queue holds up to eight updates. If the queue fills, the bridge refuses the next update before copying it.
+  The window pauses publication until the worker drains the queue and requests a complete snapshot.
+  If the thread cannot start, the bridge releases both event descriptors and reports `.Failed`.
+  Closing the window requests shutdown. The worker releases the connection and the snapshots on its own thread.
   Clients can follow object paths to read roles, names, states and bounds, invoke actions and request focus.
   Text fields expose text, caret and selection offsets in Unicode scalars. A selection cannot split a grapheme.
 - **IME** (`ime.fm` + `ime_wl_linux.fm`): **Wayland `zwp_text_input_v3`** commits text as `.Text` events (the same
@@ -451,8 +456,10 @@ reads `org.freedesktop.appearance color-scheme` and `watch_color_scheme(cb)` fir
 
 ### Known gaps
 
-- **AT-SPI**: clients query individual objects. The bridge does not implement `Collection` or bulk `Cache.GetItems`.
-  Some versions of libatspi log a warning before querying individual objects.
+- **AT-SPI**: clients can read individual objects or call `org.a11y.atspi.Cache.GetItems` at `/org/a11y/atspi/cache`.
+  The worker encodes changed rows and assembles bulk replies in request order. It emits `Ready` after the first snapshot.
+  After the first bulk read, `AddAccessible` supplies new or updated rows.
+  `RemoveAccessible` identifies deleted objects. The bridge does not implement `Collection`.
   See [the registry discovery test](testing.md#at-spi-discovery-linux).
 - **Input**: no dead keys or Compose sequences on X11, no touch on Wayland. X11 has no pen: the toolkit does not use
   XInput 2, so a pen there is the mouse the X server makes of it, with no pressure.

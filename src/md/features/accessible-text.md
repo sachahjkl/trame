@@ -4,6 +4,22 @@ A reader owns no editor memory. The window publishes complete changed nodes, inc
 AccessKit keeps its tree. AT-SPI resolves object paths against owned nodes on the bridge dispatch thread.
 Drop detached descendants and pending requests before releasing their copies. Reparenting in one patch keeps the child.
 
+One worker owns the accessibility connection, its exported objects and its snapshots. The window sends owned
+deltas in order and a copy of its screen position. The worker returns actions by value. It never sees a window pointer.
+A pending action must pass through any newer deltas before delivery: a removal or edit can invalidate it.
+Keep the notification attached to the pending action batch, even while the worker checks it. Re-arm it only
+when the window tries to take the actions or the batch becomes empty.
+Bound the mailbox in deltas. If a reader stalls, reject overflow before copying and pause publication.
+Once the worker drains the queue, wake the window for a full snapshot. A delta after a gap has no valid base.
+Detach signals the worker and transfers final cleanup to it. The window never waits for a reader to drain the socket.
+
+Keep one encoded cache row per public object. Start at the application and follow public children only.
+Assemble GetItems on the connection owner. D-Bus also copies the body while framing it and can wait for socket space.
+Finish each reply before publishing subsequent removals on that connection. A later request then sees the new rows.
+Text runs describe offsets, not objects. Never copy an editor value into cache metadata. Only labels use their value as a name.
+Publish changed rows after linking the patch and applying focus. A move can change a child's row without changing its snapshot.
+Use index -1 for the application: only the registry knows its position among other applications.
+
 A position belongs to a run and counts graphemes. AT-SPI reads Unicode scalars. UI Automation uses UTF-16
 through AccessKit. Convert at the boundary, never by slicing at the supplied integer. Readers can inspect part
 of a cluster, but a caret cannot divide one. Preserve anchor and focus separately. Resolve both against the

@@ -1,7 +1,7 @@
 #+build linux
 #module platform
 
-// The window loop dispatches AT-SPI against the last published nodes, never against live boxes.
+// Only the connection worker reads the published nodes.
 fmt :: #import "std:format"
 #import "std:strings"
 #import "../dbus"
@@ -16,11 +16,13 @@ fmt :: #import "std:format"
 @(private)
 A11y_Bridge :: struct {
 	conn:     ^dbus.Conn,
-	window:   ^Window,
+	position: Maybe([2]int),
+	worker:   ^Atspi_Worker,
 	app:      Atspi_Node,
 	nodes:    collections.Map(u64, ^Atspi_Node),
 	root, focus: u64,
 	app_id: i32,
+	cache_active: bool,
 	requests: collections.Array(A11y_Request),
 }
 
@@ -83,74 +85,27 @@ a11y_attach :: proc(w: ^Window) {
 @(private)
 a11y_detach :: proc(w: ^Window) {
 	if w.a11y == nil { return }
-	b := (^A11y_Bridge)(w.a11y)
-	atspi_reset(b)
-	collections.destroy(&b.requests)
-	if b.conn != nil { dbus.conn_close(b.conn) }
-	memory.free(b, context.allocator)
+	worker := (^Atspi_Worker)(w.a11y)
 	w.a11y = nil
+	atspi_stop(worker)
 }
 
-// What the adapter needs now. Nobody reading, Off (the toolkit skips the tree). Then Full when the bridge has no tree (send
-// the whole tree), Incremental after.
 a11y_state :: proc(w: ^Window) -> A11y_State {
 	if w == nil || w.offscreen || a11y_bus_state() != .Listening {
 		if w != nil && w.a11y != nil { a11y_detach(w) }
 		return .Off
 	}
 	if w.a11y == nil { return .Full }
-	return (^A11y_Bridge)(w.a11y).nodes.count > 0 ? .Incremental : .Full
+	return atspi_state((^Atspi_Worker)(w.a11y))
 }
 
-// Hands an update to the bridge, making the bridge on the first call. We keep the whole tree (the a11y bus is pull-based: a
-// client asks for a node's properties, so we must be able to answer from it at any time): an update holds what changed.
 a11y_send :: proc(w: ^Window, u: ^A11y_Update, toolkit_name: string = "Trame", toolkit_version: string = "") -> A11y_Send {
-	if w == nil || w.offscreen || a11y_bus_state() != .Listening { return .Inactive }
-	if u.tree != {} { return .Inactive }
+	if w == nil || w.offscreen || a11y_bus_state() != .Listening || u.tree != {} { return .Inactive }
 	if w.a11y == nil {
-		conn := dbus.connect_bus_address(session.a11y_address)
-		if conn == nil {
-			session.a11y = .Failed   // (asked once: a tree a frame would knock at it for nothing)
-			return .Failed
-		}
-		b, _ := memory.new(A11y_Bridge, context.allocator)
-		b.conn, b.window, b.app.bridge = conn, w, b
-		dbus.export_object(conn, ATSPI_ROOT_PATH, atspi_object_handler, &b.app)
-		body := dbus.body_writer()
-		atspi_ref(&body, dbus.conn_name(conn), ATSPI_ROOT_PATH)
-		dbus.call_async(conn, ATSPI_REGISTRY, ATSPI_ROOT_PATH, "org.a11y.atspi.Socket", "Embed", "(so)", collections.to_slice(&body.buf), nil, nil)
-		w.a11y = b
+		w.a11y = atspi_start(session.a11y_address)
+		if w.a11y == nil { session.a11y = .Failed; return .Failed }
 	}
-	atspi_apply((^A11y_Bridge)(w.a11y), u)
-	return .Applied
-}
-
-// Tests: the name of the window's bridge on the accessibility bus ("": none).
-a11y_bus_name :: proc(w: ^Window) -> string {
-	if w.a11y == nil { return "" }
-	return dbus.conn_name((^A11y_Bridge)(w.a11y).conn)
-}
-
-// The window's accessibility bus for its loop's poll set (-1: no bridge).
-@(private)
-a11y_fd :: proc(w: ^Window) -> i32 {
-	if w.a11y == nil { return -1 }
-	return dbus.conn_fd((^A11y_Bridge)(w.a11y).conn)
-}
-
-// Answers what an assistive technology asked since the last pump: nothing else reads the bridge's connection.
-@(private)
-a11y_pump :: proc(w: ^Window) {
-	if w.a11y != nil { dbus.dispatch((^A11y_Bridge)(w.a11y).conn) }
-}
-
-a11y_take_request :: proc(w: ^Window) -> (r: A11y_Request, ok: bool) {
-	if w == nil || w.a11y == nil { return }
-	b := (^A11y_Bridge)(w.a11y)
-	if b.requests.count == 0 { return }
-	r = b.requests.data[0]
-	collections.ordered_remove(&b.requests, 0)
-	return r, true
+	return atspi_publish((^Atspi_Worker)(w.a11y), u, w.outer_position)
 }
 
 @(private) ATSPI_ROOT_PATH :: "/org/a11y/atspi/accessible/root"
@@ -161,6 +116,8 @@ Atspi_Node :: struct {
 	bridge: ^A11y_Bridge,
 	data:   A11y_Update,
 	parent: u64,
+	detached, cache_dirty: bool,
+	cache: dbus.Writer,
 	index:  int,
 	anchor, focus: int,
 }
@@ -174,8 +131,9 @@ atspi_path :: proc(id: u64) -> string {
 @(private)
 atspi_free :: proc(n: ^Atspi_Node) {
 	id := n.data.nodes.data[0].id
-	if A11y_Role(n.data.nodes.data[0].role) != .Text_Run { dbus.export_remove(n.bridge.conn, atspi_path(id)) }
+	if n.bridge.conn != nil && A11y_Role(n.data.nodes.data[0].role) != .Text_Run { dbus.export_remove(n.bridge.conn, atspi_path(id)) }
 	a11y_update_destroy(&n.data)
+	dbus.writer_destroy(&n.cache)
 	memory.free(n, context.allocator)
 }
 
@@ -190,7 +148,18 @@ atspi_reset :: proc(b: ^A11y_Bridge) {
 
 @(private)
 atspi_apply :: proc(b: ^A11y_Bridge, u: ^A11y_Update) {
-	if u.tree_info { atspi_reset(b) }
+	changed := collections.array_make(u64, 0, context.temp_allocator)
+	previous := collections.array_make(u64, 0, context.temp_allocator)
+	if u.tree_info {
+		if b.conn != nil {
+			for e in b.nodes.entries {
+				if e.state == .Occupied && A11y_Role(e.value.data.nodes.data[0].role) != .Text_Run {
+					collections.append(&previous, e.value.data.nodes.data[0].id)
+				}
+			}
+		}
+		atspi_reset(b)
+	}
 	if u.root != 0 { b.root = u.root }
 	lost := collections.array_make(u64, 0, context.temp_allocator)
 	for node, i in collections.to_slice(&u.nodes) {
@@ -204,10 +173,15 @@ atspi_apply :: proc(b: ^A11y_Bridge, u: ^A11y_Update) {
 		} else {
 			was_run := A11y_Role(n.data.nodes.data[0].role) == .Text_Run
 			if was_run && A11y_Role(node.role) != .Text_Run { dbus.export_object(b.conn, atspi_path(node.id), atspi_object_handler, n) }
-			if !was_run && A11y_Role(node.role) == .Text_Run { dbus.export_remove(b.conn, atspi_path(node.id)) }
+			if !was_run && A11y_Role(node.role) == .Text_Run {
+				dbus.writer_destroy(&n.cache)
+				n.cache = {}
+				atspi_cache_remove(b, node.id)
+				dbus.export_remove(b.conn, atspi_path(node.id))
+			}
 			for id in a11y_node_children(&n.data, 0) {
 				if child, ok := collections.get(&b.nodes, id); ok {
-					child.parent = 0
+					child.detached = true
 					collections.append(&lost, id)
 				}
 			}
@@ -215,6 +189,10 @@ atspi_apply :: proc(b: ^A11y_Bridge, u: ^A11y_Update) {
 		old := n.data
 		n.data = {}
 		a11y_copy_node(&n.data, u, i)
+		if b.conn != nil && A11y_Role(node.role) != .Text_Run && atspi_cache_changed(n, old) {
+			collections.append(&changed, node.id)
+			n.cache_dirty = true
+		}
 		if old.nodes.count > 0 && b.requests.count > 0 && a11y_node_string(&old, 0, .Value) != a11y_node_string(&n.data, 0, .Value) {
 			for j := b.requests.count - 1; j >= 0; j -= 1 {
 				req := b.requests.data[j]
@@ -238,28 +216,47 @@ atspi_apply :: proc(b: ^A11y_Bridge, u: ^A11y_Update) {
 			n.anchor, n.focus = anchor, focus
 		}
 		for id, index in a11y_node_children(u, i) {
-			if child, ok := collections.get(&b.nodes, id); ok { child.parent, child.index = node.id, index }
+			if child, ok := collections.get(&b.nodes, id); ok {
+				if b.conn != nil && !child.cache_dirty && (child.parent != node.id || child.index != index) {
+					collections.append(&changed, id)
+					child.cache_dirty = true
+				}
+				child.parent, child.index, child.detached = node.id, index, false
+			}
 		}
 	}
 	for lost.count > 0 {
 		id, _ := collections.pop(&lost)
 		n := collections.get(&b.nodes, id) or { continue }
-		if n.parent != 0 || id == b.root { continue }
+		if !n.detached || id == b.root { continue }
 		for child in a11y_node_children(&n.data, 0) {
 			if c, ok := collections.get(&b.nodes, child); ok && c.parent == id {
-				c.parent = 0
+				c.detached = true
 				collections.append(&lost, child)
 			}
 		}
 		collections.remove(&b.nodes, id)
+		if A11y_Role(n.data.nodes.data[0].role) != .Text_Run { atspi_cache_remove(b, id) }
 		for i := b.requests.count - 1; i >= 0; i -= 1 {
 			if b.requests.data[i].target == id { collections.ordered_remove(&b.requests, i) }
 		}
 		atspi_free(n)
 	}
 	if b.focus != u.focus && b.conn != nil {
+		for id in ([2]u64{b.focus, u.focus}) {
+			if n, ok := collections.get(&b.nodes, id); ok && !n.cache_dirty { collections.append(&changed, id) }
+		}
 		if b.focus != 0 { atspi_event(b, b.focus, "StateChanged", "focused", 0, 0, "") }
 		if u.focus != 0 { atspi_event(b, u.focus, "StateChanged", "focused", 1, 0, "") }
 	}
 	b.focus = u.focus
+	for id in collections.to_slice(&previous) {
+		n := collections.get(&b.nodes, id) or_else nil
+		if n == nil || A11y_Role(n.data.nodes.data[0].role) == .Text_Run { atspi_cache_remove(b, id) }
+	}
+	for id in collections.to_slice(&changed) {
+		n := collections.get(&b.nodes, id) or { continue }
+		n.cache_dirty = false
+		atspi_cache_add(n)
+	}
 }

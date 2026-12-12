@@ -96,12 +96,19 @@ The test also checks missing templates, invalid names, a manual edit and a concu
 
 ## AT-SPI discovery (Linux)
 
+`./build/run_tests platform_pkg` drives the mailbox without starting a thread. It checks overflow, recovery from
+a full snapshot, shutdown with a full queue and the number of wake-ups for a pending action.
+
 In `nix develop`, run `./build/trame desktop_tests atspi` explicitly. The default desktop suite skips this test.
 The development shell sets `TRAME_TEST_ATSPI` to the at-spi2-core prefix.
 The test starts Xvfb, a private D-Bus session and the AT-SPI launcher with accessibility enabled.
 The accessibility bus starts its own registry. One process shows a Trame line editor.
 Another uses libatspi to find it from the registry desktop, read text and select a combining sequence and an emoji.
-The client reads the selection back after the editor publishes it. The client has a 20-second limit.
+The client reads the selection back after the editor publishes it. Selecting text adds a password field.
+Clearing the selection removes it. A separate connection checks the cache signals and sends four concurrent
+`Cache.GetItems` calls at each step. The removed path must reject a role query.
+The same process closes and reopens the window. The client waits for the registry to replace the application,
+then reads the new cache. The client has a 20-second limit.
 
 ## A test never reaches the person (Linux)
 

@@ -138,7 +138,10 @@ AT-SPI counts Unicode scalars. For `Aé🙂B`, the selection `é🙂` spans byte
 `platform.a11y_text_byte(text, offset, utf16 = false)` returns a byte offset and a validity flag.
 A position between surrogate halves is invalid. Check the flag before slicing.
 
-On Linux, use the field's `org.a11y.atspi.Text` interface:
+On Linux, `Cache.GetItems` returns the application, window and controls from the last published snapshot.
+Each row contains references, index, child count, interfaces, name, role, description and states.
+The registry owns the application index, so the bridge reports -1. Text runs and editor values stay out of the cache.
+To read the text, use the field's `org.a11y.atspi.Text` interface:
 
 - Read `CharacterCount`, `CaretOffset` and `GetText(start, end)`. Use `-1` for the end of the text.
 - Read `GetNSelections()` and `GetSelection(0)`. The returned bounds are ordered. The caret identifies the active end.
