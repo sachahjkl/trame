@@ -591,6 +591,8 @@ Run `./build/trame downstream` from Trame to test Classeur and Tower in sequence
 For one application, run `./build/trame downstream classeur` or `./build/trame downstream tower`.
 The command tests the committed HEAD of each sibling checkout, including local commits.
 It clones the application and Trame into a temporary directory, builds the application tool and runs its test command.
+Before building, it runs the [view registration migration](views.md) in the disposable clone.
+The output includes any patch applied to this revision. An ambiguous registration stops the check.
 On Linux, the application shell uses the candidate as its Nix input. The first run can download dependencies.
 Each result identifies both commits, the Formula pin, the target and the check.
 If a test fails or a selected commit changes during the run, the command rejects the results.

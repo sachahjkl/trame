@@ -713,6 +713,9 @@ heads of the selected siblings, including local commits. They answer different q
    The release hook passes the exact commit that passed CI and Pages. Read its committed Formula pin.
    Checking only after each test allows a different toolkit to pass between the two consumers.
 2. Clone committed trees into disposable directories. Verify each clone against its captured head.
+   When a pinned consumer predates role-specific view options, run the reviewed view rewrite in its clone.
+   Print the complete patch before testing. An ambiguous site fails the check. Once the consumer migrates,
+   the same step must produce no edits.
 3. Replace the toolkit checkout and override the Nix input. Build the application tool against this candidate.
 4. Run each application's own tests in its own development shell. Tower's capture test fails in Trame's shell.
 5. Check every source again after the last result. A change to Classeur during Tower's test invalidates the run.

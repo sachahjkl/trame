@@ -309,17 +309,11 @@ View_Options :: struct {
 	icon:           string,            // a glyph of icon_font before the title ("": none)
 	icon_font:      font.Font_Id,      // 0: the state's icon font
 	home:           View_Presentation, // .Dialog or .Panel: where re-attach brings it (default .Dialog)
-	home_place:     View_Place,        // with home .Panel (default: the frame's right edge)
-	first:          Maybe(View_Presentation),   // the presentation of its first opening, before the user chose (nil: home)
-	float_edge:     Maybe(View_Edge),  // an internal window of no rect of its own opens against this edge of the content,
-	                                   // MODAL_MARGIN_EM in (Right: top right, a tool window beside what it acts on); nil: centred
-	width_em:       f32,               // the first size of the dialog and of the windows (0: DIALOG_WIDTH_EM)
-	height_em:      f32,               // 0: as tall as what is in it
-	min_width_em:   f32,
-	min_height_em:  f32,
-	extent_em:      f32,               // a panel's width or height (0: width_em, or height_em at Top and Bottom)
-	resizable:      bool,              // the dialog has grips. The windows and the panels are always resizable.
-	top:            Maybe(f32),        // the dialog's top at this fraction of the window (a palette); nil: centred
+	first:          Maybe(View_Presentation),
+	panel:          View_Panel_Options,
+	dialog:         View_Dialog_Options,
+	floating:       View_Floating_Options,
+	backdrop:       proc(v: ^View, data: rawptr),
 	under_children: bool,              // its external window gets a native child window (host Open_Options)
 	moved:          proc(data: rawptr, win: ^platform.Window),   // it is now built in `win` (a native child follows); nil: none
 }
@@ -479,12 +473,49 @@ answer with a bound (section 7.4).
 The type of the answer is an `int`. A program casts its own enum: `ui.view_end(v, int(Conflict.Replace))`. Values
 from 0 up are the program's. `VIEW_CANCELLED` is the toolkit's.
 
+### Registration by role
+
+The kind owns identity, home and first presentation. Reattach uses `panel.place`, never `first`.
+Memory and workspace moves keep their existing precedence. A panel gets one extent, fixed or fractional.
+Dialog sizes seed windows, never panel extents. A dialog minimum and a panel fold threshold answer
+different questions even when a program computes both from one label. See [side panels](side-panels.md).
+A kind has only role options. No renderer consults a different role for a dock extent. A single fixed
+extent applies on every edge. A pair (`panel.size_em`) instead gives width on a side and height
+above or below. Zero on one axis uses the zone default. A fraction excludes both fixed forms.
+
+The old width and height also sized a panel after a move to a different edge. Migration must preserve
+both axes, including for a dialog that has never been docked. Copy a stable minimum into both roles.
+Do not duplicate a call or guess the value of an options variable. The Formula migration scans complete
+registrations, filters by import and rejects ambiguous files before returning edits. Review helpers and
+computed sizes at the application boundary. Published revisions need migration in an isolated checkout.
+
+The migration has two owners. CI already owns a disposable checkout, so its source pass needs no
+second clone. The interactive command previews the committed application revision. Only an explicit
+apply can touch a clean target. Build and test the patch in a separate clone first. Compare the
+application and toolkit revisions again, then hand the exact validated patch to Git. Never copy a
+test build, an unrelated change or a new file from the validation tree. A second source pass must
+produce no edits. A change to the tested patch, even from a test, invalidates the result.
+
+An import spelling alone cannot prove that a call uses it. Reject possible local bindings of the
+alias. Grouping fields can move a call across another read, including the implicit panel copy of a
+dialog dimension. Reject such moves and all duplicated calls. A callback body does not execute at
+registration. The imported `i18n.later` on a string literal is an identity, not an arbitrary call.
+
+The suite inventory counted registration sites, including platform variants and tests. Tower (13)
+uses explicit literals and a local `sized` helper in `src/window_views.fm`. Its `least.x` is a dialog
+minimum. Review the sidebar, preview, statistics, media, swarm, aside and terminal separately.
+Classeur (6) computes its settings minimum separately from the sidebar and inspector in `src/views.fm`.
+Cliche (2), Plume (3) and Galerie (5) also set side thresholds. Inspecteur (10) uses a placement table
+and opens the journal detached. Papier (1), Feuille (1), Socle (3), Ardoise (2) and Wren (13)
+use inferred or explicit literals. Atelier has no direct registration. No application stores a separate
+`ui.View_Options` variable. The similarly named Markdown and diff options belong to other packages.
+
 ### 2.5 The header, and the chrome rules
 
 The user's rule: the docking machinery must not invade the screens. A view at rest adds nothing to what the program
 draws, except the header that a dialog always had. The rules:
 
-1. **A lone panel gives its height to its content.** The default (`panel_header = .Menu`) reserves no row.
+1. **A lone panel gives its height to its content.** The default (`panel.header = .Menu`) reserves no row.
    The first em is a fallback for right clicks, not a hit target. The body gets its own menus first.
    With `.Hover` the same band reveals the head. It floats above the body so a pointer move never changes layout.
    Keep it through a drag and across its full height so the controls stay reachable. Build the head before the body
@@ -531,7 +562,7 @@ draws, except the header that a dialog always had. The rules:
    user: the caption buttons are a window's own title bar's (a view in a window of its own keeps them, rule 2c); every
    view in the window, docked or floating, has the small view controls. Refused: the caption buttons in a wide stack
    and small icons in a narrow one (two looks for one act).
-   - **"+"** calls `View_Options.new_tab(data)` with the shown view's data: the program opens a new instance
+   - **"+"** calls `View_Options.panel.new_tab(data)` with the shown view's data: the program opens a new instance
      (`view_open` with a new name), often later (ocn asks a server for a shell; it answers frames later). So the "+"
      leaves its stack waiting (`View_Kind.tab_place`, `tab_wanted`, `tab_until`): the next instance of that kind that
      opens, during the call or after it, within `NEW_TAB_WAIT_MS` (10 s), joins this stack, its tab last (where the
@@ -558,7 +589,7 @@ draws, except the header that a dialog always had. The rules:
        button at its top, then one button per view (its icon, its title as the tooltip), the stacks one after the
        other. A click on a view restores the zone with that view shown. A strip is no narrower than a side zone, so a
        side zone collapses to something else: a column of icons, as an editor's side bar.
-     - **A view's own compact form** (`View_Options.rail_em`, `View.rail`): a view that states a rail width keeps that
+     - **A view's own compact form** (`View_Options.panel.rail_em`, `View.rail`): a view that states a rail width keeps that
        column when its zone collapses (by Minimise or a narrow space), and is built in it with `View.rail` set: it
        draws its compact form itself (opencode native's sidebar: a column of the sessions' marks with rich tooltips).
        The toolkit draws nothing else in that column: the view places the zone's Restore itself (the fold button,
@@ -610,7 +641,7 @@ draws, except the header that a dialog always had. The rules:
        (0.313).** A Minimise was kept forever and a narrow fold was a second state outside the memory
        (`sp.folded`, `sp.unfolded`); see side-panels.md.
      - **Both side zones fit the space together** (side-panels.md, Two sides): the right zone narrows to its least
-       (the largest `min_width_em` of its views), then folds; then the left does the same. No zone passes the space's
+       (the largest `panel.fold_below_em` of its views), then folds; then the left does the same. No zone passes the space's
        edge. **Why.** Each zone read the rule alone: opencode native's sidebar and its /btw panel of 448 px each left
        the content its least, and together ran past a window under about 52 em.
    - **Close** closes every view of the stack (each ends with `VIEW_CANCELLED`): it is the stack's button, beside the
@@ -929,7 +960,7 @@ Four rules make it come at once and whole:
 3. **The fade's step is bounded.** A late frame (the scheduler, a busy core) moved `tween` by its whole `dt`: one frame
    of 50 ms was a third of the fade. The dialog's fade advances by at most `MODAL_FADE_STEP_MAX_MS` (25 ms, a frame
    and a half at 60 Hz) a frame (`tween`'s `step_max_ms`). A dialog summoned by a key and left as fast
-   (`View_Options.quick`: the palette) fades in over `MODAL_QUICK_FADE_MS` (70 ms) instead of 120 ms.
+   (`View_Options.dialog.quick`: the palette) fades in over `MODAL_QUICK_FADE_MS` (70 ms) instead of 120 ms.
    The toolkit's own dialogs that a key summons are `quick` from their registration: the palette, the keyboard
    shortcuts' sheet (F1), a question to type (`prompt`: Rename, F2), the file browser (Ctrl+P) and the key recorder.
    A program cannot reach their options, and they open at a key every time. A confirmation keeps 120 ms: it interrupts,
@@ -1427,7 +1458,7 @@ zone**, while views are docked there.
   (nowhere to fold to), no handle (it is what the others leave).
 - **`view_show_main(vs, id, data, instance)`** opens the view in the frame's main zone, or moves it there when it is
   open elsewhere (its home stays its own); `views_main(vs, space) -> (id, instance, ok)` says which view the main
-  zone shows (its first stack's tab shown). A view registered with `home_place = {edge = .Center}` opens there by
+  zone shows (its first stack's tab shown). A view registered with `panel.place = {edge = .Center}` opens there by
   `view_open`; `view_reattach` brings it back.
 - **Remembered with the layout.** The view's line keeps its place (`dock=:center:...`), as any panel's: a view open in
   the main zone at the quit is there again when the program restores it (`view_restore`). Before it opens, the
@@ -1487,7 +1518,7 @@ A view docked in a space can be dragged to another space or to the frame's edges
 
 - A zone's extent (its width at the left and right, its height at the top and bottom) is the space's: the memory's
   line `#<space>` (`views_space_format`: `v1 left=18.0 right=20.0`, ems), else the first view's `extent_em`, else
-  `width_em` (left, right) or `height_em` (top, bottom), else `VIEW_ZONE_EM`.
+  the matching axis of `panel.size_em`, else `VIEW_ZONE_EM`.
 - The handle between a zone and the content is a `splitter`. The content keeps `DOCK_MIN_EM` at least. Its extent is
   written when the handle is let go (`Splitter_Result.finished`).
 - **Docked views meet edge to edge.** Every handle of a space (a zone's, a side zone's `side_handle`, the one between
@@ -1500,12 +1531,12 @@ A view docked in a space can be dragged to another space or to the frame's edges
   last takes the rest; a handle between two stacks moves the share of the one before it. The space's line keeps each
   zone's axis and shares: `v1 left=18.0 left.axis=y left.shares=0.400,0.350` (`views_space_format(View_Space_Memory)`).
 - **A zone's extent in ems or as a share of its space.** A zone sized by a share (`View_Dock_Options.extent_frac`
-  for a space's zone, `View_Options.extent_frac` for a view's) is a fraction of its space's width (left, right) or
+  for a space's zone, `View_Options.panel.extent_frac` for a view's) is a fraction of its space's width (left, right) or
   height (top, bottom): it follows the window. The user's drag is remembered in the zone's own unit: a share stays a
   share (`left.frac=0.300`), ems stay ems (`left=18.0`). Refused: always ems (Mission Control's zones would stop
   following the window), always shares (a sidebar of a fixed width would grow with the window). The order at first:
   the space's (`View_Dock_Options.extent_frac`, `extent_em`, per edge), then the first view's (`extent_frac`,
-  `extent_em`, `width_em`/`height_em`), then `VIEW_ZONE_EM`. A share is laid out as a strict percentage of the space
+  `extent_em` or `size_em`), then `VIEW_ZONE_EM`. A share is laid out as a strict percentage of the space
   (`pct(frac, 1)`): it follows a resize in the same layout, with no frame of lag; the handle converts the drag back
   to a share of the space's last rect. A share stays below 0.95 (the content keeps `DOCK_MIN_EM`).
 - **The layout as at first** (`views_space_reset(vs, name)`): the space's zones, axes, shares and tabs shown go back to
@@ -1627,7 +1658,7 @@ examples below use the program's shared Views, `app.views`, given to its windows
 window can use `ui.views()` instead.)
 
 ```formula
-ui.view_register(&app.views, "conflict", conflict_view, {title = i18n.later("A name is taken"), icon = lucide.FILES, width_em = CONFLICT_WIDTH_EM})
+ui.view_register(&app.views, "conflict", conflict_view, {title = i18n.later("A name is taken"), icon = lucide.FILES, dialog = {width_em = CONFLICT_WIDTH_EM}})
 
 conflict_view :: proc(v: ^ui.View, c: ^Conflict_View) {
 	ui.view_title(v, fmt.tprintf(i18n.tr("%s is already in %s"), ...))
@@ -1653,7 +1684,7 @@ if code, ok := ui.view_ended(&app.views, "conflict"); ok {
 **A typed answer (pattern B).** cliche `src/editor.fm:2133`, the size of the picture.
 
 ```formula
-ui.view_register(&app.views, "editor_size", editor_size_view, {title = i18n.later("Resize the picture"), icon = lucide.SCALING, width_em = 24})
+ui.view_register(&app.views, "editor_size", editor_size_view, {title = i18n.later("Resize the picture"), icon = lucide.SCALING, dialog = {width_em = 24}})
 
 editor_size_dialog_open :: proc(ed: ^Editor, margins: bool) {
 	ed.size_dialog = {margins = margins, ...}   // filled as today
@@ -1728,7 +1759,7 @@ New:
 
 ```formula
 ui.view_register(&app.views, "sidebar", sidebar_view, {title = i18n.later("Places"), icon = lucide.FOLDER_TREE,
-	home = .Panel, home_place = {edge = .Left}, extent_em = 16, min_width_em = SIDEBAR_MIN_EM})
+	home = .Panel, panel = {place = {edge = .Left}, extent_em = 16, fold_below_em = SIDEBAR_MIN_EM}})
 ui.view_restore(&app.views, "sidebar", app, first_start_open = true)   // at start-up: open at the first start, then as the user left it
 // the command "Show the sidebar": open it, or close it
 ```
@@ -1750,7 +1781,7 @@ right: its `ui.Pane` and `inspector.width` go, and it reads the current tab's se
 
 ```formula
 for p in Mission_Panel {
-	ui.view_register(&app.views, mission_view_id(p), mission_view, {title = MISSION_TITLES[p], home = .Panel, home_place = {space = "mission"}})
+	ui.view_register(&app.views, mission_view_id(p), mission_view, {title = MISSION_TITLES[p], home = .Panel, panel = {place = {space = "mission"}}})
 }
 // in build_mission, in place of dock_begin ... dock_end
 if ui.views_dock(&app.views, "mission", {}) {}
@@ -1763,7 +1794,7 @@ details pane (`services_view.fm:57`) is `"service"` in the space `"services"`, w
 
 - `Journal_Window` keeps its `Journal_View`, its manager and its name. It loses its `host.Host` and its title bar code.
 - `journal_window_open` becomes `ui.view_open(&app.views, "journal", w, instance = name)`, with
-  `home = .Panel, home_place = {edge = .Bottom}, first = .External`.
+  `home = .Panel, panel = {place = {edge = .Bottom}}, first = .External`.
 - Its system close re-attaches it at the bottom of the main window, as tabs per service.
 
 **Wren's developer tools.** `"devtools"`, an instance per browser window, home Panel at the bottom. The

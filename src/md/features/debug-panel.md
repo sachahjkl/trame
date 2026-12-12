@@ -70,7 +70,7 @@ right. The views float it, dock it, send it to a window of its own, resize it an
   word typed (ASCII case ignored). The sections' headers go and their names show before the label, the words found
   lit as every filtered list lights them (`ui.word_ranges`, `matched_label`): a match in a section's name shows why a
   row is there.
-- Floating, its tabs share its dense header bar (`View_Options.dense`): a dedicated, rigid drag handle grip
+- Floating, its tabs share its dense header bar (`View_Options.floating.dense`): a dedicated, rigid drag handle grip
   (`VIEW_DRAG_GRIP_EM`) on the left so tabs never eat the draggable area, the tabs inside a bounded `fill()` slot
   that narrows and scrolls before the Pin button and the reserved right-side moves (re-attach, window, close), on the
   well's colour as the sections' headers. All controls stay visible, non-overlapping, and inside the header at any

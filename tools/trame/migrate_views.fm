@@ -1,0 +1,123 @@
+#module trame
+
+#import "std:collections"
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+toolbox :: #import "../../src/toolbox"
+
+// Only Git's tracked sources belong to the application. Do not descend into its toolkit.
+@(private = "file")
+view_migration_plan :: proc(app: string) -> ([][2]string, string) {
+	list, code := toolbox.capture({"git", "ls-files", "-z", "--format=%(objectmode)%x09%(path)", "--", "*.fm"}, {dir = app})
+	if code != 0 { return nil, "cannot list tracked Formula sources" }
+	files := strings.split(list, "\x00", context.temp_allocator) or { return nil, "cannot read the source list" }
+	changes := collections.array_make([2]string, 0, context.temp_allocator)
+	for entry in files {
+		if entry == "" { continue }
+		if len(entry) < 8 || entry[6] != '\t' || (entry[:6] != "100644" && entry[:6] != "100755") {
+			return nil, fmt.temp("expected a regular source file: {}", entry)
+		}
+		file := join({app, entry[7:]})
+		source := read_text(file) or { return nil, fmt.temp("cannot read {}", file) }
+		text, problem := toolbox.migrate_views(source)
+		if problem != "" { return nil, fmt.temp("{}: {}", entry[7:], problem) }
+		if text == source { continue }
+		again, err := toolbox.migrate_views(text)
+		if err != "" || again != text { return nil, fmt.temp("{}: second migration differs", entry[7:]) }
+		collections.append(&changes, [2]string{file, text})
+	}
+	return collections.to_slice(&changes), ""
+}
+
+// CI owns this disposable clone. Its other migrations can already have changed the same files.
+migrate_views_clone :: proc(app: string) -> string {
+	changes, problem := view_migration_plan(app)
+	if problem != "" { return problem }
+	for change in changes {
+		if !toolbox.write_if_changed(change[0], change[1]) { return fmt.temp("cannot write {}", change[0]) }
+	}
+	return ""
+}
+
+@(private)
+view_migration_diff :: proc(dir: string) -> (string, bool) {
+	diff, code := toolbox.capture({"git", "diff", "--binary", "--full-index", "--no-ext-diff", "--no-textconv",
+		"--src-prefix=a/", "--dst-prefix=b/", "--ignore-submodules=all", "HEAD", "--"}, {dir = dir})
+	return diff, code == 0
+}
+
+@(private = "file")
+view_migration_clean :: proc(app: string) -> bool {
+	status, code := toolbox.capture({"git", "status", "--porcelain=v1", "--untracked-files=all", "--ignore-submodules=none"}, {dir = app})
+	return code == 0 && status == ""
+}
+
+@(private = "file")
+view_migration_test :: proc(app, root: string) -> string {
+	tools, code := toolbox.capture({"git", "ls-files", "--", "tools/*tool/main.fm"}, {dir = app})
+	file := strings.trim_space(tools)
+	if code != 0 || file == "" || strings.contains(file, "\n") { return "expected one application tool under tools/*tool/main.fm" }
+	tool := path.parent(file)
+	exe := join({app, "build", fmt.temp("{}{}", path.base_name(tool), toolbox.EXE_SUFFIX)})
+	if os.make_directory_all(join({app, "build"})) != .None { return "cannot make the validation build directory" }
+	cols := toolbox.toolkit_collections(root)
+	lvp := os.get_env("TRAME_TEST_LAVAPIPE", context.temp_allocator)
+	driver := lvp == "" ? "" : fmt.temp("VK_DRIVER_FILES={}", lvp)
+	env := toolbox.env_with({"FORMULA_TEST_FILTER", "TRAME_TEST_NAMES", "VK_ICD_FILENAMES", "DISPLAY", "WAYLAND_DISPLAY"},
+		fmt.temp("TRAME={}", root), driver)
+	if len(env) == 0 { return "cannot prepare the application test environment" }
+	run := toolbox.Run_Options{dir = app, echo = true, env = env}
+	if !toolbox.formula_check({pkg = "src", collections = cols}, run) { return "formula check failed in the migration clone" }
+	if !toolbox.formula_build_exe({pkg = tool, root = root, out = exe, collections = cols}, run) { return "cannot build the application tool" }
+	if !toolbox.run({exe, "test"}, run) { return "application tests failed in the migration clone" }
+	return ""
+}
+
+// The dispatcher removes "migrate views". Preview and check read HEAD, never the caller's working files.
+run_migrate_views :: proc(args: []string) -> string {
+	usage :: "migrate views <application> [--check | --apply]"
+	if len(args) < 1 || len(args) > 2 || strings.has_prefix(args[0], "-") { return usage }
+	apply := len(args) == 2 && args[1] == "--apply"
+	check := len(args) == 2 && args[1] == "--check"
+	if len(args) == 2 && !apply && !check { return usage }
+	app := os.absolute_path(args[0], context.temp_allocator) or { return "cannot resolve the application folder" }
+	if !os.exists(join({app, ".git"})) { return "expected the root of an application clone" }
+	root := toolkit_root()
+	head, kit := migration_head(app), migration_head(root)
+	if head == "" || kit == "" { return "cannot read application and Trame revisions" }
+	if apply && !view_migration_clean(app) { return "--apply requires a clean application clone" }
+	_ = os.write_standard_output(fmt.temp("Application {} at {}\nTrame {} at {}\n", app, head, root, kit))
+	tmp := unique_temp_dir("trame-views") or { return "cannot create the migration directory" }
+	defer _ = os.remove_all(tmp)
+	work := join({tmp, "app"})
+	cloned, ok := downstream_clone(app, work)
+	if !ok || cloned != head { return "application revision changed before migration" }
+	if problem := migrate_views_clone(work); problem != "" { return problem }
+	diff := view_migration_diff(work) or { return "cannot read the migration patch" }
+	_ = os.write_standard_output(diff)
+	if diff != "" && apply {
+		before := view_migration_diff(root) or { return "cannot read Trame changes" }
+		if problem := view_migration_test(work, root); problem != "" { return problem }
+		after := view_migration_diff(root) or { return "cannot recheck Trame changes" }
+		if after != before { return "Trame sources changed during validation" }
+	}
+	second, problem := view_migration_plan(work)
+	if problem != "" { return problem }
+	if len(second) != 0 { return "the second migration produced edits" }
+	validated := view_migration_diff(work) or { return "cannot recheck the migration patch" }
+	if validated != diff || migration_head(work) != head { return "validation changed the migration patch or revision" }
+	if migration_head(app) != head || migration_head(root) != kit { return "application or Trame revision changed" }
+	if diff == "" { return "" }
+	if check { return "view registrations need migration" }
+	if !apply { return "" }
+	patch := join({tmp, "views.patch"})
+	if !toolbox.write_if_changed(patch, diff) { return "cannot save the validated patch" }
+	if !view_migration_clean(app) || migration_head(app) != head || migration_head(root) != kit {
+		return "the target or a revision changed before application"
+	}
+	// Git checks every hunk before changing any file. Leave the index alone.
+	if !toolbox.run({"git", "apply", "--whitespace=error", "--", patch}, {dir = app}) { return "cannot apply the validated patch" }
+	return ""
+}

@@ -39,7 +39,7 @@ answers take no `Views`: they use `ui.views()`, the window being built.
 App :: struct { state: ui.State, conflict: Conflict_View, ... }
 
 vs := ui.state_views(&app.state)                   // its window's (or the program's: set_views)
-ui.view_register(vs, "conflict", conflict_view, {title = i18n.later("A name is taken"), icon = lucide.FILES, width_em = 32})
+ui.view_register(vs, "conflict", conflict_view, {title = i18n.later("A name is taken"), icon = lucide.FILES, dialog = {width_em = 32}})
 
 conflict_view :: proc(v: ^ui.View, c: ^Conflict_View) {
 	ui.view_title(v, fmt.tprintf(i18n.tr("%s is already there"), c.name))
@@ -142,14 +142,75 @@ again.
 | `pointer_only_build(s)`, `view_window_due(s)` | a backend's: the owner's last frame came only from the pointer moving (its views' windows skip it), a view's window has a frame of its own to make |
 | `focus_next_field()` | inside a build: the next field built (a `line_edit`, a `number`'s value, a `text_edit`) takes the keyboard: a view focuses its field on its first build without rebuilding a widget's keys |
 
-`View_Options`: `title`, `icon`, `icon_font`, `home` (`.Dialog` or `.Panel`), `home_place`, `first` (the presentation
-of the first opening), `float_edge` (an internal window of no rect of its own opens against this edge of the content,
-`MODAL_MARGIN_EM` in: `.Right` at the top right, a tool window; nil: centred), `width_em`, `height_em` (0: as tall as what is in it), `min_width_em` (a dialog's least; a side panel's least before its zone folds), `min_height_em`,
-`resizable` (grips; the size is remembered), `top` (the dialog's top at this fraction of the window), `no_header`,
-`backdrop` (drawn first, under the header and the body), `extent_em`, `extent_frac`, `tabs_always`, `new_tab`,
-`new_tab_label`, `under_children` and `moved` (the later presentations), `square` (a floating window with no rounded
-corner: an instrument), `dense` (a floating window's header as small as a dense row of tabs, with no title: the body
-puts its tabs there with `view_header_tools`; the title stays its accessible name).
+### Options by role
+
+```formula
+ui.view_register(&app.views, "files", files_view, {
+    title = "Files", home = .Panel, first = .External,
+    panel = {place = {edge = .Left}, extent_em = 16, fold_below_em = 10, rail_em = 3},
+    dialog = {width_em = 30, min_width_em = 20, resizable = true},
+    floating = {edge = .Right},
+})
+```
+
+- Keep `title`, `icon`, `icon_font`, `home`, `first`, `backdrop`, `under_children` and `moved` on `View_Options`.
+  Reattach uses `home` (default `.Dialog`) and `panel.place`. A remembered placement takes precedence over `first`.
+  Applying a workspace uses its saved splits.
+- `View_Panel_Options`: set `place`, one extent, `header`, `tabs_always`, `surface`, `new_tab` and `new_tab_label`.
+  The side panel above narrows to 10 em before it folds. At 3 em, draw its compact form and call `view_fold_button`.
+  Zero `fold_below_em` folds at the extent. To keep the zone open, use `fold = .Never` without a threshold or rail.
+  This hides fold controls and overrides saved folds for the whole zone, even when another tab is active.
+- `View_Dialog_Options`: set `width_em`, `height_em` (zero fits the body), `min_width_em`, `min_height_em`,
+  `resizable`, `top`, `quick` and `no_header`. The dialog above stops at 20 em. Its grips never resize the rail.
+- `View_Floating_Options`: set `edge` for the first internal window without saved geometry (nil centres it).
+  Use `square` for square corners and `dense` for a compact header.
+- For computed registrations, call `ui.view_options_valid(o)` before `view_register`. Invalid options fail an assertion
+  at registration and cannot register a view. Choose one panel extent: `extent_em` for all edges,
+  `extent_frac` for a share, or `size_em = {16, 10}` for 16 em on the sides and 10 em above or below.
+  A zero axis uses the zone default. A dock edge accepts either `extent_em` or `extent_frac`.
+  Keep panel sizes nonnegative and fractions at most 1.
+
+### Migrate a flat registration
+
+From the Trame checkout, run one of these commands:
+
+```sh
+./build/trame migrate views ../classeur
+./build/trame migrate views ../classeur --check
+./build/trame migrate views ../classeur --apply
+```
+
+The preview shows the application and Trame revisions and the patch against the application's
+committed `HEAD`. It ignores local edits. `--check` also returns a failure if a patch is necessary.
+
+Before `--apply`, start a development shell with the application's build dependencies.
+Use a clean application clone. Staged, unstaged and untracked changes block application.
+Trame checks the migrated `src` package in a temporary clone. It builds the single application tool
+under `tools/*tool/main.fm` and runs its `test` command with `TRAME` set to the current toolkit.
+If the project needs a different command, use the CI function below with its own checks.
+
+Trame rejects changes to the tested patch, either revision or the target checkout.
+It requires a second migration with zero edits. Git applies only the validated patch to the working tree.
+Review the result with `git diff`. The command does not stage or commit files.
+
+**CI.** After cloning the consumer, call `migrate_views_clone(app)` in `tools/trame` before checking
+or testing it. Pass the clone root. A nonempty string gives the failure. Discard the clone on failure.
+This function accepts earlier migrations in the same disposable clone. It plans all tracked Formula files
+before writing and leaves untracked files alone. The caller owns validation and revision checks.
+
+The flat fields have been removed. Move `home_place` to `panel.place`,
+`panel_header` to `panel.header` and `float_edge` to `floating.edge`. Review each old `min_width_em`.
+To preserve both uses, set `dialog.min_width_em` and `panel.fold_below_em` explicitly.
+Without an explicit extent, copy the old width and height into `panel.size_em`.
+
+For a Formula migration tool, call `text, problem := toolbox.migrate_views(source)` once per file.
+Pass `toolkit = true` only for Trame sources. The function recognises `trame:ui` imports and aliases.
+It rewrites direct `view_register` literals and returns temporary text. It performs no file I/O.
+If `problem` is nonempty, the returned text is the original source. Review the indicated line before writing.
+Rename local bindings that hide an import. Bind calls to local values if grouping moves or duplicates them.
+Check that named extent constants are positive if a registration also supplies dialog dimensions.
+Convert options variables and their assignments
+at the producer. Run the transform again to check that no edits remain. Compile the application and its tests.
 
 ## The Dialog presentation
 
@@ -157,7 +218,7 @@ A dialog that opens is built and laid out unseen, the next frame at once, until 
 of its panel and of every box in it. The first frame that shows it has it at its size and place. One that never
 settles shows after six layouts. A dialog of a known size (resizable with `height_em`, or a size the person gave it,
 or maximised) has nothing to measure: it shows in its first build. From the first frame shown, its scrim and its panel
-fade in together (`MODAL_FADE_MS`, 120 ms; `View_Options.quick`, a dialog summoned by a key as the palette, 70 ms; at
+fade in together (`MODAL_FADE_MS`, 120 ms; `View_Options.dialog.quick`, a dialog summoned by a key as the palette, 70 ms; at
 once with the animations off). A frame moves the fade by 25 ms at most, so a late frame does not jump it. What had the
 focus loses it on that first frame shown, not before.
 
@@ -352,7 +413,7 @@ build :: proc(app: ^App) {
 	}
 }
 
-ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Panel, home_place = {edge = .Left}, extent_em = 16})
+ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Panel, panel = {place = {edge = .Left}, extent_em = 16}})
 ```
 
 - A space has four zones, one per edge, around its centre. `views_frame(vs)` is the window's frame (the space `""`);
@@ -402,7 +463,7 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
 - `views_frame` builds the panels and the internal windows before the content, so they read their keys first; it is
   where F6 is read. A program without `views_frame` still has its dialogs and its internal windows; the panels of its
   frame float (internal windows) until it builds one, and the panels of its own spaces wait for them.
-- **A lone docked panel** uses `View_Options.panel_header` (`ui.View_Panel_Header`):
+- **A lone docked panel** uses `View_Options.panel.header` (`ui.View_Panel_Header`):
   - `.Menu` (default): no header. Right-click a free spot in the first em of the body for the view's actions.
     Buttons and context menus in the body take priority.
   - `.Hover`: move the pointer into the first em to show the header over the content. The body keeps its size.
@@ -421,9 +482,9 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
   tools of the shown view (`view_header_tools`); then at the right end the stack's small controls: Minimise (absent
   when the view places its own `view_fold_button`), Maximise or Restore, the view's menu ("…", with Float, Open in a
   window and Re-attach) and Close. Never the window's caption buttons: those are a window's own title bar's. The
-  controls stay inside the right edge: the title and the tabs give way first. Dense floating views (`View_Options.dense`) reserve
+  controls stay inside the right edge: the title and the tabs give way first. Dense floating views (`View_Options.floating.dense`) reserve
   a rigid drag handle grip (`VIEW_DRAG_GRIP_EM`) on the left of their header so tabs never consume the draggable area.
-  - `View_Options.new_tab: proc(data: rawptr)`: the "+" calls it with the shown view's data; the program opens a new
+  - `View_Options.panel.new_tab: proc(data: rawptr)`: the "+" calls it with the shown view's data; the program opens a new
     instance (`view_open` with a name of its own), at once or later (a shell a server makes). Each "+" leaves the
     stack waiting for one instance of that kind: the next one that opens within `NEW_TAB_WAIT_MS` (10 s) joins the
     stack, its tab last and shown. Later than that, or when that stack is gone, it opens where its memory says. The
@@ -446,7 +507,7 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
     (its icon, its title as the tooltip), which restores the zone with that view shown. Remembered (`bottom.min=1` in
     the space's line). A side zone also folds to its rail by itself when the space leaves the content less than
     `DOCK_MIN_EM` beside it, and unfolds when the space is wide enough again; its Restore opens it meanwhile. A view
-    with `View_Options.rail_em` (3.5, say) keeps that column instead of the icons' rail: it is built there with
+    with `View_Options.panel.rail_em` (3.5, say) keeps that column instead of the icons' rail: it is built there with
     `View.rail` true and draws its compact form (`if v.rail { ...marks... } else { ...list... }`). The toolkit draws no
     Restore in that column: the view calls `ui.view_fold_button(v)` in a row it already has, in both forms. The button
     is the zone's Minimise when the zone is expanded and its Restore when it is collapsed (key `view_fold`). Put it at
@@ -467,7 +528,7 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
     restart in a window of the same size keeps the person's choice.
   - **Both side zones fit together.** With a zone at the left and one at the right, the right zone gives way first:
     it narrows down to its least, then folds to its rail; then the left zone does the same. A zone's least is the
-    largest `min_width_em` of its views; with none, it does not narrow, it folds at its extent. No zone passes the
+    largest `panel.fold_below_em` of its views; with none, it does not narrow, it folds at its extent. No zone passes the
     space's edge. A narrowed zone's handle moves from the width shown, and the width let go is its new extent.
     ([side-panels.md](../src/md/features/side-panels.md#two-sides))
   - **Close** closes every view of the stack (each ends `VIEW_CANCELLED`). One tab closes by Ctrl+W in it, its menu or
@@ -479,7 +540,7 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
   docks it again). A panel without one shows no grip; it moves by its icon, its menu or the palette.
 - A zone's extent is the space's: its handle resizes it (the content keeps `DOCK_MIN_EM`), and the memory keeps it
   when the handle is let go. Before that, in this order: the space's `View_Dock_Options.extent_frac[edge]`, its
-  `extent_em[edge]`, the first panel's `extent_frac`, its `extent_em`, else `width_em` or `height_em`, else
+  `extent_em[edge]`, the first panel's `extent_frac`, its `extent_em` or the matching axis of `size_em`, else
   `VIEW_ZONE_EM` (18).
 - **A share or ems.** An `extent_frac` is a share of the space's width (left, right) or height (top, bottom): the zone
   follows the window's size. An `extent_em` is a fixed size (a sidebar). The user's drag is remembered in the zone's
@@ -730,7 +791,7 @@ edge are drawn over what is in it (`machined_plate_frame`). A search over a list
 
 | Before | Now |
 |---|---|
-| `if ui.modal("x", &open, {width_em = 32, size = &size}) { body }` | `view_register(ui.views(), "x", x_view, {width_em = 32, resizable = true})`, `view_open(ui.views(), "x", &data)`; `x_view` holds the body |
+| `if ui.modal("x", &open, {width_em = 32, size = &size}) { body }` | `view_register(ui.views(), "x", x_view, {dialog = {width_em = 32, resizable = true}})`, `view_open(ui.views(), "x", &data)`; `x_view` holds the body |
 | `ui.dialog_header("h", title, {icon, close = true})` | `View_Options.title`, `icon`; `view_title`; `view_header_tools` for its controls |
 | `ui.modal_corner` (a corner control of the program's look) | none: the close cross is the toolkit's |
 | `open = false` in the body | `view_end(v, code)` |
