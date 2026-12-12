@@ -5,6 +5,32 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.397.0] - 2026-12-12 16:27
+
+### Added
+- **Keep the last folder listing offline.** Sources can report a lost connection during refresh.
+The picker shows the age of the cached listing and offers Reconnect.
+After Retry or Reconnect, use the arrow keys to navigate again.
+- **Build from a read-only toolkit.** Pass `-output-root:dir` to `trame build_native` to keep native libraries and build caches under `dir/build`.
+- **Offer to bring a detached view back.** Use `ui.views_take_detach` after a successful move.
+Pass its serial to `ui.views_bring_back` to reattach just that view.
+- **Declare a preference label on a boolean field.** Use `ui.Toggle` and `ui.toggle_spec` to share the field between a menu and settings.
+The catalogue recognises the label through import aliases. The control follows live language changes.
+
+### Changed
+- **Use Formula 0.16.1.** The development shell now supplies the published compiler version to Trame and applications that inherit it.
+- **Keep toolkit builds in the application.** Project tools now compile and link from the application's `build/` directory.
+Use `build/native`, `build/D3D12` and `build/d3d10warp.dll` in custom packaging steps.
+- **Share pending choice history reads.** Two pickers opening the same history on one window read it once.
+Closing either picker leaves the other subscribed.
+
+### Fixed
+- **Detect executable mode changes in vendored Trame.** On Unix, `trame suite` reports the file even when its content hash still matches.
+- **Catch scopes in short-circuit conditions.** The scope check now reports a builder after `&&` or `||`.
+Use a nested `if` to keep its children inside the scope.
+- **Keep disabled commands identifiable.** Screen readers now get the command name and reason separately on toolbar icons and menu items.
+The overflow menu also shows the reason on hover.
+
 ## [0.396.0] - 2026-12-12 15:45
 
 ### Added
@@ -5895,6 +5921,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.397.0]: https://github.com/sachahjkl/trame/releases/tag/v0.397.0
 [0.396.0]: https://github.com/sachahjkl/trame/releases/tag/v0.396.0
 [0.395.0]: https://github.com/sachahjkl/trame/releases/tag/v0.395.0
 [0.394.0]: https://github.com/sachahjkl/trame/releases/tag/v0.394.0
