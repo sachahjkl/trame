@@ -18,7 +18,8 @@ The application supplies a read of current state and a dispatch procedure. A dis
 for the end of the frame: a command can destroy the data that the current frame still reads.
 Controls hide unavailable features and show disabled actions with a reason. Dispatch reads state again
 because a palette result can outlive its context. Rebuild the palette's availability only on a change.
-Read checked marks live, without rebuilding the search index.
+Read checked marks live, without rebuilding the search index. Fidget keeps the palette open after a toggle
+so the user can see the new mark and reverse the change before pressing Escape.
 
 ## The problem
 
