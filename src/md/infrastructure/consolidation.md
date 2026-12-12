@@ -210,6 +210,15 @@ For dynamic dispatch, check at runtime and include the actual callback. Keep a s
 early returns and a normal return: cleanup runs once on every path. The historical `defer` failure produced 2
 instead of 21. A successful type check alone did not catch it.
 
+**Resource boundary (Formula 0.18).** A decoded QR payload owns its bytes. Return the local to transfer
+ownership, or release it even on a failed decode (the empty payload is safe to destroy). A catalogue
+entry keeps its key and context across frames. The loader copies them into the language arena.
+
+Use these contracts on direct local bindings. Formula recognises a direct release of the first argument
+by address. It does not infer acquisition through an output pointer or cleanup inside a deferred block.
+This rules out `render.Surface` for now: `surface_init` writes through a pointer and `surface_destroy`
+takes the renderer first. Marking it unique rejects valid callers. Keep the surface case open.
+
 ## Interaction
 
 ### 6. Panel discovery and recovery

@@ -8,6 +8,13 @@ builds an interface, the failure hooks, and on Linux the native text library. A 
 A new package is a line of the list in
 `tools/run_tests/main.fm`.
 
+## Resource contracts
+
+Run `formula test tests/resource_contracts --mode both --collection trame=src` from the repository root.
+`trame ci` runs the same command. Formula checks each invalid caller against the error and declaration note.
+The valid caller transfers a QR payload, borrows it and checks one free on each of three exits.
+It also stores a cloned key in a catalogue entry.
+
 ## Replay a session failure
 
 Use [the session tests](../tests/session/replay_test.fm) as a template. Run `./build/run_tests session` offscreen.

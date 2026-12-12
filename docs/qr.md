@@ -52,10 +52,14 @@ gives with `boostecl = False`.
 
 ```formula
 d, err := qr.decode_rgba(pixels, width, height, stride)   // or decode_gray, decode_modules
-if err != .None { ... }                                    // Not_Found, Too_Damaged, ...
 defer qr.decoded_destroy(&d)
+if err != .None { return }
 fmt.println(string(d.data))
 ```
+
+`qr.Decoded` owns its bytes. Register cleanup before checking the error. An empty result is safe to destroy.
+If you supply an allocator, pass it to both calls. Borrow the result with `&d`.
+To transfer ownership, return `d` without registering cleanup. Formula rejects a copy or an exit with a live local owner.
 
 | Procedure | |
 |---|---|
