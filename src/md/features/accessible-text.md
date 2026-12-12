@@ -12,6 +12,7 @@ when the window tries to take the actions or the batch becomes empty.
 Bound the mailbox in deltas. If a reader stalls, reject overflow before copying and pause publication.
 Once the worker drains the queue, wake the window for a full snapshot. A delta after a gap has no valid base.
 Detach signals the worker and transfers final cleanup to it. The window never waits for a reader to drain the socket.
+An accepted update can precede bus registration. A test reader needs the assigned bus name before its first call.
 
 The window owns keyboard activation. A control can retain logical focus while another window is active.
 Queue native activation changes even when the widget diff is empty. Expose focused only on an active window's
