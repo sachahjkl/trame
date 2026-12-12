@@ -87,6 +87,32 @@ For a custom pool, pass a pointer to a zero-initialised `tasks.Priority` as `Add
 Keep it alive until work starts or is discarded. Call `tasks.promote(&priority)` when the result becomes visible.
 After eight urgent jobs the pool takes a waiting ordinary job, if available.
 
+## Operations
+
+Keep one `tasks.Operations` in the application. Views borrow its entries. Workers post updates to the owner thread.
+Pass the attempt to the worker by value. Never pass a pointer into the registry.
+
+```formula
+attempt, ok := tasks.operation_begin(&ops, id, {
+    kind = "file.copy", unit = "files", cancel_id = "copy.cancel", retry_id = "copy.retry",
+})
+// In the owner's progress callback:
+_ = tasks.operation_progress(&ops, attempt, {completed = 35, total = 100})
+// Only the first accepted completion triggers an announcement.
+if tasks.operation_finish(&ops, attempt, .Succeeded, "Copied") { announce_copy() }
+```
+
+Check `ok` before queueing work. A duplicate ID cannot start another operation.
+Use `tasks.operation_find(&ops, id)` to read the current snapshot. A missing ID returns nil.
+Read `active` in start order and `recent` in completion order. Set `history_limit` to a positive count or use the default of 32.
+Copy text you keep across updates. A missing total means unknown. A total of zero means no work.
+
+If `tasks.operation_cancel(&ops, attempt)` returns true, signal the worker. The request does not determine the outcome.
+Before irreversible work, report `committing = true`. The registry rejects subsequent cancellation requests.
+If a failed or cancelled operation supports retry, call `tasks.operation_retry(&ops, attempt)`.
+Use the returned attempt only on success. Verify partial output before skipping completed files.
+When the application stops receiving updates, call `tasks.operations_destroy(&ops)`.
+
 ## The system's programs and dialogs
 
 | Procedure | |

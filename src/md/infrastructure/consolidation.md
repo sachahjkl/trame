@@ -315,7 +315,8 @@ picked := ui.empty_state("results", {
 if picked == 0 { _ = ui.command_run(&actions, "filter.clear") }
 ```
 
-**Proposed request model:** `(owner, generation, phase, started, previous_result, failure, retry_id)`.
+**Request model:** [request bodies](../../../docs/file-browser.md#request-bodies) use the owner's `remote.Remote`
+for tickets and failures. The picker supplies the start time, previous rows and available actions.
 The delay affects the indicator only. A worker starts immediately. Keep useful previous results visible during
 refresh. Clear the previous failure when retry begins. Use an injected clock in tests.
 
@@ -334,8 +335,15 @@ view invalidates the subscription, not another view's request for the same query
 
 ### 10. Operations that outlive a view
 
-**Proposed model:** the application owns an operation registry. Views subscribe by operation ID. A worker
+**Model:** the application owns a [registry](../../../docs/tasks.md#operations). Views look up an operation by ID. A worker
 publishes progress; it never touches the list widget. Separate a user operation from each execution attempt.
+
+The application assigns a numeric instance ID. Kinds, units and command IDs are open strings.
+The registry issues a fresh serial even when an evicted ID returns. Only the owner accepts updates.
+Only the first accepted terminal transition triggers an announcement. A view reads the result without consuming it.
+Keep active operations outside the history limit. Evict by completion order, never by start time.
+Retry replaces a failed or cancelled attempt. Retain the application's execution plan outside the registry:
+the toolkit cannot decide which partial outputs are safe to reuse.
 
 ```text
 copy:42 / attempt 1    queued → running(35/100 files) → cancel requested → cancelled

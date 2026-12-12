@@ -5,6 +5,11 @@ dialogs, the picker's reads). `ui.chores_stop` ends it at a program's end.
 
 ## Decisions
 
+- **A read belongs to its listeners. An operation belongs to the application.** Closing the last view
+  must not cancel a copy. Keep the operation registry on the owner thread. Workers post progress snapshots
+  with an attempt token. Only the owner translates a successful cancellation request into a worker signal.
+  Cancellation stays pending until the worker reports an outcome. A commit can still succeed.
+
 - **Share only in-flight reads.** One state owns a map from a caller's full resource key to a read.
   Include account, revision and parameters in the key. Each subscriber owns its slot. A reply is borrowed
   until its callback returns. Remove the key before callbacks so a refresh starts a fresh read.
