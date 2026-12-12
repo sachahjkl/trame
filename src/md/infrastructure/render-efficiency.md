@@ -391,6 +391,24 @@ Key takeaways:
 
 ### CPU Frame Breakdown (`std:devenv/trace`, RTX 4070 SUPER, 60 frames)
 
+Each traced window reserves its spans before the first frame. Record the parent index on entry.
+On exit subtract the inclusive duration from the direct parent only. The table and Perfetto export
+read the same completed roots. A full buffer, reversed clock or mismatched end cannot publish half
+a frame. Report the cutoff instead of treating absent time as zero. Names must outlive the recording.
+
+The window selects the tracer for blocking calls on its own thread. Restore the previous tracer at
+scope exit so a nested window cannot charge its caller. Time the marked procedure from its entry
+to its return, not just the warning. Fence calls measure CPU time waiting for the driver. They
+are separate from delayed GPU timestamps, which describe work on the device.
+
+Count successful temporary allocations and resizes against only the innermost open span. Record
+requested bytes, not retained memory. A nested window wraps the original allocator, not its parent's
+counter. Keep the application allocator untouched: persistent objects outlive a capture.
+
+The renderer serves several windows. Bind its tracer for one frame and restore the interrupted
+window's tracer on exit. Between frames, transfer a heap recording to a worker without copying
+its spans. The worker writes atomically. Closing a window suppresses the callback.
+
 Instrumented `host`, `ui`, and `render` with zero-overhead optional `^trace.Tracer` (`host.host_set_tracer`, `tk render_bench -profile` / `-trace:<path.json>`):
 
 | Zone | `dense_app` 1080p (µs/frame) | % | `settings` 720p (µs/frame) | % | `controls` 720p (µs/frame) | % |

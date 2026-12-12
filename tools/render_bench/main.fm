@@ -213,49 +213,38 @@ calibrate_ticks_per_us :: proc() -> trace.Tick_Rate {
 Zone_Stat :: struct {
 	name:     string,
 	category: string,
+	location: Source_Place,
 	calls:    int,
-	ticks:    u64,
+	ticks, self: u64,
+	temp_calls, temp_bytes: int,
 }
 
 @(private = "file")
 print_trace_profile :: proc(scene: string, scale: int, n_frames: int, tracer: ^trace.Tracer, ticks_per_us: trace.Tick_Rate, trace_path: string) {
-	evs := collections.to_slice(&tracer.events)
-	if len(evs) == 0 { return }
-
-	Open_Zone :: struct {
-		name:  string,
-		start: u64,
+	spans := trace.trace_spans(tracer)
+	if tracer.truncated || tracer.invalid || tracer.open != 0 {
+		fmt.eprintln("Incomplete profile: {} complete spans, truncated={}, invalid={}", len(spans), tracer.truncated, tracer.invalid)
+		return
 	}
-	stack := collections.array_make(Open_Zone, 32, context.allocator)
-	defer collections.destroy(&stack)
+	if len(spans) == 0 { return }
 	stats := collections.array_make(Zone_Stat, 32, context.allocator)
 	defer collections.destroy(&stats)
-
-	for ev in evs {
-		if ev.phase == .Begin {
-			collections.append(&stack, Open_Zone{name = ev.name, start = u64(ev.timestamp)})
-		} else if ev.phase == .End {
-			// Pop matching open zone (from top of stack).
-			for i := stack.count - 1; i >= 0; i -= 1 {
-				oz := collections.to_slice(&stack)[i]
-				if oz.name == ev.name {
-					dt := u64(ev.timestamp) > oz.start ? (u64(ev.timestamp) - oz.start) : 0
-					found := false
-					for &st in collections.to_slice(&stats) {
-						if st.name == ev.name {
-							st.calls += 1
-							st.ticks += dt
-							found = true
-							break
-						}
-					}
-					if !found {
-						collections.append(&stats, Zone_Stat{name = ev.name, category = ev.category, calls = 1, ticks = dt})
-					}
-					stack.count = i
-					break
-				}
-			}
+	for span in spans {
+		found := false
+		for &st in collections.to_slice(&stats) {
+			if st.name != span.name || st.category != span.category || st.location != span.location { continue }
+			st.calls += 1
+			st.ticks += u64(span.duration)
+			st.self += u64(span.self)
+			st.temp_calls += span.temp_calls
+			st.temp_bytes += span.temp_bytes
+			found = true
+			break
+		}
+		if !found {
+			collections.append(&stats, Zone_Stat{name = span.name, category = span.category, location = span.location,
+				calls = 1, ticks = u64(span.duration), self = u64(span.self),
+				temp_calls = span.temp_calls, temp_bytes = span.temp_bytes})
 		}
 	}
 
@@ -278,21 +267,23 @@ print_trace_profile :: proc(scene: string, scale: int, n_frames: int, tracer: ^t
 	if frame_ticks == 0 && len(ss) > 0 { frame_ticks = ss[0].ticks }
 
 	fmt.println("\n[trace profile] {} @{}x ({} frames, {} ticks/us):", scene, scale, n_frames, u64(ticks_per_us))
-	fmt.println("  {:<26} {:<8} {:>7} {:>9} {:>7}", "zone", "cat", "calls/f", "us/frame", "%frame")
+	fmt.println("  {:<26} {:<8} {:>7} {:>9} {:>9} {:>7} {:>8} {:>10}  {}", "zone", "cat", "calls/f", "total us", "self us", "self %", "allocs/f", "temp B/f", "source")
 	_ = os.write_standard_output("  --------------------------------------------------------------\n")
 	tpu := f64(max(u64(ticks_per_us), u64(1)))
 	nf := f64(max(n_frames, 1))
 	for st in ss {
 		us_per_frame := (f64(st.ticks) / tpu) / nf
-		pct := frame_ticks > 0 ? (f64(st.ticks) * 100.0 / f64(frame_ticks)) : 0.0
-		fmt.println("  {:<26} {:<8} {:7.1f} {:9.1f} {:6.1f}%", st.name, st.category, f64(st.calls) / nf, us_per_frame, pct)
+		pct := frame_ticks > 0 ? (f64(st.self) * 100.0 / f64(frame_ticks)) : 0.0
+		fmt.println("  {:<26} {:<8} {:7.1f} {:9.1f} {:9.1f} {:6.1f}% {:8.1f} {:10.1f}  {}:{}", st.name, st.category,
+			f64(st.calls) / nf, us_per_frame, f64(st.self) / tpu / nf, pct,
+			f64(st.temp_calls) / nf, f64(st.temp_bytes) / nf, st.location.file, st.location.line)
 	}
 
 	if trace_path != "" {
 		json_text, err := trace.trace_to_json(tracer, context.allocator)
 		if err == .None && len(json_text) > 0 {
 			_ = os.write_entire_file(trace_path, transmute([]u8)json_text)
-			fmt.println("  wrote Perfetto JSON: {} ({} bytes, {} events)", trace_path, len(json_text), len(evs))
+			fmt.println("  wrote Perfetto JSON: {} ({} bytes, {} spans)", trace_path, len(json_text), len(spans))
 			memory.free(json_text, context.allocator)
 		}
 	}

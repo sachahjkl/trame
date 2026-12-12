@@ -312,6 +312,26 @@ region covers and the pixels of the whole frame, and whether a region is in effe
 
 `./build/trame render_bench` renders fixed showcase and synthetic scenes headless at 1x and 2x and prints CPU time, instance counts, upload bytes, and per-pass GPU timestamps.
 
+For CPU attribution, run `./build/trame render_bench -only:controls -scale:1 -frames:6 -profile`.
+`total us` includes nested work. Add only `self us` to account for the frame. The report groups spans by source,
+category and name. Pass `-trace:build/controls.json` to export the same spans to Perfetto.
+
+Attach one `base.Tracer` per window with `host.host_set_tracer`. The capacity of `base.tracer_init` counts spans.
+Keep names and categories alive until export. Use `base.trace_zone` in a block or pair `base.trace_begin` with
+`base.trace_end`. After capture, `base.trace_spans` borrows the completed roots and their descendants in start order.
+The parent index starts at one. Zero marks a root. Check `truncated` and `invalid` before using totals.
+Detach the tracer before exporting with `base.trace_to_json`. Release it with `base.tracer_destroy`.
+The host uses `base.trace_blocking` to attribute calls marked with `base.blocking` to their callers.
+`system.call` measures the marked procedure. `gpu.wait` measures CPU time in driver waits, not GPU execution.
+The host wraps the temporary allocator with `base.trace_temp_allocator` during capture.
+`allocs/f` counts successful allocations and resizes per frame. `temp B/f` reports requested bytes per frame.
+Only the innermost span counts each request.
+
+For asynchronous export, create the tracer with `os.heap_allocator()`. Use static span names and categories.
+Between frames, call `host.host_export_trace(h, path, done, user)`. On success, the worker takes ownership
+and the host clears the tracer. On rejection, the host keeps it. The next build after export calls
+`done(user, ok)` if the window is still open.
+
 **The depth pass.** Opaque plain shapes are drawn front to back with a depth test before the rest, so the GPU skips what they cover. A window uses it once its depth pipelines are made (by the device made early, or by a pre-warming thread after a new device); its first frames draw without it. An offscreen renderer uses it only after `render.set_depth_pass(&r, true)`: its pipelines are then compiled when it first draws.
 
 ## Adding another backend
