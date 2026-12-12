@@ -84,6 +84,8 @@ show, action := ui.request_body("results", &query, {
 ```
 
 If `show` is true, build the existing content. A refresh keeps that content visible.
+If a failed request has content and a nonempty `cached_status`, a status row shows the failure actions above the content.
+A refusal always hides cached content.
 Otherwise the widget fills its parent. The action index is -1 until the user chooses an action.
 Use `remote.failed` to distinguish a retry from an empty-result action. Supply `refused` for a separate permission message.
 Set `idle_loading` only if work starts before the first request, such as resolving the initial folder.
@@ -260,7 +262,9 @@ the call), on the interface's thread, through the reply: `file_reply_listed(repl
 `file_reply_read(reply, bytes, size)`, `file_reply_made(reply)`, `file_reply_found(reply, entries)`,
 `file_reply_renamed(reply)`, `file_reply_trashed(reply, items, message = "")`, `file_reply_restored(reply)`,
 `file_reply_resolved(reply, path)`, or
-`file_reply_failed(reply, message, refused = false, missing = false)`.
+`file_reply_failed(reply, message, refused = false, missing = false, offline = false)`.
+If a refresh loses its connection, set `offline = true`. The picker keeps the previous rows and shows their age.
+Reconnect requests the same folder again. A refusal or a missing folder takes precedence.
 
 `resolve` takes a place typed in the path bar that is no path: `smb://nas/docs`, `sftp://me@host/`, `file:///a%20b`
 (`trame:location.is_uri`). The path bar sends it as typed; the source answers the path it stands for, and the picker goes

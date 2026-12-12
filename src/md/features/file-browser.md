@@ -44,6 +44,11 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
   free its rows; a navigation clears the entries. The rows built in a build stay valid until its end.
 - **Another folder starts empty.** Old entries under a new path let a press act on the wrong folder. A reading of the
   same folder again (F5, a new folder made, a change its source told) keeps its entries until the answer.
+- **Offline is explicit.** Only a source that reports a lost connection can keep a folder snapshot after failure.
+  Show the age of the last successful listing and a reconnect action alongside the rows. A retry keeps the rows.
+  A denial, a deletion or a different folder discards them. An obsolete reply cannot choose which rows survive.
+  Reconnect and Retry disappear after activation. Give the keyboard back to the picker so the next arrow
+  key moves through the list. A refresh with F5 keeps the current focus.
 - **The folder shown is followed** when the source can (`File_Source.watch`): a file added or removed shows with no F5,
   the selection kept ([folder-watch.md](folder-watch.md)).
 - **A missing folder goes up** (`file_reply_failed(missing = true)`). A remembered folder that was deleted must not
