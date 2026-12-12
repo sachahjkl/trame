@@ -244,7 +244,9 @@ DevTools shows `layer/42` for record 42. A translated label before `###` does no
 - **Stack-copying `render.Surface`**: initialize secondary window surfaces in place with `render.surface_init(&r, &app.surface, hwnd, size)` instead of returning a large `render.Surface` by value.
 - **Nested UI builds on one thread**: calling `ui.begin_build` inside an active build (for example from a recursive `WM_PAINT`) triggers an assertion. Guard your frame callback with `ui.building()`, and remember that calling public `ui` procedures without an active `ui.State` stops with `ui.NO_STATE_MESSAGE`.
 - **Multiple windows**: give each window its own `ui.State` and set `Build_Params.inactive = true` for unfocused windows so text carets stop blinking (`ui.inactive()`).
-- **Negated deferred scopes**: procedures using `@(deferred_out)` (`ui.row`, `ui.parent`, `ui.menu`, `debug.section`) close at the end of their enclosing lexical scope. Never write `if !ui.parent(page) { return }`; instead write `if ui.parent(page) { ... }` or store the boolean in a local variable before checking it. `toolbox.check_scopes` catches this automatically ([toolbox.md](toolbox.md)).
+- **Scoped builders**: use the call as the entire condition of a positive block, for example `if ui.parent(page) { ... }`.
+  The block owns the deferred cleanup. Nest the block inside any other condition.
+  Formula rejects negation, short-circuit conditions and assignments of the result for procedures marked `@(scoped)`.
 - **Widget IDs**: Give siblings distinct IDs. Use `ui.button("save", "Save")` to separate the ID from the translated label.
   For a combined label, use a stable suffix such as `"Count: 3###counter"`. In a list, identify each record by its own ID.
   Each path segment has a type and a length. The paths `ab/c` and `a/bc` keep separate state. Store IDs, not runtime keys.
