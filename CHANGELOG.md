@@ -5,6 +5,31 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.398.0] - 2026-12-12 17:21
+
+### Added
+- **Create a project offline.** On Linux, run `./build/trame new notes` to generate a themed application with
+a command palette, language settings, headless tests and a Formula build tool. The project pins the local Trame
+commit and its compiler. The command refuses to overwrite an existing destination.
+- **Example catalogue.** Edit and reset six examples in Showcase and Designer. Try a command on the toolbar and in its overflow menu. Copy the same Formula modules that the guides display.
+- **Toolbar test matrix.** Run `./build/run_tests geometry_matrix` to check keyboard and pointer actions across 30 layouts.
+Replay a failed case from its ID and seed with the frame, geometry, focus path and inputs.
+
+### Changed
+- **See where a frame spends time.** The CPU profile separates each zone's own time from nested work and reports its source location.
+The tracer limits storage and excludes incomplete frames.
+
+### Fixed
+- **Check scopes in the imported package.** A call such as `fs.parent` no longer triggers the rule for `ui.parent`.
+The check also follows explicit import aliases.
+- **Test one candidate throughout a release.** Downstream checks reject a change of Trame between applications.
+The report includes the Formula pin, target and check.
+- **Keyboard focus after layout changes.** F6 returns to the page control. Menu and Shift+F10 open
+the panel menu when its content leaves the key free. Docking, folding tools and collapsing tree
+branches keep focus on a visible control. A new menu takes priority over a pending page shortcut.
+Removing a tool favours a neighbouring button even when another group is folded.
+Space no longer types an extra space after button activation.
+
 ## [0.397.0] - 2026-12-12 16:27
 
 ### Added
@@ -5921,6 +5946,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.398.0]: https://github.com/sachahjkl/trame/releases/tag/v0.398.0
 [0.397.0]: https://github.com/sachahjkl/trame/releases/tag/v0.397.0
 [0.396.0]: https://github.com/sachahjkl/trame/releases/tag/v0.396.0
 [0.395.0]: https://github.com/sachahjkl/trame/releases/tag/v0.395.0
