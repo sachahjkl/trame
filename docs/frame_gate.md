@@ -33,7 +33,7 @@ events := platform.poll_events(w)
 platform.frame_gate_stage(g, .Work)
 ...
 platform.frame_gate_stage(g, .Building)
-ui.begin_build(...); ...; ui.end_build()
+ui.build_frame(state, params, app, build_ui)
 platform.frame_gate_stage(g, .Drawing)
 ...
 platform.frame_gate_stage(g, .Presenting)
