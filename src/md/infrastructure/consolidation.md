@@ -761,6 +761,11 @@ nix build --rebuild --no-link --no-write-lock-file --override-input trame "path:
 
 ### 22. Check each edge before publishing
 
+The application builds `tools/trame` even for native packaging. The command migrator imports
+`formula:checker` and `formula:ir` at compile time. The Debian release job must install the matching
+compiler source alongside the binary and library, as Windows does. Version the cache key by layout.
+A successful `formula --version` cannot detect a cache entry missing the checker.
+
 **Existing:** [downstream runner](../../../tools/trame/downstream.fm), [release hook](../../../tools/trame/release.fm),
 [CI](../../../.github/workflows/ci.yml). CI pins public application commits. Local release checks use the committed
 heads of the selected siblings, including local commits. They answer different questions.
