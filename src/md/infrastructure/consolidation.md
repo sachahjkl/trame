@@ -143,10 +143,12 @@ the dialog must not change the rail. Test zero defaults, a lone `.Menu` header, 
 terminal tab strip, a fractional bottom panel and a first opening in a detached window. Inventory all `View_Options`
 literals, variables and helper constructors before editing. A computed minimum shared by two roles needs review.
 
-#### Typed preference pilot (proposed, before the property grid, Designer and catalogue)
+#### Typed preference pilot
 
-Start with one static boolean preference. Use Formula's typed field notes from
-`formula/src/md/features/notes.md`. The following example proposes a Trame type. It is not a shipped widget API.
+Use Formula's typed field notes for a static boolean preference. Check the descriptor once with
+`#run ui.toggle_spec`. Access the original field with typed `#fields` expansion. Avoid offsets and pointer casts.
+The source span describes the declaring type. The catalogue records the line of the label itself.
+Recognise the imported toolkit path, including an alias. Ignore ordinary struct literals and unrelated modules.
 
 ```formula
 Editor_Prefs :: struct {
@@ -167,10 +169,9 @@ selects the wrong domain. Do not retain a translated string across a language sw
 
 ### 5. Formula contracts at the call site
 
-**Typed note gate for item 4.** Formula `0.16.0+7ad8f9c` accepted the example with a fixture `ui.Toggle`
-whose label is a string. It rejected `label = 42` at the value. The same fixture included
-`i18n.tr("Control label")`. The [catalogue extractor](../../toolbox/i18n.fm) emitted only that control.
-Parsing a note does not prove that the extraction or display path works.
+**Typed note gate for item 4.** Fidget binds its existing status bar to the descriptor. Keep
+`status_bar`, `###st_status` and `view.status` independent. A menu and the settings switch use the same label.
+The [catalogue extractor](../../toolbox/i18n.fm) reads the imported type's literal label and translator context.
 
 1. Read the note by type with `compiler.type_field_note`. Reject a non-boolean field at the declaration.
 2. Verify the source span and resolve the declaring domain before generating the binding. Test an import alias.
