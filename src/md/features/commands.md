@@ -204,3 +204,20 @@ sheet must list them all the same, or a person never learns them. `shortcuts_she
   Refused: `command_pressed` reading the palette's `hidden` itself: it takes a command, not an index, and a program
   can have no palette or several; the program has the slice at hand.
 - `key_press_any` is the window command's read. It takes the event as `key_press` does: a later reader gets nothing.
+
+## Migrating command callers
+
+The migration finishes a port once the application owns a command set. It cannot infer when a handler can
+free the view. Tower must queue Statistics. Classeur routes through its own order and keeps numbered tabs
+outside the palette. Neither a shared label nor a matching procedure name proves that two actions agree.
+
+Resolve calls in the checked Formula program. Workspace exposes declarations, but not the binding of an
+expression. Use the compiler's checker and pair its nodes with the parser's byte spans by kind and token.
+Refuse a mismatch. A file name, an import spelling or a successful type check alone cannot prove a target.
+Keep original expressions and comments. Change only the tokens required for a proved route. Reject competing
+bindings, unsupported dispatch and ambiguous targets. Keep the extra Space read unless the target implementation
+consumes the winning shortcut. Two spaces must still leave one.
+
+The patch belongs to a pair of commits. Work in disposable clones, compare both revisions before returning,
+and verify a second pass against the same candidate. A preview is not a test result. Only the application
+tool can exercise the lifetime and focus rules behind a typed call.

@@ -1,0 +1,69 @@
+#module trame
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+toolbox :: #import "../../src/toolbox"
+#import "migration"
+
+migration_head :: proc(dir: string) -> string {
+	head, code := toolbox.capture({"git", "rev-parse", "--verify", "HEAD"}, {dir = dir})
+	return code == 0 ? strings.trim_space(head) : ""
+}
+
+run_migrate :: proc(args: []string) -> string {
+	if len(args) < 2 || len(args) > 3 || args[0] != "commands" || strings.has_prefix(args[1], "-") {
+		return "expected commands <checkout> [--check|--apply]"
+	}
+	mode := len(args) == 3 ? args[2] : ""
+	if len(args) == 3 && mode != "--check" && mode != "--apply" { return "expected --check or --apply" }
+	root := toolkit_root()
+	source, err := os.absolute_path(args[1], context.temp_allocator)
+	if err != .None { return "cannot resolve application path" }
+	revision, candidate := migration_head(source), migration_head(root)
+	if revision == "" || candidate == "" { return "cannot read application or Trame HEAD" }
+	tmp, temp_err := unique_temp_dir("trame-migrate")
+	if temp_err != .None { return "cannot create migration directory" }
+	defer _ = os.remove_all(tmp)
+	app := join({tmp, "app"})
+	kit := join({app, "ext/trame"})
+	if head, ok := downstream_clone(source, app); !ok || head != revision { return "cannot clone captured application revision" }
+	if head, ok := downstream_clone(root, kit); !ok || head != candidate { return "cannot clone captured Trame revision" }
+	name := ""
+	tools := []string{"tower", "classeur"}
+	for tool in tools {
+		if os.exists(join({app, "tools", fmt.temp("{}tool", tool), "main.fm"})) {
+			if name != "" { return "ambiguous application tools" }
+			name = tool
+		}
+	}
+	if name == "" { return "expected Tower or Classeur" }
+	pair := fmt.temp("{} {} with Trame {}", name, revision, candidate)
+	_ = os.write_standard_output(fmt.temp("{}\n", pair))
+	if migration_head(source) != revision || migration_head(root) != candidate { return "source revision changed before migration" }
+	if why := migration.commands(app, kit, false); why != "" { return why }
+	diff := []string{"git", "diff", "--no-ext-diff", "--no-color", "--ignore-submodules=all", "HEAD", "--", "src"}
+	patch, code := toolbox.capture(diff, {dir = app})
+	if code != 0 { return "git diff failed" }
+	if patch != "" {
+		_ = os.write_standard_output(patch)
+	} else {
+		_ = os.write_standard_output("No command edits.\n")
+	}
+	if mode == "--apply" || patch != "" {
+		if !toolbox.formula_check({pkg = "src", collections = toolbox.toolkit_collections(kit)}, {dir = app, echo = true}) {
+			return "formula check src failed"
+		}
+	}
+	if mode == "--apply" {
+		if why := downstream_build_test(app, kit, name, pair); why != "" { return why }
+	}
+	if why := migration.commands(app, kit, true); why != "" { return why }
+	again, status := toolbox.capture(diff, {dir = app})
+	if status != 0 || patch != again { return "candidate patch changed during verification" }
+	if migration_head(source) != revision || migration_head(root) != candidate ||
+		migration_head(app) != revision || migration_head(kit) != candidate { return "source revision changed during verification" }
+	if mode == "--check" && patch != "" { return "command edits outstanding" }
+	if mode == "--apply" { _ = os.write_standard_output(fmt.temp("Passed {}. Second pass: no edits.\n", pair)) }
+	return ""
+}

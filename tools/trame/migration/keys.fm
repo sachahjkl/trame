@@ -1,0 +1,83 @@
+#module migration
+
+#import "formula:checker"
+fmt :: #import "std:format"
+
+member :: proc(f: ^File, id, owner: u32, name: string) -> bool {
+	return selector(f, id, name) && symbol(f, f.nodes[id].a) == owner
+}
+
+enabled_guard :: proc(f: ^File, id, row, app: u32) -> bool {
+	if word(f, id) != "&&" { return false }
+	guard := f.nodes[id]
+	test, neg := f.nodes[guard.a], f.nodes[guard.b]
+	if word(f, guard.a) != "!=" || !member(f, test.a, row, "enabled") || word(f, test.b) != "nil" || word(f, guard.b) != "!" { return false }
+	call := f.nodes[neg.a]
+	return call.kind == .Expr_Call && member(f, call.a, row, "enabled") && symbol(f, call.b) == app
+}
+
+key :: proc(f: ^File, site: u32, route: Route) -> bool {
+	branch := f.nodes[site]
+	if branch.c != 0 || branch.d != 0 || !ui_call(f, branch.a, "command_pressed") { return false }
+	loop := loop_for(f, site, route.table)
+	if loop == 0 { return false }
+	iter := f.nodes[loop]
+	row := symbol(f, loop)
+	if row < checker.LOCAL_SYMBOL_BASE || iter.a == 0 { return false }
+	press := f.nodes[branch.a]
+	item := f.nodes[press.b]
+	if item.kind != .Expr_Index || symbol(f, item.b) != row+1 || item.next == 0 || f.nodes[item.next].next != 0 { return false }
+	stmt := f.nodes[only(f, branch.b)]
+	run := f.nodes[stmt.a]
+	if stmt.kind != .Stmt_Expr || run.kind != .Expr_Call || !parameter(f, run.b, 0) || f.checked.node_types[run.b] != route.app_type { return false }
+	app := symbol(f, run.b)
+	prev := u32(0)
+	for cur := f.nodes[iter.c].a; cur != site; cur = f.nodes[cur].next {
+		if cur == 0 { return false }
+		prev = cur
+	}
+	alias := f.nodes[press.a].a
+	if f.nodes[alias].kind != .Expr_Ident { return false }
+	invoke := fmt.temp("_ = {}.command_key(&{}.palette.actions, {}.id)", word(f, alias), word(f, run.b), word(f, loop))
+	remove := u32(0)
+	if route.direct {
+		if !member(f, item.a, app, "commands") || !member(f, run.a, row, "run") || !enabled_guard(f, item.next, row, app) { return false }
+		first := f.nodes[f.nodes[iter.c].a]
+		scope := f.nodes[first.a]
+		if first.kind != .Stmt_If || !member(f, scope.a, row, "scope") || !selector(f, scope.b, "Window") || f.nodes[only(f, first.b)].kind != .Stmt_Continue { return false }
+		if word(f, first.a) == "==" {
+			// Numbered tabs have no entry in the command set. Their old handler stays intact.
+			for node, i in f.nodes {
+				if (node.kind == .Field || node.kind == .Stmt_Const_Decl || node.kind == .Stmt_For_In) && word(f, u32(i)) == "tab_pick_command" { return false }
+			}
+			edit(f, branch.span_start, branch.span_start, fmt.temp("if tab_pick_command({}.id) {}", word(f, loop), "{ "))
+			edit(f, branch.span_end, branch.span_end, fmt.temp("{}{}{}", " } else { ", invoke, " }"))
+			return true
+		}
+		if word(f, first.a) != "!=" { return false }
+	} else if route.queued {
+		if symbol(f, run.a) != route.queue || symbol(f, address(f, f.nodes[run.b].next)) != row { return false }
+		disabled := f.nodes[prev]
+		if disabled.kind != .Stmt_Var_Decl || symbol(f, disabled.a) != symbol(f, item.next) || f.nodes[item.next].kind != .Expr_Ident { return false }
+		table := u32(0)
+		for n, i in f.nodes {
+			if n.kind != .Stmt_Var_Decl || n.next != loop || !single_use(f, n.a, item.a) { continue }
+			owner := f.nodes[n.c].a
+			if selector(f, n.c, "table") && member(f, owner, app, "palette") { table = u32(i) }
+		}
+		if route.legacy == 0 || symbol(f, f.nodes[table].c) != route.legacy || table == 0 { return false }
+		remove = table
+		invoke = fmt.temp("if !{} {}{}{}", word(f, item.next), "{ ", invoke, " }")
+	} else { return false }
+	// The checker allocates the index immediately after the value of a for-in binding.
+	for n, i in f.nodes {
+		if n.kind == .Expr_Ident && u32(i) != item.b && symbol(f, u32(i)) == row+1 { return false }
+	}
+	comma, index := f.tokens[iter.token+1], f.tokens[iter.token+2]
+	if f.source[comma.start:comma.start+comma.length] != "," { return false }
+	if remove != 0 { remove_statement(f, remove) }
+	cut(f, comma.start, index.start+index.length)
+	rename(f, site, invoke)
+	cut(f, f.tokens[branch.token].start+2, branch.span_end)
+	return true
+}

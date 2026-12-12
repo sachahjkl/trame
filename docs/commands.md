@@ -400,3 +400,43 @@ before the window had the keyboard is not held, and none is once the user left t
 there: a monitor stops its refresh while Ctrl is held alone.
 
 `tests/commands` tests the texts, the keys (any number of them, the table in effect), the keys held, the palette (`palette_test.fm`), the sheet (its list made once, the lines near its view) and the memory of choices (`choices_test.fm`: weights, the recent ones, the bonus, the file read and written). `tests/keymap` tests the person's keys: a key set in French that holds in English (the day-one test of keymap.md), sequences, one key one command, the stored texts, ids, aliases and the recorder in the palette, entries of unknown ids.
+
+## Migrate command callers
+
+Run these commands from the Trame checkout. Each command reads the committed application and Trame revisions.
+Uncommitted edits are outside the comparison.
+
+```sh
+./build/trame migrate commands ../tower
+./build/trame migrate commands ../classeur --check
+./build/trame migrate commands ../classeur --apply
+```
+
+- The default prints both revisions, sites kept for review and the Git diff. Formula checks each changed candidate.
+- `--check` also returns a failure if edits remain. Review the file, line and reason for each retained site.
+- `--apply` builds the application tool and runs its `test` command, even for an empty patch.
+  On Linux, run inside `nix develop`. The test uses the application's Nix shell with the captured Trame checkout.
+  Check the exit status before using the printed patch.
+
+All three modes use disposable clones. They check the revisions again and require an empty second pass.
+They discard the clones and leave both source checkouts untouched. A changed revision invalidates the result.
+
+The command finishes specific ports that already have a `ui.Command_Set`. Tower's Statistics button uses
+the declared `session.stats` ID, dynamic figures and queued callback. The key route keeps the keymap guard.
+The palette passes the original choice, including the source and form values. Classeur keeps direct dispatch
+for numbered tabs. Its Inspector shortcut drops the extra Space read only for the verified toolkit implementation.
+
+The migration reads every checked source in the application's root module on the current system.
+It resolves import aliases, local bindings, callbacks and command IDs in the Formula checker.
+It compares the registered table with the application's ID projection. It skips competing registrations,
+duplicate IDs and unproved handlers. Local menu procedures and custom controls keep their application behavior.
+
+Formula 0.16.1 exposes declaration spans through `base:compiler.Workspace`. It does not expose the symbol
+bound to each expression. This tool uses `formula:checker` for that binding and `std:lang/parser` for
+statement and expression spans. Use the same Formula distribution for the build and the migration.
+If the compiler is outside the standard installation layout, set `FORMULA_ROOT` to the folder containing
+`library/`. A source that fails type checking cannot produce a patch. An inactive platform branch,
+a generated expression and a call without a unique binding require manual review.
+
+Run `./build/run_tests migration` for the isolated migration fixtures. The `commands` package checks that a second
+typed space remains available to the field.

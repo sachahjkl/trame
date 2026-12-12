@@ -1,0 +1,128 @@
+#module migration
+
+#import "formula:checker"
+#import "std:lang/parser"
+#import "std:lang/lexer"
+#import "std:collections"
+#import "std:strings"
+#import "std:os"
+fmt :: #import "std:format"
+
+Edit :: struct { start, end: u32, text: string }
+
+File :: struct {
+	p: ^checker.Program,
+	checked: ^checker.Source_File,
+	nodes: []parser.Ast_Node,
+	source: string,
+	tokens: []lexer.Token,
+	edits: collections.Array(Edit),
+	conflict: bool,
+}
+
+// The checker parses without expression spans. Join only nodes whose source tokens and kinds agree.
+parsed :: proc(p: ^checker.Program, f: ^checker.Source_File) -> (File, bool) {
+	tokens, ok := lexer.tokenize(f.ast.source, context.temp_allocator)
+	if !ok { return {}, false }
+	tree, valid := parser.parse_file_with_spans(f.ast.source, tokens, context.temp_allocator)
+	if !valid || tree.had_error || tree.node_count > f.ast.node_count { return {}, false }
+	return {p = p, checked = f, nodes = tree.nodes[:tree.node_count], source = tree.source, tokens = tree.tokens,
+		edits = collections.array_make(Edit, 0, context.temp_allocator)}, true
+}
+
+symbol :: proc(f: ^File, id: u32) -> u32 {
+	if id == 0 { return 0 }
+	a, b := f.nodes[id], f.checked.ast.nodes[id]
+	if a.kind != b.kind || a.token != b.token || f.tokens[a.token].start != f.checked.ast.tokens[b.token].start { return 0 }
+	return f.checked.node_symbols[id]
+}
+
+word :: proc(f: ^File, id: u32) -> string {
+	if id == 0 { return "" }
+	return lexer.token_text(f.source, f.tokens[f.nodes[id].token])
+}
+
+procedure :: proc(f: ^File, id: u32, module, name: string) -> bool {
+	sid := symbol(f, id)
+	if sid == 0 || sid >= f.p.symbol_count { return false }
+	s := &f.p.symbols[sid]
+	if s.kind != .Proc || s.name != name { return false }
+	if module == "" { return s.module_index == 0 }
+	return f.p.modules[s.module_index].output_path == module
+}
+
+// The callee, not the call, identifies the template before generic instantiation.
+ui_call :: proc(f: ^File, id: u32, name: string) -> bool {
+	n := f.nodes[id]
+	if n.kind != .Expr_Call || !procedure(f, n.a, "trame:ui", name) { return false }
+	callee := f.nodes[n.a]
+	if callee.kind != .Expr_Selector || f.nodes[callee.a].kind != .Expr_Ident || symbol(f, callee.a) != 0 { return false }
+	module, ok := checker.lookup_import(f.p, f.checked.origin_file, word(f, callee.a))
+	return ok && module == f.p.symbols[symbol(f, n.a)].module_index
+}
+
+field :: proc(f: ^File, compound: u32, name: string) -> u32 {
+	if f.nodes[compound].kind != .Expr_Compound { return 0 }
+	for i := f.nodes[compound].b; i != 0; i = f.nodes[i].next {
+		if f.nodes[i].kind == .Field_Init && word(f, i) == name { return i }
+	}
+	return 0
+}
+
+only :: proc(f: ^File, block: u32) -> u32 {
+	if f.nodes[block].kind != .Stmt_Block { return 0 }
+	first := f.nodes[block].a
+	return f.nodes[first].next == 0 ? first : 0
+}
+
+report :: proc(f: ^File, id: u32, reason: string) {
+	offset := f.tokens[f.nodes[id].token].start
+	line := 1
+	for c in f.source[:offset] { if c == '\n' { line += 1 } }
+	_ = os.write_standard_output(fmt.temp("Kept {}:{}: {}\n", f.checked.path, line, reason))
+}
+
+edit :: proc(f: ^File, start, end: u32, replacement: string) {
+	if start > end || int(end) > len(f.source) { f.conflict = true; return }
+	i := f.edits.count
+	collections.append(&f.edits, Edit{})
+	for i > 0 && f.edits.data[i-1].start > start {
+		f.edits.data[i] = f.edits.data[i-1]
+		i -= 1
+	}
+	if (i > 0 && f.edits.data[i-1].end > start) || (i+1 < f.edits.count && f.edits.data[i+1].start < end) { f.conflict = true }
+	f.edits.data[i] = {start, end, replacement}
+}
+
+// Tokens exclude trivia. Removing just the tokens leaves every comment in its original order.
+cut :: proc(f: ^File, start, end: u32) {
+	if start >= end { f.conflict = true; return }
+	span := f.source[start:end]
+	if !strings.contains(span, "//") && !strings.contains(span, "/*") { edit(f, start, end, ""); return }
+	for t in f.tokens {
+		if t.start >= end { break }
+		if t.start >= start { edit(f, t.start, t.start+t.length, "") }
+	}
+}
+
+remove_statement :: proc(f: ^File, id: u32) {
+	n := f.nodes[id]
+	start, end := n.span_start, n.span_end
+	for start > 0 && (f.source[start-1] == ' ' || f.source[start-1] == '\t') { start -= 1 }
+	for int(end) < len(f.source) && (f.source[end] == ' ' || f.source[end] == '\t' || f.source[end] == '\r') { end += 1 }
+	if (start == 0 || f.source[start-1] == '\n') && int(end) < len(f.source) && f.source[end] == '\n' {
+		cut(f, start, end+1)
+	} else { cut(f, n.span_start, n.span_end) }
+}
+
+result :: proc(f: ^File) -> string {
+	parts := collections.array_make(string, 0, context.temp_allocator)
+	pos := u32(0)
+	for e in collections.to_slice(&f.edits) {
+		collections.append(&parts, f.source[pos:e.start])
+		collections.append(&parts, e.text)
+		pos = e.end
+	}
+	collections.append(&parts, f.source[pos:])
+	return strings.join(collections.to_slice(&parts), "", context.temp_allocator) or_else ""
+}

@@ -1,0 +1,83 @@
+#module migration
+
+#import "base:target"
+#import "formula:checker"
+#import "formula:ir"
+#import "std:os"
+#import "std:strings"
+#import "std:path"
+fmt :: #import "std:format"
+#import "std:collections"
+toolbox :: #import "../../../src/toolbox"
+
+// The compiler CLI resolves std relative to its own executable, not to trame.
+library :: proc() -> string {
+	if root := os.get_env("FORMULA_ROOT", context.temp_allocator); root != "" { return fmt.temp("{}/library", root) }
+	bin := toolbox.formula_bin()
+	dirs := strings.split(os.get_env("PATH", context.temp_allocator), ";" #if target.OS == .Windows else ":", context.temp_allocator) or { return "" }
+	for dir in dirs {
+		exe := bin
+		if path.parent(bin) == "." { exe = fmt.temp("{}/{}{}", dir, bin, ".exe" #if target.OS == .Windows else "") }
+		if !os.exists(exe) { continue }
+		base := path.parent(exe)
+		locations := []string{"library", "../share/formula/library", "../library", "../../library"}
+		for location in locations {
+			root := fmt.temp("{}/{}", base, location)
+			if os.is_dir(root) { return root }
+		}
+		break
+	}
+	return ""
+}
+
+commands :: proc(app, kit: string, second: bool) -> string {
+	std := library()
+	if std == "" { return "cannot locate Formula library; set FORMULA_ROOT" }
+	arena, reserved := os.arena_reserve(4 * checker.GIB)
+	if !reserved { return "cannot reserve the Formula arena" }
+	defer os.arena_release(arena)
+	p, ok := checker.program_create(&arena)
+	if !ok { return "cannot create Formula program" }
+	defer checker.program_destroy(&p)
+	checker.run_on_ir = ir.interpret_run
+	checker.run_modify_on_ir = ir.interpret_run_modify
+	p.target_os = "Windows" #if target.OS == .Windows else "Linux"
+	p.thread_count = checker.default_thread_count()
+	checker.program_add_collection(&p, "std", std, .Builtin)
+	for pair in toolbox.toolkit_collections(kit) { checker.program_add_collection(&p, pair[0], pair[1]) }
+	if !checker.load_program(&p, fmt.temp("{}/src", app)) || !checker.check_program(&p) {
+		return fmt.temp("Formula could not resolve the application: {}", checker.program_error_text(&p, false))
+	}
+	return inspect(&p, app, second)
+}
+
+inspect :: proc(p: ^checker.Program, app: string, second: bool) -> string {
+	files := collections.array_make(File, 0, context.temp_allocator)
+	for i in 0 ..< p.file_count {
+		source := &p.files[i]
+		if source.module_index != 0 || source.origin_file != checker.File_Id(i) { continue }
+		if !strings.has_suffix(source.path, ".fm") { continue }
+		file, ok := parsed(p, source)
+		if !ok { return fmt.temp("{}: cannot pair Formula source spans with checked nodes", source.path) }
+		collections.append(&files, file)
+	}
+	if files.count == 0 { return "no checked application sources" }
+	all := collections.to_slice(&files)
+	route := resolve(all)
+	for &file in all {
+		plan(&file, route, second)
+		if file.conflict { return fmt.temp("{}: overlapping edits", file.checked.path) }
+		if file.edits.count == 0 { continue }
+		if second { return fmt.temp("{}: second migration produced edits", file.checked.path) }
+		path := file.checked.path
+		if !strings.has_prefix(path, fmt.temp("{}/src/", app)) { return fmt.temp("outside application: {}", path) }
+		entry, code := toolbox.capture({"git", "ls-files", "--stage", "--", path}, {dir = app})
+		if code != 0 || !strings.has_prefix(entry, "100644 ") { return fmt.temp("{}: expected a tracked regular file", path) }
+	}
+	for &file in all {
+		if file.edits.count == 0 { continue }
+		text := result(&file)
+		if text == "" || os.write_entire_file(file.checked.path, transmute([]byte)text) != .None { return fmt.temp("cannot write {}", file.checked.path) }
+	}
+	return ""
+}
