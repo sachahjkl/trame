@@ -735,6 +735,10 @@ revision. The next check must identify lexpkgs, even though its declaration sits
 After adding lexpkgs, verify all three trees from the root lock. The nested lock can use an older hash format.
 Do not treat matching NAR hashes as proof that the vendor tree matches the root lock.
 
+An inventory cannot prove completeness. With Trame and the compiler present but Modus absent, both listed
+copies report `ok`. Run Formula's project check before reporting a match. Keep the per-copy details and
+print the missing edge so the person knows which project declared the absent dependency.
+
 **Package check without a submodule.** Classeur at `2c826e1` accepts a vendored Trame `v0.399.0` as its Nix input.
 The vendor tree and the GitHub archive have the same NAR hash. Use a fresh clone without submodules.
 Use an absolute path for the override. A cache hit alone does not exercise the build.
