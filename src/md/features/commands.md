@@ -242,6 +242,9 @@ Keep original expressions and comments. Change only the tokens required for a pr
 bindings, unsupported dispatch and ambiguous targets. Keep the extra Space read unless the target implementation
 consumes the winning shortcut. Two spaces must still leave one.
 
+Formula resolves the whole application before it can identify a command. Convert view registrations first.
+Include those prerequisite changes in the printed patch so a reviewer sees the exact sources that passed.
+
 The patch belongs to a pair of commits. Work in disposable clones, compare both revisions before returning,
 and verify a second pass against the same candidate. A preview is not a test result. Only the application
 tool can exercise the lifetime and focus rules behind a typed call.

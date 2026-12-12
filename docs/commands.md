@@ -470,6 +470,8 @@ Uncommitted edits are outside the comparison.
   On Linux, run inside `nix develop`. The test uses the application's Nix shell with the captured Trame checkout.
   Check the exit status before using the printed patch.
 
+Run all three modes inside `nix develop` to select the pinned Formula library.
+The tool converts old view registrations before Formula resolves the commands. The patch includes both changes.
 All three modes use disposable clones. They check the revisions again and require an empty second pass.
 They discard the clones and leave both source checkouts untouched. A changed revision invalidates the result.
 
