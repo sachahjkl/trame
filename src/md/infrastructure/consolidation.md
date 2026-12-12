@@ -280,7 +280,10 @@ applied := ui.views_workspace_apply(&app.views, "Review")
 ui.views_workspace_remove(&app.views, "Old layout")
 ```
 
-| Tower preset (proposed adoption) | Main content | Other views | What persists across switches |
+Tower exposes `workspace.save`, `workspace.restore` and `workspace.remove` in the command palette.
+These examples are user layouts. The application does not prescribe names or open documents on restore.
+
+| Example Tower layout | Main content | Other views | What persists across switches |
 |---|---|---|---|
 | Conversation | Selected conversation | Tools hidden | Session ID and scroll anchor |
 | Development | Same conversation | Terminal below at 30% | Running process and selection |
@@ -675,6 +678,7 @@ notification deadline. Publishing once and waiting for events also exposes a mis
 The [Orca probe](../../../tests/linux_desktop/orca/main_linux.fm) crosses two panel stacks with F6.
 Select `Café 東京`, delete it and undo. Move to Export, send the same completion twice and return with Shift+F6.
 Count one AT-SPI announcement and one speech message before the focus event. Orca can suppress duplicate speech.
+Return to Export with F6. Close Actions with Ctrl+W and require the selected editor again.
 Repeat with 150% text, high contrast and no motion in the same window. The [Windows client](../../../tests/a11y/uia_test.fm)
 selects graphemes [2,4) of `🙂Aé🙂B`. Require the exact selected text and UTF-8 bytes [5,12) in the editor.
 
@@ -930,6 +934,10 @@ the user edited. The generator must not overwrite it. Check the generated projec
 Default to a preview. `--check` reports outstanding changes. `--apply` creates a patch in an isolated checkout
 and tests it against the captured application revision. It does not publish an application. Reject a changed
 source revision before applying a result. The second run must produce zero edits.
+
+For [dependency pins](pins.md), run `./build/trame migrate pins ../tower v0.401.0`.
+This command checks the Nix lock twice and stages the three changes together with `--apply`.
+It does not run the application tests. Run them before committing the staged patch.
 
 For views, select the validation command from tracked entry points. A checkout name has no meaning in a clone.
 Wren separates its dependency builder from its test runner. Its native build and pin checks need the recorded
