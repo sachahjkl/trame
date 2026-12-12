@@ -656,6 +656,11 @@ lock. Report two owners even when both point to the same commit.
 | Modified copy of target A | Integrity failure | Preserve local changes. Never report a match from the revision alone. |
 | Inputs agree, no tests for this pair | `match` or `vendor match` | Tests remain unknown. |
 
+The toolkit directory is a source input. It can be a read-only Nix store path. Build the helper,
+libraries, stamps, Cargo targets and Zig workspace under the consuming project's build directory.
+The source root still selects the crate hashes and release version. A cached library in another
+project cannot satisfy the current link. Test with a source tree that has no build directory.
+
 **Reproduction that a content hash missed:** two copies of Trame `v0.392.0` had identical BLAKE3 content.
 One stored `build.sh` as `0644` instead of `0755`. Nix gave them different NAR hashes. Formula `7ad8f9c6`
 preserves the mode on a fresh add. Check `stat -c %a vendor/trame/build.sh` and compare `nix hash path`

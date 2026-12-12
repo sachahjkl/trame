@@ -452,6 +452,9 @@ returned, then `check` read freed lists and crashed).
   there is no part), the Lucide subset with `Lucide_Subset` (`lucide_subset`, [lucide.md](lucide.md)), and last, on
   Windows, the thumbnail provider (`build_thumbnailer(p, release)`). `build_native(p, release = true)`: what it builds
   is optimised too (`program_build` passes it for a release). To avoid rebuilding Rust in downstream CI and dev builds,
+  `trame build_native -output-root:dir` reads the toolkit sources and version from the toolkit checkout.
+  It writes libraries and stamps to `dir/build/native` and the Zig workspace to `dir/build/vt`.
+
   `trame build_native` resolves the library in order: (1) `TRAME_NATIVE_PREBUILT` (a Nix store path such as
   `trame.packages.x86_64-linux.native`) when its `STAMP` matches `native/`, (2) existing `build/native/` when its
   `STAMP` matches, (3) the prebuilt GitHub Release archive `trame-native-<os>-x64.<ext>` for the checkout's `ui.VERSION`
