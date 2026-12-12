@@ -59,6 +59,26 @@ a submenu's items come up into the menu, and the first match is selected: Enter 
 There is no mode where a typed letter selects the next item that starts with it: the filter's first match gives the
 same, and one way to type in every menu is one thing to learn.
 
+## Menu shortcuts
+
+Before `ui.menu`, use `if ui.menu_commands(id)` with the same menu ID.
+Inside the block, call `ui.command_pressed` for each available action, including actions in closed submenus.
+Use the same command for the shortcut label. Pass the same disabled condition to both calls.
+
+```formula
+if ui.menu_commands("row") {
+    if ui.command_pressed(rename, locked) { rename_row(row) }
+}
+if ui.menu("row") {
+    if ui.menu_item("Rename", ui.command_shortcut(rename), disabled = locked).clicked { rename_row(row) }
+}
+```
+
+Only the menu with keyboard input enters the block. The first matching command closes all levels.
+Personal bindings take priority over defaults. A sequence keeps the menu open until it matches.
+Closing the menu cancels its pending sequence. Unmatched keys remain available for navigation and filtering.
+Use modified keys or function keys for shortcuts. Typing goes to the filter.
+
 ## Its procedures
 
 | Procedure | What it does |

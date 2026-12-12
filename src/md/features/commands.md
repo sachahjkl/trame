@@ -59,6 +59,15 @@ the keyboard lists no typing key.
   `command_pressed`, rule 2 and the window commands' scope too. The person's keys and sequences are the toolkit's
   ([keymap.md](keymap.md)): `command_pressed` reads them.
 
+# Menu commands
+
+The open menu owns its shortcuts. The same command on the page can target a different object.
+Read commands before building rows: menu navigation takes the remaining presses, and closed submenus have no rows.
+Use the menu's event list in place, so other readers never see its presses.
+The keymap resolves overrides once for both the label and the action.
+A sequence belongs to the menu that started it. Closing that menu cancels the sequence.
+The first match closes the entire stack before the action runs, as a click does.
+
 # Window commands
 
 ## The problem
