@@ -37,6 +37,11 @@ renderer for its own widgets. The shared callback must also run outside a frame 
 Making the pass runner active hides invalid widget calls in those passes. Calling widgets directly in the
 shared callback makes Formula require an active frame even when the tool only reads a value.
 
+An application can draw a custom row through `debug.widget`. Dispatch the typed callback only in an
+unfiltered Build pass. Checking the current UI state is insufficient: a tool can list a panel while
+another window is being built. Plume's ring meters and event log need a parent only in the debug window.
+Keep the corresponding values in ordinary watch rows so the tools can still read them.
+
 Why: when nothing shows a panel it costs nothing, not even a branch per panel per frame; a pointer is used only while
 the procedure runs, never kept across frames; a tool reaches a panel that is closed. Sections are open in List and
 Apply, so every value has its path.

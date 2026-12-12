@@ -31,8 +31,10 @@ drone_debug :: proc(app: ^App) {
 debug.panel(&h.state, "Drone", drone_debug, app)        // once, after the window opens
 ```
 
-- The procedure calls `debug.*` and the program's own code. It calls nothing else of `ui`: the toolkit runs it in the
-  window's build, and for the tools before a build.
+- Use `debug.*` in the panel procedure. Tools also call it outside a frame.
+- For a custom row, call `debug.widget(data, build)`. The callback receives the borrowed data during the panel build.
+  It can call `ui.*` and must not block. Filtered panels and tool requests skip the callback.
+  Use `debug.watch` for values that tools need to read.
 - `data` stays valid until `debug.panel_remove(s, name)` or the State ends. A name registered again replaces the first.
   A panel's procedure cannot register or remove a panel: there the calls do nothing.
 - The procedure runs each frame while its tab shows, and never while the window is closed. Values from a worker thread
