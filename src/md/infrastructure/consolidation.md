@@ -845,6 +845,12 @@ Default to a preview. `--check` reports outstanding changes. `--apply` creates a
 and tests it against the captured application revision. It does not publish an application. Reject a changed
 source revision before applying a result. The second run must produce zero edits.
 
+For views, select the validation command from tracked entry points. A checkout name has no meaning in a clone.
+Wren separates its dependency builder from its test runner. Its native build and pin checks need the recorded
+submodules, while Formula must check the candidate toolkit through `WREN_TOOLKIT`. Keep both submodules and
+all build products inside the clone. Require a real engine image before testing: Wren's Linux runner accepts
+an empty image and then omits tests that execute JavaScript.
+
 ```text
 Before: toolbar click → queue Statistics
         key press     → queue Statistics

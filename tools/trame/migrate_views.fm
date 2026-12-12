@@ -54,24 +54,71 @@ view_migration_clean :: proc(app: string) -> bool {
 	return code == 0 && status == ""
 }
 
+// Wren's native crates and pin lint read the submodules even with WREN_TOOLKIT set.
 @(private = "file")
-view_migration_test :: proc(app, root: string) -> string {
-	tools, code := toolbox.capture({"git", "ls-files", "--", "tools/*tool/main.fm"}, {dir = app})
+view_migration_wren_modules :: proc(app, source: string) -> string {
+	for module in ([]string{"ext/trame", "ext/lexbor"}) {
+		local := join({source, module})
+		pin, code := toolbox.capture({"git", "rev-parse", "--verify", fmt.temp("HEAD:{}", module)}, {dir = app})
+		if code != 0 || !os.exists(join({local, ".git"})) { return fmt.temp("initialize Wren submodule {} before --apply", module) }
+		if !toolbox.run({"git", "clone", "--quiet", "--shared", "--no-checkout", "--", local, module}, {dir = app}) ||
+		   !toolbox.run({"git", "checkout", "--quiet", "--detach", strings.trim_space(pin)}, {dir = join({app, module})}) {
+			return fmt.temp("cannot check out Wren's pinned {} in the migration clone", module)
+		}
+	}
+	return ""
+}
+
+@(private = "file")
+view_migration_test :: proc(app, root, source: string) -> string {
+	tools, code := toolbox.capture({"git", "ls-files", "--", "tools/*tool/main.fm", "src/tools/wrentool/main.fm"}, {dir = app})
 	file := strings.trim_space(tools)
-	if code != 0 || file == "" || strings.contains(file, "\n") { return "expected one application tool under tools/*tool/main.fm" }
+	if code != 0 || file == "" || strings.contains(file, "\n") { return "expected one application tool under tools/*tool/main.fm or src/tools/wrentool/main.fm" }
+	wren := file == "src/tools/wrentool/main.fm"
+	if wren {
+		if !toolbox.run({"git", "ls-files", "--error-unmatch", "--", "src/tools/test_all/main.fm"}, {dir = app}) { return "expected Wren's src/tools/test_all/main.fm" }
+		if why := view_migration_wren_modules(app, source); why != "" { return why }
+	}
 	tool := path.parent(file)
 	exe := join({app, "build", fmt.temp("{}{}", path.base_name(tool), toolbox.EXE_SUFFIX)})
 	if os.make_directory_all(join({app, "build"})) != .None { return "cannot make the validation build directory" }
 	cols := toolbox.toolkit_collections(root)
 	lvp := os.get_env("TRAME_TEST_LAVAPIPE", context.temp_allocator)
 	driver := lvp == "" ? "" : fmt.temp("VK_DRIVER_FILES={}", lvp)
-	env := toolbox.env_with({"FORMULA_TEST_FILTER", "TRAME_TEST_NAMES", "VK_ICD_FILENAMES", "DISPLAY", "WAYLAND_DISPLAY"},
-		fmt.temp("TRAME={}", root), driver)
+	env := toolbox.env_with({"FORMULA_TEST_FILTER", "TRAME_TEST_NAMES", "VK_ICD_FILENAMES", "DISPLAY", "WAYLAND_DISPLAY",
+		"WREN_UI_TESTS", "WREN_PERF", "WREN_FUZZ", "WREN_FORMULA", "WREN_FORMULA_EXTRA"},
+		fmt.temp("TRAME={}", root), driver, wren ? fmt.temp("WREN_TOOLKIT={}", root) : "")
 	if len(env) == 0 { return "cannot prepare the application test environment" }
 	run := toolbox.Run_Options{dir = app, echo = true, env = env}
+	if wren { return test_wren_views(root, exe, run) }
 	if !toolbox.formula_check({pkg = "src", collections = cols}, run) { return "formula check failed in the migration clone" }
 	if !toolbox.formula_build_exe({pkg = tool, root = root, out = exe, collections = cols}, run) { return "cannot build the application tool" }
 	if !toolbox.run({exe, "test"}, run) { return "application tests failed in the migration clone" }
+	return ""
+}
+
+// test_all checks the browser package itself. A missing engine makes it skip three suites on Linux.
+test_wren_views :: proc(root, exe: string, run: toolbox.Run_Options) -> string {
+	kit := toolbox.toolkit_collections(root)
+	cols := [][2]string{{"wb", "src"}, kit[0], kit[1]}
+	if !toolbox.formula_build_exe({pkg = "src/tools/wrentool", root = root, out = exe, collections = cols}, run) { return "cannot build wrentool" }
+	if !toolbox.run({exe, "build", "deps"}, run) {
+		// The clone and Wren's compiler logs disappear on return.
+		logs := join({run.dir, "build/logs"})
+		entries, _ := os.read_directory(logs, context.temp_allocator)
+		for entry in entries {
+			if !strings.has_prefix(entry.name, "deps_") || !strings.has_suffix(entry.name, ".log") { continue }
+			text := read_text(join({logs, entry.name})) or { continue }
+			if len(text) > 2048 { text = text[len(text)-2048:] }
+			_ = os.write_standard_error(fmt.temp("{}:\n{}\n", entry.name, text))
+		}
+		return "wrentool build deps failed in the migration clone"
+	}
+	image, err := os.stat(join({run.dir, "build/js/wren_js.wasm"}), context.temp_allocator)
+	if err != .None || image.size == 0 { return "missing Wren JavaScript engine in the migration clone" }
+	tests := join({run.dir, "build", fmt.temp("test_all{}", toolbox.EXE_SUFFIX)})
+	if !toolbox.formula_build_exe({pkg = "src/tools/test_all", root = root, out = tests, collections = cols}, run) { return "cannot build Wren test_all" }
+	if !toolbox.run({tests, "-Quick", "-NoCache"}, run) { return "Wren tests failed in the migration clone" }
 	return ""
 }
 
@@ -99,7 +146,7 @@ run_migrate_views :: proc(args: []string) -> string {
 	_ = os.write_standard_output(diff)
 	if diff != "" && apply {
 		before := view_migration_diff(root) or { return "cannot read Trame changes" }
-		if problem := view_migration_test(work, root); problem != "" { return problem }
+		if problem := view_migration_test(work, root, app); problem != "" { return problem }
 		after := view_migration_diff(root) or { return "cannot recheck Trame changes" }
 		if after != before { return "Trame sources changed during validation" }
 	}

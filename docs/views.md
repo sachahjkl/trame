@@ -185,9 +185,21 @@ committed `HEAD`. It ignores local edits. `--check` also returns a failure if a 
 
 Before `--apply`, start a development shell with the application's build dependencies.
 Use a clean application clone. Staged, unstaged and untracked changes block application.
-Trame checks the migrated `src` package in a temporary clone. It builds the single application tool
+For a standard application, Trame checks the migrated `src` package in a temporary clone. It builds the single application tool
 under `tools/*tool/main.fm` and runs its `test` command with `TRAME` set to the current toolkit.
-If the project needs a different command, use the CI function below with its own checks.
+
+**Wren.** Initialize `ext/trame` and `ext/lexbor` at Wren's recorded revisions before `--apply`.
+Use Wren's development shell with Formula, Cargo, CMake, a C compiler, LLD and Wren's JavaScript engine toolchain.
+Use the Rust version in Wren's flake. Wasmtime 49 requires Rust 1.96 or later.
+Allow access to dependency downloads on a cold build. Trame clones both local submodules at their
+recorded revisions for native dependencies and pin checks. It builds `src/tools/wrentool` and
+`src/tools/test_all` with `wb=src` and the candidate Trame collections. It sets `WREN_TOOLKIT` to that candidate.
+The clone runs `wrentool build deps`, then `test_all -Quick -NoCache` for package checks and tests.
+If the dependency build fails or `build/js/wren_js.wasm` is missing or empty, validation stops before testing.
+
+From Trame's root on Linux, run `nix develop ../wren -c ./build/trame migrate views ../wren --apply`.
+
+For other layouts, use the CI function below with the application's own checks.
 
 Trame rejects changes to the tested patch, either revision or the target checkout.
 It requires a second migration with zero edits. Git applies only the validated patch to the working tree.
