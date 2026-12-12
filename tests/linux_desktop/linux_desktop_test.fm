@@ -19,7 +19,10 @@ fmt :: #import "std:format"
 #import "std:testing"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
+#import "trame:base"
 #import "trame:dbus"
+#import "trame:process"
+#import "trame:testkit"
 host :: #import "trame:host"
 #import "trame:platform"
 png :: #import "trame:png"
@@ -1820,28 +1823,50 @@ a_connection_without_the_shell_stays_failed_on_wayland :: proc(t: ^testing.T) {
 ////////////////////////////////
 // a session bus of its own, and the services on it (a panel, a notification daemon, a portal, the accessibility bus)
 
-@(private = "file") BUS_ADDRESS :: "unix:path=/tmp/trame_bus.sock"
-
-@(private = "file")
-bus_start :: proc() {
-	sh("rm -f /tmp/trame_bus.sock; printf '<busconfig><type>session</type><listen>", BUS_ADDRESS, "</listen><auth>EXTERNAL</auth>",
-		"<policy context=\"default\"><allow send_destination=\"*\" eavesdrop=\"true\"/><allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>' > /tmp/trame_bus.conf; ",
-		"dbus-daemon --config-file=/tmp/trame_bus.conf --nofork >/dev/null 2>&1 & echo $! > /tmp/trame_bus.pid; for i in $(seq 50); do [ -S /tmp/trame_bus.sock ] && break; sleep 0.1; done")
-}
+@(private = "file") BUS_ENV :: "DBUS_SESSION_BUS_ADDRESS"
+@(private = "file") BUS_LIMIT :: 5 * time.Second
 
 @(private = "file")
 with_bus :: proc(t: ^testing.T, body: proc(t: ^testing.T)) {
-	bus_start()
-	_ = os.set_env(string("DBUS_SESSION_BUS_ADDRESS"), string(BUS_ADDRESS))
+	// Claim the folder before writing anything. A failed claim gives us nothing to remove.
+	dir := fmt.temp("/tmp/trame-bus-{}-{}", os.pid(), i64(time.monotonic_now()))
+	if !testing.expect(t, os.make_directory(dir, {.Read_User, .Write_User, .Execute_User}) == .None, "private bus directory") { return }
+	defer os.remove_all(dir)
+	address := fmt.temp("unix:path={}/bus", dir)
+	config := fmt.temp("{}/bus.conf", dir)
+	// No service directories: a request cannot start a real desktop service.
+	xml := fmt.temp(`<busconfig><type>session</type><listen>{}</listen><auth>EXTERNAL</auth>
+		<policy context="default"><allow send_destination="*" eavesdrop="true"/>
+		<allow eavesdrop="true"/><allow own="*"/></policy></busconfig>`, address)
+	if !testing.expect(t, os.write_entire_file(config, transmute([]u8)xml) == .None, "private bus configuration") { return }
+	child, err := process.start({command = {"dbus-daemon", "--nofork", fmt.temp("--config-file={}", config)}})
+	if !testing.expect(t, err == .None, "start dbus-daemon") { return }
+	defer {
+		_ = os.process_kill(&child)
+		_, wait_err := os.process_wait(&child, BUS_LIMIT)
+		testing.expect(t, wait_err == .None, "reap dbus-daemon")
+	}
+
+	// A socket alone does not prove that the bus can complete Hello.
+	ready := testkit.await(&address, proc(addr: ^string) -> bool {
+		c := dbus.connect_bus_address(addr^)
+		if c == nil { return false }
+		dbus.conn_close(c)
+		return true
+	}, BUS_LIMIT)
+	if !testing.expect(t, ready, "private bus answered Hello") { return }
+	old := os.get_env(BUS_ENV, context.temp_allocator)
+	if !testing.expect(t, os.set_env(BUS_ENV, address) == .None, "select private bus") { return }
+	// An unset address lets the next test reach the user's runtime directory.
+	defer testing.expect(t, os.set_env(BUS_ENV, old != "" ? old : base.ISOLATION_NO_BUS) == .None, "restore isolated bus")
 	on_own_thread(t, body)
-	_ = os.unset_env(string("DBUS_SESSION_BUS_ADDRESS"))
-	sh("kill $(cat /tmp/trame_bus.pid)")
 }
 
 // Services played by another connection, on a thread of its own.
 @(private = "file")
 Peer :: struct {
 	conn:       ^dbus.Conn,
+	startup:    int,         // (atomic) 0 pending, 1 ready, -1 failed
 	owns:       []string,
 	stop:       bool,        // (atomic)
 	thread:     ^thread.Thread,
@@ -1855,31 +1880,35 @@ Peer :: struct {
 }
 
 @(private = "file")
-peer_start :: proc(p: ^Peer, owns: []string) {
+peer_start :: proc(t: ^testing.T, p: ^Peer, owns: []string) -> bool {
 	p.owns = owns
-	ready: sync.Sema
-	Start :: struct { p: ^Peer, ready: ^sync.Sema }
-	s := Start{p, &ready}
-	p.thread = thread.create_and_start_with_data(rawptr(&s), proc(d: rawptr) {
-		s := (^Start)(d)
-		p := s.p
+	p.thread = thread.create_and_start_with_data(rawptr(p), proc(d: rawptr) {
+		p := (^Peer)(d)
 		_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 		p.conn = dbus.connect_bus(.Session)
-		for n in p.owns { dbus.request_name(p.conn, n) }
+		if p.conn == nil { intrinsics.atomic_store(&p.startup, -1); return }
+		defer dbus.conn_close(p.conn)
 		dbus.export_object(p.conn, "/StatusNotifierWatcher", peer_handler, p)
 		dbus.export_object(p.conn, "/org/freedesktop/Notifications", peer_handler, p)
 		dbus.export_object(p.conn, "/org/freedesktop/ScreenSaver", peer_handler, p)
 		dbus.export_object(p.conn, "/org/a11y/bus", peer_handler, p)
 		dbus.export_object(p.conn, "/org/freedesktop/portal/desktop", peer_handler, p)
 		dbus.subscribe(p.conn, "", "", "com.canonical.dbusmenu", "LayoutUpdated", proc(user: rawptr, msg: ^dbus.Message) { intrinsics.atomic_add(&(^Peer)(user).layouts, 1) }, p)
-		sync.sema_post(s.ready)
+		// Publish the names only after the handlers can answer a client.
+		for n in p.owns {
+			if !dbus.request_name(p.conn, n) { intrinsics.atomic_store(&p.startup, -1); return }
+		}
+		intrinsics.atomic_store(&p.startup, 1)
 		for !intrinsics.atomic_load(&p.stop) {
 			dbus.dispatch(p.conn)
 			thread.yield()
 		}
-		dbus.conn_close(p.conn)
 	}, context)
-	sync.sema_wait(&ready)
+	if !testing.expect(t, p.thread != nil, "start the private bus peer") { return false }
+	done := testkit.await(p, proc(p: ^Peer) -> bool { return intrinsics.atomic_load(&p.startup) != 0 }, BUS_LIMIT)
+	if testing.expectf(t, done && intrinsics.atomic_load(&p.startup) == 1, "private bus granted {}", owns) { return true }
+	peer_stop(p)
+	return false
 }
 
 @(private = "file")
@@ -1933,7 +1962,7 @@ peer_handler :: proc(user: rawptr, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
 		return true
 	case "GetAddress":
 		w := dbus.body_writer()
-		dbus.w_string(&w, BUS_ADDRESS)
+		dbus.w_string(&w, os.get_env(BUS_ENV, context.temp_allocator))
 		dbus.reply_return(c, msg, "s", collections.to_slice(&w.buf))
 		return true
 	case "Get":
@@ -2026,7 +2055,7 @@ a_bus_message_ends_a_wait :: proc(t: ^testing.T) {
 	if desktop() == "" { return }
 	with_bus(t, proc(t: ^testing.T) {
 		p: Peer
-		peer_start(&p, {"org.kde.StatusNotifierWatcher"})
+		if !peer_start(t, &p, {"org.kde.StatusNotifierWatcher"}) { return }
 		defer peer_stop(&p)
 		w := open("bus wait")
 		testing.expect(t, w != nil)
@@ -2056,7 +2085,7 @@ two_trays_answer_each_for_itself :: proc(t: ^testing.T) {
 	if desktop() == "" { return }
 	with_bus(t, proc(t: ^testing.T) {
 		p: Peer
-		peer_start(&p, {"org.kde.StatusNotifierWatcher"})
+		if !peer_start(t, &p, {"org.kde.StatusNotifierWatcher"}) { return }
 		defer peer_stop(&p)
 		w := open("two trays")
 		testing.expect(t, w != nil)
@@ -2083,7 +2112,7 @@ a_watcher_that_comes_back_gets_the_icon_again :: proc(t: ^testing.T) {
 	if desktop() == "" { return }
 	with_bus(t, proc(t: ^testing.T) {
 		p: Peer
-		peer_start(&p, {"org.kde.StatusNotifierWatcher"})
+		if !peer_start(t, &p, {"org.kde.StatusNotifierWatcher"}) { return }
 		w := open("watcher")
 		testing.expect(t, w != nil)
 		if w == nil { peer_stop(&p); return }
@@ -2093,7 +2122,7 @@ a_watcher_that_comes_back_gets_the_icon_again :: proc(t: ^testing.T) {
 		peer_stop(&p)
 		pump_for(w, 200)
 		q: Peer
-		peer_start(&q, {"org.kde.StatusNotifierWatcher"})
+		if !peer_start(t, &q, {"org.kde.StatusNotifierWatcher"}) { return }
 		defer peer_stop(&q)
 		testing.expect(t, tray_kinds(w, tr, .Recreated), "the icon is back")
 		testing.expect_value(t, peer_registered(&q), 1)
@@ -2106,7 +2135,7 @@ a_notification_is_clicked_and_ends :: proc(t: ^testing.T) {
 	if desktop() == "" { return }
 	with_bus(t, proc(t: ^testing.T) {
 		p: Peer
-		peer_start(&p, {"org.kde.StatusNotifierWatcher", "org.freedesktop.Notifications"})
+		if !peer_start(t, &p, {"org.kde.StatusNotifierWatcher", "org.freedesktop.Notifications"}) { return }
 		defer peer_stop(&p)
 		w := open("notify")
 		testing.expect(t, w != nil)
@@ -2133,7 +2162,7 @@ a_tray_menu_that_changes_is_told :: proc(t: ^testing.T) {
 	if desktop() == "" { return }
 	with_bus(t, proc(t: ^testing.T) {
 		p: Peer
-		peer_start(&p, {"org.kde.StatusNotifierWatcher"})
+		if !peer_start(t, &p, {"org.kde.StatusNotifierWatcher"}) { return }
 		defer peer_stop(&p)
 		w := open("menu")
 		testing.expect(t, w != nil)
@@ -2156,7 +2185,7 @@ a_tray_icon_is_in_get_all :: proc(t: ^testing.T) {
 	if desktop() == "" { return }
 	with_bus(t, proc(t: ^testing.T) {
 		p: Peer
-		peer_start(&p, {"org.kde.StatusNotifierWatcher"})
+		if !peer_start(t, &p, {"org.kde.StatusNotifierWatcher"}) { return }
 		defer peer_stop(&p)
 		w := open("icon")
 		testing.expect(t, w != nil)
@@ -2215,7 +2244,7 @@ a_window_takes_its_inhibitions_with_it :: proc(t: ^testing.T) {
 	if desktop() == "" { return }
 	with_bus(t, proc(t: ^testing.T) {
 		p: Peer
-		peer_start(&p, {"org.freedesktop.ScreenSaver"})
+		if !peer_start(t, &p, {"org.freedesktop.ScreenSaver"}) { return }
 		defer peer_stop(&p)
 		w := open("inhibit")
 		testing.expect(t, w != nil)
@@ -2252,7 +2281,7 @@ a_portal_dialog_hears_the_answer_and_the_filter :: proc(t: ^testing.T) {
 	with_bus(t, proc(t: ^testing.T) {
 		p: Peer
 		p.portal_filter = "Texts"
-		peer_start(&p, {"org.freedesktop.portal.Desktop"})
+		if !peer_start(t, &p, {"org.freedesktop.portal.Desktop"}) { return }
 		defer peer_stop(&p)
 		filters := []platform.File_Filter{{name = "Images", patterns = {"*.png"}}, {name = "Texts", patterns = {"*.txt"}}}
 		r := platform.open_file_dialog({title = "pick", filters = filters}, context.temp_allocator)
@@ -2267,7 +2296,7 @@ a_reader_of_the_bus_gets_the_whole_tree :: proc(t: ^testing.T) {
 	if desktop() == "" { return }
 	with_bus(t, proc(t: ^testing.T) {
 		p: Peer
-		peer_start(&p, {"org.a11y.Bus"})
+		if !peer_start(t, &p, {"org.a11y.Bus"}) { return }
 		defer peer_stop(&p)
 		w := open("reader")
 		testing.expect(t, w != nil)
@@ -2301,7 +2330,7 @@ a_reader_of_the_bus_gets_the_whole_tree :: proc(t: ^testing.T) {
 		th := thread.create_and_start_with_data(rawptr(&ask), proc(d: rawptr) {
 			a := (^Ask)(d)
 			_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-			c := dbus.connect_bus_address(BUS_ADDRESS)
+			c := dbus.connect_bus(.Session)
 			defer dbus.conn_close(c)
 			defer intrinsics.atomic_store(&a.done, true)
 			root :: "/org/a11y/atspi/accessible/root"
