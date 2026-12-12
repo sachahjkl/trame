@@ -8,6 +8,9 @@ The design rationale and refused alternatives are recorded in [src/md/features/d
 
 Download the prebuilt `trame-designer-linux-x64` or `trame-designer-windows-x64.exe` binary from GitHub Releases, or build it from source with `./build/trame build designer` (`examples/designer/main.fm`).
 
+The executable sets the program identity and calls `app.run()` in `examples/designer/app/`.
+The film tool imports the same module and drives `open`, `frame` and `close` on its own clock.
+
 The standalone designer provides:
 
 - **Multi-screen projects (`Project`, `Screen`):** manage multiple screens in the left sidebar (`Screens`), create a **Blank Screen** or a starter layout (`Dashboard`, `App Shell`, `Settings`, `Dialog`, `Form`, `Sign In`), rename screens inline, duplicate or delete screens, and save or open complete `.trame.json` projects (`project_to_json`, `project_from_json`) off the interface thread via `ui.file_dialog` and `ui.task`.
