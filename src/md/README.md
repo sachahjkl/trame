@@ -51,6 +51,7 @@ and its memory, the views, the texts in the user's language.
 - [features/widget-keys.md](features/widget-keys.md): how path segments keep widget state separate when a list changes order
 
 - [infrastructure/consolidation.md](infrastructure/consolidation.md): ownership, dependencies and acceptance cases for the toolkit, Formula and the applications
+- [infrastructure/starter.md](infrastructure/starter.md): atomic project creation and offline inputs
 
 - [features/word-search.md](features/word-search.md): reuse a query across rows without allocating for each comparison.
 

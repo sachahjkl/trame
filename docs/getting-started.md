@@ -13,7 +13,42 @@ This guide walks through adding Trame to a Formula project, opening a window wit
 
 The default Windows build (Direct3D 12, DirectWrite, no AccessKit) uses only Formula's standard library, vendored bindings, and OS libraries. Fallback fonts (Roboto, Paper Mono, and widget icons) are embedded directly in the executable unless disabled.
 
-## 2. Create a project with Trame as a submodule
+## 2. Create a project
+
+### Generate a local application on Linux
+
+Run these commands from a Trame Git checkout. First populate the Nix cache for the development shell and native libraries:
+
+```sh
+nix build --no-link .#native
+nix develop
+mkdir -p build
+formula build --collection trame=src --collection vendor=vendor tools/trame -o build/trame
+./build/trame new notes -out:..
+```
+
+The command creates `../notes`. Open its README for the build and test commands.
+For an offline run, use `nix develop --offline` in Trame and `nix develop --offline path:.` in the generated project.
+
+- Give the project a name of 1–48 lowercase ASCII letters, digits or underscores. Start with a letter.
+  Trame reserves `trame` and device names such as `con` and `com1`.
+- `-out:parent` selects an existing directory. The default is the current directory. Quote the whole flag if the path contains spaces.
+- `-toolkit:checkout` selects a local Trame Git checkout. The default is the current toolkit.
+  Generation exports its committed HEAD. Commit toolkit changes before testing them as a candidate.
+- `-template:dir` selects a local copy of `templates/app`. Keep the same relative paths and `.in` suffixes.
+  The generator substitutes `@name@` and the full Trame commit `@revision@`.
+
+The generator checks the compiler, cached native input and template before staging beside the target.
+Formula records the exported tree in `lexicon.lex` and `pins.lex`. Nix reads `vendor/trame` at that revision
+and uses the compiler from its lock. Keep the complete vendor tree, including executable modes, in version control.
+A final rename publishes the project. If the name already exists, generation fails without replacing it.
+
+Select **File → New document** or use **Commands**. Type a title. Switch to French and reopen the application.
+The language persists. The title belongs to the current session.
+The update command compares the local release feed with the application version.
+The generated tool checks the site, pins, changelog, roadmap and headless interactions before packing a release.
+
+### Add Trame as a submodule
 
 ```sh
 mkdir myapp && cd myapp

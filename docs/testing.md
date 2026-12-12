@@ -34,6 +34,22 @@ If a toolbar check fails, open `build/session/toolbar_matrix/case.txt`.
 It gives the replay command, diagnostic ID, focus path, inputs and label.
 Compare `failure_tree.txt` (box coordinates) with `failure.png` (the failed frame).
 
+## Test project creation offline (Linux)
+
+Seed the [project inputs](getting-started.md#generate-a-local-application-on-linux) first.
+From Trame's development shell, run:
+
+```sh
+mkdir -p build
+formula build --test tools/trame --collection trame=src --collection vendor=vendor -o build/starter-tests
+unshare --user --map-root-user --net ./build/starter-tests
+```
+
+The test creates a project in a path with spaces. It builds the debug program and runs the release checks.
+The generated session drives the menu, palette, title field and language switch without a display or renderer.
+It checks the update command against a local version and reopens the saved settings.
+The test also checks missing templates, invalid names, a manual edit and a concurrent directory creation.
+
 ## A test never reaches the person (Linux)
 
 Every test process isolates its own environment before its main, whatever started it (`base.isolated_env`): `DISPLAY`

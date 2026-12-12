@@ -1,0 +1,113 @@
+#+build linux
+#module trame
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:sys/linux"
+#import "std:vendor"
+fsx :: #import "../../src/fsx"
+toolbox :: #import "../../src/toolbox"
+
+// The destination can appear while Nix resolves the lock, even as an empty directory.
+starter_publish :: proc(stage, dest: string) -> bool {
+	from := strings.clone_to_cstring(stage, context.temp_allocator) or { return false }
+	to := strings.clone_to_cstring(dest, context.temp_allocator) or { return false }
+	return linux.renameat2(linux.AT_FDCWD, from, linux.AT_FDCWD, to, {.NOREPLACE}) == .NONE
+}
+
+starter_name :: proc(name: string) -> bool {
+	if len(name) == 0 || len(name) > 48 || name[0] < 'a' || name[0] > 'z' { return false }
+	for c in name {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_') { return false }
+	}
+	switch name {
+	case "con", "aux", "nul", "prn", "trame": return false
+	}
+	return len(name) != 4 || !(name[:3] == "com" || name[:3] == "lpt") || name[3] < '1' || name[3] > '9'
+}
+
+starter_vendor :: proc(root, stage, rev: string) -> string {
+	a := context.temp_allocator
+	tree := join({stage, "vendor/trame"})
+	archive := join({stage, "source.tar"})
+	if os.make_directory_all(tree) != .None ||
+	   !toolbox.run({"git", "archive", "--format=tar", "-o", archive, rev}, {dir = root}) ||
+	   !toolbox.run({"tar", "-xf", archive, "-C", tree}) || os.remove(archive) != .None {
+		return fmt.temp("cannot export Trame {}", rev)
+	}
+	digest, why, ok := vendor.pins_compute_tree_hash(tree, a)
+	if !ok { return why }
+	manifest := vendor.Lexicon_File{input_count = 1, inputs = {
+		{name = "trame", source_kind = .Github, location = "sachahjkl/trame", ref_kind = .Commit, ref_value = rev},
+	}}
+	pins := vendor.Pin_Table{loaded = true, pin_count = 1, pins = {
+		{name = "trame", address = "https://github.com/sachahjkl/trame", commit = rev, tree = digest, tree_hex = vendor.pins_format_hash(digest, a)},
+	}}
+	lex, valid := vendor.lexicon_format_canonical(&manifest, a)
+	lock, pinned := vendor.pins_format_canonical(&pins, a)
+	if !valid || !pinned { return "cannot format the Trame pin" }
+	os.write_entire_file(join({stage, "lexicon.lex"}), ([]byte)(lex)) or { return "cannot write lexicon.lex" }
+	os.write_entire_file(join({stage, "pins.lex"}), ([]byte)(lock)) or { return "cannot write pins.lex" }
+	report := vendor.vendor_check(stage, a)
+	if !report.ok || report.checked_count != 1 { return fmt.temp("Trame {}: {}", rev, report.issues) }
+	return ""
+}
+
+run_new :: proc(args: []string) -> string {
+	name := toolbox.plain_args(args)[0]
+	if !starter_name(name) { return "use a lowercase project name starting with a letter (a-z, 0-9, _, at most 48 characters)" }
+	a := context.temp_allocator
+	parent := os.absolute_path(toolbox.flag_value(args, "out", "."), a) or { return "missing output parent" }
+	dest := join({parent, name})
+	if os.exists(dest) { return fmt.temp("{} already exists", dest) }
+	root := toolbox.flag_value(args, "toolkit", toolkit_root())
+	template := toolbox.flag_value(args, "template", join({toolkit_root(), "templates/app"}))
+	if !os.exists(join({root, ".git"})) { return fmt.temp("missing Trame checkout in {}", root) }
+	head, status := toolbox.capture({"git", "rev-parse", "--verify", "HEAD^{commit}"}, {dir = root})
+	rev := strings.trim_space(head)
+	if status != 0 || !vendor.pin_commit_valid(rev) { return fmt.temp("missing Trame commit in {}", root) }
+	lock, code := toolbox.capture({"git", "show", fmt.temp("{}:flake.lock", rev)}, {dir = root})
+	compiler, pinned := toolbox.flake_pin(lock, "formula")
+	if code != 0 || !pinned || !vendor.pin_commit_valid(compiler) { return fmt.temp("missing Formula pin in Trame {}:flake.lock", rev) }
+	// Resolve the committed flake, not a dirty checkout or a native library in another build.
+	_, cached := toolbox.capture({"nix", "path-info", "--offline", "--no-write-lock-file", fmt.temp("git+file:.?rev={}#native", rev)}, {dir = root})
+	if cached != 0 { return fmt.temp("missing native input for Trame {}: seed .#native in {}", rev, root) }
+	version, rc := toolbox.capture({toolbox.formula_bin(), "--version"})
+	if rc != 0 || !strings.contains(version, compiler[:7]) { return fmt.temp("need Formula {} for Trame {}", compiler, rev) }
+
+	files := [?]string{
+		"src/main.fm", "src/fr.txt", "src/md/README.md", "tests/app_test.fm", "tools/@name@tool/main.fm",
+		"flake.nix", ".github/workflows/check.yml", ".github/workflows/release.yml", ".github/workflows/site.yml",
+		"README.md", "AGENTS.md", "ROADMAP.md", "CHANGELOG.md", "changelog.d/README.md", "site/index.html", ".gitignore",
+	}
+	render :: proc(text, value: string) -> string { return strings.replace_all(text, "@name@", value, context.temp_allocator) or_else "" }
+	texts: [len(files)]string
+	for file, i in files {
+		input := join({template, fmt.temp("{}.in", file)})
+		text := read_text(input) or { return fmt.temp("missing template {}", input) }
+		texts[i] = strings.replace_all(render(text, name), "@revision@", rev, a) or_else ""
+		if texts[i] == "" { return fmt.temp("empty template {}", input) }
+	}
+
+	stage := os.make_directory_temp(parent, ".trame-new-*", a) or { return fmt.temp("cannot stage in {}", parent) }
+	published := false
+	defer if !published { _ = fsx.remove_tree(stage) }
+	if why := starter_vendor(root, stage, rev); why != "" { return why }
+	for file, i in files {
+		output := join({stage, render(file, name)})
+		if os.make_directory_all(path.parent(output)) != .None { return fmt.temp("cannot create folder for {}", output) }
+		os.write_entire_file(output, ([]byte)(texts[i])) or { return fmt.temp("cannot write {}", output) }
+	}
+	if !toolbox.run({"nix", "flake", "lock", "--offline", "path:."}, {dir = stage}) { return "cannot lock the local Trame flake" }
+	generated, loaded := read_text(join({stage, "flake.lock"}))
+	actual, found := toolbox.flake_pin(generated, "formula")
+	if !loaded || !found || actual != compiler { return fmt.temp("expected Formula {} in flake.lock", compiler) }
+	locked, present := toolbox.flake_pin(generated, "trame")
+	if !present || locked != rev { return fmt.temp("expected Trame {} in flake.lock", rev) }
+	if !starter_publish(stage, dest) { return fmt.temp("cannot publish {}", dest) }
+	published = true
+	_ = os.write_standard_output(fmt.temp("Created {} with Trame {} and Formula {}\n", dest, rev, compiler))
+	return ""
+}
