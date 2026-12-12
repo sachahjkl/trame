@@ -42,6 +42,10 @@ Orca tests a different boundary: which words reach its speech layer after a key 
 text fixture because the debug log includes full text. Require fresh speech for each step on a private desktop.
 This cannot establish how the speech sounds or how well a person can use the editor.
 
+Two views can report the same export result. Share one task between both reports. Orca suppresses rapid
+duplicates, so one speech line alone can hide a second AT-SPI announcement. Count both at the next completed
+focus event. Orca queues it at the same priority as the announcement. A quiet interval gives no such guarantee.
+
 The owner of an operation shares one announcement state across its views. Progress advances by tenths.
 A terminal result closes the operation even between progress steps. Report failures through the window so a missing
 notification service cannot lose them. Start a fresh state for a retry.

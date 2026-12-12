@@ -122,6 +122,11 @@ The test uses the private AT-SPI desktop, isolated settings and a separate edito
 It reads English `SPEECH OUTPUT` lines from Orca's debug log. A private terminal flushes each line.
 Tab gives the editor focus. Shift+Home selects the line. Expect `Café 東京` and `selected`.
 After Delete, Ctrl+Z restores the selection. Expect `undo` and `Selection restored.`.
+
+Tab moves focus to Export. Orca says `Export` and `button.`. Enter reports success twice for one task.
+Shift+Tab returns focus to the editor. Orca says `entry selected.`.
+After that focus event, the test requires exactly one AT-SPI announcement and one speech line for `Export complete`.
+Orca can suppress repeated announcements before speech.
 Each log check has a six-second limit. The test disables physical audio output.
 It does not check pronunciation or replace a test with a screen reader user.
 
