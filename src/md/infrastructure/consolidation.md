@@ -1,0 +1,84 @@
+# Trame across the suite
+
+The numbers refer to the original review, not delivery order. Existing components come first.
+Each change starts with a failing case in a real program. Move shared behaviour to Trame and keep application policy local.
+Use the existing feature notes for detailed decisions. The [roadmap](../../../ROADMAP.md) tracks outstanding work.
+
+## Suite dependencies
+
+- **21. One source for each input.** Formula owns resolution, updates, copies and hashes. Use `std:vendor` for the
+  same local inventory as `formula vendor list`. Never parse its displayed table or implement a second resolver.
+  Trame joins that inventory with each application's Nix pins and checkout. Compare full revisions, not displayed prefixes.
+  A missing checkout, a modified copy and an unreadable lock must be distinct from a match. A match says nothing about tests.
+  Before replacing a submodule, build a pilot from a clean clone and a Nix source archive. Check native libraries,
+  shaders and tools as well as modules. Keep one owner of the source after the switch. Compare the candidate with the
+  exact revision tested. Show test results only for that pair. Use the existing release and deployment tools.
+- **22. Downstream checks before tags.** Test a Formula candidate against Trame, then Trame against application revisions
+  in isolated directories. Start with Tower's tabs and Classeur's sidebar. Expand to every consumer. Run expensive jobs
+  with bounded concurrency. A broken API must name the consumer and block publication. Never alter a developer checkout.
+
+## Commands and state
+
+- **1. One action.** The application owns the enum and indexes its table with it. Its stable text ID persists across
+  versions. Trame owns presentation and routing, never a global list of application verbs. One state supplies visible,
+  enabled, disabled reason and checked. Recheck availability at dispatch. Preserve deferred execution for commands
+  that free data. Test Tower's Statistics through a toolbar, overflow menu, shortcut and palette, including a stale choice.
+- **3. Logical state before geometry.** Use the [views](../features/views.md) toggle regression as the first case.
+  Test focus, selection, menu availability and tab activation before and after the body builds. A missing layout is
+  not a closed view. Keep previous-frame geometry explicit in APIs that need it.
+- **2. Typed widget keys.** Separate labels from stable IDs and scope repeated IDs by record, not row index.
+  Rename and reorder translated rows while editing. Keep focus and selection. A duplicate reports both source locations.
+- **4. Options by role.** Move presentation-specific settings into groups when a real caller benefits. Start with
+  views. Check default placement, rail folding, tab strips and floating sizes across all consumers before removing old fields.
+- **5. Formula contracts.** Use compile-fail cases for negated deferred scopes, copies of owned surfaces, escaping
+  temporary storage and blocking calls from UI code. Keep runtime checks for dynamic dispatch. Remove a lint only
+  when the compiler catches its cases.
+
+## Interaction
+
+- **6. Panel discovery.** Expose all panels under View and in the palette. Recover a detached view after monitor removal.
+  Reset a damaged layout, lock movement and explain detachment on first use without taking permanent space.
+- **7. Workspaces.** Store named layouts using stable view and instance IDs. Restore tabs, splits, proportions and
+  windows after restart. Switch layouts without reopening documents or losing selection.
+- **8. Keyboard.** Exercise focus groups, tabs, splitters, trees, menus and drag alternatives without a mouse.
+  Escape returns focus to the invoking control, even after its list changes.
+- **11. Small interactions.** Cover edge scrolling, temporary folder expansion, paste feedback, shortcuts, disabled
+  reasons, undo from notifications and list position after deletion. Test each with keyboard and pointer.
+- **20. Accessibility.** Extend the Linux bridge to text ranges and asynchronous announcements. Test high contrast,
+  reduced motion and font scaling. Check the same tasks with Orca and NVDA, beyond tree snapshots.
+
+## Development tools
+
+- **12. Layout inspector.** Extend DevTools with the source, key path, requested and final bounds, limiting ancestor,
+  colours, input owner, focus, animation, accessibility and build and draw costs. Explain a clipped translated label.
+- **13. Replay.** Record input, focus, window changes, actions and task completions. Exclude secrets and private text
+  by default. Replay a panel regression in a headless session without real time or network access.
+- **14. Visual diagnostics.** Locate duplicate keys, clipping, overflow, occlusion, bad contrast, missing names,
+  unreachable controls, small targets and unintended gaps. Distinguish deliberate clipping from a broken layout.
+- **15. Test matrix.** Reuse the same fixtures across themes, densities, window sizes, DPI, languages, long labels,
+  large fonts and reduced motion. Assert geometry and behaviour. Save pictures on failure.
+- **16. Component catalogue.** Use live examples for the showcase, Designer and documentation. Show states, options,
+  copyable Formula, keyboard use and accessibility. Compile each published example.
+
+## Runtime
+
+- **17. Frame costs.** Separate application work, layout, text, drawing, allocations, GPU waits and blocking calls.
+  Report the source of a deliberately blocked test frame. Keep timing tests opt-in.
+- **18. Large data.** Finish [worker uploads](../features/staged-upload.md), tree virtualisation, text reuse and
+  incremental accessibility. Count visits during pointer movement over a million rows. Bound work by visible rows.
+- **19. Task ownership.** Bind jobs to view lifetimes, supersede searches, share equal requests and prioritise visible
+  data. Deliver two replies out of order after closing one consumer. Only the live consumer gets the latest reply.
+- **9. Loading, empty and error states.** Share delayed progress, no results, offline, access denied, details and retry.
+  Complete a fast request before the indicator appears. A retry clears the previous failure.
+- **10. Operations.** Reuse task ownership for copies, downloads, exports, indexing, encoding, installation and updates.
+  Show progress and recent results across views. Offer cancellation and retry only when the operation supports them.
+
+## Components and adoption
+
+- **Shared components.** Inventory existing APIs first. Start with a log view, a diff view and a property grid.
+  Then cover images, timelines, charts, breadcrumbs, token fields, split buttons, guided forms, inspectors and contextual
+  command bars. Prove each extraction in two uses before adding another abstraction.
+- **23. Project creation.** Generate a runnable application with theme, settings, commands, translations, updates,
+  a Formula tool, headless tests, Nix, CI, release files and site. Build and test a fresh generated project offline.
+- **24. Remove obsolete paths.** Find duplicate implementations, stale names, unused options and outdated build paths.
+  Migrate callers and docs in the same change. A clean checkout must pass the downstream checks without aliases.

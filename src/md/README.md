@@ -40,6 +40,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [infrastructure/consolidation.md](infrastructure/consolidation.md): ownership, dependencies and acceptance cases for the toolkit, Formula and the applications
+
 - [features/word-search.md](features/word-search.md): reuse a query across rows without allocating for each comparison.
 
 - [features/about-modal.md](features/about-modal.md): one standard About modal for every program (`ui.about_modal`, `About_Info`, `about_version_text`, `about_diagnostics_text`): why in `trame:ui`, no duplicate title bar, pure copy formatters, non-blocking `ui.open` links; refused: per-app copies, synchronous hardware probes

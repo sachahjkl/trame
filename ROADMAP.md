@@ -2,6 +2,12 @@
 
 ## Now
 
+- **One command across all controls.** Share execution, availability, reasons, visibility and selection across the toolbar,
+  menus, keys and palette. Start with Tower's Statistics command and a second application.
+  [Commands and state](src/md/infrastructure/consolidation.md#commands-and-state).
+- **Suite updates and downstream checks.** Compare the applications' actual inputs, then test a candidate before tagging it.
+  Use Formula vendor for declared inputs. [Suite dependencies](src/md/infrastructure/consolidation.md#suite-dependencies).
+
 - **Wren drops its last copies.** Each program is a thin layer over the toolkit: what it does again
   that the toolkit has goes. Tower's copies are gone; Wren's remaining copies are its WHATWG `Headers` parsing,
   sub-second DevTools duration words, `remote_methods` JSON writer, session-restore crash banner/marker, and
@@ -12,6 +18,15 @@
   [src/md/features/tree-view.md](src/md/features/tree-view.md).
 
 ## Next
+
+- **Stable widget identity and safe API contracts.** Check identity, lifetimes and scope errors before a user loses state.
+  [Commands and state](src/md/infrastructure/consolidation.md#commands-and-state).
+- **Inspect layout and reproduce failures.** Explain constraints and replay input against the same examples across languages and scales.
+  [Development tools](src/md/infrastructure/consolidation.md#development-tools).
+- **Panel layouts and keyboard access.** Save and recover workspaces. Make the same tasks possible without a pointer.
+  [Interaction](src/md/infrastructure/consolidation.md#interaction).
+- **Shared operations and diagnostics.** Show progress and errors consistently. Detect blocked frames and discard obsolete work.
+  [Runtime](src/md/infrastructure/consolidation.md#runtime).
 
 - **Realign `froment.software`, `sacha.house`, downstream repos, and GitHub repository rename.** Rename the legacy
   repository to `sachahjkl/trame` (with a classic English tombstone notice at the old name), update
@@ -107,6 +122,9 @@
   encoder fails in the middle. A recording then leaves the desktop's pace alone.
 
 ## Later
+
+- **Shared components and project creation.** Extract components from real programs, exercise them in the catalogue and use them in new projects.
+  [Components and adoption](src/md/infrastructure/consolidation.md#components-and-adoption).
 
 - **An eyedropper for the colour picker.** A person picks a colour anywhere on the screen: `platform` grabs the
   pointer outside the window, shows a magnifier and gives the pixel under the click (Windows' screen DC, X11's
