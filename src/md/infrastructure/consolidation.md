@@ -519,7 +519,7 @@ Fail if the example references an undeclared global or a private Showcase helper
 
 ### 17. Account for a blocked frame
 
-**Proposed report.** These numbers are an arithmetic fixture, not a benchmark. Exclusive phases add up to
+**Example report.** These numbers are an arithmetic fixture, not a benchmark. Exclusive phases add up to
 wall time. A nested call is attributed to its parent and must not be added twice.
 
 ```text
@@ -541,6 +541,13 @@ separately. A missing GPU timestamp means unknown, not zero. Keep a bounded per-
 **Test:** inject a fake clock and nested spans. Assert the total, source and single attribution. A debug-only,
 opt-in stalled fixture checks actual instrumentation. Normal CI must not depend on scheduler delays. Cross-link
 the offending widget to item 12 and a forbidden call to item 5.
+
+Capture the build and active parent key when a span opens. A frame can build twice.
+The last submitted widget can be a sibling, so never guess from it. Keep the call site from the blocking
+check (item 5) and use the build and key to find the parent in the inspector (item 12).
+Copy values only. A worker can export a trace after the window closes.
+Sum exclusive driver waits up the span tree. Only an observed wait establishes a value, even at zero ticks.
+GPU execution timestamps belong to a separate clock.
 
 ### 18. A million rows with a small viewport
 

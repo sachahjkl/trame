@@ -1,6 +1,7 @@
 #module base
 
 mem :: #import "std:memory"
+fmt :: #import "std:format"
 #import "std:strings"
 #import "std:trace"
 chrome :: #import "std:trace/chrome"
@@ -11,6 +12,9 @@ Trace_Tick :: trace.Tick
 Trace_Span :: struct {
 	name, category: string,
 	location: Source_Place,
+	build, key: u64,
+	driver_wait: trace.Tick,
+	driver_wait_known: bool,
 	parent: int,   // one-based, zero at a root
 	start, duration, self: trace.Tick,
 	temp_calls, temp_bytes: int,
@@ -25,6 +29,8 @@ Tracer :: struct {
 	origin: trace.Tick,
 	ticks_per_microsecond: Tick_Rate,
 	clock: ^trace.Tick,
+	build: u64,
+	key: proc() -> u64,
 	temp_backing: Allocator,
 }
 
@@ -87,7 +93,8 @@ trace_begin :: proc(t: ^Tracer, name: string, category: string = "", loc := #cal
 	if t == nil || t.invalid || t.truncated { return 0 }
 	if t.used >= len(t.storage) { t.truncated = true; return 0 }
 	now := t.clock != nil ? t.clock^ : trace_now()
-	t.storage[t.used] = {name = name, category = category, location = loc, parent = t.open, start = now}
+	t.storage[t.used] = {name = name, category = category, location = loc, parent = t.open, start = now,
+		build = t.build, key = t.key != nil ? t.key() : 0}
 	t.used += 1
 	t.open = t.used
 	return now
@@ -106,9 +113,20 @@ trace_end :: proc(t: ^Tracer, name: string, category: string = "") -> trace.Tick
 	// Direct children already subtracted their full duration. Never subtract a grandchild twice.
 	span.self += span.duration
 	if span.self < 0 { t.invalid = true; return 0 }
+	if category == "gpu.wait" {
+		span.driver_wait_known = true
+		span.driver_wait += span.self
+	}
 	t.open = span.parent
 	if t.open == 0 { t.complete = t.used }
-	else { t.storage[t.open - 1].self -= span.duration }
+	else {
+		parent := &t.storage[t.open - 1]
+		parent.self -= span.duration
+		if span.driver_wait_known {
+			parent.driver_wait_known = true
+			parent.driver_wait += span.driver_wait
+		}
+	}
 	return now
 }
 
@@ -120,7 +138,9 @@ trace_zone :: proc(t: ^Tracer, name: string, category: string = "", loc := #call
 @(private = "file")
 trace_label_of :: proc(data: rawptr, record: ^trace.Record) -> (name: string, category: string) {
 	span := (^Trace_Span)(record.fields)
-	return span.name, span.category
+	wait := span.driver_wait_known ? fmt.temp("{} ticks", span.driver_wait) : "unknown"
+	return fmt.temp("{} ({}:{} build={} key={} driver_wait={})", span.name, span.location.file,
+		span.location.line, span.build, span.key, wait), span.category
 }
 
 trace_to_json :: proc(t: ^Tracer, allocator: Allocator = context.allocator) -> (string, mem.Allocator_Error) {

@@ -323,6 +323,19 @@ The parent index starts at one. Zero marks a root. Check `truncated` and `invali
 Detach the tracer before exporting with `base.trace_to_json`. Release it with `base.tracer_destroy`.
 The host uses `base.trace_blocking` to attribute calls marked with `base.blocking` to their callers.
 `system.call` measures the marked procedure. `gpu.wait` measures CPU time in driver waits, not GPU execution.
+Each span records its source file and line in `location`. During a build, `build` identifies the build
+and `key` identifies the active parent box at entry. Match both values in the window inspector.
+Zero means no build or no keyed parent. A frame can contain several builds.
+The exported event label includes the source, build, key and driver wait.
+
+Read `driver_wait` on the frame root for the sum of exclusive driver wait ticks in that frame.
+If `driver_wait_known` is false, the trace has no observation. The export shows `unknown`.
+A measured wait can take zero ticks. Do not add the sum to frame time.
+
+For deterministic tests, pass a pointer to a `base.Trace_Tick` as `clock` to `base.tracer_init`.
+Advance the tick between calls. To test a real worker wakeup in a headless debug frame, run
+`./build/run_tests host -define:DEBUG=true -define:TRAME_TRACE_STALL=true`.
+
 The host wraps the temporary allocator with `base.trace_temp_allocator` during capture.
 `allocs/f` counts successful allocations and resizes per frame. `temp B/f` reports requested bytes per frame.
 Only the innermost span counts each request.
