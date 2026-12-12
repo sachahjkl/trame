@@ -563,11 +563,17 @@ the commit checked out in the toolkit's folder (`toolkit_dir`), else the check s
 submodule sets the input's url too, then `nix flake lock`. A program whose `flake.lock` has no `trame` node, or a
 tool pointed at another checkout (`$TRAME`), passes.
 
-- `flake_toolkit_pin(lock_text) -> (rev, ok)`: the commit `flake.lock` pins the toolkit to.
+- `flake_pin(lock_text, node_name) -> (rev, ok)`: the revision of a named node such as `trame` or `formula`.
 - `checkout_head(dir) -> (rev, ok)`: the commit checked out in a git checkout, a submodule's included (its `.git` file,
   its HEAD, a branch in its refs or `packed-refs`). Files only: no git process.
 - `flake_toolkit_says(pin, head) -> string`: `""` when they agree, else why and what to do.
 - `flake_toolkit_check(p, root = ".") -> bool`: the step.
+
+Run `./build/trame suite` from Trame to compare the twelve sibling checkouts with the nearest local Trame release.
+Pass folders to inspect a subset: `./build/trame suite ../tower ../classeur`.
+The columns show the Trame lock, the actual `ext/trame` checkout and the Formula lock. Comparisons use full revisions.
+For projects with `lexicon.lex`, the report also lists the copy states from Formula vendor.
+The command works offline. A difference or unreadable input returns a failure. A match does not imply passing tests.
 
 A tool's other commands call them (`live` builds with `program_build(build_options())`), and `release.commands` takes
 the check: `check = proc() -> cli.Exit { return toolbox.ended(toolbox.program_check(build_options())) }`.
