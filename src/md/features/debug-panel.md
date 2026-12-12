@@ -32,6 +32,11 @@ is one of three passes, decided by who runs it:
 - **Apply**: a tool sets a value or presses an act. The call whose path matches parses the value into the variable, or
   returns true for the act: the program's own code runs, on the interface thread, before the frame's build.
 
+Only the panel body starts a Build pass, inside the view's active frame. Each Build branch enters an active
+renderer for its own widgets. The shared callback must also run outside a frame for List and Apply.
+Making the pass runner active hides invalid widget calls in those passes. Calling widgets directly in the
+shared callback makes Formula require an active frame even when the tool only reads a value.
+
 Why: when nothing shows a panel it costs nothing, not even a branch per panel per frame; a pointer is used only while
 the procedure runs, never kept across frames; a tool reaches a panel that is closed. Sections are open in List and
 Apply, so every value has its path.
