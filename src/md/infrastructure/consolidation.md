@@ -667,6 +667,10 @@ preserves the mode on a fresh add. Check `stat -c %a vendor/trame/build.sh` and 
 on the vendor tree and the unpacked GitHub source. A valid content hash does not repair an old copy's modes.
 Use a fresh disposable tree to retest. Never discard an application developer's modified copy.
 
+On Unix, compare each vendored file's user execute bit to the release tree before reporting a match.
+Read NUL-delimited paths from the local tag. Check both directions: an executable source file changes
+the NAR too. Windows has no equivalent Unix mode. The comparison never repairs the copy.
+
 **Proposed update view** (illustrative, not the current CLI output):
 
 ```text

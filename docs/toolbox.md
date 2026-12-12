@@ -581,6 +581,8 @@ Pass folders to inspect a subset: `./build/trame suite ../tower ../classeur`.
 The columns show the Trame lock, the actual `ext/trame` checkout and the Formula lock. Comparisons use full revisions.
 For each Formula vendor input, read its source, version, copy state, full commit and BLAKE3 fingerprint.
 `vendor match` means the Trame copy matches its pin and the pin matches the release.
+On Unix, `suite_modes` also compares each file's execute bit with the local release tree.
+If a mode differs, the report names the file. The command leaves the copy intact.
 If the application also has a Nix lock, the report checks its Trame and Formula revisions.
 If both a checkout and a vendored copy supply Trame, the report flags both owners.
 The command works offline. A difference or unreadable input returns a failure. A match does not imply passing tests.
