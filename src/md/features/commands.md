@@ -25,6 +25,10 @@ the tabs source already lists those destinations. Both programs keep keyboard fo
 
 The application supplies a read of current state and a dispatch procedure. A dispatch can enqueue work
 for the end of the frame: a command can destroy the data that the current frame still reads.
+An unavailable command keeps its name and shortcut. The reason is its accessible description
+on the toolbar, in the overflow menu and in a normal menu. A disabled icon must not take its
+reason as its name. Rebuild the explanation when the selection changes while a menu is open.
+
 Controls hide unavailable features and show disabled actions with a reason. Dispatch reads state again
 because a palette result can outlive its context. Rebuild the palette's availability only on a change.
 Read checked marks live, without rebuilding the search index. Fidget keeps the palette open after a toggle

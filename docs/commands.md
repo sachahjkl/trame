@@ -14,6 +14,7 @@ digits, underscores or hyphens. Empty segments and duplicate IDs in a table are 
 Set `app`, `state` and `run` on the set. Both callbacks receive the application pointer and the current table index.
 Return a `ui.Command_State` from `state`. Set `hidden` to omit a command, or `disabled` to keep it visible.
 A nonempty `reason` disables the command and explains why. Set `checked` for selected commands.
+Screen readers announce the command name and its reason separately. Menus and toolbar overflow show the reason on hover.
 For live checks in the palette, set `toggle = true` on the command.
 
 If dispatch queues work, recheck availability when the queue runs. Tower does this for `session.stats`:
