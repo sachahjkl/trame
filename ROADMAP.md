@@ -20,9 +20,10 @@
   [Commands and state](src/md/infrastructure/consolidation.md#commands-and-state).
 - **Inspect layout and reproduce failures.** Explain constraints and replay input against the same examples across languages and scales.
   [Development tools](src/md/infrastructure/consolidation.md#development-tools).
-- **Panel layouts and keyboard access.** Save and recover workspaces. Make the same tasks possible without a pointer.
+- **Panel layouts and keyboard access.** Adopt named workspaces in Tower. Switch layouts and recover windows without a pointer.
   [Interaction](src/md/infrastructure/consolidation.md#interaction).
-- **Shared operations and diagnostics.** Show progress and errors consistently. Detect blocked frames and discard obsolete work.
+- **Shared operations and diagnostics.** Share one read across interested views. Keep operations visible after a view closes.
+  Show progress and errors consistently. Detect blocked frames.
   [Runtime](src/md/infrastructure/consolidation.md#runtime).
 
 - **Realign `froment.software`, `sacha.house`, downstream repos, and GitHub repository rename.** Rename the legacy
