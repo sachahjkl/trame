@@ -137,11 +137,23 @@ device when that one cannot present to it.
 Second windows (the developer tools, a detached panel) use the same neutral handles:
 
 ```formula
-render.surface_init(&r, &surface, platform.native_surface_handles(second_window), size, transparent, fixed_size, under_children, composition_only)
-render.surface_use(&r, &surface)   // the renderer now draws to the second window; call again to go back
-render.surface_adopt(&r, &surface) // for good: the renderer's own window is released, the first window may close
-render.set_under_children(&r, true) // place the current window's DirectComposition surface below native child HWNDs
+surface: render.Surface
+handles := platform.native_surface_handles(second_window)
+if !render.surface_init(&r, &surface, handles, size) { return }
+defer render.surface_destroy(&r, &surface)
+render.surface_use(&r, &surface)
+// Draw the second window here.
+render.surface_use(&r, &surface)
 ```
+
+Each local `render.Surface` has one owner. Pass its address to borrow it. If initialization fails, return without cleanup.
+After success, release the surface before leaving the scope or initializing it again.
+Formula also accepts a deferred block that always calls `surface_destroy`.
+For a surface in a host field, the host manages cleanup across callbacks.
+
+To replace the renderer's window permanently, call `render.surface_adopt(&r, &surface)` when the surface is not in use.
+Keep the deferred destroy. On success, adoption empties the surface and destruction does nothing. On failure, the caller still owns it.
+On DirectComposition, use `render.set_under_children(&r, true)` to place the current surface below native child windows.
 
 `host.host_close` of the first window calls `surface_adopt` with another open window's surface: that window becomes
 `Shared.main`, paced, and the renderer goes on. With no other window (or a headless first window), it ends what is

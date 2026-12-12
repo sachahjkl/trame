@@ -15,6 +15,11 @@ Run `formula test tests/resource_contracts --mode both --collection trame=src` f
 The valid caller transfers a QR payload, borrows it and checks one free on each of three exits.
 It also stores a cloned key in a catalogue entry.
 
+For second windows, run `./build/run_tests lifecycle` on a virtual desktop.
+`surface_acquisition_paths` checks a failed Vulkan acquisition, reuse of the slot and cleanup in a deferred block.
+Check the negative callers with `formula check --collection trame=src --collection vendor=vendor tests/surface_contracts/error_surface.fm`.
+Repeat with `--release`. Expect four errors at the marked lines, each with a note on `render.Surface`.
+
 ## Build callback contracts
 
 Run `./build/trame effects` in the development shell. The local test phase of `./build/trame ci` also runs it.

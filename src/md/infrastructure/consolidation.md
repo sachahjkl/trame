@@ -210,14 +210,16 @@ For dynamic dispatch, check at runtime and include the actual callback. Keep a s
 early returns and a normal return: cleanup runs once on every path. The historical `defer` failure produced 2
 instead of 21. A successful type check alone did not catch it.
 
-**Resource boundary (Formula 0.18).** A decoded QR payload owns its bytes. Return the local to transfer
+**Resource boundary.** A decoded QR payload owns its bytes. Return the local to transfer
 ownership, or release it even on a failed decode (the empty payload is safe to destroy). A catalogue
 entry keeps its key and context across frames. The loader copies them into the language arena.
 
-Use these contracts on direct local bindings. Formula recognises a direct release of the first argument
-by address. It does not infer acquisition through an output pointer or cleanup inside a deferred block.
-This rules out `render.Surface` for now: `surface_init` writes through a pointer and `surface_destroy`
-takes the renderer first. Marking it unique rejects valid callers. Keep the surface case open.
+A local `render.Surface` owns the window resources only after `surface_init` succeeds. The renderer is
+borrowed. Formula follows the surface address in the second argument and accepts a deferred block that
+always calls `surface_destroy`. A failed acquisition needs no cleanup. A successful `surface_adopt`
+empties the surface, but failure preserves it. Keep the deferred destroy in both cases: it accepts an
+empty surface. An unconditional release contract on adoption would hide leaks on failure.
+Formula checks direct locals. The host still manages its surface fields across callbacks.
 
 **Build callbacks.**
 Formula scopes effects to a procedure. Returning from `begin_build` cannot supply active state to its caller.
