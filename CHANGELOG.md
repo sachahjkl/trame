@@ -5,6 +5,21 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.402.0] - 2026-12-12 23:03
+
+### Added
+- **Preview application pins.** Use `trame migrate pins <app> <vX.Y.Z>` to compare the gitlink and Nix inputs with a local release. Add `--check` to detect pending changes or `--apply` to stage them.
+- **Draw custom rows in debug panels.** Pass a builder to `debug.widget` to draw a meter or log without running it during tool requests.
+
+### Changed
+- **Check focus across panels with Orca.** The reader test uses F6 and Shift+F6 to move between the document and its actions. Set `TRAME_ORCA_LARGE=1` to repeat the test with larger text and high contrast.
+- **Build widgets inside an active frame.** Formula now rejects a plain label or any other box outside a build callback. If you own the event loop, replace separate calls to `ui.begin_build` and `ui.end_build` with `ui.build_frame`.
+- **Frame callbacks in examples.** The six examples with custom frame loops now show how to use `ui.build_frame` with widgets that require an active frame.
+
+### Fixed
+- **Keep keyboard focus after closing a panel.** After F6, press Ctrl+W to return to the previous control. If it is gone, focus moves to an available control.
+- **Build Linux release packages with the pinned Formula sources.** The setup action now installs the checker and IR modules that Trame imports when compiling the application tools.
+
 ## [0.401.0] - 2026-12-12 22:13
 
 ### Added
@@ -6040,6 +6055,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.402.0]: https://github.com/sachahjkl/trame/releases/tag/v0.402.0
 [0.401.0]: https://github.com/sachahjkl/trame/releases/tag/v0.401.0
 [0.400.0]: https://github.com/sachahjkl/trame/releases/tag/v0.400.0
 [0.399.0]: https://github.com/sachahjkl/trame/releases/tag/v0.399.0
