@@ -192,8 +192,8 @@ under `tools/*tool/main.fm` and runs its `test` command with `TRAME` set to the 
 Use Wren's development shell with Formula, Cargo, CMake, a C compiler, LLD and Wren's JavaScript engine toolchain.
 Use the Rust version in Wren's flake. Wasmtime 49 requires Rust 1.96 or later.
 Allow access to dependency downloads on a cold build. Trame clones both local submodules at their
-recorded revisions for native dependencies and pin checks. It builds `src/tools/wrentool` and
-`src/tools/test_all` with `wb=src` and the candidate Trame collections. It sets `WREN_TOOLKIT` to that candidate.
+recorded revisions for native dependencies and pin checks. It builds Wren's `wrentool` and
+`test_all` with `wb=src` and the candidate Trame collections. It sets `WREN_TOOLKIT` to that candidate.
 The clone runs `wrentool build deps`, then `test_all -Quick -NoCache` for package checks and tests.
 If the dependency build fails or `build/js/wren_js.wasm` is missing or empty, validation stops before testing.
 
