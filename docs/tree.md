@@ -8,6 +8,33 @@ guides, a chevron that turns, an icon, the label cut at its end, a slot at the e
 built: a tree of 100 000 open nodes builds as fast as one of ten. `ui.file_tree` is a tree of a folder on disk made on
 it. Their design: [src/md/features/tree-view.md](../src/md/features/tree-view.md).
 
+## Large trees with a prepared visible order
+
+1. On a worker, filter and sort the rows. Omit descendants of closed branches.
+2. Call `order := ui.tree_order_make(rows, version)` on that worker. Use distinct row IDs and a new nonzero version.
+3. Publish the completed order between builds. Discard stale worker results before publication.
+4. Build the tree as follows. Keep the order, rows and strings alive while the widget uses them.
+
+```formula
+if shown, ok := ui.tree_indexed("###outline", &app.tree, &app.order); ok {
+    for i in shown.first ..< shown.last { ui.tree_row(&app.tree, i) }
+}
+```
+
+If only a label changes, call `ui.tree_order_label(&app.order, i, label)` between builds with exclusive access.
+If the new label changes the sort or filter, prepare a new order instead.
+After the widget switches orders, call `ui.tree_order_destroy(&old)` on the retired order. Free its rows and strings separately.
+At shutdown, destroy the tree before the last order.
+
+Each row has height `ui.tree_row_height()`. Set `app.tree.overscan` in pixels.
+The list borrows IDs and uses the order's reverse index to keep the first surviving row at its screen position.
+Selection cleanup depends on the selection size. Type-ahead still searches the labels.
+For a prepared order, row boxes use `tree_id_<id>` instead of `lrow_<index>`.
+
+`Virtual_List.anchor_probes` counts reverse lookups for the anchor in the current build.
+`State.box_text_measures` counts box text width measurements that missed the shaped text cache.
+The headless test `indexed_viewport_cost` also compares temporary allocations, accessibility changes and frame upload bytes.
+
 ## A tree of the program's
 
 The program gives the rows shown, in order (a closed branch's children are not in them), and counts its changes. The

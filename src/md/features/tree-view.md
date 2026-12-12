@@ -7,6 +7,15 @@ can now name an unrelated sibling. Walk the old parent chain before the program 
 `ui.file_tree` is a tree of a folder on disk, built on it. The bar is a code editor's explorer: dense, aligned, no
 room spent on nothing, 100 000 nodes as fast as 10.
 
+## Large visible orders
+
+A worker flattens the open, filtered and sorted rows and prepares a Tree_Order with the reverse identity index.
+Publish the rows and all derived arrays together. The widget borrows them. A label edit changes one slot.
+One-line rows have a known height, so a new order needs neither a copy nor a height tree on the interface thread.
+After a collapse, use the first surviving identity from the previous viewport and preserve its screen position.
+Keep only the previous built range for this search. If none survives, keep the scroll position within bounds.
+Stable row keys keep focus and accessibility attached to the record across moves.
+
 ## Why a widget of its own
 
 plume built its side tree by hand on `ui.vlist` and called `ui.space(em * 0.8 * depth + em * 0.4)`. `ui.space` takes

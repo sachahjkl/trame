@@ -72,6 +72,19 @@ Tree_Row_Options :: struct {
 	trailing_tag: string,
 }
 
+Tree_Order :: struct {
+	rows: []Tree_Row,
+	version: u64,
+	positions: collections.Map(u64, int),
+	tree_ids:       collections.Array(u64),
+	tree_labels:    collections.Array(string),
+	parents:       collections.Array(i32),      // each row's parent row (-1: the top level)
+	ends:          collections.Array(i32),      // the row after each row's subtree
+	places:        collections.Array(i32),      // each row's place among its siblings (1-based)
+	kids:          collections.Array(i32),      // each row's children in the rows
+	roots:         i32,
+}
+
 Tree :: struct {
 	using vl:     Virtual_List,
 	open:         collections.Map(u64, struct{}),   // the open branches, by identity
@@ -103,16 +116,11 @@ Tree :: struct {
 	rename_focus:  bool,
 	rename_builds: int,               // builds the field was built in
 	// What the rows give, made again on a new version:
-	rows:          []Tree_Row,        // this build's (the program's)
+	using order: Tree_Order,
+	prepared: bool,
 	rows_version:  u64,
 	rows_derived:  int,               // builds that ran tree_derive (only when rows_version changes)
-	tree_ids:       collections.Array(u64),
-	tree_labels:    collections.Array(string),
-	parents:       collections.Array(i32),      // each row's parent row (-1: the top level)
-	ends:          collections.Array(i32),      // the row after each row's subtree
-	places:        collections.Array(i32),      // each row's place among its siblings (1-based)
-	kids:          collections.Array(i32),      // each row's children in the rows
-	roots:         i32,
+
 	active:        int,               // the branch whose guide is lit (-1: none)
 	cursor_id:     u64,               // the cursor's row, by identity: it follows its row through new rows
 	has_cursor:    bool,
@@ -137,15 +145,21 @@ Tree :: struct {
 	sticky_slot:     int,
 }
 
-tree_destroy :: proc(t: ^Tree) {
-	vlist_destroy(&t.vl)
-	collections.destroy(&t.open)
+tree_order_destroy :: proc(t: ^Tree_Order) {
 	collections.destroy(&t.tree_ids)
 	collections.destroy(&t.tree_labels)
 	collections.destroy(&t.parents)
 	collections.destroy(&t.ends)
 	collections.destroy(&t.places)
 	collections.destroy(&t.kids)
+	collections.destroy(&t.positions)
+	t^ = {}
+}
+
+tree_destroy :: proc(t: ^Tree) {
+	vlist_destroy(&t.vl)
+	collections.destroy(&t.open)
+	if !t.prepared { tree_order_destroy(&t.order) }
 	memory.free(t.drag_label, context.allocator)
 	memory.free(t.drag_icon, context.allocator)
 	line_edit_destroy(&t.rename_edit)
@@ -218,7 +232,7 @@ tree_drop_target :: proc(t: ^Tree, pos: Vec2) -> (row: int, over: bool) {
 
 // The tree's rows made again from `rows`: a pass over them, only when their version moves.
 @(private = "file")
-tree_derive :: proc(t: ^Tree, rows: []Tree_Row) {
+tree_derive :: proc(t: ^Tree_Order, rows: []Tree_Row) {
 	n := len(rows)
 	_ = collections.resize(&t.tree_ids, n)
 	_ = collections.resize(&t.tree_labels, n)
@@ -247,7 +261,21 @@ tree_derive :: proc(t: ^Tree, rows: []Tree_Row) {
 		collections.append(&stack, i32(i))
 	}
 	for j in collections.to_slice(&stack) { t.ends.data[j] = i32(n) }
-	t.rows_derived += 1
+}
+
+tree_order_make :: proc(rows: []Tree_Row, version: u64) -> (order: Tree_Order) {
+	assert(version != 0)
+	order.rows, order.version = rows, version
+	tree_derive(&order, rows)
+	order.positions = collections.map_make(u64, int, len(rows), context.allocator)
+	for row, i in rows { collections.set(&order.positions, row.id, i) }
+	assert(order.positions.count == len(rows))
+	return
+}
+
+tree_order_label :: proc(order: ^Tree_Order, i: int, label: string) {
+	order.rows[i].label = label
+	order.tree_labels.data[i] = label
 }
 
 // Maximum number of sticky parent rows allowed for this viewport and row height.
@@ -349,6 +377,10 @@ tree_sticky_compute :: proc(t: ^Tree, b: ^Box) {
 // The row `id` in this build's rows (-1: none): a pass, only when the rows changed or a reveal waits.
 @(private = "file")
 tree_find :: proc(t: ^Tree, id: u64) -> int {
+	if t.prepared {
+		i, found := collections.get(&t.positions, id)
+		return found ? i : -1
+	}
 	for x, i in collections.to_slice(&t.tree_ids) { if x == id { return i } }
 	return -1
 }
@@ -389,10 +421,27 @@ __tree_impl :: proc(id: string, t: ^Tree, rows: []Tree_Row, version: u64) -> (sh
 }
 
 // tree without its deferred end: a widget made on a tree (ui.file_tree) calls tree_end at the end of its own.
+tree_indexed :: proc(id: string, t: ^Tree, order: ^Tree_Order) -> (shown: Vlist_Rows, ok: bool) #expand {
+	shown, ok = __tree_indexed_impl(id, t, order)
+	defer tree_end(shown, ok)
+	return
+}
+
+@(private = "file")
+__tree_indexed_impl :: proc(id: string, t: ^Tree, order: ^Tree_Order) -> (shown: Vlist_Rows, ok: bool) {
+	return tree_open(id, t, order.rows, order.version, order)
+}
+
 @(private)
-tree_open :: proc(id: string, t: ^Tree, rows: []Tree_Row, version: u64) -> (shown: Vlist_Rows, ok: bool) {
+tree_open :: proc(id: string, t: ^Tree, rows: []Tree_Row, version: u64, order: ^Tree_Order = nil) -> (shown: Vlist_Rows, ok: bool) {
 	s := gs()
 	n := len(rows)
+	if t.prepared != (order != nil) {
+		if !t.prepared { tree_order_destroy(&t.order) }
+		t.order = {}
+		t.rows_version = 0
+		t.prepared = order != nil
+	}
 	t.rows = rows
 	t.chosen, t.chosen_double, t.menu, t.menu_keyboard, t.menu_empty, t.rename_asked = -1, false, -1, false, false, -1
 	t.renamed = nil
@@ -400,10 +449,13 @@ tree_open :: proc(id: string, t: ^Tree, rows: []Tree_Row, version: u64) -> (show
 	t.dropped = false
 	t.drag_released = false
 	changed := version == 0 || version != t.rows_version || n != t.tree_ids.count
+	if order != nil { t.order = order^ }
 	if changed {
-		tree_derive(t, rows)
+		if order == nil {
+			tree_derive(&t.order, rows)
+			t.rows_derived += 1
+		}
 		t.rows_version = version
-		// (the cursor's row moved: the cursor goes with it; its row gone, it stays where it was)
 		if t.has_cursor && (t.sel < 0 || t.sel >= n || t.tree_ids.data[t.sel] != t.cursor_id) {
 			if at := tree_find(t, t.cursor_id); at >= 0 { t.sel = at } else if t.sel >= n { t.sel = n - 1 }
 		}
@@ -445,7 +497,9 @@ tree_open :: proc(id: string, t: ^Tree, rows: []Tree_Row, version: u64) -> (show
 	was_revealing := t.reveal > 0
 	t.list.defer_selected_press = t.multi
 	a11y({role = .Tree, multiselectable = t.multi})
-	shown, ok = vlist_open(id, &t.vl, collections.to_slice(&t.tree_ids), collections.to_slice(&t.tree_labels), nil, version)
+	positions: ^collections.Map(u64, int)
+	if t.prepared { positions = &t.positions }
+	shown, ok = vlist_open(id, &t.vl, collections.to_slice(&t.tree_ids), collections.to_slice(&t.tree_labels), nil, version, positions)
 	collections.append(&s.tree_stack, t)
 	// (a right click on the list itself, under its rows: the tree's own menu; root drop outlines the tree)
 	lb := parent_box()
@@ -486,7 +540,7 @@ tree_open :: proc(id: string, t: ^Tree, rows: []Tree_Row, version: u64) -> (show
 				t.rename_asked = c
 			case (e.key == .Menu && e.mods == {}) || (e.key == .F10 && e.mods == {.Shift}):
 				t.menu, t.menu_keyboard = c, true
-				if rb := box_from_key(vlist_row_key(t.key, c)); rb != nil {
+				if rb := box_from_key(vlist_item_key(&t.vl, c)); rb != nil {
 					t.menu_at = {rb.rect.min.x + font_size() * (TREE_EDGE_EM + f32(rows[c].depth) * TREE_INDENT_EM + TREE_CHEVRON_EM), rb.rect.max.y}
 				}
 			case:
@@ -745,7 +799,11 @@ tree_row :: proc(t: ^Tree, i: int, o: Tree_Row_Options = Tree_Row_Options{}) -> 
 	if sticky {
 		sig = list_row_named(&t.list, i, r.label, fmt.temp("###srow_{}", i), allow_zebra = false, allow_double_activate = false)
 	} else {
-		sig = list_row(&t.list, i, r.label)
+		if t.prepared {
+			sig = list_row_named(&t.list, i, r.label, fmt.temp("###tree_id_{}", r.id))
+		} else {
+			sig = list_row(&t.list, i, r.label)
+		}
 	}
 	b := sig.box
 	if lit_drop { b.flags += {.Draw_Background, .Draw_Border} }

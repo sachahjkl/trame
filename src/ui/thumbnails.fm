@@ -55,6 +55,7 @@ Thumb :: struct {
 	size:     [2]int,             // Ready: its pixels' size
 	pixels:   []u8,               // Ready, until its texture is made (heap)
 	texture:  render.Texture,
+	upload:   render.Upload,
 	renderer: ^render.Renderer,   // the texture's
 	generation: u64,              // the renderer's device_generation it was made on: a new device emptied it
 	cache:    ^Thumb_Cache,       // its cache: a texture a new device emptied clears it (thumb_draw)
@@ -87,6 +88,7 @@ Thumb_Cache :: struct {
 	by_ticket: collections.Map(u64, ^Thumb),      // the asks out
 	waiting:   collections.Array(^Thumb),     // not sent yet, the last asked at the end
 	held:      int,                 // the bytes of every Ready entry
+	upload_bytes: int,             // pixel bytes submitted since thumb_cache_frame
 	// thumb_cache_clear was called; when a card had taken an entry in that build (`clear_waits`), its draw may read it:
 	// the entries go once the cache's frame is past `clear_frame`
 	clear_due:   bool,
@@ -173,6 +175,7 @@ thumb_cache_answer :: proc(c: ^Thumb_Cache, ticket: u64, rgba: []u8, w, h: int) 
 	if t.better {
 		// (the larger pixels take the smaller ones' place; the texture is made again at the next draw)
 		c.held -= thumb_bytes(t)
+		if t.upload.texture != 0 { render.upload_cancel(t.renderer, &t.upload) }
 		if t.texture != 0 && t.renderer != nil { render.destroy_texture(t.renderer, t.texture) }
 		t.texture, t.renderer, t.refused = 0, nil, false
 		memory.free(t.pixels, a)
@@ -208,6 +211,7 @@ thumb_better_end :: proc(t: ^Thumb) { t.want, t.better, t.ticket = 0, false, 0 }
 // whose card was not built lately is dropped instead); then, over the budget, the entries used least lately dropped.
 // The cache's frame moves on.
 thumb_cache_frame :: proc(c: ^Thumb_Cache, ask: Thumb_Ask, user: rawptr) {
+	c.upload_bytes = 0
 	if !c.made { thumb_cache_init(c) }
 	thumb_cache_cleared(c)
 	for c.waiting.count > 0 && c.by_ticket.count < c.o.asks {
@@ -301,6 +305,7 @@ thumb_bytes :: proc(t: ^Thumb) -> int { return t.state == .Ready ? t.size.x * t.
 
 @(private = "file")
 thumb_free :: proc(t: ^Thumb) {
+	if t.upload.texture != 0 { render.upload_cancel(t.renderer, &t.upload) }
 	a := os.heap_allocator()
 	if t.texture != 0 && t.renderer != nil { render.destroy_texture(t.renderer, t.texture) }
 	memory.free(t.key, a)
@@ -340,10 +345,28 @@ thumb_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 			t.refused = true
 			return
 		}
-		t.texture = render.create_texture_rgba(dc.renderer, w, h)
-		if t.texture == 0 { t.refused = true; return }
-		t.renderer, t.generation = dc.renderer, dc.renderer.device_generation
-		render.update_texture_rgba(dc.renderer, t.texture, 0, 0, w, h, t.pixels)
+		if t.upload.texture != 0 && (t.renderer != dc.renderer || t.generation != dc.renderer.device_generation) {
+			if t.cache != nil { thumb_cache_clear_for(t.cache, d.state) }
+			return
+		}
+		pitch := w * THUMB_PIXEL_BYTES
+		band := min(h - t.upload.row, max(1, render.UPLOAD_BAND_BYTES / pitch))
+		if t.cache != nil && t.cache.upload_bytes > 0 && t.cache.upload_bytes + pitch * band > render.UPLOAD_BAND_BYTES {
+			d.state.anim_busy = true
+			return
+		}
+		if t.upload.texture == 0 {
+			u, ok := render.upload_begin(dc.renderer, t.pixels, w, h)
+			if !ok { t.refused = true; return }
+			t.upload = u
+			t.renderer, t.generation = dc.renderer, dc.renderer.device_generation
+		}
+		if t.cache != nil { t.cache.upload_bytes += pitch * band }
+		if !render.upload_step(dc.renderer, &t.upload, 0) {
+			d.state.anim_busy = true
+			return
+		}
+		t.texture, t.upload = t.upload.texture, {}
 		memory.free(t.pixels, os.heap_allocator())
 		t.pixels = nil
 	}

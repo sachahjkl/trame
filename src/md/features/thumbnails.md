@@ -1,5 +1,10 @@
 # Thumbnails: intent
 
+Share one upload band per cache and frame. Otherwise a single grid can submit one large transfer for every card.
+Advance only during draw, so an off-screen card stops consuming bandwidth. Keep the pixels until the last band.
+The pending texture belongs to one entry and its device. Cancel it before replacing the pixels or evicting the entry.
+The renderer owns texture retirement. Never expose a partially written texture.
+
 What a program sees and the API are in [docs/file-browser.md](../../../docs/file-browser.md) (section "Thumbnails").
 This file keeps the reasons. The cards of a table's grid ([view-modes.md](view-modes.md)) show a picture of each
 file: classeur made them first (its `thumbs.fm`); the toolkit's file browser and classeur now share one way.

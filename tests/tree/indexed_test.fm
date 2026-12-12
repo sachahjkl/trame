@@ -1,0 +1,129 @@
+#module tree_test
+
+#import "std:testing"
+#import "trame:platform"
+#import "trame:testkit"
+#import "std:memory"
+#import "trame:testkit/session"
+#import "trame:ui"
+fmt :: #import "std:format"
+
+@(private = "file")
+Indexed :: struct {
+	tree: ui.Tree,
+	order: ui.Tree_Order,
+	built: int,
+}
+
+@(private = "file")
+indexed_build :: proc(s: ^session.Session) {
+	app := (^Indexed)(s.user)
+	h := ui.tree_row_height()
+	app.tree.overscan = 4 * h
+	app.built = 0
+	ui.next({width = ui.px(300), height = ui.px(40 * h)})
+	if shown, ok := ui.tree_indexed("###indexed", &app.tree, &app.order); ok {
+		for i in shown.first ..< shown.last {
+			ui.tree_row(&app.tree, i)
+			app.built += 1
+		}
+	}
+}
+
+@(private = "file")
+Viewport_Cost :: struct {
+	built, measured, changed, uploaded: int,
+	allocations, bytes: i64,
+}
+
+@(private = "file")
+indexed_cost :: proc(t: ^testing.T, n: int) -> Viewport_Cost {
+	rows, _ := memory.make_slice(ui.Tree_Row, n, context.allocator)
+	defer memory.free(rows, context.allocator)
+	middle := n / 2
+	for i in 0 ..< n {
+		rows[i] = {id = u64(i + 1), label = "row"}
+	}
+	// The first two visible rows belong to a branch that will close.
+	root := middle - 100
+	rows[root].branch = true
+	for i in root + 1 ..< middle + 2 { rows[i].depth = 1 }
+	app: Indexed
+	app.tree.no_sticky = true
+	app.tree.multi = true
+	app.order = ui.tree_order_make(rows, 1)
+	defer ui.tree_order_destroy(&app.order)
+	defer ui.tree_destroy(&app.tree)
+	s := session.start(t, {build = indexed_build, user = &app, size = {700, 1600}})
+	ui.a11y_capture(s.state, true)
+	session.frames(s, 3)
+	h := app.tree.est
+	ui.vlist_scroll_to(&app.tree.vl, f32(middle) * h)
+	session.frames(s, 3)
+	diff: platform.A11y_Diff
+	defer platform.a11y_diff_destroy(&diff)
+	_ = platform.a11y_diff(&diff, ui.a11y_tree(s.state))
+	track: testkit.Tracking_Allocator
+	testkit.tracking_allocator_init(&track, s.ctx.temp_allocator)
+	defer testkit.tracking_allocator_destroy(&track)
+	s.ctx.temp_allocator = testkit.tracking_allocator(&track)
+	session.event(s, {kind = .Mouse_Move, pos = {80, 80}})
+	session.frames(s, 1)
+	s.ctx.temp_allocator = track.backing_allocator
+	delta := platform.a11y_diff(&diff, ui.a11y_tree(s.state))
+	cost := Viewport_Cost{app.built, s.state.box_text_measures, delta.nodes.count, s.renderer.stats.upload_bytes,
+		track.total_allocation_count, track.total_memory_allocated}
+	fmt.println("indexed {}: {} builds, {} measures, {} changes, {} upload bytes, {} temporary allocations ({} bytes)",
+		n, cost.built, cost.measured, cost.changed, cost.uploaded, cost.allocations, cost.bytes)
+	testing.expect_value(t, cost.changed, 0)
+	testing.expect(t, cost.allocations > 0 && cost.uploaded > 0)
+	steady := app.built
+	testing.expect_value(t, app.tree.first, middle - 4)
+	testing.expect_value(t, app.tree.last, middle + 44)
+	testing.expect_value(t, steady, 48)
+	testing.expect_value(t, app.tree.anchor_probes, 0)
+	testing.expect_value(t, app.tree.ids.count, 0)
+	testing.expect_value(t, app.tree.prev_ids.count, 48)
+	ui.tree_order_label(&app.order, middle + 2, "edited")
+	session.frames(s, 1)
+	name := fmt.temp("tree_id_{}", middle + 3)
+	delta = platform.a11y_diff(&diff, ui.a11y_tree(s.state))
+	testing.expect_value(t, delta.nodes.count, 1)
+	testing.expect_value(t, s.state.box_text_measures, cost.measured + 1)
+	row := session.get(s, name)
+	testing.expect_value(t, row.a11y.name, "edited")
+	testing.expect_value(t, app.order.tree_labels.data[middle + 2], "edited")
+	testing.expect_value(t, app.built, steady)
+	ui.vlist_scroll_to(&app.tree.vl, f32(middle) * h + 4)
+	session.frames(s, 2)
+	before := row.rect.min.y
+	key := row.key
+	ui.list_set_selected(&app.tree.list, middle + 2)
+	ui.list_set_selected(&app.tree.list, middle)
+	old := app.order
+	defer ui.tree_order_destroy(&old)
+	copy(rows[root + 1:], rows[middle + 2:])
+	app.order = ui.tree_order_make(rows[:n - 101], 2)
+	session.frames(s, 1)
+	testing.expect_value(t, app.tree.anchor_probes, 3)
+	session.frames(s, 1)
+	after := session.get(s, name)
+	testing.expect_value(t, after.key, key)
+	testing.expect_value(t, after.rect.min.y, before)
+	testing.expect_value(t, ui.list_selected_count(&app.tree.list), 1)
+	testing.expect(t, ui.list_is_selected(&app.tree.list, root + 1))
+	testing.expect_value(t, app.tree.rows_derived, 0)
+	testing.expect_value(t, app.tree.offsets_made, 0)
+	return cost
+}
+
+@(test)
+indexed_viewport_cost :: proc(t: ^testing.T) {
+	small := indexed_cost(t, 1_000)
+	large := indexed_cost(t, 1_000_000)
+	testing.expect_value(t, large.built, small.built)
+	testing.expect_value(t, large.measured, small.measured)
+	testing.expect_value(t, large.uploaded, small.uploaded)
+	testing.expect(t, large.allocations <= small.allocations + 4)
+	testing.expect(t, large.bytes <= small.bytes + 4096)
+}
