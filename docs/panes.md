@@ -1,5 +1,21 @@
 # Splitter, panes, accordion, reorderable lists (`src/ui/split.fm`, `src/ui/panes.fm`, `src/ui/reorder.fm`)
 
+## Centred reading column
+
+Call `ui.reading_column` with the available frame pixels, preferred logical width and zoom.
+Use `margin` on each side of the content and `width` for the text. Both results are in frame pixels.
+Build the handles in the fixed parent. Pass the scroll box's top relative to that parent and its height.
+
+```formula
+c := ui.reading_column(available, app.width, zoom)
+if ui.reading_column_handles("article", width_label, c, &app.width, 240, 1800, top, height) {
+    save_width(app.width)
+}
+```
+
+The handles change the logical width while dragging. The result signals release or a completed keyboard action.
+If the window constrains the column, the handles disappear and the preference stays intact.
+
 ## `ui.splitter`
 
 A handle between two panes. The app keeps the size of one pane, passes it by pointer and persists it when the

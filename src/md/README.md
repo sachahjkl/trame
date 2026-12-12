@@ -40,6 +40,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/markdown-viewport.md](features/markdown-viewport.md): block heights, list alignment and anchoring inside an existing scroll box.
+
 - [features/layout-inspector.md](features/layout-inspector.md): the measured and final sizes of a widget and the parents that constrain it
 
 - [features/widget-keys.md](features/widget-keys.md): how path segments keep widget state separate when a list changes order

@@ -54,6 +54,9 @@ files in the list, copied the words.
 
 ## Rows built only in view
 
+When a program selects a box, record its endpoint rows immediately. A jump before the next layout can
+otherwise remove the selected box before the selection pass first records its row.
+
 A container that builds only the rows near the view (`trame:diff`'s view, a lazy column) loses the boxes of a selection
 whose ends scroll out, and a selection whose box is gone ends. A drag that autoscrolls past a screen took its first row
 out, and the selection went. Two facts are needed, nothing more:

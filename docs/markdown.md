@@ -12,6 +12,29 @@ markdown.view(&doc, "note", text, cfg)              // at each build
 markdown.doc_destroy(&doc)                          // when the text is no longer shown (none needed in an arena)
 ```
 
+## Long previews in an existing scroll box
+
+On a worker, call `markdown.viewport_prepare(&doc, source)` once per revision. Keep the source alive.
+Transfer the prepared document to the interface thread. Use one document per viewport.
+
+```formula
+if ui.parent(scroll) {
+    first, last := markdown.viewport(&doc, "preview", scroll, options, size = 18)
+}
+```
+
+Give the document the full vertical content of a clipped scroll box with vertical overflow.
+The result is the half-open block range with overscan. The default margin is half a screen on each side.
+Pass `overscan` in frame pixels to change it. Up to two additional blocks keep selection endpoints alive.
+Keep the ID stable across zoom and width changes. Call `markdown.doc_destroy` when the preview closes.
+
+For other variable-height content, use a dedicated `ui.Virtual_List` as a height index.
+Call `ui.vlist_index_reset(&index, count, estimate)` on the worker. Use a positive estimate.
+Call `ui.vlist_place(&index, i, height)` when a row has a measured height. Use the same units for both.
+Read offsets with `ui.vlist_row_top` and locate rows with `ui.vlist_row_at`.
+While `ui.scrollbar_thumb_held(ui.current_state(), scroll)` is true, let the pointer control the offset.
+Free the index with `ui.vlist_destroy`.
+
 ## The cache: a text is read when it changes
 
 `Doc` keeps the blocks of the text it was given with where that text lies and how long it is. `view` (or `read`)
