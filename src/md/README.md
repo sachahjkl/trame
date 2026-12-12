@@ -40,6 +40,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [infrastructure/geometry-matrix.md](infrastructure/geometry-matrix.md): pair coverage, toolbar actions and failure replay.
+
 - [features/launch-focus.md](features/launch-focus.md): transfer focus from a Wayland gesture to a launched application.
 
 - [features/markdown-viewport.md](features/markdown-viewport.md): block heights, list alignment and anchoring inside an existing scroll box.

@@ -8,6 +8,32 @@ builds an interface, the failure hooks, and on Linux the native text library. A 
 A new package is a line of the list in
 `tools/run_tests/main.fm`.
 
+## Toolbar geometry and behavior
+
+Run `./build/run_tests geometry_matrix` in the development shell. The test uses an offscreen renderer.
+It checks each pair of settings in 27 rows (`pair-0` through `pair-26`):
+
+- Client size in pixels: 1280×800, 640×480 or 800×600.
+- Display scale and font scale, independently: 1, 1.5 or 2.
+- Density: normal, compact or touch.
+- Labels: English, long French or doubled English.
+- Palette: light, dark or high contrast.
+- Action: Statistics or Files. Motion: enabled or reduced.
+
+Three extra rows pin the wide toolbar (`stats`), French overflow (`stats-long`) and high-contrast touch controls (`file-actions`).
+The toolbar takes 80% of the width. The test activates the action by keyboard and then by pointer.
+It checks the current count, accessible name, checked state and bounds before and after each activation.
+
+To replay one row, set its ID and initial counter (seed from 0 to 9999, default 97):
+
+```sh
+TRAME_MATRIX_CASE=stats-long TRAME_MATRIX_SEED=97 ./build/run_tests geometry_matrix
+```
+
+If a toolbar check fails, open `build/session/toolbar_matrix/case.txt`.
+It gives the replay command, diagnostic ID, focus path, inputs and label.
+Compare `failure_tree.txt` (box coordinates) with `failure.png` (the failed frame).
+
 ## A test never reaches the person (Linux)
 
 Every test process isolates its own environment before its main, whatever started it (`base.isolated_env`): `DISPLAY`
