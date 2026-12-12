@@ -256,6 +256,7 @@
         preCommitCheck.shellHook
         + ''
           export LD_LIBRARY_PATH=${lib.makeLibraryPath runtime}
+          export TRAME_TEST_ATSPI=${pkgs.at-spi2-core}
           # (the renderer's tests: lavapipe, Mesa's Vulkan on the CPU, and the validation layer they run under,
           # TOOLKIT_VULKAN_VALIDATION=1; tools/run_tests and trame desktop_tests set both)
           export TRAME_TEST_LAVAPIPE=${pkgs.mesa}/share/vulkan/icd.d/lvp_icd.x86_64.json

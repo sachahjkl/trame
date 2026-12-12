@@ -1,0 +1,91 @@
+#+build linux
+#module atspi
+
+#import "std:os"
+#import "std:memory"
+#import "std:strings"
+#import "std:sys/posix"
+#import "std:threads"
+time :: #import "std:temporal"
+fmt :: #import "std:format"
+#import "trame:host"
+#import "trame:base"
+#import "trame:ui"
+
+TEXT :: "Ae\u0301🙂B"
+
+draw :: proc(h: ^host.Host, size: host.Vec2) {
+	ui.next({width = ui.fill()})
+	ui.line_edit("###unicode", (^ui.Line_Edit)(h.user))
+}
+
+window :: proc() {
+	shared: host.Shared
+	h := memory.new(host.Host) or_else nil
+	field: ui.Line_Edit
+	ui.line_edit_set(&field, TEXT)
+	defer ui.line_edit_destroy(&field)
+	if !host.host_open(h, &shared, {title = "Trame Unicode", size = {320, 160}}, draw, &field) { os.exit(1) }
+	defer host.host_close(h)
+	host.host_show(h)
+	for {
+		host.hosts_wait({h})
+		host.host_frame(h)
+	}
+}
+
+Range :: struct { start, end: i32 }
+
+client :: proc() -> string {
+	path := fmt.temp("{}/lib/libatspi.so.0", os.get_env("TRAME_TEST_ATSPI", context.temp_allocator))
+	lib := posix.dlopen(strings.clone_to_cstring(path, context.temp_allocator) or_else nil, posix.RTLD_NOW)
+	if lib == nil { return "cannot open libatspi" }
+	init := transmute(proc "c" () -> i32)(posix.dlsym(lib, "atspi_init"))
+	desktop := transmute(proc "c" (i32) -> rawptr)(posix.dlsym(lib, "atspi_get_desktop"))
+	count := transmute(proc "c" (rawptr, rawptr) -> i32)(posix.dlsym(lib, "atspi_accessible_get_child_count"))
+	child := transmute(proc "c" (rawptr, i32, rawptr) -> rawptr)(posix.dlsym(lib, "atspi_accessible_get_child_at_index"))
+	text := transmute(proc "c" (rawptr) -> rawptr)(posix.dlsym(lib, "atspi_accessible_get_text_iface"))
+	get := transmute(proc "c" (rawptr, i32, i32, rawptr) -> cstring)(posix.dlsym(lib, "atspi_text_get_text"))
+	add := transmute(proc "c" (rawptr, i32, i32, rawptr) -> i32)(posix.dlsym(lib, "atspi_text_add_selection"))
+	selection := transmute(proc "c" (rawptr, i32, rawptr) -> ^Range)(posix.dlsym(lib, "atspi_text_get_selection"))
+	iterate := transmute(proc "c" (rawptr, i32) -> i32)(posix.dlsym(lib, "g_main_context_iteration"))
+	if init == nil || desktop == nil || count == nil || child == nil || text == nil ||
+	   get == nil || add == nil || selection == nil || iterate == nil { return "missing libatspi symbol" }
+	if init() != 0 { return "atspi_init failed" }
+	root := desktop(0)
+	if root == nil { return "no registry desktop" }
+	start := time.monotonic_now()
+	for time.monotonic_since(start) < 10 * time.Second {
+		iterate(nil, 0)
+		if count(root, nil) > 0 { break }
+		threads.sleep(20 * time.Millisecond)
+	}
+	if count(root, nil) != 1 { return "expected one application in the registry" }
+	node := child(root, 0, nil)
+	for _ in 0 ..< 10 {
+		if node == nil { return "missing accessible child" }
+		if field := text(node); field != nil {
+			if string(get(field, 0, -1, nil)) != TEXT || string(get(field, 1, 4, nil)) != "e\u0301🙂" { return "wrong Unicode text" }
+			if add(field, 2, 4, nil) != 0 { return "selection split a combining sequence" }
+			if add(field, 1, 4, nil) == 0 { return "AddSelection failed" }
+			for time.monotonic_since(start) < 12 * time.Second {
+				if r := selection(field, 0, nil); r != nil && r.start == 1 && r.end == 4 { return "" }
+				threads.sleep(20 * time.Millisecond)
+			}
+			return "selection did not reach the editor"
+		}
+		if count(node, nil) != 1 { return "expected one child en route to the text field" }
+		node = child(node, 0, nil)
+	}
+	return "text field not found"
+}
+
+main :: proc() {
+	display := os.get_env(base.ISOLATION_DISPLAY_ENV, context.temp_allocator)
+	if len(os.args) != 2 || display == "" || os.get_env("DISPLAY", context.temp_allocator) != display { os.exit(1) }
+	if os.get_env("DBUS_SESSION_BUS_ADDRESS", context.temp_allocator) != fmt.temp("unix:path={}/bus", os.get_env("XDG_RUNTIME_DIR", context.temp_allocator)) { os.exit(1) }
+	if os.args[1] == "window" { window(); return }
+	if os.args[1] != "client" { os.exit(1) }
+	if why := client(); why != "" { _ = os.write_standard_output(fmt.temp("AT-SPI: {}\n", why)); os.exit(1) }
+	_ = os.write_standard_output("AT-SPI: registry discovery, Unicode text and selection [1, 4) passed\n")
+}

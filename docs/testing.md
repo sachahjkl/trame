@@ -72,6 +72,15 @@ The generated session drives the menu, palette, title field and language switch 
 It checks the update command against a local version and reopens the saved settings.
 The test also checks missing templates, invalid names, a manual edit and a concurrent directory creation.
 
+## AT-SPI discovery (Linux)
+
+In `nix develop`, run `./build/trame desktop_tests atspi` explicitly. The default desktop suite skips this test.
+The development shell sets `TRAME_TEST_ATSPI` to the at-spi2-core prefix.
+The test starts Xvfb, a private D-Bus session and the AT-SPI launcher with accessibility enabled.
+The accessibility bus starts its own registry. One process shows a Trame line editor.
+Another uses libatspi to find it from the registry desktop, read text and select a combining sequence and an emoji.
+The client reads the selection back after the editor publishes it. The client has a 20-second limit.
+
 ## A test never reaches the person (Linux)
 
 Every test process isolates its own environment before its main, whatever started it (`base.isolated_env`): `DISPLAY`

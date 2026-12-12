@@ -12,7 +12,8 @@ toolbox :: #import "../../src/toolbox"
 #import "base:target"
 #import "std:threads"
 
-// desktop_tests [x11|randr|wayland]: the Linux backends against real servers, on a virtual desktop nobody sees (tests/linux_desktop):
+// desktop_tests [x11|randr|wayland|atspi]: the Linux backends on a private virtual desktop (tests/linux_desktop).
+// Only the explicit atspi mode starts a private session bus and accessibility registry.
 // under Xvfb with a window manager (x11), under Xorg's dummy driver with two monitors of 60 and 144 Hz (randr), then under a
 // headless Wayland compositor (wayland). Never on a person's desktop: DISPLAY and WAYLAND_DISPLAY are the command's own, and so are
 // XDG_RUNTIME_DIR, the session bus (none) and xdg-open (tests/linux_desktop/xdg_open). Needs Xvfb, openbox, xdotool, xclip, xprop,
@@ -135,9 +136,61 @@ EndSection
 // (what sway_start's config does not say: the output's mode is its Sway_Options.output)
 SWAY_CONF :: "focus_on_window_activation focus\ndefault_border none\n"
 
+@(private = "file")
+atspi_desktop :: proc(d: ^Desk, run_dir, exe: string) -> string {
+	core := os.get_env("TRAME_TEST_ATSPI", context.temp_allocator)
+	if core == "" { return "set TRAME_TEST_ATSPI to the at-spi2-core prefix" }
+	env_unset(d, "DISPLAY")
+	env_unset(d, "WAYLAND_DISPLAY")
+	env_unset(d, "WAYLAND_SOCKET")
+	env_unset(d, "AT_SPI_BUS_ADDRESS")
+	env_unset(d, "XAUTHORITY")
+	env_unset(d, "DBUS_STARTER_ADDRESS")
+	env_unset(d, "DBUS_STARTER_BUS_TYPE")
+	env_set(d, "HOME", d.out)
+	env_set(d, "XDG_DATA_HOME", d.out)
+	env_set(d, "XDG_CONFIG_HOME", d.out)
+	env_set(d, "XDG_CACHE_HOME", d.out)
+	// The launcher can start the system dbus-daemon, which needs its own libdbus.
+	env_unset(d, "LD_LIBRARY_PATH")
+	env_set(d, "GSETTINGS_BACKEND", "memory")
+	env_set(d, "XDG_DATA_DIRS", join({core, "share"}))
+	address := fmt.temp("unix:path={}/bus", run_dir)
+	env_set(d, "DBUS_SESSION_BUS_ADDRESS", address)
+	// Only use a display number that our own server has allocated.
+	if !start(d, "display", "Xvfb", "-displayfd", "1", "-nolisten", "tcp", "-noreset") { return "Xvfb failed" }
+	display := ""
+	for _ in 0 ..< 100 {
+		if data, err := os.read_entire_file(join({d.out, "display"}), context.temp_allocator); err == .None && strings.contains(string(data), "\n") {
+			rows, _ := strings.split_lines(string(data), context.temp_allocator)
+			for row in rows {
+				if row != "" && strings.trim(row, "0123456789") == "" { display = row; break }
+			}
+			if display != "" { break }
+		}
+		threads.sleep(50 * time.Millisecond)
+	}
+	if display == "" { return "Xvfb did not allocate a display" }
+	env_set(d, "DISPLAY", fmt.temp(":{}", display))
+	env_set(d, base.ISOLATION_DISPLAY_ENV, fmt.temp(":{}", display))
+	if !start(d, "bus", "dbus-daemon", "--session", "--nofork", fmt.temp("--address={}", address)) ||
+	   !until(d, 40, "gdbus", "call", "--session", "--dest", "org.freedesktop.DBus", "--object-path", "/org/freedesktop/DBus", "--method", "org.freedesktop.DBus.ListNames") { return "private session bus failed" }
+	if !start(d, "launcher", join({core, "libexec", "at-spi-bus-launcher"}), "--launch-immediately", "--a11y=1") ||
+	   !until(d, 5, "gdbus", "wait", "--session", "--timeout", "1", "org.a11y.Bus") ||
+	   !run_env(d, 5 * time.Second, "address", "gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress") { return "AT-SPI launcher failed" }
+	env_set(d, "LD_LIBRARY_PATH", os.get_env("LD_LIBRARY_PATH", context.temp_allocator))
+	if !start(d, "window", exe, "window") { return "AT-SPI window failed" }
+	ok := run_env(d, 20 * time.Second, "client", exe, "client")
+	for log in ([]string{"bus", "launcher", "window", "client"}) {
+		if ok && log != "client" { continue }
+		if data, err := os.read_entire_file(join({d.out, log}), context.temp_allocator); err == .None { _ = os.write_standard_output(string(data)) }
+	}
+	return ok ? "" : "AT-SPI client failed"
+}
+
 run_desktop_tests :: proc(args: []string) -> string {
 	only := len(toolbox.plain_args(args)) > 0 ? toolbox.plain_args(args)[0] : ""
-	if only != "" && only != "x11" && only != "randr" && only != "wayland" { return "x11, randr or wayland" }
+	if only != "" && only != "x11" && only != "randr" && only != "wayland" && only != "atspi" { return "x11, randr, wayland or atspi" }
 	toolbox.guard_groups()
 	d := Desk{root = toolkit_root()}
 	d.out = fmt.temp("{}/trame_desktop_{}", os.get_env("TMPDIR", context.temp_allocator) != "" ? os.get_env("TMPDIR", context.temp_allocator) : "/tmp", os.pid())
@@ -162,6 +215,12 @@ run_desktop_tests :: proc(args: []string) -> string {
 
 	tests := join({d.root, "tests", "linux_desktop"})
 	cols := toolbox.toolkit_collections(d.root)
+	if only == "atspi" {
+		if why := build_native_default(d.root); why != "" { return why }
+		exe := join({bin, "atspi"})
+		if !toolbox.formula_build_exe({pkg = join({tests, "atspi"}), out = exe, root = d.root, collections = cols, link_native = true, link_fontconfig = true}) { return "building AT-SPI test failed" }
+		return atspi_desktop(&d, run_dir, exe)
+	}
 	if !toolbox.formula_build_exe({pkg = join({tests, "virtual_pointer"}), out = join({bin, "virtual_pointer"}), root = d.root, collections = cols}) { return "building virtual_pointer failed" }
 	if !toolbox.formula_build_exe({pkg = join({tests, "drag_peer"}), out = join({bin, "drag_peer"}), root = d.root, collections = cols}) { return "building drag_peer failed" }
 	if !toolbox.formula_build_exe({pkg = join({tests, "xdg_open"}), out = join({bin, "xdg-open"}), root = d.root, collections = cols}) { return "building xdg_open failed" }

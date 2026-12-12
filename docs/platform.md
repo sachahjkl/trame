@@ -425,9 +425,10 @@ reads `org.freedesktop.appearance color-scheme` and `watch_color_scheme(cb)` fir
 
 ### Accessibility, IME, and the smaller services
 
-- **Accessibility** (`a11y_linux.fm`): a minimal **AT-SPI 2** bridge over D-Bus (the a11y bus address from
-  `org.a11y.Bus.GetAddress`), exposing the window's tree (roles, names, states, bounds) and the `Action` interface's
-  Invoke / Focus from the toolkit's neutral `A11y_Update`. Nothing is built while no assistive technology connects.
+- **Accessibility** (`a11y_linux.fm`): when `org.a11y.Status.IsEnabled` is true, each window connects to the bus
+  from `org.a11y.Bus.GetAddress`. It registers an application root with the desktop registry via `Socket.Embed`.
+  Clients can follow object paths to read roles, names, states and bounds, invoke actions and request focus.
+  Text fields expose text, caret and selection offsets in Unicode scalars. A selection cannot split a grapheme.
 - **IME** (`ime.fm` + `ime_wl_linux.fm`): **Wayland `zwp_text_input_v3`** commits text as `.Text` events (the same
   path as a typed key) and exposes the preedit through `ime_preedit`; `ime_set_cursor_rect` places the candidate
   window. What the protocol sends is pending until its `done`: `Ime_Compose` (`ime.fm`, pure: `tests/ime`) keeps it and makes
@@ -450,9 +451,9 @@ reads `org.freedesktop.appearance color-scheme` and `watch_color_scheme(cb)` fir
 
 ### Known gaps
 
-- **AT-SPI** is a minimal bridge (root tree, names, DoAction) that answers calls but does not register with the
-  desktop: a screen reader such as Orca does not find the window yet. The full surface (registration, Text ranges,
-  Collection, per-node objects at their own paths) is what AccessKit's `accesskit_unix` adapter would give.
+- **AT-SPI**: clients query individual objects. The bridge does not implement `Collection` or bulk `Cache.GetItems`.
+  Some versions of libatspi log a warning before querying individual objects.
+  See [the registry discovery test](testing.md#at-spi-discovery-linux).
 - **Input**: no dead keys or Compose sequences on X11, no touch on Wayland. X11 has no pen: the toolkit does not use
   XInput 2, so a pen there is the mouse the X server makes of it, with no pressure.
 
