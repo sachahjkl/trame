@@ -149,7 +149,7 @@ and its memory, the views, the texts in the user's language.
 - [features/updates.md](features/updates.md): a program's updates around its Updater (`prefs_page.Updates`): why in `prefs_page` and not `update`, update.auto read at each follow, the installed copy's manifest on a chore and why not on the updater's thread, once per version
 - [features/quit.md](features/quit.md): a running program closed before its install: `--status`'s `quit: yes`, `--quit` through the single instance (`instance.MESSAGE_QUIT`), then the processes of the installed file ended (`process.processes_of`); why the installed copy is asked and not the new file, why by full path and never by name
 - [features/secrets.md](features/secrets.md): a secret sealed for the user's account (`trame:secrets`): DPAPI on Windows, the Secret Service on Linux; why a field with a mark and a version, why the Linux field names its item, why a locked keyring is no store, why the program decides what to do without a store; refused: a key of our own, libsecret, a cache of the service's state in the toolkit
-- [features/log-view.md](features/log-view.md): bounded worker snapshots, selection and tail following.
+- [features/log-view.md](features/log-view.md): bounded worker snapshots, selection and following either edge.
 - [features/wizard.md](features/wizard.md): keep drafts and reject stale validation replies.
 - [features/token-field.md](features/token-field.md): validate pasted values without interrupting composition.
 - [features/chart.md](features/chart.md): retain extrema, gaps and the original reading in a reduced plot.

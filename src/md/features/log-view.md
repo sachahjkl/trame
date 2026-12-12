@@ -11,5 +11,9 @@ Publish only the requested filter generation and increasing revisions. Keep the 
 A contiguous range has two endpoints. Use single-cursor list navigation and extend the range with Shift.
 Avoid an explicit set: selecting all must cost the same as selecting one row.
 Intersect the range with surviving records before resolving the cursor. Preserve the first visible sequence across eviction.
-Reading pauses following, even when a short result fits. Only End or scrolling back to the bottom resumes it.
+Keep producer sequences increasing. The worker orders the snapshot, including its copy buffer, for display.
+This keeps range selection, eviction and copying in screen order without reversing a batch in a frame.
+Reading pauses following, even when a short result fits. The follow edge is explicit: Home at the head, End at the tail.
+Keep selection and pointer handling in the view. A caller can draw cells inside a visible row and open a menu
+by sequence. A display index can point to a different record even before the menu opens.
 Severity is text because colour alone loses information in high contrast.

@@ -18,7 +18,11 @@ Log_Filter :: struct {
 	contains: string,
 }
 
+Log_Order :: enum { Ascending, Descending }
+Log_Follow :: enum { Tail, Head }
+
 Log_Snapshot :: struct {
+	order: Log_Order,
 	generation, revision: u64,
 	rows: []Log_Record,
 	ids: []u64,
@@ -29,8 +33,9 @@ Log_Snapshot :: struct {
 }
 
 // Keep messages together so even Copy All returns a slice.
-log_snapshot :: proc(input: []Log_Record, capacity: int, revision: u64, filter: Log_Filter = {}) -> (out: Log_Snapshot) {
+log_snapshot :: proc(input: []Log_Record, capacity: int, revision: u64, filter: Log_Filter = {}, order: Log_Order = .Ascending) -> (out: Log_Snapshot) {
 	assert(capacity > 0 && revision > 0)
+	out.order = order
 	out.generation, out.revision = filter.generation, revision
 	rows := input[max(0, len(input) - capacity):]
 	bytes, messages, count := 0, 0, 0
@@ -48,7 +53,8 @@ log_snapshot :: proc(input: []Log_Record, capacity: int, revision: u64, filter: 
 	out.ids, _ = memory.make_slice(u64, count, context.allocator)
 	out.positions = collections.map_make(u64, int, count, context.allocator)
 	n, offset := 0, 0
-	for row in rows {
+	for i in 0 ..< len(rows) {
+		row := rows[order == .Descending ? len(rows)-1-i : i]
 		if filter.contains != "" && !strings.contains(row.text, filter.contains) { continue }
 		out.rows[n] = row
 		r := &out.rows[n]
@@ -82,6 +88,7 @@ log_snapshot_destroy :: proc(data: ^Log_Snapshot) {
 }
 
 Log_View :: struct {
+	follow: Log_Follow,
 	filter: Log_Filter,
 	data: Log_Snapshot,
 	list: Virtual_List,
@@ -108,7 +115,13 @@ log_view_destroy :: proc(st: ^Log_View) {
 	st^ = {}
 }
 
-Log_Action_Kind :: enum { None, Copy, Reveal, Request_Older }
+Log_Action_Kind :: enum { None, Copy, Reveal, Request_Older, Context_Menu }
+
+Log_Options :: struct {
+	draw_row: proc(record: Log_Record, user: rawptr),
+	user: rawptr,
+	row_height: f32,
+}
 
 Log_Action :: struct {
 	kind: Log_Action_Kind,
@@ -119,42 +132,46 @@ Log_Action :: struct {
 }
 
 @(private = "file")
-log_lower_bound :: proc(ids: []u64, sequence: u64) -> int {
+log_lower_bound :: proc(ids: []u64, sequence: u64, descending: bool) -> int {
 	lo, hi := 0, len(ids)
 	for lo < hi {
 		mid := lo + (hi - lo) / 2
-		if ids[mid] < sequence { lo = mid + 1 } else { hi = mid }
+		before := descending ? ids[mid] > sequence : ids[mid] < sequence
+		if before { lo = mid + 1 } else { hi = mid }
 	}
 	return lo
 }
 
-log_view :: proc(id: string, st: ^Log_View) -> (action: Log_Action) {
+log_view :: proc(id: string, st: ^Log_View, options: Log_Options = {}) -> (action: Log_Action) {
 	data, v := &st.data, &st.list
+	descending := data.order == .Descending
+	head := st.follow == .Head
 	ids := data.ids
 	n := len(ids)
 	v.no_typeahead = true
 	v.sel, v.range_start = -1, nil
 	if st.cursor != 0 && n > 0 {
-		lo := log_lower_bound(ids, min(st.start, st.cursor))
-		hi := max(st.start, st.cursor)
-		end := log_lower_bound(ids, hi)
+		backward := descending ? st.cursor > st.start : st.cursor < st.start
+		lo := log_lower_bound(ids, backward ? st.cursor : st.start, descending)
+		hi := backward ? st.start : st.cursor
+		end := log_lower_bound(ids, hi, descending)
 		if end == n || ids[end] != hi { end -= 1 }
 		if lo <= end {
-			v.sel, v.range_start = st.cursor < st.start ? lo : end, st.cursor < st.start ? end : lo
+			v.sel, v.range_start = backward ? lo : end, backward ? end : lo
 		}
 	}
 	changed := v.ids_version != data.revision
-	h := max(tree_row_height(), 1)
+	h := max(options.row_height > 0 ? options.row_height : tree_row_height(), 1)
 	b := box_from_key(v.key)
 	if b != nil && b.view_target.y != st.target {
-		st.paused = b.view_target.y < max(0, vlist_total(v) - b.size.y) - 0.5
+		st.paused = head ? b.view_target.y > 0.5 : b.view_target.y < max(0, vlist_total(v) - b.size.y) - 0.5
 	}
 	if b != nil && b.size.y > 0 && (changed || v.est != h) {
 		limit := max(0, f32(n) * h - b.size.y)
 		if !st.paused {
-			view_jump(b, limit)
+			view_jump(b, head ? 0 : limit)
 		} else if st.first_visible_sequence != 0 {
-			at := log_lower_bound(ids, st.first_visible_sequence)
+			at := log_lower_bound(ids, st.first_visible_sequence, descending)
 			view_jump(b, min(limit, f32(at) * h + max(0, b.view_off.y - v.anchor_top)))
 		}
 		v.has_anchor = false
@@ -166,19 +183,19 @@ log_view :: proc(id: string, st: ^Log_View) -> (action: Log_Action) {
 			if event.mods == {.Ctrl} && event.key == .A && n > 0 {
 				v.range_start, v.sel = 0, n - 1
 				st.paused = true
-			} else if event.mods == {.Ctrl} && event.key == .Home && n > 0 {
-				action = {kind = .Request_Older, first = ids[0]}
+			} else if event.mods == {.Ctrl} && event.key == (descending ? .End : .Home) && n > 0 {
+				action = {kind = .Request_Older, first = ids[descending ? n-1 : 0]}
 			} else if event.mods == {} || event.mods == {.Shift} {
 				to, move := item_move_target(event.key, v.sel, n, 1, .Lines, max(1, v.page_rows - 1))
 				if !move { continue }
 				if event.mods == {} || v.sel < 0 { v.range_start = to }
 				v.sel, v.reveal = to, LIST_REVEAL_FRAMES
-				st.paused = event.key != .End || event.mods != {}
+				st.paused = event.key != (head ? .Home : .End) || event.mods != {}
 			} else { continue }
 			s.events.consumed.data[i] = true
 		}
 	}
-	shown, ok := vlist_open(id, v, ids, nil, nil, data.revision, &data.positions)
+	shown, ok := vlist_open(id, v, ids, nil, nil, data.revision, &data.positions, h)
 	b = parent_box()
 	defer {
 		vlist_end(shown, ok)
@@ -186,24 +203,36 @@ log_view :: proc(id: string, st: ^Log_View) -> (action: Log_Action) {
 	}
 	before := b.view_target.y
 	limit := max(0, vlist_total(v) - b.size.y)
-	if before < st.target && before < limit - 0.5 { st.paused = true }
-	if before > st.target && before >= limit - 0.5 && v.reveal == 0 && !changed { st.paused = false }
-	if !st.paused && b.size.y > 0 && before != limit {
-		view_jump(b, limit)
+	edge := head ? f32(0) : limit
+	if before != st.target {
+		if abs(before - edge) > 0.5 { st.paused = true }
+		else if v.reveal == 0 && !changed { st.paused = false }
+	}
+	if !st.paused && b.size.y > 0 && before != edge {
+		view_jump(b, edge)
 		gs().anim_busy = true
 	}
 	st.target = b.view_target.y
 	st.first_visible_sequence = n > 0 ? ids[vlist_row_at(v, b.view_off.y)] : 0
 	for i in shown.first ..< shown.last {
 		r := data.rows[i]
-		text := fmt.temp("{}  {}  {}  {}", r.timestamp, r.severity, r.source, r.text)
+		text := r.text
+		if options.draw_row == nil { text = fmt.temp("{}  {}  {}  {}", r.timestamp, r.severity, r.source, r.text) }
 		next({height = px(h)})
 		row := list_row_named(&v.list, i, text, fmt.temp("###tree_id_{}", r.sequence))
 		if row.pressed || row.right_clicked {
+			if row.right_clicked { action = {kind = .Context_Menu, first = r.sequence} }
 			if .Shift not_in row.mods || v.range_start == nil { v.range_start = i }
 			st.paused = true
 		}
 		if parent(row.box) {
+			if options.draw_row != nil {
+				// The virtual list also builds a margin for scrolling. Keep costly cells out of it.
+				top := vlist_row_top(v, i) - b.view_off.y
+				if top < b.size.y && top + h > 0 { options.draw_row(r, options.user) }
+				if b.size.y == 0 { gs().anim_busy = true }
+				continue
+			}
 			next({width = fill(), height = px(h)})
 			// A diagnostic can contain the label separator "##".
 			cell := build_box({.Draw_Text}, "###record")
@@ -214,6 +243,7 @@ log_view :: proc(id: string, st: ^Log_View) -> (action: Log_Action) {
 	if v.sel >= 0 && v.sel < n {
 		start := v.range_start.? or_else v.sel
 		st.start, st.cursor = ids[start], ids[v.sel]
+		if action.kind == .Context_Menu { return }
 		if v.activated {
 			action = {kind = .Reveal, first = st.cursor, source = data.rows[v.sel].source}
 		} else if v.focused && key_press(.C, {.Ctrl}) {
