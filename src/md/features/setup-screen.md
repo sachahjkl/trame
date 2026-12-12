@@ -43,6 +43,11 @@ Refused:
 
 ## Subtle points
 
+The dialog owns a job only after its worker starts. A failed start must not run the job on the interface
+thread. Even a read shares the dispatch path with removal, which checks files with `os.lstat`.
+Release the unpublished inputs and report the failure. Keep the last facts and leave an initial read
+unknown. An empty result can falsely offer an install. Never retry a destructive action automatically.
+
 - The settings' Installation page (`src/setup/page.fm`) keeps its own denser layout: it lives inside the settings,
   which have their own header.
 - The ids the tests and the programs' automation find stay (`setup_install`, `setup_uninstall`, `setup_tile_<k>`,

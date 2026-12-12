@@ -52,6 +52,9 @@ A program does not drive the dialog by hand: `prefs_page.Install` ([prefs_page.m
 holds it, opens it at a start, keeps the answer and shows the Installation page of the settings. The calls below are
 what that object makes.
 
+If a worker cannot start, Setup releases the job and shows an error. It keeps the last known installation
+state. If the first read fails, reopen Setup to retry. Setup never runs the job on the interface thread.
+
 ## The page of the settings
 
 `page(d, o, em) -> Event` draws the same `Dialog` in the flow of a page (the settings' Installation page): the program and
