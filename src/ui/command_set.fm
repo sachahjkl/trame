@@ -1,0 +1,105 @@
+#module ui
+
+fmt :: #import "std:format"
+#import "std:collections"
+#import "std:memory"
+#import "../i18n"
+
+// A reason disables the action. Hidden actions do not claim their shortcuts.
+Command_State :: struct {
+	hidden:   bool,
+	disabled: bool,
+	reason:   string,
+	checked:  bool,
+}
+
+// The table is borrowed. Only synchronous callbacks use positions in the current table.
+Command_Set :: struct($App: typeid) {
+	app:   ^App,
+	state: proc(app: ^App, index: int) -> Command_State,
+	run:   proc(app: ^App, index: int),
+	table: []Command,
+	index: collections.Map(string, int),
+	version: u64,
+}
+
+// Validate the replacement before dropping the working set. Plugins can add or remove commands between builds.
+command_set_table :: proc(set: ^Command_Set($App), table: []Command) -> []string {
+	errors := command_ids_check(table)
+	if len(errors) != 0 { return errors }
+	collections.clear(&set.index)
+	for c, i in table { collections.set(&set.index, c.id, i) }
+	set.table = table
+	set.version += 1
+	return nil
+}
+
+command_set_destroy :: proc(set: ^Command_Set($App)) {
+	collections.destroy(&set.index)
+	set^ = {}
+}
+
+@(private = "file")
+command_blocked :: proc(state: Command_State) -> bool {
+	return state.hidden || state.disabled || state.reason != ""
+}
+
+// A delayed result can refer to an action that moved, disappeared or lost its selection.
+command_run :: proc(set: ^Command_Set($App), id: string) -> bool {
+	i := collections.get(&set.index, id) or_return
+	if command_blocked(set.state(set.app, i)) { return false }
+	set.run(set.app, i)
+	return true
+}
+
+command_key :: proc(set: ^Command_Set($App), id: string) -> bool {
+	i := collections.get(&set.index, id) or_return
+	if !command_pressed(set.table[i], command_blocked(set.state(set.app, i))) { return false }
+	set.run(set.app, i)
+	return true
+}
+
+menu_command :: proc(set: ^Command_Set($App), id: string, label: string = "") -> bool {
+	i := collections.get(&set.index, id) or_return
+	state := set.state(set.app, i)
+	if state.hidden { return false }
+	c := set.table[i]
+	text := fmt.temp("{}###{}", label != "" ? label : i18n.tr(c.label), c.id)
+	row := menu_item(text, command_shortcut(c), state.checked, c.icon, command_blocked(state))
+	if state.reason != "" && row.box != nil && hovered_box_for(row.box) {
+		if tooltip() { tooltip_text(state.reason) }
+	}
+	return row.clicked && command_run(set, id)
+}
+
+toolbar_command :: proc(set: ^Command_Set($App), id: string) -> bool {
+	i := collections.get(&set.index, id) or_return
+	state := set.state(set.app, i)
+	if state.hidden { return false }
+	c := set.table[i]
+	return toolbar_tool(c.id, {command = c, on = state.checked, disabled = command_blocked(state), tip = state.reason}) && command_run(set, id)
+}
+
+// The palette copies the columns on a version change. Checked marks stay live.
+command_palette :: proc(set: ^Command_Set($App), p: ^Command_Palette) {
+	c := &p.commands
+	if c.made && c.user == set && c.version == set.version && c.keymap == state_keymap() &&
+		(c.keymap == nil || c.keymap_version == c.keymap.version) { return }
+	disabled := memory.make_slice(bool, len(set.table), context.temp_allocator) or { return }
+	hidden := memory.make_slice(bool, len(set.table), context.temp_allocator) or { return }
+	details := memory.make_slice(string, len(set.table), context.temp_allocator) or { return }
+	if c.user != set { c.made = false }
+	for _, i in set.table {
+		state := set.state(set.app, i)
+		disabled[i] = command_blocked(state)
+		hidden[i] = state.hidden
+		details[i] = state.reason
+	}
+	palette_commands(p, set.table, disabled, {
+		user = set, version = set.version, hidden = hidden, details = details,
+		checked = proc(user: rawptr, index: int) -> bool {
+			owner := (^Command_Set(App))(user)
+			return index >= 0 && index < len(owner.table) && owner.state(owner.app, index).checked
+		},
+	})
+}

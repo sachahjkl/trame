@@ -5,6 +5,29 @@ same table gives the key handling, the shortcut of a menu's line, a tooltip's te
 the keys: they cannot disagree. The person sets keys and aliases of their own from the palette (`ui.Keymap`, below):
 every reader follows them.
 
+## Shared command state
+
+Use `ui.Command_Set(App)` to share state and dispatch across controls. Only the application type is a parameter.
+Use stable IDs such as `view.status` or `plugin.notes.export`. Each segment contains lowercase ASCII letters,
+digits, underscores or hyphens. Empty segments and duplicate IDs in a table are errors. Dots do not create menus.
+
+Set `app`, `state` and `run` on the set. Both callbacks receive the application pointer and the current table index.
+Return a `ui.Command_State` from `state`. Set `hidden` to omit a command, or `disabled` to keep it visible.
+A nonempty `reason` disables the command and explains why. Set `checked` for selected commands.
+For live checks in the palette, set `toggle = true` on the command.
+
+1. Call `ui.command_set_table(&set, table)` between builds. If it returns errors, the previous table stays active.
+   The set borrows the table. Keep it alive while the set or palette uses it.
+2. Use `ui.menu_command(&set, "view.status", "Status bar")` inside a menu and `ui.toolbar_command(&set, "view.status")` inside a toolbar group.
+   Use `ui.command_key(&set, "view.status")` for its shortcut. Each returns true after dispatch.
+3. Call `ui.command_palette(&set, &palette)` before reading the palette. Increment `set.version` when availability, visibility or reasons change.
+   Replacing the table increments it automatically.
+4. For a choice from `&palette.commands.source`, call `ui.command_run(&set, choice.id)`. Keep the ID for delayed work.
+   Copy it if the choice expires. Never store the index. Missing or blocked commands return false.
+5. After destroying the palette, call `ui.command_set_destroy(&set)`.
+
+See [Fidget](../examples/fidget/shell.fm) for an application that uses a private enum.
+
 ![The palette with nothing typed: the program's commands under their groups with their keys, the prefixes at its foot (examples/showcase)](screenshots/showcase_palette.webp)
 
 ```formula

@@ -5,6 +5,21 @@ menus' and the tooltips' key texts, the palette's commands source and the sheet.
 table: what a key that types text may do, and where a window command's key works. The API is in
 [docs/commands.md](../../../docs/commands.md).
 
+## Stable command IDs
+
+Fidget listed Ctrl+J beside Always off, but the key toggles animations. A menu can shorten a label,
+not choose another shortcut. A command has one stable text ID such as `session.stats` or `view.zoom.reset`.
+Dots group names only. They imply neither a menu hierarchy nor permission to run a command.
+An application can index a fixed table with an enum. A plugin host can replace its table at runtime.
+Controls, preferences, aliases and deferred choices address commands by ID, never by ordinal.
+The application type is a parameter. No application must extend a toolkit enum to add an action.
+
+The application supplies a read of current state and a dispatch procedure. A dispatch can enqueue work
+for the end of the frame: a command can destroy the data that the current frame still reads.
+Controls hide unavailable features and show disabled actions with a reason. Dispatch reads state again
+because a palette result can outlive its context. Rebuild the palette's availability only on a change.
+Read checked marks live, without rebuilding the search index.
+
 ## The problem
 
 A key that types text is a printable key with no modifier or with Shift alone: a letter, a digit, a punctuation mark,

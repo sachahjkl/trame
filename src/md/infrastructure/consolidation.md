@@ -19,7 +19,7 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
 
 ## Commands and state
 
-- **1. One action.** The application owns the enum and indexes its table with it. Its stable text ID persists across
+- **1. One action.** The application can use an enum internally. Each command's stable text ID persists across
   versions. Trame owns presentation and routing, never a global list of application verbs. One state supplies visible,
   enabled, disabled reason and checked. Recheck availability at dispatch. Preserve deferred execution for commands
   that free data. Test Tower's Statistics through a toolbar, overflow menu, shortcut and palette, including a stale choice.
