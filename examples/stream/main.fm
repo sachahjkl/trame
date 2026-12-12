@@ -1,11 +1,10 @@
-// A thread that reads a stream (server-sent events, simulated) and hands each line to the interface with ui.post: no
+// A thread that reads a stream (server-sent events, simulated) and hands each batch to the interface with ui.post: no
 // lock nor queue of the app's own. The window sleeps between lines (0 % CPU) and wakes for each batch.
 //   ./build/trame build stream
 #module stream
 
 fmt :: #import "std:format"
 rand :: #import "std:random"
-#import "std:strings"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
 #import "trame:draw"
@@ -13,7 +12,6 @@ time :: #import "std:temporal"
 #import "trame:platform"
 #import "trame:render"
 #import "trame:ui"
-#import "std:collections"
 #import "std:memory"
 #import "std:os"
 
@@ -25,7 +23,8 @@ App :: struct {
 	theme:    ui.Theme,
 	ui_state: ui.State,
 	ui_font:  font.Font_Id,
-	lines:    collections.Array(string),
+	events:   ui.Log_View,
+	filter:   Atomic(u64),
 	received: int,
 	last_tick: time.Monotonic_Instant,
 	frames_requested: int,
@@ -39,20 +38,22 @@ App :: struct {
 
 KEEP_LINES :: 2000
 
-// Runs on the interface's thread (begin_build): the line is the app's from here.
-on_line :: proc(data: rawptr, word: u64) {
-	app := the_app
-	line := string(([^]u8)(rawptr((^u8)(data)))[:int(word)])
-	app.received += 1
-	collections.append(&app.lines, line)
-	if app.lines.count > KEEP_LINES {
-		memory.free(app.lines.data[0], context.allocator)
-		collections.ordered_remove(&app.lines, 0)
-	}
+on_batch :: proc(data: rawptr, word: u64) {
+	result := (^ui.Log_Snapshot)(data)
+	the_app.received = int(word)
+	_ = ui.log_publish(&the_app.events, result)
+	memory.free(result, context.allocator)
 }
 
-// A line that will never run (the window closed first): its text is freed.
-on_drop :: proc(data: rawptr, word: u64) { memory.free((^u8)(data), context.allocator) }
+on_drop :: proc(data: rawptr, word: u64) {
+	result := (^ui.Log_Snapshot)(data)
+	ui.log_snapshot_destroy(result)
+	memory.free(result, context.allocator)
+}
+
+event_filter :: proc(generation: u64) -> ui.Log_Filter {
+	return {generation, generation % 2 == 1 ? "token 1" : ""}
+}
 
 the_app: ^App
 
@@ -60,16 +61,32 @@ worker_proc :: proc(t: ^thread.Thread) {
 	app := (^App)(t.data)
 	rng: rand.Generator
 	n := 0
+	rows, _ := memory.make_slice(ui.Log_Record, KEEP_LINES, context.allocator)
+	defer memory.free(rows, context.allocator)
+	defer { for row in rows { memory.free(row.text, context.allocator) } }
+	generation, revision := u64(0), u64(0)
 	for !app.stop.load(.Acquire) {
 		count := 1
 		if b := app.burst.exchange(0, .Acq_Rel); b > 0 { count = int(b) }
-		if app.paused.load(.Acquire) && count == 1 { thread.sleep(time.from_milliseconds(50)); continue }
+		if app.paused.load(.Acquire) && count == 1 {
+			if app.filter.load(.Acquire) == generation { thread.sleep(time.from_milliseconds(50)); continue }
+			count = 0
+		}
+		generation = app.filter.load(.Acquire)
 		for _ in 0 ..< count {
+			slot := &rows[n % KEEP_LINES]
+			memory.free(slot.text, context.allocator)
 			n += 1
 			line := fmt.to_string("data: {{\"id\": {}, \"delta\": \"token {}\"}}", n, int(rand.next_bounded_u64(&rng, u64(100000))))
-			// Block (the default): a full ring makes this thread wait for the interface, no line is lost
-			if !ui.post(&app.ui_state, on_line, raw_data(line), u64(len(line))) { memory.free(line, context.allocator); return }
+			slot^ = {sequence = u64(n), source = "SSE", severity = "INFO", text = line}
 		}
+		ordered, _ := memory.make_slice(ui.Log_Record, min(n, KEEP_LINES), context.temp_allocator)
+		for i in 0 ..< len(ordered) { ordered[i] = rows[(n - len(ordered) + i) % KEEP_LINES] }
+		result, _ := memory.new(ui.Log_Snapshot, context.allocator)
+		revision += 1
+		result^ = ui.log_snapshot(ordered, KEEP_LINES, revision, event_filter(generation))
+		memory.free_all(context.temp_allocator)
+		if !ui.post(&app.ui_state, on_batch, result, u64(n)) { on_drop(result, 0); return }
 		thread.sleep(time.from_milliseconds(i64(30 + int(rand.next_bounded_u64(&rng, u64(90))))))
 	}
 }
@@ -88,17 +105,16 @@ build_ui :: proc(app: ^App) {
 		ui.spacer(ui.px(em * 0.4))
 		ui.next({width = ui.text_size(em), height = ui.px(em * 2)})
 		if ui.button("burst", "Burst of 20000").clicked { app.burst.store(20000, .Release) }
+		ui.next({width = ui.text_size(em), height = ui.px(em * 2)})
+		if ui.button("filter", app.events.filter.contains == "" ? "Token 1…" : "All events").clicked {
+			app.events.filter = event_filter(app.events.filter.generation + 1)
+			app.filter.store(app.events.filter.generation, .Release)
+		}
 		ui.spacer(ui.px(em * 0.6))
 	}
 	ui.next({width = ui.fill(), height = ui.fill()})
-	if ui.scroll_y("lines") {
-		// the newest lines (a long log would use ui.vlist)
-		from := max(0, app.lines.count - 200)
-		for line, i in collections.to_slice(&app.lines)[from:] {
-			ui.next({width = ui.fill(), height = ui.px(em * 1.5)})
-			ui.label(fmt.temp("{}###l{}", line, from + i))
-		}
-	}
+	action := ui.log_view("lines", &app.events)
+	if action.kind == .Copy { ui.window_clipboard_set(action.text) }
 }
 
 frame :: proc(app: ^App, inner: bool = false) {
@@ -147,7 +163,7 @@ main :: proc() {
 	if !ok { _ = os.write_standard_error("cannot load a UI font\n"); return }
 	draw.init(&app.dc, &app.r, &app.fonts)
 	ui.init(&app.ui_state, &app.fonts, &app.theme)
-	ui.post_configure(&app.ui_state, capacity = 256, overflow = .Block, per_build = 1000, on_drop = on_drop)
+	ui.post_configure(&app.ui_state, capacity = 4, overflow = .Block, on_drop = on_drop)
 	app.last_tick = time.monotonic_now()
 	app.frames_requested = 2
 	app.win.user = app
@@ -178,8 +194,7 @@ main :: proc() {
 	thread.join(app.worker)
 	thread.destroy(app.worker)
 	ui.destroy(&app.ui_state)
-	for l in collections.to_slice(&app.lines) { memory.free(l, context.allocator) }
-	collections.destroy(&app.lines)
+	ui.log_view_destroy(&app.events)
 	draw.destroy(&app.dc)
 	render.destroy(&app.r)
 	font.destroy(&app.fonts)
