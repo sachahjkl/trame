@@ -539,6 +539,9 @@ Fail if the example references an undeclared global or a private Showcase helper
 
 ### 17. Account for a blocked frame
 
+Count a clipboard read only when it can reach the system. An offscreen session reads its own in-memory
+store. Counting that branch hides real waits among failures from ordinary copy and paste tests.
+
 **Example report.** These numbers are an arithmetic fixture, not a benchmark. Exclusive phases add up to
 wall time. A nested call is attributed to its parent and must not be added twice.
 
