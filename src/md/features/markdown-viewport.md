@@ -24,3 +24,5 @@ Use the existing splitter for capture, keyboard and accessibility. A narrow wind
 Do not persist the clamp. Save the preference on release or a completed keyboard action.
 In a split narrower than the preference, start an inward drag at the visible width. Hide the handles
 only when there is no grip space or the column cannot shrink to a legal width.
+The grips are the only visible resize affordance. A border colour disappeared on Plume's light canvas.
+Use opaque ink at 3:1 contrast or better. Align both edges to physical pixels to avoid two half-covered columns.

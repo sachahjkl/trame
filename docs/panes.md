@@ -14,6 +14,7 @@ if ui.reading_column_handles("article", width_label, c, &app.width, 240, 1800, t
 ```
 
 The handles change the logical width while dragging. The result signals release or a completed keyboard action.
+The two strokes use the theme's secondary text colour at rest and the accent on focus or hover.
 Narrowing the window preserves the preference. Drag inward from the visible margin to choose a smaller width.
 
 ## `ui.splitter`
