@@ -65,6 +65,29 @@ if ev.selection_changed { show_details(app, ui.file_picker_selected(&app.picker)
 
 ## What it shows
 
+If a search fails, choose **Try again** to repeat the query in the same folder.
+If a search returns no matches, choose **Clear** to return to the folder.
+If every entry is hidden, choose **Show hidden files** to see them without reading the folder again.
+
+### Request bodies
+
+Use `ui.request_body(id, &request, options)` with a `remote.Remote`. Start the request with `remote.begin`.
+Pass the start time in milliseconds from the interface clock. Use `remote.answer` to reject stale replies.
+
+```formula
+show, action := ui.request_body("results", &query, {
+    loading = "Searching…", started_ms = started, delay_ms = 150,
+    has_content = count > 0,
+    empty = {title = "No matches", actions = {{text = "Clear"}}},
+    failed = {title = "Search failed", actions = {{text = "Retry"}}},
+})
+```
+
+If `show` is true, build the existing content. A refresh keeps that content visible.
+Otherwise the widget fills its parent. The action index is -1 until the user chooses an action.
+Use `remote.failed` to distinguish a retry from an empty-result action. Supply `refused` for a separate permission message.
+Set `idle_loading` only if work starts before the first request, such as resolving the initial folder.
+
 ```
 ┌ Title ───────────────────────────────────────────────────────────── × ┐
 │ ← → ↑  [/home / sacha / Projects / trame             ]  [⌕ filter  ] │

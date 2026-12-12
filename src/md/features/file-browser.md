@@ -12,6 +12,16 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
 
 ## Decisions
 
+- **Use the same request body for a folder and a search.** The source owns its `remote.Remote` ticket.
+  The widget owns only the delayed indication, accessible status and action index. Keep previous results
+  during a refresh. An idle search waits for the query to settle. An idle initial folder is already
+  resolving, so start its indication from the time the picker opened.
+- **Retry the query, not the folder.** Clear the failed find's ticket and retain the filter text.
+  A successful empty result offers Clear. The same action after an error retries the current query.
+- **Distinguish hidden entries from a genuinely empty folder.** Count skipped hidden entries when building
+  the rows. If every entry is hidden, offer to show them. A filter that hides every row offers Clear first.
+  Keep the current folder and its cached entries for both actions.
+
 - **A picker the program owns; the dialog is one of them, in a view** ([file-picker.md](file-picker.md) gives the
   layers). A program builds a `ui.File_Picker` in its own layout, or calls `ui.file_dialog` once and nothing per
   frame. One dialog at a time per State: a second call cancels the first, so `done` is called exactly once per call.

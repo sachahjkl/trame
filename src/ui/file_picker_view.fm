@@ -24,7 +24,7 @@ FILE_PLACES_EM :: 12
 
 // What a control of the picker asked in this build, done after it (file_picker_do).
 @(private)
-File_Action_Kind :: enum u8 { None, Go, Up, Home, Back, Forward, Again, Activate, Act, Cancel, Path, New_Folder, Make, Rename, Trash }
+File_Action_Kind :: enum u8 { None, Go, Up, Home, Back, Forward, Again, Retry_Find, Clear_Filter, Show_Hidden, Activate, Act, Cancel, Path, New_Folder, Make, Rename, Trash }
 
 @(private)
 File_Action :: struct {
@@ -101,6 +101,15 @@ file_picker_do :: proc(fp: ^File_Picker, a: File_Action) {
 	case .Back:       file_picker_back(fp)
 	case .Forward:    file_picker_forward(fp)
 	case .Again:      file_picker_go(fp, fp.folder, .Again)
+	case .Retry_Find:
+		file_picker_find_drop(fp)
+		file_picker_find_follow(fp)
+	case .Show_Hidden:
+		fp.hidden = true
+		fp.focus_list = true
+	case .Clear_Filter:
+		line_edit_clear(&fp.filter)
+		fp.focus_list = true
 	case .Activate:   file_picker_activate(fp, a.double)
 	case .Act:        file_picker_act(fp)
 	case .Cancel:     file_picker_answer(fp, .Cancelled)
@@ -418,52 +427,36 @@ file_place_row :: proc(fp: ^File_Picker, p: platform.File_Place, marked: string,
 // The list, or what stands in for it: a folder being read (after FILE_PICKER_SLOW_MS), empty, refused or failed.
 @(private = "file")
 file_picker_list :: proc(fp: ^File_Picker, act: ^File_Action) {
-	s := gs()   // (the State it is built in: its owner's, or its own window's)
-	em := font_size()
 	file_picker_find_follow(fp)
 	if file_picker_finds(fp) {
 		file_picker_found_list(fp, act)
 		return
 	}
 	if fp.new_folder { file_picker_new_row(fp, act) }
-	switch {
-	case remote.failed(&fp.listing):
-		refused := fp.listing.state == .Refused
-		next({width = fill(), height = fill()})
-		title := refused ? i18n.tr("This folder may not be read") : i18n.tr("This folder could not be read")
-		if empty_state("fb_failed", {icon = refused ? lucide.LOCK : lucide.ALERT_TRIANGLE, title = title, note = fp.listing.message,
-			actions = {{text = i18n.tr("Try again"), icon = lucide.REFRESH_CW, intent = .Primary}}}) == 0 {
-			act.kind = .Again
-		}
-		return
-	case (fp.listing.state == .Loading || fp.listing.state == .Idle) && fp.entries.count == 0:
-		// (Idle: the computer's first folder is not known yet)
-		waited := clock_ms(s) - fp.listing_ms
-		next({width = fill(), height = fill(), axis = .Y, cross = .Center})
-		if column(.Center, {}, "###fb_reading") {
-			if waited >= FILE_PICKER_SLOW_MS {
-				spacer(fill())
-				spinner("###fb_reading_spinner", em * 1.6)
-				spacer(px(em * 0.5))
-				if tags("weak") {
-					next({width = fill(), text_align = .Center})
-					label(fmt.temp("{}###fb_reading_text", i18n.tr("Reading this folder…")))
-				}
-				spacer(fill())
-				a11y_default(parent_box(), {role = .Status, name = i18n.tr("Reading this folder…"), busy = true, live = .Polite})
-			} else {
-				wake_within(s, int(FILE_PICKER_SLOW_MS - waited) + WAKE_MARGIN_MS)
-			}
-		}
-		return
-	case fp.listing.state == .Ready && fp.entries.count == 0 && !fp.new_folder:
-		next({width = fill(), height = fill()})
-		empty_state("fb_empty", {icon = lucide.FOLDER_OPEN, title = i18n.tr("This folder is empty")})
-		return
-	}
+	retry := []Empty_Action{{text = i18n.tr("Try again"), icon = lucide.REFRESH_CW, intent = .Primary}}
+	show, action := request_body("fb_listing", &fp.listing, {
+		loading = i18n.tr("Reading this folder…"), started_ms = fp.listing_ms, delay_ms = FILE_PICKER_SLOW_MS,
+		idle_loading = true, has_content = fp.entries.count > 0 || fp.new_folder,
+		empty = {icon = lucide.FOLDER_OPEN, title = i18n.tr("This folder is empty")},
+		refused = {icon = lucide.LOCK, title = i18n.tr("This folder may not be read"), actions = retry},
+		failed = {icon = lucide.ALERT_TRIANGLE, title = i18n.tr("This folder could not be read"), actions = retry},
+	})
+	if action == 0 { act.kind = .Again }
+	if !show { return }
 	file_picker_rows(fp, false)
-	empty := line_edit_string(&fp.filter) != "" ? i18n.tr("Nothing here matches the filter") : i18n.tr("Nothing here to show")
-	file_picker_table(fp, act, empty)
+	if !fp.new_folder && fp.table.rows.count == 0 && fp.listing.state == .Ready {
+		if line_edit_string(&fp.filter) != "" {
+			if empty_state("fb_no_match", {icon = lucide.SEARCH, title = i18n.tr("Nothing here matches the filter"),
+				actions = {{text = i18n.tr("Clear"), icon = lucide.X}}}) == 0 { act.kind = .Clear_Filter }
+			return
+		}
+		if fp.hidden_count > 0 && fp.hidden_count == fp.entries.count {
+			if empty_state("fb_only_hidden", {icon = lucide.FOLDER_OPEN, title = i18n.tr("All items are hidden"),
+				actions = {{text = i18n.tr("Show hidden files"), icon = lucide.EYE}}}) == 0 { act.kind = .Show_Hidden }
+			return
+		}
+	}
+	file_picker_table(fp, act, i18n.tr("Nothing here to show"))
 }
 
 // The rows' table, the folder's or the find's: a click on a title sorts them, Enter or a double click acts.
@@ -493,39 +486,17 @@ file_picker_table :: proc(fp: ^File_Picker, act: ^File_Action, empty: string) {
 // The answer of the last query stays while the next one is asked: the list does not flash at each letter.
 @(private = "file")
 file_picker_found_list :: proc(fp: ^File_Picker, act: ^File_Action) {
-	s := gs()   // (the State it is built in: its owner's, or its own window's)
-	em := font_size()
-	file_picker_rows(fp, false)   // (the find's rows, even empty: what the keys act on is what is shown)
-	switch {
-	case remote.failed(&fp.finding):
-		next({width = fill(), height = fill()})
-		empty_state("fb_find_failed", {icon = lucide.ALERT_TRIANGLE, title = i18n.tr("The search failed"), note = fp.finding.message})
-		return
-	case !remote.shows(&fp.finding):
-		// (Idle: the query is not quiet yet; Loading: asked, no answer yet)
-		waited := fp.finding.state == .Loading ? clock_ms(s) - fp.find_ms : 0
-		next({width = fill(), height = fill(), axis = .Y, cross = .Center})
-		if column(.Center, {}, "###fb_finding") {
-			if waited >= FILE_PICKER_SLOW_MS {
-				spacer(fill())
-				spinner("###fb_finding_spinner", em * 1.6)
-				spacer(px(em * 0.5))
-				if tags("weak") {
-					next({width = fill(), text_align = .Center})
-					label(fmt.temp("{}###fb_finding_text", i18n.tr("Searching…")))
-				}
-				spacer(fill())
-				a11y_default(parent_box(), {role = .Status, name = i18n.tr("Searching…"), busy = true, live = .Polite})
-			} else if fp.finding.state == .Loading {
-				wake_within(s, int(FILE_PICKER_SLOW_MS - waited) + WAKE_MARGIN_MS)
-			}
-		}
-		return
-	case fp.finding.state == .Ready && fp.found.count == 0:
-		next({width = fill(), height = fill()})
-		empty_state("fb_found_none", {icon = lucide.SEARCH, title = i18n.tr("Nothing found.")})
-		return
-	}
+	file_picker_rows(fp, false)
+	show, action := request_body("fb_find_result", &fp.finding, {
+		loading = i18n.tr("Searching…"), started_ms = fp.find_ms, delay_ms = FILE_PICKER_SLOW_MS,
+		has_content = fp.found.count > 0,
+		failed = {icon = lucide.ALERT_TRIANGLE, title = i18n.tr("The search failed"),
+			actions = {{text = i18n.tr("Try again"), icon = lucide.REFRESH_CW, intent = .Primary}}},
+		empty = {icon = lucide.SEARCH, title = i18n.tr("Nothing found."),
+			actions = {{text = i18n.tr("Clear"), icon = lucide.X}}},
+	})
+	if action == 0 { act.kind = remote.failed(&fp.finding) ? .Retry_Find : .Clear_Filter }
+	if !show { return }
 	file_picker_table(fp, act, i18n.tr("Nothing found."))
 }
 
