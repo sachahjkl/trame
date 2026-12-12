@@ -120,6 +120,9 @@
 
 ## Later
 
+- **Migrate applications after the APIs settle.** Use `trame migrate` for repeated changes that are safer or faster to automate.
+  Start with commands. Preview the changes, flag ambiguous calls and test each application in isolation.
+  [Components and adoption](src/md/infrastructure/consolidation.md#components-and-adoption).
 - **Shared components and project creation.** Extract components from real programs, exercise them in the catalogue and use them in new projects.
   [Components and adoption](src/md/infrastructure/consolidation.md#components-and-adoption).
 

@@ -27,6 +27,9 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
   CI pins published Classeur and Tower commits. Separate jobs keep both results visible when one program fails.
   Snapshot all selected application HEADs before the first clone. Compare each clone with its snapshot and
   recheck all sources after the last test. Otherwise a change to the first application can escape detection.
+  Windows demo archives do not depend on Designer. Upload the archives as soon as they are complete.
+  A compiler failure on Designer must fail the release job without withholding completed downloads.
+  A repair run for those archives uses the original tag and skips unrelated packages. Keep existing binaries intact.
 
 ## Commands and state
 
@@ -98,3 +101,10 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
   a Formula tool, headless tests, Nix, CI, release files and site. Build and test a fresh generated project offline.
 - **24. Remove obsolete paths.** Find duplicate implementations, stale names, unused options and outdated build paths.
   Migrate callers and docs in the same change. A clean checkout must pass the downstream checks without aliases.
+  Once the APIs settle, automate repeated edits with `trame migrate` when the tool saves work or reduces risk.
+  Start with command tables. Use Formula's syntax and symbol information to distinguish toolkit calls from local
+  helpers. Preserve IDs and local policy for focus, shortcuts and deferred execution. Report ambiguous sites with
+  file and line. Never guess a command ID or change a binding to resolve a conflict.
+  Preview the diff by default. Apply changes in an isolated checkout and run the application's checks before
+  offering a patch against the original revision. A second run must produce no edits. Use the Tower and Classeur
+  migrations as fixtures, including a stale palette choice and a command that loses its session.

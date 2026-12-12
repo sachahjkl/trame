@@ -188,6 +188,20 @@ All per-window and per-application state belongs in caller-owned structs (`platf
 
 `tools/globals_allowed.txt` records every permitted package-level variable and its class, and `tests/globals` fails if any global is unlisted, stale, or misclassified. Run `tests/globals` with `--test --define GLOBALS_WRITE=true` to regenerate the list after adding a justified global.
 
+### Keep focus when rows move
+
+Give each row a stable name and a numeric record ID. Keep the edit buffer with the record.
+Use the same child IDs in each row. Zero is a valid record ID.
+
+```formula
+if ui.parent(ui.build_box({}, "###layer", record_id = u64(node.id))) {
+    ui.line_edit("###name", &node.name)
+}
+```
+
+The row key is `ui.key_from_u64(ui.key_from_string(parent.key, "layer"), u64(node.id))`.
+DevTools shows `layer/42` for record 42. A translated label before `###` does not change the key.
+
 ## 8. Common pitfalls
 
 - **Missing output directory**: create `build/` before running `formula build --emit obj ... -o build/x.o`, because the compiler does not create parent folders.

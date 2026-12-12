@@ -51,7 +51,10 @@ the last tag (`release.publish`, [docs/release.md](docs/release.md)), then:
    (`--atomic`; when origin moved meanwhile, it starts again with the next number), and creates the GitHub release with the section as its notes (`./build/changelog -section -version:<version>`).
 4. once the release is published, the Release workflow (`.github/workflows/release.yml`) builds the demo programs for
    Windows x64 from its tag and attaches them, one zip each; `./build/trame demos` builds the same zips locally
-   (Windows), in `build/demos`. A manual run of the workflow with a tag attaches them to a release already out.
+   (Windows), in `build/demos`. The workflow uploads the archives before building Designer.
+   A manual run of the workflow with a tag attaches them to a release already out.
+   To restore only the Windows zip files, select `windows_archives_only` in the Release workflow.
+   Use the original release tag. The other binaries and checksums stay in place.
 
 `-no-push` stops after the tag, to look at the commit first. Semantic versioning: while the version is `0.x`, a minor
 bump can change the API.

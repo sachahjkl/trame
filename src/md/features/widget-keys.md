@@ -9,6 +9,11 @@ and a fixed width. A separator alone fails when an ID contains that separator. O
 participates. A translation must not change its length prefix. The key is local to the running interface.
 Use text IDs for stored preferences.
 
+Designer layers have persistent node numbers. A row index changes when the user reorders layers.
+Append the record number to the named row key. Keep zero valid. A separate numeric tag for anonymous
+positions prevents even a large record number from colliding with an unnamed child of a named box.
+The inspector's readable name is not the hash input. The application owns the edit buffer for each record.
+
 Keep the first claimant's source location only when layout warnings are enabled. Report the first and
 second locations before salting the duplicate. Later probes for the same ID do not describe new conflicts.
 Pass the caller through button variants so the report points to the application. Keep diagnostics in memory.
