@@ -143,7 +143,43 @@ the dialog must not change the rail. Test zero defaults, a lone `.Menu` header, 
 terminal tab strip, a fractional bottom panel and a first opening in a detached window. Inventory all `View_Options`
 literals, variables and helper constructors before editing. A computed minimum shared by two roles needs review.
 
+#### Typed preference pilot (proposed, before the property grid, Designer and catalogue)
+
+Start with one static boolean preference. Use Formula's typed field notes from
+`formula/src/md/features/notes.md`. The following example proposes a Trame type. It is not a shipped widget API.
+
+```formula
+Editor_Prefs :: struct {
+    @(ui.Toggle{label = "Show line numbers"})
+    line_numbers: bool,
+}
+```
+
+Give the binding the preference key `editor.line_numbers`, the widget ID `line_numbers` and the command ID
+`editor.lines.toggle`. The label supplies none of those IDs. A label change must preserve the setting,
+focus and key binding. Keep explicit registration for plug-ins and values discovered at runtime.
+
+Generate a descriptor from the checked field, not a second preferences store. Bind the existing boolean and use
+the normal change handler. The descriptor carries the English label, optional translator context, declaring
+domain and declaration source location. Extract the key into the declaring application's catalogue.
+Resolve it on each display, even when Trame builds the control. A caller location inside the generated widget
+selects the wrong domain. Do not retain a translated string across a language switch.
+
 ### 5. Formula contracts at the call site
+
+**Typed note gate for item 4.** Formula `0.16.0+7ad8f9c` accepted the example with a fixture `ui.Toggle`
+whose label is a string. It rejected `label = 42` at the value. The same fixture included
+`i18n.tr("Control label")`. The [catalogue extractor](../../toolbox/i18n.fm) emitted only that control.
+Parsing a note does not prove that the extraction or display path works.
+
+1. Read the note by type with `compiler.type_field_note`. Reject a non-boolean field at the declaration.
+2. Verify the source span and resolve the declaring domain before generating the binding. Test an import alias.
+3. Extract both fixture labels. Ignore a different module's unrelated type named Toggle. Preserve translator context.
+4. Give the toolkit and application different French translations for the same key. Render through a toolkit helper.
+   Expect the application's words. Switch to English and back without recreating the control.
+5. Remove the translation from both catalogues. Expect the English label. Change only that label and recheck all three IDs.
+
+Only after these tests pass, reuse the descriptor in the property grid, Designer and the component catalogue.
 
 **Existing:** positive scoped builders use `#expand`. Keep the Trame lint until Formula rejects the same bad programs.
 The right-hand examples below describe required diagnostics, not existing language attributes.
