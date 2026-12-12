@@ -672,6 +672,12 @@ Four concurrent cache reads must agree after each selection change. A removed pa
 Keep GPU initialization out of this test. Under load it took 4.445 seconds, longer than the two-second
 notification deadline. Publishing once and waiting for events also exposes a missing wakeup.
 
+The [Orca probe](../../../tests/linux_desktop/orca/main_linux.fm) crosses two panel stacks with F6.
+Select `Café 東京`, delete it and undo. Move to Export, send the same completion twice and return with Shift+F6.
+Count one AT-SPI announcement and one speech message before the focus event. Orca can suppress duplicate speech.
+Repeat with 150% text, high contrast and no motion in the same window. The [Windows client](../../../tests/a11y/uia_test.fm)
+selects graphemes [2,4) of `🙂Aé🙂B`. Require the exact selected text and UTF-8 bytes [5,12) in the editor.
+
 **Manual acceptance:** with Orca and NVDA, open a document, read a selected range, invoke a panel action,
 start an export and hear its completion once. Verify focus after closing the panel. Repeat with high contrast,
 large fonts and reduced motion. A headless tree test verifies data, not what either screen reader announces.
@@ -844,11 +850,15 @@ A: lines 8–9 deleted; B: line 8 added; next common line is A:10 / B:9
 Use Tower review and Socle's configuration comparison. Switch modes on the common line. Keep both line numbers,
 selection and scroll anchor. A phantom padding row has no source line. Reject a stage request after either
 revision changes. Test an empty file, a missing final newline and a line wider than the viewport.
+Compare pixels before and after Tab. A transparent viewport must keep its background and deletion colours.
+Check the edge too: removing the entire focus indicator also preserves the interior.
 
 **Third: a property grid.** [The grid](../../designer/property_grid.fm) owns the draft. The caller owns
 the selection and history. Field names identify rows across translations and section moves. The
 [example](../../../examples/property_grid/panels/panels.fm) covers mixed values and advanced settings.
 A commit checks every original value before writing. One undo restores all originals.
+Alternate undo and redo 10,000 times. The widths must return to 10 and 20 on every undo.
+The mixed indicator must clear after each redo, even when both targets have changed since the first preview.
 
 Designer binds the selected node's text and flags to a projection. Node addresses change when the document
 moves. The Blueprint setters own strings and keep action labels in sync. Preview on a canvas copy so that
@@ -870,7 +880,7 @@ Close one selected object before committing. The pending edit must not change th
 | Image view | Galerie pictures, Papier clipboard | Fit, pan, zoom, rotate and compare. Keep the same image point under the pointer after a quarter turn. |
 | Timeline | Plume diagnostics, Wren request phases | Map time to pixels relative to the visible origin. Select a short event late in a long recording without losing precision. |
 | Chart | Tower token statistics, Inspecteur CPU history | Decimate off-thread. Preserve extrema and missing samples. Keyboard inspection reads the original value. |
-| Breadcrumb | Classeur folders, nested inspector | Emit a stable segment ID. Collapse middle segments without merging equal labels or hiding the current item. |
+| Breadcrumb | Classeur folders, Designer node path | Emit a stable segment ID. Collapse middle segments without merging equal labels or hiding the current item. |
 | Token field | Wren status items and metrics, Plume ruler columns | Paste several tokens during composition. Validate each token. Backspace first selects, then removes. |
 | Split button | Cliché Save as, Galerie Export | Expose primary and menu actions separately. A disabled primary can still offer a valid alternative. |
 | Wizard | Atelier navigation, Socle installation | Keep validated drafts on Back. Reject a late validation reply from the previous page. |
