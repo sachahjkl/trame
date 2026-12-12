@@ -179,7 +179,7 @@ if ui.input_frame("###search") {
 If you run your own event loop, call `ui.build_frame(state, params, data, build)` after polling events.
 See [Cursors](../examples/cursors/main.fm) for a complete loop. Host and standalone test sessions use the same call.
 It calls `begin_build`, passes `data` to `build` once if present, then calls `end_build`.
-Only the callback runs in Formula's active, nonblocking scope.
+Formula gives the callback an active, nonblocking scope. Trame opens a second scope for overlays before layout.
 
 ```formula
 status :: proc(s: ^ui.State) {
@@ -192,9 +192,8 @@ ui.build_frame(state, params, state, status)
 ```
 
 Every widget that creates a box requires active state. A helper inherits that requirement.
-If you own the event loop, pass your builder to `ui.build_frame`. Keep the same state selected throughout the callback.
+Keep the same state selected throughout the callback.
 The low-level `ui.begin_build` call selects the state, but its Formula scope ends when it returns.
-Build dialogs and menus through their callbacks. Trame gives these callbacks a separate active scope before layout.
 
 Move blocking work such as `os.stat` to a worker. Formula checks declared effects across direct calls.
 For an indirect call, it checks the selected callback at runtime. An unmarked system call can escape
