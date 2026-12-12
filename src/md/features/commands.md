@@ -21,6 +21,11 @@ because a palette result can outlive its context. Rebuild the palette's availabi
 Read checked marks live, without rebuilding the search index. Fidget keeps the palette open after a toggle
 so the user can see the new mark and reverse the change before pressing Escape.
 
+Tower can lose a server capability while a form is open. Classeur can lose the selected file.
+Resolve the choice by ID and read availability again before giving the application any submitted values.
+Reject missing handlers and mismatched argument counts. A rejected form must not reopen the normal dialog.
+Keep the application's detail when available. A disabled reason takes priority over that detail.
+
 ## The problem
 
 A key that types text is a printable key with no modifier or with Shift alone: a letter, a digit, a punctuation mark,

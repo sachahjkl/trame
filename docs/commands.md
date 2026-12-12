@@ -22,9 +22,16 @@ For live checks in the palette, set `toggle = true` on the command.
    Use `ui.command_key(&set, "view.status")` for its shortcut. Each returns true after dispatch.
 3. Call `ui.command_palette(&set, &palette)` before reading the palette. Increment `set.version` when availability, visibility or reasons change.
    Replacing the table increments it automatically.
-4. For a choice from `&palette.commands.source`, call `ui.command_run(&set, choice.id)`. Keep the ID for delayed work.
+4. Call `ui.command_choice(&set, &palette, choice)` for a palette result. Call `ui.command_run(&set, id)` for a direct action.
+   Keep the ID for delayed work.
    Copy it if the choice expires. Never store the index. Missing or blocked commands return false.
 5. After destroying the palette, call `ui.command_set_destroy(&set)`.
+
+For commands with arguments, set `choices` and `initial` to supply options and initial values.
+Set `submit` to receive the values in argument order. The palette owns the values until the next choice.
+The set rejects unavailable actions, missing submit handlers and incorrect argument counts.
+Use `Command_State.detail` to name the current target. Increment `set.version` when the detail changes.
+If a disabled command has a reason, the palette shows the reason instead.
 
 See [Fidget](../examples/fidget/shell.fm) for an application that uses a private enum.
 
