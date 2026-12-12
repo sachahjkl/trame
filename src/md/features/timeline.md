@@ -14,3 +14,7 @@ Binary searches locate both viewport edges and the selection. Keyboard moves use
 Use the same boxes for painting, pointer input and accessibility. Each box occupies at least one pixel.
 Skip intervals contained in that pixel by binary search. Prefer the selected interval over the first in the pixel.
 This keeps the exact keyboard target accessible without constructing an option for every hidden interval.
+
+Colour and label placement belong to a lane, not to the recording. A table can print the name and duration
+beside a bar that is too short for either. Keep the option name even when the bar has no text.
+Choose contrasting ink once per lane. A selected coloured bar needs a mark even at one pixel.
