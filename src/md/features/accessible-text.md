@@ -28,6 +28,8 @@ A reveal button changes only the display. Publish bullets with their own byte le
 
 The Linux discovery test starts at the private registry desktop. Giving the client a bus name or object path
 would hide a failed Embed. A selection succeeds only when the editor publishes it back to a separate libatspi client.
+Build the real widgets on window events without presenting pixels. The first GPU frame can stall after publishing
+the selection. In that case the window cannot process the next action before the cache test's deadline.
 
 The owner of an operation shares one announcement state across its views. Progress advances by tenths.
 A terminal result closes the operation even between progress steps. Report failures through the window so a missing

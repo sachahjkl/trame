@@ -102,7 +102,8 @@ a full snapshot, shutdown with a full queue and the number of wake-ups for a pen
 In `nix develop`, run `./build/trame desktop_tests atspi` explicitly. The default desktop suite skips this test.
 The development shell sets `TRAME_TEST_ATSPI` to the at-spi2-core prefix.
 The test starts Xvfb, a private D-Bus session and the AT-SPI launcher with accessibility enabled.
-The accessibility bus starts its own registry. One process shows a Trame line editor.
+The accessibility bus starts its own registry. One process builds a Trame line editor in an Xvfb window.
+It processes window events without drawing frames, so graphics initialization cannot delay accessibility actions.
 Another uses libatspi to find it from the registry desktop, read text and select a combining sequence and an emoji.
 The client reads the selection back after the editor publishes it. Selecting text adds a password field.
 Clearing the selection removes it. A separate connection checks the cache signals and sends four concurrent
