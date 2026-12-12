@@ -5,6 +5,30 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.390.0] - 2026-12-12 09:10
+
+### Added
+- **Menu shortcuts.** Use `ui.menu_commands` with `ui.command_pressed` to run a menu action on its target. Personal shortcuts and two-key sequences work across submenus.
+- **Dropdown labels and icons.** `ui.dropdown` can show a small label above the choice or just the selected icon.
+The menu shows item icons alongside the check. `ui.dropdown_width` accepts the same options as the button.
+- **Reuse search terms across rows.** Prepare quoted phrases once and match lowercase fields without allocating per row.
+- **Modus OS target support.** Added `platform/window_modus.fm`, `fsx/fsx_other.fm`, `process/broken_pipe_other.fm`, and permanent CPU-stage rendering on `target.OS == .Modus` so Trame applications compile directly to native Modus modules and present BGRA frames through `platform.show_pixels`.
+
+### Changed
+- **Submenus and tooltips appear immediately on hover.** An open menu hides its button's tooltip.
+Turn off **Instant submenus and tooltips** in Appearance (`appearance.no_delay`, `ui.Feel.no_delay`)
+to use the saved delays.
+- **`vt` / `libghostty-vt` 1.1.0**: Updated the pinned `libghostty-vt` release from `vt-1.0.0` to `vt-1.1.0` (`58deb5fb92503433c9da25047f9e7932b0ef1a2c`) in `flake.nix`, `tools/trame/native_vt.fm`, and regenerated `src/vt/vt_gen.fm`.
+- **`trame:toolbox` Windows resources via `pe.Program_Identity`**: Windows builds now embed application icons, version information, and manifests directly through `formula build` identity flags and `std:binary/pe` (`toolbox.Windows_Identity`, `toolbox.windows_identity`, `toolbox.project_program_identity`) instead of generating `.rc`/`.manifest` files or calling `rc.exe`/`llvm-rc`. `examples/designer` declares `@(identity)`, `tools/trame` passes `data/icon.ico` through `windows_identity`, and checked-in `.rc`/`.res` files are removed.
+- **Linux HTTPS and WSS now use Formula's pure-Formula `std:net/tls` (TLS 1.3 and TLS 1.2) with OS CA verification.** Upgraded Trame to Formula `6f1d03e7` (`Tls_Stream` -77% memory footprint, `std:text/utf16`, `std:trace`, `--emit obj`) and removed the OpenSSL `dlopen` dependency from `trame:http` and `flake.nix`.
+
+### Fixed
+- **H.264 colours.** Recordings now keep red and blue in NV12 and I420 frames when Formula 0.16 compiles the SIMD conversion.
+- **Designer recordings.** The film tool can build with Formula 0.16 and record the Live Designer again.
+- **Wayland clipboard self-paste (`ext-data-control` / `zwlr-data-control`)**: Fixed `platform.clipboard_request` and foreign-owner checks on Wayland to use `wl_owns_clipboard()` instead of `wlc.data_source`, so pasting text copied inside the same process works when publishing via data-control protocols, and added `UTF8_STRING` as a Wayland text MIME fallback.
+- **Linux HTTPS and WSS connections work with standard RSA and ECDSA certificates.** On Linux, `trame:http` now uses the system OpenSSL (`libssl.so.3` / `libssl.so.1.1`) via `dlopen` with full OS CA verification, SNI, and ALPN, falling back to `std:net/tls` when OpenSSL is absent.
+- **`site.build_meta` writes `robots.txt` for a site at the root of its host**: the field `Meta.root_domain` is gone. A site at `https://app.example/` now gets `robots.txt`, which names its sitemap, and its `favicon.ico`. Before, `meta_default` turned them off, so no program site published them.
+
 ## [0.389.0] - 2026-12-09 12:47
 
 ### Added
@@ -5765,6 +5789,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.390.0]: https://github.com/sachahjkl/trame/releases/tag/v0.390.0
 [0.389.0]: https://github.com/sachahjkl/trame/releases/tag/v0.389.0
 [0.388.0]: https://github.com/sachahjkl/trame/releases/tag/v0.388.0
 [0.387.0]: https://github.com/sachahjkl/trame/releases/tag/v0.387.0
