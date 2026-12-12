@@ -295,7 +295,7 @@ ui.choice_memory_close(&app.choices)                 // the program's end: the f
 
 | | |
 |---|---|
-| `choice_memory_open(&m, s, path, Choice_Memory_Options{half_life_days, most})` | reads `path` on the chores (`ui.task`); the choices are merged at a next build of `s`, the ones made meanwhile kept (their counts added). `most`: the choices kept at most (`CHOICE_MOST`, 500) |
+| `choice_memory_open(&m, s, path, Choice_Memory_Options{half_life_days, most})` | Memories on the same state and path share a pending read. Each merges its own choices at the next build. `most` limits the choices kept (default 500). |
 | `choice_memory_acquire(s, path, o) -> ^Choice_Memory`, `choice_memory_release(m)` | one memory per file for the process, counted: the windows of a program that give one path share it, and one write holds every window's choices. The last release closes it. `""`: a memory of its own, in memory only. The ones who share it build on one interface thread (the command palette's `palette_memory_open` uses it) |
 | `choice_note(&m, key, now_ms = 0)` | the choice `key` was made now. Over `most`, the lightest goes (of equal weights, the oldest). The file follows |
 | `choice_weight(&m, key, now_ms = 0) -> f64` | its count, halved every half-life since it was last made; 0: never made |

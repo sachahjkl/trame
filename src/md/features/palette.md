@@ -213,6 +213,10 @@ and the last letter's ranking waits behind them all (the day-one test 6 failed o
 
 ## The usage memory
 
+Independent choice memories opened on the same state and path share one in-flight snapshot.
+Each merges its own notes. Closing one cancels only its subscription. A later open after delivery
+reads the file again. Palettes that share writes still acquire the same memory and writer.
+
 The usage memory is `ui.Choice_Memory`. The palette owns it. The program gives the path of its file
 (`palette_choices.txt` in its state folder; "" in a test or a demo). A choice's key is `<source>:<id>`
 (`command:tab.new`, `setting:appearance.theme`, `session:ses_…`): an id, never a title, so the memory holds across

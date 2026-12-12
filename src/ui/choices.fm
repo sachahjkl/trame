@@ -6,7 +6,7 @@
 // to raise a match, its keys "<source>:<id>"; a list ranked with `rank` reads one in its bonus (choice_bonus). The program names
 // each choice with a stable key ("tab.new", "setting:appearance.theme") and says when one is made (choice_note).
 //
-// The interface's thread never touches the file: the memory is read by a task (ui.task) after choice_memory_open, and
+// The interface's thread never touches the file: a shared read starts at choice_memory_open, and the memory is
 // written by a store.Writer (its own thread, atomic, once the changes rest).
 //
 //   ui.choice_memory_open(&app.choices, &app.ui, path)
@@ -14,7 +14,6 @@
 //   ui.choice_note(&app.choices, items[hit.index].key)   // the person chose it
 //   ui.choice_memory_close(&app.choices)                 // the program's end: the file is written when it returns
 
-#import "base:intrinsics"
 #import "base:runtime"
 fmt :: #import "std:format"
 #import "std:math"
@@ -64,17 +63,14 @@ Choice_Memory :: struct {
 	writer:  store.Writer,
 	saving:  bool,                // a writer runs (a path was given)
 	noted:   bool,                // a choice made before the file was read: written after it is merged
-	read:    ^Choice_Read,        // the read under way
+	read:    Task_Slot,
 }
 
-// The read's data, shared by the task and the memory: the last of them to let go frees it.
 @(private)
 Choice_Read :: struct {
-	memory: ^Choice_Memory,   // nil once the memory was closed (both on the interface's thread)
 	path:   string,
 	data:   []byte,
 	found:  bool,
-	refs:   int,              // (atomic)
 }
 
 // Starts the memory of the file at `path`: it is read on the chores, merged on `s`'s thread at a next build (the
@@ -89,9 +85,8 @@ choice_memory_open :: proc(m: ^Choice_Memory, s: ^State, path: string, o: Choice
 	store.writer_open(&m.writer, path, wait_ms = CHOICE_SAVE_WAIT_MS, most_ms = CHOICE_SAVE_MOST_MS, allocator = os.heap_allocator())
 	m.saving = true
 	r := (memory.new(Choice_Read, os.heap_allocator()) or_else nil)
-	r^ = {memory = m, path = (strings.clone(path, os.heap_allocator()) or_else ""), refs = 2}
-	m.read = r
-	task(s, choice_read_work, choice_read_done, r, choice_read_lost)
+	r.path = strings.clone(path, os.heap_allocator()) or_else ""
+	task_shared(s, &m.read, fmt.temp("trame.choices:{}", path), choice_read_work, r, choice_read_release, choice_read_done, m)
 }
 
 ////////////////////////////////
@@ -165,13 +160,10 @@ choice_memory_flush :: proc(m: ^Choice_Memory) {
 // writer reads the file on its thread just before it writes, and writes both (store.writer_put_merged). The close waits
 // for that write as for any other. (A read on a chore, waited for 2 s, lost the choice when the chores were held.)
 choice_memory_close :: proc(m: ^Choice_Memory) {
-	if m.read != nil {
-		if m.noted && m.saving {
-			store.writer_put_merged(&m.writer, transmute([]byte)choice_memory_text(m), choice_merge_file, &m.options)
-			m.noted = false
-		}
-		m.read.memory = nil
-		choice_read_release(m.read)
+	task_cancel(&m.read)
+	if !m.loaded && m.noted && m.saving {
+		store.writer_put_merged(&m.writer, transmute([]byte)choice_memory_text(m), choice_merge_file, &m.options)
+		m.noted = false
 	}
 	if m.saving { store.writer_close(&m.writer) }
 	for _me0 in m.entries.entries { if _me0.state != .Occupied do continue; k := _me0.key; memory.free(k, os.heap_allocator()) }
@@ -322,31 +314,24 @@ choice_save :: proc(m: ^Choice_Memory) {
 
 // (on the chores)
 @(private = "file")
-choice_read_work :: proc(d: rawptr) {
+choice_read_work :: proc(d: rawptr, _: ^Shared_Read) {
 	r := (^Choice_Read)(d)
 	r.data, r.found = fsx.read_all(r.path, os.heap_allocator())
 }
 
 // (on the interface's thread, at a build)
 @(private = "file")
-choice_read_done :: proc(d: rawptr, _: u64) {
+choice_read_done :: proc(user, d: rawptr) {
 	r := (^Choice_Read)(d)
-	if m := r.memory; m != nil {
-		m.read = nil
-		m.loaded = true
-		if r.found { _ = choice_memory_merge(m, string(r.data)) }
-		if m.noted { m.noted = false; choice_save(m) }
-		choice_read_release(r)   // (the memory's share: it lets go of the read here)
-	}
-	choice_read_release(r)
+	m := (^Choice_Memory)(user)
+	m.loaded = true
+	if r.found { _ = choice_memory_merge(m, string(r.data)) }
+	if m.noted { m.noted = false; choice_save(m) }
 }
 
 @(private = "file")
-choice_read_lost :: proc(d: rawptr) { choice_read_release((^Choice_Read)(d)) }
-
-@(private = "file")
-choice_read_release :: proc(r: ^Choice_Read) {
-	if intrinsics.atomic_sub(&r.refs, 1) != 1 { return }
+choice_read_release :: proc(d: rawptr) {
+	r := (^Choice_Read)(d)
 	memory.free(r.path, os.heap_allocator())
 	memory.free(r.data, os.heap_allocator())
 	memory.free(r, os.heap_allocator())
