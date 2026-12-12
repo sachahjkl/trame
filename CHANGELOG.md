@@ -5,6 +5,16 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.391.0] - 2026-12-12 10:09
+
+### Added
+- **`ui.view_toggle` opens, raises or closes a view.** The same command works before the dock builds its tabs.
+Use the result to load data only when the view opens.
+
+### Changed
+- **Lone docked views now use the full panel height.** Right-click a free spot in the first em to open the view menu.
+Set `ui.View_Options.panel_header` to `.Hover` for an overlay or `.Always` for a permanent header.
+
 ## [0.390.0] - 2026-12-12 09:10
 
 ### Added
@@ -5789,6 +5799,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.391.0]: https://github.com/sachahjkl/trame/releases/tag/v0.391.0
 [0.390.0]: https://github.com/sachahjkl/trame/releases/tag/v0.390.0
 [0.389.0]: https://github.com/sachahjkl/trame/releases/tag/v0.389.0
 [0.388.0]: https://github.com/sachahjkl/trame/releases/tag/v0.388.0
