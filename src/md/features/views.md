@@ -25,6 +25,10 @@ At that point even the front tab has no body in this frame. `view_toggle` reads 
 It distinguishes raising a background tab from opening a view so a command can load data once per opening.
 The toolbar shows that same active state. Its button, shortcut and palette entry share the command.
 
+The focus key can still refer to the previous tab until the dock builds again. A covered tab no longer
+owns keyboard commands. All three focus queries must agree during that interval and when an external
+window loses activation. Test the transition before drawing another frame.
+
 The user changes the presentation with the small icons of the view's top area, its right-click menu, the palette's
 commands, by dragging its header or its tab, and with the dock targets. The docking machinery does not invade the
 screens: at rest, a view adds nothing that the program did not draw (section 2.5). The toolkit remembers the last

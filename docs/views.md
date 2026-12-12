@@ -510,6 +510,8 @@ panel") wins over the toolkit's. A command whose key a view also uses (a letter 
 floating window) asks where the focus is instead of guessing: `view_has_focus(vs, id, instance)`, or
 `views_focus(vs) -> (id, instance, ok)` for any view (a dialog, a floating window, a panel, a view's window when it is
 the active one). `views_hold_keys(vs)` says a dialog holds them all.
+When another tab comes forward, the covered view loses focus immediately. All three focus queries agree
+even before the next dock build.
 
 **What is typed right after an opening is the view's**, in every presentation. Every view is built in the frame it
 opens (a dialog, a floating window, a panel opened after its space: at `end_build`), so the field its first build

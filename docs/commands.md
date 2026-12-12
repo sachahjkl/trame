@@ -122,6 +122,9 @@ the sheet stays as it is, open or closed, and lists the new lines.
 
 ### A key that types text
 
+When a command takes Space or Shift+Space, it also takes one leading space from that build's text.
+A filter built later still receives the following characters. Do not call `typed_take` again for that shortcut.
+
 A letter, a digit, a punctuation mark, Space or Backspace, alone or with Shift, is the key of a text field while one has
 the keyboard: `command_pressed` leaves it to the field. A command on such a key works only while no field has the
 keyboard (a canvas tool, Space for a preview). A program whose field always has the keyboard (a search that keeps it)
