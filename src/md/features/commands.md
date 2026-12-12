@@ -248,6 +248,9 @@ Include those prerequisite changes in the printed patch so a reviewer sees the e
 The Windows compiler cache must include both collections from the pinned revision.
 Formula resolves `formula:checker` in the sibling of `library`. The executable and standard library alone cannot build the migration tool.
 
+Compare the application root in Formula's path format. Windows can supply mixed separators in a temporary
+directory. Keep the trailing slash on the source prefix so a sibling such as `src-old` never matches.
+
 The patch belongs to a pair of commits. Work in disposable clones, compare both revisions before returning,
 and verify a second pass against the same candidate. A preview is not a test result. Only the application
 tool can exercise the lifetime and focus rules behind a typed call.
