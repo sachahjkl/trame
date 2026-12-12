@@ -20,6 +20,11 @@ owner window:
 Each view has a **home**: Dialog or Panel (with its dock place). A dialog's home is Dialog. A side pane's home is
 Panel. **Re-attach** brings a view back to its home. Re-attach is not a close: the view stays open.
 
+**Toggle uses the active tab, not the build order.** Tower handles the toolbar before it builds the dock.
+At that point even the front tab has no body in this frame. `view_toggle` reads `view_info.active` instead.
+It distinguishes raising a background tab from opening a view so a command can load data once per opening.
+The toolbar shows that same active state. Its button, shortcut and palette entry share the command.
+
 The user changes the presentation with the small icons of the view's top area, its right-click menu, the palette's
 commands, by dragging its header or its tab, and with the dock targets. The docking machinery does not invade the
 screens: at rest, a view adds nothing that the program did not draw (section 2.5). The toolkit remembers the last
