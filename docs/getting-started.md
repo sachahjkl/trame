@@ -174,6 +174,31 @@ if ui.input_frame("###search") {
 
 - **Per-corner radii and surface rims**: set `square_corners` (`ui.Corners`: `.Top_Left`, `.Bottom_Left`, `.Top_Right`, `.Bottom_Right`) to square selected corners (`ui.box_radii`, `ui.radii_grown`, `ui.paint_rect_corners`). Boxes with explicit side borders (`.Draw_Side_Top`, `.Draw_Side_Bottom`, `.Draw_Side_Left`, `.Draw_Side_Right`) or bars flush with container edges automatically omit raised bevel rims (`ui.box_rimmed`, `ui.lit_face`; see [themes.md](themes.md)).
 
+### Build callbacks and active state
+
+Host and standalone test sessions call `ui.build_frame(state, params, data, build)`.
+It calls `begin_build`, passes `data` to `build` once if present, then calls `end_build`.
+Only the callback runs in Formula's active, nonblocking scope.
+
+```formula
+status :: proc(s: ^ui.State) {
+    assert(ui.current_state() == s)
+    ui.morph_label("Ready###status")
+}
+
+// With an initialized state and the frame parameters:
+ui.build_frame(state, params, state, status)
+```
+
+`ui.morph_label` requires active state. A helper inherits that requirement.
+If you build manually, use `ui.build_frame` for this widget. Calling `ui.begin_build` selects the state,
+but Formula cannot extend a procedure's scope beyond its return. Other manual builds can still use the
+separate calls. Keep the same state selected throughout the callback.
+
+Move blocking work such as `os.stat` to a worker. Formula checks declared effects across direct calls.
+For an indirect call, it checks the selected callback at runtime. An unmarked system call can escape
+this check. Keep the [session checks](testing.md) enabled.
+
 ## 3. Building toolkit examples with `trame build`
 
 Run `./build/trame build <example> [-debug]` (or `./build.sh` / `build.bat`) inside the toolkit repository to compile `examples/<example>` into `build/<example>`. Release builds pass `--release` unless `-debug` or `-fast` is set. On Windows, `trame build` links `/SUBSYSTEM:WINDOWS` and passes `data/icon.ico` to Formula's `--icon` flag when present so Formula embeds Windows resources directly via `pe.Program_Identity`. On Linux, it ensures the native text library is built first.

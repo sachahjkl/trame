@@ -219,6 +219,14 @@ by address. It does not infer acquisition through an output pointer or cleanup i
 This rules out `render.Surface` for now: `surface_init` writes through a pointer and `surface_destroy`
 takes the renderer first. Marking it unique rejects valid callers. Keep the surface case open.
 
+**Build callbacks.**
+Formula scopes effects to a procedure. Returning from `begin_build` cannot supply active state to its caller.
+Host and Session therefore use one callback boundary inside the actual build. Keep event polling, parameter
+selection and rendering outside that boundary. The callback borrows the state until it returns.
+Start with a widget whose callers run inside this boundary. Marking every box now rejects valid manual
+builds: Formula cannot infer the interval between two separate calls. An effect flag also cannot identify
+the current window. Trame still owns the state pointer and its lifetime.
+
 ## Interaction
 
 ### 6. Panel discovery and recovery

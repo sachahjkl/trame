@@ -15,6 +15,17 @@ Run `formula test tests/resource_contracts --mode both --collection trame=src` f
 The valid caller transfers a QR payload, borrows it and checks one free on each of three exits.
 It also stores a cloned key in a catalogue entry.
 
+## Build callback contracts
+
+Run `./build/trame effects` in the development shell. The local test phase of `./build/trame ci` also runs it.
+Both debug and release builds must reject the direct calls in `tools/trame/fixtures/effects/invalid.fm`.
+The check matches each caller location and contract note.
+
+The headless frame fixture runs a valid callback, a manual build and a Host build.
+It checks deferred cleanup on two early returns and a normal return.
+It then runs separate processes for a blocking callback and a callback after the build.
+Each failure must name the selected procedure. A crash alone fails the test.
+
 ## Replay a session failure
 
 Use [the session tests](../tests/session/replay_test.fm) as a template. Run `./build/run_tests session` offscreen.
