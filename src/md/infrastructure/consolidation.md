@@ -516,8 +516,24 @@ delivery fails. A live window alone does not prove that the original document or
 ui.task(owner, read_metadata, apply_metadata, request, release_unclaimed)
 ```
 
-**Proposed layer above transport:** an owner token is `(window lifetime, view instance, incarnation)`.
-A slot is `(owner, purpose)`. Replacing a slot increments its generation. A work key includes resource, revision,
+**Existing on master:** [latest reads](../../../docs/tasks.md#replace-a-read-without-waiting) use a fresh ticket
+for each request. Designer owns a slot for opening projects. A view owns a slot per purpose until it closes.
+
+```formula
+// Designer: a later open invalidates an earlier reply, even after it reached the queue.
+ui.task_latest(&app.main.state, &app.project_read, work, done, job, load_project_job_free, urgent = true)
+// At shutdown, before freeing the project:
+ui.task_cancel(&app.project_read)
+
+// In a view, on a change of input:
+ui.view_task_latest(v, "preview", decode, show_preview, request, release_preview)
+```
+
+The [queue test](../../../tests/post/task_test.fm) holds the first reply until the second request starts.
+The [view test](../../../tests/views/requests_test.fm) closes and reopens the same instance with two purposes.
+Both old replies go to disposal. Both new replies reach the owner. The ticket does not stop running work.
+
+**Proposed sharing across slots:** a work key includes resource, revision,
 parameters and the data-access context. Never share results across distinct accounts merely because the URL matches.
 
 ```text
