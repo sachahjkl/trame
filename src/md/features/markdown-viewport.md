@@ -22,3 +22,5 @@ Tower and Plume keep widths in logical pixels before document zoom. Their scroll
 Place two splitters over the gutters, outside the scrolling content. Each moves half the width change.
 Use the existing splitter for capture, keyboard and accessibility. A narrow window clamps only the layout.
 Do not persist the clamp. Save the preference on release or a completed keyboard action.
+In a split narrower than the preference, start an inward drag at the visible width. Hide the handles
+only when there is no grip space or the column cannot shrink to a legal width.
