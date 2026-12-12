@@ -1,5 +1,17 @@
 # Views: one content, four presentations
 
+## Named workspaces
+
+A workspace owns layout, not documents. Match live records by kind and full instance name. Skip closed
+documents and leave new documents alone. Keep each builder, edit buffer and selection. A transient dialog
+does not belong in a workspace. Store each layout in one entry under `/workspace/`: no view key starts
+with a slash. JSON keeps paths, spaces and separators distinct. Reuse the view and space memory formats.
+Parse the whole entry before changing a view. A broken entry must leave the current layout usable.
+
+Restore the tab order and active tab before the dock builds. A panel that settles later must not select
+itself over that tab. Keep screen coordinates optional. Let the window backend move and resize the window
+between builds. Applications restore their documents first, then apply a workspace to them.
+
 Status: steps 1 to 4 are written (the model, the memory, the Dialog presentation, the ready-made views; the Internal
 presentation, the Detach icon, the drag of a dialog's header, the header's menu; the Panel presentation, the dock
 spaces, the drops on a dock target, the palette's commands; the External presentation and its windows; section 7.3). The rest is the plan for

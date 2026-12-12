@@ -564,6 +564,20 @@ a window" (with a backend of windows), "Float <title>",
 says what `commands[i]` does: `views_command_run(vs, acts[i])` does it (nothing when its view closed since).
 `views_version(vs)` changes when a view opens, closes, moves or changes its title.
 
+## Named workspaces
+
+Open the documents first. Call `views_workspace_apply(vs, name)` before building the dock.
+The layout moves open views by kind and instance. It keeps their edit buffers and ignores closed documents.
+An unknown or unreadable workspace returns false before moving any view.
+
+Use `views_workspace_save(vs, name)` to save or replace the layout. It returns false for a blank name or a drag in progress.
+The view store keeps one entry per name. Give `views_init` a path to keep workspaces after restart.
+Use `views_workspace_names(vs)` for the menu. The names use temporary storage.
+Call `views_workspace_remove(vs, name)` to forget one layout.
+
+In the Docking example, choose **View → Workspaces**. Save Editing and Review with different layouts.
+Switch between them to restore stack proportions, tab order, active tabs and detached windows.
+
 ## The header's menu
 
 A right click opens the view's menu, the same one wherever it opens:
