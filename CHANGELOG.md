@@ -5,6 +5,18 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.395.0] - 2026-12-12 15:11
+
+### Added
+- **Resize a centred reading column from either margin.** Use `ui.reading_column` and `ui.reading_column_handles`
+to keep a logical width across zoom changes and save it on release.
+- **Scroll long Markdown previews in an existing scroll box.** Prepare the document with `markdown.viewport_prepare`.
+Use `markdown.viewport` to build visible blocks, a margin and any selection endpoints.
+Custom views can use `ui.vlist_index_reset`, `ui.vlist_place` and `ui.scrollbar_thumb_held`.
+
+### Fixed
+- **Narrow the reading column in a split.** Drag inward from the visible margin even when the saved width exceeds the available space.
+
 ## [0.394.0] - 2026-12-12 14:48
 
 ### Added
@@ -5866,6 +5878,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.395.0]: https://github.com/sachahjkl/trame/releases/tag/v0.395.0
 [0.394.0]: https://github.com/sachahjkl/trame/releases/tag/v0.394.0
 [0.393.0]: https://github.com/sachahjkl/trame/releases/tag/v0.393.0
 [0.392.0]: https://github.com/sachahjkl/trame/releases/tag/v0.392.0
