@@ -50,6 +50,8 @@ This cannot establish how the speech sounds or how well a person can use the edi
 Put the editor and Export in separate panel stacks. F6 and Shift+F6 must move focus through the frame.
 Check the destination control in speech each time. A key echo cannot prove that the panel received focus.
 On return, require the selected state as well as the editor role.
+Then revisit Actions and close it with Ctrl+W. Focus must return to a live control in Document.
+This tests removal of the focused control separately from cycling through two live panels.
 Repeat the same route at 1.5 times the base font and row height with high contrast and no motion.
 Keep the window size fixed. Enlarging the window with the text hides focus failures in constrained panels.
 

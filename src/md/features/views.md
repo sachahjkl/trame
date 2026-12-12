@@ -16,6 +16,9 @@ change the active tab or reparent a built box. Keys still come from the space so
 
 ## Keyboard return
 
+Ctrl+W on a panel must return keyboard focus to the control that led into it.
+Resolve that control after building the destination. Never focus a hidden, closed or disabled control.
+
 F6 remembers the page control by key. A return must resolve that key inside the visible page
 of this build. A disabled or missing editor gives way to the first stop. A folded body is no stop.
 The panel body gets Menu and Shift+F10 first. Otherwise the stack opens its title menu without

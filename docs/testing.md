@@ -130,6 +130,7 @@ After Delete, Ctrl+Z restores the selection. Expect `undo` and `Selection restor
 F6 moves focus to Export in the Actions panel. Orca says `Export` and `button.`.
 Enter reports success twice for one task.
 Shift+F6 returns focus to the editor in the Document panel. Orca says `entry selected.`.
+F6 returns to Actions. Ctrl+W closes Actions. Orca must announce the selected editor again.
 After that focus event, the test requires exactly one AT-SPI announcement and one speech line for `Export complete`.
 Orca can suppress repeated announcements before speech.
 Each log check has a six-second limit. The test disables physical audio output.

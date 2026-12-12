@@ -580,6 +580,7 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
   Escape it does not take gives the focus back. F6 and Shift+F6 move the focus to the next or the previous area: the
   content, each stack, each internal window. When you return to the page, F6 restores its previous
   control if it is still visible and enabled. Otherwise it selects the first available control.
+  After F6, Ctrl+W closes the focused panel and returns to the previous control if it is still available.
 - In a panel, press Menu or Shift+F10 to open the title menu. The focused widget has priority.
   A docking command moves the same panel and gives focus to a control in it.
 
