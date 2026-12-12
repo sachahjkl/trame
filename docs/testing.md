@@ -120,6 +120,8 @@ Put Orca 50.2 and util-linux `script` on PATH in `nix develop`. Run `./build/tra
 Orca refuses to start if another instance runs under the same user. The test never replaces that instance.
 
 The test uses the private AT-SPI desktop, isolated settings and a separate editor with public text.
+Run `TRAME_ORCA_LARGE=1 ./build/trame desktop_tests orca` to repeat the route at the same window size.
+This profile uses 150% text and row height, white on black, yellow focus and no animations.
 It reads English `SPEECH OUTPUT` lines from Orca's debug log. A private terminal flushes each line.
 F6 moves focus to the editor in the Document panel. Expect `entry.`.
 Shift+Home selects the line. Expect `Café 東京` and `selected`.

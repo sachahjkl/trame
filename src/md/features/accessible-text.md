@@ -50,6 +50,8 @@ This cannot establish how the speech sounds or how well a person can use the edi
 Put the editor and Export in separate panel stacks. F6 and Shift+F6 must move focus through the frame.
 Check the destination control in speech each time. A key echo cannot prove that the panel received focus.
 On return, require the selected state as well as the editor role.
+Repeat the same route at 1.5 times the base font and row height with high contrast and no motion.
+Keep the window size fixed. Enlarging the window with the text hides focus failures in constrained panels.
 
 Two views can report the same export result. Share one task between both reports. Orca suppresses rapid
 duplicates, so one speech line alone can hide a second AT-SPI announcement. Count both at the next completed
