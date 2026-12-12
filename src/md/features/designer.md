@@ -3,6 +3,12 @@
 The executable owns the program identity and icon. The film tool imports only the application module so it can
 record the same interface without declaring a second executable identity.
 
+A typed toggle keeps the label on the declaring field. The inspector translates it each frame and gives
+the control the same accessible name. A separate binding supplies stable IDs. Neither the row index nor
+the translated words identify the control. Edits still target the original field for the source patch.
+The session binds a pointer to each annotated boolean during typed initialization. Both inspectors edit the same field.
+Undo and source patches use the usual session history.
+
 A live GUI designer built directly on Formula's compile-time `@(...)` typed notes, `base:compiler` introspection, `std:lang/lexer`, and `std:lang/parser`. A developer marks a plain Formula struct with `@(designer.Editable)` and field notes (`Section`, `Range`, `Color`, `Padding`, `Rect_Handle`, `Label`, `Hidden`, `Read_Only`). At compile time, `#run designer.schema_of(T)` extracts a static schema value with zero runtime reflection setup and records the source file path from `compiler.type_source_span(T)`. At run time, the designer renders a dense inspector and direct-manipulation canvas handles over the live interface, tracks transactions through `trame:undo`, and patches the originating `.fm` source file on disk without blocking the interface thread.
 
 ## Irreducible constraints

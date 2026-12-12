@@ -174,6 +174,7 @@ selects the wrong domain. Do not retain a translated string across a language sw
 The [catalogue extractor](../../toolbox/i18n.fm) reads the imported type's literal label and translator context.
 
 1. Read the note by type with `compiler.type_field_note`. Reject a non-boolean field at the declaration.
+   Use `compiler.type_field_location` for the diagnostic. Keep the type span for the translation domain.
 2. Verify the source span and resolve the declaring domain before generating the binding. Test an import alias.
 3. Extract both fixture labels. Ignore a different module's unrelated type named Toggle. Preserve translator context.
 4. Give the toolkit and application different French translations for the same key. Render through a toolkit helper.

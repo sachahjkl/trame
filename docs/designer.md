@@ -62,6 +62,7 @@ CARD_SCHEMA :: #run designer.schema_of(Card_Style)
 | `@(designer.Editable{source_symbol, label})` | Struct | Marks the struct editable and names the constant or global compound literal to patch. Leave `source_symbol` empty to patch struct field default initializers. |
 | `@(designer.Section{title})` | Field | Starts a collapsible inspector section beginning at this field. |
 | `@(designer.Label{text})` | Field | Overrides the display label derived from the field name. |
+| `@(designer.Toggle_Ids{key, widget_id, command_id})` | Boolean field | Binds a [typed toggle](i18n.md#typed-toggle-labels) to explicit preference, widget and command IDs. |
 | `@(designer.Range{min, max, step, unit})` | Field | Sets numeric bounds, drag step, and unit suffix for scalar and vector controls. |
 | `@(designer.Color)` | Field | Renders a color swatch and inline RGBA picker for a `ui.Color` (`[4]f32`). |
 | `@(designer.Rect_Handle{box_id, axis})` | Field | Binds a scalar field to width, height, or corner-radius handles on the `ui.Box` matching `box_id` (`Handle_Axis`: `.Width`, `.Height`, `.Radius`). |
@@ -70,6 +71,23 @@ CARD_SCHEMA :: #run designer.schema_of(Card_Style)
 | `@(designer.Read_Only)` | Field | Displays the field in the inspector without allowing edits or source patches. |
 
 `designer.schema_of($T)` runs at compile time via `#run` and returns a plain `designer.Schema` value. That value stores the originating source path (`compiler.type_source_span(T)`), field byte offsets, types, enum variant names, and parsed note metadata with no runtime reflection overhead.
+
+### Typed checkboxes
+
+Give the field a literal label and a separate set of IDs:
+
+```formula
+Card :: struct {
+    @(ui.Toggle{label = "Show badge", translator_context = "Designer card"})
+    @(designer.Toggle_Ids{key = "card.badge", widget_id = "###card_badge", command_id = "card.toggle_badge"})
+    show_badge: bool,
+}
+```
+
+Both `designer.inspect` and `designer.schema_of` call `ui.toggle_spec` at compile time.
+The label comes from the declaring module. A language change updates the visible and accessible names together.
+For a session, call `designer.session_init` with the original struct pointer. Keep that struct at a stable address.
+A checkbox edit enters the same undo history as other edits.
 
 ### Zero-RTTI compile-time `#for #fields(T)` inspection
 

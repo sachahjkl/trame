@@ -8,6 +8,11 @@ the fixture, language and seed. Both input routes must reach the same registered
 The matrix drives the compiled preview directly so host navigation cannot consume its first Tab.
 It also checks each other preview with its parameter off and on under the same geometry.
 
+Each option has its own annotated boolean. A descriptor binds the option to its entry.
+The guide uses the literal label. The preview resolves the same label in the declaring module's translation domain.
+The property grid owns its own toggle so a copied example needs no catalogue types.
+Hiding an editor preserves the edited number until reset.
+
 Both hosts own a browser. Only the selected example is live. A parameter edit keeps its state;
 switching examples, resetting and closing destroy it. Reset runs before building the preview, because draw callbacks
 can borrow the state until the frame ends. The examples own their resources, never a pointer to a host.

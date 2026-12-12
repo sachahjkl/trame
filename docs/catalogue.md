@@ -13,6 +13,13 @@ Set `state.model.language` to 1 for French or 2 for doubled labels.
 The availability callback blocks both toolbar and direct activation when the document is unavailable.
 The geometry matrix calls `catalogue.preview` to exercise the same example without the host navigation.
 
+Each checkbox binds to a separate boolean in `records.Options`.
+Use `records.option_spec(kind)` to get its [typed descriptor](i18n.md#typed-toggle-labels).
+The guide shows its English label. Showcase and Designer translate that label at display time.
+
+In **Properties**, clear **Set copy count** to hide the editor. Select it again to restore the previous number.
+The exported module declares this toggle on its own `State`.
+
 The [catalogue](../examples/catalogue/catalogue.fm) owns the active example.
 `reset` selects and initializes an entry. `build` returns the requested clipboard text.
 `destroy` releases the active example. The [entry records](../examples/catalogue/records/records.fm)
