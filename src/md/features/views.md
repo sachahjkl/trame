@@ -1,5 +1,13 @@
 # Views: one content, four presentations
 
+## Keyboard return
+
+F6 remembers the page control by key. A return must resolve that key inside the visible page
+of this build. A disabled or missing editor gives way to the first stop. A folded body is no stop.
+The panel body gets Menu and Shift+F10 first. Otherwise the stack opens its title menu without
+adding chrome to Tab traversal. A dock command targets the live record, even when its box key changes.
+Keep the page target only in its owning window. Never reuse a key after the space changes windows.
+
 ## Named workspaces
 
 A workspace owns layout, not documents. Match live records by kind and full instance name. Skip closed

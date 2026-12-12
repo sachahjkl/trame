@@ -11,6 +11,7 @@ Classeur receives both a Space press and a space character. If the shortcut open
 empty filter must not receive the same space and close it again. Consume one leading space only after
 the shortcut wins. Keep later characters for the field. A disabled command takes neither event.
 Do not infer a character from a letter key: the keyboard layout and the input method decide it.
+The same leading-space rule applies to keyboard activation of a button and a tree row.
 
 Fidget listed Ctrl+J beside Always off, but the key toggles animations. A menu can shorten a label,
 not choose another shortcut. A command has one stable text ID such as `session.stats` or `view.zoom.reset`.

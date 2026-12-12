@@ -114,6 +114,8 @@ Toolbar_Memory :: struct {
 	groups: collections.Array(Toolbar_Group_Memory),   // in the order the last build built them
 	fixed:  f32,   // the width of what is in the bar besides its groups and the "…" button (spacers, words)
 	more:   Key,   // the "…" button's box (the last build's)
+	focus_tool, focus_group, focus_item: Key,
+	focus_next, focus_previous: Key,
 }
 
 @(private)
@@ -176,6 +178,8 @@ Toolbar_Build :: struct {
 	items:      int,      // ...its items built so far
 	item:       int,      // the item being built (its index in its group's memory)
 	item_box:   ^Box,
+	last_tool:  Key,
+	focus_folded: bool,
 	item_where: Toolbar_Where,
 	flow_lines: ^Toolbar_Flow_Lines,   // .Wrap: the separators the flow draws (this build's frame memory)
 }
@@ -260,6 +264,10 @@ __toolbar_impl :: proc(id: string, o: Toolbar_Options = Toolbar_Options{}) -> bo
 	key := toolbar_key(id)
 	if !collections.has(&s.toolbars, key) { collections.set(&s.toolbars, key, {}) }
 	mem := collections.get_ptr(&s.toolbars, key)
+	if s.focus_key == 0 || (s.focus_key != mem.focus_tool && s.focus_key != mem.more) {
+		mem.focus_tool, mem.focus_group, mem.focus_item = 0, 0, 0
+		mem.focus_next, mem.focus_previous = 0, 0
+	}
 	em := font_size()
 	tb := Toolbar_Build{active = true, key = key, overflow = o.overflow, align = o.align, side = math.round(em * CONTROL_HEIGHT_EM), menu_name = toolbar_menu_name(id)}
 	tb.labels = o.labels == {} ? toolbar_default_labels() : o.labels
@@ -441,7 +449,11 @@ __toolbar_group_impl :: proc(id: string, o: Toolbar_Group_Options = Toolbar_Grou
 		push_parent(tb.inner)
 		return true
 	}
-	if tb.menu == .Closed { return false }
+	if tb.menu == .Closed {
+		// A fully folded group skips its item declarations until the menu opens.
+		if g.key == mem.focus_group { tb.focus_folded = true }
+		return false
+	}
 	// (folded whole, the menu open: its items go to the menu; what the block builds besides them, nowhere to be seen)
 	tb.group_where = .Hidden
 	next({width = px(0), height = px(0)})
@@ -524,6 +536,22 @@ toolbar_end :: proc() {
 		more: f32 = tb.more != nil ? tb.side + 2 * math.round(em * TOOLBAR_MORE_GAP_EM) : 0
 		mem.fixed = max(0, total - groups - more)
 	}
+	lost_tool := mem.focus_tool != 0 && s.focus_key == mem.focus_tool && box_gone(s, mem.focus_tool)
+	lost_more := mem.more != 0 && s.focus_key == mem.more && (tb.more == nil || (mem.focus_item != 0 && !tb.focus_folded))
+	if lost_tool && tb.more != nil && tb.focus_folded {
+		focus_by_keys(tb.more.key)
+	} else if lost_tool || lost_more {
+		target: Key
+		for key in ([]Key{mem.focus_next, mem.focus_previous}) {
+			b := box_from_key(key)
+			if b != nil && b.last_build == s.build_index && .Focusable in b.flags && .Disabled not_in b.flags && is_descendant(b, tb.bar) {
+				target = key
+				break
+			}
+		}
+		if target == 0 { target = view_first_stop(tb.bar) }
+		focus_by_keys(target)
+	}
 	if tb.more == nil { mem.more = 0 }
 	if tb.menu == .Left && toolbar_menu_enter(s, tb) { menu_end() }
 	s.toolbar = {}
@@ -573,6 +601,7 @@ toolbar_item_begin :: proc(id: string, priority: Maybe(int)) -> Toolbar_Where {
 		tb.item_where = .Bar
 		return .Bar
 	}
+	if ikey == mem.focus_item { tb.focus_folded = true }
 	if !toolbar_menu_enter(s, tb) { return .None }
 	toolbar_menu_section(tb)
 	tb.item_where = .Menu
@@ -609,6 +638,14 @@ toolbar_tool :: proc(id: string, t: Toolbar_Tool) -> bool {
 	case .None, .Hidden: return false
 	case .Bar: clicked = toolbar_tool_button(id, t, label, icon, shortcut)
 	case .Menu:
+		s := gs()
+		tb := &s.toolbar
+		mem := collections.get_ptr(&s.toolbars, tb.key)
+		lv := &s.menus.data[0]
+		// Seed this overflow menu once. Later navigation belongs to the menu.
+		if lv.from_keyboard && lv.sel < 0 && !t.disabled && s.disabled_depth == 0 && mem.focus_item == mem.groups.data[tb.group].items.data[tb.item].key {
+			lv.sel, lv.reveal, lv.from_keyboard = lv.items.count, true, false
+		}
 		row := fmt.temp("{}###{}", label, id)
 		if t.menu != "" {
 			menu_submenu_of(row, icon, t.menu, t.disabled, t.icon_font)
@@ -655,6 +692,20 @@ toolbar_tool_button :: proc(id: string, t: Toolbar_Tool, label, icon, shortcut: 
 		sig = button(id, icon = icon, o = o)
 	}
 	if sig.box != nil {
+		s := gs()
+		tb := &s.toolbar
+		mem := collections.get_ptr(&s.toolbars, tb.key)
+		item := mem.groups.data[tb.group].items.data[tb.item].key
+		if .Disabled not_in sig.box.flags {
+			if mem.more != 0 && s.focus_key == mem.more && mem.focus_item == item { focus_by_keys(sig.box.key) }
+			if s.focus_key == sig.box.key {
+				mem.focus_tool, mem.focus_group, mem.focus_item = sig.box.key, mem.groups.data[tb.group].key, item
+				mem.focus_previous, mem.focus_next = tb.last_tool, 0
+			} else if tb.last_tool != 0 && tb.last_tool == s.focus_key {
+				mem.focus_next = sig.box.key
+			}
+			tb.last_tool = sig.box.key
+		}
 		if a := sig.box.a11y; a != nil {
 			// (a screen reader hears the whole name, as the menu row says it, and not twice: the tooltip is that name)
 			if (!words || shown != label) && label != "" {
@@ -679,7 +730,7 @@ toolbar_tool_button :: proc(id: string, t: Toolbar_Tool, label, icon, shortcut: 
 	if t.menu == "" || sig.box == nil { return clicked }
 	if sig.box.a11y != nil { sig.box.a11y.popup = .Menu; sig.box.a11y.expanded = open }
 	if clicked {
-		if open { menu_close() } else { menu_open(t.menu, sig.box.rect, anchor = sig.box.key) }
+		if open { menu_close() } else { menu_open(t.menu, sig.box.rect, anchor = sig.box.key, from_keyboard = keyboard_focused(sig)) }
 	}
 	return false
 }
@@ -810,7 +861,7 @@ toolbar_more :: proc(s: ^State, tb: ^Toolbar_Build, mem: ^Toolbar_Memory, em: f3
 	mem.more = sig.box != nil ? sig.box.key : 0
 	if sig.box != nil && sig.box.a11y != nil { sig.box.a11y.popup = .Menu; sig.box.a11y.expanded = open }
 	if sig.clicked && sig.box != nil {
-		if open { menu_close() } else { menu_open(tb.menu_name, sig.box.rect, anchor = sig.box.key) }
+		if open { menu_close() } else { menu_open(tb.menu_name, sig.box.rect, anchor = sig.box.key, from_keyboard = keyboard_focused(sig)) }
 	}
 }
 

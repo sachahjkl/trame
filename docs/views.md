@@ -498,7 +498,10 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
   one place at most.
 - Keys: the panel's code reads keys only while the focus is in it (`key_press`, `key_take`). Ctrl+W closes it; an
   Escape it does not take gives the focus back. F6 and Shift+F6 move the focus to the next or the previous area: the
-  content, each stack, each internal window.
+  content, each stack, each internal window. When you return to the page, F6 restores its previous
+  control if it is still visible and enabled. Otherwise it selects the first available control.
+- In a panel, press Menu or Shift+F10 to open the title menu. The focused widget has priority.
+  A docking command moves the same panel and gives focus to a control in it.
 
 ### A program's command keys and the views' keys
 

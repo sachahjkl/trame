@@ -6,6 +6,8 @@ and keeps its value in the caller's variables.
 
 ## Buttons
 
+When Space activates a focused button, it consumes one leading space from the typed text.
+
 ![Every intent in the raised, ghost and toggled faces; the hues in their shades and soft pairs (examples/showcase)](screenshots/showcase_intents.webp)
 
 One procedure:
@@ -404,6 +406,12 @@ if ui.tabs_over(.Underline, {ground = editor_bg}) {      // its style and the su
 - `tab_title_width(words)`: the words' width, giving way down to `TAB_TITLE_LEAST_EM` before the strip scrolls.
 
 ## Tool bars (`src/ui/toolbar.fm`)
+
+If the focused tool folds, focus moves to **…**. Press Enter to open the menu at that tool.
+If the tool returns to the bar while **…** has focus, focus follows it.
+The arrow keys change the selection until you choose an action or close the menu.
+If a tool disappears, focus moves to the next enabled tool, then the previous one,
+then the first available control. Another folded group does not change this order.
 
 `if ui.toolbar(id, o) { ... }` is a bar of groups; `if ui.toolbar_group(id, o) { ... }` is one group; the group's block
 declares its items, each once. The program chooses what happens when the window is too narrow, `o.overflow`:

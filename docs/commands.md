@@ -125,6 +125,8 @@ the sheet stays as it is, open or closed, and lists the new lines.
 
 When a command takes Space or Shift+Space, it also takes one leading space from that build's text.
 A filter built later still receives the following characters. Do not call `typed_take` again for that shortcut.
+The same rule applies to Space as the second key of a sequence. Backspace takes no text.
+If a menu opens during a page sequence, the menu takes the next key. Escape closes the menu.
 
 A letter, a digit, a punctuation mark, Space or Backspace, alone or with Shift, is the key of a text field while one has
 the keyboard: `command_pressed` leaves it to the field. A command on such a key works only while no field has the

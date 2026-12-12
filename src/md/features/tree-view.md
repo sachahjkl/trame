@@ -1,5 +1,8 @@
 # Tree view and file tree
 
+When a branch closes over the cursor, follow its ID to the next visible rows. The old child index
+can now name an unrelated sibling. Walk the old parent chain before the program replaces the rows.
+
 `ui.tree` shows a hierarchy as rows of one line: a folder tree, an outline, a scene graph, an inspector's nodes.
 `ui.file_tree` is a tree of a folder on disk, built on it. The bar is a code editor's explorer: dense, aligned, no
 room spent on nothing, 100 000 nodes as fast as 10.

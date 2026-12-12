@@ -1,5 +1,8 @@
 # The tree view and the file tree
 
+If `ui.tree_set_open` closes a branch over the cursor, the cursor moves to that branch.
+Space activates the row and consumes one leading space unless type-ahead is active.
+
 `ui.tree` shows a hierarchy as rows of one line, as a code editor's explorer does: an indent per level, indent
 guides, a chevron that turns, an icon, the label cut at its end, a slot at the end of the row. Only the rows in view are
 built: a tree of 100 000 open nodes builds as fast as one of ten. `ui.file_tree` is a tree of a folder on disk made on
