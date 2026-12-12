@@ -46,6 +46,11 @@ The focus key can still refer to the previous tab until the dock builds again. A
 owns keyboard commands. All three focus queries must agree during that interval and when an external
 window loses activation. Test the transition before drawing another frame.
 
+Only a completed move into a new window produces a detach hint. Restoring a saved window at startup
+does not teach a gesture. A refused move has no window to bring back. Give a delayed action the serial
+of the move, never a record pointer or instance name. A later move or close invalidates the action.
+Keep acknowledgement in the application, which knows which preferences belong to the user.
+
 After a display is disconnected, the user must be able to recover detached views from the main window.
 Monitor coordinates are unavailable on some systems. Reattach open external views to their declared homes
 without closing their documents or resetting other stacks. Forget the position but keep the window size.

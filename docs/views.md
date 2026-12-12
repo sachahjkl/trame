@@ -106,6 +106,8 @@ again.
 | `view_ended(vs, id, instance) -> (code, ok)` | |
 | `view_present(vs, id, p, place, instance)`, `view_reattach(vs, id, instance)` | moves it; the choice is remembered |
 | `views_lock_drag(vs, locked)` | Prevent new drags from tabs and Trame headers. Commands, resizing and native window captions still work. |
+| `views_take_detach(vs) -> u64` | Take the latest completed detach once. Zero means no move. An initial window or a refused move gives no hint. |
+| `views_bring_back(vs, serial) -> bool` | Return the detached view home. An expired action cannot move a reopened view. |
 | `views_recover_windows(vs) -> int` | Bring detached views home after a display disconnects. Return the number recovered. Keep their size and forget their screen position. |
 | `view_presentation(vs, id, instance)` | where it is, or where it opens next |
 | `view_info(vs, id, instance) -> (View_Info, bool)` | read-only snapshot of an open view: `open`, `presentation`, `space`, `edge`, `stack`, `active` (active tab in its stack), `focused` (keyboard focus inside the view), and `title` |

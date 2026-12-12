@@ -229,7 +229,7 @@ still receives release or Escape. Native captions, explicit menu moves and resiz
 Recovery reattaches detached views to their declared homes. It keeps their sizes, forgets inaccessible
 positions and returns the count. Reset also discards a space's user splits, spans and shares.
 
-**Proposed first-use hint:** after the first successful detach, offer “Bring back” in a notification. Record
+**First-use hint:** after the first successful detach, Docking offers “Bring back” in a notification. Record
 acknowledgement in application preferences. A refused window does not consume the hint. The main window keeps
 a permanent recovery command. Avoid a permanent explanatory row in each panel.
 
