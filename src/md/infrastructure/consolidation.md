@@ -797,7 +797,8 @@ binary against its SHA-256 file. Never silently rebuild a tagged program from th
 
 ### Shared components: extract behavior before inventing names
 
-These twelve roles are the unnumbered component section of the review. The sketches describe candidate interfaces.
+These twelve roles are the unnumbered component section of the review. The examples below identify the integration
+sites and the behavior to check there. A second use does not by itself prove keyboard or contrast coverage.
 Inventory current modules first. Require two independent uses, one keyboard-only task, one high-contrast case and
 one stress case before declaring an extraction complete. Return typed events rather than making a widget own files,
 network requests or a document's undo history.
@@ -806,11 +807,13 @@ network requests or a document's undo history.
 sequence of `(sequence, timestamp, severity, source, text)` to [virtual rows](../../ui/vlist.fm).
 
 ```text
-Proposed log_view(id, state, snapshot, visible_range) → copy(range) | reveal(source) | request_older(anchor)
+ui.log_snapshot(input, capacity, revision, filter, order) → worker-prepared snapshot
+ui.log_view(id, state, options) → Log_Action
 state = filter, follow_tail, first_visible_sequence, selection
 ```
 
-Use build output and a network event list. Append 10,000 lines while the user selects rows 71–74.
+Socle follows build output in arrival order. Wren shows recent blocker events first and retains its six columns.
+Append 10,000 lines while the user selects rows 71–74.
 Do not jump to the end. Evict row 71 and clamp the selection to surviving IDs. Resume tail following only
 on an explicit action or when the user reaches the bottom. Filter on a worker and ignore an obsolete generation.
 
@@ -818,11 +821,11 @@ on an explicit action or when the user reaches the bottom. Filter on a worker an
 Compute the edit script outside the build. Share row identities between unified and side-by-side modes.
 
 ```text
-Proposed diff_view(id, state, revision_pair, hunks) → select(hunk) | stage(hunk, revision_pair) | open(side, line)
+diff.review_view(id, state, revisions, document, layout, options, stage) → Review_Action
 A: lines 8–9 deleted; B: line 8 added; next common line is A:10 / B:9
 ```
 
-Use Tower review and a configuration comparison. Switch modes on the common line. Keep both line numbers,
+Use Tower review and Socle's configuration comparison. Switch modes on the common line. Keep both line numbers,
 selection and scroll anchor. A phantom padding row has no source line. Reject a stage request after either
 revision changes. Test an empty file, a missing final newline and a line wider than the viewport.
 
@@ -846,17 +849,17 @@ repeat and commit → one undo record restores both original values
 Reorder translated sections during editing. Reject an invalid number without mutating either target.
 Close one selected object before committing. The pending edit must not change the remaining object.
 
-| Proposed role | Two candidate uses | Boundary and hard case |
+| Role | Integration cases | Boundary and hard case |
 |---|---|---|
-| Image view | Galerie, Cliché | Fit, pan, zoom, rotate and compare. Keep the same image point under the pointer after a quarter turn. |
-| Timeline | Video editor, performance trace | Map time to pixels relative to the visible origin. Select a short event late in a long recording without losing precision. |
-| Chart | Tower statistics, performance trace | Decimate off-thread. Preserve extrema and missing samples. Keyboard inspection reads the original value. |
+| Image view | Galerie pictures, Papier clipboard | Fit, pan, zoom, rotate and compare. Keep the same image point under the pointer after a quarter turn. |
+| Timeline | Plume diagnostics, Wren request phases | Map time to pixels relative to the visible origin. Select a short event late in a long recording without losing precision. |
+| Chart | Tower token statistics, Inspecteur CPU history | Decimate off-thread. Preserve extrema and missing samples. Keyboard inspection reads the original value. |
 | Breadcrumb | Classeur folders, nested inspector | Emit a stable segment ID. Collapse middle segments without merging equal labels or hiding the current item. |
-| Token field | Tags, recipient editor | Paste several tokens during composition. Validate each token. Backspace first selects, then removes. |
-| Split button | Export, run configuration | Expose primary and menu actions separately. A disabled primary can still offer a valid alternative. |
-| Wizard | Import, installation | Keep validated drafts on Back. Reject a late validation reply from the previous page. |
-| Inspector | Network object, structured document | Expand lazily. Detect cycles by identity. A collapsed subtree must not fetch its children. |
-| Contextual command bar | File selection, media selection | Resolve selection again on dispatch. Move low-priority commands into overflow without losing shortcuts or reasons. |
+| Token field | Wren status items and metrics, recipient editor | Paste several tokens during composition. Validate each token. Backspace first selects, then removes. |
+| Split button | Cliché Save as, Galerie Export | Expose primary and menu actions separately. A disabled primary can still offer a valid alternative. |
+| Wizard | Atelier navigation, Socle installation | Keep validated drafts on Back. Reject a late validation reply from the previous page. |
+| Inspector | Wren network response, Classeur JSON document | Expand lazily. Detect cycles by identity. A collapsed subtree must not fetch its children. |
+| Contextual command bar | Classeur selection, Tower session list | Resolve selection again on dispatch. Move low-priority commands into overflow without losing shortcuts or reasons. |
 
 ### 23. Create a working application
 
