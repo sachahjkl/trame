@@ -194,6 +194,7 @@ if ui.parent(page) {
 | Negative fixture | Reason to reject it | Positive control |
 |---|---|---|
 | `if !ui.parent(page) { return }` followed by siblings | Deferred cleanup belongs to the wrong lexical scope. | Put the children inside the positive block. |
+| `if hovered && ui.tooltip() { ... }` | The short-circuit expression can close the scope before its body. | Nest the positive scope inside the hover test. |
 | Copy a live owning surface, then destroy both copies. | Two owners release one allocation. | Borrow it or transfer ownership once. |
 | Return early with an owned resource still live. | An exit path omits cleanup. | Register cleanup immediately after acquisition. |
 | Keep `fmt.temp` text in a retained row. | The next temporary reset invalidates it. | Clone into the row owner's allocator. |

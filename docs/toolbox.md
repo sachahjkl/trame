@@ -651,6 +651,9 @@ open := ui.menu("m")                    // or the call as a statement: the scope
 if !open { return }
 ```
 
+Keep a scope out of the right side of `&&` and `||`. For example, write
+`if hovered { if ui.tooltip() { ... } }`. This keeps the tooltip open while its body runs.
+
 `check_scopes(src_dir, toolkit_dir = TOOLKIT_SRC_DEFAULT)` says each misuse in the `.fm` files under `src_dir`, with its
 file, its line and the right form, and is true when there is none. It is the `Scopes` step of `program_check`. The
 scopes are read from the sources of the toolkit's packages and of the program (`scope_names(sources)`), so a new
