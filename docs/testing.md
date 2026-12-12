@@ -121,11 +121,13 @@ Orca refuses to start if another instance runs under the same user. The test nev
 
 The test uses the private AT-SPI desktop, isolated settings and a separate editor with public text.
 It reads English `SPEECH OUTPUT` lines from Orca's debug log. A private terminal flushes each line.
-Tab gives the editor focus. Shift+Home selects the line. Expect `Café 東京` and `selected`.
+F6 moves focus to the editor in the Document panel. Expect `entry.`.
+Shift+Home selects the line. Expect `Café 東京` and `selected`.
 After Delete, Ctrl+Z restores the selection. Expect `undo` and `Selection restored.`.
 
-Tab moves focus to Export. Orca says `Export` and `button.`. Enter reports success twice for one task.
-Shift+Tab returns focus to the editor. Orca says `entry selected.`.
+F6 moves focus to Export in the Actions panel. Orca says `Export` and `button.`.
+Enter reports success twice for one task.
+Shift+F6 returns focus to the editor in the Document panel. Orca says `entry selected.`.
 After that focus event, the test requires exactly one AT-SPI announcement and one speech line for `Export complete`.
 Orca can suppress repeated announcements before speech.
 Each log check has a six-second limit. The test disables physical audio output.

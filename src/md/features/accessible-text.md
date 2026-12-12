@@ -47,6 +47,10 @@ Orca tests a different boundary: which words reach its speech layer after a key 
 text fixture because the debug log includes full text. Require fresh speech for each step on a private desktop.
 This cannot establish how the speech sounds or how well a person can use the editor.
 
+Put the editor and Export in separate panel stacks. F6 and Shift+F6 must move focus through the frame.
+Check the destination control in speech each time. A key echo cannot prove that the panel received focus.
+On return, require the selected state as well as the editor role.
+
 Two views can report the same export result. Share one task between both reports. Orca suppresses rapid
 duplicates, so one speech line alone can hide a second AT-SPI announcement. Count both at the next completed
 focus event. Orca queues it at the same priority as the announcement. A quiet interval gives no such guarantee.
