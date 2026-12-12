@@ -8,6 +8,10 @@ the person's Wayland desktop, their bus, NVIDIA's EGL driver through libglvnd.
 
 ## The constraint, reduced
 
+The Wayland harness owns the original virtual pointer. The test that removes it starts a replacement
+inside its own process group. Ending that group stops the replacement. Do not signal a saved PID after
+the group ends: the kernel can already have reassigned it.
+
 A Nix shell can supply Mesa outside the loader's search path. Prefer an explicit lavapipe manifest in
 `VK_DRIVER_FILES`, then the shell's `TRAME_TEST_LAVAPIPE`, then the system folders. Apply the same name,
 architecture and existence checks to both variables. A list can include a hardware driver, so reject it.
