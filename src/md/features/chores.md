@@ -5,6 +5,17 @@ dialogs, the picker's reads). `ui.chores_stop` ends it at a program's end.
 
 ## Decisions
 
+- **Share only in-flight reads.** One state owns a map from a caller's full resource key to a read.
+  Include account, revision and parameters in the key. Each subscriber owns its slot. A reply is borrowed
+  until its callback returns. Remove the key before callbacks so a refresh starts a fresh read.
+- **Cancellation belongs to the last subscriber.** Detach on the UI thread. The worker observes only an
+  atomic cancellation flag. The last detach removes the key immediately. The worker and registry hold
+  separate references. A dropped post releases its data without touching the registry. Never join a dropped result.
+  Queue overflow and shutdown use the same disposal path. Only the task knows how to release its envelope.
+  Forwarding that pointer to a program's generic drop callback leaks the ticket and can free the wrong type.
+- **Promote without duplicating.** A visible subscriber marks queued work urgent. A worker checks the flag
+  when it chooses a job. After eight urgent selections, take one waiting ordinary job.
+
 - **A slot owns the right to deliver, not a worker.** Opening Designer project B supersedes the pending
   read of A. Both can finish, but only B can replace the current project. Check before starting work and
   again on the interface thread, because A can already be in the queue when B starts. Never cancel writes

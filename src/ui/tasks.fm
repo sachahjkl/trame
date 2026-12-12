@@ -72,6 +72,7 @@ chores_stop :: proc(bound := CHORES_STOP_BOUND) -> (all: bool) {
 // Where the tasks of a State post their results: shared by the State and its tasks (counted), so that a task ending after
 // ui.destroy finds it shut instead of a State freed.
 Task_Box :: struct {
+	reads: collections.Map(string, ^Shared_Read),
 	lock: sync.Mutex,
 	s:    ^State,   // nil once shut
 	refs: int,      // (atomic) the State's and each task's: never under the lock, which a task holds while it posts
@@ -101,6 +102,10 @@ task_box_shut :: proc(s: ^State) {
 	b.s = nil
 	sync.mutex_unlock(&b.lock)
 	s.task_box = nil
+	for entry in b.reads.entries {
+		if entry.state == .Occupied { read_finish(entry.value, false) }
+	}
+	collections.destroy(&b.reads)
 	task_box_release(b)
 }
 
@@ -134,17 +139,20 @@ view_task_latest :: proc(v: ^View, purpose: string, work: tasks.Work, done: Post
 	assert(purpose != "" && lost != nil, "view_task_latest: give a purpose and a disposal callback")
 	r := v.record
 	if r.owner == nil || r.machine.state == .Closed { lost(data); return }
+	task_latest(r.owner, view_request_slot(r, purpose), work, done, data, lost, urgent)
+}
+
+@(private)
+view_request_slot :: proc(r: ^View_Record, purpose: string) -> ^Task_Slot {
+	assert(purpose != "")
 	for &request in collections.to_slice(&r.requests) {
-		if request.purpose == purpose {
-			task_latest(r.owner, &request.slot, work, done, data, lost, urgent)
-			return
-		}
+		if request.purpose == purpose { return &request.slot }
 	}
 	ctx := context
 	ctx.allocator = r.allocator
 	context = ctx
 	collections.append(&r.requests, View_Request{purpose = strings.clone(purpose, r.allocator) or_else ""})
-	task_latest(r.owner, &r.requests.data[r.requests.count - 1].slot, work, done, data, lost, urgent)
+	return &r.requests.data[r.requests.count - 1].slot
 }
 
 Task_Slot :: struct {
@@ -153,11 +161,15 @@ Task_Slot :: struct {
 
 @(private)
 Task_Ticket :: struct {
+	read: ^Shared_Read,
+	prev, next: ^Task_Ticket,
+	done: Shared_Done,
+	user: rawptr,
 	refs: int,
 	cancelled: int,
 }
 
-@(private = "file")
+@(private)
 task_ticket_release :: proc(ticket: ^Task_Ticket) {
 	if ticket != nil && intrinsics.atomic_sub(&ticket.refs, 1) == 1 { memory.free(ticket, os.heap_allocator()) }
 }
@@ -167,6 +179,7 @@ task_cancel :: proc(slot: ^Task_Slot) {
 	ticket := slot.ticket
 	if ticket == nil { return }
 	slot.ticket = nil
+	if ticket.read != nil { read_detach(ticket) }
 	intrinsics.atomic_store(&ticket.cancelled, 1)
 	task_ticket_release(ticket)
 }
@@ -188,8 +201,8 @@ task :: proc(s: ^State, work: tasks.Work, done: Post_Proc, data: rawptr, lost: t
 	task_submit(s, work, done, data, lost, nil, false)
 }
 
-@(private = "file")
-task_submit :: proc(s: ^State, work: tasks.Work, done: Post_Proc, data: rawptr, lost: tasks.Work, ticket: ^Task_Ticket, urgent: bool) {
+@(private)
+task_submit :: proc(s: ^State, work: tasks.Work, done: Post_Proc, data: rawptr, lost: tasks.Work, ticket: ^Task_Ticket, urgent: bool, priority: ^tasks.Priority = nil) {
 	b := task_box_of(s)
 	intrinsics.atomic_add(&b.refs, 1)
 	t := (memory.new(Task, os.heap_allocator()) or_else nil)
@@ -197,7 +210,7 @@ task_submit :: proc(s: ^State, work: tasks.Work, done: Post_Proc, data: rawptr, 
 	// (the chores' queue is the process's: it grows in the heap, not in the caller's allocator, which may be a frame's
 	// or a test's tracker)
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	if !tasks.add(chores(), task_run, t, {urgent = urgent}) { task_end(t, false) }
+	if !tasks.add(chores(), task_run, t, {urgent = urgent, priority = priority}) { task_end(t, false) }
 }
 
 // From a thread of the program's own that holds a reference to `box` (a watching thread): `done(data, 0)` at the start of

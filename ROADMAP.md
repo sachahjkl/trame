@@ -20,9 +20,9 @@
   [Commands and state](src/md/infrastructure/consolidation.md#commands-and-state).
 - **Inspect layout and reproduce failures.** Explain constraints and replay input against the same examples across languages and scales.
   [Development tools](src/md/infrastructure/consolidation.md#development-tools).
-- **Panel layouts and keyboard access.** Adopt named workspaces in Tower. Switch layouts and recover windows without a pointer.
+- **Panel layouts and keyboard access.** Test keyboard navigation across panels, splitters and overflow menus.
   [Interaction](src/md/infrastructure/consolidation.md#interaction).
-- **Shared operations and diagnostics.** Share one read across interested views. Keep operations visible after a view closes.
+- **Shared operations and diagnostics.** Adopt shared reads in previews and searches. Keep operations visible after a view closes.
   Show progress and errors consistently. Detect blocked frames.
   [Runtime](src/md/infrastructure/consolidation.md#runtime).
 

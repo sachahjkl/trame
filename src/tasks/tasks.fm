@@ -38,13 +38,19 @@ Pool_Options :: struct {
 // How a work is added.
 Add_Options :: struct {
 	after_ms: int,    // runs this long from now (0: as soon as a thread is free)
-	urgent:   bool,   // runs before every work waiting
+	urgent:   bool,
+	priority: ^Priority, // borrowed until the job starts or is discarded
 }
 
+Priority :: struct { urgent: int }
+
+promote :: proc(priority: ^Priority) { intrinsics.atomic_store(&priority.urgent, 1) }
+
 @(private)
-Item :: struct { work: Work, data: rawptr, due_ms: i64 }
+Item :: struct { work: Work, data: rawptr, due_ms: i64, priority: ^Priority }
 
 Pool :: struct {
+	urgent_run, promotable: int,
 	o:        Pool_Options,
 	lock:     sync.Mutex,
 	changed:  sync.Cond,          // work came, the clock moved, the stop: the threads look again
@@ -84,7 +90,7 @@ add :: proc(p: ^Pool, work: Work, data: rawptr, o: Add_Options = Add_Options{}) 
 	sync.mutex_lock(&p.lock)
 	defer sync.mutex_unlock(&p.lock)
 	if p.stopping { return false }
-	it := Item{work, data, 0}
+	it := Item{work, data, 0, o.priority}
 	if o.after_ms > 0 {
 		it.due_ms = now(p) + i64(o.after_ms)
 		collections.append(&p.timed, it)
@@ -110,8 +116,7 @@ pump :: proc(p: ^Pool, all_timed: bool = false) -> (ran: int) {
 		sync.mutex_lock(&p.lock)
 		due(p, all_timed)
 		if p.ready.count == 0 { sync.mutex_unlock(&p.lock); return }
-		it := p.ready.data[0]
-		collections.ordered_remove(&p.ready, 0)
+		it := take_ready(p)
 		sync.mutex_unlock(&p.lock)
 		it.work(it.data)
 		ran += 1
@@ -243,6 +248,7 @@ job_run :: proc(data: rawptr) {
 
 @(private)
 queue :: proc(p: ^Pool, it: Item, urgent: bool) {
+	if it.priority != nil { p.promotable += 1 }
 	if urgent {
 		// (after the urgent ones already there, before the rest: they are at the front, in the order they came)
 		at := 0
@@ -257,6 +263,26 @@ queue :: proc(p: ^Pool, it: Item, urgent: bool) {
 	} else {
 		collections.append(&p.ready, it)
 	}
+}
+
+// Only workers search the queue for promotions. A request never walks it to change priority.
+@(private)
+take_ready :: proc(p: ^Pool) -> Item {
+	urgent_limit :: 8
+	is_urgent :: proc(it: Item) -> bool {
+		return it.due_ms < 0 || (it.priority != nil && intrinsics.atomic_load(&it.priority.urgent) != 0)
+	}
+	at := 0
+	if p.promotable > 0 || p.urgent_run >= urgent_limit {
+		for it, i in collections.to_slice(&p.ready) {
+			if is_urgent(it) == (p.urgent_run < urgent_limit) { at = i; break }
+		}
+	}
+	it := p.ready.data[at]
+	if it.priority != nil { p.promotable -= 1 }
+	p.urgent_run = is_urgent(it) ? min(urgent_limit, p.urgent_run + 1) : 0
+	collections.ordered_remove(&p.ready, at)
+	return it
 }
 
 @(private)
@@ -304,8 +330,7 @@ work_loop :: proc(p: ^Pool, extra: bool) {
 		p.looks += 1
 		sync.cond_broadcast(&p.rested)
 		if p.ready.count > 0 {
-			it := p.ready.data[0]
-			collections.ordered_remove(&p.ready, 0)
+			it := take_ready(p)
 			p.running += 1
 			p.moved = time.monotonic_now()
 			sync.mutex_unlock(&p.lock)

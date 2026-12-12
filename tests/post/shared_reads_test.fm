@@ -1,0 +1,117 @@
+#module post_test
+
+#import "base:intrinsics"
+#import "std:testing"
+#import "trame:font"
+#import "trame:tasks"
+#import "trame:ui"
+time :: #import "std:temporal"
+
+@(private = "file")
+Read_Job :: struct { starts, frees, value: int }
+
+@(private = "file")
+Listener :: struct { calls, value: int, cancel: ^ui.Task_Slot }
+
+@(private = "file")
+fetch :: proc(data: rawptr, read: ^ui.Shared_Read) {
+	j := (^Read_Job)(data)
+	if !ui.read_cancelled(read) { intrinsics.atomic_add(&j.starts, 1) }
+}
+
+@(private = "file")
+dispose :: proc(data: rawptr) { intrinsics.atomic_add(&(^Read_Job)(data).frees, 1) }
+
+@(private = "file")
+receive :: proc(user, data: rawptr) {
+	w := (^Listener)(user)
+	w.calls += 1
+	w.value = (^Read_Job)(data).value
+	if w.cancel != nil { ui.task_cancel(w.cancel) }
+}
+
+@(test)
+share_a_queued_reply_and_replace_one_subscription :: proc(t: ^testing.T) {
+	s: ui.State
+	fonts: font.State
+	theme: ui.Theme
+	font.init(&fonts)
+	defer font.destroy(&fonts)
+	ui.init(&s, &fonts, &theme)
+	defer ui.destroy(&s)
+	a, b, c: ui.Task_Slot
+	defer ui.task_cancel(&a)
+	defer ui.task_cancel(&b)
+	defer ui.task_cancel(&c)
+	left, right, third: Listener
+	x := Read_Job{value = 1}
+	y := Read_Job{value = 2}
+	duplicate, extra: Read_Job
+	ui.task_shared(&s, &a, "one/X", fetch, &x, dispose, receive, &left)
+	testing.expect(t, tasks.wait_rest(ui.chores(), 5 * time.Second), "X has reached the queue")
+	ui.task_shared(&s, &b, "one/X", fetch, &duplicate, dispose, receive, &right, urgent = true)
+	ui.task_shared(&s, &c, "one/X", fetch, &extra, dispose, receive, &third)
+	ui.task_shared(&s, &a, "two/X", fetch, &y, dispose, receive, &left)
+	testing.expect(t, tasks.wait_rest(ui.chores(), 5 * time.Second), "the other account has its own reply")
+	ui.drain_posts(&s)
+	testing.expect(t, left.calls == 1 && left.value == 2, "replacement gets only Y")
+	testing.expect(t, right.calls == 1 && right.value == 1 && third.calls == 1 && third.value == 1, "both other subscribers receive X")
+	testing.expect(t, x.starts == 1 && y.starts == 1 && duplicate.starts == 0 && extra.starts == 0, "one worker per key")
+	testing.expect(t, x.frees == 1 && y.frees == 1 && duplicate.frees == 1 && extra.frees == 1, "every job released once")
+}
+
+@(test)
+a_dropped_shared_reply_does_not_absorb_a_retry :: proc(t: ^testing.T) {
+	s: ui.State
+	fonts: font.State
+	theme: ui.Theme
+	font.init(&fonts)
+	defer font.destroy(&fonts)
+	ui.init(&s, &fonts, &theme)
+	defer ui.destroy(&s)
+	ui.post_configure(&s, capacity = 2, overflow = .Drop_Oldest)
+	slots: [4]ui.Task_Slot
+	defer { for &slot in slots { ui.task_cancel(&slot) } }
+	jobs: [4]Read_Job
+	listeners: [4]Listener
+	for key, i in ([4]string{"A", "B", "C", "A"}) {
+		ui.task_shared(&s, &slots[i], key, fetch, &jobs[i], dispose, receive, &listeners[i])
+		testing.expect(t, tasks.wait_rest(ui.chores(), 5 * time.Second), "enqueue in a known order")
+	}
+	ui.drain_posts(&s)
+	for j, i in jobs {
+		testing.expect(t, j.starts == 1 && j.frees == 1, "the retry has its own job")
+		testing.expect_value(t, listeners[i].calls, i < 2 ? 0 : 1)
+	}
+}
+
+@(test)
+the_last_detach_retires_a_key_before_the_reply_runs :: proc(t: ^testing.T) {
+	s: ui.State
+	fonts: font.State
+	theme: ui.Theme
+	font.init(&fonts)
+	defer font.destroy(&fonts)
+	ui.init(&s, &fonts, &theme)
+	a, b: ui.Task_Slot
+	defer ui.task_cancel(&a)
+	defer ui.task_cancel(&b)
+	first := Listener{cancel = &b}
+	second: Listener
+	old, duplicate, closing: Read_Job
+	current := Read_Job{value = 7}
+	ui.task_shared(&s, &a, "preview", fetch, &old, dispose, receive, &first)
+	testing.expect(t, tasks.wait_rest(ui.chores(), 5 * time.Second), "reply queued")
+	ui.task_cancel(&a)
+	ui.task_shared(&s, &a, "preview", fetch, &current, dispose, receive, &first)
+	ui.task_shared(&s, &b, "preview", fetch, &duplicate, dispose, receive, &second)
+	testing.expect(t, tasks.wait_rest(ui.chores(), 5 * time.Second), "fresh reply queued")
+	ui.drain_posts(&s)
+	testing.expect(t, first.calls == 1 && first.value == 7, "the old answer did not reach the reopened slot")
+	testing.expect_value(t, second.calls, 0)
+	testing.expect(t, old.frees == 1 && current.frees == 1 && duplicate.frees == 1, "dispose even on cancellation during delivery")
+	ui.task_shared(&s, &b, "closing", fetch, &closing, dispose, receive, &second)
+	testing.expect(t, tasks.wait_rest(ui.chores(), 5 * time.Second), "answer waiting at window close")
+	ui.destroy(&s)
+	testing.expect(t, closing.frees == 1 && second.calls == 0, "window destruction discards the queued reply")
+}

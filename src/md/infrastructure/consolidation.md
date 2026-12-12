@@ -569,7 +569,8 @@ The [queue test](../../../tests/post/task_test.fm) holds the first reply until t
 The [view test](../../../tests/views/requests_test.fm) closes and reopens the same instance with two purposes.
 Both old replies go to disposal. Both new replies reach the owner. The ticket does not stop running work.
 
-**Proposed sharing across slots:** a work key includes resource, revision,
+**Sharing across slots:** [shared reads](../../../docs/tasks.md#share-a-read-between-views) use one registry per
+owner state. A work key includes resource, revision,
 parameters and the data-access context. Never share results across distinct accounts merely because the URL matches.
 
 ```text

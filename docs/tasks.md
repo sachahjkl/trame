@@ -60,6 +60,33 @@ The job owns its input and result. Supply both callbacks. Exactly one runs: `don
 or `lost(data)` on the thread that discards the job. The latter must work before `work` starts and after it finishes.
 Free only the job's resources there. Never read a closed view or application from `lost`.
 
+## Share a read between views
+
+Use one key for the same resource, revision, options and account. Use one purpose for the result a view needs.
+The first request starts a job. Another request on the same state and key shares its answer.
+
+```formula
+ui.view_task_shared(v, "preview", key, decode, job, free_job, show_image, panel, urgent = true)
+// Without a view, keep a Task_Slot and cancel it before freeing the listener:
+ui.task_shared(state, &slot, key, decode, job, free_job, show_image, panel)
+ui.task_cancel(&slot)
+```
+
+Give each call a separate job. The toolkit calls `free_job(data)` exactly once per input.
+An unused duplicate is freed immediately. A dropped job can be freed on a worker. A release must never block.
+Use the same worker and release procedure for every use of a key.
+
+- In `decode(data: rawptr, read: ^ui.Shared_Read)`, check `ui.read_cancelled(read)` between expensive steps.
+  The last subscriber to leave requests cancellation. A new request for that key can start immediately.
+- In `show_image(user, result: rawptr)`, borrow the completed job on the interface thread.
+  Take a reference or copy the data you keep. Never free the borrowed result.
+- When a view closes, Trame removes its subscriptions. A callback can cancel a later subscriber before delivery.
+  Refreshing from a callback starts another read. Completed results do not stay in a cache.
+
+For a custom pool, pass a pointer to a zero-initialised `tasks.Priority` as `Add_Options.priority`.
+Keep it alive until work starts or is discarded. Call `tasks.promote(&priority)` when the result becomes visible.
+After eight urgent jobs the pool takes a waiting ordinary job, if available.
+
 ## The system's programs and dialogs
 
 | Procedure | |
@@ -101,7 +128,7 @@ own order (a pool per connection; the pictures last asked for first).
 | Procedure | |
 |---|---|
 | `start(p, Pool_Options)` | `threads` started now (0: none, see below), `grow` more while all are held for `stuck` (1 s), an added one ending after `extra_idle` (5 s) with nothing to do; `newest_first`; `clock` a test's clock |
-| `add(p, work, data, Add_Options{after_ms, urgent})` | work for a thread: in the order it came (or the newest first), `urgent` before all that waits, `after_ms` from now with no thread asleep for it. False once `stop` began |
+| `add(p, work, data, Add_Options{after_ms, urgent, priority})` | Queue work in arrival order or newest first. Give urgent work priority. Delay a job with `after_ms`. Returns false after `stop` begins. |
 | `stop(p, lost = nil, bound = 0)` | without `lost`, what waits runs first (timed work too); with it, what waits does not run and `lost` gets its data (as `ui.task`'s `lost`). The threads are joined: work that hangs holds the stop, unless `bound` > 0: then it returns false after that long and leaves the pool to the process's end (a later `stop` joins it) |
 | `job_ask(p, &job, Add_Options{})` | a run of a `Job{work, data}`: asked while one waits, nothing more; asked while it runs, one more run after it |
 | `job_busy(p, &job)` | a run waits or goes on |
