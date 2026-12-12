@@ -729,6 +729,16 @@ clone now builds and tests with `TRAME` pointing at a read-only Nix source archi
 tool with both collections from that archive. Verify package builds and transitive manifests before removing
 the checkout. Resolving Formula's Modus pin alone does not parse its nested `let`.
 
+**Package check without a submodule.** Classeur at `2c826e1` accepts a vendored Trame `v0.399.0` as its Nix input.
+The vendor tree and the GitHub archive have the same NAR hash. Use a fresh clone without submodules.
+Use an absolute path for the override. A cache hit alone does not exercise the build.
+
+```sh
+test ! -e ext/trame/src
+nix build --no-link --no-write-lock-file --override-input trame "path:$kit" .#default
+nix build --rebuild --no-link --no-write-lock-file --override-input trame "path:$kit" .#default
+```
+
 ### 22. Check each edge before publishing
 
 **Existing:** [downstream runner](../../../tools/trame/downstream.fm), [release hook](../../../tools/trame/release.fm),
@@ -830,7 +840,8 @@ number without mutating either target. Closing one selected object invalidates t
 
 ### 23. Create a working application
 
-**Proposed CLI:** `./build/trame new notes`. First inspect the existing templates and Formula tooling.
+**Linux entry point:** `./build/trame new notes`. See the [generator](../../../tools/trame/new_linux.fm)
+and the [offline test](../../../tools/trame/new_linux_test.fm).
 The command takes a project name, toolkit source and local template inputs. Validate the name and destination
 before writing. Stage a complete tree beside the destination. A failure leaves an existing directory untouched.
 
@@ -858,12 +869,13 @@ the user edited. The generator must not overwrite it. Check the generated projec
 
 ### 24. Remove obsolete paths and automate repeated migrations
 
-**Proposed CLI, after the destination APIs settle:**
+**Migration commands.** Run these from the toolkit root in the development shell.
 
 ```sh
 ./build/trame migrate commands ../tower
 ./build/trame migrate commands ../classeur --check
 ./build/trame migrate commands ../tower --apply
+./build/trame migrate views ../wren --check
 ```
 
 Default to a preview. `--check` reports outstanding changes. `--apply` creates a patch in an isolated checkout
