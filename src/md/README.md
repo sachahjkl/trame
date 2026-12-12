@@ -40,6 +40,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/word-search.md](features/word-search.md): reuse a query across rows without allocating for each comparison.
+
 - [features/about-modal.md](features/about-modal.md): one standard About modal for every program (`ui.about_modal`, `About_Info`, `about_version_text`, `about_diagnostics_text`): why in `trame:ui`, no duplicate title bar, pure copy formatters, non-blocking `ui.open` links; refused: per-app copies, synchronous hardware probes
 - [features/color-picker.md](features/color-picker.md): the colour picker's three looks (`Color_Picker_Look`: the square, an HSV disc and why not a ring round a triangle or a square, the pro look's model, its tracks and numbers), one state for all (`Color_Pick.edit`, the sliders' `parts` while they set it), the recent colours the program keeps and saves, no eyedropper and why; a colour's text stepped from the keyboard (`color_step_text`, `line_edit_color_step`): the component at the caret, a unit per component, clamps and hue wraps, hex pairs, the number selected after
 - [features/commands.md](features/commands.md): a command's key that types text: why `command_pressed` leaves it to a focused text field, why each program's test lists its typing keys, why they are not refused everywhere; window commands (`scope = .Window`): why their keys work whatever has the focus and whatever the page, and the widgets that claim the chords (`keys_claim`); the sheet's lines that are no command (a widget's keys): in their group, their keys named in the person's language as a command's (a word that names no key as written), not in the palette; a new table handed to the sheet without reopening it (`shortcuts_sheet_set`)

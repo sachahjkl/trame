@@ -190,6 +190,13 @@ if config.matches(&p, d, query) { ... }        // every word of the query in the
 word ("debounce_ms" -> "Debounce") and the "enabled" of a switch. `Def.title` gives the words a settings page shows when
 the name does not make them ("Read a QR code", "Start with the session"); empty, `title_of` makes them from the name.
 
+### Search across fields
+
+Use `config.words_match(query, title, path)` for one row. Each word must occur in at least one field.
+Double quotes keep a phrase together. For a list, call `words := config.search_words(query)` once per query.
+The words live in temporary memory. Call `config.words_match_fields(words, title, path)` for each row.
+If you already stored lowercase fields, use `config.words_match_lower(words, title, path)` to avoid allocations.
+
 ### A search over pages
 
 A settings dialog made of pages shows, while a query is typed, the matching preferences of every page under their page's
