@@ -813,18 +813,25 @@ Use Tower review and a configuration comparison. Switch modes on the common line
 selection and scroll anchor. A phantom padding row has no source line. Reject a stage request after either
 revision changes. Test an empty file, a missing final newline and a line wider than the viewport.
 
-**Third: a property grid.** Reuse typed editors, [node inspection](../../ui/node_inspector.fm) and Designer's
-schema. A descriptor contains a stable property ID, type, displayed label, allowed values and validation.
-Keep the draft with `(object ID, property ID)`, not the visible row.
+**Third: a property grid.** [The grid](../../designer/property_grid.fm) owns the draft. The caller owns
+the selection and history. Field names identify rows across translations and section moves. The
+[example](../../../examples/property_grid/panels/panels.fm) covers mixed values and advanced settings.
+A commit checks every original value before writing. One undo restores all originals.
+
+Designer binds the selected node's text and flags to a projection. Node addresses change when the document
+moves. The Blueprint setters own strings and keep action labels in sync. Preview on a canvas copy so that
+Escape and selection changes need no compensating history entry. Commit once through the Blueprint session.
+Invalidate drafts on screen, node or document revision changes. Keep coupled ranges, appearance, layout,
+item selection and the annotated Struct inspector with their specialized editors.
 
 ```text
-Proposed property_grid(id, state, schema, selection) → begin(id) | preview(value) | commit(old,new) | cancel
+property_grid(id, grid, selection) → Begin | Preview | Invalid | Commit | Cancel
 objects A/B: width=10/20 → mixed → type 24 → preview both → Escape → 10/20
 repeat and commit → one undo record restores both original values
 ```
 
-Use Designer and an advanced settings editor. Reorder translated sections during editing. Reject an invalid
-number without mutating either target. Closing one selected object invalidates the pending multi-object commit.
+Reorder translated sections during editing. Reject an invalid number without mutating either target.
+Close one selected object before committing. The pending edit must not change the remaining object.
 
 | Proposed role | Two candidate uses | Boundary and hard case |
 |---|---|---|
