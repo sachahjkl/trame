@@ -2,7 +2,7 @@
 
 ## Now
 
-- **Screen reader acceptance.** Check selection, panel navigation and operation announcements with Orca and NVDA.
+- **Screen reader acceptance.** Listen to selection, panel navigation and operation announcements with Orca and NVDA.
   [Accessible text](src/md/infrastructure/consolidation.md#20-accessible-text-and-asynchronous-changes).
 
 - **Wren drops its last copies.** Each program is a thin layer over the toolkit: what it does again
@@ -15,10 +15,6 @@
   [src/md/features/tree-view.md](src/md/features/tree-view.md).
 
 ## Next
-
-- **Frame contracts for manual builds.** Move callers to active callbacks before requiring an active frame on every box.
-  This lets Formula catch calls outside the build without rejecting valid layouts.
-  [Frame contracts](src/md/infrastructure/consolidation.md#5-formula-contracts-at-the-call-site).
 
 - **Realign `froment.software`, `sacha.house`, downstream repos, and GitHub repository rename.** Rename the legacy
   repository to `sachahjkl/trame` (with a classic English tombstone notice at the old name), update
