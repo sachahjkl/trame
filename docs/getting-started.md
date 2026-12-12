@@ -196,7 +196,9 @@ All per-window and per-application state belongs in caller-owned structs (`platf
 - **Nested UI builds on one thread**: calling `ui.begin_build` inside an active build (for example from a recursive `WM_PAINT`) triggers an assertion. Guard your frame callback with `ui.building()`, and remember that calling public `ui` procedures without an active `ui.State` stops with `ui.NO_STATE_MESSAGE`.
 - **Multiple windows**: give each window its own `ui.State` and set `Build_Params.inactive = true` for unfocused windows so text carets stop blinking (`ui.inactive()`).
 - **Negated deferred scopes**: procedures using `@(deferred_out)` (`ui.row`, `ui.parent`, `ui.menu`, `debug.section`) close at the end of their enclosing lexical scope. Never write `if !ui.parent(page) { return }`; instead write `if ui.parent(page) { ... }` or store the boolean in a local variable before checking it. `toolbox.check_scopes` catches this automatically ([toolbox.md](toolbox.md)).
-- **Widget ID collisions**: `"OK"` uses its visible label as its key, so two `"OK"` buttons collide and dynamic labels lose state. Always pass a stable suffix (`"Count: 3###counter"`) whenever displayed text changes.
+- **Widget IDs**: Give siblings distinct IDs. Use `ui.button("save", "Save")` to separate the ID from the translated label.
+  For a combined label, use a stable suffix such as `"Count: 3###counter"`. In a list, identify each record by its own ID.
+  Each path segment has a type and a length. The paths `ab/c` and `a/bc` keep separate state. Store IDs, not runtime keys.
 - **Hit-testing non-button boxes**: use `ui.pointer_on(box)` instead of checking raw rectangle bounds, because `ui.pointer_on` accounts for overlapping siblings and floating panels. For batched per-event positions, use `ui.pointer_on_at(box, p)` and `ui.hit_box_at(p)`.
 - **Per-frame temporary allocations**: call `free_all(context.temp_allocator)` at the end of every frame, and call `ui.line_edit_destroy` when discarding owned `Line_Edit` structs.
 - **Asserts in Windows tests**: catch expected assertions on a dedicated thread as shown in `tests/ui_robust/nested_build_test.fm`.
