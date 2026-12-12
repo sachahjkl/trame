@@ -1,7 +1,11 @@
 # Where a tooltip goes
 
-A tooltip (`src/ui/popups.fm`) is a floating box over everything, not clickable, measured on the frame it opens and
-shown on the next. Three calls place it; all keep it inside the window.
+A tooltip (`src/ui/popups.fm`) is a floating box that takes no clicks. Its contents determine its size.
+Measure it when the block ends to place it on the opening frame, even when the previous tooltip had another size.
+Only the top menu can show a tooltip while open. Resolve ownership after the build because a button can open
+a menu after it builds its tip. See [hover timing](menus.md#hover-timing).
+
+Three calls place the tooltip inside the window.
 
 - `tooltip()`: below the pointer, right of its arrow; above it when it does not fit below. For a box the pointer rests
   on.

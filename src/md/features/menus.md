@@ -3,6 +3,16 @@
 A program's author reads [docs/menus.md](../../../docs/menus.md). This file keeps why the menus type as they do
 (`src/ui/popups.fm`).
 
+## Hover timing
+
+Submenus and tooltips answer the first hover frame. The opening frame must paint the measured popup:
+a transparent measurement frame adds a delay even with a zero timer. The menu takes priority over
+its opener's tooltip, even when the button built that tooltip before it opened the menu.
+Controls inside the menu can still show their own tips.
+
+`Feel.no_delay` bypasses only the two hover waits. It keeps both durations so switching it off restores
+the person's settings. The diagonal corridor protects a pointer in transit. It is not an opening delay.
+
 ## The decision
 
 - Every menu filters what is typed: a context menu, a menu bar's, a tool bar's, a drop-down's list, a field's menu.
@@ -15,7 +25,7 @@ A program's author reads [docs/menus.md](../../../docs/menus.md). This file keep
   The menu's level does it at its own build, before its rows (`menu_letter_waits`); a submenu built before its menu
   (a tool's menu folded into a bar's "…") leaves the letter in the queue for it.
 - A level filters from its first build, then only if it built an item (`Menu_Level.filters`, `had_items`). Measured with
-  its field from the first, invisible frame, it keeps its place: a field that came a frame later made it taller after its
+  its field on the opening frame, it keeps its place: a field that came a frame later made it taller after its
   place was held, and it ran past the anchor it opened above. A panel opened as a menu with no item (a slider's) loses
   the field before it is shown: there is nothing to filter.
 - Until something is typed, Space chooses and Left, Right, Home and End move in the menu. A filter does not start with

@@ -30,8 +30,7 @@ fmt :: #import "std:format"
 // Keyboard (the open menu owns every key press and typed character of the frame): Up / Down / Home / End move over the
 // enabled items (wrapping), Right / Enter / Space open the selected submenu, Enter / Space choose the selected item,
 // Left / Escape close the innermost submenu, Escape closes the menu, what is typed filters the items (see menu_open).
-// Pointer: hovering selects, resting on a submenu item opens it (and on another item closes it) after
-// Feel.menu_hover_ms, clicking chooses; a press outside every open level closes the menu. A menu opens where asked and
+// Hover opens a submenu immediately unless Feel.no_delay is off. Clicking chooses; a press outside every open level closes the menu. A menu opens where asked and
 // stays on screen: it flips to the other side of the point (or of the anchor rect) when it does not fit, then is
 // clamped to the window. A level taller than the window is as tall as the window and scrolls (wheel, scroll bar; the
 // keyboard's selection is brought into view).
@@ -101,6 +100,7 @@ Menu_Level :: struct {
 	nested:       bool,      // opened with menu_open's `nested`: placed like level 0, not closed by resting on its menu's items
 	open_build:   u64,
 	built_build:  u64,
+	measure:      bool,      // Place a new level after its rows give their widths.
 	sel:          int,       // selected item (-1: none)
 	items, prev:  collections.Array(Menu_Item_Info),   // this frame's items / last frame's (keyboard navigation reads those)
 	width, prev_width: f32,  // natural width of the widest item: measured this frame / last frame
@@ -410,11 +410,59 @@ overlay_release_keys :: proc(s: ^State, owner: Key_Owner) {
 // over it and take its pointer. Levels keep their order (a submenu over its menu).
 @(private)
 menus_raise :: proc(s: ^State) {
-	for lv in collections.to_slice(&s.menus) { root_raise(s, (collections.get(&s.boxes, lv.panel) or_else {})) }
+	for i in 0 ..< s.menus.count {
+		lv := &s.menus.data[i]
+		panel := collections.get(&s.boxes, lv.panel) or_else nil
+		if panel == nil || panel.last_build != s.build_index { continue }
+		if lv.measure {
+			// A panel with controls alone has no items to filter.
+			if lv.filters && lv.items.count == 0 {
+				box_detach(panel.first)
+				lv.filters = false
+			}
+			w := min(lv.width, s.window_size.x - content_pad(panel, .X))
+			if w > lv.eff_width {
+				for c := panel.first; c != nil; c = c.next {
+					if c.pref[.X].kind == .Pixels && c.pref[.X].value == lv.eff_width { c.pref[.X] = px(w) }
+				}
+				lv.eff_width = w
+			}
+			popup_measure(panel)
+			if panel.size.y > s.window_size.y { panel.pref[.Y] = px(s.window_size.y); panel.size.y = s.window_size.y }
+			panel.fixed_pos = menu_place(lv, i, panel.size, s.window_size, panel.font_size)
+		}
+		root_raise(s, panel)
+	}
 	// (the tree drag preview pill above views/panels, non-clickable, under tooltips)
 	root_raise(s, (collections.get(&s.boxes, key_from_string(s.root.key, "###tree_drag_preview")) or_else {}))
-	// (then the tooltip, over the menus: a tooltip of a menu's button, or of a panel opened as a menu, showed under it)
-	root_raise(s, (collections.get(&s.boxes, key_from_string(s.root.key, "###tooltip")) or_else {}))
+	// The opener can build its tip before its click opens a menu. Resolve the order after both builds.
+	tip := collections.get(&s.boxes, key_from_string(s.root.key, "###tooltip")) or_else nil
+	if tip == nil || tip.last_build != s.build_index || tip.parent != s.root { return }
+	if s.menus.count > 0 && s.tip_menu != s.menus.data[s.menus.count - 1].key {
+		box_detach(tip)
+	} else {
+		box_raise(tip)
+	}
+}
+
+@(private = "file")
+box_detach :: proc(b: ^Box) {
+	p := b.parent
+	if b.prev != nil { b.prev.next = b.next } else { p.first = b.next }
+	if b.next != nil { b.next.prev = b.prev } else { p.last = b.prev }
+	p.child_count -= 1
+	b.parent, b.prev, b.next = nil, nil, nil
+}
+
+// A new popup needs its own size to flip at a window edge before the first paint.
+@(private)
+popup_measure :: proc(panel: ^Box) {
+	for axis in Axis {
+		layout_standalone(panel, axis)
+		layout_upward(panel, axis)
+		layout_downward(panel, axis)
+		layout_violations(panel, axis)
+	}
 }
 
 // A box of the root, built this frame, goes last among the root's children: drawn over the others, first to take the pointer.
@@ -431,8 +479,9 @@ root_raise :: proc(s: ^State, b: ^Box) {
 box_raise :: proc(b: ^Box) {
 	p := b.parent
 	if p == nil || p.last == b { return }
-	if b.prev != nil { b.prev.next = b.next } else { p.first = b.next }
-	if b.next != nil { b.next.prev = b.prev } else { p.last = b.prev }
+	box_detach(b)
+	b.parent = p
+	p.child_count += 1
 	b.prev, b.next = p.last, nil
 	if p.last != nil { p.last.next = b } else { p.first = b }
 	p.last = b
@@ -737,7 +786,8 @@ menu_level_begin :: proc(depth: int, width: f32) -> bool {
 	s.next_mod.width = children_sum()
 	s.next_mod.height = lv.scrolls ? px(s.window_size.y) : children_sum()
 	s.next_mod.radius = em * shape_of(.Menu)
-	if first { s.next_mod.transparency = 1; s.anim_busy = true }   // measured on this frame, shown on the next
+	lv.measure = first
+	if first { s.anim_busy = true }   // The next build has the item list for keyboard selection.
 	p := build_box({.Clickable, .Draw_Background, .Draw_Border, .Draw_Shadow, .Clip, .View_Scroll_Y, .View_Clamp_Y, .Allow_Overflow_Y, .Plate}, id)
 	p.cursor = .Arrow
 	if !lv.scrolls { view_jump(p, 0) }
@@ -1013,12 +1063,13 @@ menu_aiming_at_submenu :: proc(s: ^State, lv: ^Menu_Level, depth: int) -> bool {
 	return true
 }
 
-// The pointer has rested on item `idx` of `lv` for Feel.menu_hover_ms (asks for a timed wake while waiting).
+// Only the hover wait is optional. Keyboard dismissal and the diagonal corridor still apply.
 @(private)
 menu_hover_due :: proc(lv: ^Menu_Level, idx: int) -> bool {
 	s := gs()
 	if lv.hover_item != idx { return false }
 	waited := s.time_ms - lv.hover_since
+	if s.feel.no_delay { return true }
 	hover := f64(s.feel.menu_hover_ms)
 	if waited >= hover { return true }
 	wake_within(s, max(1, int(hover - waited) + WAKE_MARGIN_MS))
@@ -1100,7 +1151,7 @@ menu_control_begin :: proc(label: string, id: string = "") -> bool {
 	text := display_part(label)
 	lw := text_width(st.font, em, text)
 	lv.labels = max(lv.labels, lw)
-	// (the column of last frame's widest label: this frame's rows are not all built yet; the first frame is not shown)
+	// (the column of last frame's widest label: this frame's rows are not all built yet)
 	col := max(lv.prev_labels, lw)
 	line := dense(em * s.feel.menu_item_em)
 	set_next_axis(.X, .Center)
@@ -1196,9 +1247,6 @@ menu_submenu_row :: proc(lv: ^Menu_Level, depth: int, text, icon: string, en: bo
 	open := s.menus.count > depth + 1 && s.menus.data[depth + 1].key == sub_key
 	sig := menu_row(lv, idx, text, "", icon, false, en, true, idx == lv.sel || open, icon_font, icon_draw, icon_user)
 	want, kb := false, false
-	if open && sig.hovering {
-		lv.aim_origin, lv.aim_has, lv.aim_ms = s.mouse, true, s.time_ms
-	}
 	if en {
 		if sig.clicked { want = true }
 		if idx == lv.sel && lv.open_sub { want, kb = true, true; lv.open_sub = false }
@@ -1210,6 +1258,11 @@ menu_submenu_row :: proc(lv: ^Menu_Level, depth: int, text, icon: string, en: bo
 		menu_pop_to(depth + 1)
 		collections.append(&s.menus, Menu_Level{key = sub_key, around = rect, pos = rect.min, open_build = s.build_index, sel = -1, hover_item = -1, from_keyboard = kb})
 		open = true
+	}
+	if open && sig.hovering {
+		// Appending the submenu can move the levels. Start the corridor on the opening frame.
+		parent := &s.menus.data[depth]
+		parent.aim_origin, parent.aim_has, parent.aim_ms = s.mouse, true, s.time_ms
 	}
 	if sig.box != nil && sig.box.a11y != nil { sig.box.a11y.expanded = open }
 	return open
@@ -1227,12 +1280,11 @@ menu_submenu_of :: proc(text, icon, id: string, disabled: bool = false, icon_fon
 	_ = menu_submenu_row(lv, depth, text, icon, !disabled && s.disabled_depth == 0, menu_key(id), icon_font)
 }
 
-// True once the pointer has rested on the box for Feel.tooltip_delay_ms: its tooltip shows (asks the app loop for a timed
-// wake while waiting). One delay for every tooltip, so that the user's setting reaches them all.
+// Tooltip timing for clickable boxes. Only a configured wait needs a timed wake.
 hovered_for :: proc(sig: Signal) -> bool {
 	s := gs()
 	if !sig.hovering { return false }
-	delay := f64(s.feel.tooltip_delay_ms)
+	delay := tooltip_wait(s)
 	waited := s.time_ms - s.hover_since_ms
 	if waited >= delay { return true }
 	wake_within(s, max(1, int(delay - waited) + WAKE_MARGIN_MS))
@@ -1241,17 +1293,23 @@ hovered_for :: proc(sig: Signal) -> bool {
 
 @(private = "file") BOX_TIP_SALT :: 0x7176
 
-// True once the pointer has rested on `b` (not covered by a floating layer, no button held) for Feel.tooltip_delay_ms,
-// asking the loop for a timed wake while waiting. For non-clickable boxes such as labels that hovered_for does not see.
+// The same timing for a non-clickable box, unless covered by a floating layer or the left button is down.
 hovered_box_for :: proc(b: ^Box) -> bool {
 	s := gs()
 	if b == nil { return false }
 	key := key_from_u64(b.key, BOX_TIP_SALT)
-	if s.active_key[.Left] != 0 || !pointer_on(b) {
-		collections.remove(&s.timers, key)
-		return false
+	return tooltip_due(s, key, s.active_key[.Left] == 0 && pointer_on(b))
+}
+
+// Labels and stepper parts have no hot key. Discard any pending timer when the wait is switched off.
+@(private)
+tooltip_due :: proc(s: ^State, key: Key, under: bool) -> bool {
+	delay := tooltip_wait(s)
+	if !under || delay == 0 {
+		if collections.has(&s.timers, key) { collections.remove(&s.timers, key) }
+		return under
 	}
-	if _, waiting := collections.get(&s.timers, key); !waiting { timer_set(key, f64(s.feel.tooltip_delay_ms)) }
+	if !collections.has(&s.timers, key) { timer_set(key, delay) }
 	if timer_due(key) { return true }
 	if t, ok := collections.get(&s.timers, key); ok { wake_within(s, max(1, int(t.next_ms - s.time_ms) + WAKE_MARGIN_MS)) }
 	return false
@@ -1261,19 +1319,8 @@ hovered_box_for :: proc(b: ^Box) -> bool {
 // Not clickable, so it never blocks the box below. It is as large as what is built in it: a size relative to the
 // window (the app's style may fill) is the content's own there.
 tooltip :: proc() -> bool #expand {
-	__deferred_r0 := __tooltip_impl()
-	defer tooltip_end()
-	return __deferred_r0
-}
-
-@(private = "file")
-__tooltip_impl :: proc() -> bool {
-	s := gs()
-	em := font_size()
-	size := tooltip_last_size(em)
-	pos := s.mouse + TOOLTIP_BELOW_EM * em
-	if pos.y + size.y > s.window_size.y && s.mouse.y - TOOLTIP_ABOVE_EM * em - size.y >= 0 { pos.y = s.mouse.y - TOOLTIP_ABOVE_EM * em - size.y }
-	tooltip_open(clamp_popup(pos, size, s.window_size), em)
+	tooltip_open({}, font_size())
+	defer tooltip_end(.Pointer)
 	return true
 }
 
@@ -1289,24 +1336,8 @@ tooltip_text :: proc(text: string) -> Signal {
 // the rows of a list or a table, where a tooltip below the pointer would cover the rows under the one it is about.
 // `at`: beside that box instead (its right edge, its middle), for a row the keyboard reached: the pointer is elsewhere.
 tooltip_beside :: proc(at: Rect = Rect{}) -> bool #expand {
-	__deferred_r0 := __tooltip_beside_impl(at)
-	defer tooltip_end()
-	return __deferred_r0
-}
-
-@(private = "file")
-__tooltip_beside_impl :: proc(at: Rect = Rect{}) -> bool {
-	s := gs()
-	em := font_size()
-	size := tooltip_last_size(em)
-	anchored := at.max.x > at.min.x
-	gap := anchored ? em * 0.5 : em * 1.2
-	right := anchored ? at.max.x : s.mouse.x
-	left := anchored ? at.min.x : s.mouse.x
-	mid := anchored ? (at.min.y + at.max.y) * 0.5 : s.mouse.y
-	pos := Vec2{right + gap, mid - size.y * 0.5}
-	if pos.x + size.x > s.window_size.x { pos.x = left - gap - size.x }
-	tooltip_open(clamp_popup(pos, size, s.window_size), em)
+	tooltip_open({}, font_size())
+	defer tooltip_end(.Beside, at)
 	return true
 }
 
@@ -1316,17 +1347,8 @@ __tooltip_beside_impl :: proc(at: Rect = Rect{}) -> bool {
 // least of `at`, centred on `at` along a side. On a tie, the one that touches the fewest rectangles of `avoid[0]`,
 // then of `avoid[1]`, and so on (frame px; a point is a rectangle of no size: a curve's); then the first in that order.
 tooltip_near :: proc(at: Rect, avoid: [][]Rect = nil) -> bool #expand {
-	__deferred_r0 := __tooltip_near_impl(at, avoid)
-	defer tooltip_end()
-	return __deferred_r0
-}
-
-@(private = "file")
-__tooltip_near_impl :: proc(at: Rect, avoid: [][]Rect = nil) -> bool {
-	s := gs()
-	em := font_size()
-	size := tooltip_last_size(em)
-	tooltip_open(tooltip_near_place(at, size, s.window_size, em * TOOLTIP_NEAR_GAP_EM, avoid), em)
+	tooltip_open({}, font_size())
+	defer tooltip_end(.Near, at, avoid)
 	return true
 }
 
@@ -1407,8 +1429,8 @@ tooltip_open :: proc(pos: Vec2, em: f32) {
 	s.next_mod.width = children_sum()
 	s.next_mod.height = children_sum()
 	s.next_mod.radius = em * shape_of(.Tooltip)
-	prev := (collections.get(&s.boxes, key_from_string(s.root.key, "###tooltip")) or_else {})
-	if prev == nil || prev.last_build + 1 != s.build_index { s.next_mod.transparency = 1; s.anim_busy = true }   // measured on this frame, placed and shown on the next
+	s.tip_menu = 0
+	if lv, _ := menu_current(); lv != nil { s.tip_menu = lv.key }
 	p := build_box({.Draw_Background, .Draw_Border, .Draw_Shadow, .Plate}, "###tooltip")
 	a11y_default(p, {role = .Tooltip})
 	push_parent(p)
@@ -1416,6 +1438,35 @@ tooltip_open :: proc(pos: Vec2, em: f32) {
 }
 
 @(private)
-tooltip_end :: proc() { popup_end() }
+Tooltip_Place :: enum { Fixed, Pointer, Beside, Near }
+
+@(private)
+tooltip_end :: proc(place: Tooltip_Place = .Fixed, at: Rect = {}, avoid: [][]Rect = nil) {
+	defer popup_end()
+	if place == .Fixed { return }
+	s := gs()
+	panel := parent_box()
+	popup_measure(panel)
+	size := panel.size
+	em := panel.font_size
+	pos: Vec2
+	switch place {
+	case .Fixed: return
+	case .Pointer:
+		pos = s.mouse + TOOLTIP_BELOW_EM * em
+		if pos.y + size.y > s.window_size.y && s.mouse.y - TOOLTIP_ABOVE_EM * em - size.y >= 0 { pos.y = s.mouse.y - TOOLTIP_ABOVE_EM * em - size.y }
+	case .Beside:
+		anchored := at.max.x > at.min.x
+		gap := anchored ? em * 0.5 : em * 1.2
+		right := anchored ? at.max.x : s.mouse.x
+		left := anchored ? at.min.x : s.mouse.x
+		mid := anchored ? (at.min.y + at.max.y) * 0.5 : s.mouse.y
+		pos = {right + gap, mid - size.y * 0.5}
+		if pos.x + size.x > s.window_size.x { pos.x = left - gap - size.x }
+	case .Near:
+		pos = tooltip_near_place(at, size, s.window_size, em * TOOLTIP_NEAR_GAP_EM, avoid)
+	}
+	panel.fixed_pos = clamp_popup(pos, size, s.window_size)
+}
 
 

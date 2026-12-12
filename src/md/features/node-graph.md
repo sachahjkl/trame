@@ -111,7 +111,7 @@ from top to bottom, one link per child, states that change while it is watched).
   defaults: a program that fits before its first frame fits again after it.
 - A title is measured in graph units (at the em of the zoom 1) and drawn at the zoom's size: the lines are those of the
   zoom 1, so a node keeps its shape while the zoom changes. The second line is cut at the drawn size.
-- The tooltips of the graph (a cut title, a port's name) wait the pointer's rest (`Feel.tooltip_delay_ms`) on one target:
+- The tooltips of the graph (a cut title, a port's name) use the shared tooltip timing (`Feel.no_delay`, `Feel.tooltip_delay_ms`) on one target:
   the graph keeps the target and the time it came, since the area is one box and the toolkit's rest is per box.
 - The hit test of the links costs a box test per link and a distance to the curve (24 segments) for the links whose box,
   widened by the hit width, holds the pointer. It runs in a frame only: a still pointer and a graph at rest ask none.

@@ -6,6 +6,7 @@ each field as a preference.
 
 ```formula
 f := ui.feel(&app.state)
+f.no_delay = false
 f.tooltip_delay_ms = 800
 f.step_shift = 5
 ui.set_feel(&app.state, f)
@@ -35,6 +36,7 @@ Both take effect at the next build. `set_smooth_scroll` replaces the former `Bui
 
 | Field | Unit | Default | What it sets |
 |---|---|---|---|
+| `no_delay` | bool | true | Show tooltips and submenus on the first hover frame. Turn this off to use the next two durations. |
 | `tooltip_delay_ms` | ms | 500 | The pointer rests this long on a box before its tooltip shows: `hovered_for`, a folded pane's title, a table's cut cell, a segment's tip. |
 | `menu_hover_ms` | ms | 280 | The pointer rests this long on a submenu's item before it opens (or before another one closes). |
 | `menu_item_em` | em | 1.9 | The height of a menu item, times the density (`dense`). At least 1.2. |

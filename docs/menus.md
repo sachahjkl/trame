@@ -104,6 +104,14 @@ ui.open_with_destroy(&ow)
 chore. A `dialog` hook takes the place of the chooser, as Windows' dialog does. `on_chosen` (with `user`) is the
 program's own start for the application chosen in the chooser, on the interface's thread; nil: `open_with_run`.
 
+## Hover timing
+
+Submenus and tooltips appear on the first hover frame. An open menu hides its opener's tooltip.
+Controls inside the menu can still show tooltips. Moving diagonally toward a submenu keeps it open.
+
+To use the saved delays, turn off **Instant submenus and tooltips** in Appearance.
+Without a settings page, set [`Feel.no_delay`](feel.md) to `false`.
+
 ## Its width
 
 A menu is as wide as its widest row: the icon column, the label, the shortcut or a submenu's arrow, and their padding. One
@@ -114,7 +122,7 @@ label cut.
 - `menu(id, width)`: `width` is a minimum (a drop-down's list is as wide as its button
   at least). A row wider than it widens the menu.
 - A menu wider than the window is as wide as the window. Only then is a label cut ("..."), and its row shows the whole label
-  as a tooltip when the pointer rests on it (0.5 s).
+  as a tooltip on hover.
 - A submenu, a nested menu and a `dropdown`'s list follow the same rule.
 - The command palette is as wide as the person makes it (a `modal` of a `size`): a line it cuts shows its whole text as a tooltip
   in the same way.

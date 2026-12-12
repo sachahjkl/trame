@@ -469,7 +469,7 @@ draws, except the header that a dialog always had. The rules:
    controls stationary when the pointer crosses into the panel.
    So the body never moves while the pointer only passes the band, and never moves up under a pointer inside the
    panel. The fold button and the controls at the body's top stay where the pointer goes to them.
-   **Why the dwell, its own delay.** The tooltip delay (`Feel.tooltip_delay_ms`, 500 ms) is too long for an act, and
+   **Why the dwell, its own delay.** The optional tooltip delay (`Feel.tooltip_delay_ms`, 500 ms) is too long for an act, and
    a person who makes it longer to see fewer tooltips would not mean a slower strip. The submenu delay
    (`Feel.menu_hover_ms`, 280 ms) is close, but a person may set it to 0 for quick menus, and a dwell of 0 brings the
    defect below back. So the strip has its constant.

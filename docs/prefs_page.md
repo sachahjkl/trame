@@ -183,7 +183,7 @@ What the program applies itself:
   narrower than the page's natural width): the page's title, then a line per preference, in the order the program registered them: its title
   (`config.title_of`) on the left, its control on the right, a reset button while the user's
   value differs from the default; a carved line between two lines of a group, none under the last. Resting the pointer on
-  the setting title (`Feel.tooltip_delay_ms`) opens a wrapped tooltip with its description (plus "Locked by a policy.",
+  the setting title ([tooltip timing](feel.md)) opens a wrapped tooltip with its description (plus "Locked by a policy.",
   "Set on the command line for this run.", or "Takes effect at the next start." when applicable), and the same text is
   exposed as the title's accessibility description. Only a locked setting (policy or command line) shows its brief lock
   reason inline under the title so the disabled control explains itself.
