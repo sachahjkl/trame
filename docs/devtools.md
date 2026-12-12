@@ -86,7 +86,8 @@ The `Toolkit` domain reads the box tree (rects in CSS pixels):
 |---|---|
 | `Toolkit.getTree` `{all?}` | the tree: `key`, `name` (the id's hash part), `text` (rich paragraphs too), `x y w h`, `flags` (Clickable, Focusable, Text_Input, View_Scroll_Y...), `role`, `label`, `focused`, `hot`, `scroll` / `scrollMax`. Without `all`, only boxes named, with text, interactive, or holding such boxes. |
 | `Toolkit.find` `{name? text?}` | boxes named `name` exactly, or whose text contains `text` (ignoring case), in tree order. |
-| `Toolkit.explainLayout` `{key}` | The current build and the path from a widget to the root. Use the hex key from `Toolkit.find`. |
+| `Toolkit.explainLayout` `{key}` | The current build, the selected widget's findings and the path to the root. Use the hex key from `Toolkit.find`. |
+| `Toolkit.selectFinding` `{key, build, rule}` | Highlight the widget in the overlay and return the same layout explanation. A stale build or missing rule gives an invalid-parameters error. |
 | `Toolkit.click` `{name? text? index? count? button? modifiers?}` | a click on the middle of the match (the nearest clickable box around it): a move and a press now, the release at the next frame; `count` 2 for a double click; `modifiers` as CDP's (Alt 1, Ctrl 2, Shift 8): a Ctrl or Shift click. It is done once the box has kept its place for two frames (a dialog still taking its place would take the click on its scrim), answered then; `timeout` (ms, 5000) for a box that never comes or never rests. |
 | `Toolkit.state` | the build counter, the focused and hovered keys, the size and DPI scale. |
 | `Toolkit.waitFor` `{name? text? gone? timeout?}` | answers when such a box is there (its nodes), or gone; an error after `timeout` ms (5000). It counts from two builds on, so input sent before it has been seen. |
@@ -100,6 +101,34 @@ The `Toolkit` domain reads the box tree (rects in CSS pixels):
 | `Toolkit.demoStates` | `names`: the program's demo states, in the order it registered them (see "Demo states"). |
 | `Toolkit.demoState` `{name}` | enters a demo state: its procedure runs on the interface thread before this frame's build, then `{}`. An unknown name is an error that lists the names. |
 | `Toolkit.startRecording` `{injected? syntheticText?}`, `Toolkit.stopRecording` | Record clicks, drags, keys and scrolling for `trame cdp play`. Only the client that starts a recording can read or stop it. Disconnecting discards it. Use `Toolkit.pollRecording` to read new steps and their timestamps. |
+
+## Findings
+
+After layout, call `ui.findings(&state, key)` for one widget. Read text truncation after drawing.
+Use temporary results before the next build. An absent key gives no findings.
+Compare `rule`, not message text. Each rule occurs at most once per key in a build's report.
+`ui.Finding` gives the build, child-first `key_path`, source, related source, severity, observed value, expected value and evidence.
+In `Toolkit.explainLayout`, `build` and `path` apply to all `findings`. The first path entry carries the source when available.
+Select an entry with its original build, for example `{"key":"f","build":42,"rule":"id.duplicate"}`.
+
+Call `ui.set_finding_profile(box, profile)` during each build. Set only the contracts that apply to that box.
+For example, `ui.set_finding_profile(button, {action = true, minimum_target = 24, command = "save"})`
+checks a target with a keyboard equivalent. Measurements use frame pixels except for the logical target size and contrast ratio.
+
+| Rule | Evidence and limits |
+|---|---|
+| `id.duplicate` | Enable `ui.set_layout_warnings(&state, true)` before building. The original key reports the first two callers as an error. |
+| `text.clipped` | The current draw produced an ellipsis. `accessible_ellipsis` permits it when the explicit accessible name equals the full text. |
+| `layout.overflow` | `fit` compares the final rectangle to the intersection of ancestor clips. Virtual rows and scrolling containers are exempt. |
+| `layout.gap` | `check_gap` compares adjacent edges to the parent gap with one pixel of rounding tolerance. It skips wraps, floating boxes and spacers. |
+| `input.occluded` | For `action`, another target wins at the centre and four inset corners. This sample does not prove complete coverage. |
+| `input.target` | For `action`, compare the clipped hit rectangle including `hit_outset` to `minimum_target` after DPI scaling and zoom. |
+| `keyboard.unreachable` | For `action`, check the active Tab order. Supply `command` for an equivalent keyboard action. |
+| `a11y.name` | Check enabled controls for a name, placeholder, label association or subtree text. Hidden and ignored controls are exempt. |
+| `colour.contrast` | Set `minimum_contrast`, `theme` and the final composited linear `foreground` and `background`. Leave unknown colours transparent. Severity `unmeasured` means no ratio is available. |
+
+Other failures are warnings. For a local exception, set `except_rule` to one rule ID and give a nonblank `reason`.
+The exception expires at the next build.
 
 ## Demo states
 

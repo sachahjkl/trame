@@ -14,3 +14,16 @@ are enabled. Reuse the DOM's colour conversion so both inspectors show the same 
 
 Name the parent that resolved a smaller size on each axis. A parent can itself have lost room.
 Following those edges distinguishes the immediate constraint from an earlier reduction.
+
+## Findings
+
+Ask for evidence on one live key after layout. Both tests and the inspector read the same report.
+One evaluation per rule on that key gives one finding even when several samples fail.
+The path uses keys rather than labels. A selection carries the build and rule as well as the key.
+Reject a stale selection instead of explaining a later layout. Keep the report in temporary memory.
+
+Geometry cannot establish intent. A box can declare a fit contract, a target minimum, an independent
+action, an equivalent command and the final colours at the text. An unknown backdrop has no ratio.
+Use actual hit winners without registering input owners. Test the Tab order rather than the focus flag.
+Keep exceptions on the box for this build only. A reason and an exact rule are mandatory.
+Keep both duplicate callers on the original box even when the persistent warning already exists.
