@@ -154,6 +154,7 @@ and its memory, the views, the texts in the user's language.
 - [features/token-field.md](features/token-field.md): validate pasted values without interrupting composition.
 - [features/chart.md](features/chart.md): retain extrema, gaps and the original reading in a reduced plot.
 - [features/timeline.md](features/timeline.md): bound dense lanes while keeping exact interval selection.
+- [features/image-view.md](features/image-view.md): keep the same image point under the pointer during rotation and compare two layers.
 - [features/inspector.md](features/inspector.md): load expanded branches and distinguish cycles from shared objects.
 - [features/selection.md](features/selection.md): the selection of a list's rows (`ui.Item_Selection`): one model for every list, the file manager's rules for Ctrl, Shift and the keys, why the set is always explicit and the range replaces the range
 - [features/setup-screen.md](features/setup-screen.md): the setup's view: the program's hero first, the options as switches, the details folded with Uninstall on their line, the vendor in the footer, a screen of its own for a copy from the Nix store

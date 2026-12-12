@@ -36,3 +36,28 @@ the build that opens it.
 `Preview` is the caller's state: a dialog's size and the preview's zoom and pan are separate, so the person makes the dialog
 any shape, and the content fits it again (`preview_reset`) or keeps its zoom. The node graph (`node_graph`) keeps its own
 view (`Graph_View`): a canvas without edges, whose zoom glides; it does not use `Preview`.
+
+## Rotate and compare images
+
+The file picker uses `ui.image_view` for one picture. [Capture review](../examples/image_review/main.fm)
+compares the dark and light versions of a licence card.
+Run `./build/image_review --headless build/review.png` to capture the comparison without opening a window.
+
+```formula
+// Keep app.view: ui.Image_View between frames. Set it to {} for a new image.
+app.result = ui.image_view("###captures", &app.view, {640, 520},
+    {paint, &app.dark}, {paint, &app.light}, {buttons = true})
+```
+
+Give each `Image_Layer` a `Preview_Draw_Proc` and data valid through drawing. Draw into the supplied local rectangle.
+The view applies the rotation. Both layers share one pixel grid. Omit the second layer for a single image.
+Set `view.compare` to start with both layers. Set `view.split` to a fraction from 0.05 to 0.95 (zero selects halfway).
+
+Press Tab to focus the view. Use the preview keys above. Press R to turn clockwise or Shift+R to turn back.
+The point under the pointer stays in place. Outside the visible image, the view turns about its visible centre.
+The zoom stays relative to fit. The view enables `Preview_Options.margins` so that panning can expose empty space.
+Press 0 to centre and fit the rotated image.
+
+With two layers, press C to toggle comparison. Press Shift+Left or Shift+Right to move the divider by five percent.
+The divider stays vertical through a turn. Set `no_keys` to reserve all these keys for the application.
+`Image_View_Result` reports `turned`, `comparison_changed` and the underlying `preview`. Its `preview.changed` includes both events.
