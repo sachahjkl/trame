@@ -27,11 +27,16 @@ Text runs describe offsets, not objects. Never copy an editor value into cache m
 Publish changed rows after linking the patch and applying focus. A move can change a child's row without changing its snapshot.
 Use index -1 for the application: only the registry knows its position among other applications.
 
-A position belongs to a run and counts graphemes. AT-SPI reads Unicode scalars. UI Automation uses UTF-16
-through AccessKit. Convert at the boundary, never by slicing at the supplied integer. Readers can inspect part
+A position belongs to a run and counts graphemes. AT-SPI reads Unicode scalars. UI Automation returns UTF-16
+strings, but AccessKit moves TextUnit_Character endpoints by run character lengths. Convert at the boundary,
+never by slicing at the supplied integer. Readers can inspect part
 of a cluster, but a caret cannot divide one. Preserve anchor and focus separately. Resolve both against the
 published runs before editing. Reject a selection if the editor text has changed. A new read sees the newest snapshot.
 A reveal button changes only the display. Publish bullets with their own byte lengths, never secret text or word breaks.
+
+The Windows test uses a surrogate pair before the selection and a combining mark inside it.
+A successful Select only queues the request. Read a fresh selection through TextPattern and check the editor's
+byte offsets after the client exits. A local range alone cannot prove that the window applied the request.
 
 The Linux discovery test starts at the private registry desktop. Giving the client a bus name or object path
 would hide a failed Embed. A selection succeeds only when the editor publishes it back to a separate libatspi client.

@@ -230,6 +230,11 @@ the tree before AccessKit sees it (an update that would break the tree is refuse
 - With `-define:A11Y_ACCESSKIT=true` (CI too): a hidden window read by a UI Automation client on another thread
   (`tools/uia`): finds the widgets by control type and name, reads states and values, invokes, toggles, sets values,
   selects, focuses, and sees the window answer.
+  The client reads the exact Unicode value with ValuePattern and the full document with TextPattern.
+  `uia.select_text` moves both endpoints in UI Automation character units. It rejects incomplete moves.
+  With AccessKit, `🙂Ae\u0301🙂B` has five such units. Range `[2,4)` selects the decomposed letter and the second emoji.
+  `uia.text_selection` reads one range. A failed read differs from an empty caret range.
+  The test checks the returned text and the editor's UTF-8 byte offsets `[5,12)`.
 - `tools/uia_probe`: the same client as a command (`dump`, `find`, `wait`, `invoke`, `toggle`, `select`, `expand`,
   `collapse`, `focus`, `set-value`, `focused`) for end-to-end tests of applications.
 
