@@ -5,6 +5,40 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.393.0] - 2026-12-12 13:58
+
+### Added
+- **Prevent accidental view moves.** Call `ui.views_lock_drag` to lock tabs and headers while keeping view commands available.
+- **Bring detached views back after unplugging a monitor.** Use View → Bring detached views back in Fidget.
+Applications can call `ui.views_recover_windows` from their main window.
+- **Keep focus on a record when rows move.** Pass a numeric `record_id` to `ui.build_box` for each named row.
+Designer now identifies layer rows by their node numbers.
+- **Locate duplicate widget IDs.** Enable layout warnings to see both file names and line numbers in `Toolkit.warnings`.
+- **See Tower and Classeur test results on each Trame change.** GitHub runs each application separately.
+A failure in one application leaves the other job running. Local checks reject results if either application changes commit.
+- **Inspect a widget's size and its parents.** Use `Toolkit.explainLayout` with a widget key to compare requested
+and resolved sizes, spacing, focus and text truncation from the widget to the root.
+
+### Changed
+- **Keep document paths in view instances.** Registration rejects empty view IDs and IDs containing `/`.
+Use an instance for a path so another view cannot overwrite its saved placement.
+- **Compare vendored Trame with the release.** `trame suite` shows each input's source, full revision and BLAKE3 fingerprint.
+It reports a modified copy, a different release and a duplicate checkout separately.
+- **Keep typed characters out of recorded scripts.** Replace each `input-omitted` step with sample data before replay.
+Tests can explicitly record synthetic text. Screenshots still show the window.
+
+### Fixed
+- **Build Designer for Windows in release mode.** The pinned Formula compiler now handles the comparisons
+that stopped compilation of the source editor.
+- **Close the chosen document from the palette.** A vertical bar in a view ID or document path no longer
+causes two views to share a command.
+- **Handle Space shortcuts once.** A command that takes Space no longer passes the same space to a filter
+that opens when you type.
+- **Stop sending shortcuts to a covered tab.** Raising another panel now removes the old tab from keyboard
+focus queries immediately, before the next layout.
+- **Download the Windows demos even if Designer fails to build.** The release now uploads the demos, skills
+and file picker before compiling Designer.
+
 ## [0.392.0] - 2026-12-12 12:31
 
 ### Added
@@ -5819,6 +5853,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.393.0]: https://github.com/sachahjkl/trame/releases/tag/v0.393.0
 [0.392.0]: https://github.com/sachahjkl/trame/releases/tag/v0.392.0
 [0.391.0]: https://github.com/sachahjkl/trame/releases/tag/v0.391.0
 [0.390.0]: https://github.com/sachahjkl/trame/releases/tag/v0.390.0
