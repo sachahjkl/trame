@@ -8,6 +8,26 @@ builds an interface, the failure hooks, and on Linux the native text library. A 
 A new package is a line of the list in
 `tools/run_tests/main.fm`.
 
+## Replay a session failure
+
+Use [the session tests](../tests/session/replay_test.fm) as a template. Run `./build/run_tests session` offscreen.
+
+1. Start with an empty `session.Replay_Trace`. Call `session.record_event(&trace, s, kind, owner, id)` before each operation.
+   Use fixed numeric IDs from the test. Map resize dimensions, focus targets, actions and presentation settings in the test.
+   Never use personal data, labels, paths or hashes of them as IDs. Record unavailable input as `.Omitted`.
+2. Record `.Request` and `.Complete` separately. Give each request a unique ID within its owner.
+   Supply one `session.Replay_Reply` per request. Keep synthetic data alive until replay returns.
+3. Restore the initial state. Call `result := session.replay(s, &trace, replies, step)` outside a build.
+   The session advances from the first event in frame increments. The recorded sequence orders events within a frame.
+   In `step`, check the owner and exact target before acting. Return false on mismatch or a failed `.Check`.
+   Replace real requests with simulated ones. On `.Complete`, return true to run the matching delivery callback immediately.
+4. If `result.error != .None`, inspect `result.event.sequence` (starts at 1), kind, owner and ID.
+   Replay stops at the first divergence. Keep the prefix through that event. Pending requests can remain at the end.
+   After 128 events the trace overwrites its oldest entries. Replay reports `.Truncated` at the oldest retained event before any action.
+
+The trace stores no reply bodies or text. An omitted event keeps only its kind, sequence and time and stops replay.
+Review screenshots and failure trees separately before sharing them.
+
 ## Toolbar geometry and behavior
 
 Run `./build/run_tests geometry_matrix` in the development shell. The test uses an offscreen renderer.

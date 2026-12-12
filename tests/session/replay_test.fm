@@ -1,0 +1,107 @@
+#module session_test
+
+#import "std:testing"
+#import "trame:tasks"
+#import "trame:testkit/session"
+
+@(private = "file")
+Replay_State :: struct {
+	order, steps: int,
+	closed: bool,
+}
+
+@(private = "file")
+apply_step :: proc(s: ^session.Session, event: session.Replay_Event) -> bool {
+	state := (^Replay_State)(s.user)
+	state.steps += 1
+	if event.owner != 7 { return false }
+	if event.kind == .Action { state.closed = true }
+	if event.kind == .Check { return state.order == 21 && state.closed }
+	return true
+}
+
+@(test)
+completion_order_comes_from_the_trace :: proc(t: ^testing.T) {
+	state: Replay_State
+	s := session.start(t, {user = &state, build = proc(s: ^session.Session) {}})
+	trace: session.Replay_Trace
+	session.record_event(&trace, s, .Request, 7, 1)
+	session.record_event(&trace, s, .Request, 7, 2)
+	session.frames(s, 2)
+	session.record_event(&trace, s, .Complete, 7, 2)
+	session.record_event(&trace, s, .Action, 7, 3)
+	session.record_event(&trace, s, .Complete, 7, 1)
+	session.record_event(&trace, s, .Check, 7, 4)
+
+	first := session.Replay_Reply{7, 1, proc(data: rawptr) {
+		state := (^Replay_State)(data)
+		if state.closed { state.order = state.order * 10 + 1 }
+	}, &state}
+	second := session.Replay_Reply{7, 2, proc(data: rawptr) {
+		state := (^Replay_State)(data)
+		if !state.closed { state.order = state.order * 10 + 2 }
+	}, &state}
+	Ready :: struct { replies: [2]session.Replay_Reply, count: int }
+	Job :: struct { ready: ^Ready, reply: session.Replay_Reply }
+	prepare :: proc(data: rawptr) {
+		job := (^Job)(data)
+		job.ready.replies[job.ready.count] = job.reply
+		job.ready.count += 1
+	}
+	ready: Ready
+	a, b := Job{&ready, first}, Job{&ready, second}
+	now: i64
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 0, clock = &now})
+	defer tasks.stop(&pool)
+	for run in 0 ..< 2 {
+		ready = {}
+		testing.expect(t, tasks.add(&pool, prepare, &a, {after_ms = 2 - run}))
+		testing.expect(t, tasks.add(&pool, prepare, &b, {after_ms = 1 + run}))
+		now += 1
+		testing.expect_value(t, tasks.pump(&pool), 1)
+		testing.expect_value(t, int(ready.replies[0].id), 2 - run)
+		now += 1
+		testing.expect_value(t, tasks.pump(&pool), 1)
+		state = {}
+		before := s.frames
+		result := session.replay(s, &trace, ready.replies[:], apply_step)
+		testing.expect(t, result.error == .None)
+		testing.expect_value(t, state.order, 21)
+		testing.expect_value(t, s.frames - before, 2)
+	}
+
+	replies := ready.replies[:]
+	state = {}
+	missing := session.replay(s, &trace, replies[:1], apply_step)
+	testing.expect(t, missing.error == .Missing_Reply && missing.event.sequence == 2)
+	testing.expect_value(t, state.steps, 1)
+	testing.expect_value(t, state.order, 0)
+	session.record_event(&trace, s, .Complete, 7, 1)
+	state = {}
+	duplicate := session.replay(s, &trace, replies[:], apply_step)
+	testing.expect(t, duplicate.error == .Unmatched_Completion && duplicate.event.sequence == 7)
+	testing.expect_value(t, state.order, 21)
+}
+
+@(test)
+replay_stops_before_an_unsafe_action :: proc(t: ^testing.T) {
+	state: Replay_State
+	s := session.start(t, {user = &state, build = proc(s: ^session.Session) {}})
+	trace: session.Replay_Trace
+	session.record_event(&trace, s, .Focus, 8, 1)
+	session.record_event(&trace, s, .Omitted, 7, 2)
+	session.record_event(&trace, s, .Action, 7, 3)
+	wrong := session.replay(s, &trace, nil, apply_step)
+	testing.expect(t, wrong.error == .Target && wrong.event.sequence == 1)
+	trace.events[0].owner = 7
+	omitted := session.replay(s, &trace, nil, apply_step)
+	testing.expect(t, omitted.error == .Omitted && omitted.event.sequence == 2)
+	testing.expect(t, trace.events[1].owner == 0 && omitted.event.id == 0)
+	for _ in 0 ..< session.REPLAY_LIMIT {
+		session.record_event(&trace, s, .Action, 7, 3)
+	}
+	lost := session.replay(s, &trace, nil, apply_step)
+	testing.expect(t, lost.error == .Truncated && lost.event.sequence == 4)
+	testing.expect(t, !state.closed && state.steps == 2)
+}

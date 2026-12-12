@@ -431,9 +431,16 @@ task payloads can reveal data separately. Keep pictures separate and make a fixt
 Keep capture folders stable across compiler builds. A nested anonymous callback belongs to the enclosing
 test. Its compiler-generated suffix changes when unrelated source lines move.
 
-**Proposed trace for `testkit/session`:** give each event a sequence, logical timestamp, owner and stable ID.
-Record resize, focus, action dispatch, presentation changes and task completions. Retain the last bounded
-event window. A replay uses an injected clock and fixture replies. Real time and network access cannot set order.
+**[Session replay](../../testkit/session/replay.fm):** record semantic events at the application's dispatch boundary.
+The last 128 events keep sequence, session time, kind and two synthetic numbers: owner and stable ID.
+An overwritten prefix makes the window diagnostic only. Never guess the initial state or skip an omitted input.
+Keep labels, paths, text, pictures and reply bodies out of the ring and the divergence result.
+
+Replay relative to the first event on the session clock. Sequence breaks ties within a frame.
+The application adapter checks the exact target and applies each step. A request reserves one fixture by
+owner and request ID. Only its completion runs the fixture, once, on the test thread. The adapter can check
+the result in the next step. This separates reply availability from delivery without a worker or network call.
+Stop before the first invalid delivery. An assertion can end a prefix with requests still pending.
 
 ```text
 0  owner=main    open report/a             expect active=a
