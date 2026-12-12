@@ -5,6 +5,26 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.392.0] - 2026-12-12 12:31
+
+### Added
+- **Customise toolbar buttons for shared commands.** Show a changing label and use a separate widget ID.
+The button and its overflow menu entry share the command's shortcut, availability and checked mark.
+- **Use palette forms with shared commands.** Supply choices, initial values and the current target.
+`ui.command_choice` checks availability again before it submits the values.
+- **Test Trame in Classeur and Tower before tagging a release.** Run `trame downstream` to test both sibling
+projects in isolated copies. Each result names the application commit and the Trame commit.
+Publication requires successful CI and Pages runs on that commit. A failed `release.Publish.check` preserves concurrent edits.
+- **Share command state across menus, toolbars, shortcuts and the palette.** Use stable text IDs with
+`ui.Command_Set`. Empty ID segments are invalid. Fidget shows the assigned shortcuts in its View menu.
+Its palette stays open after a toggle. Press Escape to close it.
+- **Compare application dependencies offline with `trame suite`.** See which checkouts and Nix pins differ from the
+local release and which Formula vendor copies need attention. Use `toolbox.flake_pin(lock, "trame")` for the toolkit pin.
+
+### Fixed
+- **Keep widget state on the right row after reordering.** Paths such as `ab/c` and `a/bc` now have distinct keys.
+Numeric IDs no longer share a key with their bytes interpreted as text.
+
 ## [0.391.0] - 2026-12-12 10:09
 
 ### Added
@@ -5799,6 +5819,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.392.0]: https://github.com/sachahjkl/trame/releases/tag/v0.392.0
 [0.391.0]: https://github.com/sachahjkl/trame/releases/tag/v0.391.0
 [0.390.0]: https://github.com/sachahjkl/trame/releases/tag/v0.390.0
 [0.389.0]: https://github.com/sachahjkl/trame/releases/tag/v0.389.0
