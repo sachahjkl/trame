@@ -126,6 +126,8 @@ A list's selected rows are `selected` while the list has the keyboard and the wi
 ## What stayed
 
 - The keyboard's focus ring is not a state of the face: it stays a ring around the box (or the well's accent edge).
+  Its glow must also be hollow. A transparent comparison shows the surface behind it. A filled glow under
+  that surface changes the contrast of every line and the colours that distinguish insertions from removals.
 - `.Draw_Hot_Effects` keeps its name: the programs' own rows carry it, and it now means "the face reacts".
 - The theme's names `hover_fill`, `press_fill` and `hover_border` stay: they are the steps of the face.
 
