@@ -464,8 +464,7 @@ fn make_node(v: &View, n: &TrameNode) -> Option<Node> {
         if node.value().is_none() {
             node.set_value(String::new());
         }
-        let sum: usize = node.character_lengths().iter().map(|&l| l as usize).sum();
-        if sum != value.len() || node.character_lengths().iter().any(|&l| l == 0) {
+        if !valid_lengths(&value, node.character_lengths()) {
             let lens: Vec<u8> = value.chars().map(|c| c.len_utf8() as u8).collect();
             let n = lens.len();
             node.set_character_lengths(lens);
@@ -483,6 +482,18 @@ fn make_node(v: &View, n: &TrameNode) -> Option<Node> {
         }
     }
     Some(node)
+}
+
+// A matching sum alone can still split a UTF-8 scalar when UIA asks for a range.
+fn valid_lengths(value: &str, lengths: &[u8]) -> bool {
+    let mut end = 0;
+    for &length in lengths {
+        end += length as usize;
+        if length == 0 || !value.is_char_boundary(end) {
+            return false;
+        }
+    }
+    end == value.len()
 }
 
 fn color(rgba: u64) -> accesskit::Color {
@@ -506,7 +517,32 @@ struct Mirror {
 struct MirrorTree {
     root: Option<u64>,
     children: HashMap<u64, Vec<u64>>,
+    runs: HashMap<u64, usize>,
     grafts: HashMap<u64, TreeId>, // graft node -> subtree
+}
+
+impl MirrorTree {
+    // A caret-only update refers to runs from an earlier patch.
+    fn check_text(&mut self, nodes: &mut [(NodeId, Node)]) {
+        for (id, node) in nodes.iter() {
+            if node.role() == Role::TextRun {
+                self.runs.insert(id.0, node.character_lengths().len());
+            } else {
+                self.runs.remove(&id.0);
+            }
+        }
+        for (_, node) in nodes {
+            if let Some(sel) = node.text_selection().copied() {
+                let valid = |p: TextPosition| {
+                    node.children().contains(&p.node)
+                        && self.runs.get(&p.node.0).is_some_and(|&len| p.character_index <= len)
+                };
+                if !valid(sel.anchor) || !valid(sel.focus) {
+                    node.clear_text_selection();
+                }
+            }
+        }
+    }
 }
 
 impl Mirror {
@@ -598,6 +634,7 @@ impl Mirror {
                         }
                     }
                 }
+                t.runs.remove(&id);
                 t.grafts.remove(&id);
             }
         }
@@ -800,23 +837,6 @@ pub unsafe extern "C" fn trame_a11y_update(a: *mut TrameAdapter, u: *const Trame
             shape.push((n.id, node.children().iter().map(|c| c.0).collect::<Vec<u64>>(), node.tree_id()));
             nodes.push((NodeId(n.id), node));
         }
-        // a text selection points into the node's own text runs, within their characters (AccessKit's text code
-        // indexes by it when a screen reader asks); one that does not is dropped
-        let runs: HashMap<u64, usize> = nodes
-            .iter()
-            .filter(|(_, n)| n.role() == Role::TextRun)
-            .map(|(id, n)| (id.0, n.character_lengths().len()))
-            .collect();
-        for (_, node) in nodes.iter_mut() {
-            if let Some(sel) = node.text_selection().copied() {
-                let ok = |p: TextPosition| {
-                    node.children().contains(&p.node) && runs.get(&p.node.0).map_or(true, |&len| p.character_index <= len)
-                };
-                if !ok(sel.anchor) || !ok(sel.focus) {
-                    node.clear_text_selection();
-                }
-            }
-        }
         let tree = if u.tree_info != 0 {
             let mut info = TreeInfo::new(NodeId(u.root));
             info.toolkit_name = Some(String::from_utf8_lossy(slice(u.toolkit_name, u.toolkit_name_len)).into_owned());
@@ -843,7 +863,8 @@ pub unsafe extern "C" fn trame_a11y_update(a: *mut TrameAdapter, u: *const Trame
             }
             m.check(tree_id, tree.as_ref().map(|t| t.root.0), focus, &shape)
         };
-        let Some(next) = checked else { return TRAME_A11Y_INVALID };
+        let Some(mut next) = checked else { return TRAME_A11Y_INVALID };
+        next.check_text(&mut nodes);
         let update = TreeUpdate { nodes, tree, tree_id, focus: NodeId(focus) };
         #[cfg(windows)]
         {
@@ -923,11 +944,13 @@ pub unsafe extern "C" fn trame_a11y_take_action(a: *mut TrameAdapter, out: *mut 
     let Some(a) = a.as_ref() else { return 0 };
     let Some(out) = out.as_mut() else { return 0 };
     guard(None, 0, || {
-        let req = {
+        let req = loop {
             let Ok(mut q) = a.shared.actions.lock() else { return 0 };
-            match q.pop_front() {
-                Some(r) => r,
-                None => return 0,
+            let Some(r) = q.pop_front() else { return 0 };
+            drop(q);
+            let Ok(m) = a.mirror.lock() else { return 0 };
+            if m.trees.get(&r.target_tree).is_some_and(|tree| tree.children.contains_key(&r.target_node.0)) {
+                break r;
             }
         };
         let Ok(mut last) = a.last_value.lock() else { return 0 };
@@ -1000,6 +1023,34 @@ pub unsafe extern "C" fn trame_a11y_take_action(a: *mut TrameAdapter, out: *mut 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn text_run_boundaries() {
+        let value = "Aé🙂B";
+        assert!(valid_lengths(value, &[1, 2, 4, 1]));
+        assert!(!valid_lengths(value, &[1, 1, 5, 1]));
+        assert!(valid_lengths("e\u{301}", &[3]));
+        assert!(!valid_lengths(value, &[1, 2, 4]));
+        assert!(!valid_lengths("", &[0]));
+        assert_eq!(value[1..7].encode_utf16().count(), 3);
+    }
+
+    #[test]
+    fn selection_only_patch_checks_retained_runs() {
+        let mut tree = MirrorTree::default();
+        let mut run = Node::new(Role::TextRun);
+        run.set_character_lengths(vec![1, 2, 4, 1]);
+        tree.check_text(&mut [(NodeId(2), run)]);
+        let mut field = Node::new(Role::TextInput);
+        field.set_children(vec![NodeId(2)]);
+        let position = |character_index| TextPosition { node: NodeId(2), character_index };
+        for (anchor, valid) in [(3, true), (5, false)] {
+            field.set_text_selection(TextSelection { anchor: position(anchor), focus: position(1) });
+            let mut patch = [(NodeId(1), field.clone())];
+            tree.check_text(&mut patch);
+            assert_eq!(patch[0].1.text_selection().is_some(), valid);
+        }
+    }
 
     fn sub() -> TreeId {
         TreeId(Uuid::from_u128(1))

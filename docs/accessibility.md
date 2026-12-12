@@ -2,8 +2,9 @@
 
 The toolkit exposes its windows to assistive technologies (NVDA, Narrator, JAWS, Windows magnifier, voice control):
 each frame, the boxes of `ui` become an accessibility tree, and [AccessKit](https://github.com/AccessKit/accesskit)
-turns it into UI Automation on Windows. On Linux a small AT-SPI 2 bridge over D-Bus answers for it (`src/platform/a11y_linux.fm`:
-roles, names, states, bounds, Invoke and Focus), but it does not register with the desktop yet, so a screen reader does not find the window. macOS has only a stub (`src/platform/a11y_stub.fm`).
+turns it into UI Automation on Windows. On Linux the AT-SPI 2 bridge registers an application on the accessibility bus.
+Each window has its own connection. Readers can navigate its nodes, inspect states and bounds, invoke actions and select text.
+macOS has only a stub (`src/platform/a11y_stub.fm`).
 
 ## Turning it on
 
@@ -125,6 +126,44 @@ They come back as the same signals as the mouse and keyboard give, in the build 
 
 `a11y_inject` queues a request as if a screen reader had made it (tests, remote control).
 
+## Text ranges
+
+Each bridge owns the nodes it serves. An edit replaces the changed nodes and runs.
+A read after an edit uses the latest published value. Removing a field also removes its runs.
+A selection request uses the published layout, even if the next build wraps the text differently.
+If the editor already contains different text, the widget rejects both endpoints.
+
+`A11y_Text.cursor` and `mark` are UTF-8 byte offsets. A run counts graphemes. AccessKit translates positions for UI Automation.
+AT-SPI counts Unicode scalars. For `Aé🙂B`, the selection `é🙂` spans bytes `[1,7)`, scalars `[1,3)` and UTF-16 units `[1,4)`.
+`platform.a11y_text_byte(text, offset, utf16 = false)` returns a byte offset and a validity flag.
+A position between surrogate halves is invalid. Check the flag before slicing.
+
+On Linux, use the field's `org.a11y.atspi.Text` interface:
+
+- Read `CharacterCount`, `CaretOffset` and `GetText(start, end)`. Use `-1` for the end of the text.
+- Read `GetNSelections()` and `GetSelection(0)`. The returned bounds are ordered. The caret identifies the active end.
+- Use `SetCaretOffset`, `AddSelection`, `SetSelection(0, anchor, focus)` or `RemoveSelection(0)`.
+  A successful reply queues a change for the next build. The editor supports one selection.
+  A caret cannot divide a grapheme, such as a letter and its combining accent.
+
+A secret field has role `Password_Input`. The reveal button changes only the display.
+The tree contains bullets instead of the password. AT-SPI exposes no Text interface for that field.
+
+## Task announcements
+
+Keep one `ui.Task_Announcement` per operation. Share it across views. Use the same `Announcer` and window throughout.
+Call these functions on the interface thread when the owner receives updates:
+
+```formula
+ui.announce_progress(&app.announcer, &job.speech, percent, "Export")
+ui.announce_result(&app.announcer, &job.speech, .Good, "Export complete")
+```
+
+Progress replaces the previous toast at each new ten-percent step from 10 to 90.
+Report the final result separately. On failure, pass `.Bad` and the error message.
+The window reports failures even in `.Off` mode. Later updates for the same operation have no effect.
+Use a fresh state for a retry.
+
 ## Trees of the app's own (documents)
 
 A box whose `A11y_Info.graft` names a tree (`platform.A11y_Tree_Id`, 16 bytes, not zero) becomes the graft node of
@@ -155,7 +194,8 @@ another window than its last one sends that window a whole tree. A tree of the a
 
 ## Known limits
 
-- **Linux**: the AT-SPI 2 bridge above, without text ranges or per-node objects. **macOS**: a stub (`src/platform/a11y_stub.fm`).
+- **Linux**: the bridge supports the window tree. It does not expose grafted documents or implement EditableText.
+  **macOS**: a stub (`src/platform/a11y_stub.fm`).
 - **The toolkit's own tree is made again in each build that makes one** (an immediate-mode interface: there is no
   record of what changed); the diff then sends only what changed. Its cost grows with the nodes of the window, not with
   the changes (`a11y_cost`); a virtual list makes nodes for its visible rows only.
@@ -174,6 +214,9 @@ the tree before AccessKit sees it (an update that would break the tree is refuse
 
 ## Tests (no screen reader)
 
+- `./build/run_tests platform_pkg a11y` on Linux checks AT-SPI message bodies, Unicode ranges, reversed selections,
+  edits, removed nodes, masked fields and task results. These tests run without a desktop or screen reader.
+
 - `tests/a11y` (in CI): the tree of a window of widgets (roles, names, states, values, focus, layout boxes left out),
   incremental updates, requests answered as input.
 - With `-define:A11Y_ACCESSKIT=true` (CI too): a hidden window read by a UI Automation client on another thread
@@ -184,3 +227,7 @@ the tree before AccessKit sees it (an update that would break the tree is refuse
 
 What only a person can check: what NVDA and Narrator actually say (wording, order, verbosity), browse and focus modes,
 braille, the speech when typing in a field.
+
+With Orca on Linux and NVDA on Windows, read a selected range in a document. Invoke a panel action.
+Close the panel and check where focus returns. Start an export and listen for one completion announcement.
+Repeat with a failed export, high contrast, large fonts and reduced motion.

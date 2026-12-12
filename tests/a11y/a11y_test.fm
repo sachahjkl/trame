@@ -7,6 +7,7 @@
 
 #import "std:sync"
 #import "std:testing"
+#import "std:strings"
 #import "trame:font"
 #import "trame:platform"
 #import "trame:ui"
@@ -51,6 +52,7 @@ App :: struct {
 	volume:   f32,
 	tab:      int,
 	field:    ui.Line_Edit,
+	secret, reveal: bool,
 	list:     ui.List_State,
 	open:     bool,
 	clicks:   int,
@@ -88,7 +90,7 @@ body :: proc(a: ^App) {
 		ui.slider("###volume", &a.volume, 0, 100, 1, "{:.0f}")
 		a.keys.volume = ui.prev_box("###volume").key
 		ui.next({width = ui.px(300), height = ui.px(30)})
-		a.keys.field = ui.line_edit("###name", &a.field, {placeholder = "Your name"}).box.key
+		a.keys.field = ui.line_edit("###name", &a.field, {placeholder = "Your name", kind = a.secret ? .Secret : .Plain, reveal = &a.reveal}).box.key
 		ui.next({width = ui.px(400), height = ui.px(30)})
 		if ui.row(id = "###tabs") {
 			ui.tabs("t", {"One", "Two", "Three"}, nil, &a.tab)
@@ -475,6 +477,142 @@ patches_carry_only_their_nodes :: proc(t: ^testing.T) {
 	tree(&u, {{1, {2, 3}, "root"}, {2, {4}, "two, renamed"}, {3, nil, "three"}, {4, nil, "four"}})
 	out = platform.a11y_diff(&d, &u)
 	testing.expect_value(t, out.nodes.count, 0)
+
+	tree(&u, {{1, {3, 4}, "root"}})
+	platform.a11y_diff_patch(&d, &u)
+	testing.expect(t, !platform.a11y_diff_has(&d, 2) && platform.a11y_diff_has(&d, 4), "a descendant moved out of a removed subtree survives")
+}
+
+@(test)
+published_text_positions :: proc(t: ^testing.T) {
+	sync.mutex_lock(&ui_state_lock)
+	defer sync.mutex_unlock(&ui_state_lock)
+	f: Fx
+	if !testing.expect(t, open(&f), "fonts") { return }
+	defer close(&f)
+	a: App
+	defer app_destroy(&a)
+	ui.a11y_capture(&f.s, true)
+	text := "Aé🙂B"
+	for units, i in ([5]int{0,1,2,4,5}) {
+		byte := [5]int{0,1,3,7,8}
+		at, valid := platform.a11y_text_byte(text, units, true)
+		testing.expect(t, valid && at == byte[i])
+		at, valid = platform.a11y_text_byte(text, i)
+		testing.expect(t, valid && at == byte[i])
+	}
+	_, split := platform.a11y_text_byte(text, 3, true)
+	testing.expect(t, !split)
+	ui.line_edit_set(&a.field, text)
+	frame(&f, &a)
+	u := ui.a11y_tree(&f.s)
+	key := a.keys.field
+	run := platform.a11y_node_children(u, ui.a11y_find(&f.s, key))[0]
+	req := platform.A11y_Request{target = u64(key), action = .Set_Text_Selection, data = .Text_Selection, sel = {run,3,run,1}}
+	ui.a11y_inject(&f.s, req)
+	frame(&f, &a)
+	testing.expect_value(t, a.field.mark, 7)
+	testing.expect_value(t, a.field.cursor, 1)
+	ui.a11y_inject(&f.s, req)
+	ui.line_edit_set(&a.field, "Ae\u0301🙂B")
+	frame(&f, &a)
+	testing.expect(t, a.field.cursor == 9 && a.field.mark == 9, "a queued selection for old text cannot move the caret")
+	req.sel = {run,1,run,2}
+	ui.a11y_inject(&f.s, req)
+	frame(&f, &a)
+	testing.expect(t, a.field.mark == 1 && a.field.cursor == 4, "one grapheme includes the combining mark")
+	req.sel = {run,0,run,100}
+	ui.a11y_inject(&f.s, req)
+	frame(&f, &a)
+	testing.expect(t, a.field.mark == 1 && a.field.cursor == 4, "a bad endpoint rejects both")
+	cluster := fmt.temp("e{}", strings.repeat("\u0301", 130, context.temp_allocator) or_else "")
+	ui.line_edit_set(&a.field, cluster)
+	frame(&f, &a)
+	req.sel = {run,0,run,1}
+	ui.a11y_inject(&f.s, req)
+	frame(&f, &a)
+	testing.expect_value(t, a.field.mark, 261)
+	ui.line_edit_set(&a.field, "Ae\u0301🙂B")
+	a.secret = true
+	for reveal in ([2]bool{false,true}) {
+		a.reveal = reveal
+		frame(&f, &a)
+		n, i := node(&f, key)
+		testing.expect_value(t, platform.A11y_Role(n.role), platform.A11y_Role.Password_Input)
+		testing.expect_value(t, platform.a11y_node_string(u, i, .Value), "")
+		testing.expect(t, .Set_Text_Selection not_in n.actions)
+		ri := ui.a11y_find(&f.s, ui.Key(run))
+		testing.expect_value(t, platform.a11y_node_string(u, ri, .Value), "••••")
+		testing.expect(t, !strings.contains(string(collections.to_slice(&u.bytes)), "🙂"))
+	}
+}
+
+@(test)
+published_multiline_selection :: proc(t: ^testing.T) {
+	sync.mutex_lock(&ui_state_lock)
+	defer sync.mutex_unlock(&ui_state_lock)
+	f: Fx
+	if !testing.expect(t, open(&f), "fonts") { return }
+	defer close(&f)
+	edit: ui.Text_Edit
+	defer ui.text_edit_destroy(&edit)
+	ui.a11y_capture(&f.s, true)
+	ui.text_edit_set(&edit, "Aé\n🙂B")
+	draw :: proc(f: ^Fx, edit: ^ui.Text_Edit) -> ui.Key {
+		ui.begin_build(&f.s, {window_size = WINDOW, dt = 1.0 / 60, dpi_scale = 1,
+			base = ui.Style{pref = {.X = ui.px(400), .Y = ui.px(120)}, font = f.base_font, font_size = 15}})
+		key := ui.text_edit("###document", edit).box.key
+		ui.end_build()
+		return key
+	}
+	key := draw(&f, &edit)
+	u := ui.a11y_tree(&f.s)
+	runs := platform.a11y_node_children(u, ui.a11y_find(&f.s, key))
+	if !testing.expect_value(t, len(runs), 2) { return }
+	ui.a11y_inject(&f.s, {target = u64(key), action = .Set_Text_Selection, data = .Text_Selection, sel = {runs[1],1,runs[0],1}})
+	draw(&f, &edit)
+	testing.expect_value(t, edit.mark, 8)
+	testing.expect_value(t, edit.cursor, 1)
+	ui.begin_build(&f.s, {window_size = WINDOW, dt = 1.0 / 60, dpi_scale = 1})
+	ui.end_build()
+	testing.expect_value(t, ui.a11y_find(&f.s, key), -1)
+	testing.expect_value(t, u.focus, u.root)
+}
+
+@(test)
+one_task_one_result :: proc(t: ^testing.T) {
+	sync.mutex_lock(&ui_state_lock)
+	defer sync.mutex_unlock(&ui_state_lock)
+	f: Fx
+	if !testing.expect(t, open(&f), "fonts") { return }
+	defer close(&f)
+	a: App
+	defer app_destroy(&a)
+	ui.a11y_capture(&f.s, true)
+	frame(&f, &a)
+	speaker := ui.Announcer{mode = .Window, state = &f.s}
+	task: ui.Task_Announcement
+	for pct in ([6]int{10,10,19,15,51,59}) { ui.announce_progress(&speaker, &task, pct, "Export") }
+	testing.expect_value(t, f.s.toast_serial, u64(2))
+	speaker.mode = .Off
+	for _ in 0 ..< 3 { ui.announce_result(&speaker, &task, .Bad, "Export failed") }
+	ui.announce_progress(&speaker, &task, 99, "Export")
+	frame(&f, &a)
+	testing.expect_value(t, f.s.toast_serial, u64(3))
+	alerts := 0
+	u := ui.a11y_tree(&f.s)
+	for n, i in collections.to_slice(&u.nodes) {
+		if platform.A11y_Role(n.role) == .Alert {
+			testing.expect_value(t, platform.a11y_node_string(u, i, .Label), "Export failed")
+			alerts += 1
+		}
+	}
+	testing.expect_value(t, alerts, 1)
+	for toast in f.s.toasts { if toast.alive { testing.expect_value(t, toast.kind, ui.Toast_Kind.Bad) } }
+	task = {}
+	speaker.mode = .Window
+	for _ in 0 ..< 2 { ui.announce_result(&speaker, &task, .Good, "Export complete") }
+	testing.expect_value(t, f.s.toast_serial, u64(4))
 }
 
 // The tree's cost is measured, and nothing is made while no one reads the window (no adapter, no capture).

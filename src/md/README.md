@@ -44,6 +44,8 @@ and its memory, the views, the texts in the user's language.
 
 - [features/catalogue.md](features/catalogue.md): source identity and ownership in the example catalogue.
 
+- [features/accessible-text.md](features/accessible-text.md): text snapshots, platform offsets, stale selections and task announcements.
+
 - [features/launch-focus.md](features/launch-focus.md): transfer focus from a Wayland gesture to a launched application.
 
 - [features/markdown-viewport.md](features/markdown-viewport.md): block heights, list alignment and anchoring inside an existing scroll box.

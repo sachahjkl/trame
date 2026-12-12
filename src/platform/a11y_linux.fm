@@ -1,22 +1,8 @@
 #+build linux
 #module platform
 
-// Accessibility on Linux through AT-SPI 2 over D-Bus (accessibility has the neutral tree the ui package builds). AT-SPI's
-// registry lives on its own bus, whose address we ask the session bus for (org.a11y.Bus.GetAddress). A client (Orca)
-// talks to our objects through the org.a11y.atspi.* interfaces; we expose the window's tree (Accessible, Component,
-// Action, Text, Value) from the flat A11y_Update the toolkit sends.
-//
-// This is a minimal but real bridge: roles, names, descriptions, states, the parent/child structure, the bounds
-// (Component.GetExtents), and the Action interface's Invoke / Focus. It is enough for a screen reader to read the
-// window and act on its controls. The richer AccessKit `accesskit_unix` adapter is the alternative the report
-// discusses (native/a11y); this keeps the toolkit self-contained with no Rust dependency on Linux.
-//
-// While no assistive technology runs (org.a11y.Status says so, the common case), or the a11y bus is unreachable, a11y_state
-// stays Off and nothing is built, exactly as the Windows adapter does. The bridge's connection is read by the window's
-// loop (a11y_fd, a11y_pump). It answers the calls on the window's root; it does not yet announce the window to the registry
-// (org.a11y.atspi.Socket.Embed), so a reader that walks the desktop from there does not find it.
-
-#import "base:runtime"
+// The window loop dispatches AT-SPI against the last published nodes, never against live boxes.
+fmt :: #import "std:format"
 #import "std:strings"
 #import "../dbus"
 #import "std:collections"
@@ -30,7 +16,11 @@
 @(private)
 A11y_Bridge :: struct {
 	conn:     ^dbus.Conn,
-	update:   A11y_Update,     // the whole tree as the updates made it, owned here (a11y_tree_merge)
+	window:   ^Window,
+	app:      Atspi_Node,
+	nodes:    collections.Map(u64, ^Atspi_Node),
+	root, focus: u64,
+	app_id: i32,
 	requests: collections.Array(A11y_Request),
 }
 
@@ -94,7 +84,7 @@ a11y_attach :: proc(w: ^Window) {
 a11y_detach :: proc(w: ^Window) {
 	if w.a11y == nil { return }
 	b := (^A11y_Bridge)(w.a11y)
-	a11y_update_destroy(&b.update)
+	atspi_reset(b)
 	collections.destroy(&b.requests)
 	if b.conn != nil { dbus.conn_close(b.conn) }
 	memory.free(b, context.allocator)
@@ -105,17 +95,18 @@ a11y_detach :: proc(w: ^Window) {
 // the whole tree), Incremental after.
 a11y_state :: proc(w: ^Window) -> A11y_State {
 	if w == nil || w.offscreen || a11y_bus_state() != .Listening {
-		if w != nil && w.a11y != nil { a11y_update_clear(&(^A11y_Bridge)(w.a11y).update) }   // (a reader that comes back gets a whole one)
+		if w != nil && w.a11y != nil { a11y_detach(w) }
 		return .Off
 	}
 	if w.a11y == nil { return .Full }
-	return (^A11y_Bridge)(w.a11y).update.nodes.count > 0 ? .Incremental : .Full
+	return (^A11y_Bridge)(w.a11y).nodes.count > 0 ? .Incremental : .Full
 }
 
 // Hands an update to the bridge, making the bridge on the first call. We keep the whole tree (the a11y bus is pull-based: a
 // client asks for a node's properties, so we must be able to answer from it at any time): an update holds what changed.
 a11y_send :: proc(w: ^Window, u: ^A11y_Update, toolkit_name: string = "Trame", toolkit_version: string = "") -> A11y_Send {
 	if w == nil || w.offscreen || a11y_bus_state() != .Listening { return .Inactive }
+	if u.tree != {} { return .Inactive }
 	if w.a11y == nil {
 		conn := dbus.connect_bus_address(session.a11y_address)
 		if conn == nil {
@@ -123,11 +114,14 @@ a11y_send :: proc(w: ^Window, u: ^A11y_Update, toolkit_name: string = "Trame", t
 			return .Failed
 		}
 		b, _ := memory.new(A11y_Bridge, context.allocator)
-		b.conn = conn
-		dbus.export_object(b.conn, ATSPI_ROOT_PATH, atspi_object_handler, w)
+		b.conn, b.window, b.app.bridge = conn, w, b
+		dbus.export_object(conn, ATSPI_ROOT_PATH, atspi_object_handler, &b.app)
+		body := dbus.body_writer()
+		atspi_ref(&body, dbus.conn_name(conn), ATSPI_ROOT_PATH)
+		dbus.call_async(conn, ATSPI_REGISTRY, ATSPI_ROOT_PATH, "org.a11y.atspi.Socket", "Embed", "(so)", collections.to_slice(&body.buf), nil, nil)
 		w.a11y = b
 	}
-	a11y_tree_merge(&(^A11y_Bridge)(w.a11y).update, u)
+	atspi_apply((^A11y_Bridge)(w.a11y), u)
 	return .Applied
 }
 
@@ -159,99 +153,113 @@ a11y_take_request :: proc(w: ^Window) -> (r: A11y_Request, ok: bool) {
 	return r, true
 }
 
-////////////////////////////////
-// serving the AT-SPI object requests (minimal)
-
 @(private) ATSPI_ROOT_PATH :: "/org/a11y/atspi/accessible/root"
+@(private) ATSPI_REGISTRY :: "org.a11y.atspi.Registry"
 
-// The AT-SPI object handler: answers the handful of calls a screen reader makes on our accessibles. This is a thin
-// bridge; the full AT-SPI surface (Collection, EditableText, selection ranges) is the richer path the report leaves to
-// the AccessKit adapter.
 @(private)
-atspi_object_handler :: proc(user: rawptr, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
-	w := (^Window)(user)
-	b := (^A11y_Bridge)(w.a11y)
-	if b == nil { return false }
-	switch msg.iface {
-	case "org.a11y.atspi.Accessible":
-		return atspi_accessible(b, c, msg)
-	case "org.a11y.atspi.Action":
-		return atspi_action(w, b, c, msg)
-	case "org.freedesktop.DBus.Properties":
-		return atspi_properties(b, c, msg)
+Atspi_Node :: struct {
+	bridge: ^A11y_Bridge,
+	data:   A11y_Update,
+	parent: u64,
+	index:  int,
+	anchor, focus: int,
+}
+
+@(private)
+atspi_path :: proc(id: u64) -> string {
+	if id == 0 { return ATSPI_ROOT_PATH }
+	return fmt.temp("/org/a11y/atspi/accessible/{}", id)
+}
+
+@(private)
+atspi_free :: proc(n: ^Atspi_Node) {
+	id := n.data.nodes.data[0].id
+	if A11y_Role(n.data.nodes.data[0].role) != .Text_Run { dbus.export_remove(n.bridge.conn, atspi_path(id)) }
+	a11y_update_destroy(&n.data)
+	memory.free(n, context.allocator)
+}
+
+@(private)
+atspi_reset :: proc(b: ^A11y_Bridge) {
+	collections.clear(&b.requests)
+	for e in b.nodes.entries { if e.state == .Occupied { atspi_free(e.value) } }
+	collections.destroy(&b.nodes)
+	b.nodes = {}
+	b.root, b.focus = 0, 0
+}
+
+@(private)
+atspi_apply :: proc(b: ^A11y_Bridge, u: ^A11y_Update) {
+	if u.tree_info { atspi_reset(b) }
+	if u.root != 0 { b.root = u.root }
+	lost := collections.array_make(u64, 0, context.temp_allocator)
+	for node, i in collections.to_slice(&u.nodes) {
+		n := collections.get(&b.nodes, node.id) or_else nil
+		if n == nil {
+			n = memory.new(Atspi_Node, context.allocator) or_else nil
+			n.bridge = b
+			n.anchor, n.focus = -1, -1
+			collections.set(&b.nodes, node.id, n)
+			if A11y_Role(node.role) != .Text_Run { dbus.export_object(b.conn, atspi_path(node.id), atspi_object_handler, n) }
+		} else {
+			was_run := A11y_Role(n.data.nodes.data[0].role) == .Text_Run
+			if was_run && A11y_Role(node.role) != .Text_Run { dbus.export_object(b.conn, atspi_path(node.id), atspi_object_handler, n) }
+			if !was_run && A11y_Role(node.role) == .Text_Run { dbus.export_remove(b.conn, atspi_path(node.id)) }
+			for id in a11y_node_children(&n.data, 0) {
+				if child, ok := collections.get(&b.nodes, id); ok {
+					child.parent = 0
+					collections.append(&lost, id)
+				}
+			}
+		}
+		old := n.data
+		n.data = {}
+		a11y_copy_node(&n.data, u, i)
+		if old.nodes.count > 0 && b.requests.count > 0 && a11y_node_string(&old, 0, .Value) != a11y_node_string(&n.data, 0, .Value) {
+			for j := b.requests.count - 1; j >= 0; j -= 1 {
+				req := b.requests.data[j]
+				if req.target == node.id && req.action == .Set_Text_Selection { collections.ordered_remove(&b.requests, j) }
+			}
+		}
+		if b.conn != nil { atspi_changes(n, &old) }
+		a11y_update_destroy(&old)
 	}
-	return false
-}
-
-@(private)
-atspi_accessible :: proc(b: ^A11y_Bridge, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
-	switch msg.member {
-	case "GetRole":
-		// map our root role to an AT-SPI role number; a full mapping is large, so give FRAME (window) for the root.
-		w := dbus.body_writer()
-		dbus.w_u32(&w, 76)   // ATSPI_ROLE_FRAME
-		dbus.reply_return(c, msg, "u", collections.to_slice(&w.buf))
-		return true
-	case "GetChildCount":
-		w := dbus.body_writer()
-		n := b.update.nodes.count > 0 ? a11y_root_child_count(&b.update) : 0
-		dbus.w_i32(&w, i32(n))
-		dbus.reply_return(c, msg, "i", collections.to_slice(&w.buf))
-		return true
-	}
-	return false
-}
-
-@(private)
-atspi_properties :: proc(b: ^A11y_Bridge, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
-	if msg.member != "Get" { return false }
-	r := dbus.msg_reader(msg)
-	_ = dbus.r_string(&r)       // interface
-	name := dbus.r_string(&r)   // property
-	w := dbus.body_writer()
-	switch name {
-	case "Name":
-		dbus.arg_variant_string(&w, a11y_root_name(&b.update))
-		dbus.reply_return(c, msg, "v", collections.to_slice(&w.buf))
-		return true
-	case "Description":
-		dbus.arg_variant_string(&w, "")
-		dbus.reply_return(c, msg, "v", collections.to_slice(&w.buf))
-		return true
-	}
-	return false
-}
-
-// Action.DoAction(index) -> queue an Invoke / Focus request on the focused node.
-@(private)
-atspi_action :: proc(w: ^Window, b: ^A11y_Bridge, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
-	if msg.member != "DoAction" { return false }
-	r := dbus.msg_reader(msg)
-	index := dbus.r_i32(&r)
-	req := A11y_Request{action = index == 0 ? .Click : .Focus, target = b.update.focus, tree = b.update.tree}
-	collections.append(&b.requests, req)
-	inject_event(w, Event{kind = .Accessibility})
-	rw := dbus.body_writer()
-	dbus.w_bool(&rw, true)
-	dbus.reply_return(c, msg, "b", collections.to_slice(&rw.buf))
-	return true
-}
-
-// The number of children the root node names.
-@(private)
-a11y_root_child_count :: proc(u: ^A11y_Update) -> int {
-	for n, i in collections.to_slice(&u.nodes) { if n.id == u.root { return len(a11y_node_children(u, i)) } }
-	return 0
-}
-
-@(private)
-a11y_root_name :: proc(u: ^A11y_Update) -> string {
-	for n, i in collections.to_slice(&u.nodes) {
-		if n.id == u.root {
-			if s := a11y_node_string(u, i, .Label); s != "" { return s }
+	// Link first: a move out of a removed subtree keeps the child and its exported path.
+	for node, i in collections.to_slice(&u.nodes) {
+		if atspi_has_text(A11y_Role(node.role)) {
+			n := collections.get(&b.nodes, node.id) or { continue }
+			anchor, focus := atspi_selection(n)
+			if b.conn != nil && n.focus >= 0 && focus >= 0 {
+				if n.focus != focus { atspi_event(b, node.id, "TextCaretMoved", "", focus, 0, "") }
+				if (n.anchor != n.focus || anchor != focus) && (n.anchor != anchor || n.focus != focus) {
+					atspi_event(b, node.id, "TextSelectionChanged", "", 0, 0, "")
+				}
+			}
+			n.anchor, n.focus = anchor, focus
+		}
+		for id, index in a11y_node_children(u, i) {
+			if child, ok := collections.get(&b.nodes, id); ok { child.parent, child.index = node.id, index }
 		}
 	}
-	return "Trame"
+	for lost.count > 0 {
+		id, _ := collections.pop(&lost)
+		n := collections.get(&b.nodes, id) or { continue }
+		if n.parent != 0 || id == b.root { continue }
+		for child in a11y_node_children(&n.data, 0) {
+			if c, ok := collections.get(&b.nodes, child); ok && c.parent == id {
+				c.parent = 0
+				collections.append(&lost, child)
+			}
+		}
+		collections.remove(&b.nodes, id)
+		for i := b.requests.count - 1; i >= 0; i -= 1 {
+			if b.requests.data[i].target == id { collections.ordered_remove(&b.requests, i) }
+		}
+		atspi_free(n)
+	}
+	if b.focus != u.focus && b.conn != nil {
+		if b.focus != 0 { atspi_event(b, b.focus, "StateChanged", "focused", 0, 0, "") }
+		if u.focus != 0 { atspi_event(b, u.focus, "StateChanged", "focused", 1, 0, "") }
+	}
+	b.focus = u.focus
 }
-
-_ :: runtime

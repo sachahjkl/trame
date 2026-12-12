@@ -163,8 +163,21 @@ a11y_frame_copy :: proc(info: A11y_Info) -> A11y_Info {
 	out.role_description = (strings.clone(info.role_description, a) or_else "")
 	if info.text != nil {
 		t := (proc(_alloc: Allocator, _val: A11y_Text) -> ^A11y_Text { _p := (memory.new(A11y_Text, _alloc) or_else nil); if _p != nil do _p^ = _val; return _p })(a, info.text^)
-		t.text = (strings.clone(info.text.text, a) or_else "")
-		if info.text.lines != nil { t.lines = (slice.clone(info.text.lines, a) or_else nil) }
+		if t.password || info.role == .Password_Input {
+			// Mask before retaining any bytes, even while the reveal button is down.
+			t.password, t.lines = true, nil
+			count, cursor, mark := 0, 0, 0
+			for i := 0; i < len(t.text); i = font.grapheme_next(t.text, i) {
+				if i < t.cursor { cursor += len(SECRET_BULLET) }
+				if i < t.mark { mark += len(SECRET_BULLET) }
+				count += 1
+			}
+			t.text = strings.repeat(SECRET_BULLET, count, a) or_else ""
+			t.cursor, t.mark = cursor, mark
+		} else {
+			t.text = strings.clone(info.text.text, a) or_else ""
+			if info.text.lines != nil { t.lines = slice.clone(info.text.lines, a) or_else nil }
+		}
 		out.text = t
 	}
 	if info.parts != nil {
@@ -495,6 +508,7 @@ a11y_walk :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, focus: Key, focu
 		case a11y_text_shown(s, b) != "": role = .Label
 		}
 	}
+	if info != nil && info.text != nil && info.text.password { role = .Password_Input }
 	if is_root { role = .Window }
 	is_node := role != .Unknown || name != "" || (info != nil && info.graft != nil)   // (a graft node: a tree of the app's below)
 	if !is_node {
@@ -512,7 +526,9 @@ a11y_walk :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, focus: Key, focu
 		for c := b.first; c != nil; c = c.next { a11y_walk(s, u, c, focus, focus_node) }
 	}
 	runs := 0
-	if info != nil && info.text != nil { runs = a11y_text_runs(s, u, b, info.text) }
+	if info != nil && info.text != nil && (role != .Password_Input || info.text.password) {
+		runs = a11y_text_runs(s, u, b, info.text)
+	}
 	part_focus: u64
 	if info != nil {
 		for p in info.parts {
@@ -566,7 +582,10 @@ a11y_walk :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, focus: Key, focu
 		if info.numeric != nil && .Set_Value not_in actions && .Disabled not_in b.flags && !info.read_only {
 			if role == .Slider || role == .Spin_Button { actions += {.Increment, .Decrement, .Set_Value} }
 		}
-		if info.text != nil && !info.read_only && .Disabled not_in b.flags { actions += {.Set_Value, .Replace_Selected_Text, .Set_Text_Selection} }
+		if info.text != nil && .Disabled not_in b.flags {
+			if !info.read_only { actions += {.Set_Value, .Replace_Selected_Text} }
+			if role != .Password_Input { actions += {.Set_Text_Selection} }
+		}
 	}
 	platform.a11y_node(u, u64(b.key), role, flags, actions)
 	r := b.rect
@@ -579,7 +598,7 @@ a11y_walk :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, focus: Key, focu
 	}
 
 	// name: given, else the box's text (a leaf: the text of its boxes)
-	if name == "" && role != .Window && role != .Generic_Container && role != .Combo_Box && !(info != nil && (info.text != nil || info.labelled_by != 0)) {
+	if name == "" && role != .Password_Input && role != .Window && role != .Generic_Container && role != .Combo_Box && !(info != nil && (info.text != nil || info.labelled_by != 0)) {
 		if t := a11y_text_shown(s, b); t != "" {
 			name = t
 		} else if leaf {
@@ -596,8 +615,8 @@ a11y_walk :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, focus: Key, focu
 	if info != nil {
 		platform.a11y_str(u, .Description, info.description)
 		if info.text != nil {
-			platform.a11y_str(u, .Value, info.text.password ? "" : info.text.text)
-		} else if role != .Label {
+			if role != .Password_Input { platform.a11y_str(u, .Value, info.text.text) }
+		} else if role != .Label && role != .Password_Input {
 			platform.a11y_str(u, .Value, info.value)
 		}
 		platform.a11y_str(u, .Placeholder, info.placeholder)
@@ -639,6 +658,16 @@ a11y_walk :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, focus: Key, focu
 // The id of text run `i` of box `b`.
 a11y_run_id :: proc(b: ^Box, i: int) -> u64 { return u64(key_from_u64(b.key, A11Y_RUN_ID_SALT + u64(i))) }
 
+// AccessKit stores lengths in bytes. Partition an oversized cluster only at scalar boundaries.
+@(private)
+a11y_character_end :: proc(line: string, start: int) -> int {
+	end := font.grapheme_next(line, start)
+	if end - start <= 255 { return max(start + 1, end) }
+	end = start + 255
+	for line[end] & 0xc0 == 0x80 { end -= 1 }
+	return end
+}
+
 // Text runs (one per visual line) under an editable text's node: their ids go to s.a11y.kids.
 @(private)
 a11y_text_runs :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, t: ^A11y_Text) -> int {
@@ -657,10 +686,8 @@ a11y_text_runs :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, t: ^A11y_Te
 		prev_word := false
 		n := 0
 		for i := 0; i < len(line); {
-			j := font.grapheme_next(line, i)
-			if j <= i { j = i + 1 }
-			// (a character longer than 255 bytes: a length per byte run would break the run; cut it)
-			collections.append(&lens, u8(min(j - i, 255)))
+			j := a11y_character_end(line, i)
+			collections.append(&lens, u8(j - i))
 			x := t.font != 0 && s.fonts != nil ? font.x_from_index(s.fonts, t.font, t.size, line, j) : f32(j) * t.size * 0.5
 			collections.append(&pos, x_prev)
 			collections.append(&wid, x - x_prev)
@@ -678,9 +705,7 @@ a11y_text_runs :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, t: ^A11y_Te
 		platform.a11y_node(u, id, .Text_Run)
 		platform.a11y_bounds(u, f64(x0), f64(y), f64(x0 + max(x_prev, 1)), f64(y + t.line_height))
 		platform.a11y_children(u, nil)
-		value := line
-		if t.password { value = (strings.repeat("\u2022", n, context.temp_allocator) or_else "") }
-		platform.a11y_str(u, .Value, value, keep_empty = true)
+		platform.a11y_str(u, .Value, line, keep_empty = true)
 		platform.a11y_bytes(u, .Character_Lengths, collections.to_slice(&lens))
 		if !t.password {
 			platform.a11y_floats(u, .Character_Positions, collections.to_slice(&pos))
@@ -692,22 +717,44 @@ a11y_text_runs :: proc(s: ^State, u: ^platform.A11y_Update, b: ^Box, t: ^A11y_Te
 	return len(lines)
 }
 
-// The byte index of character `index` of text run `run` (a11y_run_id) of box `b`, whose visual lines are `lines`
-// (nil: one line): where a screen reader asks the caret to go (Set_Text_Selection).
-a11y_run_byte :: proc(text: string, lines: [][2]int, b: ^Box, run: u64, index: int) -> int {
-	one := [1][2]int{{0, len(text)}}
-	ls := lines if len(lines) > 0 else one[:]
-	for l, li in ls {
-		if a11y_run_id(b, li) != run { continue }
-		i := clamp(l[0], 0, len(text))
-		hi := clamp(l[1], i, len(text))
-		for n := 0; n < index && i < hi; n += 1 {
-			j := font.grapheme_next(text, i)
-			i = j > i ? j : i + 1
+// Resolve both ends in the published layout. Rewrapping can move the same run index to different text.
+@(private)
+a11y_selection_bytes :: proc(b: ^Box, text: string, sel: [4]u64) -> (mark, cursor: int, ok: bool) {
+	s := gs()
+	u := &s.a11y.full
+	i := a11y_find(s, b.key)
+	if i < 0 || .Set_Text_Selection not_in u.nodes.data[i].actions || .Disabled in b.flags { return }
+	if platform.a11y_node_string(u, i, .Value) != text { return }
+	mark, cursor = -1, -1
+	offset := 0
+	k := 0
+	for id in platform.a11y_node_children(u, i) {
+		// Runs precede their parent in visual order.
+		for k < i && u.nodes.data[k].id != id { k += 1 }
+		if k == i || platform.A11y_Role(u.nodes.data[k].role) != .Text_Run { return }
+		line := platform.a11y_node_string(u, k, .Value)
+		for p in platform.a11y_node_props(u, k) {
+			if p.kind != .Character_Lengths { continue }
+			lengths := collections.to_slice(&u.bytes)[p.a:][:p.len]
+			for end in 0 ..< 2 {
+				if sel[end * 2] != id { continue }
+				index := sel[end * 2 + 1]
+				if index > u64(len(lengths)) { return }
+				at := offset
+				for n in lengths[:index] { at += int(n) }
+				// A continuation of an oversized cluster is not an editor position.
+				if index > 0 && lengths[index-1] >= 252 {
+					previous := at - int(lengths[index-1])
+					if font.grapheme_next(text, previous) > at { return }
+				}
+				if at > len(text) || (at < len(text) && text[at] & 0xc0 == 0x80) { return }
+				if end == 0 { mark = at } else { cursor = at }
+			}
 		}
-		return min(i, hi)
+		offset += len(line)
+		if mark >= 0 && cursor >= 0 { return mark, cursor, true }
 	}
-	return 0
+	return
 }
 
 // The caret and selection of an editable text, as positions in its runs.
@@ -722,8 +769,7 @@ a11y_text_selection :: proc(u: ^platform.A11y_Update, b: ^Box, t: ^A11y_Text) {
 		lo := clamp(lines[li][0], 0, len(t.text))
 		n := 0
 		for i := lo; i < idx; {
-			j := font.grapheme_next(t.text, i)
-			if j <= i { j = i + 1 }
+			j := a11y_character_end(t.text, i)
 			n += 1
 			i = j
 		}
