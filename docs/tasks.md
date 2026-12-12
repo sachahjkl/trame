@@ -40,6 +40,26 @@ A thread of the program's own (a reader that lives as long as a child, [terminal
 | `task_link_post(link, done, data, lost = nil)` | any thread: `done(data, 0)` at `s`'s next build; `lost(data)` instead when `s` is destroyed, before or after the post |
 | `task_link_release(link)` | any thread: one per `task_link` |
 
+## Replace a read without waiting
+
+Keep one zero-initialised `ui.Task_Slot` per purpose. Call `ui.task_latest` on the interface thread when the input changes.
+
+```formula
+ui.task_latest(&app.main.state, &app.project_read, work, done, job, load_project_job_free, urgent = true)
+```
+
+Only the latest answer reaches `done`. Call `ui.task_cancel(&app.project_read)` before freeing the owner.
+Do not copy a live slot. Cancellation can skip pending work. It does not interrupt a running call or undo a write.
+Use `urgent` for visible results. It moves the job ahead of queued work.
+
+Inside a view, call `ui.view_task_latest(v, "preview", work, done, job, lost)` on a request change.
+Use a fixed purpose per independent stream of answers. Closing the view cancels every purpose.
+Detaching the view keeps delivery on its original owner. Reopening the same instance starts with fresh slots.
+
+The job owns its input and result. Supply both callbacks. Exactly one runs: `done(data, 0)` on the interface thread
+or `lost(data)` on the thread that discards the job. The latter must work before `work` starts and after it finishes.
+Free only the job's resources there. Never read a closed view or application from `lost`.
+
 ## The system's programs and dialogs
 
 | Procedure | |
