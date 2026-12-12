@@ -40,6 +40,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/launch-focus.md](features/launch-focus.md): transfer focus from a Wayland gesture to a launched application.
+
 - [features/markdown-viewport.md](features/markdown-viewport.md): block heights, list alignment and anchoring inside an existing scroll box.
 
 - [features/layout-inspector.md](features/layout-inspector.md): the measured and final sizes of a widget and the parents that constrain it

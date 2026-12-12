@@ -277,6 +277,9 @@ When `update.Updater` has put a new program in place of the installed copy (`doc
 makes the install say it: the install manifest names the new version, and so does the system's record (Settings > Apps on
 Windows). For a program that is not the installed copy (a build, an unzipped folder), it does nothing and returns ok.
 
+To start another application from a gesture, pass the [activation token](platform.md#launch-another-application)
+to `launch(exe, args, activation_token = token)` on a worker. Only the child receives the token.
+
 `launch(exe, args)` starts a copy of the program (the installed one after an install, the new one after an update or on
 Restart), in its folder. Call it once the window is closed and the single instance released, as the process ends. On Windows
 it allows the new process the foreground (`AllowSetForegroundWindow`): the click on Restart was this process's input, but its

@@ -202,6 +202,14 @@ lets a client drive the seat's pointer, only the RemoteDesktop portal (libei), w
 **Drag and drop** (`dragdrop.fm`), **tray** (`tray.fm`), **accessibility** (`a11y.fm`): optional; a backend that
 has none keeps the shared stubs (neither Windows nor Linux), which answer "not supported".
 
+## Launch another application
+
+Call `platform.request_activation_token(window, done, user)` on the window thread when a key or button starts a launch.
+If it returns false, launch without a token. If true, wait for `done(user: rawptr, token: string)` on that thread.
+Copy the borrowed token before queueing work. Pass it to the child as `XDG_ACTIVATION_TOKEN` in the child's environment.
+If the surface closes first, the callback receives an empty string. Keep its user data alive until then.
+On systems without Wayland activation, the function returns false.
+
 ## Taskbar button
 
 A window says three things on its button in the task bar or the dock (`taskbar.fm`; the reasons:
