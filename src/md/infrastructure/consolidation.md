@@ -427,6 +427,9 @@ The player stops at the marker. It must not confirm an empty value. One burst pr
 An omitted character must not survive in a parallel key description. Screenshots, labels, filenames and
 task payloads can reveal data separately. Keep pictures separate and make a fixture from synthetic data.
 
+Keep capture folders stable across compiler builds. A nested anonymous callback belongs to the enclosing
+test. Its compiler-generated suffix changes when unrelated source lines move.
+
 **Proposed trace for `testkit/session`:** give each event a sequence, logical timestamp, owner and stable ID.
 Record resize, focus, action dispatch, presentation changes and task completions. Retain the last bounded
 event window. A replay uses an injected clock and fixture replies. Real time and network access cannot set order.

@@ -30,6 +30,8 @@ To replay one row, set its ID and initial counter (seed from 0 to 9999, default 
 TRAME_MATRIX_CASE=stats-long TRAME_MATRIX_SEED=97 ./build/run_tests geometry_matrix
 ```
 
+Capture paths use the enclosing test name, even when an anonymous callback calls `session.attach`.
+
 If a toolbar check fails, open `build/session/toolbar_matrix/case.txt`.
 It gives the replay command, diagnostic ID, focus path, inputs and label.
 Compare `failure_tree.txt` (box coordinates) with `failure.png` (the failed frame).
