@@ -1,5 +1,19 @@
 # Views: one content, four presentations
 
+## Keep readable content beside panels
+
+Some programs need the content and the active panels at the same time. A rail alone hides a reading.
+Let the program specify a minimum for the content and one for each open side. Without this request,
+keep the existing automatic fold thresholds and manual overrides.
+
+Reserve the rails and their handles first. If the remaining width cannot hold the content, both open
+sides and their handles, nest the open sides with the content in a column. Left comes first, right last.
+Keep the top and bottom zones outside that column. Their spans still decide which corners the rails own.
+Only a horizontal split needs a width handle. A temporary column has equal heights.
+
+The fit belongs to this build. A resize is neither a fold nor a move. Do not write a temporary extent,
+change the active tab or reparent a built box. Keys still come from the space so focus and selection survive.
+
 ## Keyboard return
 
 F6 remembers the page control by key. A return must resolve that key inside the visible page

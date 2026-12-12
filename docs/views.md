@@ -533,7 +533,14 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
     `SIDE_PULL_EM` (1 em) and the zone opens and follows the pointer; let go, its width is remembered. A drag
     inward, or a shorter one, does nothing. A drag of an expanded zone's handle down to its rail folds it, and its
     extent stays as it was before the drag. The handle is `ui.side_handle` ([panes.md](panes.md#a-side-panel-that-folds)).
-  - **A narrow space folds a side zone.** When the space less the zone's extent leaves the content less than
+  - **Keep panels visible in a narrow space.** Set `content_min_em` and `side_min_em` on a dock with content.
+    For example, use `ui.views_dock(vs, "session", {content = true, content_min_em = 22, side_min_em = 18})`.
+    Each open side gets at least 18 em beside the 22 em centre. When the widths and handles do not fit,
+    the left panel, content and right panel share the height equally. Absent sides take no space.
+    Folded rails stay vertical. Top and bottom panels keep their spans around the rails.
+    Widening the space restores the split. This option also works with `views_frame`.
+    Set both widths above zero to replace automatic folding. A main view or maximised stack keeps its own layout.
+  - **By default, a narrow space folds a side zone.** When the space less the zone's extent leaves the content less than
     `DOCK_MIN_EM`, the zone folds to its rail; when it leaves `DOCK_MIN_EM` plus `SIDE_FOLD_GAP_EM` (1 em), it opens
     again. A Minimise, a Restore or a pull holds only until the space's width next crosses that threshold, either way:
     then the zone takes the automatic state again. The space's memory keeps both (`left.min=1 left.narrow=1`), so a
