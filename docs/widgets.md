@@ -4,6 +4,22 @@ The widgets a program asks for most, in `src/ui/widgets.fm` and `src/ui/widgets_
 sets, and small marks (a spinner, a dot, a label that shows what it cuts), and the stepper of a long work. Every widget takes a stable `id` (key.fm)
 and keeps its value in the caller's variables.
 
+## Custom drawing with late data
+
+Use `ui.custom_late(id, draw_fn, user, flags = {})` when data can arrive while other boxes draw.
+It returns a `^ui.Box` and takes the same `ui.Custom_Draw` as `ui.custom`.
+Read only ready data in `draw_fn`. If nothing is ready, return without waiting.
+Keep `user` alive through drawing. Use `ui.frame_new` for frame data.
+
+The callback runs on the UI thread after ordinary drawing, before automatic damage and GPU submission.
+The box keeps its paint order, clip, transform, opacity and layer. Later siblings and menus still cover it.
+Host closes the base and native overlay frames separately. A retained picture runs its callbacks at
+`draw.picture_end`. Replay uses the recorded result.
+
+For direct drawing, `draw.late(dc, paint, user)` reserves the same position for
+`paint(dc: ^draw.Context, user: rawptr)`. In either callback, draw only balanced primitives.
+Leave stack changes, damage span boundaries and recording control to the caller.
+
 ## Buttons
 
 When Space activates a focused button, it consumes one leading space from the typed text.

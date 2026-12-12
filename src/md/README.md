@@ -40,6 +40,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/late-draw.md](features/late-draw.md): reading ready data at recording close while keeping the box's paint order.
+
 - [infrastructure/geometry-matrix.md](infrastructure/geometry-matrix.md): pair coverage, toolbar actions and failure replay.
 
 - [features/catalogue.md](features/catalogue.md): source identity and ownership in the example catalogue.
