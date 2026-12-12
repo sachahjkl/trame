@@ -704,6 +704,8 @@ heads of the selected siblings, including local commits. They answer different q
 ```
 
 1. Capture the toolkit and **all** application heads before cloning the first consumer.
+   The release hook passes the exact commit that passed CI and Pages. Read its committed Formula pin.
+   Checking only after each test allows a different toolkit to pass between the two consumers.
 2. Clone committed trees into disposable directories. Verify each clone against its captured head.
 3. Replace the toolkit checkout and override the Nix input. Build the application tool against this candidate.
 4. Run each application's own tests in its own development shell. Tower's capture test fails in Trame's shell.

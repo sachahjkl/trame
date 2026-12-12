@@ -592,8 +592,9 @@ For one application, run `./build/trame downstream classeur` or `./build/trame d
 The command tests the committed HEAD of each sibling checkout, including local commits.
 It clones the application and Trame into a temporary directory, builds the application tool and runs its test command.
 On Linux, the application shell uses the candidate as its Nix input. The first run can download dependencies.
-Each result identifies both commits. If a test fails, the command stops and returns a failure.
-If any selected application changes commit during the run, the command rejects the results.
+Each result identifies both commits, the Formula pin, the target and the check.
+If a test fails or a selected commit changes during the run, the command rejects the results.
+The release command tests the exact Trame commit that passed CI and Pages.
 GitHub CI checks pinned commits of Classeur and Tower. The release command checks both local applications.
 
 A tool's other commands call them (`live` builds with `program_build(build_options())`), and `release.commands` takes
