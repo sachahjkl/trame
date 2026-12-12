@@ -5,6 +5,26 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.400.0] - 2026-12-12 20:55
+
+### Added
+- **Draw with late data.** `ui.custom_late` reads ready data just before recording ends.
+The box keeps its position under later widgets, menus and windows.
+- **Keep dock panels visible in narrow windows.** Set `content_min_em` and `side_min_em` on a dock with content. Open side panels stack vertically when space runs out. The original split returns when the window widens.
+- **Read new log records at the top.** Choose the display order and follow edge independently.
+Draw custom cells for visible rows and open context menus by record ID.
+- **Build callback contracts.** Host and standalone test sessions now run builders in an active, nonblocking scope.
+Formula rejects blocking calls such as `os.stat` in this scope. For manual builds that use `ui.morph_label`,
+pass the builder to `ui.build_frame` so Formula can verify its active state.
+
+### Changed
+- **Formula checks ownership of local rendering surfaces.** Pass a surface by address. After `render.surface_init` succeeds, release it with `render.surface_destroy` before leaving the scope or reusing the surface.
+- **Formula checks QR payload ownership and catalogue text lifetimes.** Borrow a decoded result by address or transfer it by return. Register `qr.decoded_destroy` before checking the error. Clone temporary keys and contexts before storing them in `i18n.Entry`.
+
+### Fixed
+- **Setup opens under the nonblocking build contract.** If the worker cannot start, Setup reports the error
+instead of running the task on the interface thread.
+
 ## [0.399.0] - 2026-12-12 20:01
 
 ### Added
@@ -5997,6 +6017,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.400.0]: https://github.com/sachahjkl/trame/releases/tag/v0.400.0
 [0.399.0]: https://github.com/sachahjkl/trame/releases/tag/v0.399.0
 [0.398.0]: https://github.com/sachahjkl/trame/releases/tag/v0.398.0
 [0.397.0]: https://github.com/sachahjkl/trame/releases/tag/v0.397.0
