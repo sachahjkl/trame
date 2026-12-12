@@ -2,7 +2,7 @@
 
 `#import "trame:lucide"`. The [Lucide](https://lucide.dev) icons as a font (ISC
 licence, `src/lucide/LICENSE.txt`): `DATA` is the face, and each constant is the character of one icon in it, named as
-Lucide names it.
+Lucide names it. Use `lucide.LICENCE` to display the ISC text from the same toolkit revision.
 
 ```formula
 icons, _ := font.load_embedded(&fonts, lucide.DATA)

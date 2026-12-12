@@ -5,6 +5,9 @@ copies drifted (one did not check macOS, one did not check its console launcher 
 one built its debug build otherwise, each ran the checks in another order). `toolbox.build_commands(o)` gives the three
 commands from the program's `Project` and a `Build_Options`; the program keeps only what is its own.
 
+An application that displays a dependency's licence must use the same source as the dependency.
+Lucide embeds its licence beside the font. A relative path from Atelier to a submodule can select a different revision or no file.
+
 ## The steps
 
 `build [release]`, `test [names]` and `check` all start with what a compiler command of the program needs: `build_native`
