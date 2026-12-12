@@ -534,8 +534,16 @@ on to the next lines, the row as tall as they are, the box or the switch on the 
 it sits where the caller puts it, as a value does. `checkbox` is a row, its mark at its start and room for its words
 after it; a mark at a row's end, under a column of right-aligned values, is a `check_mark` after a `spacer(fill())`.
 
-`dropdown(id, items, &selected)` takes the width `next` gives it; without one, it is as wide as its widest item, its
-padding and its arrow (`dropdown_width(items)`), so a header's tools or any row as wide as its children shows it whole.
+`dropdown(id, items, &selected, options)` takes the width from `next`. Otherwise it uses `dropdown_width(items, options)`.
+Both calls accept the same optional `Dropdown_Options`. Measure in the same style and density as the button.
+
+- Set `eyebrow` to show a smaller label above the choice. The wider line determines the text width.
+- Set `icons` to a slice of glyphs in item order. The button and list use `icon_font` (default: the application's icon font).
+  The list keeps a separate column for the check.
+- Set `compact = true` to show only the selected icon in a 2.5 em button. A missing icon shows the arrow.
+  The tooltip and accessible node retain the eyebrow (or the visible part of the id) and the value.
+  The list still shows all labels.
+
 Its words have their text's inset only and its arrow a small cell at its right edge; in a dense scope both are tighter and
 its list is dense. The list is never narrower than its widest row nor than its field's hint (`search_band_width(em)`),
 its check at the left of each row, and it stays in the room its button is shown in (a floating view's body) when it fits

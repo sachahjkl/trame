@@ -5,6 +5,11 @@ button and the list show their words whole and spend no width on nothing.
 
 ## Decisions
 
+- **One button, one focus target.** The eyebrow names the choice above its value. Both lines share the wider
+  line's space. Reserve a separate cell for the item icon so changing the selection never moves the arrow.
+  In a narrow row, compact mode shows only the icon. Keep the name and value in the tooltip and accessible node.
+  The menu retains its labels and a separate check column: a check must never replace the selected item's icon.
+
 - **A light inset, nothing more.** The button's words have their text's inset only, a little off its edge; the arrow
   sits in a cell of `DROPDOWN_ARROW_EM` (1.25) at the right edge, a small gap around it. A lead of 0.8 em before the
   words and an arrow's cell of 1.8 em were stuffing: a third of a narrow dropdown's room. In a dense scope the cell is
