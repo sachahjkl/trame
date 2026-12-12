@@ -118,14 +118,13 @@ a command. An inactive external window fails the focus check even when its last 
 
 ### 4. Options by role
 
-**Existing** registration in [Docking](../../../examples/docking/main.fm) uses `home`, `home_place`, `extent_em`,
-`min_width_em`, `panel_header`, `rail_em` and `tabs_always`. The same minimum currently has different meanings
-for a side panel and a dialog. Split those meanings before changing callers.
+[Docking](../../../examples/docking/main.fm) registers separate panel, dialog and floating options.
+The old minimum described both a collapse threshold and a resizing limit. Give each constraint its own name.
 
 ```text
-Existing: home=.Panel, home_place={edge=.Left}, extent_em=16, min_width_em=10,
+Migration input: home=.Panel, home_place={edge=.Left}, extent_em=16, min_width_em=10,
           rail_em=3, panel_header=.Menu, width_em=30, resizable=true
-Proposed:
+Registration:
   home = .Panel
   panel = {place={edge=.Left}, extent_em=16, fold_below_em=10, rail_em=3,
            header=.Menu, tabs_always=false}
@@ -233,7 +232,7 @@ the current window. Trame still owns the state pointer and its lifetime.
 
 ### 6. Panel discovery and recovery
 
-**Existing:** `View_Options.panel_header` offers `.Menu`, `.Hover` and `.Always`. `views_commands` lists moves
+**Existing:** `View_Options.panel.header` offers `.Menu`, `.Hover` and `.Always`. `views_commands` lists moves
 for open views. It cannot discover a closed panel. Keep a catalogue of the application's panel commands even
 when no record exists. Bind both View → Panels and the palette to this catalogue. Build per-instance moves
 from live records. A context menu on an invisible header is never the only entry point.
@@ -475,7 +474,7 @@ must identify the first divergent event instead of clicking a nearby control.
 ### 14. One diagnostic model for the overlay and tests
 
 **Existing:** duplicate IDs report two caller locations. The layout path identifies ellipsis.
-**Proposed finding:** `(rule, severity, build, key_path, source, related_source, observed, expected, evidence)`.
+[Finding](../../ui/findings.fm): `(rule, severity, build, key_path, source, related_source, observed, expected, evidence)`.
 Use stable rule IDs. A translated explanation is not a test identifier.
 
 | Rule | Evidence to collect | Case that must stay quiet |
@@ -495,7 +494,8 @@ Allow a local exception with a reason. Do not suppress every clipped label becau
 
 ### 15. A matrix of geometry and behavior
 
-**Proposed fixture contract:** `build(case, model)`, `drive(session, case)`, `assert(session, case)`.
+The [geometry matrix](../../../tests/geometry_matrix/matrix_test.fm) checks pair coverage across eight axes.
+Its 27 generated cases cannot replace the three named regressions. Keep their identifiers stable for replay.
 Use the same model for normal tests, the catalogue and screenshots. Generate pairwise cases for routine checks.
 Keep known worst combinations as explicit cases, even if a pairwise generator drops them.
 
@@ -514,7 +514,9 @@ for rendering requirements such as clipping a rounded corner or drawing a focus 
 
 ### 16. One catalogue entry feeds Showcase, Designer and documentation
 
-**Proposed example record:**
+The [catalogue](../../../examples/catalogue/catalogue.fm) owns one active example at a time.
+The [integration test](../../../tests/examples/catalogue_test.fm) checks its exported source and advertised action.
+Use this record when adding a split button:
 
 ```text
 id: controls.split_button
@@ -645,7 +647,7 @@ searches as independent callers before moving counters out of either application
 
 ### 20. Accessible text and asynchronous changes
 
-**Proposed bridge contract:** expose stable node IDs, name, role, bounds, states, actions, text ranges,
+**Bridge contract:** expose stable node IDs, name, role, bounds, states, actions, text ranges,
 caret and selection. Produce immutable snapshots. A bridge request cannot traverse a live box tree on another
 thread. Return only the changed subtree and text ranges. Remove the node before freeing the owner's text.
 
@@ -660,6 +662,11 @@ selection é🙂               bytes [1,7), scalars [1,3), UTF-16 [1,4)
 Translate offsets at the platform boundary. Do not split a code point or return password contents. Add a combining
 mark and verify caret navigation by grapheme. Test a reversed selection, a removed node and a range request that
 arrives after an edit. The Linux AT-SPI bridge must support text retrieval and selection changes, not just names.
+
+The [AT-SPI integration test](../../../tests/linux_desktop/atspi/main_linux.fm) uses a private bus and Xvfb.
+Four concurrent cache reads must agree after each selection change. A removed path must reject a role query.
+Keep GPU initialization out of this test. Under load it took 4.445 seconds, longer than the two-second
+notification deadline. Publishing once and waiting for events also exposes a missing wakeup.
 
 **Manual acceptance:** with Orca and NVDA, open a document, read a selected range, invoke a panel action,
 start an export and hear its completion once. Verify focus after closing the panel. Repeat with high contrast,

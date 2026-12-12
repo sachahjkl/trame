@@ -2,8 +2,8 @@
 
 ## Now
 
-- **Suite updates and downstream checks.** Compare the applications' actual inputs, then test a candidate before tagging it.
-  Use Formula vendor for declared inputs. [Suite dependencies](src/md/infrastructure/consolidation.md#suite-dependencies).
+- **Screen reader acceptance.** Check selection, panel navigation and operation announcements with Orca and NVDA.
+  [Accessible text](src/md/infrastructure/consolidation.md#20-accessible-text-and-asynchronous-changes).
 
 - **Wren drops its last copies.** Each program is a thin layer over the toolkit: what it does again
   that the toolkit has goes. Tower's copies are gone; Wren's remaining copies are its WHATWG `Headers` parsing,
@@ -16,15 +16,9 @@
 
 ## Next
 
-- **Stable widget identity and safe API contracts.** Check identity, lifetimes and scope errors before a user loses state.
-  [Commands and state](src/md/infrastructure/consolidation.md#commands-and-state).
-- **Inspect layout and reproduce failures.** Explain constraints and replay input against the same examples across languages and scales.
-  [Development tools](src/md/infrastructure/consolidation.md#development-tools).
-- **Panel layouts and keyboard access.** Test keyboard navigation across panels, splitters and overflow menus.
-  [Interaction](src/md/infrastructure/consolidation.md#interaction).
-- **Shared operations and diagnostics.** Adopt shared reads in previews and searches. Keep operations visible after a view closes.
-  Show progress and errors consistently. Detect blocked frames.
-  [Runtime](src/md/infrastructure/consolidation.md#runtime).
+- **Frame contracts for manual builds.** Move callers to active callbacks before requiring an active frame on every box.
+  This lets Formula catch calls outside the build without rejecting valid layouts.
+  [Frame contracts](src/md/infrastructure/consolidation.md#5-formula-contracts-at-the-call-site).
 
 - **Realign `froment.software`, `sacha.house`, downstream repos, and GitHub repository rename.** Rename the legacy
   repository to `sachahjkl/trame` (with a classic English tombstone notice at the old name), update
