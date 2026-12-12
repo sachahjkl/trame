@@ -27,6 +27,8 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
   CI pins published Classeur and Tower commits. Separate jobs keep both results visible when one program fails.
   Snapshot all selected application HEADs before the first clone. Compare each clone with its snapshot and
   recheck all sources after the last test. Otherwise a change to the first application can escape detection.
+  Build Designer with the Windows release flags before tagging. A debug build missed a compiler failure
+  when the optimizer grew its operand tables while lowering a comparison in `field_init_value_span`.
   Windows demo archives do not depend on Designer. Upload the archives as soon as they are complete.
   A compiler failure on Designer must fail the release job without withholding completed downloads.
   A repair run for those archives uses the original tag and skips unrelated packages. Keep existing binaries intact.
