@@ -682,9 +682,10 @@ and present an application-specific patch. Publish the toolkit tag first. Tower 
 releases and nixconfig updates follow their own successful checks. Do not treat a checkout edit as deployment.
 
 **Exit from submodules:** prove one consumer from a clean clone and a Nix source archive. Build native libraries,
-shaders, tools, tests and a package. A Nix store path is read-only. The pilot had to copy sources because toolkit
-compilation wrote `<toolkit>/build/trame.o`. Put build outputs in the consumer's writable build directory before
-removing that copy. Verify transitive manifests too: resolving Formula's Modus pin does not parse a nested `let`.
+shaders, tools, tests and a package. The first pilot failed at `<toolkit>/build/trame.o`. A clean Classeur
+clone now builds and tests with `TRAME` pointing at a read-only Nix source archive. Compile the application
+tool with both collections from that archive. Verify package builds and transitive manifests before removing
+the checkout. Resolving Formula's Modus pin alone does not parse its nested `let`.
 
 ### 22. Check each edge before publishing
 

@@ -419,7 +419,7 @@ returned, then `check` read freed lists and crashed).
   `compiler_builtins-*` members that define a builtin libghostty-vt's `compiler_rt` defines too. LLVM writes these
   builtins as weak externals in COFF, which radlink (Error 024) and link.exe (LNK1227) refuse twice, `/FORCE:MULTIPLE`
   or not. The libraries (`vt_dedup_libs(p, target)`): the program's `link.rust_libs` with `native_carried`, else the
-  toolkit's `build/native/trame_native.lib` when it links a Rust part. The original is never written. The copy is the
+  program's `build/native/trame_native.lib` when it links a Rust part. The original is never written. The copy is the
   program's `build/vt_dedup/<name>.lib` (`vt_dedup_copy(lib)`), beside `<name>.stamp`: the SHA-256 of
   `VT_DEDUP_VERSION`, the Rust library and libghostty-vt. With the same stamp nothing is written; else the copy is
   written to a sibling temp file and renamed. `program_prepare` runs it after the program's `prepare` (which builds a
@@ -452,6 +452,10 @@ returned, then `check` read freed lists and crashed).
   there is no part), the Lucide subset with `Lucide_Subset` (`lucide_subset`, [lucide.md](lucide.md)), and last, on
   Windows, the thumbnail provider (`build_thumbnailer(p, release)`). `build_native(p, release = true)`: what it builds
   is optimised too (`program_build` passes it for a release). To avoid rebuilding Rust in downstream CI and dev builds,
+  Run the program tool from the project directory. Its helper, native libraries and Windows runtime go in
+  the program's `build/`. Without explicit collections, `Formula_Build_Options.root` selects the source collections.
+  Windows builds pass the absolute path of the compressed Direct3D runtime in `TRAME_AGILITY_FILE`.
+
   `trame build_native -output-root:dir` reads the toolkit sources and version from the toolkit checkout.
   It writes libraries and stamps to `dir/build/native` and the Zig workspace to `dir/build/vt`.
 
