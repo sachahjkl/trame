@@ -576,6 +576,19 @@ tool pointed at another checkout (`$TRAME`), passes.
 - `flake_toolkit_says(pin, head) -> string`: `""` when they agree, else why and what to do.
 - `flake_toolkit_check(p, root = ".") -> bool`: the step.
 
+Run `./build/trame migrate pins <app> <vX.Y.Z> [--check|--apply]` from Trame.
+For example, `./build/trame migrate pins ../classeur v0.401.0` prints the full patch against the application's HEAD.
+The command resolves a local release tag and runs `nix flake lock` twice in a temporary clone.
+Nix needs its cache or network access. The resulting Formula revision must match the release lock.
+
+- Use `--check` to fail when the patch is outstanding.
+- For `--apply`, start with a clean application. If you initialized `ext/trame`, fetch the release there first.
+  Git stages the gitlink, `flake.nix` and `flake.lock` together. The command then detaches the initialized submodule at the release.
+  If checkout fails before the submodule moves, the command reverses its own patch.
+  If another writer changes the files or index, inspect `git status` before you continue.
+- Repeat the command to verify the exact staged patch. The command makes no commit and publishes nothing.
+  It rejects Formula vendor projects.
+
 Run `./build/trame suite` from Trame to compare the twelve sibling checkouts with the nearest local Trame release.
 Pass folders to inspect a subset: `./build/trame suite ../tower ../classeur`.
 The columns show the Trame lock, the actual `ext/trame` checkout and the Formula lock. Comparisons use full revisions.
