@@ -489,7 +489,7 @@ Formula 0.16.1 exposes declaration spans through `base:compiler.Workspace`. It d
 bound to each expression. This tool uses `formula:checker` for that binding and `std:lang/parser` for
 statement and expression spans. Use the same Formula distribution for the build and the migration.
 If the compiler is outside the standard installation layout, set `FORMULA_ROOT` to the folder containing
-`library/`. A source that fails type checking cannot produce a patch. An inactive platform branch,
+`library/` and `src/` from the same Formula revision. A source that fails type checking cannot produce a patch. An inactive platform branch,
 a generated expression and a call without a unique binding require manual review.
 
 Run `./build/run_tests migration` for the isolated migration fixtures. The `commands` package checks that a second
