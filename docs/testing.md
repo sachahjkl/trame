@@ -104,7 +104,9 @@ The development shell sets `TRAME_TEST_ATSPI` to the at-spi2-core prefix.
 The test starts Xvfb, a private D-Bus session and the AT-SPI launcher with accessibility enabled.
 The accessibility bus starts its own registry. One process builds a Trame line editor in an Xvfb window.
 It processes window events without drawing frames, so graphics initialization cannot delay accessibility actions.
-Another uses libatspi to find it from the registry desktop, read text and select a combining sequence and an emoji.
+The client uses `xdotool` to give the window keyboard focus, take it away and restore it.
+It checks the order of activation, focus and shutdown events, cache updates, `GetItems` and `GetState`.
+It uses libatspi to find the editor from the registry desktop, read text and select a combining sequence and an emoji.
 The client reads the selection back after the editor publishes it. Selecting text adds a password field.
 Clearing the selection removes it. A separate connection checks the cache signals and sends four concurrent
 `Cache.GetItems` calls at each step. The removed path must reject a role query.

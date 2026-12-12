@@ -13,6 +13,12 @@ Bound the mailbox in deltas. If a reader stalls, reject overflow before copying 
 Once the worker drains the queue, wake the window for a full snapshot. A delta after a gap has no valid base.
 Detach signals the worker and transfers final cleanup to it. The window never waits for a reader to drain the socket.
 
+The window owns keyboard activation. A control can retain logical focus while another window is active.
+Queue native activation changes even when the widget diff is empty. Expose focused only on an active window's
+control, never on the root used as the UI's no-focus sentinel. Refresh cache rows before announcing new focus.
+Orca needs an embedded application and an active frame to accept a focused entry. Announce activation first.
+On loss or close, withdraw focus before deactivation. Close the connection only after the window's destroy signal.
+
 Keep one encoded cache row per public object. Start at the application and follow public children only.
 Assemble GetItems on the connection owner. D-Bus also copies the body while framing it and can wait for socket space.
 Finish each reply before publishing subsequent removals on that connection. A later request then sees the new rows.

@@ -428,6 +428,9 @@ reads `org.freedesktop.appearance color-scheme` and `watch_color_scheme(cb)` fir
 - **Accessibility** (`a11y_linux.fm`): when `org.a11y.Status.IsEnabled` is true, each window starts an accessibility worker.
   The worker connects to the bus from `org.a11y.Bus.GetAddress` and registers an application root via `Socket.Embed`.
   It owns that connection, applies copies of published changes and wakes the window for actions.
+  Native keyboard activation changes enter the same queue even when no widget changes.
+  After registration, the bridge sends `Window.Activate` before announcing a focused control.
+  On focus loss, it clears the control's focus before `Window.Deactivate`. On close it sends `Window.Destroy`.
   The queue holds up to eight updates. If the queue fills, the bridge refuses the next update before copying it.
   The window pauses publication until the worker drains the queue and requests a complete snapshot.
   If the thread cannot start, the bridge releases both event descriptors and reports `.Failed`.

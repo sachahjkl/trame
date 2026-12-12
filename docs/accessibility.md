@@ -141,6 +141,11 @@ A position between surrogate halves is invalid. Check the flag before slicing.
 On Linux, `Cache.GetItems` returns the application, window and controls from the last published snapshot.
 Each row contains references, index, child count, interfaces, name, role, description and states.
 The registry owns the application index, so the bridge reports -1. Text runs and editor values stay out of the cache.
+
+The window reports `ACTIVE` when it has keyboard focus. Only a control in the active window reports `FOCUSED`.
+When the window regains keyboard focus, the bridge announces the window before the current control.
+Changing controls within the same window does not repeat the window announcement.
+
 To read the text, use the field's `org.a11y.atspi.Text` interface:
 
 - Read `CharacterCount`, `CaretOffset` and `GetText(start, end)`. Use `-1` for the end of the text.
