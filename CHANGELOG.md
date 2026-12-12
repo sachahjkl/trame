@@ -5,6 +5,23 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.396.0] - 2026-12-12 15:45
+
+### Added
+- **Track operations across views.** Use `tasks.Operations` to share progress and recent results.
+Retries reject stale replies. Cancellation stays pending until the worker reports an outcome.
+- **Transfer focus to a launched application on Wayland.** Use `platform.request_activation_token` from the launching window's key or button handler.
+Pass the result to `setup.launch` as `activation_token` on a worker.
+- **Retry a failed file search without losing the query.** Clear an empty search to return to the folder.
+If every item is hidden, show hidden files directly from the empty list.
+Use `ui.request_body` for delayed loading, previous results, empty results and failures.
+- **Share an in-flight read across views.** Use `ui.task_shared` or `ui.view_task_shared` for one read with several listeners.
+Workers can check `ui.read_cancelled` when the last listener leaves. Use `tasks.promote` to prioritise visible work.
+
+### Fixed
+- **Release task replies discarded by a full queue.** With `Drop_Oldest`, the task's disposal callback now receives
+the discarded result. A retry can start a fresh read.
+
 ## [0.395.0] - 2026-12-12 15:11
 
 ### Added
@@ -5878,6 +5895,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.396.0]: https://github.com/sachahjkl/trame/releases/tag/v0.396.0
 [0.395.0]: https://github.com/sachahjkl/trame/releases/tag/v0.395.0
 [0.394.0]: https://github.com/sachahjkl/trame/releases/tag/v0.394.0
 [0.393.0]: https://github.com/sachahjkl/trame/releases/tag/v0.393.0
