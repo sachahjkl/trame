@@ -222,11 +222,15 @@ Formula checks direct locals. The host still manages its surface fields across c
 
 **Build callbacks.**
 Formula scopes effects to a procedure. Returning from `begin_build` cannot supply active state to its caller.
-Host and Session therefore use one callback boundary inside the actual build. Keep event polling, parameter
-selection and rendering outside that boundary. The callback borrows the state until it returns.
-Start with a widget whose callers run inside this boundary. Marking every box now rejects valid manual
-builds: Formula cannot infer the interval between two separate calls. An effect flag also cannot identify
-the current window. Trame still owns the state pointer and its lifetime.
+Host, Session and examples with their own event loop use `ui.build_frame` for the same callback boundary.
+Keep event polling, parameter selection and rendering outside that boundary.
+The callback borrows the state until it returns.
+Keep the separate calls for tests that inspect an open build or exercise the low-level API.
+Apply `requires_active` only to widgets whose callers run inside this boundary.
+`end_build` builds dialogs, toasts and menus after the active callback returns.
+Marking `build_box` now propagates the requirement through `end_build` to callers of `ui.build_frame` and `host.host_build`.
+Give overlay builders their own active scope before extending the contract. Keep layout outside it.
+An effect flag cannot identify the current window. Trame still owns the state pointer and its lifetime.
 
 ## Interaction
 

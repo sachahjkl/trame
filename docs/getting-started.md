@@ -176,7 +176,8 @@ if ui.input_frame("###search") {
 
 ### Build callbacks and active state
 
-Host and standalone test sessions call `ui.build_frame(state, params, data, build)`.
+If you run your own event loop, call `ui.build_frame(state, params, data, build)` after polling events.
+See [Cursors](../examples/cursors/main.fm) for a complete loop. Host and standalone test sessions use the same call.
 It calls `begin_build`, passes `data` to `build` once if present, then calls `end_build`.
 Only the callback runs in Formula's active, nonblocking scope.
 
