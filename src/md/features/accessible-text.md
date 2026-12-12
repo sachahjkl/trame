@@ -38,6 +38,10 @@ would hide a failed Embed. A selection succeeds only when the editor publishes i
 Build the real widgets on window events without presenting pixels. The first GPU frame can stall after publishing
 the selection. In that case the window cannot process the next action before the cache test's deadline.
 
+Orca tests a different boundary: which words reach its speech layer after a key press. Use a separate public
+text fixture because the debug log includes full text. Require fresh speech for each step on a private desktop.
+This cannot establish how the speech sounds or how well a person can use the editor.
+
 The owner of an operation shares one announcement state across its views. Progress advances by tenths.
 A terminal result closes the operation even between progress steps. Report failures through the window so a missing
 notification service cannot lose them. Start a fresh state for a retry.

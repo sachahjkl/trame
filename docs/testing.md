@@ -113,6 +113,18 @@ Clearing the selection removes it. A separate connection checks the cache signal
 The same process closes and reopens the window. The client waits for the registry to replace the application,
 then reads the new cache. The client has a 20-second limit.
 
+### Orca speech on Linux
+
+Put Orca 50.2 and util-linux `script` on PATH in `nix develop`. Run `./build/trame desktop_tests orca` separately.
+Orca refuses to start if another instance runs under the same user. The test never replaces that instance.
+
+The test uses the private AT-SPI desktop, isolated settings and a separate editor with public text.
+It reads English `SPEECH OUTPUT` lines from Orca's debug log. A private terminal flushes each line.
+Tab gives the editor focus. Shift+Home selects the line. Expect `Café 東京` and `selected`.
+After Delete, Ctrl+Z restores the selection. Expect `undo` and `Selection restored.`.
+Each log check has a six-second limit. The test disables physical audio output.
+It does not check pronunciation or replace a test with a screen reader user.
+
 ## A test never reaches the person (Linux)
 
 Every test process isolates its own environment before its main, whatever started it (`base.isolated_env`): `DISPLAY`

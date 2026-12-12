@@ -12,8 +12,8 @@ toolbox :: #import "../../src/toolbox"
 #import "base:target"
 #import "std:threads"
 
-// desktop_tests [x11|randr|wayland|atspi]: the Linux backends on a private virtual desktop (tests/linux_desktop).
-// Only the explicit atspi mode starts a private session bus and accessibility registry.
+// desktop_tests [x11|randr|wayland|atspi|orca]: the Linux backends on a private virtual desktop (tests/linux_desktop).
+// Only the explicit atspi and orca modes start a private session bus and accessibility registry.
 // under Xvfb with a window manager (x11), under Xorg's dummy driver with two monitors of 60 and 144 Hz (randr), then under a
 // headless Wayland compositor (wayland). Never on a person's desktop: DISPLAY and WAYLAND_DISPLAY are the command's own, and so are
 // XDG_RUNTIME_DIR, the session bus (none) and xdg-open (tests/linux_desktop/xdg_open). Needs Xvfb, openbox, xdotool, xclip, xprop,
@@ -137,7 +137,24 @@ EndSection
 SWAY_CONF :: "focus_on_window_activation focus\ndefault_border none\n"
 
 @(private = "file")
-atspi_desktop :: proc(d: ^Desk, run_dir, exe: string) -> string {
+orca_wait :: proc(log: string, offset: ^int, expected: string, also: string = "") -> bool {
+	started := time.monotonic_now()
+	for time.monotonic_since(started) < 6 * time.Second {
+		if data, err := os.read_entire_file(log, context.allocator); err == .None {
+			defer memory.free(data, context.allocator)
+			if len(data) >= offset^ && strings.contains(string(data[offset^:]), expected) &&
+			   (also == "" || strings.contains(string(data[offset^:]), also)) {
+				offset^ = len(data)
+				return true
+			}
+		}
+		threads.sleep(25 * time.Millisecond)
+	}
+	return false
+}
+
+@(private = "file")
+atspi_desktop :: proc(d: ^Desk, run_dir, exe: string, reader: bool) -> string {
 	core := os.get_env("TRAME_TEST_ATSPI", context.temp_allocator)
 	if core == "" { return "set TRAME_TEST_ATSPI to the at-spi2-core prefix" }
 	env_unset(d, "DISPLAY")
@@ -151,6 +168,8 @@ atspi_desktop :: proc(d: ^Desk, run_dir, exe: string) -> string {
 	env_set(d, "XDG_DATA_HOME", d.out)
 	env_set(d, "XDG_CONFIG_HOME", d.out)
 	env_set(d, "XDG_CACHE_HOME", d.out)
+	env_set(d, "XDG_STATE_HOME", d.out)
+	env_set(d, "XDG_CONFIG_DIRS", d.out)
 	// The launcher can start the system dbus-daemon, which needs its own libdbus.
 	env_unset(d, "LD_LIBRARY_PATH")
 	env_set(d, "GSETTINGS_BACKEND", "memory")
@@ -178,6 +197,48 @@ atspi_desktop :: proc(d: ^Desk, run_dir, exe: string) -> string {
 	if !start(d, "launcher", join({core, "libexec", "at-spi-bus-launcher"}), "--launch-immediately", "--a11y=1") ||
 	   !until(d, 5, "gdbus", "wait", "--session", "--timeout", "1", "org.a11y.Bus") ||
 	   !run_env(d, 5 * time.Second, "address", "gdbus", "call", "--session", "--dest", "org.a11y.Bus", "--object-path", "/org/a11y/bus", "--method", "org.a11y.Bus.GetAddress") { return "AT-SPI launcher failed" }
+	if reader {
+		env_set(d, "LC_ALL", "C.UTF-8")
+		env_set(d, "LANGUAGE", "en")
+		env_set(d, "XDG_SESSION_TYPE", "x11")
+		env_set(d, "GDK_BACKEND", "x11")
+		env_set(d, "SPEECHD_ADDRESS", "unix_socket:/dev/null")
+		env_set(d, "PULSE_SERVER", "unix:/dev/null")
+		env_set(d, "PIPEWIRE_REMOTE", "/dev/null")
+		env_set(d, "ALSA_CONFIG_PATH", "/dev/null")
+		env_set(d, "GST_AUDIO_SINK", "fakesink")
+		log := join({d.out, "speech"})
+		// A private terminal makes Python flush each debug line before the next key.
+		env_set(d, "SHELL", "/bin/sh")
+		env_unset(d, "BASH_ENV")
+		env_unset(d, "ENV")
+		if !start(d, "speech", "script", "-qefc", "exec orca --debug-file /dev/tty", "/dev/null") { return "Orca failed to start" }
+		offset := 0
+		if !orca_wait(log, &offset, "SPEECH OUTPUT: 'Screen reader on.'") { return "Orca did not start speaking" }
+		env_set(d, "LD_LIBRARY_PATH", os.get_env("LD_LIBRARY_PATH", context.temp_allocator))
+		if !start(d, "window", exe) { return "Orca probe failed to start" }
+		if !run_env(d, 5 * time.Second, "focus", "xdotool", "search", "--sync", "--onlyvisible", "--name", "^Trame Reader$", "windowfocus", "--sync") { return "cannot focus the Orca probe" }
+		if !orca_wait(log, &offset, "FINISHED PRIORITY-2 OBJECT EVENT WINDOW:ACTIVATE") { return "Orca did not discover Trame" }
+		// Key echo alone is not evidence that the editor received a command.
+		// Keep the modifier pressed until Orca associates the event with the shortcut.
+		Step :: struct { key, modifier, expected, also: string }
+		for step in ([]Step{
+			{"Tab", "", "FINISHED PRIORITY-3 OBJECT EVENT OBJECT:STATE-CHANGED:FOCUSED", "SPEECH OUTPUT: 'entry.'"},
+			{"Home", "Shift_L", "SPEECH OUTPUT: 'Café 東京'", "SPEECH OUTPUT: 'selected'"},
+			{"Delete", "", "TextEventReason.DELETE", ""},
+			{"z", "Control_L", "SPEECH OUTPUT: 'undo'", "SPEECH OUTPUT: 'Selection restored.'"},
+		}) {
+			if step.modifier != "" && !run_env(d, 3 * time.Second, "key", "xdotool", "keydown", step.modifier) { return "modifier press failed" }
+			if !run_env(d, 3 * time.Second, "key", "xdotool", "key", step.key) { return fmt.temp("xdotool failed: {}", step.key) }
+			label := step.modifier == "" ? step.key : fmt.temp("{}+{}", step.modifier, step.key)
+			if !orca_wait(log, &offset, step.expected, step.also) {
+				return fmt.temp("Orca after {}: expected {} {}", label, step.expected, step.also)
+			}
+			if step.modifier != "" && !run_env(d, 3 * time.Second, "key", "xdotool", "keyup", step.modifier) { return "modifier release failed" }
+			_ = os.write_standard_output(fmt.temp("Orca after {}: {} {}\n", label, step.expected, step.also))
+		}
+		return ""
+	}
 	env_set(d, "LD_LIBRARY_PATH", os.get_env("LD_LIBRARY_PATH", context.temp_allocator))
 	if !start(d, "window", exe, "window") { return "AT-SPI window failed" }
 	ok := run_env(d, 20 * time.Second, "client", exe, "client")
@@ -190,7 +251,7 @@ atspi_desktop :: proc(d: ^Desk, run_dir, exe: string) -> string {
 
 run_desktop_tests :: proc(args: []string) -> string {
 	only := len(toolbox.plain_args(args)) > 0 ? toolbox.plain_args(args)[0] : ""
-	if only != "" && only != "x11" && only != "randr" && only != "wayland" && only != "atspi" { return "x11, randr, wayland or atspi" }
+	if only != "" && only != "x11" && only != "randr" && only != "wayland" && only != "atspi" && only != "orca" { return "x11, randr, wayland, atspi or orca" }
 	toolbox.guard_groups()
 	d := Desk{root = toolkit_root()}
 	d.out = fmt.temp("{}/trame_desktop_{}", os.get_env("TMPDIR", context.temp_allocator) != "" ? os.get_env("TMPDIR", context.temp_allocator) : "/tmp", os.pid())
@@ -215,11 +276,11 @@ run_desktop_tests :: proc(args: []string) -> string {
 
 	tests := join({d.root, "tests", "linux_desktop"})
 	cols := toolbox.toolkit_collections(d.root)
-	if only == "atspi" {
+	if only == "atspi" || only == "orca" {
 		if why := build_native_default(d.root); why != "" { return why }
-		exe := join({bin, "atspi"})
-		if !toolbox.formula_build_exe({pkg = join({tests, "atspi"}), out = exe, root = d.root, collections = cols, link_native = true, link_fontconfig = true}) { return "building AT-SPI test failed" }
-		return atspi_desktop(&d, run_dir, exe)
+		exe := join({bin, "probe"})
+		if !toolbox.formula_build_exe({pkg = join({tests, only}), out = exe, root = d.root, collections = cols, link_native = true, link_fontconfig = true}) { return "building AT-SPI test failed" }
+		return atspi_desktop(&d, run_dir, exe, only == "orca")
 	}
 	if !toolbox.formula_build_exe({pkg = join({tests, "virtual_pointer"}), out = join({bin, "virtual_pointer"}), root = d.root, collections = cols}) { return "building virtual_pointer failed" }
 	if !toolbox.formula_build_exe({pkg = join({tests, "drag_peer"}), out = join({bin, "drag_peer"}), root = d.root, collections = cols}) { return "building drag_peer failed" }
