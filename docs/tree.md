@@ -91,6 +91,15 @@ icon, label, and a `+N` count badge for multi-item drags) while hovered drop-tar
 fill and border. Escape cancels the drag; a drag that rests on a closed branch for `TREE_HOVER_OPEN_MS` opens it. A
 drop from another program: `ui.tree_drop_target(&tree, pos)` gives the branch under a position.
 
+Hold the pointer inside the top or bottom edge to scroll. Moving closer to the edge increases the speed.
+Moving to the centre stops scrolling. Leaving the tree, dropping, pressing Escape or losing capture ends temporary expansion.
+Only a normal release inside the tree sets `dropped`. Read `drop_row` against the current rows before rebuilding them.
+To keep a temporarily opened branch, call `ui.tree_set_open(&tree, id, true)`.
+If closing branches hides the active row, the outermost closing ancestor becomes active. Other visible selections stay selected.
+
+For external drags, call `ui.tree_drop_hover(&tree, pos, true)` each build, including timer wakes.
+Call `ui.tree_drop_leave(&tree)` on leave, cancellation or drop. The file tree does this automatically.
+
 ## Keys
 
 Up, Down, Page Up, Page Down, Home, End and type-ahead are the list's (`ui.vlist`). Right opens a branch, then goes

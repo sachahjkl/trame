@@ -15,6 +15,14 @@ Set `app`, `state` and `run` on the set. Both callbacks receive the application 
 Return a `ui.Command_State` from `state`. Set `hidden` to omit a command, or `disabled` to keep it visible.
 A nonempty `reason` disables the command and explains why. Set `checked` for selected commands.
 Screen readers announce the command name and its reason separately. Menus and toolbar overflow show the reason on hover.
+Call `ui.command_sheet(&set, &sheet)` to show the same reason beside each shortcut.
+Keep the set at a stable address while the sheet is open. Each build reads its current table and version.
+After a successful `command_set_table` between builds, the sheet no longer needs the previous table.
+Keep the current table and its strings alive until replacement or set destruction.
+
+The sheet borrows the `hidden` mask and the `extra` lines, including their strings, until it closes or you supply replacements.
+The mask follows table positions. If you reorder commands, update the mask in the same step, before the next build.
+If you replace either slice or change it without changing the table version, call `command_sheet` again with both slices.
 For live checks in the palette, set `toggle = true` on the command.
 
 If dispatch queues work, recheck availability when the queue runs. Tower does this for `session.stats`:

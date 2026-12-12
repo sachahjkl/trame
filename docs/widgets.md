@@ -646,7 +646,21 @@ number changes; it is selected after the step, the caret at its end. A short hex
 step; the digits keep their case. A text that is no colour does not step. `color_step_text(text, caret, delta)` is the
 step alone: the new text and the span of the number.
 
+## Focus after deletion
+
+After building the remaining list or its empty action, call
+`ui.list_focus_after_delete(&list, deleted_index, remaining_count, empty_action_key)`.
+Use the old index and the new count of selectable records. The next record gets focus.
+If the deleted record was last, the previous record gets focus. If none remain, pass a focusable button's key.
+
 ## Text fields
+
+To check clipboard text, set `paste_policy.reason` in `Line_Edit_Options` or `Text_Edit_Options`.
+The callback receives `paste_policy.user` and the incoming text. The multiline editor first normalizes line endings and tabs.
+Return an empty string to accept. Otherwise return a localized reason valid for this build.
+The field announces it in the window and returns it in `Edit_Result.paste_reason`.
+Rejection preserves the selection and both history stacks. Typing remains independent.
+For a custom field, pass the policy and result to `ui.line_edit_paste_answer(&field, key, policy, &result)`.
 
 A single-line field is a `Line_Edit` (the program keeps it), edited by `line_edit(id, &edit, Line_Edit_Options{...})`; a
 multi-line one is a `Text_Edit`, edited by `text_edit(id, &edit, Text_Edit_Options{...})`. Their procedures carry the

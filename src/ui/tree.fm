@@ -130,6 +130,9 @@ Tree :: struct {
 	drag_released: bool,              // the drag ended this build: its release clicks nothing
 	hover_id:      u64,               // the branch a drag rests on, since `hover_ms`
 	hover_ms:      f64,
+	drag_generation, hover_generation: u64,
+	temporary: collections.Map(u64, struct{}),
+	drop_pos: Vec2,
 	// Floating drag preview pill metadata (owned; populated when a drag starts, shown while dragging):
 	drag_label:    string,
 	drag_icon:     string,
@@ -159,6 +162,7 @@ tree_order_destroy :: proc(t: ^Tree_Order) {
 tree_destroy :: proc(t: ^Tree) {
 	vlist_destroy(&t.vl)
 	collections.destroy(&t.open)
+	collections.destroy(&t.temporary)
 	if !t.prepared { tree_order_destroy(&t.order) }
 	memory.free(t.drag_label, context.allocator)
 	memory.free(t.drag_icon, context.allocator)
@@ -176,6 +180,8 @@ tree_is_open :: proc(t: ^Tree, id: u64) -> bool { return collections.has(&t.open
 
 // Opens or closes the branch `id` (the program makes its rows again: open_version moved).
 tree_set_open :: proc(t: ^Tree, id: u64, open: bool) {
+	// An explicit open takes ownership even when the drag already opened it.
+	collections.remove(&t.temporary, id)
 	if open == (collections.has(&t.open, id)) { return }
 	if !open && t.sel >= 0 && t.sel < t.parents.count {
 		// After the collapse the child's slot can belong to another branch.
@@ -214,7 +220,7 @@ tree_drop_target :: proc(t: ^Tree, pos: Vec2) -> (row: int, over: bool) {
 	b := box_from_key(t.key)
 	if b == nil || len(t.rows) == 0 { return -1, false }
 	r := b.rect
-	if pos.x < r.min.x || pos.x >= r.max.x || pos.y < r.min.y || pos.y >= r.max.y { return -1, false }
+	if !draw.rect_contains(visible_rect(b), pos) { return -1, false }
 	// Check the sticky ancestor stack before the scrolled rows hidden beneath it.
 	local_y := pos.y - (r.min.y + border_inset(b))
 	if t.sticky_count > 0 && local_y >= 0 && local_y < t.sticky_height {
@@ -482,13 +488,22 @@ tree_open :: proc(id: string, t: ^Tree, rows: []Tree_Row, version: u64, order: ^
 	// a drag of rows: where it would go, a branch it rests on opened, cancel on Escape, or drop on release
 	if .Left not_in s.buttons_down { t.drag_spent = false }
 	if t.dragging {
-		if .Left not_in s.buttons_down {
-			t.dragging, t.drag_released = false, true
-			t.dropped = t.drop_over
+		cancel := key_press(.Escape)
+		released := false
+		for e in collections.to_slice(&s.mouse_events) {
+			if e.kind != .Mouse_Release || e.button != .Left { continue }
+			cancel = cancel || e.lost
+			released = !e.lost
+			if released { t.drop_row, t.drop_over = tree_drop_target(t, e.pos) }
+			break
+		}
+		if cancel || .Left not_in s.buttons_down || released {
+			t.dragging, t.drag_spent, t.drag_released = false, .Left in s.buttons_down, true
 			t.drag_count = 0
-		} else if key_press(.Escape) {
-			t.dragging, t.drag_spent, t.drag_released = false, true, true
-			t.dropped, t.drop_over, t.drop_row, t.hover_id, t.drag_count = false, false, -1, 0, 0
+			t.dropped = !cancel && released && t.drop_over
+			if t.dropped { tree_drag_reset(t) } else { tree_drop_leave(t) }
+		} else if !s.mouse_valid {
+			tree_drop_leave(t)
 		} else {
 			tree_drop_hover(t, s.mouse)
 		}
@@ -703,27 +718,74 @@ tree_drag_preview :: proc(t: ^Tree) {
 // outlined, and a closed branch it rests on for TREE_HOVER_OPEN_MS opens. The tree's own drags call it; a program calls
 // it for a drag from elsewhere (Drop_Enter, Drop_Over), with `outside`, and tree_drop_leave when it goes.
 tree_drop_hover :: proc(t: ^Tree, pos: Vec2, outside: bool = false) {
+	if outside != t.drop_outside || t.drag_generation == 0 { tree_drag_reset(t) }
+	t.drop_pos = pos
 	t.drop_row, t.drop_over = tree_drop_target(t, pos)
-	t.drop_outside = outside && t.drop_over
-	tree_hover_open(t, gs())
+	if !t.drop_over { tree_drop_leave(t); return }
+	t.drop_outside = outside
+	s := gs()
+	b := box_from_key(t.key)
+	r := visible_rect(b)
+	speed := drag_autoscroll_speed(pos.y, r.min.y, r.max.y, drag_band(b), drag_frame_settings(s))
+	if speed != 0 {
+		at := clamp(b.view_off.y + speed * s.dt, 0, view_limit(b))
+		if at != b.view_off.y {
+			view_jump(b, at)
+			t.hover_generation = 0
+			keep_animating()
+			return
+		}
+	}
+	tree_hover_open(t, s)
 }
 
 // A drag from elsewhere left the tree (Drop_Leave), or was dropped.
 tree_drop_leave :: proc(t: ^Tree) {
+	tree_drag_reset(t)
 	t.drop_outside, t.drop_over, t.drop_row, t.hover_id = false, false, -1, 0
+}
+
+@(private = "file")
+tree_drag_reset :: proc(t: ^Tree) {
+	t.drag_generation += 1
+	t.hover_generation = 0
+	if t.temporary.count == 0 { return }
+	// The old index can point to an unrelated sibling after the rows collapse.
+	if t.sel >= 0 && t.sel < t.parents.count {
+		target := t.sel
+		for p := t.parents.data[t.sel]; p >= 0; p = t.parents.data[p] {
+			if collections.has(&t.temporary, t.tree_ids.data[p]) { target = int(p) }
+		}
+		if target != t.sel {
+			id := t.tree_ids.data[target]
+			item_selection_rekey(&t.selection, t.tree_ids.data[t.sel], id)
+			if !t.multi { t.selection.version += 1 }
+			t.sel, t.cursor_id, t.has_cursor = target, id, true
+			t.reveal = LIST_REVEAL_FRAMES
+		}
+	}
+	for entry in t.temporary.entries {
+		if entry.state == .Occupied { collections.remove(&t.open, entry.key) }
+	}
+	collections.clear(&t.temporary)
+	t.open_version += 1
+	if current != nil { keep_animating() }
 }
 
 // A drag that rests on a closed branch for TREE_HOVER_OPEN_MS opens it.
 @(private = "file")
 tree_hover_open :: proc(t: ^Tree, s: ^State) {
-	if !t.drop_over || t.drop_row < 0 { t.hover_id = 0; return }
+	if !t.drop_over || t.drop_row < 0 { t.hover_generation = 0; return }
 	r := t.rows[t.drop_row]
-	if collections.has(&t.open, r.id) { t.hover_id = 0; return }
-	if t.hover_id != r.id { t.hover_id, t.hover_ms = r.id, s.time_ms }
+	if collections.has(&t.open, r.id) { t.hover_generation = 0; return }
+	if t.hover_generation != t.drag_generation || t.hover_id != r.id {
+		t.hover_id, t.hover_ms, t.hover_generation = r.id, s.time_ms, t.drag_generation
+	}
 	waited := s.time_ms - t.hover_ms
 	if waited >= TREE_HOVER_OPEN_MS {
 		tree_set_open(t, r.id, true)
-		t.hover_id = 0
+		collections.set(&t.temporary, r.id, {})
+		t.hover_generation = 0
 	} else {
 		wake_within(s, int(TREE_HOVER_OPEN_MS - waited) + 1)
 	}
@@ -900,6 +962,7 @@ tree_row :: proc(t: ^Tree, i: int, o: Tree_Row_Options = Tree_Row_Options{}) -> 
 	if sig.right_clicked { t.menu, t.menu_at, t.menu_keyboard = i, mouse_pos(), false }
 	if sig.dragging && !t.dragging && !t.drag_spent && .Left in s.buttons_down {
 		if drag_past_threshold(sig) {
+			tree_drag_reset(t)
 			t.dragging = true
 			t.drop_row, t.drop_over = -1, false
 			if selected && t.multi && list_selected_count(&t.list) > 1 {
