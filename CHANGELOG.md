@@ -5,6 +5,29 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.401.0] - 2026-12-12 22:13
+
+### Added
+- **Check Orca speech on Linux.** Run `./build/trame desktop_tests orca` to check Unicode selection and keyboard undo on a private desktop.
+- **Colour timeline bars by lane.** Tables can hide text inside bars and keep the interval names available to screen readers.
+- **Inspect JSON on a worker.** Explore a document by keyboard or path. The inspector preserves duplicate keys and number spelling.
+- **Screen readers can read a window in one request on Linux.** AT-SPI now supplies the accessible objects together
+and reports additions, changes and removals. The cache excludes editor values and internal text runs.
+
+### Changed
+- **Check duplicate export announcements with Orca.** The optional desktop test now checks keyboard activation, one completion announcement and focus on the editor after Shift+Tab.
+- **Designer previews text and control states.** In Content, edit a value and select Apply to save one history entry.
+Press Escape or select another node to discard the edit.
+
+### Fixed
+- **Keep focused content readable.** The focus glow follows the outline of transparent controls. It no longer tints text or changed lines in a comparison.
+- **Keep Linux presentation times on the frame clock.** X11 and Wayland no longer shift completed frames by the offset between two system clocks.
+- **Find the test renderer in a Nix shell.** Headless tests now use the lavapipe manifest from `TRAME_TEST_LAVAPIPE` when the system has no Vulkan drivers.
+- **Orca can announce the focused control on Linux.** Trame now reports which window is active before it announces
+the control. It clears focus when the window loses keyboard input or closes.
+- **Remove a false blocking warning.** Reading the clipboard in an offscreen test no longer counts as a system call.
+- **Detect missing vendor inputs.** The suite check now reports missing dependencies even when each installed copy matches its pin.
+
 ## [0.400.0] - 2026-12-12 20:55
 
 ### Added
@@ -6017,6 +6040,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.401.0]: https://github.com/sachahjkl/trame/releases/tag/v0.401.0
 [0.400.0]: https://github.com/sachahjkl/trame/releases/tag/v0.400.0
 [0.399.0]: https://github.com/sachahjkl/trame/releases/tag/v0.399.0
 [0.398.0]: https://github.com/sachahjkl/trame/releases/tag/v0.398.0
