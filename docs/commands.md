@@ -5,6 +5,30 @@ same table gives the key handling, the shortcut of a menu's line, a tooltip's te
 the keys: they cannot disagree. The person sets keys and aliases of their own from the palette (`ui.Keymap`, below):
 every reader follows them.
 
+## Contextual command bar
+
+Use `ui.command_bar` for actions on the current selection. Give each bar a stable widget ID.
+List each command once, in display order. Lower priorities move into the overflow menu first.
+The toolbar shows the current shortcut in the menu and the disabled reason in the tooltip and accessible description.
+
+```formula
+ui.next({width = ui.fill(), height = ui.px(ui.font_size() * 2.5)})
+event := ui.command_bar(&files.actions, "files_bar", {
+    {id = "files.all", priority = 1},
+    {id = "files.invert", priority = 0},
+    {id = "files.clear", priority = 2},
+}, active = pane_focused)
+if event.id != "" { _ = ui.command_run(&files.actions, event.id) }
+```
+
+`Command_Bar_Item` contains an ID and a priority. The bar skips unknown and hidden commands.
+By default the bar handles shortcuts, including those of folded items. Pass `active = false` to leave shortcuts
+to another pane. Buttons still work. Set `labels.more` to name the overflow button.
+
+`Command_Bar_Event.id` is empty until a click or key activates a command. Dispatch the ID through
+`command_run` to check the current selection again. Keep the ID storage alive until dispatch.
+See the [file selection](../examples/selection/files.fm) and [track favourites](../examples/selection/media.fm) examples.
+
 ## Shared command state
 
 Use `ui.Command_Set(App)` to share state and dispatch across controls. Only the application type is a parameter.
@@ -400,6 +424,34 @@ before the window had the keyboard is not held, and none is once the user left t
 there: a monitor stops its refresh while Ctrl is held alone.
 
 `tests/commands` tests the texts, the keys (any number of them, the table in effect), the keys held, the palette (`palette_test.fm`), the sheet (its list made once, the lines near its view) and the memory of choices (`choices_test.fm`: weights, the recent ones, the bonus, the file read and written). `tests/keymap` tests the person's keys: a key set in French that holds in English (the day-one test of keymap.md), sequences, one key one command, the stored texts, ids, aliases and the recorder in the palette, entries of unknown ids.
+
+## Split buttons
+
+Use `ui.split_button` for one default command and a short menu of alternatives.
+Give the control a stable ID and the arrow a distinct, descriptive name.
+
+```fm
+action := ui.split_button("###open", {id = "file", label = "Open file…"},
+    "Other open actions", {{command = {id = "folder", label = "Open folder…"}}})
+switch action.id {
+case "file":   files_dialog(app, .Open)
+case "folder": files_dialog(app, .Folder)
+}
+```
+
+- Each `ui.Split_Choice` pairs a `ui.Command` with its current `ui.Command_State`.
+  The menu uses the same labels, shortcuts, checks and disabled reasons as `ui.menu_command`.
+  Supply a distinct nonempty ID for each command.
+- `ui.Split_Button_Event.part` is a `ui.Split_Button_Part`: `.None`, `.Primary` or `.Menu`.
+  On activation, `id` identifies the command. The caller runs it. A menu choice keeps the default action.
+- In `ui.Split_Button_Options`, set `primary_disabled` or `busy` to block only the default action.
+  Set `menu_disabled` to close and disable the menu. An empty or entirely hidden list has the same effect.
+  `width` includes the arrow. The default fits the content. Both parts use `intent`.
+- Use Tab to move between the actions. Press Enter to activate the focused button.
+  From either button, press Menu, Shift+F10 or Alt+Down to open the menu.
+  Use the arrow keys to select a command. Press Enter to run it or Escape to cancel.
+
+See [Fidget's file dialogs](../examples/fidget/files.fm) and [ball counts](../examples/fidget/pages_play.fm).
 
 ## Migrate command callers
 

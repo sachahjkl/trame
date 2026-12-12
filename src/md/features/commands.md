@@ -5,6 +5,17 @@ menus' and the tooltips' key texts, the palette's commands source and the sheet.
 table: what a key that types text may do, and where a window command's key works. The API is in
 [docs/commands.md](../../../docs/commands.md).
 
+## Contextual command bar
+
+A file list can lose its selection while the overflow menu is open. A media queue can change its
+current clip between activation and dispatch. The bar returns one command ID, never a row number
+or a copy of the selection. The owner resolves it through `command_run` against current state.
+An empty selection can disable some commands and leave others available.
+
+The toolbar already measures items, folds by priority and restores focus. Use one folding group.
+Read shortcuts and disabled reasons from the same command set for visible and folded items.
+Handle keys even when the menu is closed. Only the active selection owns these shortcuts.
+
 ## Stable command IDs
 
 Classeur receives both a Space press and a space character. If the shortcut opens the inspector, the
@@ -97,6 +108,19 @@ the keyboard lists no typing key.
 - A program that reads keys with its own table reads each chord with `chord_pressed(chord, scope)`: the same rules as
   `command_pressed`, rule 2 and the window commands' scope too. The person's keys and sequences are the toolkit's
   ([keymap.md](keymap.md)): `command_pressed` reads them.
+
+# Split buttons
+
+Opening a file and adding balls in Fidget each have a common action and less frequent variants.
+Choosing a variant must not change the next primary action. Return the command ID and the part that fired.
+The caller owns the operation and its lifetime.
+
+Use two ordinary buttons. A busy or unavailable primary action must leave the alternatives reachable.
+Give the menu its own tab stop, spoken name and expanded state. Keep keyboard focus on the opener
+while the menu handles navigation. If the alternatives disappear, close only this instance's menu.
+Scope it to the row key: two rows can offer the same commands, even after translation.
+If the label wraps, the arrow follows its height. Reposition a held menu when the anchor changes height.
+Following only its top left corner leaves the menu over the arrow.
 
 # Menu commands
 

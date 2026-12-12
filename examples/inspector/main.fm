@@ -1,0 +1,153 @@
+#module inspector_example
+
+#import "std:collections"
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "trame:host"
+#import "trame:http"
+#import "trame:markdown"
+#import "trame:platform"
+#import "trame:ui"
+
+Panel :: struct {
+	view: ui.Inspector,
+	order: ui.Inspector_Order,
+	slot: ui.Task_Slot,
+	idle: ^Reader,
+	choice: ui.Inspector_Choice,
+}
+
+Reader :: struct {
+	panel: ^Panel,
+	model: ui.Inspector_Model,
+	next: ui.Inspector_Order,
+	batch: collections.Array(ui.Tree_Expansion),
+	response: http.Response,
+	headers: [2]http.Header,
+	document: markdown.Doc,
+}
+
+response_fields :: proc(data: rawptr, object: u64) -> []ui.Inspector_Field {
+	r := (^http.Response)(data)
+	fields := collections.array_make(ui.Inspector_Field, 4, context.temp_allocator)
+	if object == 0 {
+		collections.append(&fields, ui.Inspector_Field{1, fmt.temp("Status: {}", r.status), false})
+		collections.append(&fields, ui.Inspector_Field{2, fmt.temp("Headers ({})", len(r.headers)), len(r.headers) > 0})
+		collections.append(&fields, ui.Inspector_Field{3, fmt.temp("Body: {} bytes", len(r.body)), false})
+	} else {
+		for h, i in r.headers {
+			collections.append(&fields, ui.Inspector_Field{u64(i + 4), fmt.temp("{}: {}", h.name, h.value), false})
+		}
+	}
+	return collections.to_slice(&fields)
+}
+
+document_fields :: proc(data: rawptr, object: u64) -> []ui.Inspector_Field {
+	d := (^markdown.Doc)(data)
+	fields := collections.array_make(ui.Inspector_Field, 4, context.temp_allocator)
+	if object == 0 {
+		for block, i in collections.to_slice(&d.blocks) {
+			collections.append(&fields, ui.Inspector_Field{u64(i + 1), fmt.temp("{} at byte {}", block.kind, block.at), block.count > 0})
+		}
+	} else {
+		n := int(object) - 1
+		for line, i in markdown.block_lines(d, n) {
+			id := u64(d.blocks.count + d.blocks.data[n].first + i + 1)
+			collections.append(&fields, ui.Inspector_Field{id, line, false})
+		}
+	}
+	return collections.to_slice(&fields)
+}
+
+start :: proc(network, note: ^Panel) {
+	r := memory.new(Reader, os.heap_allocator()) or_else nil
+	r.headers = {{"Content-Type", "text/markdown"}, {"Cache-Control", "no-cache"}}
+	body := "# Release notes\n\nA new document.\nWith a second line.\n\n- Review\n- Publish"
+	r.response = {status = 200, headers = r.headers[:], body = transmute([]u8)body, url = "https://example.org/notes"}
+	r.model.source = {{0, r.response.url, true}, response_fields, &r.response, "cycle"}
+	init_panel(network, r)
+	d := memory.new(Reader, os.heap_allocator()) or_else nil
+	markdown.read(&d.document, body)
+	d.model.source = {{0, "notes.md", true}, document_fields, &d.document, "cycle"}
+	init_panel(note, d)
+}
+
+init_panel :: proc(p: ^Panel, r: ^Reader) {
+	r.panel = p
+	p.idle = r
+	p.order = ui.inspector_order(&r.model, nil)
+}
+
+release :: proc(data: rawptr) {
+	r := (^Reader)(data)
+	ui.inspector_order_destroy(&r.next)
+	ui.inspector_model_destroy(&r.model)
+	collections.destroy(&r.batch)
+	markdown.doc_destroy(&r.document)
+	memory.free(r, os.heap_allocator())
+}
+
+stop :: proc(p: ^Panel) {
+	ui.task_cancel(&p.slot)
+	ui.inspector_destroy(&p.view)
+	ui.inspector_order_destroy(&p.order)
+	if p.idle != nil { release(p.idle) }
+}
+
+read_order :: proc(data: rawptr) {
+	r := (^Reader)(data)
+	r.next = ui.inspector_order(&r.model, collections.to_slice(&r.batch))
+	collections.clear(&r.batch)
+}
+
+publish :: proc(data: rawptr, word: u64) {
+	r := (^Reader)(data)
+	p := r.panel
+	p.idle = r
+	if p.view.changes.count == 0 {
+		ui.inspector_order_destroy(&p.order)
+		p.order, r.next = r.next, {}
+	} else {
+		ui.inspector_order_destroy(&r.next)
+	}
+}
+
+panel :: proc(id: string, p: ^Panel) {
+	ui.next({width = ui.fill(), height = ui.fill()})
+	if choice := ui.inspector(id, &p.view, &p.order); choice.chosen { p.choice = choice }
+	if p.idle != nil && p.view.changes.count > 0 {
+		r := p.idle
+		p.idle = nil
+		r.batch, p.view.changes = p.view.changes, r.batch
+		ui.task_latest(ui.current_state(), &p.slot, read_order, publish, r, release)
+	}
+}
+
+App :: struct {
+	shared: host.Shared,
+	window: host.Host,
+	network, note: Panel,
+}
+
+build :: proc(h: ^host.Host, size: host.Vec2) {
+	app := (^App)(h.user)
+	panel("###response", &app.network)
+	panel("###document", &app.note)
+}
+
+main :: proc() {
+	app, _ := memory.new(App, context.allocator)
+	defer memory.free(app, context.allocator)
+	start(&app.network, &app.note)
+	defer stop(&app.network)
+	defer stop(&app.note)
+	if !host.host_open(&app.window, &app.shared, {title = "Inspector", size = {520, 460}}, build, app) { os.exit(1) }
+	defer host.host_close(&app.window)
+	app.window.background = ui.theme_lookup(&app.shared.theme, {}, "background")
+	platform.show_window(app.window.win)
+	for !platform.is_closed(app.window.win) {
+		host.hosts_wait({&app.window})
+		host.host_frame(&app.window)
+	}
+}
