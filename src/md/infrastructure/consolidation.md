@@ -405,11 +405,9 @@ A wider text request alone does not fix it. Offer wrapping, a larger minimum or 
 Repeat at double DPI. The logical deficit must stay 64. `constrainedBy` identifies an immediate constraint,
 not necessarily the initial cause. Follow the path until the first decision the caller can change.
 
-**Proposed inspector:** pick a box, freeze that build's snapshot, then navigate parents and children by key.
-Link to the application source. Show margins, gaps, final colours, hover, focus, pointer capture, animation
-progress, accessibility peer and exclusive build/draw costs. Mark unavailable data as unknown. Do not mix
-a box from build 42 with timings from build 43. If the box disappears, retain the frozen snapshot and offer
-a fresh lookup. Never keep a pointer into an expired frame arena.
+**Frozen inspector:** use [Toolkit.freezeLayout](../../../docs/devtools.md#frozen-layout) on a live key
+or a finding from that build. Navigate the stored nodes with `Toolkit.frozenLayout` after removal.
+Use `Toolkit.explainLayout` for a fresh lookup. Missing measurements stay null.
 
 ### 13. Record a failure and turn it into a regression
 

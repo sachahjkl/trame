@@ -93,6 +93,7 @@ Server :: struct {
 	later:    collections.Array(platform.Event),   // events for the next frame (a click's release)
 	waits:    collections.Array(Wait),      // Toolkit.waitFor, waitIdle
 	rec:      Recorder,           // Toolkit.startRecording
+	layout:   Frozen_Layout,
 	screencast: Cast,               // Page.startScreencast
 	casts:    u64,                // how many there have been: each one's number
 	dom:      Dom,                // the box tree as Chrome's DevTools sees it
@@ -222,6 +223,7 @@ stop :: proc(srv: ^Server, s: ^ui.State = nil) {
 		cast_stop(srv)
 		collections.destroy(&srv.later)
 		rec_destroy(&srv.rec)
+		layout_clear(&srv.layout)
 		dom_destroy(srv)
 		demos_destroy(srv)
 		memory.free(srv.title, context.allocator)
@@ -580,11 +582,30 @@ cmd_toolkit :: proc(c: ^Cmd) -> Answer {
 		strings.builder_write_string(sb, `{"root":`)
 		write_node(sb, srv, s, s.root, bool_of((json.object_get(&p, "all") or_else nil)), true)
 		strings.builder_write_string(sb, "}")
-	case "Toolkit.explainLayout", "Toolkit.selectFinding":
+	case "Toolkit.frozenLayout":
+		key, valid := strconv.parse_u64(str(json.object_get(&p, "key") or_else nil), 16)
+		build := num(json.object_get(&p, "build") or_else nil, -1)
+		if !valid || !layout_read(sb, &srv.layout, build, ui.Key(key)) {
+			error_reply(to, CDP_ERROR_INVALID_PARAMS, "key or build absent from frozen layout")
+			return .Sent
+		}
+	case "Toolkit.explainLayout", "Toolkit.selectFinding", "Toolkit.freezeLayout":
 		key, valid := strconv.parse_u64(str(json.object_get(&p, "key") or_else nil), 16)
 		if !valid || s == nil { error_reply(to, CDP_ERROR_INVALID_PARAMS, "expected a widget key"); return .Sent }
 		box := collections.get(&s.boxes, ui.Key(key)) or_else nil
 		if box == nil || !ui.box_current(s, box) { error_reply(to, CDP_ERROR_INVALID_PARAMS, "widget is not in this frame"); return .Sent }
+		if c.method == "Toolkit.freezeLayout" {
+			raw_build, has_build := json.object_get(&p, "build")
+			raw_rule, has_rule := json.object_get(&p, "rule")
+			rule := str(raw_rule)
+			build := has_build ? num(raw_build, -1) : f64(s.build_index)
+			if (has_rule && (!has_build || rule == "")) || !layout_freeze(srv, s, box, build, rule) {
+				error_reply(to, CDP_ERROR_INVALID_PARAMS, "stale layout, missing finding or layout limit exceeded")
+				return .Sent
+			}
+			strings.builder_write_string(sb, srv.layout.data)
+			return .Reply
+		}
 		items := ui.findings(s, box.key)
 		if c.method == "Toolkit.selectFinding" {
 			build := num(json.object_get(&p, "build") or_else nil, -1)
@@ -941,7 +962,18 @@ select_finding :: proc(s: ^ui.State, items: []ui.Finding, build: f64, rule: stri
 
 @(private)
 explain_layout :: proc(sb: ^strings.Builder, srv: ^Server, s: ^ui.State, box: ^ui.Box, items: []ui.Finding) {
-	d := f32(dpi(srv))
+	layout_findings(sb, s, items)
+	strings.builder_write_string(sb, `],"path":[`)
+	for b := box; b != nil; b = b.parent {
+		if b != box { strings.builder_write_byte(sb, ',') }
+		layout_box(sb, srv, s, b)
+		strings.builder_write_byte(sb, '}')
+	}
+	strings.builder_write_string(sb, "]}")
+}
+
+@(private)
+layout_findings :: proc(sb: ^strings.Builder, s: ^ui.State, items: []ui.Finding) {
 	fmt.write(sb, `{{"build":{},"findings":[`, s.build_index)
 	for item, i in items {
 		if i > 0 { strings.builder_write_byte(sb, ',') }
@@ -953,41 +985,40 @@ explain_layout :: proc(sb: ^strings.Builder, srv: ^Server, s: ^ui.State, box: ^u
 		}
 		strings.builder_write_byte(sb, '}')
 	}
-	strings.builder_write_string(sb, `],"path":[`)
-	for b := box; b != nil; b = b.parent {
-		if b != box { strings.builder_write_byte(sb, ',') }
-		fmt.write(sb, `{{"key":"{:x}","name":{},{},"flow":"{}","focused":{},"hot":{},"ellipsized":{}`,
-			u64(b.key), json.quote(b.name, context.temp_allocator) or_else `""`, rect_json(b, d),
-			b.layout_axis == .X ? "row" : "column", b.key == ui.focus_key_of(s), b.key == ui.hot_key_of(s), b.ellipsis_build == s.build_index && b.ellipsis.max.x > b.ellipsis.min.x)
-		if b.key_origin != nil {
-			fmt.write(sb, `,"file":{},"line":{}`, json.quote(b.key_origin.file, context.temp_allocator) or_else `""`, b.key_origin.line)
+}
+
+@(private)
+layout_box :: proc(sb: ^strings.Builder, srv: ^Server, s: ^ui.State, b: ^ui.Box) {
+	d := f32(dpi(srv))
+	fmt.write(sb, `{{"key":"{:x}","name":{},{},"flow":"{}","focused":{},"hot":{},"ellipsized":{}`,
+		u64(b.key), json.quote(b.name, context.temp_allocator) or_else `""`, rect_json(b, d),
+		b.layout_axis == .X ? "row" : "column", b.key == ui.focus_key_of(s), b.key == ui.hot_key_of(s), b.ellipsis_build == s.build_index && b.ellipsis.max.x > b.ellipsis.min.x)
+	if b.key_origin != nil {
+		fmt.write(sb, `,"file":{},"line":{}`, json.quote(b.key_origin.file, context.temp_allocator) or_else `""`, b.key_origin.line)
+	}
+	if b.a11y != nil && b.a11y.role != .Unknown { fmt.write(sb, `,"role":"{}"`, a11y_role_name(b.a11y.role)) }
+	strings.builder_write_string(sb, `,"style":[`)
+	dom_write_props(sb, dom_style_editable(srv, b))
+	strings.builder_write_byte(sb, ']')
+	for axis in ui.Axis {
+		i := int(axis)
+		size := b.pref[axis]
+		kind := ""
+		switch size.kind {
+		case .None: kind = "none"
+		case .Pixels: kind = "pixels"
+		case .Text: kind = "text"
+		case .Percent: kind = "percent"
+		case .Children_Sum: kind = "children"
 		}
-		if b.a11y != nil && b.a11y.role != .Unknown { fmt.write(sb, `,"role":"{}"`, a11y_role_name(b.a11y.role)) }
-		strings.builder_write_string(sb, `,"style":[`)
-		dom_write_props(sb, dom_style_editable(srv, b))
-		strings.builder_write_byte(sb, ']')
-		for axis in ui.Axis {
-			i := int(axis)
-			size := b.pref[axis]
-			kind := ""
-			switch size.kind {
-			case .None: kind = "none"
-			case .Pixels: kind = "pixels"
-			case .Text: kind = "text"
-			case .Percent: kind = "percent"
-			case .Children_Sum: kind = "children"
-			}
-			fmt.write(sb, `,"{}":{{"kind":"{}","value":{:g},"requested":{:.2f},"resolved":{:.2f},"minimum":{:.2f},"strictness":{:g},"gap":{:.2f}`,
-				axis == .X ? "width" : "height", kind, size.kind == .Percent ? size.value : size.value / d,
-				b.requested[i] / d, b.size[i] / d, size.least / d, size.strictness, b.gap[i] / d)
-			if b.parent != nil && b.requested[i] > b.size[i] {
-				fmt.write(sb, `,"constrainedBy":"{:x}"`, u64(b.parent.key))
-			}
-			strings.builder_write_byte(sb, '}')
+		fmt.write(sb, `,"{}":{{"kind":"{}","value":{:g},"requested":{:.2f},"resolved":{:.2f},"minimum":{:.2f},"strictness":{:g},"gap":{:.2f}`,
+			axis == .X ? "width" : "height", kind, size.kind == .Percent ? size.value : size.value / d,
+			b.requested[i] / d, b.size[i] / d, size.least / d, size.strictness, b.gap[i] / d)
+		if b.parent != nil && b.requested[i] > b.size[i] {
+			fmt.write(sb, `,"constrainedBy":"{:x}"`, u64(b.parent.key))
 		}
 		strings.builder_write_byte(sb, '}')
 	}
-	strings.builder_write_string(sb, "]}")
 }
 
 @(private)

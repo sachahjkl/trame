@@ -27,3 +27,14 @@ action, an equivalent command and the final colours at the text. An unknown back
 Use actual hit winners without registering input owners. Test the Tab order rather than the focus flag.
 Keep exceptions on the box for this build only. A reason and an exact rule are mandatory.
 Keep both duplicate callers on the original box even when the persistent warning already exists.
+
+## Frozen layout
+
+Keep one explicit capture per DevTools server. Own the encoded result so frame strings, boxes and
+accessibility nodes can expire together. Reserve the selected path first. Spend the remaining budget
+on children, starting at the selection. Use local indices because anonymous boxes share key zero.
+Reject a path that cannot fit. A failed refresh must leave the previous capture available.
+
+Run findings only for the selection. A rule link must match its key and build before capture.
+Navigation reads only stored bytes. Keep missing measurements null rather than borrowing a later
+accessibility tree or attributing a frame's cost to one widget.
