@@ -25,7 +25,8 @@ Run `./build/trame effects` in the development shell. The local test phase of `.
 Both debug and release builds must reject the direct calls in `tools/trame/fixtures/effects/invalid.fm`.
 The check matches each caller location and contract note.
 
-The headless frame fixture runs a valid callback, a manual build and a Host build.
+The headless frame fixture runs a valid callback, a low-level state transition and a Host build.
+The invalid fixture must reject a plain label outside a frame.
 It checks deferred cleanup on two early returns and a normal return.
 It then runs separate processes for a blocking callback and a callback after the build.
 Each failure must name the selected procedure. A crash alone fails the test.

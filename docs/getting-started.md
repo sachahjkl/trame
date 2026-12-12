@@ -191,10 +191,10 @@ status :: proc(s: ^ui.State) {
 ui.build_frame(state, params, state, status)
 ```
 
-`ui.morph_label` requires active state. A helper inherits that requirement.
-If you build manually, use `ui.build_frame` for this widget. Calling `ui.begin_build` selects the state,
-but Formula cannot extend a procedure's scope beyond its return. Other manual builds can still use the
-separate calls. Keep the same state selected throughout the callback.
+Every widget that creates a box requires active state. A helper inherits that requirement.
+If you own the event loop, pass your builder to `ui.build_frame`. Keep the same state selected throughout the callback.
+The low-level `ui.begin_build` call selects the state, but its Formula scope ends when it returns.
+Build dialogs and menus through their callbacks. Trame gives these callbacks a separate active scope before layout.
 
 Move blocking work such as `os.stat` to a worker. Formula checks declared effects across direct calls.
 For an indirect call, it checks the selected callback at runtime. An unmarked system call can escape

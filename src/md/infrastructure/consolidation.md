@@ -225,8 +225,8 @@ Formula scopes effects to a procedure. Returning from `begin_build` cannot suppl
 Host, Session and examples with their own event loop use `ui.build_frame` for the same callback boundary.
 Keep event polling, parameter selection and rendering outside that boundary.
 The callback borrows the state until it returns.
-Keep the separate calls for tests that inspect an open build or exercise the low-level API.
-Apply `requires_active` only to widgets whose callers run inside this boundary.
+Keep the separate calls for tests of the low-level state machine. All widgets that create boxes
+inherit the active requirement, including a plain label. A manual pair cannot satisfy it.
 `end_build` builds dialogs, toasts and menus after the active callback returns. Give those builders a
 second active scope. This keeps the same contract for a box in a page and a box in a dialog.
 Layout and native placement run outside both scopes.
