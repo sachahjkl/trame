@@ -55,10 +55,32 @@ if ui.key_press(.L, {.Ctrl}) { ui.path_bar_edit(&app.bar) }
 
 ## At rest: the breadcrumb
 
-In an input well, the parts from the root, each a ghost button (a face only under the pointer, pressed while held),
-separated by a faint "/" whatever the separator. The root shows as itself ("/", "C:"). The folder shown is in the text's
-colour, the parts above it weak. When the parts do not fit (by the last layout's width), the leading ones go into a
-"…" button, its menu (`menu`) listing them, the deepest first. A part's tooltip is its whole path.
+Each folder is a button. A slash separates folders unless the root already ends with a separator.
+The tooltip gives the full path. The path bar uses the full path as the segment ID.
+
+### Other hierarchies
+
+Use `ui.breadcrumb` for a trail without an address field. Supply a unique, nonempty ID for each destination.
+Keep that ID when you translate a label or move a segment.
+
+```formula
+hit := ui.breadcrumb("inspector", []ui.Breadcrumb_Item{
+    {id = "project", label = "Project"},
+    {id = "group", label = "Details"},
+    {id = "field", label = "Details"},
+}, "Inspector")
+```
+
+The last segment is the current location. Set `tip` for extra context.
+Set `omit_separator` to skip the slash after a segment.
+`hit.box` is the navigation container. `hit.id` is empty until activation. It borrows the supplied ID.
+A middle click or Ctrl-click sets `hit.elsewhere`.
+
+Tab moves between buttons. Enter activates the focused button.
+If space runs out, the “…” menu lists hidden ancestors, nearest first.
+The number beside each label gives its depth, starting at 1 for the root.
+Use Up and Down to choose an ancestor. Press Enter to activate it or Escape to close the menu.
+The current location stays in the bar. The root stays when both endpoints and the menu fit.
 
 ## Typed: the address and its dropdown
 

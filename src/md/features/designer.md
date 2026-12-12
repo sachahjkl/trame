@@ -1,5 +1,8 @@
 # Live Note-Driven GUI Designer (`trame:designer`)
 
+Breadcrumb items carry their own IDs in the editable list. Moving or translating a label preserves its button.
+The canvas and exporter share the parser so that repeated labels select distinct destinations in both views.
+
 The executable owns the program identity and icon. The film tool imports only the application module so it can
 record the same interface without declaring a second executable identity.
 

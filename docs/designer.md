@@ -11,6 +11,10 @@ Download the prebuilt `trame-designer-linux-x64` or `trame-designer-windows-x64.
 The executable sets the program identity and calls `app.run()` in `examples/designer/app/`.
 The film tool imports the same module and drives `open`, `frame` and `close` on its own clock.
 
+For **Breadcrumb**, enter comma-separated `id:label` pairs in **Items**. For example, enter `home:Home, group:Details, field:Details`.
+Keep the IDs when renaming or moving items. The last item is current.
+`designer.blueprint_breadcrumb` skips incomplete pairs and repeated IDs in both the canvas and the [exported breadcrumb](path-bar.md#other-hierarchies).
+
 The standalone designer provides:
 
 - **Multi-screen projects (`Project`, `Screen`):** manage multiple screens in the left sidebar (`Screens`), create a **Blank Screen** or a starter layout (`Dashboard`, `App Shell`, `Settings`, `Dialog`, `Form`, `Sign In`), rename screens inline, duplicate or delete screens, and save or open complete `.trame.json` projects (`project_to_json`, `project_from_json`) off the interface thread via `ui.file_dialog` and `ui.task`.
