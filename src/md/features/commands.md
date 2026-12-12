@@ -26,6 +26,10 @@ Resolve the choice by ID and read availability again before giving the applicati
 Reject missing handlers and mismatched argument counts. A rejected form must not reopen the normal dialog.
 Keep the application's detail when available. A disabled reason takes priority over that detail.
 
+Tower's statistics button displays token counts. Its widget key identifies a particular control, while
+`session.stats` identifies the same action in every surface. Let a toolbar choose its widget key, short text,
+icon and folding priority. Keep the command in charge of the shortcut, checked mark and availability.
+
 ## The problem
 
 A key that types text is a printable key with no modifier or with Shift alone: a letter, a digit, a punctuation mark,

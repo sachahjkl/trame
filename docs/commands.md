@@ -35,6 +35,10 @@ If a disabled command has a reason, the palette shows the reason instead.
 
 See [Fidget](../examples/fidget/shell.fm) for an application that uses a private enum.
 
+For a toolbar button with changing text, pass `{words = true, bar_label = count}` as the third argument to
+`ui.toolbar_command`. Set `widget_id` to distinguish controls for the same action. The default is the command ID.
+The command supplies the shortcut, checked mark and availability. Use `ui.toolbar_tool` for a submenu.
+
 ![The palette with nothing typed: the program's commands under their groups with their keys, the prefixes at its foot (examples/showcase)](screenshots/showcase_palette.webp)
 
 ```formula
