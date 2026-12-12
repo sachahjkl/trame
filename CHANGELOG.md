@@ -5,6 +5,57 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.399.0] - 2026-12-12 20:01
+
+### Added
+- **Edit several objects together.** `designer.property_grid` shows mixed values and previews one edit across a selection. Escape cancels it. One undo restores each original value.
+- **Display the Lucide licence from the selected toolkit.** Use `lucide.LICENCE` with a checkout, a vendored copy or a read-only Nix input.
+- **AT-SPI discovery test**: run `./build/trame desktop_tests atspi` on Linux to check registry discovery, Unicode text and selection on a private virtual desktop.
+- **Frame traces identify blocked widgets.** Match a call to its source, build and parent key. Driver waits now distinguish missing measurements from zero ticks.
+- **Freeze a layout in DevTools.** Inspect a widget's parents, children and findings from the same build after the widget disappears.
+- **Validate Wren view migrations.** `trame migrate views --apply` now builds Wren's dependencies and runs its quick tests in a temporary clone before applying the patch.
+- **Replay offscreen session failures.** Tests can deliver simulated replies in recorded order and identify the first divergent event. The trace keeps the last 128 events without text or reply bodies.
+- **Typed checkboxes in Designer and the catalogue.** Labels follow the selected language without resetting the edited values.
+In the property grid, hide the copy count and restore it with its previous value.
+- **Contextual command bar.** `ui.command_bar` keeps frequent selection actions visible in narrow panes.
+Other actions retain their shortcuts and disabled reasons in the overflow menu.
+- **`ui.timeline`**: Select clips and trace intervals by pointer or keyboard. At low zoom, the lane groups intervals by pixel. Arrow keys still select individual intervals across the full signed timestamp range.
+- **Image view.** Press R to rotate a file preview around the pointer. Use `ui.image_view` to compare two images with a movable divider and shared zoom.
+- **Inspect linked objects with `ui.inspector`.** Expand branches with the mouse or keyboard. Closed branches skip child reads. References to ancestors stop at a labelled leaf.
+- **Inspect dense charts.** Use the arrow keys to read original samples in `ui.chart`.
+Worker preparation keeps peaks, troughs and gaps visible.
+- **Tags and recipients.** `ui.token_field` validates each pasted value after text composition.
+Press Backspace in an empty field to select the last value. Press it again to remove that value.
+- **Navigate a hierarchy with `ui.breadcrumb`.** Buttons and menu entries return stable IDs even when labels repeat.
+The path bar keeps the root visible when space permits. Designer previews and exports the same control.
+- **Split buttons.** Use `ui.split_button` to pair a default command with a menu of alternatives.
+The menu stays available when the default command is busy or disabled.
+In Fidget, use the arrow to open a folder or choose how many balls to add.
+- **Review a patch with the keyboard.** `diff.review_view` keeps the selected line and scroll position across layouts. It reports source and staging requests. `diff.stage_current` rejects stale requests. The view marks missing final newlines.
+- **`ui.log_view`**: read and copy a range of build or network messages while new records arrive. Press End to follow the latest record.
+- **Screen readers can read and select text on Linux.** AT-SPI exposes individual controls, text ranges and the caret.
+Editors reject stale selections and keep revealed passwords out of the accessibility tree.
+Shared task announcements replace progress messages and report each result once.
+- **Tree drags, paste checks and keyboard focus.** Tree drags scroll near edges and close temporary folders on exit.
+Text fields can explain rejected pastes without changing the selection or undo history.
+Open shortcut help follows command replacements and shows why a command is unavailable.
+Lists can focus the next record or an empty-state action after deletion.
+- **Inspect widget findings.** Tests and DevTools report the same rule IDs and evidence. Select a finding to highlight its widget and inspect the layout for that build.
+- **Large trees** can use `ui.tree_indexed` with a visible order prepared on a worker. A collapse keeps the first surviving row in place. A label edit needs no new order. Visible thumbnails share a 1 MiB upload budget per frame and cache.
+- **Wizard navigation.** Use Back to revisit drafts without losing edits. Late validation replies cannot advance a different page.
+- **Preview command migrations.** `trame migrate commands` shows patches for Tower and Classeur on Windows and Linux. Use `--check` to detect outstanding edits or `--apply` to test the patch in isolated clones.
+
+### Changed
+- **Use a positive block for each scoped builder.** Formula points to the invalid call and the builder declaration. Put other conditions outside the block.
+- **Build with Formula 0.18.0.** The development shell and CI use the same compiler and library to check scoped builders.
+- **Register views by role.** Move flat options into `panel`, `dialog` and `floating`. Set the dialog minimum separately from the panel fold threshold. Use `panel.fold = .Never` to keep a zone open. The [migration guide](docs/views.md#migrate-a-flat-registration) covers the preview, isolated tests and application of the patch.
+
+### Fixed
+- **Migrate commands with older view registrations.** The preview includes the view changes that Formula needs to resolve commands.
+- **Find the reading width handles before hovering.** Both strokes stay visible on light and dark backgrounds.
+- **Keep screenshot paths stable.** Capture tools can find images when an anonymous callback starts the test session.
+- **Find invalid toggles at their declaration.** Formula now points to the field when its type or label is invalid.
+
 ## [0.398.0] - 2026-12-12 17:21
 
 ### Added
@@ -5946,6 +5997,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.399.0]: https://github.com/sachahjkl/trame/releases/tag/v0.399.0
 [0.398.0]: https://github.com/sachahjkl/trame/releases/tag/v0.398.0
 [0.397.0]: https://github.com/sachahjkl/trame/releases/tag/v0.397.0
 [0.396.0]: https://github.com/sachahjkl/trame/releases/tag/v0.396.0
