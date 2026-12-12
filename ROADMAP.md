@@ -2,9 +2,6 @@
 
 ## Now
 
-- **One command across all controls.** Share execution, availability, reasons, visibility and selection across the toolbar,
-  menus, keys and palette. Start with Tower's Statistics command and a second application.
-  [Commands and state](src/md/infrastructure/consolidation.md#commands-and-state).
 - **Suite updates and downstream checks.** Compare the applications' actual inputs, then test a candidate before tagging it.
   Use Formula vendor for declared inputs. [Suite dependencies](src/md/infrastructure/consolidation.md#suite-dependencies).
 

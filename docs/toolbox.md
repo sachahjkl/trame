@@ -572,7 +572,10 @@ tool pointed at another checkout (`$TRAME`), passes.
 Run `./build/trame suite` from Trame to compare the twelve sibling checkouts with the nearest local Trame release.
 Pass folders to inspect a subset: `./build/trame suite ../tower ../classeur`.
 The columns show the Trame lock, the actual `ext/trame` checkout and the Formula lock. Comparisons use full revisions.
-For projects with `lexicon.lex`, the report also lists the copy states from Formula vendor.
+For each Formula vendor input, read its source, version, copy state, full commit and BLAKE3 fingerprint.
+`vendor match` means the Trame copy matches its pin and the pin matches the release.
+If the application also has a Nix lock, the report checks its Trame and Formula revisions.
+If both a checkout and a vendored copy supply Trame, the report flags both owners.
 The command works offline. A difference or unreadable input returns a failure. A match does not imply passing tests.
 
 Run `./build/trame downstream` from Trame to test Classeur and Tower in sequence.
@@ -581,7 +584,8 @@ The command tests the committed HEAD of each sibling checkout, including local c
 It clones the application and Trame into a temporary directory, builds the application tool and runs its test command.
 On Linux, the application shell uses the candidate as its Nix input. The first run can download dependencies.
 Each result identifies both commits. If a test fails, the command stops and returns a failure.
-GitHub CI checks a pinned Classeur commit. The release command checks both local applications.
+If any selected application changes commit during the run, the command rejects the results.
+GitHub CI checks pinned commits of Classeur and Tower. The release command checks both local applications.
 
 A tool's other commands call them (`live` builds with `program_build(build_options())`), and `release.commands` takes
 the check: `check = proc() -> cli.Exit { return toolbox.ended(toolbox.program_check(build_options())) }`.

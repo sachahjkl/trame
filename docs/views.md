@@ -74,6 +74,7 @@ if code, ok := ui.view_ended(vs, "conflict"); ok {
 - The owner of a view is the State being built when `view_open` is called, else the State in use (the last built or
   selected: `ui.init` selects it); `owner` names another one.
 - One view can have several instances: `instance` (an editor's name, a service's name). Each has its own answer.
+  Register a nonempty view ID without `/`. Use the instance for a path such as `src/ui/views.fm`.
 
 ## The answer
 

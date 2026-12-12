@@ -78,7 +78,9 @@ script, or the actions of a `timeline.json` with their times.
 
 ## Timelines
 
-`record_timeline(c, {dir, stop, injected})` records what a person does until `stop` is set (from any thread).
+`record_timeline(c, {dir, stop, injected, synthetic_text})` records actions until `stop` is set (from any thread).
+Replace each `input-omitted` step with sample input before replay. Otherwise playback stops at that step.
+For automated fixtures, enable `injected` and `synthetic_text` together to include protocol text events.
 `play_timeline(c, {source, dir, against, realtime, max_diff})` runs a script or a `timeline.json` again. Each takes a picture
 after each action and writes the folder that [devtools.md](devtools.md) describes ("Timelines"). Each returns the number of
 steps, those that differ from the reference, and the actions.

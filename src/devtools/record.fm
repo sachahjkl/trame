@@ -12,8 +12,8 @@ fmt :: #import "std:format"
 
 // The recorder: what a person does in the window, as a script of tk cdp to run again (Toolkit.startRecording,
 // Toolkit.stopRecording). A click is written by what it clicked (its name, its text), not by where it was, so the script
-// survives the layout moving; what names nothing, and a drag, is written with coordinates. Typed text is recorded as
-// is: the recording is asked for, and is the asker's to keep. Its alone: another client can neither read it nor stop it, and
+// survives the layout moving; what names nothing, and a drag, is written with coordinates. Only synthetic tests can
+// supply text. Another client can neither read the recording nor stop it, and
 // when the asker goes the recording ends and what it held is dropped.
 
 // The pointer's gesture: what its release will make of it.
@@ -32,7 +32,9 @@ Recorder :: struct {
 	seen:     u64,                // the last build read
 	lines:    collections.Array(Rec_Line),  // (the server's heap)
 	taken:    int,                // lines Toolkit.pollRecording has given
-	text:     collections.Array(u8),        // characters typed, not yet a line
+	text:     collections.Array(u8),        // synthetic test input only
+	synthetic_text: bool,
+	omitted: bool,
 	text_at:  f64,
 	scroll:   [2]f32,             // wheel notches, not yet a line
 	scroll_ms: f64,
@@ -65,6 +67,10 @@ rec_line :: proc(r: ^Recorder, line: string) {
 // What was accumulating (text, wheel notches) becomes its line.
 @(private)
 rec_flush :: proc(r: ^Recorder) {
+	if r.omitted {
+		collections.append(&r.lines, Rec_Line{strings.clone("input-omitted", os.heap_allocator()) or_else "", r.text_at})
+		r.omitted = false
+	}
 	if r.text.count > 0 {
 		collections.append(&r.lines, Rec_Line{fmt.to_string("type {}", (json.quote(string(collections.to_slice(&r.text)), context.temp_allocator) or_else `""`), allocator = os.heap_allocator()), r.text_at})
 		collections.clear(&r.text)
@@ -89,6 +95,7 @@ rec_start :: proc(srv: ^Server, s: ^ui.State, to: Reply_To, p: json.Object) {
 	r := &srv.rec
 	rec_clear(r)
 	r.on, r.owner, r.injected, r.seen = true, to.conn, bool_of((json.object_get(&p, "injected") or_else nil)), s.build_index
+	r.synthetic_text = r.injected && bool_of(json.object_get(&p, "syntheticText") or_else nil)
 }
 
 @(private)
@@ -97,6 +104,7 @@ rec_clear :: proc(r: ^Recorder) {
 	for l in collections.to_slice(&r.lines) { memory.free(l.text, h) }
 	collections.clear(&r.lines)
 	r.taken = 0
+	r.omitted = false
 	collections.clear(&r.text)
 	r.scroll = {}
 	r.gesture = .Idle
@@ -197,15 +205,17 @@ rec_poll :: proc(srv: ^Server, s: ^ui.State) {
 			}
 			r.gesture = .Idle
 		case .Scroll:
-			if r.text.count > 0 { rec_flush(r) }
+			if r.text.count > 0 || r.omitted { rec_flush(r) }
 			if r.scroll == {} { r.scroll_ms = ui.now_ms() }
 			r.touched = ui.now_ms()
 			r.scroll += e.delta
 			r.scroll_at = {e.pos.x / d, e.pos.y / d}
 		case .Text:
-			if r.scroll != {} { rec_flush(r) }
-			if r.text.count == 0 { r.text_at = ui.now_ms() }
+			omit := !e.injected || !r.synthetic_text
+			if r.scroll != {} || (omit && r.text.count > 0) || (!omit && r.omitted) { rec_flush(r) }
+			if r.text.count == 0 && !r.omitted { r.text_at = ui.now_ms() }
 			r.touched = ui.now_ms()
+			if omit { r.omitted = true; continue }
 			buf, n := encode_rune(e.text)
 			collections.append_slice(&r.text, buf[:n])
 		case .Key_Press:
@@ -223,6 +233,12 @@ rec_poll :: proc(srv: ^Server, s: ^ui.State) {
 rec_press :: proc(srv: ^Server, u: ^platform.A11y_Update, node: int, action: platform.A11y_Action, p: json.Object) {
 	r := &srv.rec
 	if !r.on || !r.injected { return }
+	if !r.synthetic_text {
+		if _, text := (json.object_get(&p, "value") or_else nil).(json.String); text {
+			rec_line(r, "input-omitted")
+			return
+		}
+	}
 	role, name := ax_role_name(platform.A11y_Role(u.nodes.data[node].role)), ax_name_of(u, node)
 	sb := strings.builder_make(0, context.temp_allocator)
 	fmt.write(&sb, "press {} --role {}", (json.quote(name, context.temp_allocator) or_else `""`), role)
@@ -254,6 +270,7 @@ rec_target :: proc(s: ^ui.State) -> string {
 		if w := try(s, b, b.name, "", fmt.temp("--name {}", (json.quote(b.name, context.temp_allocator) or_else `""`))); w != "" { return w }
 	}
 	text :: proc(b: ^ui.Box) -> string {
+		if .Text_Input in b.flags { return "" }
 		if t := ui.box_text(b); t != "" { return t }
 		for c := b.first; c != nil; c = c.next { if t := text(c); t != "" { return t } }
 		return ""

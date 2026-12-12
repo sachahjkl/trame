@@ -86,19 +86,20 @@ The `Toolkit` domain reads the box tree (rects in CSS pixels):
 |---|---|
 | `Toolkit.getTree` `{all?}` | the tree: `key`, `name` (the id's hash part), `text` (rich paragraphs too), `x y w h`, `flags` (Clickable, Focusable, Text_Input, View_Scroll_Y...), `role`, `label`, `focused`, `hot`, `scroll` / `scrollMax`. Without `all`, only boxes named, with text, interactive, or holding such boxes. |
 | `Toolkit.find` `{name? text?}` | boxes named `name` exactly, or whose text contains `text` (ignoring case), in tree order. |
+| `Toolkit.explainLayout` `{key}` | The current build and the path from a widget to the root. Use the hex key from `Toolkit.find`. |
 | `Toolkit.click` `{name? text? index? count? button? modifiers?}` | a click on the middle of the match (the nearest clickable box around it): a move and a press now, the release at the next frame; `count` 2 for a double click; `modifiers` as CDP's (Alt 1, Ctrl 2, Shift 8): a Ctrl or Shift click. It is done once the box has kept its place for two frames (a dialog still taking its place would take the click on its scrim), answered then; `timeout` (ms, 5000) for a box that never comes or never rests. |
 | `Toolkit.state` | the build counter, the focused and hovered keys, the size and DPI scale. |
 | `Toolkit.waitFor` `{name? text? gone? timeout?}` | answers when such a box is there (its nodes), or gone; an error after `timeout` ms (5000). It counts from two builds on, so input sent before it has been seen. |
 | `Toolkit.waitIdle` `{timeout?}` | answers when three builds in a row had nothing moving: `{idle: true}`, or `{idle: false}` at the timeout (a page animating for good). Before a screenshot, in place of a sleep. |
 | `Toolkit.metrics` `{reset?}` | the last 240 frames: `buildMs`, `layoutMs`, `totalMs`, `frameMs` (p50, p95, max), `boxes`, `lazyBuilt`, `animating`, `axNodes`, `axMs`; `latencyMs` input to screen in a build with `-define:RENDER_PROBE=true` (null otherwise); `damage` with partial redraw on: `partial` frames, `whole` frames by reason (`Reads_Itself`, `Plane`...), `drawnShare` of the window's pixels drawn (null when it is off), all of the served window (`ui.damage_stats` of its state). `frameMs` counts rests: a program at rest draws nothing. |
 | `Toolkit.frames` `{after?}` | the same frames one by one, after build `after`: `build`, `t`, `frameMs`, `buildMs`, `layoutMs`, `totalMs`; `now` on the same clock as `t` (`ui.now_ms`). |
-| `Toolkit.warnings` | the layout's warnings of this build (`ui.set_layout_warnings`). |
+| `Toolkit.warnings` | Layout warnings since startup, including both source locations for duplicate widget IDs. Enable them with `ui.set_layout_warnings`. |
 | `Toolkit.axAction` `{role? name? exact? index? nodeId? action? value?}` | an action on an accessible node, as a screen reader asks it (`ui.a11y_inject`): `Click` by default, `Focus`, `Set_Value`, `Increment`, `Scroll_Into_View`... (`platform.A11y_Action`). An error if the node does not offer it. |
 | `Toolkit.axAudit` | `unnamed`: the enabled controls with no name, no text in them and no placeholder (`ui.a11y_unnamed`). A clickable box without one is not even a node: a reader does not know it exists. |
 | `Toolkit.debugPanels`, `Toolkit.debugSet` `{path, value}`, `Toolkit.debugPress` `{path}` | the program's debug panels: their values listed, one set, an act pressed, by the paths of the debug window ([debug.md](debug.md)). |
 | `Toolkit.demoStates` | `names`: the program's demo states, in the order it registered them (see "Demo states"). |
 | `Toolkit.demoState` `{name}` | enters a demo state: its procedure runs on the interface thread before this frame's build, then `{}`. An unknown name is an error that lists the names. |
-| `Toolkit.startRecording` `{injected?}`, `Toolkit.stopRecording` | what a person does in the window, as lines of a script for `trame cdp play`. Clicks by what they hit (a name, a text), drags and what names nothing by coordinates; typed text as is; the wheel both ways (`wheel x y notches across`). `injected`: the protocol's events too, and `Toolkit.axAction` as `press`. `Toolkit.pollRecording` gives the lines since the last time with when they happened (`t`, as `Toolkit.frames`). A recording is its asker's: another client's commands on it are refused, and when the asker goes it ends and what it held is dropped. A right drag is `down` and `up` with `--button right`; a drag cut by `stopRecording` gets its `up`. |
+| `Toolkit.startRecording` `{injected? syntheticText?}`, `Toolkit.stopRecording` | Record clicks, drags, keys and scrolling for `trame cdp play`. Only the client that starts a recording can read or stop it. Disconnecting discards it. Use `Toolkit.pollRecording` to read new steps and their timestamps. |
 
 ## Demo states
 
@@ -143,6 +144,7 @@ The client for the command line is a command of the toolkit's tool, on the clien
 ```
 $env:TRAME_DEVTOOLS=9222; build\whatsnew.exe   # PowerShell; in bash: TRAME_DEVTOOLS=9222 build/whatsnew
 ./build/trame cdp tree
+./build/trame cdp layout --name nav3
 ./build/trame cdp click "Lazy column" , idle , wheel 700 400 30 , idle , shot out.png
 ./build/trame cdp key ctrl+f , type trame , key Enter , wait-for "matches"
 ./build/trame cdp press "Send" --role button
@@ -155,6 +157,13 @@ $env:TRAME_DEVTOOLS=9222; build\whatsnew.exe   # PowerShell; in bash: TRAME_DEVT
 `--port <n>` comes first when the port is not 9222. The head of `tools/trame/cdp.fm` lists every command. For a tool of your own,
 the same client is the `cdp` package (`src/cdp`, [cdp.md](cdp.md)); `tools/trame/timeline_check.fm` is an example of one. In the
 program's own process, with no socket: `devtools.start_local` and `devtools.Local_Client` (`tests/examples/whatsnew_test.fm`).
+
+The `layout` command requires exactly one match. Read `path` from the widget to the window.
+Compare `requested` before the parent distributes space with `resolved` after layout.
+If the widget lost space, `constrainedBy` identifies the parent on that axis. Check that parent's request next.
+Lengths use CSS pixels. For `percent`, `value` is a ratio. The rectangle reflects final pixel rounding.
+Each step includes the style, flow, gaps, minimum sizes and strictness. Check `ellipsized` for text cut during drawing.
+If layout warnings are active, named widgets also report their source file and line.
 
 ## Timelines
 
@@ -184,8 +193,11 @@ does not freeze for it; pictures stay in memory during the run, and are compress
 `cdp.record_timeline` and `cdp.play_timeline` are the same for a tool of your own; `trame timeline_test` tests them against
 `examples/whatsnew` over a real socket.
 
-**What was on screen and what was typed are in the folder as they were**: a run on real data is not to be shared as it
-stands, and typed passwords are recorded like any other text.
+The recorder replaces each burst of typed text with `input-omitted`. Before replay, replace each marker with a
+test step such as `type "sample"`. Screenshots, control labels and names can still contain private information.
+For automated tests, `injected: true` includes protocol events and accessibility actions.
+With that option, `syntheticText: true` also records text and accessibility strings sent by the protocol.
+It never includes physical typing.
 
 ## Chrome's DevTools
 

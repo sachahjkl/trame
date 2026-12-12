@@ -8,3 +8,7 @@ Encode a type tag and the byte length of each text segment before its bytes. Num
 and a fixed width. A separator alone fails when an ID contains that separator. Only the ID after `###`
 participates. A translation must not change its length prefix. The key is local to the running interface.
 Use text IDs for stored preferences.
+
+Keep the first claimant's source location only when layout warnings are enabled. Report the first and
+second locations before salting the duplicate. Later probes for the same ID do not describe new conflicts.
+Pass the caller through button variants so the report points to the application. Keep diagnostics in memory.

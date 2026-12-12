@@ -16,6 +16,11 @@ Return a `ui.Command_State` from `state`. Set `hidden` to omit a command, or `di
 A nonempty `reason` disables the command and explains why. Set `checked` for selected commands.
 For live checks in the palette, set `toggle = true` on the command.
 
+If dispatch queues work, recheck availability when the queue runs. Tower does this for `session.stats`:
+the session can close between a click and the end of the frame. For direct execution, see
+[Classeur's palette](https://github.com/sachahjkl/classeur/blob/9036107163a07ec71da086a121042aef970d21a3/src/palette.fm).
+Its command table keeps the palette's group order while shortcuts use command IDs.
+
 1. Call `ui.command_set_table(&set, table)` between builds. If it returns errors, the previous table stays active.
    The set borrows the table. Keep it alive while the set or palette uses it.
 2. Use `ui.menu_command(&set, "view.status", "Status bar")` inside a menu and `ui.toolbar_command(&set, "view.status")` inside a toolbar group.

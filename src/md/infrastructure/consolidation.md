@@ -10,6 +10,9 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
   same local inventory as `formula vendor list`. Never parse its displayed table or implement a second resolver.
   Trame joins that inventory with each application's Nix pins and checkout. Compare full revisions, not displayed prefixes.
   A missing checkout, a modified copy and an unreadable lock must be distinct from a match. A match says nothing about tests.
+  Formula shortens commits in its inventory. Read the full revision and tree fingerprint with its pin reader.
+  A vendor-only project needs a verified Trame input. Report its version separately from its copy integrity.
+  If a checkout also exists, report the two owners even when their commits agree.
   Before replacing a submodule, build a pilot from a clean clone and a Nix source archive. Check native libraries,
   shaders and tools as well as modules. Keep one owner of the source after the switch. Compare the candidate with the
   exact revision tested. Show test results only for that pair. Use the existing release and deployment tools.
@@ -21,7 +24,9 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
   Run inside the consumer's shell: Tower's renderer fails in the toolkit shell. Check again after a release merge.
   Keep the check outside the writer. A failed check wrote no release files and must never reset concurrent edits.
   Recheck HEAD and the working tree after testing, before handing control to the writer.
-  CI uses published application commits only. Start with Classeur. Tower's public tool still requires the old compiler.
+  CI pins published Classeur and Tower commits. Separate jobs keep both results visible when one program fails.
+  Snapshot all selected application HEADs before the first clone. Compare each clone with its snapshot and
+  recheck all sources after the last test. Otherwise a change to the first application can escape detection.
 
 ## Commands and state
 
@@ -46,6 +51,8 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
   Reset a damaged layout, lock movement and explain detachment on first use without taking permanent space.
 - **7. Workspaces.** Store named layouts using stable view and instance IDs. Restore tabs, splits, proportions and
   windows after restart. Switch layouts without reopening documents or losing selection.
+  Reserve the first slash in a stored view key for the boundary between the kind and its instance.
+  A kind has a nonempty ID without slashes. An instance can name a document path, including more slashes.
 - **8. Keyboard.** Exercise focus groups, tabs, splitters, trees, menus and drag alternatives without a mouse.
   Escape returns focus to the invoking control, even after its list changes.
 - **11. Small interactions.** Cover edge scrolling, temporary folder expansion, paste feedback, shortcuts, disabled
@@ -59,6 +66,9 @@ Use the existing feature notes for detailed decisions. The [roadmap](../../../RO
   colours, input owner, focus, animation, accessibility and build and draw costs. Explain a clipped translated label.
 - **13. Replay.** Record input, focus, window changes, actions and task completions. Exclude secrets and private text
   by default. Replay a panel regression in a headless session without real time or network access.
+  Drop typed characters before they enter the recorder. Keep one missing-input step per burst so a replay
+  cannot silently run a later action on the wrong input. Only explicit, synthetic test events can supply text.
+  Pictures and widget labels are separate data and can still show the document.
 - **14. Visual diagnostics.** Locate duplicate keys, clipping, overflow, occlusion, bad contrast, missing names,
   unreachable controls, small targets and unintended gaps. Distinguish deliberate clipping from a broken layout.
 - **15. Test matrix.** Reuse the same fixtures across themes, densities, window sizes, DPI, languages, long labels,
