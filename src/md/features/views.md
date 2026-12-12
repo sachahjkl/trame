@@ -436,8 +436,13 @@ from 0 up are the program's. `VIEW_CANCELLED` is the toolkit's.
 The user's rule: the docking machinery must not invade the screens. A view at rest adds nothing to what the program
 draws, except the header that a dialog always had. The rules:
 
-1. **Every docked stack has one head** (`view_stack_head`, `VIEW_HEAD_EM`): a stack of one view and a stack of
-   several have the same bar, built by one procedure. It sits in the stack above the body, never over it. Two heads
+1. **A lone panel gives its height to its content.** The default (`panel_header = .Menu`) reserves no row.
+   The first em is a fallback for right clicks, not a hit target. The body gets its own menus first.
+   With `.Hover` the same band reveals the head. It floats above the body so a pointer move never changes layout.
+   Keep it through a drag and across its full height so the controls stay reachable. Build the head before the body
+   for the tools slot, then raise it for painting and hit testing. With `.Always` the head reserves a row.
+   Tabs always reserve that row: hiding them hides the other views or the way to restore a minimised zone.
+   All visible heads share one builder (`view_stack_head`, `VIEW_HEAD_EM`). Two heads
    side by side line up to the pixel: the same height, the same ground, the same hairline along their bottom, their
    words in one size (`DENSE_FONT_SCALE` of the page's) on one baseline, the same controls at the same place. Left to
    right: the head's free part, holding the view's title (a stack of one) or its compact tabs (two views or more,
@@ -447,7 +452,7 @@ draws, except the header that a dialog always had. The rules:
    view's menu, and a drag of a title (a stack of one) takes the view out as a drag of a tab does. A side zone folded to
    its views' compact form (`rail_em`) adds no head: its view places `view_fold_button` in a row of its own (rule
    2b, Minimise).
-   - **A stack of one is its title, not a tab.** Its words stand where a tab's words stand (`DOCK_TAB_PAD_EM` from the
+   - **A lone head shows its title, not a tab.** Its words stand where a tab's words stand (`DOCK_TAB_PAD_EM` from the
      stack's edge, over the content's first column: `dock_content_inset`), in the colour of a chosen tab's words. A
      second view makes the title the first tab without moving it.
    - **The tabs are compact** (`Tab_Scope.compact`, `Tabs_Options.compact`, [tab-styles.md](tab-styles.md)): the
@@ -462,49 +467,10 @@ draws, except the header that a dialog always had. The rules:
    title (it put the title off the column of the tabs' words and the content's; the cursor and the drag say enough);
    the moves (Float, Open in a window, Re-attach) in the head (three more icons on every stack; the menu "…" beside them
    and the palette hold them); a "compact" flag a program sets on its views (the head is the views', one look).
-2. **Why a compact bar replaced the hover-only strip.** A hover-only strip (`view_hover_strip`, 300 ms dwell in a
-   0.6 em top band) forced the user to hunt for an invisible top edge just to close or move a docked panel, and pushed
-   the body down whenever it appeared. Keeping a discrete, non-overlapping compact header bar removes that state
-   machine, guarantees every docked panel has an always-reachable Close button and drag handle, and keeps the body's
-   controls stationary when the pointer crosses into the panel.
-   So the body never moves while the pointer only passes the band, and never moves up under a pointer inside the
-   panel. The fold button and the controls at the body's top stay where the pointer goes to them.
-   **Why the dwell, its own delay.** The optional tooltip delay (`Feel.tooltip_delay_ms`, 500 ms) is too long for an act, and
-   a person who makes it longer to see fewer tooltips would not mean a slower strip. The submenu delay
-   (`Feel.menu_hover_ms`, 280 ms) is close, but a person may set it to 0 for quick menus, and a dwell of 0 brings the
-   defect below back. So the strip has its constant.
-   **Why it changed (0.314).** The strip came on the first build in the band and went as soon as the pointer was
-   past `strip + VIEW_HOVER_KEEP_EM`. In opencode native the sidebar's fold button is 1 em under the panel's top,
-   under the title bar: a pointer going down to it crossed the band, the button dropped by the strip's height, and the
-   click landed on the strip's tab (a press and a small move detached the panel). Chasing the button down left the
-   keep reach: the strip went, the button jumped back up. The fold button could not be reached while the strip showed.
-   Refused: the strip over the body (0.267's defect, below: it covers the body's controls); a band kept for it at all
-   times (two ems taken from every lone panel, against rule 1); the strip only with a modifier held (Alt: no one finds
-   it); fading icons in the corner (the corner is the body's: its strips, its buttons).
-   The panel's menu (rule 3) holds the strip's acts too, for a person who does not wait: a right click on the free part
-   of the top band or on the fold button (`view_fold_button`) opens it, and it has Minimise and Maximise (or Restore)
-   for a panel.
-   **Why it changed (0.267).** Two small icons, Detach and Close, floated over the body's top right corner on the hover
-   of its top area. They took no room, so they lay over the body's own controls: the user could not click on purpose
-   either the panel's icon or the button under it (opencode native's browser panel), and the icons had no plate. The
-   rules below were patches over that overlap; they are kept for the record. The user chose the strip that pushes the
-   body, over a strip always shown (two ems taken from every lone panel, against rule 1) and over no hover control at
-   all (the moves only in the menu and the palette: hard to find).
-   *Before (refused since):* the icons never covered the control the pointer was on.
-   **They never cover the control the pointer is on.** Where the pointer is in their corner over a control of the body
-   (by the last layout, the icons apart), they do not show, and that control takes the press; elsewhere in the top area
-   they show as before. They stay while one of them is held, not while any box of the body is. Shown over a control, they
-   took the press meant for it: in opencode native the sidebar's server tabs fill its top area, and the click on their
-   strip's right arrow, under the Detach icon, floated the sidebar (a new box tree: the strip at its start again).
-   Refused: hiding them over any control of the top area (a field at its left would have hidden them for nothing), and
-   moving them (the corner is where a person looks for them).
-   **Never over a strip.** When a strip of the body (`ui.strip`, opencode native's server tabs) lies in their corner,
-   they do not show at all, wherever the pointer is in the top area: shown when the pointer came to the area's free
-   start, they covered the strip's right arrow, and the person had to go around them to reach it. The test is the
-   strip's box, not its arrows: the arrows come and go with the scroll, the icons would have come and gone with them.
-   The panel's menu (a right click on the area's free part, rule 3) and the palette still detach and close it. Refused: moving
-   them past the strip (a sidebar's row of tabs ends near the panel's edge: no room is left there) and putting them under
-   the strip's row (over the content that follows it, a "New session" button).
+2. **Why the menu is the default.** A permanent row cost Classeur's sidebar space even when nobody moved it.
+   The former hover strip pushed the fold button away from the pointer. A delay only postponed the jump.
+   An overlay keeps the layout stable but covers the first row, so only a view that can spare that row opts in.
+   Views with controls at the top use the menu or reserve a permanent row. The menu and palette keep the same actions.
 2b. **The head's tabs, left to right** (`view_stack_head`, rule 1): the tabs, in the look of every row of tabs
    (`tab_box`) in its compact size and on a strip ([strip.md](strip.md)): too many for the stack, they scroll with
    arrows over the faded edge, never a bar; the "+" of the shown view's kind (`new_tab`), right after the last tab

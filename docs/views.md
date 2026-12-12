@@ -395,7 +395,13 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
 - `views_frame` builds the panels and the internal windows before the content, so they read their keys first; it is
   where F6 is read. A program without `views_frame` still has its dialogs and its internal windows; the panels of its
   frame float (internal windows) until it builds one, and the panels of its own spaces wait for them.
-- **Every docked stack has one head** (`VIEW_HEAD_EM`) above its body, a view alone or several as tabs: the same
+- **A lone docked panel** uses `View_Options.panel_header` (`ui.View_Panel_Header`):
+  - `.Menu` (default): no header. Right-click a free spot in the first em of the body for the view's actions.
+    Buttons and context menus in the body take priority.
+  - `.Hover`: move the pointer into the first em to show the header over the content. The body keeps its size.
+  - `.Always`: reserve a row above the body. Use this for tools that must stay visible.
+  Multiple views, `tabs_always` and minimised tab strips always keep their tabs.
+- **Visible heads** (`VIEW_HEAD_EM`) share the same
   height, the same ground and hairline, words in one small size on one baseline, the same controls at the same place.
   Heads side by side line up to the pixel. A view alone shows its title where a tab's words would stand; two views or
   more (or a kind with `tabs_always`, a terminal) show compact tabs (`Tabs_Options.compact`'s look): a click shows
@@ -408,7 +414,7 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
   tools of the shown view (`view_header_tools`); then at the right end the stack's small controls: Minimise (absent
   when the view places its own `view_fold_button`), Maximise or Restore, the view's menu ("…", with Float, Open in a
   window and Re-attach) and Close. Never the window's caption buttons: those are a window's own title bar's. The
-  controls never overlap the body and are never cut at the right edge: the title and the tabs give way first. Dense floating views (`View_Options.dense`) reserve
+  controls stay inside the right edge: the title and the tabs give way first. Dense floating views (`View_Options.dense`) reserve
   a rigid drag handle grip (`VIEW_DRAG_GRIP_EM`) on the left of their header so tabs never consume the draggable area.
   - `View_Options.new_tab: proc(data: rawptr)`: the "+" calls it with the shown view's data; the program opens a new
     instance (`view_open` with a name of its own), at once or later (a shell a server makes). Each "+" leaves the
