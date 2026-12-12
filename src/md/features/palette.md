@@ -1,5 +1,9 @@
 # The command palette: intent
 
+A view action identifies the action first, then the same kind and instance as the view store.
+Both names can contain a vertical bar. Joining them with bars can close the wrong document.
+Only the kind excludes a slash. Leave the entire path after that slash intact.
+
 One palette for every program: the same look, the same keys, the same prefixes. The palette is `ui.Command_Palette`
 (`src/ui/palette.fm`), its commands and moves sources are in `src/ui/palette_sources.fm`, its settings source in
 `src/prefs_page/palette.fm`. It ranks with `ui.rank` (`src/ui/rank.fm`) and remembers with `ui.Choice_Memory`

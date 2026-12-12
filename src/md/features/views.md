@@ -29,6 +29,15 @@ The focus key can still refer to the previous tab until the dock builds again. A
 owns keyboard commands. All three focus queries must agree during that interval and when an external
 window loses activation. Test the transition before drawing another frame.
 
+After a display is disconnected, the user must be able to recover detached views from the main window.
+Monitor coordinates are unavailable on some systems. Reattach open external views to their declared homes
+without closing their documents or resetting other stacks. Forget the position but keep the window size.
+The backend retires the old window later. It must not write the inaccessible position back on close.
+An ordinary system close still remembers the position.
+
+Locking prevents new drags by a tab or header. Let an existing drag finish so it can release its capture.
+Keep deliberate commands, resizing and recovery available. The system owns native window captions.
+
 The user changes the presentation with the small icons of the view's top area, its right-click menu, the palette's
 commands, by dragging its header or its tab, and with the dock targets. The docking machinery does not invade the
 screens: at rest, a view adds nothing that the program did not draw (section 2.5). The toolkit remembers the last

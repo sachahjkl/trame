@@ -105,6 +105,8 @@ again.
 | `view_close(vs, id, instance)`, `view_is_open(vs, id, instance)` | |
 | `view_ended(vs, id, instance) -> (code, ok)` | |
 | `view_present(vs, id, p, place, instance)`, `view_reattach(vs, id, instance)` | moves it; the choice is remembered |
+| `views_lock_drag(vs, locked)` | Prevent new drags from tabs and Trame headers. Commands, resizing and native window captions still work. |
+| `views_recover_windows(vs) -> int` | Bring detached views home after a display disconnects. Return the number recovered. Keep their size and forget their screen position. |
 | `view_presentation(vs, id, instance)` | where it is, or where it opens next |
 | `view_info(vs, id, instance) -> (View_Info, bool)` | read-only snapshot of an open view: `open`, `presentation`, `space`, `edge`, `stack`, `active` (active tab in its stack), `focused` (keyboard focus inside the view), and `title` |
 | Toolbar, shortcut and palette | Call `view_toggle` in one shared command. Load data only on `.Opened`. Set `toolbar_tool`'s `on` to `info.active`, even before `views_dock`. |
@@ -123,7 +125,7 @@ again.
 | `views_space_span(vs, name, edge) -> (span, chosen)`, `views_space_set_span(vs, name, edge, span)` | how far the top or the bottom zone goes across (section Panels, "The corners"); `chosen`: the person's; `nil` forgets it |
 | `views_space_zones(vs, name) -> bit_set[View_Edge]` | the zones the space's last build laid out |
 | `view_dock_line(vs, edge, space) -> (Rect, ok)` | where a zone's handle draws its rule, window pixels (this frame's layout from a custom draw, else the last): a program's line across its title or status bar takes its place from here, so both meet on one pixel column; a side zone's rail has it too; `ok` false with no handle there |
-| `views_commands(vs, allocator) -> (commands, acts)`, `views_command_run(vs, act)`, `views_version(vs)` | the palette's commands of the views |
+| `views_commands(vs, allocator) -> (commands, acts)`, `views_command_run(vs, act)`, `views_version(vs)` | The palette identifies a view by its kind and its full instance name, including slashes and vertical bars. |
 | `views_space_format(m)`, `views_space_parse(text) -> (View_Space_Memory, ok)` | a dock space's line of the memory |
 | `views_windows_follow(s, shown)` | the windows of the views of `s` hide and show with it (host_hide, host_show call it) |
 | `views_set_windows(vs, w)`, `views_windows_ready(vs)`, `view_window_state(vs, id, instance)` | the backend of the views' windows (section External) |
