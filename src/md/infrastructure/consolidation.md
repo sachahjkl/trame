@@ -862,7 +862,7 @@ Close one selected object before committing. The pending edit must not change th
 | Timeline | Plume diagnostics, Wren request phases | Map time to pixels relative to the visible origin. Select a short event late in a long recording without losing precision. |
 | Chart | Tower token statistics, Inspecteur CPU history | Decimate off-thread. Preserve extrema and missing samples. Keyboard inspection reads the original value. |
 | Breadcrumb | Classeur folders, nested inspector | Emit a stable segment ID. Collapse middle segments without merging equal labels or hiding the current item. |
-| Token field | Wren status items and metrics, recipient editor | Paste several tokens during composition. Validate each token. Backspace first selects, then removes. |
+| Token field | Wren status items and metrics, Plume ruler columns | Paste several tokens during composition. Validate each token. Backspace first selects, then removes. |
 | Split button | Cliché Save as, Galerie Export | Expose primary and menu actions separately. A disabled primary can still offer a valid alternative. |
 | Wizard | Atelier navigation, Socle installation | Keep validated drafts on Back. Reject a late validation reply from the previous page. |
 | Inspector | Wren network response, Classeur JSON document | Expand lazily. Detect cycles by identity. A collapsed subtree must not fetch its children. |
