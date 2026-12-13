@@ -429,6 +429,8 @@ there: a monitor stops its refresh while Ctrl is held alone.
 
 Use `ui.split_button` for one default command and a short menu of alternatives.
 Give the control a stable ID and the arrow a distinct, descriptive name.
+The actions share one raised face. An inset line marks where the menu starts.
+Each action responds separately to hover, press and keyboard focus.
 
 ```fm
 action := ui.split_button("###open", {id = "file", label = "Open file…"},

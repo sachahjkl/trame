@@ -115,7 +115,9 @@ Opening a file and adding balls in Fidget each have a common action and less fre
 Choosing a variant must not change the next primary action. Return the command ID and the part that fired.
 The caller owns the operation and its lifetime.
 
-Use two ordinary buttons. A busy or unavailable primary action must leave the alternatives reachable.
+The row owns one raised face and one inset divider. Two bevels leave a seam even when the hit areas touch.
+Keep two ordinary buttons for input and accessibility. Tint only the active part without shrinking its hit area
+or opening a gap at the divider. A busy or unavailable primary action must leave the alternatives reachable.
 Give the menu its own tab stop, spoken name and expanded state. Keep keyboard focus on the opener
 while the menu handles navigation. If the alternatives disappear, close only this instance's menu.
 Scope it to the row key: two rows can offer the same commands, even after translation.
