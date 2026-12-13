@@ -418,7 +418,9 @@ changes, as for immediate drawing) and a small constant buffer, whatever the num
   with their epoch (`Picture.pages`, `font.Page_Ref`). It is **stale** when one of those pages was reused for other
   glyphs (only the pictures on that page: an eviction elsewhere costs nothing), when the text rendering settings
   changed (`font.set_settings`, `font.clear_atlas`), or when a text would be rasterized at another size (scale beyond
-  `TEXT_RASTER_TOLERANCE` changed): replay returns `.Stale`, `picture_stale` tells beforehand. Small Slug text on the
+  `TEXT_RASTER_TOLERANCE` changed): replay returns `.Stale`, `picture_stale` tells beforehand.
+  If a glyph is still waiting for atlas coverage, its temporary outline is valid only for the recording frame.
+  Small Slug text on the
   pixel grid (a unit-scale translation of the picture's space: a slot that only moves it) draws from the coverage atlas,
   as direct drawing does there; elsewhere (a turned or scaled slot) from its outlines. A slot whose text leaves the grid,
   or comes back to it, makes the picture stale too (`Picture_Slot.grid`), so that a replay always takes the path direct

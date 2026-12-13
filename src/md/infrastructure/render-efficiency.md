@@ -1,5 +1,11 @@
 # Render efficiency
 
+## Temporary glyph outlines
+
+An atlas miss can draw a temporary outline. With LCD text, its edge colours differ from the final coverage texture.
+Keep that recording valid through the current frame, even if the worker finishes before replay. Retry on the next
+frame, including after a budget skip that queued no job. An oversized glyph always uses outlines and needs no retry.
+
 The renderer (`src/render`, `src/draw`) already draws every shape from one quad with its distance computed per pixel
 (`rect.wgsl`, `rect.hlsl`), text from its outlines (Slug), only what changed (`draw/damage.fm`), and keeps filter
 results across frames (`draw/layer_cache.fm`). This file plans the next seven steps and records what each one found.
