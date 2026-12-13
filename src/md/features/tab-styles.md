@@ -2,7 +2,8 @@
 
 A flush Folder strip sits in a window caption. Use straight sides and short separators between inactive neighbours.
 The first flush tab starts at the content edge. It has no foot, so any leading space belongs to the caller.
-Square its leading corner only where it meets the strip edge. Use the same contour for keyboard focus.
+Square a top corner only where it meets the window edge. A sidebar divider or a scroll clip is not a window edge.
+Use the same contour for keyboard focus.
 The selected tab opens onto the panel below. The same surface also paints a drag preview.
 An unsplit dock can put its strip in another box. Use that box for keys, focus, layout and drop coordinates.
 Keep the body in the dock so a split can reclaim its own strips without moving either editor.
