@@ -1,5 +1,10 @@
 # Side panels that fold
 
+An open split takes one logical pixel in the layout. Its wider hit area overlaps the two panes.
+Focus, hover and drag change the rule's colour without changing its width. Only a collapsed strip
+needs space for a visible handle. A custom grip can explicitly reserve its own width.
+Use a flat rule under a pane toolbar. A groove adds a highlight that looks like a gap above the content.
+
 A side panel stands beside a content and folds to a rail: a narrow column of icons or marks. The views' side zones
 (`views.md`, Minimise), the settings' sidebar (`prefs_page`) and any split of a program (papier's list beside its
 preview, Wren's devtools) use one mechanism, in `src/ui/side_panel.fm`:

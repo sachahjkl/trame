@@ -283,6 +283,7 @@ rect, the same `inset` from both edges that meet there, with that radius: give i
 with (`box_drawn_radius`), and draw the control with the radius it returns. A box laid against its parent's corner takes
 the same rule (`box_drawn_radii`); a dialog's close cross is placed by it (the views' header, [views](views.md)).
 
+Markdown tables keep padding inside the cells. The first and last rows meet the frame's inner edge.
 What a rounded frame holds is never rounded a second time inside it: rows whose backgrounds run from side to side (a
 table's stripes, a list's zebra) are square (a row's hover and selection are a face inset in it, rounded on its own), and clipped to the frame's inside, where they take its curve at a corner. `clip_inside_open()`,
 first in the frame, and `clip_inside_close()`, last in it, clip what is drawn between them to the frame's rect a line in

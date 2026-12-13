@@ -43,13 +43,15 @@ if r.finished { save_settings(app) }
 - Keyboard: a Tab stop unless `o.no_keyboard`; the arrow keys of its axis move it by `o.step` (default 10 logical
   pixels; Ctrl: a fifth), Home and End go to the limits.
 - Resize cursor over it and while it is held, even when the pointer runs ahead of it.
-- Drawn as a rule along the middle of the grab area (`o.thickness` frame pixels, default 5 logical pixels), twice as
-  thick and in the accent colour while hot, held or focused from the keyboard. Nothing animates: no frame at rest.
+- An open splitter or pane handle takes one logical pixel. Hover, drag and keyboard focus change its colour only.
+  The grab area defaults to five logical pixels. Set `o.thickness` in frame pixels to change it.
+- Use `ui.hline(ui.fill(), flat = true)` between a toolbar and its pane for the same single line in all themes.
 - `o.fill` paints the grab area (a pane's colour: the handle looks part of it); `o.line_at` puts the rule at its
   `Start` or `End` instead of its `Middle`, where it is the edge of the next pane: one line, not two side by side.
 - `splitter_line(rect, at, th)` is where a handle of that rect draws its rule, and `splitter_line_width(scale)` its
   thickness at rest: what must line up with a rule takes its place from them, not from a computation of its own.
-- `o.flush` makes the handle its rule alone: the panes meet at it, so their own rules and a selected row reach it,
+- Splitters without a fill are flush by default. Set `o.flush = false` to reserve space for a custom grip.
+  With a flush splitter, the panes meet at the rule, so their own rules and a selected row reach it,
   with no strip of the handle beside it. It is grabbed as wide as `thickness` all the same: its hit area
   (`Box.hit_outset`) reaches over the panes' edges, where nothing of theirs is clickable.
 - Result: the signal (`dragging` while held), `changed` (the size changed this frame), `finished` (a drag, a reset or a

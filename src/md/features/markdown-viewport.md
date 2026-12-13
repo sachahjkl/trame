@@ -1,5 +1,9 @@
 # Long Markdown previews
 
+The table frame alone owns its corners. The row group, scroll box and rows must be square:
+the painter otherwise borrows a matching ancestor's radius. Keep vertical padding inside the cells
+so the first and last backgrounds meet the frame even with a rounded theme.
+
 Plume owns the scroll box and synchronises it with the editor. A nested virtual list takes the wheel,
 focus and selection from the document. Use only its height index. Prepare the index and list metadata
 on the parsing worker. The UI owns the resulting document after transfer.

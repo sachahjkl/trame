@@ -1,5 +1,7 @@
 # node_graph: a graph of nodes and links
 
+The graph fills its rectangle without an inset border. Use the surrounding pane to separate it from adjacent content.
+
 `ui.node_graph` shows a graph and lets the user edit it. A node is a box with a header (an icon, a title, a subtitle),
 ports on its sides (or on its top and bottom edges) and optional widgets. A link is a curve from an out port to an in port. The program owns the model:
 its nodes, links, selection and undo. The widget draws them and returns events. The program applies the events, and the

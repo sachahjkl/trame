@@ -1,5 +1,8 @@
 # The node graph
 
+The grid is a canvas, not an inset control. Fill it to the edge. The enclosing pane owns its
+boundaries so a divider never has a parallel rim or an inner shadow.
+
 `ui.node_graph` (`src/ui/node_graph*.fm`) draws a graph of nodes and links and turns the pointer and the keys into
 events. The program owns the model, the selection and the undo; the widget owns only the view's gesture. Two programs
 shape it: cliche edits a flow of image steps (links left to right, typed ports), Tower shows a swarm of agents (a tree
