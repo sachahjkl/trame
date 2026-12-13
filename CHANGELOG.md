@@ -5,6 +5,17 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.404.3] - 2026-12-13 13:51
+
+### Changed
+- **Icon buttons stay flat on hover.** Tab actions and disclosure arrows change colour without a raised frame.
+- **Pane dividers stay thin.** The pointer can still grab either side of the line. Hover and focus change its colour. Graphs meet the divider without an inset rim.
+
+### Fixed
+- **Scroll bars clear the inner frame.** Menu borders no longer cover the edge of the thumb.
+- **Buttons shrink back after a display change.** Toolbars no longer keep the height of a previous layout when moving to a lower display scale.
+- **Markdown rows meet the table border.** The first and last rows fill the frame without extra padding or rounded inner corners.
+
 ## [0.404.2] - 2026-12-13 12:22
 
 ### Fixed
@@ -6096,6 +6107,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.404.3]: https://github.com/sachahjkl/trame/releases/tag/v0.404.3
 [0.404.2]: https://github.com/sachahjkl/trame/releases/tag/v0.404.2
 [0.404.1]: https://github.com/sachahjkl/trame/releases/tag/v0.404.1
 [0.404.0]: https://github.com/sachahjkl/trame/releases/tag/v0.404.0
