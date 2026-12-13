@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.404.5] - 2026-12-13 14:40
+
+### Added
+- **Tab drop previews.** Applications can show an opaque tab without an outline or a focus mark over the destination strip.
+
 ## [0.404.4] - 2026-12-13 14:16
 
 ### Fixed
@@ -6112,6 +6117,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.404.5]: https://github.com/sachahjkl/trame/releases/tag/v0.404.5
 [0.404.4]: https://github.com/sachahjkl/trame/releases/tag/v0.404.4
 [0.404.3]: https://github.com/sachahjkl/trame/releases/tag/v0.404.3
 [0.404.2]: https://github.com/sachahjkl/trame/releases/tag/v0.404.2
