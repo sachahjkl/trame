@@ -82,6 +82,15 @@ twice counts once. The panels the text does not name are the app's to place: `do
 
 ## The dock space
 
+To share a window caption, build an empty box in the caption before `dock_begin`.
+Give it the remaining width and the full caption height. Pass its key as `Dock_Options.main_strip`.
+An unsplit main stack puts its tabs there. Its body uses all the dock space.
+For split stacks, omit the slot. Each pane keeps its own strip.
+
+Set `Tab_Surface.flush = true` for straight-sided Folder tabs on a tinted strip.
+For a separate tab, call `dock_tab_close(label, show)` at the end of its body.
+It returns true on a click. Supply the accessible label. With `show = false` the glyph disappears but its space stays.
+
 `dock_begin(d, id, o)` lays the dock out in the space's room (`o.size`, else the box's last layout, the window's at
 first; `next` sizes the box, `fill` by default), takes the input (a drop, the drag's targets, Escape, Ctrl+Tab, the
 corners of floating panels) and builds the strips, the handles and the floating panels' frames. `dock_end` draws the drop

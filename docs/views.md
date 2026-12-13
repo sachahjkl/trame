@@ -1,5 +1,10 @@
 # Views (`src/ui/views.fm`)
 
+For a document window, set `View_Options.external_strip_em` to the caption height in ems.
+In the external presentation, build the tab and its close button inside `if ui.view_header_tools(v) { ... }`.
+They replace the visible title and view close button. Keep calling `view_title` for the system title.
+The window retains its reattach control and native window controls. Zero selects the usual header.
+
 A **view** is a build procedure and its data, declared once by an id. The program opens it, closes it and reads its
 answer. The toolkit decides where it is built, and it remembers the presentation that the user chose, per id.
 
