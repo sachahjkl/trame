@@ -13,6 +13,9 @@ This guide walks through adding Trame to a Formula project, opening a window wit
 
 The default Windows build (Direct3D 12, DirectWrite, no AccessKit) uses only Formula's standard library, vendored bindings, and OS libraries. Fallback fonts (Roboto, Paper Mono, and widget icons) are embedded directly in the executable unless disabled.
 
+In CI, `setup-formula` and `setup-formula-linux` read the first available lock file:
+the project's `flake.lock`, then `ext/trame/flake.lock`, then the action repository's `flake.lock`.
+
 ## 2. Create a project
 
 ### Generate a local application on Linux

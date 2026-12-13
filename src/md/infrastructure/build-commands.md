@@ -1,5 +1,7 @@
 # A program's build, test and check commands
 
+The program can override Trame's Formula input. CI must use the program's lock first so it builds with the same compiler as Nix.
+
 Every program's tool had its own `run_build`, `run_test` and `run_check`: the same steps, written five times, and the
 copies drifted (one did not check macOS, one did not check its console launcher nor build its release without a console,
 one built its debug build otherwise, each ran the checks in another order). `toolbox.build_commands(o)` gives the three
