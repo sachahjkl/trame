@@ -219,12 +219,14 @@ try_fetch_release_native :: proc(root, out, file, stamp_file, asked, full_stamp,
 	return fetch_release_archive(root, NATIVE_ARCHIVE_NAME, NATIVE_LIB_FILE, RUST_STAMP, src_stamp, out, file, stamp_file, full_stamp, fmt.temp("{} ({})", NATIVE_NAME, asked))
 }
 
-// Downloads `archive_name` of the release tagged with the checkout's version, checks its .sha256 and the stamp
-// `stamp_name` it holds against `src_stamp`, and installs `lib_name` from it as `file` with `stamp_value` in `stamp_file`.
-// `what`: the library, as the log names it.
-fetch_release_archive :: proc(root, archive_name, lib_name, stamp_name, src_stamp, out, file, stamp_file, stamp_value, what: string) -> (ok: bool, reason: string) {
-	version, vwhy := toolkit_version(root)
-	if vwhy != "" || version == "" { return false, "toolkit version unreadable" }
+// Only the packaging job requests another release. Both paths verify the digest and source stamp.
+fetch_release_archive :: proc(root, archive_name, lib_name, stamp_name, src_stamp, out, file, stamp_file, stamp_value, what: string, from_version: string = "", publish: string = "") -> (ok: bool, reason: string) {
+	version := from_version
+	if version == "" {
+		current, vwhy := toolkit_version(root)
+		if vwhy != "" || current == "" { return false, "toolkit version unreadable" }
+		version = current
+	}
 	base := strings.trim_space(os.get_env(NATIVE_RELEASE_URL_ENV, context.temp_allocator))
 	if base == "" { base = NATIVE_RELEASE_URL_DEFAULT }
 	base = strings.trim_right(base, "/")
@@ -248,8 +250,57 @@ fetch_release_archive :: proc(root, archive_name, lib_name, stamp_name, src_stam
 	if why := install_verified_native_archive(archive_path, expected_sha, src_stamp, lib_name, out, file, stamp_file, stamp_value, stamp_name); why != "" {
 		return false, why
 	}
+	if publish != "" {
+		if os.copy_file(sha_path, join({publish, fmt.temp("{}.sha256", archive_name)})) != .None ||
+			os.copy_file(archive_path, join({publish, archive_name})) != .None {
+			_ = os.remove(join({publish, archive_name}))
+			return false, "cannot stage verified archive"
+		}
+	}
 	_ = os.write_standard_output(fmt.to_string("{} fetched from release v{}\n", what, version))
 	return true, ""
+}
+
+@(private)
+previous_native_release :: proc(text, current: string) -> string {
+	lines, _ := strings.split_lines(text, context.temp_allocator)
+	found := false
+	for line in lines {
+		if !strings.has_prefix(line, "## [") { continue }
+		end := strings.index_byte(line, ']')
+		if end <= 4 { return "" }
+		version := line[4:end]
+		if found { return version }
+		if version != current { return "" }
+		found = true
+	}
+	return ""
+}
+
+run_native_restore :: proc(args: []string) -> string {
+	root := toolkit_root()
+	out := toolbox.flag_value(args, "out", join({root, NATIVE_PACKAGE_OUT_DEFAULT}))
+	_ = os.make_directory_all(out)
+	for name in ([]string{NATIVE_ARCHIVE_NAME, VT_ARCHIVE_NAME}) {
+		if os.exists(join({out, name})) { return "native_restore needs an empty staging directory" }
+	}
+	current, why := toolkit_version(root)
+	if why != "" { return why }
+	log := os.read_entire_file(join({root, "CHANGELOG.md"}), context.temp_allocator) or { return "cannot read CHANGELOG.md" }
+	previous := previous_native_release(string(log), current)
+	if previous == "" { return "" }
+	work := unique_temp_dir("trame-release-check") or { return "cannot stage native libraries" }
+	defer _ = os.remove_all(work)
+	source := native_source_stamp(root) or { return "cannot compute native source stamp" }
+	for archive, i in ([]string{NATIVE_ARCHIVE_NAME, VT_ARCHIVE_NAME}) {
+		lib := i == 0 ? NATIVE_LIB_FILE : VT_LIB_FILE
+		name := i == 0 ? RUST_STAMP : VT_STAMP_FILE
+		stamp := i == 0 ? source : VT_STAMP
+		ok, reason := fetch_release_archive(root, archive, lib, name, stamp, work, join({work, lib}),
+			join({work, name}), stamp, archive, previous, out)
+		if !ok { _ = os.write_standard_output(fmt.to_string("build {} from source: {}\n", archive, reason)) }
+	}
+	return ""
 }
 
 // The native library with every part of this system (NATIVE_DEFAULT): what the toolkit's examples, tests and CI link.

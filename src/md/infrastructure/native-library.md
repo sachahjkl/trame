@@ -1,5 +1,12 @@
 # Native library caching and distribution
 
+## Release reuse
+
+GitHub isolates caches by tag. Use the preceding release in the tagged changelog as the source
+instead. The Rust and VT archives have independent stamps. A hit copies the verified archive
+unchanged. A missing file, a bad digest or a different stamp leaves that library for a cold build.
+Use a manual release run to rebuild both libraries after a toolchain or packaging change.
+
 The toolkit's Rust static library (`native/trame` -> `trame_native.lib` on Windows, `libtrame_native.a` on Linux) bundles text shaping, Mermaid, AccessKit (Windows), WebP, PDF, file search, and JPEG decoding. Cold fat-LTO builds take 7 minutes on Linux and 20 minutes on Windows, so every build path avoids compiling Rust unless `native/` actually changed.
 
 ## Source stamp
