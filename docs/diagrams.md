@@ -68,3 +68,23 @@ person picks the direction) does it in a task (`ui.task`) and keeps the result.
 `mermaid.layout(text, theme)` is `diagram` as `markdown.Diagrams.layout` takes it: a program gives it, and every closed
 ```` ```mermaid ```` block of the Markdown it shows becomes its diagram, laid out on a chore and kept
 ([markdown.md](markdown.md), "Mermaid diagrams").
+
+## mermaid: LaTeX equations
+
+Call `mermaid.math_layout(text, display)` on a worker. Pass `true` for display style or `false` for inline style.
+The same native `mermaid` feature provides MathRa and its STIX Two Math font.
+The drawing contains paths and rules. Set `svg.Draw_Options.recolor` to draw them in the text colour.
+
+The drawing's coordinates and `ascent` are in em. Pass the font size in pixels as the SVG scale.
+For inline math, place the drawing's top edge at `baseline_y - ascent * scale`.
+On success, free the drawing with `svg.destroy`.
+On failure, `why` describes the problem in temporary memory.
+The renderer rejects invalid LaTeX, input over 4,096 bytes, and drawings over its geometry limits.
+
+`native/mermaid` uses [MathRa](https://github.com/matheusmota-dev-br/mathra) 1.12.0 to lay out LaTeX equations.
+Trame uses the MIT option for MathRa's code. See [the MIT license](../native/mermaid/licences/mathra-LICENSE-MIT).
+MathRa embeds STIX Two Math, copyright 2001–2021 The STIX Fonts Project Authors.
+See [the SIL Open Font License 1.1](../native/mermaid/licences/STIXTwoMath-OFL.txt).
+Trame uses the MIT option for [roxmltree 0.20.0](../native/mermaid/licences/roxmltree-LICENSE-MIT)
+and [ttf-parser 0.25.1](../native/mermaid/licences/ttf-parser-LICENSE-MIT).
+Exact versions and SHA-256 are in `native/mermaid/Cargo.lock`.

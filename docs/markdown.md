@@ -94,6 +94,16 @@ A list item's marker sits in a column as wide as the widest of its list and leve
 column. A code block that is still being written (no closing fence yet) is shown as it grows; `Code.closed` says when it
 is done (a program draws a diagram only then).
 
+## LaTeX equations
+
+Set `app.diagrams.math_layout = mermaid.math_layout` before the first view. Use the same `Diagrams` lifetime as for Mermaid.
+The two layout callbacks work independently. Both use the native `mermaid` feature.
+
+In paragraphs, headings, quotes and list items, use `\(…\)` or `$…$` for inline math.
+Use `\[…\]` or `$$…$$` for a centred equation. A display can span lines in the same paragraph.
+Inline code and fenced code stay literal. While the worker runs, or if it rejects an equation, the view shows the source.
+Copying a formula includes its delimiters. See [the renderer limits](diagrams.md#mermaid-latex-equations).
+
 ## Mermaid diagrams
 
 A program that gives `View_Options.diagrams` sees each closed ```` ```mermaid ```` block as its diagram

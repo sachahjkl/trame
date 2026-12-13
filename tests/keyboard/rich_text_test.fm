@@ -31,6 +31,7 @@ Rx :: struct {
 	res:   ui.Rich_Result,
 	width: f32,
 	max_lines: int,
+	version: u64,
 }
 
 @(private = "file") SIZE :: [2]int{420, 240}
@@ -73,12 +74,12 @@ frame :: proc(f: ^Rx, events: []platform.Event = nil, draw_it: bool = false) -> 
 			ui.next({width = ui.px(f32(SIZE.x)), height = ui.px(f32(SIZE.y))})
 			if ui.column(id = "###page") {
 				ui.next({fixed_x = 10, fixed_y = 60, width = ui.px(f.width)})
-				f.res = ui.rich_paragraph("###rich", f.runs, f.max_lines)
+				f.res = ui.rich_paragraph("###rich", f.runs, f.max_lines, version = f.version)
 			}
 			ui.find_bar(ui.prev_box("###page"))
 		} else {
 			ui.next({fixed_x = 10, fixed_y = 10, width = ui.px(f.width)})
-			f.res = ui.rich_paragraph("###rich", f.runs, f.max_lines)
+			f.res = ui.rich_paragraph("###rich", f.runs, f.max_lines, version = f.version)
 		}
 	})
 	px: []u8
@@ -317,6 +318,7 @@ rich_cache_key_is_what_the_layout_depends_on :: proc(t: ^testing.T) {
 		r.font, r.size, r.bold, r.italic, r.code = 0, 0, false, false, false
 		r.color, r.background, r.edge = {}, {}, {}
 		r.underline, r.strike, r.link = false, false, ""
+		r.object = nil
 	}
 	testing.expect(t, ui.rich_layout_cached(a[:], c, 300) == ui.rich_layout_cached(b[:], c, 300), "the same content, the same layout")
 
@@ -334,7 +336,117 @@ rich_cache_key_is_what_the_layout_depends_on :: proc(t: ^testing.T) {
 	mem.free_all(context.temp_allocator)
 }
 
-// With a line height, every line is that tall and its baseline falls at the same place, whatever other face or size it holds.
+@(test)
+rich_object_wraps_and_selects_as_one :: proc(t: ^testing.T) {
+	sync.mutex_lock(&lock)
+	defer sync.mutex_unlock(&lock)
+	f := (mem.new(Rx) or_else nil)
+	defer mem.free(f)
+	if !testing.expect(t, open(f)) { return }
+	defer close(f)
+	c := ctx(f)
+	c.line_height = 22
+	source := "$x +\n y$ "
+	obj := ui.Rich_Object{size = {80, 60}, ascent = 45}
+	runs := []ui.Rich_Run{{text = "a "}, {text = source, style = {object = &obj}}, {text = "b"}}
+	l := ui.rich_layout(runs, c, 80)
+	defer ui.rich_layout_destroy(&l)
+	if !testing.expect_value(t, len(l.lines), 3) { return }
+	line := l.lines[1]
+	if !testing.expect_value(t, line.count, 1) { return }
+	fg := l.frags[line.first]
+	lo, hi := len(runs[0].text), len(runs[0].text) + len(source)
+	testing.expect_value(t, fg.run, 1)
+	testing.expect_value(t, fg.end, len(source))
+	testing.expect_value(t, fg.width, f32(80))
+	testing.expect_value(t, line.width, f32(80))
+	testing.expect(t, line.baseline - line.y >= 45 && line.y + line.height - line.baseline >= 15, "the baseline leaves room for the whole object")
+	testing.expect_value(t, ui.rich_index_at(&l, &f.fonts, runs, {fg.x + 39, line.y + 1}), lo)
+	testing.expect_value(t, ui.rich_index_at(&l, &f.fonts, runs, {fg.x + 41, line.y + 1}), hi)
+	_, x := ui.rich_caret(&l, &f.fonts, runs, hi, upstream = true)
+	testing.expect_value(t, x, fg.x + fg.width)
+	rects := ui.rich_range_rects(&l, &f.fonts, runs, lo + 1, hi - 1)
+	if testing.expect_value(t, len(rects), 1) {
+		testing.expect_value(t, rects[0].max.x - rects[0].min.x, fg.width)
+	}
+	testing.expect_value(t, ui.rich_text(runs)[lo:hi], source)
+	truncated := ui.rich_layout(runs[1:], c, 80, max_lines = 1)
+	defer ui.rich_layout_destroy(&truncated)
+	testing.expect(t, truncated.truncated && truncated.lines[0].count == 0, "an ellipsis cannot cut an object")
+
+	f.runs, f.width = runs[1:2], 92
+	mem.free(frame(f))
+	start, end := ui.Vec2{20, 20}, ui.Vec2{94, 20}
+	mem.free(frame(f, {{kind = .Mouse_Press, pos = start, button = .Left}}))
+	mem.free(frame(f, {{kind = .Mouse_Move, pos = end}}))
+	mem.free(frame(f, {{kind = .Mouse_Release, pos = end, button = .Left}}))
+	testing.expect_value(t, ui.selected_text(&f.s, context.temp_allocator), source)
+}
+
+@(test)
+rich_object_display_and_frame_paint :: proc(t: ^testing.T) {
+	sync.mutex_lock(&lock)
+	defer sync.mutex_unlock(&lock)
+	f := (mem.new(Rx) or_else nil)
+	defer mem.free(f)
+	if !testing.expect(t, open(f)) { return }
+	defer close(f)
+	Paint :: struct { count: int, pos, size: ui.Vec2, color: ui.Color }
+	paint :: proc(dc: ^draw.Context, user: rawptr, pos, size: ui.Vec2, color: ui.Color) {
+		p := (^Paint)(user)
+		p^ = {p.count + 1, pos, size, color}
+	}
+	first, second: Paint
+	one := ui.Rich_Object{size = {80, 60}, ascent = 45, display = true, user = &first, paint = paint}
+	two := one
+	two.user = &second
+	ink := ui.Color{1, 0, 0, 1}
+	f.runs = {{text = "before\n"}, {text = "$$x\n+y$$", style = {object = &one, color = ink}}, {text = "\nafter"}}
+	f.width, f.version = 132, 87
+	mem.free(frame(f, draw_it = true))
+	c := ctx(f)
+	a := ui.rich_layout_cached(f.runs, c, 120, version = 87)
+	plain := ui.rich_layout_cached(f.runs, c, 120)
+	if !testing.expect_value(t, len(a.lines), 3) { return }
+	line := a.lines[1]
+	fg := a.frags[line.first]
+	testing.expect_value(t, fg.x, f32(20))
+	testing.expect_value(t, first.count, 1)
+	testing.expect_value(t, first.pos, ui.Vec2{16 + fg.x, 16 + line.baseline - 45})
+	testing.expect_value(t, first.color, ink)
+
+	f.runs[1].object = &two
+	testing.expect(t, ui.rich_layout_cached(f.runs, c, 120, version = 87) == a, "new paint data reuses the geometry")
+	testing.expect(t, ui.rich_layout_cached(f.runs, c, 120) == plain, "content hash does not include paint data")
+	mem.free(frame(f, draw_it = true))
+	testing.expect_value(t, first.count, 1)
+	testing.expect_value(t, second.count, 1)
+	testing.expect_value(t, second.size, one.size)
+
+	two.size = {160, 120}
+	two.ascent = 90
+	b := ui.rich_layout_cached(f.runs, c, 120, version = 87)
+	testing.expect(t, a != b && b.lines[1].width == 120, "a stable version sees new object geometry")
+	testing.expect(t, ui.rich_layout_cached(f.runs, c, 120) != plain, "content hash includes object geometry")
+	mem.free(frame(f, draw_it = true))
+	testing.expect_value(t, second.size, ui.Vec2{120, 90})
+	testing.expect_value(t, second.pos, ui.Vec2{16, 16 + b.lines[1].baseline - 67.5})
+
+	f.runs[0].text, f.runs[2].text = "before", "after"
+	two.size, two.ascent = {79, 60}, 45
+	standalone := ui.rich_layout(f.runs, c, 120, align = .Right)
+	defer ui.rich_layout_destroy(&standalone)
+	if !testing.expect_value(t, len(standalone.lines), 3) { return }
+	testing.expect_value(t, standalone.frags[standalone.lines[1].first].x, f32(20.5))
+	display := ui.rich_layout_cached(f.runs, c, 120, version = 88)
+	two.display = false
+	inline := ui.rich_layout_cached(f.runs, c, 120, version = 88)
+	testing.expect(t, inline != display, "display mode changes geometry under the same version")
+	f.runs[1].object = nil
+	testing.expect(t, ui.rich_layout_cached(f.runs, c, 120, version = 88) != inline, "removing an object restores source layout")
+}
+
+// With a line height, every text-only line is that tall and its baseline falls at the same place.
 @(test)
 rich_line_height_is_even :: proc(t: ^testing.T) {
 	sync.mutex_lock(&lock)

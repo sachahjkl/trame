@@ -6,6 +6,8 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+mod math;
+
 pub const TRAME_MERMAID_ABI: u32 = 1;
 
 /// The SVG is in `out`.
@@ -65,10 +67,10 @@ pub unsafe extern "C" fn trame_mermaid_render(
     code
 }
 
-/// Gives back a buffer of trame_mermaid_render.
+/// Gives back a buffer of trame_mermaid_render or trame_math_render.
 ///
 /// # Safety
-/// `p` and `len` are what trame_mermaid_render gave (or null).
+/// `p` and `len` are what the renderer gave (or null).
 #[no_mangle]
 pub unsafe extern "C" fn trame_mermaid_free(p: *mut u8, len: usize) {
     if !p.is_null() {
