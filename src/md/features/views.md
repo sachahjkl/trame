@@ -1,6 +1,7 @@
 # Views: one content, four presentations
 
 An external window can use its header tools as a tab strip. Keep the system caption and window buttons.
+Use the same baseline as an attached strip. A dark dialog header separates a tab from its content.
 Only the visible title gives way. The window and its accessibility tree still identify the view.
 
 ## Keep readable content beside panels

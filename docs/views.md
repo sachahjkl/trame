@@ -1,6 +1,7 @@
 # Views (`src/ui/views.fm`)
 
 For a document window, set `View_Options.external_strip_em` to the caption height in ems.
+The caption draws a tab baseline. Supply the document background in `tabs_over` to join the selected tab to its content.
 In the external presentation, build the tab and its close button inside `if ui.view_header_tools(v) { ... }`.
 They replace the visible title and view close button. Keep calling `view_title` for the system title.
 The window retains its reattach control and native window controls. Zero selects the usual header.
