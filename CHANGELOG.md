@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.407.1] - 2026-12-13 19:21
+
+### Fixed
+- **Installer icons.** The installation dialog shows the program logo instead of an initial, even when the logo arrives after the dialog opens.
+
 ## [0.407.0] - 2026-12-13 19:04
 
 ### Added
@@ -6148,6 +6153,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.407.1]: https://github.com/sachahjkl/trame/releases/tag/v0.407.1
 [0.407.0]: https://github.com/sachahjkl/trame/releases/tag/v0.407.0
 [0.406.0]: https://github.com/sachahjkl/trame/releases/tag/v0.406.0
 [0.405.0]: https://github.com/sachahjkl/trame/releases/tag/v0.405.0
