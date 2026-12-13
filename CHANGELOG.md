@@ -5,6 +5,14 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.406.0] - 2026-12-13 18:39
+
+### Added
+- **Signed local test results.** A release can verify a Linux test run against its exact commit and expected suite totals.
+
+### Fixed
+- **Readable Mermaid labels.** Flowchart labels now use contrasting text on coloured nodes in both light and dark themes.
+
 ## [0.405.0] - 2026-12-13 17:08
 
 ### Added
@@ -6135,6 +6143,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.406.0]: https://github.com/sachahjkl/trame/releases/tag/v0.406.0
 [0.405.0]: https://github.com/sachahjkl/trame/releases/tag/v0.405.0
 [0.404.7]: https://github.com/sachahjkl/trame/releases/tag/v0.404.7
 [0.404.6]: https://github.com/sachahjkl/trame/releases/tag/v0.404.6
