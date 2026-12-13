@@ -561,6 +561,7 @@ after it; a mark at a row's end, under a column of right-aligned values, is a `c
 
 `dropdown(id, items, &selected, options)` takes the width from `next`. Otherwise it uses `dropdown_width(items, options)`.
 Both calls accept the same optional `Dropdown_Options`. Measure in the same style and density as the button.
+The natural width includes space between the frame and each outer icon.
 
 - Set `eyebrow` to show a smaller label above the choice. The wider line determines the text width.
 - Set `icons` to a slice of glyphs in item order. The button and list use `icon_font` (default: the application's icon font).

@@ -16,6 +16,9 @@
 
 ## Next
 
+- **Deliver unmapped X11 shortcuts.** Pass the typed character to applications even when a key has no named code.
+  This lets Plume handle Ctrl+ù on an AZERTY keyboard.
+
 - **Realign `froment.software`, `sacha.house`, downstream repos, and GitHub repository rename.** Rename the legacy
   repository to `sachahjkl/trame` (with a classic English tombstone notice at the old name), update
   `froment.software` and `sacha.house` descriptions to reference Trame, and realign all 12 downstream programs onto
