@@ -18,7 +18,9 @@ d: setup.Dialog
 
 // at a start, in a build: the dialog when there is something to do, unless the user answered already
 if setup.wanted(setup.facts(cfg), APP_VERSION, saved_choice) { setup.open(&d, cfg, logo) }
-// a logo made later (from a task's answer): set_logo, never Dialog.logo itself; shown from the next frame
+// Without a custom logo the dialog uses the window's ui.set_logo pictures.
+// prefs_page.install_frame follows Install.logo even after the dialog opens.
+// For a standalone dialog, use set_logo when a custom texture becomes available.
 setup.set_logo(&d, logo)
 // the vendor signs the header: "By <mark> <identity.vendor>", the name a link to cfg.vendor_url ("": the name alone).
 // logo_make makes a mark (or the logo) from a PNG's bytes; logo_destroy frees it before the renderer goes.
