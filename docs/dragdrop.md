@@ -120,6 +120,9 @@ each `Drop_*` (it returns the effect, and handles the `Drop` inside the call), s
 `drag_start` returns. This holds for every window of the thread while one of its drags runs, not only the source: a
 drag over another window of the program is answered at once too.
 
+Use `handler, user := platform.drop_sync_get(win)` before replacing a drop handler temporarily.
+After the drag, restore both with `platform.drop_sync_set(win, handler, user)`.
+
 ## Tests and remote control
 
 - `drag_script(win, steps)`: the next `drag_start` follows `steps` (client points; outside the client area = over

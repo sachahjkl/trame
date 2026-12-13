@@ -6,6 +6,10 @@ a window of its own, and sees on every system what follows the pointer and where
 
 ## Setting up
 
+For transfers inside one process, set `ended` and move the live tab there. With no payload,
+Trame offers a private marker. With no window factory, Wayland uses the drag icon.
+Trame restores the previous drop handler after the drag.
+
 For a custom strip, call `ui.tab_gap_shift(index, source, gap, extent)` with indices from the original layout.
 Use `-1` for a source or destination outside this strip. Animate the result with `ui.anim`.
 Pass the offset to `ui.strip_nudge`. Test the pointer against the original tab positions.

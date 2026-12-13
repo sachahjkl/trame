@@ -144,3 +144,10 @@ ui.tab_out_window_gone(&app.tab_out, win)       // a window closes
   until the release: it can use `Tab_Out` with the `Window` transport for its External drops.
 - The `Window` transport over two overlapping windows of the program picks the first registered bar under the point;
   the system's z-order is not read.
+
+## Local transfers
+
+A program can move its model in the end callback alone. The system still requires a nonempty
+offer, so supply a private marker when the program exports nothing. Use an icon if the program
+cannot open a carried window. The tab drag borrows each window's drop handler only for its lifetime.
+Restore the handler and its context together so file drops still work afterwards.

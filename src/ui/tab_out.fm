@@ -163,6 +163,7 @@ tab_out_move :: proc(m: ^Tab_Out, pos: Vec2, threshold: [2]f32, detach: f32) {
 		m.phase = .Lifted
 		src := m.from.window
 		m.transport = m.transport_set.? or_else tab_out_transport(platform.positions_known(src), platform.drag_carry_supported(src), m.cross_process)
+		if m.transport == .Carried && m.program.open == nil { m.transport = .Icon }
 		if m.transport == .Icon && m.renderer != nil { m.picture_asked = render.capture_request(m.renderer) }
 		tab_out_say(m, i18n.tr("Tab lifted"))
 	case .Lifted:
@@ -533,20 +534,33 @@ tab_out_system_drag :: proc(m: ^Tab_Out, image: Maybe(platform.Drag_Image)) {
 	// (the program's strings are borrowed for the call: a copy of the toolkit's lives through the drag)
 	given: platform.Drag_Data
 	if m.program.payload != nil { m.program.payload(m.program.user, m.tab, &given) }
+	// A local move has no exported data, but the system refuses an empty offer.
+	if platform.drag_data_empty(given) {
+		collections.append(&given.custom, platform.Drag_Entry{"application/x-trame-local-tab", "1"})
+	}
 	data := platform.drag_data_clone(given)
 	collections.destroy(&given.files)
 	collections.destroy(&given.custom)
 	defer platform.drag_data_destroy(&data)
-	windows := collections.array_make(^platform.Window, 0, context.temp_allocator)
+	// A nested repaint can reset the frame allocator during drag_start.
+	windows := collections.array_make(^platform.Window, 0, context.allocator)
+	defer collections.destroy(&windows)
 	for b in collections.to_slice(&m.bars) {
 		seen := false
 		for w in collections.to_slice(&windows) { if w == b.window { seen = true } }
 		if !seen && b.window != nil { collections.append(&windows, b.window) }
 	}
 	// (each window takes the drop while the drag runs; one that took no drops before takes none after)
-	was_target := (memory.make_slice(bool, windows.count, context.temp_allocator) or_else nil)
+	Target :: struct {
+		enabled: bool,
+		handler: platform.Drop_Sync,
+		user: rawptr,
+	}
+	previous := (memory.make_slice(Target, windows.count, context.allocator) or_else nil)
+	defer memory.free(previous, context.allocator)
 	for w, i in collections.to_slice(&windows) {
-		was_target[i] = platform.drop_target_enabled(w)
+		previous[i].enabled = platform.drop_target_enabled(w)
+		previous[i].handler, previous[i].user = platform.drop_sync_get(w)
 		platform.drop_target_enable(w, true)
 		platform.drop_sync_set(w, tab_out_sync, m)
 	}
@@ -555,8 +569,8 @@ tab_out_system_drag :: proc(m: ^Tab_Out, image: Maybe(platform.Drag_Image)) {
 	m.place, m.dropped = {}, false
 	effect, ok := platform.drag_start(src, data, {.Move}, image, carry)
 	for w, i in collections.to_slice(&windows) {
-		platform.drop_sync_set(w, nil, nil)
-		if !was_target[i] { platform.drop_target_enable(w, false) }
+		platform.drop_sync_set(w, previous[i].handler, previous[i].user)
+		if !previous[i].enabled { platform.drop_target_enable(w, false) }
 	}
 	if m.phase != .Lifted { return }   // (the frame callback cancelled it: the source went)
 	e := Tab_Out_End{tab = m.tab, from = m.from, window = m.window}
