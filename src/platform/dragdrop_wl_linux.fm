@@ -248,11 +248,11 @@ wl_drag_uris :: proc() -> string {
 @(private)
 wl_toplevel_drag_offered :: proc() -> bool { return wlc.toplevel_drag_manager != nil }
 
-// Converts a window-pixel grab point into the surface-local logical coordinates xdg_toplevel_drag_v1.attach takes.
+// Both drag roles use surface coordinates, including for hot spots outside the image.
 @(private)
-wl_toplevel_drag_offset :: proc(grab: [2]int, dpi_scale: f32) -> [2]i32 {
+wl_drag_logical :: proc(pixels: [2]int, dpi_scale: f32) -> [2]i32 {
 	scale := dpi_scale > 0 ? dpi_scale : 1
-	return {i32(math.round(f32(grab.x) / scale)), i32(math.round(f32(grab.y) / scale))}
+	return {i32(math.round(f32(pixels.x) / scale)), i32(math.round(f32(pixels.y) / scale))}
 }
 
 // Destroys the active xdg_toplevel_drag_v1 once the drag ended (dnd_drop_performed or cancelled), before wl_data_source
@@ -294,21 +294,38 @@ wl_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image:
 	if wl.proxy_get_version(src) >= WL_DND_ACTIONS_SINCE {
 		wl.proxy_marshal_flags(src, WL_DATA_SOURCE_SET_ACTIONS, nil, wl.proxy_get_version(src), 0, wl_actions_of(allowed))
 	}
-	// the picture: a surface the compositor moves with the pointer, its hot spot where the buffer is attached
-	icon, icon_buffer: Wl_Proxy
-	icon_offset: [2]int
+	icon, icon_buffer, viewport: Wl_Proxy
+	icon_offset: [2]i32
 	if img, has := image.?; has && drag_image_valid(img) {
-		fit, bgra := drag_image_bgra(img)
-		icon_buffer = wl_shm_buffer(fit.size, bgra)
+		fit := drag_image_fit(img, {DRAG_IMAGE_MAX_PX, DRAG_IMAGE_MAX_PX}, context.temp_allocator)
+		size := wl_drag_logical(fit.size, w.dpi_scale)
+		logical := [2]int{max(int(size.x), 1), max(int(size.y), 1)}
+		icon_offset = wl_drag_logical(fit.offset, w.dpi_scale)
+		icon = wl.proxy_marshal_flags(wlc.compositor, WL_COMPOSITOR_CREATE_SURFACE, wl.surface_interface, wl.proxy_get_version(wlc.compositor), 0, nil)
+		if icon != nil {
+			buffer_size, bgra := fit.size, fit.rgba
+			if logical != fit.size {
+				if wlc.viewporter != nil {
+					viewport = wl.proxy_marshal_flags(wlc.viewporter, WP_VIEWPORTER_GET_VIEWPORT, &wp_viewport_iface, wl.proxy_get_version(wlc.viewporter), 0, nil, icon)
+				}
+				if viewport != nil {
+					wl.proxy_marshal_flags(viewport, WP_VIEWPORT_SET_DESTINATION, nil, wl.proxy_get_version(viewport), 0, i32(logical.x), i32(logical.y))
+				} else {
+					buffer_size = logical
+					bgra = drag_image_resize(fit, logical.x, logical.y, context.temp_allocator)
+				}
+			}
+			drag_image_bgra(bgra)
+			icon_buffer = wl_shm_buffer(buffer_size, bgra)
+		}
 		if icon_buffer != nil {
-			icon = wl.proxy_marshal_flags(wlc.compositor, WL_COMPOSITOR_CREATE_SURFACE, wl.surface_interface, wl.proxy_get_version(wlc.compositor), 0, nil)
-			icon_offset = fit.offset
 			d := dnd_state(w)
 			d.image_held, d.image_size, d.image_offset = true, fit.size, fit.offset
 		}
 	}
 	defer {
 		wl_toplevel_drag_destroy()
+		if viewport != nil { wl.proxy_marshal_flags(viewport, WP_VIEWPORT_DESTROY, nil, wl.proxy_get_version(viewport), WL_MARSHAL_FLAG_DESTROY) }
 		if icon != nil { wl.proxy_marshal_flags(icon, WL_SURFACE_DESTROY, nil, wl.proxy_get_version(icon), WL_MARSHAL_FLAG_DESTROY) }
 		if icon_buffer != nil { wl.proxy_marshal_flags(icon_buffer, WL_BUFFER_DESTROY, nil, wl.proxy_get_version(icon_buffer), WL_MARSHAL_FLAG_DESTROY) }
 		if wlc.link == .Connected { wl.display_flush(wlc.display) }
@@ -321,7 +338,7 @@ wl_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image:
 					wl.proxy_get_version(wlc.toplevel_drag_manager), 0, nil, src)
 				if td != nil {
 					wlc.dnd_toplevel_drag = td
-					off := wl_toplevel_drag_offset(carry.grab, carry.window.dpi_scale)
+					off := wl_drag_logical(carry.grab, carry.window.dpi_scale)
 					wl.proxy_marshal_flags(td, XDG_TOPLEVEL_DRAG_ATTACH, nil, wl.proxy_get_version(td), 0,
 						cst.xdg_toplevel, off.x, off.y)
 				}
@@ -329,8 +346,8 @@ wl_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image:
 		}
 	}
 	wl.proxy_marshal_flags(wlc.data_device, WL_DATA_DEVICE_START_DRAG, nil, wl.proxy_get_version(wlc.data_device), 0,
-		src, st.surface, icon, wlc.button_serial)
-	if icon != nil {
+		src, st.surface, icon_buffer != nil ? icon : nil, wlc.button_serial)
+	if icon_buffer != nil {
 		// (from wl_surface v5 an offset in attach is a protocol error: wl_surface.offset says it)
 		v := wl.proxy_get_version(icon)
 		if v >= 5 {

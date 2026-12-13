@@ -6,6 +6,14 @@ a window of its own, and sees on every system what follows the pointer and where
 
 ## Setting up
 
+For a custom strip, call `ui.tab_gap_shift(index, source, gap, extent)` with indices from the original layout.
+Use `-1` for a source or destination outside this strip. Animate the result with `ui.anim`.
+Pass the offset to `ui.strip_nudge`. Test the pointer against the original tab positions.
+
+For a compact system drag image, capture the opaque title card with a margin on all sides.
+Call `ui.tab_preview_mask(image, margin, radius)` with physical pixel sizes. This replaces the margin and
+rounded corners with a soft black shadow. Set the pointer offset relative to the image including its margin.
+
 One `ui.Tab_Out` for the program (all its windows):
 
 ```formula

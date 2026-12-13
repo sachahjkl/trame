@@ -80,10 +80,12 @@ which a decoder library joining the multithreaded one first would make impossibl
 
 ### The drag image
 
-`Drag_Image{rgba, size, offset}`: straight RGBA, the hot spot (`offset`) is where the pointer is in the picture.
+`Drag_Image{rgba, size, offset}` takes straight RGBA. Give both the size and the hot spot in physical pixels
+of the source window. Measure the hot spot from the top left. It can lie outside the picture.
 `drag_image_fade(img, 0.7)` makes the usual translucent ghost, `drag_image_fit(img, {480, 480})` a copy that fits.
-After `drag_start`, `drag_image_held(win)` gives the size and hot spot the system holds (what it draws over every
-application).
+After `drag_start`, `drag_image_held(win)` reports the fitted size and hot spot in physical pixels.
+Wayland converts both to surface units at the source window's scale. A viewport keeps the full buffer resolution.
+Without a viewport, Trame resizes the buffer to the surface dimensions.
 
 ### A window that follows the drag (tearing off a tab)
 

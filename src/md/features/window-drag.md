@@ -24,6 +24,13 @@ knows neither the pointer's screen position nor the windows' order.
   makes the window at the drop, where the compositor places it.
 - Windows, X11, and other systems ignore `carry`: their programs move the window themselves.
 
+## Drag icons
+
+The icon has its own surface. It does not inherit the source window's scale. After fitting the image to the system
+limit, convert both its size and its signed hot spot from source pixels to surface units. Only the size has a minimum
+of one. Keep the fitted pixels for `drag_image_held` and let a viewport map the full buffer to the logical size.
+Without a viewporter, reduce the buffer to that size. An integer buffer scale alone fails for odd buffer dimensions.
+
 ## Refused
 
 - Moving the window with `xdg_toplevel.move` from the program: it needs a press on that window, and the press is on the

@@ -1,5 +1,12 @@
 # A tab dragged out of its bar (`ui.Tab_Out`)
 
+Keep the hit grid independent of the animated gap. Each program can use the same gap arithmetic
+with its own transport. Remove the held item before opening the destination slot. The gap index
+always addresses the original row, including the held item.
+
+An icon copied from the window needs its own alpha at the rounded corners and shadow.
+Only the opaque card belongs to the tab. Never carry the surrounding file names into another window.
+
 A person holds a tab and drags it. At every moment, on every system, they see two things: what they carry (it follows
 the pointer) and where it lands (a marker in a bar, or a new window). Before this piece each program had its own drag:
 Wren `src/browser/tab_drag.fm`, classeur `src/tab_drag.fm`, and the views' docking (`ui/docking.fm`,

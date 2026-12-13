@@ -16,12 +16,14 @@ time :: #import "std:temporal"
 #import "std:sys/linux"
 
 @(test)
-toplevel_drag_offset_scales_by_dpi :: proc(t: ^testing.T) {
-	testing.expect_value(t, wl_toplevel_drag_offset({60, 16}, 1.0), [2]i32{60, 16})
-	testing.expect_value(t, wl_toplevel_drag_offset({120, 32}, 2.0), [2]i32{60, 16})
-	testing.expect_value(t, wl_toplevel_drag_offset({45, 15}, 1.5), [2]i32{30, 10})
-	testing.expect_value(t, wl_toplevel_drag_offset({10, -10}, 0), [2]i32{10, -10})
-	testing.expect_value(t, wl_toplevel_drag_offset({-30, -15}, 1.5), [2]i32{-20, -10})
+drag_logical_scales_by_dpi :: proc(t: ^testing.T) {
+	testing.expect_value(t, wl_drag_logical({60, 16}, 1.0), [2]i32{60, 16})
+	testing.expect_value(t, wl_drag_logical({120, 32}, 2.0), [2]i32{60, 16})
+	testing.expect_value(t, wl_drag_logical({45, 15}, 1.5), [2]i32{30, 10})
+	testing.expect_value(t, wl_drag_logical({10, -10}, 0), [2]i32{10, -10})
+	testing.expect_value(t, wl_drag_logical({-30, -15}, 1.5), [2]i32{-20, -10})
+	testing.expect_value(t, wl_drag_logical({76, -19}, 1.25), [2]i32{61, -15})
+	testing.expect_value(t, wl_drag_logical({76, -19}, 1.875), [2]i32{41, -10})
 }
 
 @(private = "file")
@@ -49,6 +51,12 @@ Fake_Wl_Server :: struct {
 	attach_toplevel_id:  u32,
 	attach_x, attach_y:  i32,
 	expected_toplevel:   u32,
+	viewporter:          bool,
+	buffer_size:         [2]i32,
+	destination:         [2]i32,
+	icon_offset:         [2]i32,
+	viewport_destroyed:  bool,
+	icon_destroyed:      bool,
 }
 
 @(private = "file")
@@ -111,6 +119,7 @@ fake_wl_server_proc :: proc(data: rawptr) {
 	registry_id: u32
 	compositor_id, ddm_id, dd_id, xdg_base_id, tdm_id: u32
 	data_source_id, td_id: u32
+	shm, pool, viewporter, viewport, viewport_surface, icon: u32
 	// Map up to 4 surfaces to their xdg_surface + xdg_toplevel so commit triggers configure.
 	Surface_Role :: struct { surface, xdg_surface, xdg_toplevel: u32, configured: bool }
 	roles: [4]Surface_Role
@@ -136,13 +145,15 @@ fake_wl_server_proc :: proc(data: rawptr) {
 			fake_send_msg(c, 1, 1, {cb})     // wl_display.delete_id
 		case obj == 1 && opcode == 1: // wl_display.get_registry(registry)
 			registry_id = fake_get_u32(body[:], 0)
-			fake_send_global(c, registry_id, 1, "wl_compositor", 4)
+			fake_send_global(c, registry_id, 1, "wl_compositor", s.viewporter ? 5 : 4)
 			fake_send_global(c, registry_id, 2, "wl_seat", 5)
 			fake_send_global(c, registry_id, 3, "wl_data_device_manager", 3)
 			fake_send_global(c, registry_id, 4, "xdg_wm_base", 4)
 			if s.advertise_tdm {
 				fake_send_global(c, registry_id, 5, "xdg_toplevel_drag_manager_v1", 1)
 			}
+			fake_send_global(c, registry_id, 6, "wl_shm", 1)
+			if s.viewporter { fake_send_global(c, registry_id, 7, "wp_viewporter", 1) }
 		case obj == registry_id && opcode == 0: // wl_registry.bind(name, iface, ver, id)
 			name := fake_get_u32(body[:], 0)
 			slen := fake_get_u32(body[:], 4)
@@ -153,7 +164,26 @@ fake_wl_server_proc :: proc(data: rawptr) {
 			case 3: ddm_id = new_id
 			case 4: xdg_base_id = new_id
 			case 5: tdm_id = new_id
+			case 6: shm = new_id
+			case 7: viewporter = new_id
 			}
+		case obj == shm && opcode == 0: // wl_shm.create_pool
+			pool = fake_get_u32(body[:], 0)
+		case obj == pool && opcode == 0 && data_source_id != 0: // wl_shm_pool.create_buffer
+			s.buffer_size = {i32(fake_get_u32(body[:], 8)), i32(fake_get_u32(body[:], 12))}
+		case obj == viewporter && opcode == WP_VIEWPORTER_GET_VIEWPORT:
+			viewport = fake_get_u32(body[:], 0)
+			viewport_surface = fake_get_u32(body[:], 4)
+		case obj == viewport && opcode == WP_VIEWPORT_SET_DESTINATION:
+			s.destination = {i32(fake_get_u32(body[:], 0)), i32(fake_get_u32(body[:], 4))}
+		case obj == viewport && opcode == WP_VIEWPORT_DESTROY:
+			s.viewport_destroyed = viewport_surface == icon && !s.icon_destroyed
+		case obj == icon && opcode == WL_SURFACE_ATTACH:
+			s.icon_offset = {i32(fake_get_u32(body[:], 4)), i32(fake_get_u32(body[:], 8))}
+		case obj == icon && opcode == WL_SURFACE_OFFSET:
+			s.icon_offset = {i32(fake_get_u32(body[:], 0)), i32(fake_get_u32(body[:], 4))}
+		case obj == icon && opcode == WL_SURFACE_DESTROY:
+			s.icon_destroyed = true
 		case obj == ddm_id && opcode == 0: // create_data_source(id)
 			data_source_id = fake_get_u32(body[:], 0)
 		case obj == ddm_id && opcode == 1: // get_data_device(id, seat)
@@ -176,6 +206,7 @@ fake_wl_server_proc :: proc(data: rawptr) {
 			fake_send_msg(c, 1, 1, {td_id})
 			td_id = 0
 		case dd_id != 0 && obj == dd_id && opcode == 0: // wl_data_device.start_drag(source, origin, icon, serial)
+			icon = fake_get_u32(body[:], 8)
 			fake_record(s, .Start_Drag)
 			switch s.reply {
 			case .Cancel:
@@ -215,10 +246,12 @@ Fake_Client_Run :: struct {
 	drag_ok:     bool,
 	drag_effect: Maybe(Drop_Effect),
 	frame_calls: int,
+	image:       Maybe(Drag_Image),
+	held_size, held_offset: [2]int,
 }
 
 @(private = "file")
-run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Drag_Reply, carry_self: bool, dpi_scale: f32, grab: [2]int) -> (srv: Fake_Wl_Server, cli: Fake_Client_Run) {
+run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Drag_Reply, carry_self: bool, dpi_scale: f32, grab: [2]int, image: Maybe(Drag_Image) = nil, viewporter: bool = false) -> (srv: Fake_Wl_Server, cli: Fake_Client_Run) {
 	// (one fake compositor at a time: each sets WAYLAND_DISPLAY and owns the process's Wayland connection, wlc)
 	sync.mutex_lock(&env_lock); defer sync.mutex_unlock(&env_lock)
 	path := fmt.temp("/tmp/trame_xtd_{}_{}", posix.getpid(), advertise_tdm ? (carry_self ? 2 : 1) : 0)
@@ -236,7 +269,7 @@ run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Dr
 	if !testing.expect(t, (proc "contextless" (_fd: posix.FD, _addr: ^posix.sockaddr, _len: posix.socklen_t) -> posix.Result { return .OK if linux.socket_bind(i32(_fd), rawptr(_addr), u32(_len)) == 0 else .FAIL })(sock, (^posix.sockaddr)(&addr), size_of(addr)) == .OK, "unix socket bound") { return }
 	if !testing.expect(t, (proc "contextless" (_fd: posix.FD, _bl: i32) -> posix.Result { return .OK if linux.socket_listen(i32(_fd), _bl) == 0 else .FAIL })(sock, 2) == .OK, "unix socket listening") { return }
 
-	srv = Fake_Wl_Server{listener = sock, advertise_tdm = advertise_tdm, reply = reply}
+	srv = Fake_Wl_Server{listener = sock, advertise_tdm = advertise_tdm, reply = reply, viewporter = viewporter}
 	server := thread.create_and_start_with_data(rawptr(&srv), fake_wl_server_proc)
 
 	old_wl := posix.getenv("WAYLAND_DISPLAY")
@@ -251,7 +284,7 @@ run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Dr
 		}
 	}
 
-	cli = Fake_Client_Run{carry_self = carry_self, dpi_scale = dpi_scale, grab = grab}
+	cli = Fake_Client_Run{carry_self = carry_self, dpi_scale = dpi_scale, grab = grab, image = image}
 	client := thread.create_and_start_with_data(rawptr(&cli), proc(data: rawptr) {
 		_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 		c := (^Fake_Client_Run)(data)
@@ -272,7 +305,8 @@ run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Dr
 			frame = proc(u: rawptr) { (^Fake_Client_Run)(u).frame_calls += 1 },
 			user = c,
 		}
-		c.drag_effect, c.drag_ok = drag_start(src, d, {.Move}, carry = carry)
+		c.drag_effect, c.drag_ok = drag_start(src, d, {.Move}, c.image, carry)
+		c.held_size, c.held_offset, _ = drag_image_held(src)
 		if !c.carry_self { destroy_window(carried) }
 		destroy_window(src)
 		if wlc.display != nil {
@@ -294,6 +328,27 @@ run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Dr
 	thread.join(server)
 	thread.destroy(server)
 	return srv, cli
+}
+
+@(test)
+drag_icon_over_fake_wayland :: proc(t: ^testing.T) {
+	if !wayland_lib().ok { return }
+	pixels: [77 * 31 * 4]u8
+	img := Drag_Image{pixels[:], {77, 31}, {19, -6}}
+	s, c := run_fake_wayland_drag(t, false, .Cancel, true, 1.875, {}, img, true)
+	testing.expect(t, c.drag_ok && s.viewport_destroyed && s.icon_destroyed)
+	testing.expect_value(t, s.buffer_size, [2]i32{77, 31})
+	testing.expect_value(t, s.destination, [2]i32{41, 17})
+	testing.expect_value(t, s.icon_offset, [2]i32{-10, 3})
+	testing.expect_value(t, c.held_size, img.size)
+	testing.expect_value(t, c.held_offset, img.offset)
+
+	legacy, dropped := run_fake_wayland_drag(t, false, .Drop_Move, true, 2, {}, img)
+	testing.expect(t, dropped.drag_ok && legacy.icon_destroyed)
+	testing.expect_value(t, legacy.buffer_size, [2]i32{39, 16})
+	testing.expect_value(t, legacy.icon_offset, [2]i32{-10, 3})
+	testing.expect_value(t, dropped.held_size, img.size)
+	testing.expect_value(t, dropped.held_offset, img.offset)
 }
 
 // Verifies xdg-toplevel-drag-v1 wire order (get -> attach with DPI-scaled grab -> start_drag -> destroy toplevel drag
