@@ -536,7 +536,9 @@ use inferred or explicit literals. Atelier has no direct registration. No applic
 The user's rule: the docking machinery must not invade the screens. A view at rest adds nothing to what the program
 draws, except the header that a dialog always had. The rules:
 
-1. **A lone panel gives its height to its content.** The default (`panel.header = .Menu`) reserves no row.
+1. **Docking a window must leave a visible way back.** With `panel.header = .Auto`, a view whose home
+   is a dialog keeps a draggable header and its menu even when docked alone. The home survives layout restore.
+   A view whose home is a panel keeps its full height, as with explicit `.Menu`.
    The first em is a fallback for right clicks, not a hit target. The body gets its own menus first.
    With `.Hover` the same band reveals the head. It floats above the body so a pointer move never changes layout.
    Keep it through a drag and across its full height so the controls stay reachable. Build the head before the body
@@ -705,9 +707,9 @@ draws, except the header that a dialog always had. The rules:
    - **The free part of a panel's top area.** The strip's free part when the strip shows (two tabs, `tabs_always`, a
      zone minimised, a lone panel's hover), else the band at the body's top where a rest brings the strip
      (`VIEW_HOVER_EDGE_EM`). The top area is the body's too (ocn's sidebar has its server tabs there, each with its own
-     menu): the view's menu opens at the right press only when no clickable box lies under the press (the last
-     layout's hit: a tab, a body's button, whose menus open at the release), the press is on the stack with nothing
-     drawn over it, and nothing took it in that build (`context_take`: a body's block, a field's menu). It is read after
+     menu): free space opens the menu on press. Over clickable content without a header, wait for the click.
+     The body can claim the press with `context_take` or open a menu on release. Track the press across frames
+     so holding the button cannot transfer a claimed click to the panel. It is read after
      the stack's strip and body are built, so the body always asks first. Refused: opening it after any body's build
      regardless (it replaced the tab's menu, which opens at the release); a box of the band's own (it would cover the
      body's controls for clicks); the whole body (a right click in a list is the list's, and a body without a menu of

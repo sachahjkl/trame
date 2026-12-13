@@ -489,8 +489,9 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
   where F6 is read. A program without `views_frame` still has its dialogs and its internal windows; the panels of its
   frame float (internal windows) until it builds one, and the panels of its own spaces wait for them.
 - **A lone docked panel** uses `View_Options.panel.header` (`ui.View_Panel_Header`):
-  - `.Menu` (default): no header. Right-click a free spot in the first em of the body for the view's actions.
-    Buttons and context menus in the body take priority.
+  - `.Auto` (default): a docked dialog keeps a draggable header with a menu. A native panel uses `.Menu`.
+  - `.Menu`: no header. Right-click in the first em of the body for the view's actions.
+    If the content opens its own menu or claims the press with `context_take`, it takes priority.
   - `.Hover`: move the pointer into the first em to show the header over the content. The body keeps its size.
   - `.Always`: reserve a row above the body. Use this for tools that must stay visible.
   Multiple views, `tabs_always` and minimised tab strips always keep their tabs.
