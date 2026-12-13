@@ -772,8 +772,14 @@ without a title has no grip (section 2.5, rule 4). The drag starts past `DOCK_DR
 | an Internal window's header | the owner window | it moves |
 | an Internal window's header, a Panel's tab | a dock target (the dock's squares, edges and strips) | Panel at that target |
 | a Panel's tab | the owner window, no target | Internal, under the pointer, as large as the panel was (at most `DOCK_FLOAT_DEFAULT_EM`) |
-| any | outside the owner window | Windows and X11: External, at the pointer's screen position. Wayland: Internal, kept inside the window (no release outside is reported). |
-| an External window's header | the owner window's dock targets | Windows and X11: Panel at that target. Wayland: not possible; the Dock menu does it. |
+| any | outside the owner window | Windows and X11: External, at the pointer's screen position. Wayland: use the window target inside the owner. |
+| an External window's header | the owner window's dock targets | Panel at that target. On Wayland a panel grip starts a local system drag. |
+
+Wayland gives no screen coordinates. A panel stays shown until a local drop succeeds.
+Tab_Out carries the pressed part of the strip. Its gap counts the faded source until release.
+The owner's stack key identifies the space, edge and rank. Apply the gap once, before the move settles.
+Use Present so that refusal restores the source and the destination receives its state.
+The compositor reports both an empty desktop and Escape as cancellation. Only an accepted drop on the window target detaches a panel.
 | any | Escape during the drag | nothing moves (the dock's rule) |
 
 The drop targets show in the owner window while something is dragged: the frame's edges, the stacks of the frame's
@@ -1134,8 +1140,8 @@ View_Window_Ask :: struct { title: string, size: [2]int, at: Maybe([2]int), owne
 3. **Positions, at run time.** `platform.positions_known(w)` says whether the system gives a window its place and the
    pointer's (Windows, X11, offscreen: yes; Wayland: no). With it: a drag released outside the owner (its position
    outside the client area: the pointer is captured, or grabbed) opens the window there; a drag of an external
-   window's header moves it (`move_window`) and shows the owner's dock targets under the pointer. Without it: neither;
-   the Detach button and the menu do it, and the system's title bar moves the window.
+   window's header moves it (`move_window`) and shows the owner's dock targets under the pointer.
+   Without positions, the caption moves the window. A separate panel grip starts a system drag.
 4. **What follows the view.** Its data (the program's). Its box state: `state_carry(from, from_root, to, to_root)`
    pairs the named boxes of both subtrees by name (a name found twice in either is left alone) and copies the scroll
    and the focus. The presentations wrap the body differently (a dialog's body is its panel's children, an internal
@@ -1233,8 +1239,8 @@ ocn's `detached.fm`, inspecteur's `journal_window.fm` and `mission_window.fm`, a
 | What | Windows | X11 | Wayland |
 |---|---|---|---|
 | Place a window | `set_placement`: kept and given back | `move_window`, `set_placement`: kept and given back | Not possible. The compositor places it. `at` is not written. |
-| A drag released outside the owner | known (the pointer is captured) | known (the pointer is grabbed) | not reported: a drag out stays an Internal window |
-| An external window dragged onto the owner's targets | the toolkit reads the pointer during the system's move (`WM_MOVING`) | the toolkit moves the window itself and reads the pointer | not possible: the Dock menu does it |
+| A drag released outside the owner | known (the pointer is captured) | known (the pointer is grabbed) | not reported: use the window target inside the owner |
+| An external window dragged onto the owner's targets | the toolkit reads the pointer during the system's move (`WM_MOVING`) | the toolkit moves the window itself and reads the pointer | a panel grip starts a local system drag |
 | Parent hint | owner window (`GWLP_HWNDPARENT`) | `WM_TRANSIENT_FOR` | `xdg_toplevel.set_parent` (in `wl_protocol_linux.fm:305`) |
 | Least size | `WM_GETMINMAXINFO` | `WM_NORMAL_HINTS` | `xdg_toplevel.set_min_size` |
 | Activation | `SetForegroundWindow` with the input rules | `_NET_ACTIVE_WINDOW` | `xdg-activation-v1` with the owner's last input token |

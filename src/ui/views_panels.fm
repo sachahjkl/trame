@@ -190,6 +190,7 @@ views_space_begin :: proc(vs: ^Views, name: string, content: bool, o: View_Dock_
 	em := font_size()
 	views_ready(vs)
 	views_attach_state(vs, s)   // (a shared Views built in this window's frame: its panels may come here)
+	if vs.panel_drag.source != nil && vs.panel_drag.source.owner == s && key_press(.Escape) { vs.panel_drag.cancelled = true }
 	if name == "" {
 		views_settle_all(s)
 		s.views_frame_build = s.build_index
@@ -948,6 +949,9 @@ view_zone_fill :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, z: ^View_Zone_
 		// stacks keeps its view's width and passes the zone's edge)
 		stack := build_box({.Clip, .Fits_Width}, fmt.temp("###view_stack_{}", k))
 		sp.stacks[e][k], sp.stack_key[e][k] = stack.rect, stack.key
+		for r, i in list {
+			r.strip_build, r.strip_bar, r.strip_index = s.build_index, u64(stack.key), i
+		}
 		shown := list[len(list) - 1]
 		for r in list { if r.modal_name == sp.active[e][k] { shown = r } }
 		push_parent(stack)
@@ -966,7 +970,7 @@ view_zone_fill :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, z: ^View_Zone_
 		// (the shown view placed its zone's fold button in its last build: the head says Minimise no second time)
 		folds := shown.fold_built != 0 && shown.fold_built + 1 >= s.build_index
 		head: ^Box
-		if tabs || mode == .Always || overlay {
+		if tabs || mode == .Always || overlay || (vs.panel_drag.source != nil && vs.panel_drag.source.owner == s && vs.panel_drag.tabs.started) {
 			head = view_stack_head(vs, sp, e, k, list, shown, only >= 0, tabs, minimise = !folds)
 			if overlay { head.flags += {.Floating_Y}; head.fixed_pos.y = 0 }
 		}
@@ -1021,6 +1025,7 @@ view_stack_head :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, k: int, list:
 	if tabs {
 		view_head_tabs(vs, sp, e, k, list, shown, em, lead, minimised)
 	} else {
+		if vs.panel_drag.source == shown && vs.panel_drag.tabs.started { grab.transparency = 0.55 }
 		// a stack of one: its title where a tab's words stand (dock_content_inset), in a chosen tab's colour
 		title := text_shown(view_title_shown(shown))
 		spacer(px(lead + math.round(em * DOCK_TAB_PAD_EM)))
@@ -1043,6 +1048,9 @@ view_stack_head :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, k: int, list:
 	next({width = children_sum(0), height = pct(1), axis = .X, cross = .Center})
 	shown.strip_tools = build_box({}, "###view_strip_tools").key
 	view_stack_controls(vs, sp, e, k, list, shown, maxed, minimised, minimise)
+	if vs.panel_drag.source != nil && vs.panel_drag.source.owner == gs() && vs.panel_drag.tabs.started {
+		view_panel_slot(vs, list, ground, tabs)
+	}
 	return ground
 }
 
@@ -1061,6 +1069,8 @@ view_head_tabs :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, k: int, list: 
 			on := r == shown
 			title := text_shown(view_title_shown(r))
 			tb := tab_box(fmt.temp("###view_tab_{}", r.modal_name), on)
+			r.strip_rect = tb.rect
+			if vs.panel_drag.source == r && vs.panel_drag.tabs.started { tb.transparency = 0.55 }
 			if on { strip_reveal(tb) }   // (a tab its "+" opened at the end, or one a command showed, comes into view)
 			closed_tab := false
 			if parent(tb) { if tab_body() {
@@ -1403,6 +1413,10 @@ view_panel_build :: proc(vs: ^Views, sp: ^View_Space, r: ^View_Record, rail: boo
 	tabs_over_end()
 	s.view_keys_root = keys_root
 	pop_parent()
+	if r.carry_panel {
+		view_carry(r, .External, .Panel)
+		r.carry_panel = false
+	}
 	inside := view_focus_inside(s, body.key)
 	// (opened again: the focus to its first stop, unless it is in it already; view_apply)
 	if r.focus_in {
@@ -1451,8 +1465,15 @@ view_head_icon :: proc(id, glyph, label: string) -> (clicked: bool) {
 // takes the view out as an internal window under the pointer (its drop on a target docks it again). Elsewhere it does
 // nothing: a dialog and an internal window move by the toolkit's header, a panel among tabs by its tab.
 view_drag_handle :: proc(v: ^View, b: ^Box) {
-	if v.presentation != .Panel || b == nil { return }
+	if b == nil { return }
 	r := v.record
+	if v.presentation == .External && !views_positions(r.vs, gs().window) {
+		b.flags += {.Clickable}
+		sig := signal(b)
+		if sig.dragging { view_panel_lift(r.vs, r, b, sig, font_size()) }
+		return
+	}
+	if v.presentation != .Panel { return }
 	b.flags += {.Clickable}
 	sig := signal(b)
 	if sig.dragging { view_panel_drag(r.vs, r, b.key, sig, font_size()) }
@@ -1465,6 +1486,7 @@ view_panel_drag :: proc(vs: ^Views, r: ^View_Record, from: Key, sig: Signal, em:
 	if vs.drag_locked { return }
 	d := sig.drag_delta
 	if r.machine.state != .Shown || math.sqrt(d.x * d.x + d.y * d.y) < DOCK_DRAG_EM * em { return }
+	if view_panel_lift(vs, r, box_from_key(from), sig, em) { return }
 	most := DOCK_FLOAT_DEFAULT_EM * em
 	size := most
 	// (a tab never shown has no body: the default size; one shown: as large as it was, the default at most)
@@ -1609,7 +1631,11 @@ view_target_drop :: proc(vs: ^Views, r: ^View_Record, t: View_Target) {
 	if sp, known := collections.get(&vs.spaces, place.space); known {
 		if x, maxed := sp.mem.max.?; maxed && (!sp.max_seen || (place.edge != x.edge && place.edge not_in x.keep)) { view_space_max_set(vs, sp, nil) }
 	}
-	view_apply(vs, r, {kind = .Drop, as = .Panel, place = place})
+	if r.machine.state == .Shown {
+		view_apply(vs, r, {kind = .Present, as = .Panel, place = place})
+	} else {
+		view_apply(vs, r, {kind = .Drop, as = .Panel, place = place})
+	}
 	view_space_activate(vs, r)
 }
 
@@ -1641,6 +1667,16 @@ views_build_targets :: proc(s: ^State) {
 	dragged := false
 	p := mouse_pos()
 	for vs in collections.to_slice(&s.views_attached) {
+		d := &vs.panel_drag
+		if d.source != nil && (d.source.owner == s || d.source.w_state == s) {
+			if key_press(.Escape) { d.cancelled = true }
+			if d.source.owner == s && d.tabs.started {
+				view_panel_background(vs, s)
+				if d.tabs.place.bar != 0 { return }
+				dragged = true
+				p = d.tabs.place.window == s.window ? d.tabs.pointer : {-1, -1}
+			}
+		}
 		for r in collections.to_slice(&vs.records) {
 			if r.owner != s || r.machine.state != .Dragged { continue }
 			dragged = true

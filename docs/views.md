@@ -356,8 +356,14 @@ ui.views_set_windows(&app.views, session.view_windows(s))        // a test (docs
 - **Drags** where the system gives positions (`platform.positions_known`: Windows, X11; not Wayland, asked at run
   time): a floating window's header let go outside the owner opens the view in a window there; an external window's
   header moves the window, and the owner shows its dock targets while the pointer is over it: let go on one, the view
-  docks there and its window closes. On Wayland the system's title bar moves the window; the buttons and the menus move
-  the view.
+  docks there and its window closes.
+- **Wayland panels.** Drag a docked tab onto the window icon in the upper right of the owner to detach it.
+  Drag the grip on the detached panel onto a dock strip. The accent line marks the insertion point.
+  The source stays visible until release. Escape or a drop outside the owner cancels the transfer.
+  The caption still moves the window. For a custom strip, call `ui.view_drag_handle(v, box)` on its grip.
+  `host.view_windows` supplies the renderer and redraws both windows during the drag.
+  For a custom backend, set `View_Windows.renderer` and `drag_frame(user, state)`.
+  Draw only the requested state in that callback. Call `views_windows_step` after each normal frame, including detached windows.
 - `View_Options.moved(data, win)`: called when the view is shown in another window of the system than before (a native
   child window follows it). The scroll and the focus of the named boxes follow it (`state_carry`); the program's data
   is the program's.
