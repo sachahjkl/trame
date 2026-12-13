@@ -4,6 +4,9 @@ On a release, `trame native_restore -out:build/release` checks the preceding rel
 archives for this platform. It copies each archive only after checking its SHA-256 and embedded
 source stamp. The workflow builds missing archives. A manual run builds both from source.
 
+If a new Trame release has no checksum yet, application builds try the preceding release.
+The library must match the current source stamp. Otherwise the application builds it locally.
+
 A program's executable holds the toolkit's code that the program reaches, and nothing else: the Formula compiler emits no
 procedure that nothing calls. Some parts are reached by every program, through calls that stay in a release build or
 data that a widget loads; each of these is behind a define, and a program's tool chooses them once in

@@ -23,7 +23,10 @@ Because `trame_native` is a static archive, an archive compiled with all OS defa
 
 1. **`TRAME_NATIVE_PREBUILT`**: If set (e.g. a Nix store path from `nix build .#native`) and its `STAMP` matches the current `native/` source stamp, copy its archive into `build/native/` and write `STAMP`.
 2. **Local `build/native/`**: If the existing library and `STAMP` match the current sources (and requested profile), skip compilation.
-3. **GitHub Release auto-fetch**: Unless `-force`, `TRAME_NATIVE_BUILD_LOCAL=1`, or an explicit non-release `-profile:` is passed, fetch `trame-native-<os>-x64.<ext>.sha256` and `trame-native-<os>-x64.<ext>` from the release tagged `v<ui.VERSION>`. Verify the archive SHA-256, extract into a temporary directory, and verify that the extracted `STAMP` equals the local source stamp. Any mismatch (including local or unreleased edits to `native/`), network error, or 404 falls through to Cargo with zero stale-binary risk.
+3. **GitHub Release auto-fetch**: Unless `-force`, `TRAME_NATIVE_BUILD_LOCAL=1`, or an explicit non-release
+   profile is set, try the current release. A tag can exist before its checksum arrives. Only in that case,
+   try the preceding release from the checkout's changelog once. Verify the SHA-256 and the embedded
+   stamp against the current sources. Never substitute another archive after a verification failure.
 4. **Local `cargo build`**: Compile locally with `--release` (fat LTO, `codegen-units = 1` for shipping releases) or `--profile ci` (`lto = false`, `codegen-units = 16` for CI and non-release development builds via `-profile:ci` / `-fallback-profile:ci` / `TRAME_NATIVE_PROFILE=ci`). On Windows, `llvm-nm --defined-only -A` locates every archive member defining `rust_eh_personality` so symbol renaming works both with and without fat LTO.
 
 ## Release archives and glibc floor
