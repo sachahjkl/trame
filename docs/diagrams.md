@@ -66,7 +66,7 @@ person picks the direction) does it in a task (`ui.task`) and keeps the result.
 ### In Markdown
 
 `mermaid.layout(text, theme)` is `diagram` as `markdown.Diagrams.layout` takes it: a program gives it, and every closed
-```` ```mermaid ```` block of the Markdown it shows becomes its diagram, laid out on a chore and kept
+Markdown code block marked `mermaid` becomes a diagram, laid out on a chore and kept
 ([markdown.md](markdown.md), "Mermaid diagrams").
 
 ## mermaid: LaTeX equations
