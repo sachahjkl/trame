@@ -36,7 +36,7 @@ while the drag blocked the thread, so nothing moved and no bar showed a marker.
 |---|---|---|
 | Windows, X11 | `Window` | a real window: `program.open` makes it when the tab leaves its bar; the toolkit moves it at each move |
 | Wayland with xdg-toplevel-drag | `Carried` | a real window, attached to a system drag; the compositor moves it |
-| Wayland without it | `Icon` | the tab alone below the pointer |
+| Wayland without it | `Icon` | the tab held at the original press point |
 | any, `cross_process` set | `Icon` | as above: only a system drag reaches another process |
 
 `program.open` returns the source window itself for a tab alone in its window. Nothing is detached for `Icon` until
@@ -93,7 +93,9 @@ its live region.
 ## The icon (`tab_out_icon`)
 
 - Capture only the tab at lift. Reading a window-sized picture for a tab scales with the whole display
-  and exposes document content. Put the tab below the pointer so the insertion point stays visible.
+  and exposes document content. Add the shadow margin to both press coordinates so the tab does not jump.
+  On Wayland, a bar that draws the insertion preview replaces the floating image. Otherwise a wide card
+  covers the intended slot and its neighbours. Restore the same image on leave, without a second offset.
 - Keep the tab opaque. Replace the corner pixels and outer margin before the system sees the image.
 - Each window owns its readback. Poll it in the source build, while the shared renderer holds that
   surface. Between frames the renderer can hold a different window.

@@ -91,11 +91,14 @@ Without a viewport, Trame resizes the buffer to the surface dimensions.
 
 On Windows and X11 a program moves a torn-off window itself (`move_window`, from the pointer's screen position). On
 Wayland a client can neither move a window nor know the pointer's screen position: `drag_start(..., carry =
-Drag_Carry{window, grab, frame, user})` asks the compositor to move `window` with the pointer, held at `grab` (window
+Drag_Carry{window = window, grab = grab, frame = frame, user = user})` asks the compositor to move `window` with the pointer, held at `grab` (window
 pixels from its top left, scaled to logical surface units), while the drag runs (`xdg-toplevel-drag-v1`).
-`drag_carry_supported(win)` says whether the compositor offers it; without it `carry` is ignored, and the program makes
+`drag_carry_supported(win)` says whether the compositor offers it. Without it, the program makes
 the window at the drop instead. Both a newly detached window and the source window itself (`carry.window == win`, for a
 single-tab window) can be carried.
+
+On Wayland, set `carry.preview_drawn` to a pointer to a Boolean that lives through `drag_start`.
+Set it to true when your target draws a replacement preview. Clear it on leave to restore the floating image.
 
 ```formula
 if platform.drag_carry_supported(src.win) {

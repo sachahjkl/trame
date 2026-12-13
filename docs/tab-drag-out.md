@@ -14,9 +14,17 @@ For a custom strip, call `ui.tab_gap_shift(index, source, gap, extent)` with ind
 Use `-1` for a source or destination outside this strip. Animate the result with `ui.anim`.
 Pass the offset to `ui.strip_nudge`. Test the pointer against the original tab positions.
 
+On Wayland, `ui.tab_out_marker` replaces the floating image with the insertion preview.
+If you draw the preview yourself, set `m.preview_drawn = true` when you draw it.
+Trame clears the flag when the insertion position changes or the drag ends.
+
+For a cropped tab without margins, call `ui.tab_preview_image(picture, grab)` with the press relative to the tab.
+Free the returned image's pixels after the drag. The original capture stays yours.
+
 For a compact system drag image, capture the opaque title card with a margin on all sides.
 Call `ui.tab_preview_mask(image, margin, radius)` with physical pixel sizes. This replaces the margin and
-rounded corners with a soft black shadow. Set the pointer offset relative to the image including its margin.
+rounded corners with a soft black shadow. Add the margin to both coordinates of the original press.
+If the card is smaller than the tab, scale the press coordinates to the card before adding the margin.
 
 One `ui.Tab_Out` for the program (all its windows):
 
