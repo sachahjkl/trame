@@ -5,6 +5,20 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.403.0] - 2026-12-13 08:38
+
+### Added
+- **Make room for dragged tabs.** Custom tab strips can slide neighbours while keeping drop targets stable. A rounded drag preview can hide the content behind its shadow.
+- **Search documents and edit text with Linux screen readers.** AT-SPI clients can search controls and embedded documents with Collection. EditableText supports text replacement, insertion, deletion and clipboard operations in writable fields.
+
+### Changed
+- **Keep document content out of tab previews.** The system drag shows the tab below the pointer and leaves the drop position visible.
+
+### Fixed
+- **Return a tab to another window.** A program can move a live tab without exporting its contents. File drops keep working after the tab drag.
+- **Drag images on scaled Wayland displays.** The image now follows the source window's scale and stays under the pointer at the chosen hot spot.
+- **Drops between windows on Hyprland.** Wayland windows now accept negotiated drops when the compositor sends the chosen action only before the pointer enters the window.
+
 ## [0.402.0] - 2026-12-12 23:03
 
 ### Added
@@ -6055,6 +6069,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.403.0]: https://github.com/sachahjkl/trame/releases/tag/v0.403.0
 [0.402.0]: https://github.com/sachahjkl/trame/releases/tag/v0.402.0
 [0.401.0]: https://github.com/sachahjkl/trame/releases/tag/v0.401.0
 [0.400.0]: https://github.com/sachahjkl/trame/releases/tag/v0.400.0
