@@ -36,7 +36,7 @@ while the drag blocked the thread, so nothing moved and no bar showed a marker.
 |---|---|---|
 | Windows, X11 | `Window` | a real window: `program.open` makes it when the tab leaves its bar; the toolkit moves it at each move |
 | Wayland with xdg-toplevel-drag | `Carried` | a real window, attached to a system drag; the compositor moves it |
-| Wayland without it | `Icon` | the drag icon: the tab over a thumbnail of its content, translucent |
+| Wayland without it | `Icon` | the tab alone below the pointer |
 | any, `cross_process` set | `Icon` | as above: only a system drag reaches another process |
 
 `program.open` returns the source window itself for a tab alone in its window. Nothing is detached for `Icon` until
@@ -92,12 +92,11 @@ its live region.
 
 ## The icon (`tab_out_icon`)
 
-- The source window's frame is captured once, at the lift (`render.capture_request` on `Tab_Out.renderer`, the whole
-  frame). The tab and the content are cut from it. One capture holds both, so the parts match. The content is the
-  window's part beyond the bar: below a row of tabs, to the right of a sidebar.
-- The tab at its size at the top, the content under it scaled to `TAB_OUT_ICON_WIDTH_PX` and cut at
-  `TAB_OUT_ICON_HEIGHT_PX`, a 1 px border in the theme's border colour around the shape of both, and
-  `TAB_OUT_ICON_ALPHA` over the whole. The hot spot is where the tab was held.
+- Capture only the tab at lift. Reading a window-sized picture for a tab scales with the whole display
+  and exposes document content. Put the tab below the pointer so the insertion point stays visible.
+- Keep the tab opaque. Replace the corner pixels and outer margin before the system sees the image.
+- Each window owns its readback. Poll it in the source build, while the shared renderer holds that
+  surface. Between frames the renderer can hold a different window.
 - The capture is asynchronous. `tab_out_run` waits up to `TAB_OUT_PICTURE_FRAMES` turns, then starts without it: a
   plate of the tab's size in the accent. The icon cannot change once the drag runs.
 - The theme's colours are read in the builds (`tab_out_bar`): the icon is made between frames, where no theme is

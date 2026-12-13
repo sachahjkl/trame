@@ -164,7 +164,10 @@ tab_out_move :: proc(m: ^Tab_Out, pos: Vec2, threshold: [2]f32, detach: f32) {
 		src := m.from.window
 		m.transport = m.transport_set.? or_else tab_out_transport(platform.positions_known(src), platform.drag_carry_supported(src), m.cross_process)
 		if m.transport == .Carried && m.program.open == nil { m.transport = .Icon }
-		if m.transport == .Icon && m.renderer != nil { m.picture_asked = render.capture_request(m.renderer) }
+		if m.transport == .Icon && m.renderer != nil {
+			r := m.tab_rect
+			m.picture_asked = render.capture_request(m.renderer, {int(r.min.x), int(r.min.y), max(1, int(r.max.x-r.min.x)), max(1, int(r.max.y-r.min.y))})
+		}
 		tab_out_say(m, i18n.tr("Tab lifted"))
 	case .Lifted:
 	}
@@ -313,6 +316,9 @@ tab_out_tell :: proc(m: ^Tab_Out) {
 
 @(private = "file")
 tab_out_reset :: proc(m: ^Tab_Out) {
+	if m.picture_asked && m.renderer != nil && m.renderer.surface_handles == platform.native_surface_handles(m.from.window) {
+		render.capture_cancel(m.renderer)
+	}
 	memory.free(m.picture.rgba, context.allocator)
 	m.phase, m.out, m.started, m.tab, m.dropped = .Idle, false, false, 0, false
 	m.from, m.place, m.window, m.window_grab = {}, {}, nil, {}
@@ -435,7 +441,7 @@ tab_out_window_gone :: proc(m: ^Tab_Out, win: ^platform.Window) {
 tab_out_destroy :: proc(m: ^Tab_Out) {
 	for b in collections.to_slice(&m.bars) { collections.destroy(&b.edges) }
 	collections.destroy(&m.bars)
-	memory.free(m.picture.rgba, context.allocator)
+	tab_out_reset(m)
 	m^ = {}
 }
 
@@ -444,8 +450,11 @@ tab_out_track :: proc(m: ^Tab_Out, s: ^State) {
 	m.tracked = s.build_index
 	// (a system drag holds the pointer: the drop answers say where it is)
 	if m.started && m.transport != .Window { return }
+	// The source surface is bound here. Between frames the renderer can hold another window.
+	tab_out_picture_poll(m)
 	if key_press(.Escape) { tab_out_cancel(m); return }
 	tab_out_move(m, mouse_pos(), platform.drag_threshold(m.from.window), TAB_OUT_DETACH_EM * font_size())
+	if m.picture_asked { s.anim_busy = true; wake_within(s, 1) }
 	if .Left not_in s.buttons_down { tab_out_release(m) }
 }
 
@@ -472,7 +481,7 @@ tab_out_run :: proc(m: ^Tab_Out) {
 	tab_out_tell(m)
 	defer tab_out_tell(m)
 	if m.phase != .Lifted || !m.out || m.started { return }
-	tab_out_picture_poll(m)
+	if m.renderer != nil && m.renderer.surface_handles == platform.native_surface_handles(m.from.window) { tab_out_picture_poll(m) }
 	switch m.transport {
 	case .Window:
 		m.started = true
@@ -500,25 +509,30 @@ tab_out_picture_poll :: proc(m: ^Tab_Out) {
 	pixels, size, status := render.capture_poll(m.renderer)
 	#partial switch status {
 	case .Ready:
+		m.picture_asked = false
 		m.picture = {pixels, size, {}}
 	case .Failed, .None:
 		m.picture_asked = false
 	}
 }
 
-// The icon: the tab and the content beyond its bar cut from the window's picture; without one, a plate of the tab's size.
+// The capture contains the tab alone. Its shadow must not include neighbouring pixels.
 @(private = "file")
 tab_out_icon_of :: proc(m: ^Tab_Out) -> platform.Drag_Image {
-	border := m.icon_border
 	if !platform.drag_image_valid(m.picture) {
-		return tab_out_icon(m.picture, m.tab_rect, {}, m.grab, border, m.icon_plate)
+		return tab_out_icon(m.picture, m.tab_rect, {}, m.grab, m.icon_border, m.icon_plate)
 	}
-	content: Rect
-	if b := tab_out_bar_find(m, m.from.window, m.from.bar); b != nil {
-		size := Vec2{f32(m.picture.size.x), f32(m.picture.size.y)}
-		content = b.vertical ? Rect{{b.rect.max.x, 0}, size} : Rect{{0, b.rect.max.y}, size}
+	size := m.picture.size
+	pad := max(1, size.y / 5)
+	w, h := size.x + 2 * pad, size.y + 2 * pad
+	pixels := memory.make_slice(u8, w * h * 4, context.allocator) or_else nil
+	for y in 0 ..< size.y {
+		at := ((y + pad) * w + pad) * 4
+		copy(pixels[at:][:size.x * 4], m.picture.rgba[y * size.x * 4:][:size.x * 4])
 	}
-	return tab_out_icon(m.picture, m.tab_rect, content, m.grab, border, {})
+	img := platform.Drag_Image{pixels, {w, h}, {int(m.grab.x) + pad, -size.y / 2}}
+	tab_preview_mask(img, pad, pad)
+	return img
 }
 
 @(private = "file")

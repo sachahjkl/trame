@@ -29,7 +29,7 @@ app.tab_out = ui.Tab_Out{
 		ended   = tab_ended,     // acts on the end: Moved, New_Window, Taken, Cancelled
 		user    = app,
 	},
-	renderer = &app.renderer,    // the drag icon's picture (nil: a plate of the tab's size)
+	renderer = &app.renderer,    // capture the tab alone (nil: a plate of the tab's size)
 }
 ```
 
