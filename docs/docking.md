@@ -88,6 +88,8 @@ An unsplit main stack puts its tabs there. Its body uses all the dock space.
 For split stacks, omit the slot. Each pane keeps its own strip.
 
 Set `Tab_Surface.flush = true` for straight-sided Folder tabs on a tinted strip.
+The first flush tab starts at the strip edge. Align the strip with the content below it.
+The upper left corner is square at that edge. Tabs inside the strip keep their rounded corners.
 For a separate tab, call `dock_tab_close(label, show)` at the end of its body.
 It returns true on a click. Supply the accessible label. With `show = false` the glyph disappears but its space stays.
 
