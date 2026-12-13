@@ -9,6 +9,10 @@ and texts (a line each, with its pen, anchor, size and weight). `svg.draw_doc(dc
 its top-left corner at `at`, `scale` screen pixels per unit of its viewBox; `svg.size(&doc, scale)` is its size there.
 `svg.destroy(&doc)` frees it.
 
+To adjust a group's items during parsing, pass `group = visitor` to `svg.parse`.
+The parser calls the `svg.Group_Visitor` for each `g` with a class attribute, from inner groups to outer groups.
+The visitor receives the class string and a mutable slice of items. Use the slice only during the call.
+
 ```formula
 doc, ok := svg.parse(text)
 defer svg.destroy(&doc)
@@ -38,6 +42,9 @@ platform.clipboard_set_image(win, {rgba = paint.to_rgba8(c, context.temp_allocat
 `mermaid.diagram(text, theme)` lays out a [Mermaid](https://mermaid.js.org) diagram (flowchart, sequence, class, state, ER,
 gantt, pie, mindmap, timeline, git graph, and more) and gives the drawing `svg.draw_doc` draws; `why` says what is wrong
 with a text that is no diagram. `mermaid.to_svg` gives the SVG itself.
+
+For an opaque flowchart label on a solid node, `mermaid.diagram` checks the contrast against that node's fill.
+Below 4.5:1, it chooses black or white, whichever gives more contrast. It keeps readable label colours.
 
 The layout is [merman](https://github.com/Latias94/merman)'s (Mermaid's parser, layouts and SVG in Rust, MIT or Apache-2.0; native/mermaid), built by `tools/trame build_native` (its part `mermaid`) into
 `build/native/trame_native.lib` (`libtrame_native.a` on Linux), which the package links. A program that has a Rust library of
