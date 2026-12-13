@@ -91,6 +91,7 @@ Dock_Tab :: struct {
 }
 
 Dock_Options :: struct {
+	main_strip:  Key, // optional slot built earlier in this frame for an unsplit main stack
 	title:       proc(user: rawptr, panel: u32) -> string,      // a panel's name (its tab, its menus, screen readers)
 	tab:         proc(user: rawptr, t: Dock_Tab),                // the content of a tab (nil: its title)
 	closable:    proc(user: rawptr, panel: u32) -> bool,         // nil: every panel can be closed
@@ -142,7 +143,8 @@ dock_closable :: proc(d: ^Dock, panel: u32) -> bool { return d.opts.closable == 
 
 // The key of a tab's box (in its stack's strip, in the box of its tabs, in their strip and its view).
 dock_tab_key :: proc(d: ^Dock, leaf: i32, panel: u32) -> Key {
-	k := key_from_string(key_from_string(d.space_key, dock_leaf_id(leaf)), DOCK_TABS_ID)
+	root := leaf == d.main && d.opts.main_strip != 0 ? d.opts.main_strip : d.space_key
+	k := key_from_string(key_from_string(root, dock_leaf_id(leaf)), DOCK_TABS_ID)
 	k = key_from_string(key_from_string(k, DOCK_TAB_STRIP_ID), "###strip_view")
 	return key_from_string(k, dock_tab_id(panel))
 }
@@ -166,6 +168,11 @@ dock_begin :: proc(d: ^Dock, id: string, o: Dock_Options = Dock_Options{}) {
 		if size.x <= 0 || size.y <= 0 { size = prev.rect.max - prev.rect.min }
 	}
 	if size.x <= 0 || size.y <= 0 { size = s.window_size - d.origin }
+	if o.main_strip != 0 {
+		if slot := box_from_key(o.main_strip); slot != nil && dock_is_leaf(d, d.main) {
+			d.strip_slot = {slot.rect.min - d.origin, slot.rect.max - d.origin}
+		} else { d.opts.main_strip = 0 }
+	}
 	m := Dock_Metrics{
 		strip  = o.tab_height > 0 ? o.tab_height : math.round(DOCK_TAB_EM * em),
 		handle = o.handle > 0 ? o.handle : math.round(SPLITTER_THICKNESS_PX * s.scale),
@@ -454,6 +461,7 @@ dock_focus_leaf :: proc(d: ^Dock) -> (leaf: i32, on_tab: bool) {
 	child: ^Box
 	depth := 0
 	for b := box_from_key(fk); b != nil && depth < DOCK_FOCUS_DEPTH_MAX; b, depth = b.parent, depth + 1 {
+		if d.opts.main_strip != 0 && b.key == d.opts.main_strip { return d.main, true }
 		if b.parent != nil && b.parent.key == d.space_key { child = b; break }
 	}
 	if child == nil { return DOCK_NONE, false }
@@ -554,7 +562,13 @@ dock_build_leaf :: proc(d: ^Dock, leaf: i32) {
 	shown_surface := dock_surface(d, d.nodes.data[leaf].active)
 	tab_scope_push(dock_tab_style(d), shown_surface)
 	defer tabs_over_end()
-	next({fixed_x = sr.min.x, fixed_y = sr.min.y, width = px(sr.max.x - sr.min.x), height = px(sr.max.y - sr.min.y), axis = .X, cross = .Center})
+	in_slot := leaf == d.main && d.opts.main_strip != 0
+	if in_slot {
+		push_parent(box_from_key(d.opts.main_strip))
+		next({width = fill(), height = pct(1), axis = .X, cross = .Center})
+	} else {
+		next({fixed_x = sr.min.x, fixed_y = sr.min.y, width = px(sr.max.x - sr.min.x), height = px(sr.max.y - sr.min.y), axis = .X, cross = .Center})
+	}
 	bar: ^Box
 	// (a bar, never a key: its ground flat, in its tabs' style: the panel's surface under an Underline, the bar's colour
 	// and the stack's top border, out of which the shown tab rises, under a Folder: tab_strip_draw)
@@ -610,6 +624,7 @@ dock_build_leaf :: proc(d: ^Dock, leaf: i32) {
 		a11y_default(mb, {role = .Button, name = dock_labels(d).menu, popup = .Menu})
 		if d.opts.strip_last != nil { d.opts.strip_last(d.opts.user, d, leaf) }
 	}
+	if in_slot { pop_parent() }
 	// the body: keyed by the panel (its content keeps its state wherever it goes)
 	a := d.nodes.data[leaf].active
 	br := dock_body_rect(d, leaf)
@@ -621,6 +636,19 @@ dock_build_leaf :: proc(d: ^Dock, leaf: i32) {
 		body.bg, body.target_bg = shown_surface.ground, shown_surface.ground
 	}
 	a11y_set(body, {role = .Tab_Panel, name = dock_title(d, a), labelled_by = dock_tab_key(d, leaf, a)})
+}
+
+// Detached documents use the same target size and glyph as docked tabs.
+dock_tab_close :: proc(label: string, show := true) -> bool {
+	em := font_size()
+	cw := math.round(DOCK_CLOSE_EM * em)
+	next({width = px(cw), height = px(cw), font = widget_icons(), font_size = em * DOCK_CLOSE_GLYPH_FRACTION, text_align = .Center, text_pad = 0})
+	cb: ^Box
+	if tags("icon_button", "weak") { cb = build_box({.Clickable, .Draw_Hot_Effects, .No_Text_Trunc} + (show ? {.Draw_Text} : {}), fmt.temp("{}###dock_close", ICON_X)) }
+	clicked := signal(cb).clicked
+	a11y_default(cb, {role = .Button, name = label})
+	spacer(px(math.round(DOCK_TAB_PAD_EM * em * 0.5)))
+	return clicked
 }
 
 @(private)
@@ -650,14 +678,8 @@ dock_build_tab :: proc(d: ^Dock, leaf: i32, p: u32, i, n: int) {
 		}
 		if d.opts.close_buttons && closable {
 			// (shown on the tab on top and the one under the pointer; its room is kept on the others: no tab moves)
-			cw := math.round(DOCK_CLOSE_EM * em)
-			next({width = px(cw), height = px(cw), font = widget_icons(), font_size = em * DOCK_CLOSE_GLYPH_FRACTION, text_align = .Center, text_pad = 0})
-			cb: ^Box
 			show := active || sig.hovering || hot_within(tb.key)
-			if tags("icon_button", "weak") { cb = build_box({.Clickable, .Draw_Hot_Effects, .No_Text_Trunc} + (show ? {.Draw_Text} : {}), fmt.temp("{}###dock_close", ICON_X)) }
-			if signal(cb).clicked { dock_user_close(d, p) }
-			a11y_default(cb, {role = .Button, name = fmt.temp(dock_labels(d).close_panel, title)})
-			spacer(px(math.round(DOCK_TAB_PAD_EM * em * 0.5)))
+			if dock_tab_close(fmt.temp(dock_labels(d).close_panel, title), show) { dock_user_close(d, p) }
 		}
 	} }
 	if sig.pressed {

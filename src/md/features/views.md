@@ -1,5 +1,8 @@
 # Views: one content, four presentations
 
+An external window can use its header tools as a tab strip. Keep the system caption and window buttons.
+Only the visible title gives way. The window and its accessibility tree still identify the view.
+
 ## Keep readable content beside panels
 
 Some programs need the content and the active panels at the same time. A rail alone hides a reading.
