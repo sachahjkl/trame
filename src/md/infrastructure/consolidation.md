@@ -678,7 +678,8 @@ notification deadline. Publishing once and waiting for events also exposes a mis
 The [Orca probe](../../../tests/linux_desktop/orca/main_linux.fm) crosses two panel stacks with F6.
 Select `Café 東京`, delete it and undo. Move to Export, send the same completion twice and return with Shift+F6.
 Count one AT-SPI announcement and one speech message before the focus event. Orca can suppress duplicate speech.
-Return to Export with F6. Close Actions with Ctrl+W and require the selected editor again.
+Return to Export with F6. Report one failure twice. Require one failure announcement and one speech message.
+Close Actions with Ctrl+W and require the selected editor again.
 Repeat with 150% text, high contrast and no motion in the same window. The [Windows client](../../../tests/a11y/uia_test.fm)
 selects graphemes [2,4) of `🙂Aé🙂B`. Require the exact selected text and UTF-8 bytes [5,12) in the editor.
 

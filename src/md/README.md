@@ -48,6 +48,8 @@ and its memory, the views, the texts in the user's language.
 - [features/catalogue.md](features/catalogue.md): source identity and ownership in the example catalogue.
 
 - [features/accessible-text.md](features/accessible-text.md): text snapshots, platform offsets, stale selections and task announcements.
+- [features/atspi-collection.md](features/atspi-collection.md): accessible traversal and match rules.
+- [features/atspi-editable.md](features/atspi-editable.md): editing requests and clipboard ownership.
 
 - [features/launch-focus.md](features/launch-focus.md): transfer focus from a Wayland gesture to a launched application.
 

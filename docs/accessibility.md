@@ -202,8 +202,7 @@ another window than its last one sends that window a whole tree. A tree of the a
 
 ## Known limits
 
-- **Linux**: the bridge supports the window tree. It does not expose grafted documents or implement EditableText.
-  **macOS**: a stub (`src/platform/a11y_stub.fm`).
+- **macOS**: a stub (`src/platform/a11y_stub.fm`).
 - **The toolkit's own tree is made again in each build that makes one** (an immediate-mode interface: there is no
   record of what changed); the diff then sends only what changed. Its cost grows with the nodes of the window, not with
   the changes (`a11y_cost`); a virtual list makes nodes for its visible rows only.
@@ -212,6 +211,11 @@ another window than its last one sends that window a whole tree. A tree of the a
 - What a reader says (wording, order, browse mode, braille) is checked by a person only.
 
 ## The platform layer
+
+On Linux, [Collection](atspi-collection.md) searches both window controls and grafted documents.
+The AT-SPI worker assigns each document node a distinct object path. Documents can reuse IDs from the window.
+When the host loses focus, its document keeps its own selection. Removing the host discards pending document actions.
+[EditableText](atspi-editable.md) supports edits, clipboard operations and undo in writable fields.
 
 `src/platform/a11y.fm` is independent of the system: roles (`A11y_Role`, AccessKit's list), flags, actions, properties,
 and an update writer (`a11y_node`, `a11y_bounds`, `a11y_children`, `a11y_str`, `a11y_num`, `a11y_int`, `a11y_ids`,

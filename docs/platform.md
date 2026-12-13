@@ -457,13 +457,15 @@ reads `org.freedesktop.appearance color-scheme` and `watch_color_scheme(cb)` fir
   gives a tablet's pens as `Pointer_*` events with their pressure, tilt and eraser, and their emulated `Mouse_*`
   ([dragdrop.md](dragdrop.md), "Fingers and pens"). A seat with no tablet announces no tool.
 
-### Known gaps
-
 - **AT-SPI**: clients can read individual objects or call `org.a11y.atspi.Cache.GetItems` at `/org/a11y/atspi/cache`.
   The worker encodes changed rows and assembles bulk replies in request order. It emits `Ready` after the first snapshot.
   After the first bulk read, `AddAccessible` supplies new or updated rows.
-  `RemoveAccessible` identifies deleted objects. The bridge does not implement `Collection`.
+  `RemoveAccessible` identifies deleted objects. [Collection](atspi-collection.md) searches the same tree, including grafted documents.
+  [EditableText](atspi-editable.md) routes changes to the editor or the document owner.
   See [the registry discovery test](testing.md#at-spi-discovery-linux).
+
+### Known gaps
+
 - **Input**: no dead keys or Compose sequences on X11, no touch on Wayland. X11 has no pen: the toolkit does not use
   XInput 2, so a pen there is the mouse the X server makes of it, with no pressure.
 

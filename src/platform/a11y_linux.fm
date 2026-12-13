@@ -20,6 +20,10 @@ A11y_Bridge :: struct {
 	worker:   ^Atspi_Worker,
 	app:      Atspi_Node,
 	nodes:    collections.Map(u64, ^Atspi_Node),
+	documents: collections.Map(A11y_Tree_Id, Atspi_Document),
+	paths: collections.Map(Atspi_Address, u64),
+	addresses: collections.Map(u64, Atspi_Address),
+	serial, window_focus: u64,
 	root, focus: u64,
 	active, embedded: bool,
 	app_id: i32,
@@ -101,7 +105,8 @@ a11y_state :: proc(w: ^Window) -> A11y_State {
 }
 
 a11y_send :: proc(w: ^Window, u: ^A11y_Update, toolkit_name: string = "Trame", toolkit_version: string = "") -> A11y_Send {
-	if w == nil || w.offscreen || a11y_bus_state() != .Listening || u.tree != {} { return .Inactive }
+	if w == nil || w.offscreen || a11y_bus_state() != .Listening { return .Inactive }
+	if w.a11y == nil && u.tree != {} { return .Invalid }
 	if w.a11y == nil {
 		w.a11y = atspi_start(session.a11y_address)
 		if w.a11y == nil { session.a11y = .Failed; return .Failed }
@@ -140,25 +145,24 @@ atspi_free :: proc(n: ^Atspi_Node) {
 
 @(private)
 atspi_reset :: proc(b: ^A11y_Bridge) {
-	collections.clear(&b.requests)
+	for b.requests.count > 0 { atspi_drop(b, b.requests.count - 1) }
+	collections.destroy(&b.paths)
+	collections.destroy(&b.addresses)
+	collections.destroy(&b.documents)
+	b.paths, b.addresses, b.documents = {}, {}, {}
 	for e in b.nodes.entries { if e.state == .Occupied { atspi_free(e.value) } }
 	collections.destroy(&b.nodes)
 	b.nodes = {}
-	b.root, b.focus = 0, 0
+	b.root, b.focus, b.window_focus = 0, 0, 0
 }
 
 @(private)
 atspi_apply :: proc(b: ^A11y_Bridge, u: ^A11y_Update, active: bool = false) {
 	old_window := b.active ? b.root : u64(0)
 	old_focus := b.active ? b.focus : u64(0)
-	root := u.root != 0 ? u.root : b.root
-	focus := u.focus == root ? u64(0) : u.focus
-	window := active ? root : u64(0)
-	next_focus := active ? focus : u64(0)
-	atspi_leave(b, window, next_focus)
 	changed := collections.array_make(u64, 0, context.temp_allocator)
 	previous := collections.array_make(u64, 0, context.temp_allocator)
-	if u.tree_info {
+	if u.tree_info && u.tree == {} {
 		if b.conn != nil {
 			for e in b.nodes.entries {
 				if e.state == .Occupied && A11y_Role(e.value.data.nodes.data[0].role) != .Text_Run {
@@ -168,7 +172,8 @@ atspi_apply :: proc(b: ^A11y_Bridge, u: ^A11y_Update, active: bool = false) {
 		}
 		atspi_reset(b)
 	}
-	if u.root != 0 { b.root = u.root }
+	if !atspi_translate(b, u) { return }
+	window := active ? b.root : u64(0)
 	lost := collections.array_make(u64, 0, context.temp_allocator)
 	for node, i in collections.to_slice(&u.nodes) {
 		n := collections.get(&b.nodes, node.id) or_else nil
@@ -202,9 +207,10 @@ atspi_apply :: proc(b: ^A11y_Bridge, u: ^A11y_Update, active: bool = false) {
 			n.cache_dirty = true
 		}
 		if old.nodes.count > 0 && b.requests.count > 0 && a11y_node_string(&old, 0, .Value) != a11y_node_string(&n.data, 0, .Value) {
+			key := atspi_address(b, node.id)
 			for j := b.requests.count - 1; j >= 0; j -= 1 {
 				req := b.requests.data[j]
-				if req.target == node.id && req.action == .Set_Text_Selection { collections.ordered_remove(&b.requests, j) }
+				if req.tree == key.tree && req.target == key.id && (req.action == .Set_Text_Selection || req.data == .Text_Edit) { atspi_drop(b, j) }
 			}
 		}
 		if b.conn != nil { atspi_changes(n, &old) }
@@ -245,11 +251,21 @@ atspi_apply :: proc(b: ^A11y_Bridge, u: ^A11y_Update, active: bool = false) {
 		}
 		collections.remove(&b.nodes, id)
 		if A11y_Role(n.data.nodes.data[0].role) != .Text_Run { atspi_cache_remove(b, id) }
+		atspi_unlink(b, atspi_graft(&n.data, 0), id)
+		key := atspi_address(b, id)
 		for i := b.requests.count - 1; i >= 0; i -= 1 {
-			if b.requests.data[i].target == id { collections.ordered_remove(&b.requests, i) }
+			req := b.requests.data[i]
+			if req.tree == key.tree && req.target == key.id { atspi_drop(b, i) }
+		}
+		if collections.has(&b.addresses, id) {
+			if (collections.get(&b.paths, key) or_else 0) == id { collections.remove(&b.paths, key) }
+			collections.remove(&b.addresses, id)
 		}
 		atspi_free(n)
 	}
+	focus := atspi_focused(b)
+	next_focus := active ? focus : u64(0)
+	atspi_leave(b, old_window, old_focus, window, next_focus)
 	b.active, b.focus = active, focus
 	if b.conn != nil {
 		if old_window != window {

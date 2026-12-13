@@ -4,6 +4,13 @@ A reader owns no editor memory. The window publishes complete changed nodes, inc
 AccessKit keeps its tree. AT-SPI resolves object paths against owned nodes on the bridge dispatch thread.
 Drop detached descendants and pending requests before releasing their copies. Reparenting in one patch keeps the child.
 
+AT-SPI has one object namespace per connection. Each document has its own node namespace.
+On the worker, map document IDs to unused paths and translate references, including both selection endpoints.
+Keep ordinary window paths when free. Return the original tree and local IDs with each action.
+Publish a document root as the graft host's child so traversal, cache and removal use the same edges.
+Replacing a document invalidates its old paths and actions, even if the new document reuses its local IDs.
+Follow focus into a document only through its focused host. A late update cannot recreate a removed host.
+
 One worker owns the accessibility connection, its exported objects and its snapshots. The window sends owned
 deltas in order and a copy of its screen position. The worker returns actions by value. It never sees a window pointer.
 A pending action must pass through any newer deltas before delivery: a removal or edit can invalidate it.
@@ -56,8 +63,9 @@ Repeat the same route at 1.5 times the base font and row height with high contra
 Keep the window size fixed. Enlarging the window with the text hides focus failures in constrained panels.
 
 Two views can report the same export result. Share one task between both reports. Orca suppresses rapid
-duplicates, so one speech line alone can hide a second AT-SPI announcement. Count both at the next completed
-focus event. Orca queues it at the same priority as the announcement. A quiet interval gives no such guarantee.
+duplicates, so one speech line alone can hide a second AT-SPI announcement. The second export fails.
+Count each outcome at the next completed focus event. Orca processes failures at priority 2 and
+successes and focus at priority 3. A quiet interval gives no such guarantee.
 
 The owner of an operation shares one announcement state across its views. Progress advances by tenths.
 A terminal result closes the operation even between progress steps. Report failures through the window so a missing

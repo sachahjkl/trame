@@ -108,6 +108,8 @@ It processes window events without drawing frames, so graphics initialization ca
 The client uses `xdotool` to give the window keyboard focus, take it away and restore it.
 It checks the order of activation, focus and shutdown events, cache updates, `GetItems` and `GetState`.
 It uses libatspi to find the editor from the registry desktop, read text and select a combining sequence and an emoji.
+It rejects an insertion inside the combining sequence. A valid insertion adds a grafted document.
+The client finds its link with Collection. Activating that link must restore the original editor text.
 The client reads the selection back after the editor publishes it. Selecting text adds a password field.
 Clearing the selection removes it. A separate connection checks the cache signals and sends four concurrent
 `Cache.GetItems` calls at each step. The removed path must reject a role query.
@@ -130,8 +132,9 @@ After Delete, Ctrl+Z restores the selection. Expect `undo` and `Selection restor
 F6 moves focus to Export in the Actions panel. Orca says `Export` and `button.`.
 Enter reports success twice for one task.
 Shift+F6 returns focus to the editor in the Document panel. Orca says `entry selected.`.
-F6 returns to Actions. Ctrl+W closes Actions. Orca must announce the selected editor again.
-After that focus event, the test requires exactly one AT-SPI announcement and one speech line for `Export complete`.
+F6 returns to Actions. Enter reports failure twice for a second task.
+Ctrl+W closes Actions. Orca must announce the selected editor again.
+The test requires one AT-SPI announcement and one speech line each for `Export complete` and `Export failed`.
 Orca can suppress repeated announcements before speech.
 Each log check has a six-second limit. The test disables physical audio output.
 It does not check pronunciation or replace a test with a screen reader user.
