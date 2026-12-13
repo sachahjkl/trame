@@ -11,6 +11,10 @@ out the blocks with `trame:mermaid`, for each theme lightness, and kept the draw
 
 ## Decisions
 
+- **A node's fill determines label contrast.** A custom fill can invert the theme's lightness.
+  Resolve the label against the node's own solid fill during layout, before SVG groups disappear.
+  Preserve readable colours and leave unrelated edge labels and ordinary SVG drawings alone.
+
 - **The layout is a procedure the program gives (`Diagrams.layout`), usually `mermaid.layout`.** `trame:mermaid` links
   the native library (trame_native). If `markdown` imported `mermaid`, every program that shows Markdown would link it,
   wanted or not, and the markdown tests would need the native library on every system. With a procedure, `markdown`
