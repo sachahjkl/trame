@@ -5,6 +5,22 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.404.0] - 2026-12-13 10:30
+
+### Added
+- **Move panels between windows on Wayland.** Drag a tab onto the window icon to detach it. Drag the panel grip back to the marked position on a dock strip.
+- **Tabs in the title bar.** Applications can put a dock's tabs or a detached view's tools in the window caption. A flush tab joins the selected document.
+
+### Fixed
+- **View migration keeps external tab captions.** The migration tool accepts `external_strip_em` and preserves the caption height when it groups older view options.
+- **Flush tabs line up with their content.** The first tab starts at the strip edge with a square left corner. The other corners stay rounded.
+- **Detached tabs use the same baseline as attached tabs.** The title bar no longer draws a dark dialog band behind the tab.
+- **Keep the dragged tab visible on Windows and X11.** If the application opens a window only after release, the pointer carries a tab image.
+- **A click keeps the tab in place.** Moving the pointer away just after releasing the button no longer opens another window.
+- **Split buttons share one outline.** A thin inset line separates the default action from the menu.
+Each action keeps its own hover, press and focus feedback.
+- **Keep the tab under the pointer.** Captured tabs retain the original grip during a system drag. On Wayland, the insertion preview replaces the floating tab over the receiving strip.
+
 ## [0.403.0] - 2026-12-13 08:38
 
 ### Added
@@ -6069,6 +6085,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.404.0]: https://github.com/sachahjkl/trame/releases/tag/v0.404.0
 [0.403.0]: https://github.com/sachahjkl/trame/releases/tag/v0.403.0
 [0.402.0]: https://github.com/sachahjkl/trame/releases/tag/v0.402.0
 [0.401.0]: https://github.com/sachahjkl/trame/releases/tag/v0.401.0
