@@ -3,6 +3,11 @@
 `#import "trame:release"`. The steps of a release, the same on a laptop and in a
 release workflow; a project's own tool (`tools/<tool>`) gives them its `Release_Options` and calls them as its commands.
 
+For applications that push master and a tag together, run Trame's `.github/actions/require-branch-ci`
+before publishing the tag. Give the publish job read access to Actions and checks. The action waits
+for the same commit's `ci.yml` push run on master. If it fails, fix the failure or rerun that check
+before retrying publication. Manual builds keep their own checks.
+
 ```formula
 config :: proc() -> release.Release_Options {
 	@(static) files := [?][2]string{{"README.md", "README.md"}, {"LICENSE", "LICENSE"}}
