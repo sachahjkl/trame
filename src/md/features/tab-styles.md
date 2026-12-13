@@ -1,5 +1,8 @@
 # The tabs' styles and the surface they frame: intent
 
+A drop preview reserves a place without claiming focus. Fill the visible tab shape with the
+opaque panel colour. A second outline or focus mark makes the preview look like a selected panel.
+
 A flush Folder strip sits in a window caption. Use straight sides and short separators between inactive neighbours.
 The first flush tab starts at the content edge. It has no foot, so any leading space belongs to the caller.
 Square a top corner only where it meets the window edge. A sidebar divider or a scroll clip is not a window edge.

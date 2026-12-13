@@ -408,6 +408,8 @@ if ui.tabs_over(.Underline, {ground = editor_bg}) {      // its style and the su
 }
 ```
 
+- `tab_face(b, true, preview = true)` draws an opaque drop preview without an outline or focus mark.
+  Keep the box opaque so its children also cover the strip below.
 - `tab_face(b, on, mark)`: the tab's face in the style in force: a Folder's chosen tab (`on`) rises out of the line as
   one shape with its panel, an Underline's has its accent bar, a Segmented's its key, a Header's is a hole in the band;
   the others are words. The tab's colours whatever tags `b` was built under; the focus ring round the visible shape;
