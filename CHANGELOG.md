@@ -5,6 +5,14 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.408.0] - 2026-12-13 20:56
+
+### Added
+- **Typeset equations in Markdown.** Set `Diagrams.math_layout` to `mermaid.math_layout` to show inline and display LaTeX. Selection and copy keep the source.
+
+### Fixed
+- **Undock a window.** A docked dialog keeps its title bar and menu. In panels without a bar, right-click the top of the content for panel actions when the content has no menu.
+
 ## [0.407.1] - 2026-12-13 19:21
 
 ### Fixed
@@ -6153,6 +6161,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.408.0]: https://github.com/sachahjkl/trame/releases/tag/v0.408.0
 [0.407.1]: https://github.com/sachahjkl/trame/releases/tag/v0.407.1
 [0.407.0]: https://github.com/sachahjkl/trame/releases/tag/v0.407.0
 [0.406.0]: https://github.com/sachahjkl/trame/releases/tag/v0.406.0
