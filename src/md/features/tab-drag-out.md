@@ -93,7 +93,11 @@ its live region.
 
 ## The icon (`tab_out_icon`)
 
-- Capture only the tab at lift. Reading a window-sized picture for a tab scales with the whole display
+- With a card callback the program supplies the icon and title. The root owns the floating card so
+  the strip cannot clip it. Draw it only outside a destination, until the native icon takes over.
+  Capture the card itself, never its shadow. Scale the original press by the captured dimensions.
+  Moving the capture inside the client must not change the insertion width or the native hot spot.
+- Without a card, capture only the tab at lift. Reading a window-sized picture for a tab scales with the whole display
   and exposes document content. Add the shadow margin to both press coordinates so the tab does not jump.
   On Wayland, a bar that draws the insertion preview replaces the floating image. Otherwise a wide card
   covers the intended slot and its neighbours. Restore the same image on leave, without a second offset.

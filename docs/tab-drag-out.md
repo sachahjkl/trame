@@ -20,6 +20,15 @@ Trame clears the flag when the insertion position changes or the drag ends.
 
 If you omit `program.open`, the desktop carries an image until release. Create the window on `New_Window`.
 
+For a compact icon, set `Tab_Out_Program.card(user, tab)` to build the icon and title in a horizontal row.
+Optionally return a `Tab_Surface` from `card_surface(user, tab)` to choose the background.
+Call `ui.tab_out_card(m, win)` once after all bars in each window's build.
+The source draws a 10 × 2.2 em card that fits the client. An insertion marker takes priority.
+Trame requests the capture without blocking. Without a callback it captures the original tab.
+
+To inspect the exact image used by the native drag, call `ui.tab_out_drag_image(m, allocator)`.
+Free the returned pixels with that allocator. The hot spot includes the shadow margin.
+
 For a cropped tab without margins, call `ui.tab_preview_image(picture, grab)` with the press relative to the tab.
 Free the returned image's pixels after the drag. The original capture stays yours.
 

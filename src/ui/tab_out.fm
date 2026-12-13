@@ -68,6 +68,8 @@ Tab_Out_End :: struct {
 // `frame` draws the program's windows while a system drag holds the thread; `ended` acts on the end, always between
 // frames (from tab_out_run): the program may change its tabs and windows there.
 Tab_Out_Program :: struct {
+	card:         proc(user: rawptr, tab: u64),
+	card_surface: proc(user: rawptr, tab: u64) -> Tab_Surface,
 	payload: proc(user: rawptr, tab: u64, data: ^platform.Drag_Data),
 	open:    proc(user: rawptr, tab: u64) -> (win: ^platform.Window, grab: [2]int),
 	frame:   proc(user: rawptr),
@@ -167,7 +169,7 @@ tab_out_move :: proc(m: ^Tab_Out, pos: Vec2, threshold: [2]f32, detach: f32) {
 		if m.program.open == nil && (m.transport == .Carried || (m.transport_set == nil && !platform.is_offscreen(src))) {
 			m.transport = .Icon
 		}
-		if m.transport == .Icon && m.renderer != nil {
+		if m.transport == .Icon && m.renderer != nil && m.program.card == nil {
 			r := m.tab_rect
 			m.picture_asked = render.capture_request(m.renderer, {int(r.min.x), int(r.min.y), max(1, int(r.max.x-r.min.x)), max(1, int(r.max.y-r.min.y))})
 		}
@@ -465,6 +467,12 @@ tab_out_track :: proc(m: ^Tab_Out, s: ^State) {
 	// (a system drag holds the pointer: the drop answers say where it is)
 	if m.started && m.transport != .Window { return }
 	// The source surface is bound here. Between frames the renderer can hold another window.
+	// If no frame was submitted, the old rectangle can now contain the document or a marker.
+	// Only abandon an unsubmitted request. A GPU copy already in flight still holds the card.
+	if m.program.card != nil && m.picture_asked && m.renderer != nil && m.renderer.capture.requested {
+		render.capture_cancel(m.renderer)
+		m.picture_asked = false
+	}
 	tab_out_picture_poll(m)
 	if key_press(.Escape) { tab_out_cancel(m); return }
 	pos := mouse_pos()
@@ -495,6 +503,45 @@ tab_out_marker :: proc(m: ^Tab_Out, win: ^platform.Window, bar: u64, radius: f32
 	return box
 }
 
+// Only the icon changes size. The source rectangle still sets the gap and the window grab.
+@(private = "file")
+tab_card_grab :: proc(m: ^Tab_Out, size: Vec2) -> Vec2 {
+	grab := m.grab
+	for axis in 0 ..< 2 {
+		extent := max(1, m.tab_rect.max[axis] - m.tab_rect.min[axis])
+		grab[axis] = clamp(math.round(size[axis] * grab[axis] / extent), 0, size[axis] - 1)
+	}
+	return grab
+}
+
+tab_out_card :: proc(m: ^Tab_Out, win: ^platform.Window) {
+	if m.program.card == nil || m.phase != .Lifted || !m.out || m.started || m.transport != .Icon { return }
+	if m.from.window != win || m.place.window != nil { return }
+	s := gs()
+	em := font_size()
+	size := Vec2{math.round(10 * em), math.round(2.2 * em)}
+	for axis in 0 ..< 2 {
+		size[axis] = min(size[axis], math.floor(s.window_size[axis]))
+		if size[axis] < 1 { return }
+	}
+	at := clamp_popup(m.pointer - tab_card_grab(m, size), size, s.window_size)
+	for axis in 0 ..< 2 { at[axis] = math.round(at[axis]) }
+	sf: Tab_Surface
+	if m.program.card_surface != nil { sf = m.program.card_surface(m.program.user, m.tab) }
+	sf = tab_scope_read(.Folder, sf).surface
+	sf.ground.a = 1
+	push_parent(s.root)
+	defer pop_parent()
+	next({width = px(size.x), height = px(size.y), axis = .X, cross = .Center, bg = sf.ground, border = sf.edge, radius = math.floor(size.y / 5)})
+	card := build_box({.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Shadow, .Clip}, "###tab_out_card")
+	card.fixed_pos = at
+	if parent(card) { m.program.card(m.program.user, m.tab) }
+	if m.renderer != nil && !m.picture_asked && !platform.drag_image_valid(m.picture) {
+		m.picture_asked = render.capture_request(m.renderer, {int(at.x), int(at.y), int(size.x), int(size.y)})
+		if m.picture_asked { s.anim_busy = true; wake_within(s, 1) }
+	}
+}
+
 ////////////////////////////////
 // between frames: the transport
 
@@ -521,7 +568,7 @@ tab_out_run :: proc(m: ^Tab_Out) {
 			return
 		}
 		m.started = true
-		icon := tab_out_icon_of(m)
+		icon := tab_out_drag_image(m)
 		defer memory.free(icon.rgba, context.allocator)
 		tab_out_system_drag(m, platform.drag_image_valid(icon) ? icon : nil)
 	}
@@ -540,13 +587,14 @@ tab_out_picture_poll :: proc(m: ^Tab_Out) {
 	}
 }
 
-// The capture contains the tab alone. Its shadow must not include neighbouring pixels.
-@(private = "file")
-tab_out_icon_of :: proc(m: ^Tab_Out) -> platform.Drag_Image {
+// Add the shadow after capture so it cannot contain neighbouring pixels.
+tab_out_drag_image :: proc(m: ^Tab_Out, allocator: Allocator = context.allocator) -> platform.Drag_Image {
 	if !platform.drag_image_valid(m.picture) {
-		return tab_out_icon(m.picture, m.tab_rect, {}, m.grab, m.icon_border, m.icon_plate)
+		return tab_out_icon(m.picture, m.tab_rect, {}, m.grab, m.icon_border, m.icon_plate, allocator)
 	}
-	return tab_preview_image(m.picture, m.grab)
+	grab := m.grab
+	if m.program.card != nil { grab = tab_card_grab(m, {f32(m.picture.size.x), f32(m.picture.size.y)}) }
+	return tab_preview_image(m.picture, grab, allocator)
 }
 
 // Keep the capture untouched: the source owns the pixels until the drag ends.
