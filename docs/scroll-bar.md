@@ -1,5 +1,7 @@
 # The scroll bar
 
+On a bordered plate, the bar sits inside the inner rim. The reserved room includes that extra line.
+
 Every view of the toolkit that scrolls has the same scroll bar: a box with `.View_Scroll_Y` or `.View_Scroll_X` (`scroll_y`,
 lists, menus that scroll, the palette, a terminal's scrollback), a `text_edit`, a bar with marks
 ([scroll-marks.md](scroll-marks.md)). Its form is the scroll bar of a desktop (ShojiWM's, after Windows 7): a trough, an

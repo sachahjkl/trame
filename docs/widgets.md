@@ -278,6 +278,7 @@ When the children of a row are wider together than the row, they give up width i
 A row `label … spacer(fill()) … buttons` therefore lays out as before when it has room: the spacer pushes the buttons to
 the right edge. The label is cut only when the row truly lacks room for it. A spacer that asks for the whole row
 (`spacer(fill())` at the end of a row of fixed parts) never takes the room of a label.
+A spacer takes no space across its row or column, even after a change of display scale.
 
 No child gives up width under the width its content needs (`Box.least_x`, as CSS's `min-width: auto`): wrapped words
 their widest word (a path or an address longer than 8 em may break), a box of its own size what its strictness keeps, a

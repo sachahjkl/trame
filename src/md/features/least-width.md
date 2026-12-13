@@ -1,5 +1,9 @@
 # The width a content needs
 
+An unspecified axis contributes zero before its minimum applies. Anonymous boxes reuse slots by
+position. When a scale change removes an icon gap, the trailing spacer can inherit the former
+label column's slot. Its old height is not a measurement of the spacer.
+
 `layout_least` (layout.fm) gives each box the width its content needs, from its children up: `Box.least_x`. A
 parent too narrow for its children shrinks none of them under it. What is in a box never spills past its edge, a word
 never breaks between its letters, and the overflow goes up to the nearest box that scrolls or lets it pass. It is CSS's
