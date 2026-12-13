@@ -57,6 +57,7 @@ idx, err := archive.open_as(process.executable_path(), .Zip)  // open_as: whatev
 |---|---|
 | `zip_begin(w, path, after)` | makes or empties `path`; `after`: a file copied first, as it is |
 | `zip_add(w, name, data, mode)` | a file; `mode`: its Unix permissions, kept in the zip as Info-ZIP keeps them |
+| `zip_add_directory(w, name)` | preserves an empty directory. Pass the name with or without a final slash. The entry uses Unix mode 0755 and the DOS directory bit. |
 | `zip_end(w)` | the central directory and its end, the file closed; returns the first error of the writing |
 | `open_as(path, kind)` | `open` without the name's guess |
 
