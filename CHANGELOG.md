@@ -5,6 +5,12 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.404.2] - 2026-12-13 12:22
+
+### Fixed
+- **Cached text uses the final glyph shapes.** Text recorded while the font atlas loads no longer keeps temporary colour fringes after an edit.
+- **CI respects the project's Formula version.** The Linux and Windows setup actions read the project's lock file before the Trame submodule's lock file.
+
 ## [0.404.1] - 2026-12-13 11:16
 
 ### Fixed
@@ -6090,6 +6096,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.404.2]: https://github.com/sachahjkl/trame/releases/tag/v0.404.2
 [0.404.1]: https://github.com/sachahjkl/trame/releases/tag/v0.404.1
 [0.404.0]: https://github.com/sachahjkl/trame/releases/tag/v0.404.0
 [0.403.0]: https://github.com/sachahjkl/trame/releases/tag/v0.403.0
