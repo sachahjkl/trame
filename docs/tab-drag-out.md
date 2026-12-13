@@ -18,6 +18,8 @@ On Wayland, `ui.tab_out_marker` replaces the floating image with the insertion p
 If you draw the preview yourself, set `m.preview_drawn = true` when you draw it.
 Trame clears the flag when the insertion position changes or the drag ends.
 
+If you omit `program.open`, the desktop carries an image until release. Create the window on `New_Window`.
+
 For a cropped tab without margins, call `ui.tab_preview_image(picture, grab)` with the press relative to the tab.
 Free the returned image's pixels after the drag. The original capture stays yours.
 

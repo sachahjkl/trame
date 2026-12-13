@@ -34,7 +34,8 @@ while the drag blocked the thread, so nothing moved and no bar showed a marker.
 
 | System | Transport | What follows the pointer |
 |---|---|---|
-| Windows, X11 | `Window` | a real window: `program.open` makes it when the tab leaves its bar; the toolkit moves it at each move |
+| Windows, X11 with `program.open` | `Window` | the program creates a window at lift and the toolkit moves it with the pointer |
+| Any desktop without `program.open` | `Icon` | the program creates a window only after release, so a captured tab must follow the pointer |
 | Wayland with xdg-toplevel-drag | `Carried` | a real window, attached to a system drag; the compositor moves it |
 | Wayland without it | `Icon` | the tab held at the original press point |
 | any, `cross_process` set | `Icon` | as above: only a system drag reaches another process |
