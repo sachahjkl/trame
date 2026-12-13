@@ -54,6 +54,7 @@ diagram_theme_resolve :: proc(t: ui.Diagram_Theme, program_dark: bool) -> ui.Dia
 // A diagram laid out, or being laid out.
 Diagram :: struct {
 	doc:     svg.Document,
+	ascent:  f32,   // math baseline in em
 	theme:   ui.Diagram_Theme,   // the one it is drawn in (never .Program)
 	backed:  bool,               // a theme chosen: drawn on its background (DIAGRAM_BACKGROUND)
 	why:     string,   // not a diagram: why (owned; "": it is one)
@@ -63,6 +64,7 @@ Diagram :: struct {
 
 Diagrams :: struct {
 	layout:  Diagram_Layout,   // nil: no diagram is drawn, every block shows its text
+	math_layout: Math_Layout,   // nil: keep LaTeX as text
 	kept:    int,              // the most kept (0: DIAGRAMS_KEPT)
 	// (each on the heap: a box draws its drawing after the build, and the map moves its values when it grows)
 	entries: collections.Map(u64, ^Diagram),
@@ -84,6 +86,9 @@ Diagram_Job :: struct {
 	text:   string,   // (owned)
 	theme:  ui.Diagram_Theme,
 	layout: Diagram_Layout,
+	math_layout: Math_Layout,
+	kind: ui.Rich_Math,
+	ascent: f32,
 	doc:    svg.Document,
 	why:    string,   // (owned)
 }
@@ -96,7 +101,7 @@ diagrams_destroy :: proc(ds: ^Diagrams) {
 		ds.link.owner = nil
 		link_release(ds.link)
 	}
-	ds^ = {layout = ds.layout, kept = ds.kept}
+	ds^ = {layout = ds.layout, math_layout = ds.math_layout, kept = ds.kept}
 }
 
 // "mermaid" after a fence, in any case, with or without words after it.
@@ -116,6 +121,12 @@ diagram_of :: proc(ds: ^Diagrams, text: string, theme: Maybe(ui.Diagram_Theme) =
 	t := diagram_theme_resolve(chosen, s.theme == nil || s.theme.dark)
 	backed := chosen != .Program
 	key := hash.fnv64a(transmute([]u8)text) ~ (u64(t) * HASH_MIX_A) ~ (backed ? HASH_MIX_A >> 1 : 0)
+	return drawing_of(ds, key, text, t, backed, .None)
+}
+
+@(private)
+drawing_of :: proc(ds: ^Diagrams, key: u64, text: string, t: ui.Diagram_Theme, backed: bool, kind: ui.Rich_Math) -> ^Diagram {
+	s := ui.current_state()
 	if d, ok := collections.get(&ds.entries, key); ok {
 		d.used = s.build_index
 		return d
@@ -133,7 +144,7 @@ diagram_of :: proc(ds: ^Diagrams, text: string, theme: Maybe(ui.Diagram_Theme) =
 	collections.set(&ds.entries, key, d)
 	_ = (^Atomic(int))(rawptr(&ds.link.refs)).add(1, .Acq_Rel)
 	job := (memory.new(Diagram_Job, heap) or_else nil)
-	job^ = {link = ds.link, key = key, text = (strings.clone(text, heap) or_else ""), theme = t, layout = ds.layout}
+	job^ = {link = ds.link, key = key, text = (strings.clone(text, heap) or_else ""), theme = t, layout = ds.layout, math_layout = ds.math_layout, kind = kind}
 	ui.task(s, job_work, job_done, job, job_lost)
 	return d
 }
@@ -259,8 +270,13 @@ link_release :: proc(l: ^Diagrams_Link) {
 @(private = "file")
 job_work :: proc(data: rawptr) {
 	job := (^Diagram_Job)(data)
-	doc, why := job.layout(job.text, DIAGRAM_THEME_MERMAID[job.theme])
-	job.doc, job.why = doc, (strings.clone(why, os.heap_allocator()) or_else "")
+	why: string
+	if job.kind == .None {
+		job.doc, why = job.layout(job.text, DIAGRAM_THEME_MERMAID[job.theme])
+	} else {
+		job.doc, job.ascent, why = job.math_layout(job.text, job.kind == .Display)
+	}
+	job.why = strings.clone(why, os.heap_allocator()) or_else ""
 }
 
 // (the interface's thread, at a build)
@@ -273,6 +289,7 @@ job_done :: proc(data: rawptr, _: u64) {
 	if ds != nil { d = collections.get(&ds.entries, job.key) or_else nil }
 	if d != nil && d.pending {
 		d.doc, d.why, d.pending = job.doc, job.why, false
+		d.ascent = job.ascent
 	} else {
 		svg.destroy(&job.doc)
 		memory.free(job.why, heap)

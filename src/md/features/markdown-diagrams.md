@@ -1,5 +1,10 @@
 # Mermaid diagrams in Markdown
 
+Math shares the diagram queue and its ownership rules. The source stays in the rich run for selection,
+copy and incomplete answers. Only the frame binds the drawing to the run. The same paths follow the
+text colour and screen scale. Inline and display use different layouts, even for the same source.
+A display occupies its own line. An inline equation shares the baseline of the surrounding prose.
+
 A ````mermaid``` block in any Markdown a program shows is drawn as its diagram. papier and opencode native each laid
 out the blocks with `trame:mermaid`, for each theme lightness, and kept the drawings in a cache. The shared layer is in
 `trame:markdown`:
