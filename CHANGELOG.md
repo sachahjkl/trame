@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.404.1] - 2026-12-13 11:16
+
+### Fixed
+- **Tabs beside a sidebar keep both rounded corners.** A top corner becomes square only when it touches the window edge.
+
 ## [0.404.0] - 2026-12-13 10:30
 
 ### Added
@@ -6085,6 +6090,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.404.1]: https://github.com/sachahjkl/trame/releases/tag/v0.404.1
 [0.404.0]: https://github.com/sachahjkl/trame/releases/tag/v0.404.0
 [0.403.0]: https://github.com/sachahjkl/trame/releases/tag/v0.403.0
 [0.402.0]: https://github.com/sachahjkl/trame/releases/tag/v0.402.0
