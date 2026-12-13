@@ -1101,6 +1101,8 @@ after `views_init`.
 - The builds: `testkit/session` with a headless host (`Open_Options.headless`). Internal windows and panels are built
   in the owner's State. The External presentation uses a backend for tests: it opens offscreen windows
   (`open_window_offscreen`) with their own State. A flag of this backend says "no drop outside" to test Wayland's rule.
+- A layout-only window shares the renderer but owns no target. Reject capture requests during its
+  build. Otherwise the next frame of the owner can supply pixels from an unrelated document.
 - A program's own test (`session.attach` of an app on `trame:host`, its window offscreen) keeps the program's backend:
   `host.view_windows` opens its windows offscreen when the owner's is (section 4.1, decision 18), and
   `session.view_window` gives each one as a session of the attached app. Refused: a test backend per program (ocn's

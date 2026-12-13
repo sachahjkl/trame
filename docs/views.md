@@ -404,6 +404,7 @@ ui.views_set_windows(&app.views, session.view_windows(s))        // a test (docs
   program's test that attaches its app) is offscreen too, at the owner's scale: it builds, draws no picture
   (`Host.no_picture`: the offscreen renderer's target is the first window's), takes the activation when it shows and
   gives it back when it closes. `session.view_window` gives it to the test (docs/testing.md).
+  When `Host.no_picture` is set, `render.capture_request` returns false during the build.
 
 - **It follows its owner.** A program that hides its main window (`host_hide`; papier hides instead of quitting)
   hides its views' windows with it, and `host_show` shows them again where they were (Wayland: where the compositor
