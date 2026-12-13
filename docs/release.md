@@ -8,6 +8,32 @@ before publishing the tag. Give the publish job read access to Actions and check
 for the same commit's `ci.yml` push run on master. If it fails, fix the failure or rerun that check
 before retrying publication. Manual builds keep their own checks.
 
+## Signed local tests
+
+Use the Linux x86-64 `testproof` package for a reviewed application commit.
+Run it from the application's Nix development shell with its pinned Trame checkout.
+The application must expose `tools/<project>tool check`. Prepare its Cargo registry first.
+The worker has no network. It uses lavapipe and reads the registry without access to Cargo credentials.
+
+1. Generate a dedicated Cosign key pair in a private directory on the signing account.
+   The unattended signer uses an empty Cosign passphrase. Restrict key access to that account.
+2. Set the GitHub repository variable `TEST_PROOF_PUBLIC_KEY` to the public PEM.
+3. Run `testproof record owner/project 1,29,795 /path/to/key-prefix`.
+   Replace the example counts with the expected totals in execution order.
+   The signer checks out HEAD and its Trame commit in fresh clones.
+   It signs only after a successful exit and an exact match for every Formula test summary.
+4. Push `refs/notes/test-results/<full-commit-id>` with the release branch in one atomic push.
+5. After checkout, run Trame's `.github/actions/test-proof` at a pinned commit.
+   Pass `public-key` from repository settings and `totals` from the release policy.
+   Require this job before publication. A missing note, wrong key or result older than 24 hours fails verification.
+
+To check a local note, run `testproof verify owner/project 1,29,795 /path/to/key-prefix.pub`.
+The note contains the in-toto statement and Cosign bundle. Verification uses the pinned key without a public transparency log.
+Logs stay under `~/.local/state/trame/testproof`. The statement binds their SHA-256 digest.
+It covers the Linux profile only. Counts cannot distinguish different tests with the same total.
+
+## Release commands
+
 ```formula
 config :: proc() -> release.Release_Options {
 	@(static) files := [?][2]string{{"README.md", "README.md"}, {"LICENSE", "LICENSE"}}

@@ -2,6 +2,9 @@
 
 ## Now
 
+- **Signed release checks.** Extend the [local test profile](src/md/infrastructure/test-proof.md) to Windows
+  and the other applications after Tower. Keep the required platforms explicit for each program.
+
 - **Screen reader acceptance.** Listen to selection, panel navigation and operation announcements with Orca and NVDA.
   [Accessible text](src/md/infrastructure/consolidation.md#20-accessible-text-and-asynchronous-changes).
 

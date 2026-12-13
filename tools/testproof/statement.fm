@@ -1,0 +1,60 @@
+#module testproof
+
+#import "std:encoding/json"
+fmt :: #import "std:format"
+#import "std:strings"
+#import "std:text/strconv"
+
+PROFILE :: "formula-check/linux-x86_64/lavapipe/v1"
+MAX_AGE :: 24 * 60 * 60
+
+Source :: struct {
+	repo, commit, tree, lock, toolkit, compiler, totals: string,
+}
+
+hex :: proc(text: string, count: int) -> bool {
+	if len(text) != count { return false }
+	for c in text {
+		if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') { return false }
+	}
+	return true
+}
+
+positive :: proc(s: string) -> bool {
+	n, ok := strconv.parse_int(s)
+	return ok && n > 0 && fmt.temp("{}", n) == s
+}
+
+// Counts are ordered by the check command. Missing, extra or filtered suites fail closed.
+summaries :: proc(log, totals: string) -> bool {
+	want := strings.split(totals, ",", context.temp_allocator) or_else nil
+	i := 0
+	for line in (strings.split(log, "\n", context.temp_allocator) or_else nil) {
+		if !strings.has_prefix(line, "PASS ") { continue }
+		if i >= len(want) || !positive(want[i]) || line != fmt.temp("PASS {} FAIL 0 TOTAL {}", want[i], want[i]) { return false }
+		i += 1
+	}
+	return i > 0 && i == len(want)
+}
+
+// Each variable is a validated identifier, decimal or digest. Reconstruct the entire signed statement
+// during verification, so extra claims and duplicate fields cannot override the policy.
+statement :: proc(s: Source, start, end: int, log: string) -> string {
+	return fmt.temp(`{{"_type":"https://in-toto.io/Statement/v1","subject":[{{"uri":"git+https://github.com/{}.git","digest":{{"gitCommit":"{}","gitTree":"{}"}}}}],` +
+		`"predicateType":"https://in-toto.io/attestation/test-result/v0.1","predicate":{{"result":"PASSED","configuration":[{{"name":"{}"}},` +
+		`{{"name":"flake.lock","digest":{{"gitBlob":"{}"}}}},{{"name":"ext/trame","digest":{{"gitCommit":"{}"}}}},{{"name":"formula","digest":{{"gitCommit":"{}"}}}}],` +
+		`"failedTests":[],"warnedTests":[],"suiteTotals":"{}","started":{},"finished":{},"logSha256":"{}"}}}}`,
+		s.repo, s.commit, s.tree, PROFILE, s.lock, s.toolkit, s.compiler, s.totals, start, end, log)
+}
+
+matches :: proc(s: Source, text: string, at: int) -> bool {
+	root, err := json.parse(transmute([]u8)text, allocator = context.temp_allocator)
+	if err.kind != .None { return false }
+	obj, ok := root.(json.Object)
+	if !ok { return false }
+	p := json.object_get(&obj, "predicate") or_else nil
+	start, end := int(json.integer(p, "started")), int(json.integer(p, "finished"))
+	log := json.text(p, "logSha256")
+	return at > 0 && start > 0 && start <= end && end <= at + 300 && start >= at - MAX_AGE &&
+		hex(log, 64) && statement(s, start, end, log) == text
+}

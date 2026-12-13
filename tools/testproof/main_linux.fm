@@ -1,0 +1,152 @@
+#module testproof
+
+#import "std:collections"
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+#import "std:text/strconv"
+time :: #import "std:temporal"
+toolbox :: #import "trame:toolbox"
+
+command :: proc(args: []string) -> string {
+	out, code := toolbox.capture(args)
+	if code != 0 { return "" }
+	return strings.trim_space(out)
+}
+
+now :: proc() -> int {
+	return strconv.parse_int(command({"date", "+%s"})) or_else 0
+}
+
+source :: proc(repo, totals: string) -> (s: Source, ok: bool) {
+	parts := strings.split(repo, "/", context.temp_allocator) or_else nil
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" { return }
+	for c in repo {
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '/' || c == '-' || c == '_') { return }
+	}
+	for count in (strings.split(totals, ",", context.temp_allocator) or_else nil) {
+		if !positive(count) { return }
+	}
+	s.repo, s.totals = repo, totals
+	s.commit = command({"git", "rev-parse", "HEAD"})
+	if !hex(s.commit, 40) { return }
+	s.tree = command({"git", "rev-parse", fmt.temp("{}^{{tree}}", s.commit)})
+	s.toolkit = command({"git", "rev-parse", fmt.temp("{}:ext/trame", s.commit)})
+	s.lock = command({"git", "rev-parse", fmt.temp("{}:flake.lock", s.commit)})
+	if !hex(s.lock, 40) { return }
+	s.compiler = toolbox.flake_pin(command({"git", "cat-file", "blob", s.lock}), "formula") or_return
+	if !hex(s.compiler, 40) { return }
+	ok = totals != "" && hex(s.commit, 40) && hex(s.tree, 40) && hex(s.toolkit, 40) && hex(s.lock, 40)
+	return
+}
+
+write :: proc(path, text: string) -> bool {
+	return os.write_entire_file(path, transmute([]u8)text) == .None
+}
+
+read :: proc(path: string) -> string {
+	return string(os.read_entire_file(path, context.temp_allocator) or_else nil)
+}
+
+verify :: proc(s: Source, dir, note, key: string) -> bool {
+	lines := strings.split(strings.trim_space(note), "\n", context.temp_allocator) or_else nil
+	if len(lines) != 2 || !matches(s, lines[0], now()) { return false }
+	body, bundle := fmt.temp("{}/statement", dir), fmt.temp("{}/bundle", dir)
+	if !write(body, lines[0]) || !write(bundle, lines[1]) { return false }
+	return toolbox.run({"cosign", "verify-blob", "--offline", "--key", key, "--insecure-ignore-tlog", "--bundle", bundle, body})
+}
+
+worker :: proc(tool: string) -> bool {
+	if os.make_directory_all("build") != .None { return false }
+	obj, exe := fmt.temp("build/{}.o", tool), fmt.temp("./build/{}", tool)
+	return toolbox.run({"formula", "build", "--emit", "obj", "--collection", "trame=ext/trame/src", "--collection", "vendor=ext/trame/vendor", fmt.temp("tools/{}", tool), "-o", obj}) &&
+		toolbox.run({"cc", "-no-pie", obj, "-lm", "-ldl", "-lpthread", "-o", exe}) &&
+		toolbox.run({exe, "check"})
+}
+
+sandbox :: proc(s: Source, dir, log: string) -> bool {
+	app := fmt.temp("{}/app", dir)
+	if !toolbox.run({"git", "clone", "-q", "--no-local", "--no-checkout", ".", app}) ||
+		!toolbox.run({"git", "-C", app, "checkout", "-q", "--detach", s.commit}) ||
+		!toolbox.run({"git", "clone", "-q", "--no-local", "--no-checkout", "ext/trame", fmt.temp("{}/ext/trame", app)}) ||
+		!toolbox.run({"git", "-C", fmt.temp("{}/ext/trame", app), "checkout", "-q", "--detach", s.toolkit}) { return false }
+	self := os.executable_path(context.temp_allocator) or_else ""
+	icd := os.get_env("TRAME_TEST_LAVAPIPE", context.temp_allocator)
+	if self == "" || !strings.has_prefix(icd, "/nix/store/") { return false }
+	env := collections.array_make(string, 0, context.temp_allocator)
+	// Without the target markers the wrappers drop the shell's library and include paths.
+	collections.append(&env, "NIX_BINTOOLS_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu=1")
+	collections.append(&env, "NIX_CC_WRAPPER_TARGET_HOST_x86_64_unknown_linux_gnu=1")
+	for name in ([]string{"PATH", "NIX_CC", "NIX_CFLAGS_COMPILE", "NIX_LDFLAGS", "NIX_BINTOOLS", "LD_LIBRARY_PATH", "FONTCONFIG_FILE", "TRAME_NATIVE_PREBUILT", "TRAME_TEST_LAVAPIPE", "XDG_DATA_DIRS"}) {
+		collections.append(&env, fmt.temp("{}={}", name, os.get_env(name, context.temp_allocator)))
+	}
+	tool := fmt.temp("{}tool", (strings.split(s.repo, "/", context.temp_allocator) or_else nil)[1])
+	// Cargo reads package licences for the notices check. Never expose its credentials or configuration.
+	cargo := os.get_env("CARGO_HOME", context.temp_allocator)
+	if cargo == "" { cargo = fmt.temp("{}/.cargo", os.get_env("HOME", context.temp_allocator)) }
+	return toolbox.run({"bwrap", "--unshare-all", "--die-with-parent", "--new-session",
+		"--ro-bind", "/nix/store", "/nix/store", "--ro-bind", self, "/runner",
+		"--dev", "/dev", "--proc", "/proc", "--tmpfs", "/tmp", "--dir", "/home/test",
+		"--symlink", command({"readlink", "-f", "/bin/sh"}), "/bin/sh",
+		"--ro-bind-try", fmt.temp("{}/registry", cargo), "/home/test/.cargo/registry",
+		"--setenv", "CARGO_NET_OFFLINE", "true",
+		"--setenv", "HOME", "/home/test", "--setenv", "VK_DRIVER_FILES", icd,
+		"--bind", app, "/app", "--chdir", "/app", "/runner", "worker", tool},
+		{env = collections.to_slice(&env), log = log, limit = 60 * time.Minute})
+}
+
+record :: proc(s: Source, dir, ref, prefix: string) -> string {
+	if !strings.contains(command({"formula", "--version"}), fmt.temp("+{}", s.compiler[:7])) { return "compiler differs from flake.lock" }
+	if !os.exists(fmt.temp("{}.key", prefix)) || !os.exists(fmt.temp("{}.pub", prefix)) { return "missing local signing key pair" }
+	start := now()
+	log := fmt.temp("{}/run.log", dir)
+	if !sandbox(s, dir, log) { return "isolated check failed" }
+	end := now()
+	if !summaries(read(log), s.totals) { return "suite totals differ or a test failed" }
+	digest := toolbox.sha256_file(log) or { return "cannot hash the log" }
+	text := statement(s, start, end, digest)
+	body, bundle := fmt.temp("{}/statement", dir), fmt.temp("{}/bundle", dir)
+	if !matches(s, text, end) || !write(body, text) { return "invalid statement" }
+	if !toolbox.run({"cosign", "sign-blob", "--key", fmt.temp("{}.key", prefix), "--use-signing-config=false", "--tlog-upload=false", "--bundle", bundle, "--yes", body},
+		{env = toolbox.env_with({"COSIGN_PASSWORD"}, "COSIGN_PASSWORD=")}) { return "signing failed" }
+	note := fmt.temp("{}\n{}", text, strings.trim_space(read(bundle)))
+	if !verify(s, dir, note, fmt.temp("{}.pub", prefix)) || !write(fmt.temp("{}/note", dir), note) { return "signature verification failed" }
+	if command({"git", "rev-parse", "HEAD"}) != s.commit { return "HEAD changed" }
+	if !toolbox.run({"git", "notes", "--ref", ref, "add", "-f", "-F", fmt.temp("{}/note", dir), s.commit}) { return "cannot attach the signed result" }
+	return ""
+}
+
+run :: proc(args: []string) -> string {
+	if len(args) == 2 && args[0] == "worker" {
+		if !worker(args[1]) { return "worker failed" }
+		return ""
+	}
+	if len(args) != 4 || (args[0] != "record" && args[0] != "verify") { return "record|verify owner/app totals key-prefix|public-key" }
+	s := source(args[1], args[2]) or { return "invalid source or suite totals" }
+	dir := ""
+	if args[0] == "record" {
+		state := fmt.temp("{}/.local/state/trame/testproof", os.get_env("HOME", context.temp_allocator))
+		if !toolbox.run({"mkdir", "-p", "-m", "700", state}) { return "cannot make the test log directory" }
+		dir = command({"mktemp", "-d", fmt.temp("{}/{}.XXXXXXXX", state, s.commit)})
+	} else {
+		dir = command({"mktemp", "-d"})
+	}
+	if dir == "" { return "cannot make a private directory" }
+	ref := fmt.temp("refs/notes/test-results/{}", s.commit)
+	if args[0] == "record" {
+		_ = os.write_standard_output(fmt.temp("Test log: {}/run.log\n", dir))
+		defer _ = os.remove_all(fmt.temp("{}/app", dir))
+		return record(s, dir, ref, args[3])
+	}
+	defer _ = os.remove_all(dir)
+	note := command({"git", "notes", "--ref", ref, "show", s.commit})
+	if !verify(s, dir, note, args[3]) { return "missing, stale or invalid test result" }
+	return ""
+}
+
+main :: proc() {
+	if why := run(os.args[1:]); why != "" {
+		_ = os.write_standard_error(fmt.temp("testproof: {}\n", why))
+		os.exit(1)
+	}
+}

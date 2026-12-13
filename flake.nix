@@ -233,6 +233,23 @@
     };
   in {
     packages.${system} = {
+      testproof = pkgs.stdenv.mkDerivation {
+        name = "testproof";
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [./tools/testproof ./src ./vendor];
+        };
+        nativeBuildInputs = [formulaPkg pkgs.makeWrapper];
+        buildPhase = ''
+          formula build --emit obj --collection trame=src --collection vendor=vendor tools/testproof -o testproof.o
+          cc -no-pie testproof.o -lm -ldl -lpthread -o testproof
+        '';
+        installPhase = ''
+          install -Dm755 testproof "$out/bin/testproof"
+          wrapProgram "$out/bin/testproof" --prefix PATH : ${lib.makeBinPath [pkgs.git pkgs.bubblewrap pkgs.cosign pkgs.coreutils]}
+        '';
+        meta.mainProgram = "testproof";
+      };
       formula = formulaPkg;
       inherit shokado native zig vt;
       native-rust = nativeRust;
