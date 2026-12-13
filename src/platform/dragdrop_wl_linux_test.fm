@@ -343,11 +343,15 @@ Fake_Offer_Request :: enum u8 {
 	Destroy,
 }
 
-// A compositor that drags text/plain (copy and move) over the client's first window, as smithay does: an action is
+@(private = "file")
+Fake_Action_Order :: enum u8 { After_Enter, Before_Enter, Revoked, Previous_Offer }
+
+// A compositor that drags text/plain (copy and move) over the client's first window. By default, as on Smithay, an action is
 // chosen from set_actions even after accept(NULL), and drop is sent whenever an action was chosen. A finish after an
 // accept(NULL) or with no chosen action gets the protocol error invalid_finish (wayland.xml), which ends the connection.
 @(private = "file")
 Fake_Target_Server :: struct {
+	order:          Fake_Action_Order,
 	listener:       posix.FD,
 	app_answers:    bool,   // wait for the app's answer (app_ready) and send a motion before the drop
 	armed:          Atomic(bool), // (atomic) the client's window is up: the next sync starts the drag
@@ -398,7 +402,8 @@ fake_target_server_proc :: proc(data: rawptr) {
 	if c < 0 { return }
 	defer posix.close(c)
 
-	FAKE_OFFER_ID :: u32(0xff000000)   // (the first id a server makes)
+	first_offer := u32(0xff000000)
+	offer_id := s.order == .Previous_Offer ? first_offer + 1 : first_offer
 	FAKE_ENTER_SERIAL :: u32(7)
 	SOURCE_ACTIONS :: WL_DND_ACTION_COPY | WL_DND_ACTION_MOVE
 	registry_id, xdg_base_id, ddm_id, dd_id: u32
@@ -431,10 +436,22 @@ fake_target_server_proc :: proc(data: rawptr) {
 			fake_send_msg(c, 1, 1, {cb})
 			if !started && configured && dd_id != 0 && s.armed.load() {
 				started = true
-				fake_send_msg(c, dd_id, 0, {FAKE_OFFER_ID})                    // wl_data_device.data_offer
-				fake_send_string_msg(c, FAKE_OFFER_ID, 0, {}, "text/plain")      // wl_data_offer.offer
-				fake_send_msg(c, FAKE_OFFER_ID, 1, {SOURCE_ACTIONS})            // wl_data_offer.source_actions
-				fake_send_msg(c, dd_id, 1, {FAKE_ENTER_SERIAL, surface, 10 * 256, 10 * 256, FAKE_OFFER_ID})   // enter
+				if s.order == .Previous_Offer {
+					previous := first_offer
+					fake_send_msg(c, dd_id, 0, {previous})
+					fake_send_msg(c, previous, 2, {WL_DND_ACTION_MOVE})
+					fake_send_string_msg(c, previous, 0, {}, "text/plain")
+					fake_send_msg(c, dd_id, 1, {FAKE_ENTER_SERIAL - 1, surface, 0, 0, previous})
+					fake_send_msg(c, dd_id, 2, {})   // leave
+				}
+				fake_send_msg(c, dd_id, 0, {offer_id})                    // wl_data_device.data_offer
+				fake_send_msg(c, offer_id, 1, {SOURCE_ACTIONS})            // wl_data_offer.source_actions
+				if s.order == .Before_Enter || s.order == .Revoked {
+					chosen = WL_DND_ACTION_MOVE
+					fake_send_msg(c, offer_id, 2, {chosen})
+				}
+				fake_send_string_msg(c, offer_id, 0, {}, "text/plain")      // wl_data_offer.offer
+				fake_send_msg(c, dd_id, 1, {FAKE_ENTER_SERIAL, surface, 10 * 256, 10 * 256, offer_id})   // enter
 			}
 		case obj == 1 && opcode == 1: // wl_display.get_registry(registry)
 			registry_id = fake_get_u32(body[:], 0)
@@ -463,13 +480,17 @@ fake_target_server_proc :: proc(data: rawptr) {
 				fake_send_msg(c, xdg_toplevel, 0, {0, 0, 0})
 				fake_send_msg(c, xdg_surface, 0, {1})
 			}
-		case obj == FAKE_OFFER_ID && opcode == 0: // wl_data_offer.accept(serial, mime?)
+		case obj == offer_id && opcode == 0: // wl_data_offer.accept(serial, mime?)
 			typed = fake_get_u32(body[:], 4) != 0
 			fake_target_record(s, typed ? .Accept_Typed : .Accept_None)
 			if s.dropped { break }
 			if !s.app_answers {
 				if chosen != 0 { send_drop(c, s, dd_id) }   // (smithay drops on a chosen action, accepted or not)
-			} else if typed && chosen != 0 {
+			} else if typed {
+				if s.order == .Revoked {
+					chosen = 0
+					fake_send_msg(c, offer_id, 2, {chosen})
+				}
 				send_drop(c, s, dd_id)
 			} else if !motion_sent {
 				// the app answers at its next poll: a motion asks again once it did
@@ -478,22 +499,22 @@ fake_target_server_proc :: proc(data: rawptr) {
 				motion_sent = true
 				fake_send_msg(c, dd_id, 3, {0, 12 * 256, 12 * 256})   // wl_data_device.motion
 			}
-		case obj == FAKE_OFFER_ID && opcode == 1: // wl_data_offer.receive(mime, fd): the fd is dropped unread, the client reads an end
+		case obj == offer_id && opcode == 1: // wl_data_offer.receive(mime, fd): the fd is dropped unread, the client reads an end
 			fake_target_record(s, .Receive)
-		case obj == FAKE_OFFER_ID && opcode == 2: // wl_data_offer.destroy
+		case obj == offer_id && opcode == 2: // wl_data_offer.destroy
 			fake_target_record(s, .Destroy)
-		case obj == FAKE_OFFER_ID && opcode == 3: // wl_data_offer.finish
+		case obj == offer_id && opcode == 3: // wl_data_offer.finish
 			fake_target_record(s, .Finish)
 			if !typed || chosen == 0 {
 				s.finish_error = true
-				fake_send_string_msg(c, 1, 0, {FAKE_OFFER_ID, 0}, "finish after accept(NULL) or with no action")   // wl_display.error invalid_finish
+				fake_send_string_msg(c, 1, 0, {offer_id, 0}, "finish after accept(NULL) or with no action")   // wl_display.error invalid_finish
 			}
-		case obj == FAKE_OFFER_ID && opcode == 4: // wl_data_offer.set_actions(dnd_actions, preferred)
+		case obj == offer_id && opcode == 4: // wl_data_offer.set_actions(dnd_actions, preferred)
 			fake_target_record(s, .Set_Actions)
 			next := fake_choose_action(SOURCE_ACTIONS & fake_get_u32(body[:], 0), fake_get_u32(body[:], 4))
-			if next != chosen {
+			if s.order == .After_Enter && next != chosen {
 				chosen = next
-				fake_send_msg(c, FAKE_OFFER_ID, 2, {chosen})   // wl_data_offer.action
+				fake_send_msg(c, offer_id, 2, {chosen})   // wl_data_offer.action
 			}
 		}
 	}
@@ -508,7 +529,7 @@ Fake_Target_Client :: struct {
 }
 
 @(private = "file")
-run_fake_wayland_drop :: proc(t: ^testing.T, take: bool) -> (srv: Fake_Target_Server, cli: Fake_Client_Target_Result) {
+run_fake_wayland_drop :: proc(t: ^testing.T, take: bool, order: Fake_Action_Order = .After_Enter) -> (srv: Fake_Target_Server, cli: Fake_Client_Target_Result) {
 	sync.mutex_lock(&env_lock); defer sync.mutex_unlock(&env_lock)   // (as run_fake_wayland_drag)
 	path := fmt.temp("/tmp/trame_xtd_drop_{}_{}", posix.getpid(), take ? 1 : 0)
 	cpath := (strings.clone_to_cstring(path, context.temp_allocator) or_else nil)
@@ -524,7 +545,7 @@ run_fake_wayland_drop :: proc(t: ^testing.T, take: bool) -> (srv: Fake_Target_Se
 	if !testing.expect(t, (proc "contextless" (_fd: posix.FD, _addr: ^posix.sockaddr, _len: posix.socklen_t) -> posix.Result { return .OK if linux.socket_bind(i32(_fd), rawptr(_addr), u32(_len)) == 0 else .FAIL })(sock, (^posix.sockaddr)(&addr), size_of(addr)) == .OK, "unix socket bound") { return }
 	if !testing.expect(t, (proc "contextless" (_fd: posix.FD, _bl: i32) -> posix.Result { return .OK if linux.socket_listen(i32(_fd), _bl) == 0 else .FAIL })(sock, 2) == .OK, "unix socket listening") { return }
 
-	srv = Fake_Target_Server{listener = sock, app_answers = take}
+	srv = Fake_Target_Server{listener = sock, app_answers = take, order = order}
 	server := thread.create_and_start_with_data(rawptr(&srv), fake_target_server_proc)
 
 	old_wl := posix.getenv("WAYLAND_DISPLAY")
@@ -557,6 +578,7 @@ run_fake_wayland_drop :: proc(t: ^testing.T, take: bool) -> (srv: Fake_Target_Se
 				#partial switch ev.kind {
 				case .Drop_Enter, .Drop_Over, .Drop_Leave, .Drop:
 					collections.append(&c.kinds, ev.kind)
+					if c.srv.order == .Previous_Offer && c.kinds.count <= 2 { continue }
 					if ev.kind == .Drop_Enter && c.take {
 						drop_set_effect(w, .Copy)
 						c.srv.app_ready.store(true)
@@ -615,18 +637,41 @@ wayland_drop_after_refusal_sends_no_finish :: proc(t: ^testing.T) {
 	testing.expectf(t, slice.equal(collections.to_slice(&cli.kinds), []Event_Kind{.Drop_Enter, .Drop_Leave}), "the app sees a leave, not a drop: {}", collections.to_slice(&cli.kinds))
 }
 
+@(test)
+wayland_drop_needs_a_current_action :: proc(t: ^testing.T) {
+	if !wayland_lib().ok { return }
+	orders := []Fake_Action_Order{.Revoked, .Previous_Offer}
+	for order in orders {
+		srv, cli := run_fake_wayland_drop(t, true, order)
+		defer collections.destroy(&cli.kinds)
+		reqs := srv.requests[:srv.request_count]
+		events := collections.to_slice(&cli.kinds)
+		one := []Event_Kind{.Drop_Enter, .Drop_Over, .Drop_Leave}
+		two := []Event_Kind{.Drop_Enter, .Drop_Leave, .Drop_Enter, .Drop_Over, .Drop_Leave}
+		testing.expectf(t, slice.equal(events, order == .Revoked ? one : two), "{}: {}", order, events)
+		testing.expect(t, srv.dropped && slice.contains(reqs, Fake_Offer_Request.Accept_Typed))
+		testing.expect(t, !slice.contains(reqs, Fake_Offer_Request.Receive))
+		testing.expect(t, !slice.contains(reqs, Fake_Offer_Request.Finish))
+		testing.expect(t, len(reqs) > 0 && reqs[len(reqs) - 1] == .Destroy)
+		testing.expect_value(t, cli.link_error, i32(0))
+	}
+}
+
 // A drop the app took: the data is asked for, finish comes after the app's Drop and before destroy.
 @(test)
 wayland_drop_taken_finishes_then_destroys :: proc(t: ^testing.T) {
 	if !wayland_lib().ok { return }
-	srv, cli := run_fake_wayland_drop(t, true)
-	defer collections.destroy(&cli.kinds)
-	reqs := srv.requests[:srv.request_count]
-	testing.expect(t, srv.dropped, "the compositor sent the drop")
-	testing.expectf(t, slice.contains(reqs, Fake_Offer_Request.Receive), "the data is read: {}", reqs)
-	n := len(reqs)
-	testing.expectf(t, n >= 2 && reqs[n - 2] == .Finish && reqs[n - 1] == .Destroy, "finish, then destroy, last: {}", reqs)
-	testing.expect(t, !srv.finish_error, "no invalid_finish posted")
-	testing.expect_value(t, cli.link_error, i32(0))
-	testing.expectf(t, slice.equal(collections.to_slice(&cli.kinds), []Event_Kind{.Drop_Enter, .Drop_Over, .Drop}), "enter, over, drop: {}", collections.to_slice(&cli.kinds))
+	orders := []Fake_Action_Order{.After_Enter, .Before_Enter}
+	for order in orders {
+		srv, cli := run_fake_wayland_drop(t, true, order)
+		defer collections.destroy(&cli.kinds)
+		reqs := srv.requests[:srv.request_count]
+		testing.expect(t, srv.dropped, "the compositor sent the drop")
+		testing.expectf(t, slice.contains(reqs, Fake_Offer_Request.Receive), "the data is read: {}", reqs)
+		n := len(reqs)
+		testing.expectf(t, n >= 2 && reqs[n - 2] == .Finish && reqs[n - 1] == .Destroy, "finish, then destroy, last: {}", reqs)
+		testing.expect(t, !srv.finish_error, "no invalid_finish posted")
+		testing.expect_value(t, cli.link_error, i32(0))
+		testing.expectf(t, slice.equal(collections.to_slice(&cli.kinds), []Event_Kind{.Drop_Enter, .Drop_Over, .Drop}), "enter, over, drop: {}", collections.to_slice(&cli.kinds))
+	}
 }

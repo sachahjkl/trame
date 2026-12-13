@@ -13,7 +13,10 @@ ends its connection. This file records them and how the toolkit keeps them.
   the actions sent: `set_actions` raises `invalid_action` otherwise.
 - The source's actions (`source_actions`) are kept for the offer that named them. A new offer starts with none: an old
   value made `set_actions` prefer an action the new source does not offer.
-- The toolkit keeps the compositor's `wl_data_offer.action` and whether the last `accept` named a type.
+- Hyprland can send its only `wl_data_offer.action` before `enter`, even before the MIME types.
+  Keep the choice with the pending offer. Only a matching `enter` transfers it to the drag.
+  A later action replaces it, including zero. A new offer starts with no choice.
+- The toolkit also tracks whether the last `accept` named a type.
 
 ## The drop
 

@@ -150,6 +150,10 @@ it in `TRAME_TEST_BUS` for its children. A test of a machine without a driver ke
 The programs that the tools start (program sessions, `tk` screenshots, the timeline test) get the same environment. Why:
 [src/md/infrastructure/test-isolation.md](../src/md/infrastructure/test-isolation.md).
 
+On Linux, `./build/run_tests platform_pkg` uses a private Wayland server to check drops.
+It sends the chosen action before or after `enter`, revokes it, or sends it only for the previous offer.
+It checks the application events and the order of `receive`, `finish` and `destroy`.
+
 ## A test of an interface
 
 A test is an `@(test)` procedure on Formula's test runner, and it calls the toolkit directly (`src/testkit/session`, `trame:testkit/session` from an application):
