@@ -50,7 +50,7 @@ One `Tab_Out` per program, shared by all its windows.
 |---|---|---|---|
 | Idle | a press on a tab (`tab_out_signal`, `tab_out_press`) | Held | the grab: the pointer minus the tab's top left |
 | Held | a move under `drag_threshold` | Held | none: a click is still possible |
-| Held | the release | Idle | no end: the program's click |
+| Held | the release | Idle | no end: the program's click. Motion after the release in the same frame cannot lift the tab. |
 | Held | a move past `drag_threshold` | Lifted | the transport chosen; `Icon`: the window's picture asked |
 | Lifted | a move over a registered bar | Lifted | `place` = that bar and gap: the marker, the other tabs make room |
 | Lifted | off every bar, beyond `TAB_OUT_DETACH_EM` across its own bar or out of the window | Lifted, `out` | `tab_out_run` starts the transport between frames |
