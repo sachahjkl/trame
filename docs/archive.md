@@ -74,7 +74,9 @@ idx, err := archive.open_as(process.executable_path(), .Zip)  // open_as: whatev
 | `zip_begin(w, path, after)` | makes or empties `path`; `after`: a file copied first, as it is |
 | `zip_add(w, name, data, mode, compression)` | adds a file. `mode` sets its Unix permissions (default: `0o644`). `compression` selects a `Zip_Compression` policy. |
 | `zip_add_directory(w, name)` | preserves an empty directory. Pass the name with or without a final slash. The entry uses Unix mode 0755 and the DOS directory bit. |
-| `zip_end(w)` | the central directory and its end, the file closed; returns the first error of the writing |
+| `zip_check_rewrite(idx)` | checks whether a strict ZIP32 archive can be rewritten without losing bytes outside its member records |
+| `zip_copy(w, idx, entry)` | copies one ZIP32 member from a strict index without recompressing it |
+| `zip_end(w, comment)` | writes the central directory and the optional raw archive comment, then closes the file; returns the first error |
 | `open_as(path, kind)` | `open` without the name's guess |
 
 `Zip_Compression` selects the policy for one file:
@@ -90,6 +92,34 @@ All policies store empty files with method 0.
 An error stops the writing: every later call does nothing and `zip_end` returns it. A name that would leave its folder
 is `Unsafe_Name`. Sizes and offsets stay under 4 GiB (no ZIP64 is written): past that, `Too_Large`. Names are written
 as UTF-8 (bit 11).
+
+### Copying unchanged ZIP members
+
+On a worker, open the source with `archive.open_as(source, .Zip, strict = true)`.
+If you plan to rewrite it, call `archive.zip_check_rewrite(&idx)` once before writing, even if you replace every
+member. This check also rejects executable prefixes, gaps and overlaps. It accepts a central directory whose
+order differs from the physical record order. It leaves the archive comment available in `idx.zip_comment`.
+
+To keep a member, pass its unmodified entry from the same index to `archive.zip_copy(&w, &idx, entry)`.
+Copy examines only that member and can read it from a ZIP after an executable.
+
+Copy supports stored and Deflate members of a ZIP32 archive, including explicit directories. It rejects ZIP64,
+encryption, data descriptors, unsupported flags, and inconsistent or incomplete headers. It preserves the local
+record, the compressed bytes, and the central record, except for the offset of the local header.
+This keeps the member's dates, attributes, extra fields, and comment.
+
+Call `archive.zip_end(&w, comment = idx.zip_comment)` to preserve the archive comment.
+`idx.zip_comment` contains raw bytes and belongs to the index's arena.
+
+Write to a separate temporary file. Copy does not decode payloads or check their CRCs. After `zip_end` succeeds,
+open the temporary file in strict mode and verify each file with a bounded `archive.read` before replacing the
+original atomically. Discard the temporary file if any step fails.
+
+`zip_check_rewrite` checks structure only. If the operation requires the original payloads to be valid,
+verify their CRCs with bounded reads, including any files you plan to replace.
+Keep the source file unchanged and ensure it is still the file you intend to replace.
+The archive functions reopen the path and check records. They do not lock the file or guarantee its identity
+across calls.
 
 Errors: `Unreadable`, `Not_An_Archive`, `Bad_Data`, `Unsupported`, `Not_Found`, `Too_Large`, `Unsafe_Name`.
 `tests/archive` builds its zips and tars byte by byte.

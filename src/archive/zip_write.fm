@@ -36,7 +36,7 @@ Zip_Compression :: enum {
 	Maximum,
 }
 
-@(private = "file") LIMIT :: i64(0xFFFFFFFF)
+@(private) ZIP32_LIMIT :: i64(0xFFFFFFFF)
 
 @(private = "file")
 put16 :: proc(b: ^collections.Array(u8), v: int) { collections.append_slice(b, []u8{u8(v), u8(v >> 8)}) }
@@ -71,6 +71,10 @@ zip_add_directory :: proc(w: ^Zip_Writer, name: string) -> Error {
 @(private = "file")
 zip_entry :: proc(w: ^Zip_Writer, name: string, data: []u8, mode: u32, directory: bool, compression: Zip_Compression) -> Error {
 	if w.err != .None { return w.err }
+	if i64(len(data)) >= ZIP32_LIMIT || w.at >= ZIP32_LIMIT || w.count >= 0xFFFE {
+		w.err = .Too_Large
+		return w.err
+	}
 	n := clean_name(name)
 	if !safe_name(n) { w.err = .Unsafe_Name; return w.err }
 	if directory { n = strings.concatenate([]string{n, "/"}, context.temp_allocator) or_else "" }
@@ -89,7 +93,7 @@ zip_entry :: proc(w: ^Zip_Writer, name: string, data: []u8, mode: u32, directory
 		if compression != .Auto || len(packed) < len(data) { method, body = 8, packed }
 	}
 	defer memory.free(packed, context.allocator)
-	if i64(len(data)) > LIMIT || i64(len(body)) > LIMIT || w.at > LIMIT { w.err = .Too_Large; return w.err }
+	if i64(len(body)) >= ZIP32_LIMIT { w.err = .Too_Large; return w.err }
 	crc := hash.crc32(data)
 	dos_time, dos_date := dos_now()
 
@@ -118,24 +122,26 @@ zip_entry :: proc(w: ^Zip_Writer, name: string, data: []u8, mode: u32, directory
 }
 
 // Writes the central directory and its end, and closes the file. Returns the first error of the whole writing.
-zip_end :: proc(w: ^Zip_Writer) -> Error {
+zip_end :: proc(w: ^Zip_Writer, comment: string = "") -> Error {
 	defer {
 		collections.destroy(&w.central)
 		if w.has_f { _ = os.close(w.f) }
 		w.has_f = false
 	}
 	if w.err != .None { return w.err }
-	if w.count > 0xFFFF { w.err = .Too_Large; return w.err }
+	if !w.has_f { w.err = .Unreadable; return w.err }
+	if len(comment) > 0xFFFF || w.count >= 0xFFFF || w.at >= ZIP32_LIMIT ||
+		i64(w.central.count) >= ZIP32_LIMIT { w.err = .Too_Large; return w.err }
 	cd_at := w.at
 	if !write_all(w, collections.to_slice(&w.central)) { return w.err }
 	end := collections.array_make(u8, 22, context.temp_allocator)
 	put32(&end, 0x06054b50); put16(&end, 0); put16(&end, 0); put16(&end, w.count); put16(&end, w.count)
-	put32(&end, i64(w.central.count)); put32(&end, cd_at); put16(&end, 0)
-	if !write_all(w, collections.to_slice(&end)) { return w.err }
+	put32(&end, i64(w.central.count)); put32(&end, cd_at); put16(&end, len(comment))
+	if !write_all(w, collections.to_slice(&end)) || !write_all(w, transmute([]u8)comment) { return w.err }
 	return .None
 }
 
-@(private = "file")
+@(private)
 write_all :: proc(w: ^Zip_Writer, b: []u8) -> bool {
 	if len(b) == 0 { return true }
 	n, err := os.write(w.f, b)

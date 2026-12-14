@@ -46,6 +46,7 @@ and its memory, the views, the texts in the user's language.
 
 - [infrastructure/pins.md](infrastructure/pins.md): one reviewed change for the application gitlink and Nix inputs.
 - [infrastructure/zip-writing.md](infrastructure/zip-writing.md): per-file compression policy for ZIP writing.
+- [infrastructure/zip-copy.md](infrastructure/zip-copy.md): ZIP32 record copying, whole-archive rewrite checks and source identity.
 - [infrastructure/geometry-matrix.md](infrastructure/geometry-matrix.md): pair coverage, toolbar actions and failure replay.
 
 - [features/catalogue.md](features/catalogue.md): source identity and ownership in the example catalogue.
