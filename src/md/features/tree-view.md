@@ -265,3 +265,6 @@ table a program gives its palette) act on the rows selected, else the cursor's r
   the build where a listing replaces another, before any row is built.
 - A selected row's guides and chevron take the row's ink: they stay visible on the accent.
 - A click toggles a branch at its release; the selection is made at the press: a drag from a folder does not open it.
+- If the pressed row belongs to a multiple selection, keep the selection until release. A quick press after
+  Ctrl-click can start a drag even when the platform reports a double click. Only a click without a drag
+  reduces the selection to that row.
