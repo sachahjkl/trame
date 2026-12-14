@@ -6,6 +6,8 @@ ends its connection. This file records them and how the toolkit keeps them.
 
 ## The life of an offer
 
+- GTK advertises `DELETE` as a control target. Discard it when collecting the offer.
+  Otherwise Trame can accept it as the first type or wait for data after reading the file list.
 - Each `enter` names a new offer. The offer is destroyed at `leave`, after `drop`, or at once when `enter` names no
   window of ours. A window destroyed during the drag drops its reference; the offer still goes at `leave` or `drop`.
 - At `enter` and at each `motion`, the app's answer (`dnd_answer`) gives `accept` (the first type, or NULL) and
