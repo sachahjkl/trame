@@ -2,8 +2,6 @@
 
 ## Now
 
-- **Move applications to the new Formula syntax.** Update the toolkit pins in Ardoise, Classeur, Cliche and Inspecteur before building their migrated sources.
-
 - **Signed release checks.** Extend the [local test profile](src/md/infrastructure/test-proof.md) to Windows
   and the other applications after Tower. Keep the required platforms explicit for each program.
 
