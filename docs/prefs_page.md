@@ -391,8 +391,8 @@ settings at `CHANGELOG_PAGE` (`show`). The first start says nothing. `changelog_
 
 ## The licence
 
-A program that sells a licence ([licence.md](licence.md)) shows it on the toolkit's **Licence** page, worded the same in
-every program, after the program's pages. The program gives its product and where it keeps the key
+A program that sells a licence ([licence.md](licence.md)) shows it on the toolkit's **Licence** page
+after the program's pages. The program gives its product and where it keeps the key
 (`licence.Store_Options`), its name as people read it, its site's pricing page, and for the licence card its logo (the
 bytes of its PNG) and its vendor's name:
 
@@ -407,8 +407,10 @@ prefs_page.licence_install_file(&app.licence, path)        // a licence file dro
 prefs_page.licence_end(&app.licence)                       // at the end, the window's State closed
 ```
 
-- The page says the state: **Unregistered** with "`<name>` is free; a licence supports its development.", or a key
-  stored that is not valid (`licence.error_text`). Then what can be done: **Buy a licence** (opens `pricing_url`; none
+- Under **Unregistered**, the page shows `Licence_Options.explanation` exactly as supplied. Pass localized text for a paid program.
+  Keep the text valid while the page uses it. If empty, Trame translates “`<name>` is free; a licence supports its development.”
+  If a stored key is invalid, the page also shows the reason (`licence.error_text`).
+- The actions are **Buy a licence** (opens `pricing_url`; none
   when it is ""), a field to paste a key and **Register**, **Choose a licence file…** (the system's dialog), **Remove the
   licence** (a second click removes; Escape gives the question up). Under them, a line says the key is checked on this
   computer with no network.

@@ -71,9 +71,9 @@ newer licence.
 ### The settings' Licence page
 
 A program with a settings page (trame:prefs_page) does not build its own licence interface: `prefs_page.Licence` holds the
-store, runs its reads and changes as tasks and shows the **Licence** page, with one wording in every program (Unregistered,
+store, runs its reads and changes as tasks and shows the **Licence** page with standard controls (Unregistered,
 Buy a licence, Paste a licence key, Choose a licence file…, Remove the licence); a registered licence shows as its card
-([licence-card.md](licence-card.md)). See [prefs_page.md](prefs_page.md#the-licence).
+([licence-card.md](licence-card.md)). For paid programs, set [`Licence_Options.explanation`](prefs_page.md#the-licence) to localized licence terms.
 The store below is what it uses, and what a program without that page calls itself.
 
 ### The store
