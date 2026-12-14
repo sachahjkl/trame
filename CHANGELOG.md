@@ -5,6 +5,12 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.414.0] - 2026-12-14 16:54
+
+### Added
+- **ZIP storage without compression.** Pass `compression = .Store` to `archive.zip_add` to write a file without running Deflate.
+- **Licence page for paid programs.** Set `prefs_page.Licence_Options.explanation` to show localized licence terms instead of the default message for free programs.
+
 ## [0.413.0] - 2026-12-14 10:35
 
 ### Changed
@@ -6209,6 +6215,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.414.0]: https://github.com/sachahjkl/trame/releases/tag/v0.414.0
 [0.413.0]: https://github.com/sachahjkl/trame/releases/tag/v0.413.0
 [0.412.0]: https://github.com/sachahjkl/trame/releases/tag/v0.412.0
 [0.411.0]: https://github.com/sachahjkl/trame/releases/tag/v0.411.0
