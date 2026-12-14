@@ -222,6 +222,13 @@ a_zip_written_after_a_program_reads_back_from_the_whole_file :: proc(t: ^testing
 zip_compression_is_selected_per_file :: proc(t: ^testing.T) {
 	path := fmt.temp("{}/compression.zip", testkit.temp_folder(t))
 	text := strings.repeat("ZIP payload ", 128, context.temp_allocator) or_else ""
+	policies := []struct { suffix: string, compression: archive.Zip_Compression }{
+		{"auto", .Auto},
+		{"store", .Store},
+		{"fast", .Fast},
+		{"normal", .Normal},
+		{"maximum", .Maximum},
+	}
 	files := []struct { name: string, data: string, auto_method: u16 }{
 		{"text", text, 8},
 		{"empty", "", 0},
@@ -230,27 +237,86 @@ zip_compression_is_selected_per_file :: proc(t: ^testing.T) {
 	w: archive.Zip_Writer
 	testing.expect_value(t, archive.zip_begin(&w, path), archive.Error.None)
 	for file in files {
-		data := transmute([]u8)file.data
-		testing.expect_value(t, archive.zip_add(&w, file.name, data), archive.Error.None)
-		name := fmt.temp("{}-stored", file.name)
-		testing.expect_value(t, archive.zip_add(&w, name, data, compression = .Store), archive.Error.None)
+		for policy in policies {
+			name := fmt.temp("{}-{}", file.name, policy.suffix)
+			testing.expect_value(t, archive.zip_add(&w, name, transmute([]u8)file.data, compression = policy.compression), archive.Error.None)
+		}
 	}
 	if !testing.expect(t, archive.zip_end(&w) == .None) { return }
 
 	idx, err := archive.open_as(path, .Zip, strict = true)
 	defer archive.index_destroy(&idx)
-	if !testing.expect(t, err == .None && idx.entries.count == 2 * len(files)) { return }
+	if !testing.expect(t, err == .None && idx.entries.count == len(policies) * len(files)) { return }
 	for file in files {
-		names := []string{file.name, fmt.temp("{}-stored", file.name)}
-		methods := []u16{file.auto_method, 0}
-		for name, i in names {
+		for policy in policies {
+			name := fmt.temp("{}-{}", file.name, policy.suffix)
+			method: u16
+			switch policy.compression {
+			case .Store:
+			case .Auto: method = file.auto_method
+			case .Fast, .Normal, .Maximum: if file.data != "" { method = 8 }
+			}
 			entry := archive.find(&idx, name)
 			if !testing.expect(t, entry != nil, name) { return }
-			testing.expectf(t, entry.method == methods[i], "{}: method {}, expected {}", name, entry.method, methods[i])
+			testing.expectf(t, entry.method == method, "{}: method {}, expected {}", name, entry.method, method)
+			if file.name == "binary" && method == 8 {
+				testing.expect(t, entry.packed > i64(len(file.data)), name)
+			}
 			data, read_err := archive.read(&idx, name, allocator = context.temp_allocator)
 			testing.expect(t, read_err == .None && string(data) == file.data, name)
 		}
 	}
+}
+
+@(private = "file")
+competing_prefixes :: proc(groups: int, decoy_bytes: int) -> []u8 {
+	data := collections.array_make(u8, allocator = context.temp_allocator)
+	seed: u32 = 1
+	for _ in 0 ..< groups {
+		pattern: [256]u8
+		for &b in pattern {
+			seed = seed * 1664525 + 1013904223
+			b = 'A' + u8(seed >> 30)
+		}
+		// Four byte values give 64 possible three-byte prefixes. Decoys share the
+		// prefixes of the repeated pattern without sharing its longer matches.
+		collections.append_slice(&data, pattern[:])
+		for _ in 0 ..< decoy_bytes {
+			seed = seed * 1664525 + 1013904223
+			collections.append(&data, 'A' + u8(seed >> 30))
+		}
+		collections.append_slice(&data, pattern[:])
+	}
+	return collections.to_slice(&data)
+}
+
+@(test)
+zip_levels_search_past_competing_prefixes :: proc(t: ^testing.T) {
+	path := fmt.temp("{}/levels.zip", testkit.temp_folder(t))
+	policies := []struct { name: string, compression: archive.Zip_Compression }{
+		{"auto", .Auto}, {"fast", .Fast}, {"normal", .Normal}, {"maximum", .Maximum},
+	}
+	data := competing_prefixes(8, 10240)
+	w: archive.Zip_Writer
+	testing.expect_value(t, archive.zip_begin(&w, path), archive.Error.None)
+	for policy in policies {
+		testing.expect_value(t, archive.zip_add(&w, policy.name, data, compression = policy.compression), archive.Error.None)
+	}
+	if !testing.expect(t, archive.zip_end(&w) == .None) { return }
+
+	idx, err := archive.open_as(path, .Zip, strict = true)
+	defer archive.index_destroy(&idx)
+	if !testing.expect(t, err == .None && idx.entries.count == len(policies)) { return }
+	sizes: [4]i64
+	for policy, i in policies {
+		entry := archive.find(&idx, policy.name)
+		if !testing.expect(t, entry != nil && entry.method == 8, policy.name) { return }
+		sizes[i] = entry.packed
+		decoded, read_err := archive.read(&idx, policy.name, allocator = context.temp_allocator)
+		testing.expect(t, read_err == .None && slice.equal(decoded, data), policy.name)
+	}
+	testing.expectf(t, sizes[0] == sizes[2], "Auto {}, Normal {}", sizes[0], sizes[2])
+	testing.expectf(t, sizes[1] > sizes[2] && sizes[2] > sizes[3], "Fast {}, Normal {}, Maximum {}", sizes[1], sizes[2], sizes[3])
 }
 
 @(test)

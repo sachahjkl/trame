@@ -19,6 +19,10 @@ out, err := flate.inflate(.Gzip, packed, limit = 64 << 20)
 if err != .None { ... }                                  // Bad_Data, Junk_After_End, Truncated, Too_Large
 ```
 
+Set `level` in `deflate` or `deflater_init` to limit the LZ77 search at each position.
+`Deflate_Level` offers `.Fast` (8 candidates), `.Normal` (64, the default) and `.Maximum` (256).
+A larger budget can find longer matches. It does not guarantee a smaller stream.
+
 ## Streams
 
 ```formula
@@ -48,12 +52,12 @@ Errors: `Bad_Data` (a malformed header, block, code table, a distance before the
 - **Inflater**: puff-style canonical Huffman decoding. A block whose input has not all arrived resumes at its last complete
   symbol with the next chunk, and what it has decoded comes out as the input arrives, so feeding a stream in small chunks
   costs no second decoding. Nothing goes through the temporary allocator.
-- **Deflater**: LZ77 over a 32 KiB window kept across pushes (hash chains of 64 candidates, greedy: no lazy matching),
+- **Deflater**: LZ77 over a 32 KiB window kept across pushes (bounded hash chains, greedy: no lazy matching),
   blocks of at most `BLOCK_SYMBOLS` (16 Ki) symbols. Each block is written in the cheapest of the three types, by exact
   bit count: stored (incompressible data grows by 5 bytes per 64 KiB), fixed codes, or **dynamic Huffman codes** built
   for the block (length-limited to 15 bits, code lengths run-length coded). On text: about 17 % smaller than fixed
   codes only (`CHANGELOG.md`, 122 KB: 48.3 KB against 58.2 KB) for 20 % more time (5 ms); zlib's level 6 is a few
-  percent smaller still (lazy matching). No compression levels, no preset dictionary, no `SYNC_FLUSH`: a push's last
+  percent smaller still (lazy matching). No preset dictionary, no `SYNC_FLUSH`: a push's last
   bits (under a byte) wait for the next push or `deflate_finish`.
 - Positions are kept in `i32`: one Deflater compresses at most 2 GiB.
 - Allocations: `inflater_init` / `deflater_init` take an allocator (default `context.allocator`) for their buffers.

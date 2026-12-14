@@ -79,9 +79,13 @@ idx, err := archive.open_as(process.executable_path(), .Zip)  // open_as: whatev
 
 `Zip_Compression` selects the policy for one file:
 
-- `.Auto` (default) tries Deflate on non-empty files. It uses method 8 only if Deflate makes the file smaller.
+- `.Auto` (default) tries normal Deflate on non-empty files. It uses method 8 only if Deflate makes the file smaller.
   Otherwise it stores the original bytes with method 0.
 - `.Store` writes method 0 without calling Deflate. Use it for files that are already compressed.
+- `.Fast`, `.Normal` and `.Maximum` select the [Deflate search level](flate.md#whole-buffers).
+  They use method 8 for non-empty files, even if the compressed data is larger.
+
+All policies store empty files with method 0.
 
 An error stops the writing: every later call does nothing and `zip_end` returns it. A name that would leave its folder
 is `Unsafe_Name`. Sizes and offsets stay under 4 GiB (no ZIP64 is written): past that, `Too_Large`. Names are written
