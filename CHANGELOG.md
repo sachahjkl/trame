@@ -5,6 +5,16 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.409.0] - 2026-12-14 01:14
+
+### Added
+- **ZIP integrity checks.** ZIP reads now reject incorrect sizes and CRC-32 values. Use `archive.open_as(path, .Zip, strict = true)` to catch unsafe paths, duplicates and inconsistent headers.
+
+### Fixed
+- **Cancel a Wayland drag with Escape.** When the source receives Escape before release, dropping the files back on the same window no longer moves them.
+- **Drag files from the file tree on Wayland.** The drag starts as soon as the pointer crosses the drag threshold. You can move directly to another window or drop the files back on a folder in the tree.
+- **Wayland drops with a stationary pointer.** A window can now accept or refuse a drop after the pointer enters it, without another pointer movement.
+
 ## [0.408.0] - 2026-12-13 20:56
 
 ### Added
@@ -6161,6 +6171,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.409.0]: https://github.com/sachahjkl/trame/releases/tag/v0.409.0
 [0.408.0]: https://github.com/sachahjkl/trame/releases/tag/v0.408.0
 [0.407.1]: https://github.com/sachahjkl/trame/releases/tag/v0.407.1
 [0.407.0]: https://github.com/sachahjkl/trame/releases/tag/v0.407.0
