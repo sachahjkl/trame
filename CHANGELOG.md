@@ -5,6 +5,19 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.411.0] - 2026-12-14 09:47
+
+### Added
+- **Identify missing thumbnailers.** On Linux, pass `diagnose = true` to `ui.file_thumbnail_make` to get `.No_Thumbnailer` and the file's MIME type. Use `ui.file_thumbnail_system_image` to select image previews by extension.
+
+### Changed
+- **Reuse thumbnails while scrolling.** Linux now reads and saves freedesktop thumbnails even for files below 2 MiB.
+Grids keep valid off-screen replies and discard old thumbnails in batches without sorting the cache.
+
+### Fixed
+- **Linux tray menus.** Waybar and other panels can read the labels, states and shortcuts of right-click menu items.
+- **Wayland window resize.** Windows redraw at the compositor's new size without waiting for pointer or keyboard input.
+
 ## [0.410.0] - 2026-12-14 01:42
 
 ### Added
@@ -6183,6 +6196,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.411.0]: https://github.com/sachahjkl/trame/releases/tag/v0.411.0
 [0.410.0]: https://github.com/sachahjkl/trame/releases/tag/v0.410.0
 [0.409.0]: https://github.com/sachahjkl/trame/releases/tag/v0.409.0
 [0.408.0]: https://github.com/sachahjkl/trame/releases/tag/v0.408.0
