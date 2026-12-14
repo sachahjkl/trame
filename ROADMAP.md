@@ -19,6 +19,9 @@
 
 ## Next
 
+- **Password-protected ZIP files.** Use Formula's cryptographic primitives to read and write WinZip AES-256 archives in Classeur.
+  Verify each entry before releasing its contents and test interoperability with 7-Zip.
+
 - **Wait for a visible dialog target before clicking.** Give session tests a way to wait until the target and
   its ancestors are visible. A click during the hidden measurement pass can hit the background instead.
 
