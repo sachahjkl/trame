@@ -29,9 +29,11 @@ file: classeur made them first (its `thumbs.fm`); the toolkit's file browser and
   holds one of the cache's slots.
 - **The local source decodes what `trame:image` reads, else asks the system.** PNG, JPEG, BMP, WebP and a GIF's first
   frame are decoded on the chores and reduced (a box filter: each pixel the mean of what it covers, the fastest
-  reduction and good enough at a card's size). A picture larger than `FILE_THUMB_CACHED_BYTES` is read from the
-  system's cache first (`desktop.thumbnail_cached`) and kept there once decoded (`desktop.thumbnail_store`): decoding
-  it again costs more than reading the cached one. Another type, or a picture larger than `FILE_THUMB_DECODE_BYTES`,
+  reduction and good enough at a card's size). On Linux, check the freedesktop cache before reading any picture.
+  Compressed size does not predict decode cost. Store the result, including SVG, at the requested size step.
+  A smaller original belongs in that step too: a lookup never checks smaller folders. Never enlarge its pixels.
+  Windows keeps the shell lookup threshold because each lookup calls COM and the shell owns its writes.
+  Another type, or a picture larger than `FILE_THUMB_DECODE_BYTES`,
   gets the system's thumbnail (`desktop.thumbnail`: its cache, else its thumbnailer). The key of a file's thumbnail is
   its path, its size and its date: a file changed gets a new one. A picture `trame:image` fails to decode (a WebP in a
   program built without `IMAGE_WEBP`, a damaged file) asks the system's thumbnailer too: listing WebP by the build
@@ -87,9 +89,12 @@ file: classeur made them first (its `thumbs.fm`); the toolkit's file browser and
   scrolled past. A waiting ask whose card was not built for `THUMB_STALE_FRAMES` builds is dropped when its turn comes:
   it is asked again if its card comes back. The test is on the interface's thread, on the cache's own frame count:
   no counter shared with a worker, and a remote source gets the same rule.
-- **The budget is a count and bytes** (`most_count`, `most_bytes`). Over either, `thumb_cache_frame` drops the entries
-  used least lately down to three quarters of the limits (one sort per crossing, not per frame), never one asked in
-  this build nor in the last `THUMB_KEEP_FRAMES`, never one asked and not answered.
+- **Keep completed entries in access order.** A reply counts as use even after scrolling away. Visibility controls
+  dispatch and upload, not ticket validity. Touching a card moves it to the newest end in constant time.
+  Over either budget, retire the oldest entries in bounded batches. Protect recent cards and pending upgrades.
+  A clear changes the generation of completed entries. Reject an old upgrade even if its entry awaits disposal.
+  Reclaim old entries on lookup or in batches, so neither scrolling nor clearing needs a full scan or sort.
+  Keep ticket numbers across destruction and reuse of the same cache to prevent a late reply matching a new ask.
 - **A texture is made at its first draw.** The build has no renderer; the draw callback has it (as the preview's
   picture). The pixels go once the texture is made. A thumbnail drawn is fitted in its box, centred, never larger than
   it is. Its box is what `next` says, a side left unset filled: `thumb_picture` merges into `next`. Replacing it

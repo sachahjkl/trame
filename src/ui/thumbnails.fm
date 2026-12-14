@@ -14,7 +14,6 @@
 
 #import "base:runtime"
 fmt :: #import "std:format"
-#import "std:slice"
 #import "std:strings"
 #import "../draw"
 #import "../render"
@@ -63,6 +62,9 @@ Thumb :: struct {
 	side:     int,                // the side its pixels were asked at (Ready), or are being asked at
 	want:     int,                // a card asks a larger side: asked while the smaller pixels stay shown (0: none)
 	better:   bool,               // `want` is waiting or asked: the entry stays Ready meanwhile
+	older, newer: ^Thumb,          // completed entries, by last use
+	slot: int,                     // position of a queued upgrade
+	epoch: u64,                    // the clear generation of a completed entry
 }
 
 // 0 for a field: its default.
@@ -86,7 +88,10 @@ Thumb_Cache :: struct {
 	serial:    u64,
 	entries:   collections.Map(string, ^Thumb),   // by key (the keys are the entries')
 	by_ticket: collections.Map(u64, ^Thumb),      // the asks out
-	waiting:   collections.Array(^Thumb),     // not sent yet, the last asked at the end
+	waiting:   collections.Array(^Thumb),     // newest last; nil for a cancelled upgrade
+	oldest, newest: ^Thumb,
+	resume: ^Thumb,                // next candidate after a full batch
+	epoch: u64,
 	held:      int,                 // the bytes of every Ready entry
 	upload_bytes: int,             // pixel bytes submitted since thumb_cache_frame
 	// thumb_cache_clear was called; when a card had taken an entry in that build (`clear_waits`), its draw may read it:
@@ -105,7 +110,7 @@ thumb_key :: proc(path: string, size, modified: i64) -> string { return fmt.temp
 
 thumb_cache_init :: proc(c: ^Thumb_Cache, o: Thumb_Options = Thumb_Options{}) {
 	a := os.heap_allocator()
-	c^ = {made = true, o = o}
+	c^ = {made = true, o = o, serial = c.serial}
 	if c.o.side <= 0 { c.o.side = THUMB_SIDE_DEFAULT }
 	if c.o.most_count <= 0 { c.o.most_count = THUMB_COUNT_DEFAULT }
 	if c.o.most_bytes <= 0 { c.o.most_bytes = THUMB_BYTES_DEFAULT }
@@ -122,7 +127,7 @@ thumb_cache_destroy :: proc(c: ^Thumb_Cache) {
 	collections.destroy(&c.entries)
 	collections.destroy(&c.by_ticket)
 	collections.destroy(&c.waiting)
-	c^ = {}
+	c^ = {serial = c.serial}
 }
 
 // The side a card of `px` pixels asks: the step at or above it (THUMB_SIDE_STEPS), the largest at most.
@@ -141,12 +146,18 @@ thumb_cache_get :: proc(c: ^Thumb_Cache, key, path: string, px: f32 = 0) -> ^Thu
 	thumb_cache_cleared(c)
 	c.got = true
 	side := px > 0 ? thumb_side_step(px) : c.o.side
-	// (a waiting entry asked again keeps its place in the stack: moving it would be a search per card per build; the
-	// stale ones above it are dropped when their turn comes)
-	if t, ok := collections.get(&c.entries, key); ok {
+	found := collections.get(&c.entries, key) or_else nil
+	if found != nil && thumb_expired(c, found) {
+		thumb_drop(c, found)
+		found = nil
+	}
+	if found != nil {
+		t := found
 		t.used = c.frame
+		if t.state == .Ready || t.state == .Failed { thumb_touch(c, t) }
 		if t.state == .Ready && !t.better && side > t.side {
-			t.want, t.better = side, true
+			t.want, t.better, t.ticket = side, true, 0
+			t.slot = c.waiting.count
 			collections.append(&c.waiting, t)
 		} else if t.state == .Waiting && side > t.side {
 			t.side = side   // (not sent yet: it goes at the larger side)
@@ -161,11 +172,48 @@ thumb_cache_get :: proc(c: ^Thumb_Cache, key, path: string, px: f32 = 0) -> ^Thu
 	return t
 }
 
+@(private = "file")
+thumb_unlink :: proc(c: ^Thumb_Cache, t: ^Thumb) {
+	if c.resume == t { c.resume = t.newer }
+	if t.older != nil { t.older.newer = t.newer } else if c.oldest == t { c.oldest = t.newer }
+	if t.newer != nil { t.newer.older = t.older } else if c.newest == t { c.newest = t.older }
+	t.older, t.newer = nil, nil
+}
+
+@(private = "file")
+thumb_touch :: proc(c: ^Thumb_Cache, t: ^Thumb) {
+	t.used, t.epoch = c.frame, c.epoch
+	if c.newest == t { return }
+	thumb_unlink(c, t)
+	t.older = c.newest
+	if c.newest != nil { c.newest.newer = t } else { c.oldest = t }
+	c.newest = t
+}
+
+@(private = "file")
+thumb_expired :: proc(c: ^Thumb_Cache, t: ^Thumb) -> bool {
+	return (t.state == .Ready || t.state == .Failed) && t.epoch != c.epoch
+}
+
+@(private = "file")
+thumb_drop :: proc(c: ^Thumb_Cache, t: ^Thumb) {
+	if t.better {
+		// Leave the other requests in order. The bounded dispatch loop skips this slot.
+		if t.ticket == 0 { c.waiting.data[t.slot] = nil } else { collections.remove(&c.by_ticket, t.ticket) }
+	}
+	thumb_unlink(c, t)
+	collections.remove(&c.entries, t.key)
+	c.held -= thumb_bytes(t)
+	thumb_free(t)
+}
+
 // The pixels of the ask `ticket`: `rgba` (straight RGBA8, row by row, w * h * 4 bytes) is copied. An unknown ticket (an
 // entry dropped since) is ignored.
 thumb_cache_answer :: proc(c: ^Thumb_Cache, ticket: u64, rgba: []u8, w, h: int) {
 	t := collections.get(&c.by_ticket, ticket) or { return }
+	if thumb_expired(c, t) { thumb_drop(c, t); return }
 	collections.remove(&c.by_ticket, ticket)
+	thumb_touch(c, t)
 	if w <= 0 || h <= 0 || len(rgba) < w * h * THUMB_PIXEL_BYTES {
 		if t.better { thumb_better_end(t); return }   // (the smaller pixels stay)
 		t.state = .Failed
@@ -193,7 +241,9 @@ thumb_cache_answer :: proc(c: ^Thumb_Cache, ticket: u64, rgba: []u8, w, h: int) 
 // The ask `ticket` has no thumbnail: its card keeps its icon (and does not ask again until the entry is dropped).
 thumb_cache_failed :: proc(c: ^Thumb_Cache, ticket: u64) {
 	t := collections.get(&c.by_ticket, ticket) or { return }
+	if thumb_expired(c, t) { thumb_drop(c, t); return }
 	collections.remove(&c.by_ticket, ticket)
+	thumb_touch(c, t)
 	if t.better {
 		// (no larger one: the smaller one stays, and it is not asked again at that side)
 		t.side = t.want
@@ -214,33 +264,33 @@ thumb_cache_frame :: proc(c: ^Thumb_Cache, ask: Thumb_Ask, user: rawptr) {
 	c.upload_bytes = 0
 	if !c.made { thumb_cache_init(c) }
 	thumb_cache_cleared(c)
-	for c.waiting.count > 0 && c.by_ticket.count < c.o.asks {
-		t := (collections.pop(&c.waiting) or_else {})
-		if t.better {
-			// (a larger side for a Ready entry: it stays Ready, its ticket maps it while the ask is out)
-			if t.used + THUMB_STALE_FRAMES < c.frame { thumb_better_end(t); continue }
-			c.serial += 1
-			t.ticket = c.serial
-			collections.set(&c.by_ticket, t.ticket, t)
-			c.sent += 1
-			ask(user, (strings.clone(t.path, context.temp_allocator) or_else ""), t.want, t.ticket)
+	// Bound stale work even when a source answers synchronously.
+	left := max(32, c.o.asks)
+	for c.waiting.count > 0 && c.by_ticket.count < c.o.asks && left > 0 {
+		left -= 1
+		t := collections.pop(&c.waiting) or_else nil
+		if t == nil { continue }
+		if thumb_expired(c, t) {
+			thumb_better_end(t)
+			thumb_drop(c, t)
 			continue
 		}
 		if t.used + THUMB_STALE_FRAMES < c.frame {
-			// (scrolled past: its card asks again if it comes back)
+			if t.better { thumb_better_end(t); continue }
 			collections.remove(&c.entries, t.key)
 			thumb_free(t)
 			c.skipped += 1
 			continue
 		}
 		c.serial += 1
-		t.ticket, t.state = c.serial, .Asked
+		t.ticket = c.serial
+		if !t.better { t.state = .Asked }
 		collections.set(&c.by_ticket, t.ticket, t)
 		c.sent += 1
-		// (the path copied: an answer at once may not find the entry as it was)
-		ask(user, (strings.clone(t.path, context.temp_allocator) or_else ""), t.side, t.ticket)
+		ask(user, (strings.clone(t.path, context.temp_allocator) or_else ""), t.better ? t.want : t.side, t.ticket)
 	}
-	if c.entries.count > c.o.most_count || c.held > c.o.most_bytes { thumb_cache_trim(c) }
+	if left == 0 && c.waiting.count > 0 && current != nil { current.anim_busy = true }
+	thumb_cache_trim(c)
 	c.frame += 1
 	c.got = false
 }
@@ -261,42 +311,32 @@ thumb_cache_clear_for :: proc(c: ^Thumb_Cache, s: ^State) {
 	if s != nil { s.anim_busy = true }
 }
 
-// A clear asked, once no draw to come reads an entry: the Ready and Failed entries freed, their textures with them.
+// A clear takes effect before the next lookup. Expired entries form a prefix of the list.
 @(private = "file")
 thumb_cache_cleared :: proc(c: ^Thumb_Cache) {
 	if !c.clear_due || (c.clear_waits && c.frame <= c.clear_frame) { return }
 	c.clear_due = false
-	gone := collections.array_make(^Thumb, 0, context.temp_allocator)
-	for _me0 in c.entries.entries { if _me0.state != .Occupied do continue; t := _me0.value; if t.state == .Ready || t.state == .Failed { collections.append(&gone, t) } }
-	for t in collections.to_slice(&gone) {
-		if t.better {
-			// (its larger ask, waiting or out, goes with it: its answer finds no ticket)
-			if t.ticket != 0 { collections.remove(&c.by_ticket, t.ticket) }
-			for w, i in collections.to_slice(&c.waiting) { if w == t { collections.ordered_remove(&c.waiting, i); break } }
-		}
-		collections.remove(&c.entries, t.key)
-		c.held -= thumb_bytes(t)
-		thumb_free(t)
-	}
+	c.epoch += 1
+	c.resume = nil
 }
 
-// The entries used least lately dropped, down to three quarters of the limits; never one used in the last
-// THUMB_KEEP_FRAMES builds, never one waiting or asked.
 @(private = "file")
 thumb_cache_trim :: proc(c: ^Thumb_Cache) {
-	old := collections.array_make(^Thumb, 0, context.temp_allocator)
-	for _me0 in c.entries.entries { if _me0.state != .Occupied do continue; t := _me0.value;
-		if t.state == .Waiting || t.state == .Asked || t.better || t.used + THUMB_KEEP_FRAMES > c.frame { continue }
-		collections.append(&old, t)
+	t := c.resume != nil ? c.resume : c.oldest
+	c.resume = nil
+	for _ in 0 ..< 32 {
+		if t == nil { return }
+		next := t.newer
+		if !thumb_expired(c, t) {
+			if c.entries.count <= c.o.most_count && c.held <= c.o.most_bytes { return }
+			if t.used + THUMB_KEEP_FRAMES > c.frame { return }
+			if t.better { t = next; continue }
+		}
+		thumb_drop(c, t)
+		t = next
 	}
-	slice.sort_by(collections.to_slice(&old), proc(x, y: ^Thumb) -> bool { return x.used < y.used })
-	count_to, bytes_to := c.o.most_count * 3 / 4, c.o.most_bytes * 3 / 4
-	for t in collections.to_slice(&old) {
-		if c.entries.count <= count_to && c.held <= bytes_to { break }
-		collections.remove(&c.entries, t.key)
-		c.held -= thumb_bytes(t)
-		thumb_free(t)
-	}
+	c.resume = t
+	if t != nil && current != nil { current.anim_busy = true }
 }
 
 // The bytes a Ready entry counts for.

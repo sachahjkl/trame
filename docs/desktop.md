@@ -436,8 +436,9 @@ as straight RGBA8 (`Thumbnail`; `thumbnail_destroy` frees it): a PDF's first pag
 picture, whatever the system has a thumbnailer for. On a miss it has the system make one and waits for it (seconds for a
 long video): call it from a worker, never from the interface's thread. `ok` is false when the system has none and cannot
 make one. `thumbnail_cached(path, size)` reads the system's cache only: a miss is `ok = false` at once.
-`thumbnail_store(path, rgba, width, height)` keeps a picture the program made itself in the system's cache (Linux), where
-`thumbnail_cached` and the other programs find it.
+`thumbnail_store(path, rgba, width, height, step = 0)` saves the picture in the Linux system cache.
+For a smaller original, pass the requested step (128, 256, 512 or 1024). This selects the folder without enlarging the picture.
+By default, the pixel dimensions select the folder.
 
 ```formula
 // on a worker
