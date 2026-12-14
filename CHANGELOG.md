@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.416.0] - 2026-12-14 17:37
+
+### Fixed
+- **Title bar edges stay visible.** Hovering over or pressing a window button keeps the title bar and tab strip edges visible.
+
 ## [0.415.0] - 2026-12-14 17:22
 
 ### Added
@@ -6222,6 +6227,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.416.0]: https://github.com/sachahjkl/trame/releases/tag/v0.416.0
 [0.415.0]: https://github.com/sachahjkl/trame/releases/tag/v0.415.0
 [0.414.0]: https://github.com/sachahjkl/trame/releases/tag/v0.414.0
 [0.413.0]: https://github.com/sachahjkl/trame/releases/tag/v0.413.0
