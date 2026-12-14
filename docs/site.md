@@ -196,6 +196,11 @@ no window over `src/cdp`:
   pages. A page left at an old address (a refresh) is not opened;
 - then the project's own checks (`o.extra`), with `check_go`, `check_true`, `check_text`, `check_call`, `check_expect`.
 
+For a Windows and Linux site, call `site.check_downloads(s, .Windows, "-windows-x64.zip", "-linux-x64.tar.gz")`
+from `extra`. The second argument selects the expected download on Android. Use `.Linux` for a Linux default.
+The last two arguments give the Windows and Linux URL suffixes, in that order. The check verifies the visible
+button and the alternate link under all three browser profiles. It then restores the browser's user agent.
+
 `check_arguments` reads `--site folder`, `--shot file.png` and `--browser program`. What the browser leaves (its processes,
 its profile) is removed, and a run that cannot remove it fails.
 

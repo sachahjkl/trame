@@ -1,5 +1,16 @@
 # Trame across the suite
 
+The toolkit and its tools share one procedure index. A check per module
+misses copies made across rendering backends or between a tool and its
+library. Compare parsed bodies with Formula's own duplicate detector.
+Keep the index across tracked sources and release each syntax tree after
+the file. Keep platform entry points separate when their contracts differ.
+
+For two desktop downloads, the browser profiles belong to site. Each program names the expected
+archive suffixes and the phone default independently of the generated page. Reading the default
+from the page hides an accidental reversal. For logos, paint clips a centred stroke to the filled
+path. The program chooses the inside width in path units so the silhouette keeps its size.
+
 This is the design behind the [roadmap](../../../ROADMAP.md). The numbers identify the original 24 items.
 The component inventory is a separate part of the review. Do not hide it under project generation.
 
@@ -172,8 +183,8 @@ selects the wrong domain. Do not retain a translated string across a language sw
 `status_bar`, `###st_status` and `view.status` independent. A menu and the settings switch use the same label.
 The [catalogue extractor](../../toolbox/i18n.fm) reads the imported type's literal label and translator context.
 
-1. Read the note by type with `compiler.type_field_note`. Reject a non-boolean field at the declaration.
-   Use `compiler.type_field_location` for the diagnostic. Keep the type span for the translation domain.
+1. Read the typed note with `field_note(field, Toggle)`. Reject a non-boolean field at the declaration.
+   Use `field.location` for the diagnostic. Keep the type span for the translation domain.
 2. Verify the source span and resolve the declaring domain before generating the binding. Test an import alias.
 3. Extract both fixture labels. Ignore a different module's unrelated type named Toggle. Preserve translator context.
 4. Give the toolkit and application different French translations for the same key. Render through a toolkit helper.

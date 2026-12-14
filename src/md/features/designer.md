@@ -16,6 +16,9 @@ A live GUI designer built directly on Formula's compile-time `@(...)` typed note
 
 ## Irreducible constraints
 
+Read each field and its typed notes from the same descriptor in `type_info(T).fields`.
+Declaration order determines section membership. Enum choices retain their declared values even when the schema limits the number of choices.
+
 1. **Identity-anchored patching, never stale byte offsets.** `compiler.type_source_span(T)` identifies the source file at compile time, never the write offset. After the first save, any edit that changes literal width (`8` -> `12.5`) shifts every byte offset that follows. Every write therefore re-reads the current `.fm` file on a worker thread, re-parses it with `std:lang/lexer` and `std:lang/parser`, locates the target declaration by semantic anchor (`source_symbol` keyed compound literal or struct field default), and resolves fresh byte spans on every save.
 2. **Zero main-thread I/O.** Reading the `.fm` file, hashing it with BLAKE3, lexing and parsing its AST, splicing the replacement slices, re-parsing to verify validity, and writing the temporary file atomically via `fsx.write_atomic` all run on a `trame:tasks` worker. The interface thread only updates live struct memory, builds the inspector and canvas overlay, and drains completed sync results.
 3. **Byte-exact preservation of comments and surrounding code.** The patcher never pretty-prints the whole file or the whole struct. It computes sorted non-overlapping byte-span replacements `(span_start, span_end, replacement)` for dirty fields only, applies them in descending `span_start` order, and leaves every comment, blank line, trailing comma, and untouched field byte-for-byte intact.

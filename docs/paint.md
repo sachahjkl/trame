@@ -60,6 +60,9 @@ stray at most 0.05 pixels from the curve.
 - `set_clip(&c, path, rule, antialias)` limits drawing and `clear` to the inside of the path until `reset_clip`. Without
   antialiasing, a pixel is in when its centre is in, as GDI+'s clip regions are.
 - `clear(&c, color)` sets every pixel that the clip reaches.
+- `fill_gradient_inside_edge(&c, path, y0, y1, top, bottom, edge, width, alpha)` fills a vertical gradient
+  between two RGB values. The rounded edge stays inside the path. Set its width in path units.
+  The edge alpha defaults to 200 out of 255. Start without a clip. The call clears its own clip.
 
 `hex(0xRRGGBB, alpha)` makes a `Color` (straight, 0 to 1).
 

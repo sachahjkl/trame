@@ -8,6 +8,18 @@ builds an interface, the failure hooks, and on Linux the native text library. A 
 A new package is a line of the list in
 `tools/run_tests/main.fm`.
 
+## Find copied procedures
+
+Run `./build/trame hygiene` before committing a change to the toolkit or its tools.
+The check compares tracked Formula files in `src/` and `tools/` together.
+It reports the file and line of both declarations. The same check runs in CI.
+
+The detector compares tokens, so a change in indentation or comments does not hide a copy.
+It skips bodies with fewer than 32 tokens. For a single return, it also compares the signatures without the procedure names.
+Before sharing code, compare parameter types, ownership and platform requirements.
+For example, the window owns the list of tray icons. Both systems can share the removal loop.
+Each system still releases its own native resources.
+
 ## Resource contracts
 
 Run `formula test tests/resource_contracts --mode both --collection trame=src --collection vendor=vendor` from the repository root.

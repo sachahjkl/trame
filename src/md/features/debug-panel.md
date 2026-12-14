@@ -207,6 +207,11 @@ in a page of settings is the same trap.
 
 ### Values
 
+The panel and Designer use Formula's public type descriptors. Resolve field and element IDs only when visiting
+their values. Keep the declared identity for special editors and printed names. Follow distinct types to their
+storage for scalar access. Enum choices use declaration order for display and the declared value for storage:
+negative and sparse values are not indices. Only the panel interprets the raw `debug` field tag.
+
 - Numbers (`int`, `f32`, `f64`, and any integer or float through `value`), with bounds and a step; vectors (`[N]f32`,
   N up to 4); a bool; an enum (its names by reflection); a string; a colour (a swatch and its four channels).
 - `watch`: a value shown, never edited. `plot`: the program's `ui.Value_History` as a graph across the field's whole

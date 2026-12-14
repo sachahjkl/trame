@@ -5,6 +5,7 @@
 #import "std:collections"
 #import "std:encoding/json"
 fmt :: #import "std:format"
+#import "std:lang/duplicates"
 #import "std:lang/lexer"
 #import "std:memory"
 #import "std:os"
@@ -339,14 +340,34 @@ line_at :: proc(text: string, offset: int) -> string {
 	return text[s:e]
 }
 
-// Scans every git-tracked file under `root` for stale legacy references outside allowed paths.
-stale_legacy_check :: proc(root: string) -> (problems: []string, why: string) {
+// The same index must see tools and libraries to detect copies between them.
+repository_check :: proc(root: string) -> (problems: []string, why: string) {
 	files := tracked(root) or { return nil, fmt.temp("{}: git ls-files failed", root) }
 	out := collections.array_make(string, 0, context.temp_allocator)
+	storage := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&storage)
+	scratch := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&scratch)
+	index := duplicates.make(memory.growing_arena_allocator(&storage))
 	for raw_rel in files {
 		rel, _ := strings.replace_all(raw_rel, "\\", "/", context.temp_allocator)
 		if stale_legacy_skip_path(rel) { continue }
-		text := read_text(join({root, rel})) or { continue }
+		scan := strings.has_suffix(rel, ".fm") && (strings.has_prefix(rel, "src/") || strings.has_prefix(rel, "tools/"))
+		text := read_text(join({root, rel})) or {
+			if scan { return nil, fmt.temp("{}: cannot read source", rel) }
+			continue
+		}
+		if scan {
+			memory.growing_arena_clear(&scratch)
+			result := duplicates.scan(&index, rel, text, memory.growing_arena_allocator(&scratch)) or {
+				return nil, fmt.temp("{}: cannot scan procedures", rel)
+			}
+			for finding in result.findings {
+				first := finding.original
+				copy := finding.duplicate
+				_ = collections.append(&out, fmt.temp("{}:{}: {} duplicates {} at {}:{}", rel, copy.line, copy.name, first.name, first.file, first.line))
+			}
+		}
 		for p in stale_legacy_lines(rel, text, context.temp_allocator) {
 			_ = collections.append(&out, p)
 		}
@@ -613,10 +634,10 @@ run_hygiene :: proc(args: []string) -> string {
 	norm_root, _ := strings.replace_all(root, "\\", "/", context.temp_allocator)
 
 	if !fix_mode && !dump_mode && apply_path == "" {
-		problems, why := stale_legacy_check(norm_root)
+		problems, why := repository_check(norm_root)
 		if why != "" { return why }
 		for p in problems { _ = os.write_standard_output(fmt.temp("{}\n", p)) }
-		if len(problems) > 0 { return fmt.temp("{} stale reference(s)", len(problems)) }
+		if len(problems) > 0 { return fmt.temp("{} repository issue(s)", len(problems)) }
 		_ = os.write_standard_output("hygiene ok\n")
 		return ""
 	}
