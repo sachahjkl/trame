@@ -19,6 +19,9 @@
 
 ## Next
 
+- **Wait for a visible dialog target before clicking.** Give session tests a way to wait until the target and
+  its ancestors are visible. A click during the hidden measurement pass can hit the background instead.
+
 - **Deliver unmapped X11 shortcuts.** Pass the typed character to applications even when a key has no named code.
   This lets Plume handle Ctrl+ù on an AZERTY keyboard.
 
