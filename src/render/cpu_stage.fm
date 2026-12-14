@@ -3,6 +3,7 @@
 // (required: without CPU_FIRST the procedures below are empty)
 @(require) #import "base:runtime"
 @(require) fmt :: #import "std:format"
+@(require) software :: #import "std:render"
 #import "std:os"
 #import "std:sync"
 @(require) time :: #import "std:temporal"
@@ -338,14 +339,15 @@ cpu_frame_begin :: proc(r: ^Renderer, clear: [4]f32) {
 cpu_frame_end :: proc(r: ^Renderer) {
 	#if CPU_FIRST {
 		t0 := time.monotonic_now()
-		cpu_encode_bgra(r)
+		encoded := cpu_encode_bgra(r)
 		t1 := time.monotonic_now()
 		// (counted shown or not: a window not on the screen yet must not keep the stage for ever)
 		r.cpu.frames += 1
-		shown := platform.show_pixels(r.cpu.window, collections.to_slice(&r.cpu.bgra), r.size, r.opaque_frames)
+		if !encoded { return }
+		shown := platform.show_pixels(r.cpu.window, collections.to_slice(&r.cpu.bgra), r.cpu.drawn, r.opaque_frames)
 		if !shown { return }
 		if r.cpu.shown && render_trace() {
-			fmt.eprint("render: CPU frame {} ({}x{}) shown {:.0f} ms after the process started\n", r.cpu.frames, r.size.x, r.size.y, base.start_ms())
+			fmt.eprint("render: CPU frame {} ({}x{}) shown {:.0f} ms after the process started\n", r.cpu.frames, r.cpu.drawn.x, r.cpu.drawn.y, base.start_ms())
 		}
 		r.cpu.shown = true
 		r.present.presents += 1
@@ -376,42 +378,37 @@ cpu_after_present :: proc(r: ^Renderer) {
 
 // The frame as the window gets it: premultiplied B, G, R, A bytes, sRGB-encoded as an 8-bit frame stores them.
 @(private)
-cpu_encode_bgra :: proc(r: ^Renderer) {
+cpu_encode_bgra :: proc(r: ^Renderer) -> bool {
 	#if CPU_FIRST {
-		n := r.cpu.frame.count
-		_ = collections.resize(&r.cpu.bgra, n * 4)
-		if n == 0 { return }
-		out32 := ([^]u32)(r.cpu.bgra.data)[:n]
 		frame := collections.to_slice(&r.cpu.frame)
+		if r.space == .Srgb {
+			surface, err := software.init({backend = .Software, width = r.cpu.drawn.x, height = r.cpu.drawn.y, pixels = frame})
+			if err != .None { return false }
+			if collections.resize(&r.cpu.bgra, len(surface.pixels) * 4) != .None { return false }
+			return software.write_bgra8(&surface, collections.to_slice(&r.cpu.bgra))
+		}
+
+		n := len(frame)
+		if n == 0 || collections.resize(&r.cpu.bgra, n * 4) != .None { return false }
+		out32 := ([^]u32)(r.cpu.bgra.data)[:n]
 		pack :: #force_inline proc "contextless" (b, g, r, a: u8) -> u32 {
 			return u32(b) | (u32(g) << 8) | (u32(r) << 16) | (u32(a) << 24)
 		}
-		if r.space == .Srgb {
-			prev_p := frame[0]
-			prev_u := pack(cpu_unorm8(prev_p.b), cpu_unorm8(prev_p.g), cpu_unorm8(prev_p.r), cpu_unorm8(prev_p.a))
-			out32[0] = prev_u
-			for i in 1 ..< n {
-				p := frame[i]
-				if p != prev_p {
-					prev_p = p
-					prev_u = pack(cpu_unorm8(p.b), cpu_unorm8(p.g), cpu_unorm8(p.r), cpu_unorm8(p.a))
-				}
-				out32[i] = prev_u
+		enc := cpu_encode_table()
+		prev_p := frame[0]
+		prev_u := pack(enc[cpu_encode_index(prev_p.b)], enc[cpu_encode_index(prev_p.g)], enc[cpu_encode_index(prev_p.r)], cpu_unorm8(prev_p.a))
+		out32[0] = prev_u
+		for i in 1 ..< n {
+			p := frame[i]
+			if p != prev_p {
+				prev_p = p
+				prev_u = pack(enc[cpu_encode_index(p.b)], enc[cpu_encode_index(p.g)], enc[cpu_encode_index(p.r)], cpu_unorm8(p.a))
 			}
-		} else {
-			enc := cpu_encode_table()
-			prev_p := frame[0]
-			prev_u := pack(enc[cpu_encode_index(prev_p.b)], enc[cpu_encode_index(prev_p.g)], enc[cpu_encode_index(prev_p.r)], cpu_unorm8(prev_p.a))
-			out32[0] = prev_u
-			for i in 1 ..< n {
-				p := frame[i]
-				if p != prev_p {
-					prev_p = p
-					prev_u = pack(enc[cpu_encode_index(p.b)], enc[cpu_encode_index(p.g)], enc[cpu_encode_index(p.r)], cpu_unorm8(p.a))
-				}
-				out32[i] = prev_u
-			}
+			out32[i] = prev_u
 		}
+		return true
+	} else {
+		return false
 	}
 }
 
@@ -419,9 +416,9 @@ cpu_encode_bgra :: proc(r: ^Renderer) {
 // premultiplied, sRGB-encoded in a linear blend space. nil: none drawn.
 cpu_shadow_pixels :: proc(r: ^Renderer, allocator: Allocator = context.allocator) -> []u8 {
 	#if !CPU_FIRST { return nil } else {
-		if r.cpu.frame.count == 0 { return nil }
-		cpu_encode_bgra(r)
-		out, _ := memory.make_slice(u8, r.cpu.bgra.count, allocator)
+		if !cpu_encode_bgra(r) { return nil }
+		out, err := memory.make_slice(u8, r.cpu.bgra.count, allocator)
+		if err != .None { return nil }
 		swap_red_blue(raw_data(out), r.cpu.bgra.data, r.cpu.bgra.count / 4)
 		return out
 	}

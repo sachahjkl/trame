@@ -6,10 +6,9 @@ presentation. Dependencies point from Trame to Formula. A Formula test must run 
 
 ## First boundary: pixels in memory
 
-The first candidate is the sRGB path in [the CPU stage](cpu-first-frames.md). Compare the actual
-`cr_blend` and `cpu_encode_bgra` results before changing them. Trame receives a linear premultiplied
-clear color. Formula receives straight sRGB. Convert at the boundary, once. The stored pixels are
-premultiplied RGBA floats. Rounding them to bytes after each draw changes translucent overlaps.
+The first adoption is BGRA8 output for sRGB blending in [the CPU stage](cpu-first-frames.md).
+Trame receives a linear premultiplied clear color and converts it before drawing in sRGB.
+The stored pixels are premultiplied RGBA floats. Rounding them to bytes after each draw changes translucent overlaps.
 The packed RGB canvas cannot represent this alpha. A codec's straight RGBA bytes are not a window buffer.
 
 Use two small scenes so every byte is explainable:
@@ -26,6 +25,14 @@ writing. Do not retain a destination pointer after encoding. A resize changes th
 the application must finish outstanding work before reusing its storage. The software path needs
 no process-wide device, worker pool, file access or per-draw allocation.
 
+Formula 0.21.0 includes the packed BGRA8 loop from `2269aa2b`. Earlier loops compared a
+128-bit representation of each pixel. Comparing adjacent RGBA values directly brought both
+flat and varying frames within the range of Trame's encoder on the same 1080p inputs.
+For an sRGB frame, `init` borrows the pixels and `write_bgra8` writes into the existing BGRA buffer.
+Both use the dimensions recorded when Trame began the CPU frame. A later resize applies to the next frame.
+Trame retains both buffers and presents or returns bytes only after a successful encode.
+Frames blended in linear light still use Trame's sRGB transfer table before packing.
+
 ## What stays local
 
 Backend selection is explicit. Compiling a software-only program must not link a GPU driver.
@@ -38,10 +45,10 @@ that window costs another 16 bytes per pixel.
 
 ## When to remove code
 
-Pin a tested Formula revision before importing its API. Compare identical inputs and byte outputs,
+Pin a tested Formula revision before merging an API adoption. Compare identical inputs and byte outputs,
 then run the existing CPU versus GPU scenes. Measure allocations, peak storage and frame time on the
 same machine and build profile, including a flat frame and one with frequent color changes.
-Trame reuses the last packed value for runs of equal pixels. Check that cost before replacing its loop.
+Both sRGB encoders reuse the last packed value for runs of equal pixels.
 Remove a duplicate only when the replacement preserves behavior and has no unexplained regression.
 Do not keep a second implementation behind a version switch.
 

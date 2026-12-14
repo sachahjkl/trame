@@ -2,9 +2,6 @@
 
 ## Now
 
-- **Share software rendering with Formula.** Compare [the pixel contracts](src/md/infrastructure/formula-render.md)
-  before replacing the sRGB encoder. Keep the first frame identical and measure the cost on large surfaces.
-
 - **Signed release checks.** Extend the [local test profile](src/md/infrastructure/test-proof.md) to Windows
   and the other applications after Tower. Keep the required platforms explicit for each program.
 
