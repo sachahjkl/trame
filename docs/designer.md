@@ -99,7 +99,7 @@ The label comes from the declaring module. A language change updates the visible
 For a session, call `designer.session_init` with the original struct pointer. Keep that struct at a stable address.
 A checkbox edit enters the same undo history as other edits.
 
-### Zero-RTTI compile-time `#for #fields(T)` inspection
+### Zero-RTTI compile-time `#for type_info(T).fields` inspection
 
 When you want an inspector or `.fm` patch entries directly from a struct without `Session` or `#run schema_of`, call `designer.inspect` and `designer.struct_patch_entries`:
 
@@ -114,7 +114,7 @@ if res.changed {
 }
 ```
 
-`designer.inspect`, `designer.struct_fields_equal`, `designer.struct_dirty_count`, `designer.struct_patch_entries`, and `designer.enum_variant_name` unroll at compile time via Formula's `#for f, idx in #fields(T)`, `#for ev, vi in #variants(E)`, `f.has_note(N)`, `f.note(N)`, and typed `v.(f)` field access — with zero `std:reflect`, zero `rawptr` casts, and no fixed field-count limit. Open the **Struct** tab (or launch `./build/designer --view=struct`) in the standalone designer to see it live.
+`designer.inspect`, `designer.struct_fields_equal`, `designer.struct_dirty_count`, `designer.struct_patch_entries`, and `designer.enum_variant_name` unroll at compile time via Formula's `#for f, idx in type_info(T).fields`, `#for ev, vi in type_info(E).variants`, `f.has_note(N)`, `f.note(N)`, and typed `v.(f)` field access — with zero `std:reflect`, zero `rawptr` casts, and no fixed field-count limit. Open the **Struct** tab (or launch `./build/designer --view=struct`) in the standalone designer to see it live.
 
 ## 2. Run a designer session
 
