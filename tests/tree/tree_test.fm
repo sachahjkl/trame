@@ -13,6 +13,7 @@ filepath :: #import "std:path"
 #import "std:testing"
 time :: #import "std:temporal"
 lucide :: #import "trame:lucide"
+#import "trame:platform"
 #import "trame:testkit"
 #import "trame:testkit/session"
 #import "trame:ui"
@@ -311,10 +312,12 @@ Files :: struct {
 	t:         ui.File_Tree,
 	chosen:    collections.Array(string),
 	undo_next: bool,   // the next build puts the last trash back
+	unmounted: bool,
 }
 
 files_build :: proc(s: ^session.Session) {
 	f := (^Files)(s.user)
+	if f.unmounted { return }
 	if f.undo_next { ui.file_tree_undo(&f.t); f.undo_next = false }
 	ui.next({width = ui.px(PANEL_PX), height = ui.fill()})
 	if shown, ok := ui.file_tree("###files", &f.t); ok {
@@ -693,6 +696,231 @@ a_row_dragged_out_of_the_window_takes_its_file :: proc(t: ^testing.T) {
 		testing.expect(t, strings.has_suffix(f.t.drag_out.recorded.data[0], "out.txt"), "its path")
 	}
 	testing.expect(t, os.exists((strings.concatenate([]string{dir, "/out.txt"}, context.temp_allocator) or_else "")), "a drag out moves nothing here")
+}
+
+@(test)
+a_native_drag_back_to_its_tree_moves_the_file :: proc(t: ^testing.T) {
+	file_tree_scripted_drag(t, .Move)
+}
+
+@(test)
+ctrl_during_a_native_drag_back_to_its_tree_copies_the_file :: proc(t: ^testing.T) {
+	file_tree_scripted_drag(t, .Copy)
+}
+
+@(test)
+a_native_drag_that_leaves_the_window_can_cancel :: proc(t: ^testing.T) {
+	file_tree_scripted_drag(t, .Cancel)
+}
+
+@(test)
+a_native_drag_over_the_editor_is_refused_by_its_tree :: proc(t: ^testing.T) {
+	file_tree_scripted_drag(t, .Refuse)
+}
+
+File_Tree_Drag_End :: enum { Move, Copy, Cancel, Refuse }
+
+file_tree_scripted_drag :: proc(t: ^testing.T, end: File_Tree_Drag_End) {
+	crash_reports()
+	dir := testkit.temp_folder(t, "tree-native")
+	write(dir, "into/")
+	write(dir, "file.txt", "x")
+	f := Files{t = {no_system_drops = true}}
+	defer files_destroy(&f)
+	ui.file_tree_set_root(&f.t, dir)
+	s := session.start(t, {build = files_build, user = &f, size = {700, 500}})
+	session.wait_until(s, Wait_Labels{&f, "into,file.txt"}, labels_are, "the folder listed", BOUND)
+	prior_calls := 0
+	prior :: proc(user: rawptr, w: ^platform.Window, ev: platform.Event) -> Maybe(platform.Drop_Effect) {
+		calls := (^int)(user)
+		calls^ += 1
+		return .Copy
+	}
+	platform.drop_sync_set(s.win, prior, &prior_calls)
+	defer platform.drop_sync_set(s.win, nil, nil)
+	enabled := platform.drop_target_enabled(s.win)
+	from := session.center(session.get(s, "lrow_1"))
+	to := session.center(session.get(s, "lrow_0"))
+	edge: ui.Vec2 = {from.x, -40}
+	end_pos := to
+	if end == .Cancel { end_pos = edge }
+	if end == .Refuse { end_pos.x = PANEL_PX + 30 }
+	mods: platform.Modifiers = end == .Copy ? {.Ctrl} : {}
+	if !platform.drag_script(s.win, {{to, {}}, {end_pos, mods}}) { return }
+	session.press(s, from)
+	session.move(s, to)
+	testing.expect(t, f.t.dragging && f.t.ops == 0, "an offscreen drag stays inside the tree until the window edge")
+	session.event(s, {kind = .Mouse_Move, pos = edge})
+	session.frame(s)
+	accepted := end == .Copy || end == .Move
+	testing.expect(t, f.t.drag_spent && !f.t.dragging)
+	testing.expect_value(t, f.t.ops, accepted ? 1 : 0)
+	for e in platform.poll_events(s.win, false) {
+		testing.expect(t, e.kind != .Drop, "the app does not receive a drop from the tree's drag")
+	}
+	handler, user := platform.drop_sync_get(s.win)
+	testing.expect(t, handler == prior && user == &prior_calls, "the previous handler and user are restored")
+	testing.expect_value(t, prior_calls, 0)
+	testing.expect_value(t, platform.drop_target_enabled(s.win), enabled)
+	session.move(s, edge)
+	session.release(s, edge)
+	testing.expect(t, f.t.drag_out.drags == 0, "the same press cannot start a second drag")
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return (^Files)(s.user).t.ops == 0 }, "the file operation ended", BOUND)
+	dst := (strings.concatenate([]string{dir, "/into/file.txt"}, context.temp_allocator) or_else "")
+	src := (strings.concatenate([]string{dir, "/file.txt"}, context.temp_allocator) or_else "")
+	testing.expect_value(t, os.exists(dst), accepted)
+	testing.expect_value(t, os.exists(src), end != .Move)
+}
+
+@(test)
+a_file_tree_accepts_a_drop_from_another_source :: proc(t: ^testing.T) {
+	crash_reports()
+	dir := testkit.temp_folder(t, "tree-external")
+	write(dir, "into/")
+	external := testkit.temp_folder(t, "tree-source")
+	write(external, "file.txt", "x")
+	f: Files
+	defer files_destroy(&f)
+	ui.file_tree_set_root(&f.t, dir)
+	s := session.start(t, {build = files_build, user = &f, size = {700, 500}})
+	session.wait_until(s, Wait_Labels{&f, "into"}, labels_are, "the folder listed", BOUND)
+	to := session.center(session.get(s, "lrow_0"))
+	src := (strings.concatenate([]string{external, "/file.txt"}, context.allocator) or_else "")
+	defer memory.free(src, context.allocator)
+	d: platform.Drag_Data
+	defer collections.destroy(&d.files)
+	collections.append(&d.files, src)
+	if !platform.drop_inject(s.win, .Drop_Enter, to, &d, {.Copy}) { return }
+	session.frame(s)
+	testing.expect(t, f.t.drop_outside && f.t.drop_over, "the tree shows the external drag's target")
+	testing.expect(t, platform.drop_inject(s.win, .Drop, to, allowed = {.Copy}))
+	session.frame(s)
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return (^Files)(s.user).t.ops == 0 }, "the file operation ended", BOUND)
+	dst := (strings.concatenate([]string{dir, "/into/file.txt"}, context.temp_allocator) or_else "")
+	testing.expect(t, os.exists(dst) && os.exists(src), "the tree copies the external file into its target")
+}
+
+@(test)
+a_native_drag_opens_the_hovered_folder_and_drops_on_its_new_child :: proc(t: ^testing.T) {
+	crash_reports()
+	dir := testkit.temp_folder(t, "tree-native-hover")
+	write(dir, "into/child/")
+	write(dir, "file.txt", "x")
+	f := Files{t = {no_system_drops = true}}
+	defer files_destroy(&f)
+	ui.file_tree_set_root(&f.t, dir)
+	s := session.start(t, {build = files_build, user = &f, size = {700, 500}})
+	session.wait_until(s, Wait_Labels{&f, "into,file.txt"}, labels_are, "the folder listed", BOUND)
+	ui.file_tree_drag_defer_offscreen(s.state)
+	into := session.center(session.get(s, "lrow_0"))
+	// Once the folder opens, its child occupies the original file's row.
+	child := session.center(session.get(s, "lrow_1"))
+	if !platform.drag_script(s.win, {{into, {}}, {child, {}}}) { return }
+	session.press(s, child)
+	session.move(s, {child.x, -40})
+	testing.expect(t, ui.file_tree_drag_pending(s.state) && f.t.ops == 0, "the build queues the native drag")
+	Frames :: struct { s: ^session.Session, calls: int }
+	frames := Frames{s = s}
+	ui.file_tree_drag_run(s.state, proc(user: rawptr) {
+		fm := (^Frames)(user)
+		s := fm.s
+		f := (^Files)(s.user)
+		testing.expect(s.t, ui.file_tree_drag_running(s.state) && !ui.building())
+		fm.calls += 1
+		session.frame(s)
+		testing.expect(s.t, f.t.drop_over && f.t.ops == 0, "the drag is over the tree before the drop")
+		if fm.calls == 1 {
+			testing.expect_value(s.t, f.t.drop_row, 0)
+			session.wait_until(s, Wait_Labels{f, "into,>child,file.txt"}, labels_are, "the hovered folder opens during the drag", BOUND)
+			testing.expect(s.t, .Draw_Border in session.get(s, "lrow_0").flags, "the parent stays highlighted")
+		} else {
+			testing.expect_value(s.t, f.t.drop_row, 1)
+			testing.expect(s.t, .Draw_Border in session.get(s, "lrow_1").flags, "the new child is highlighted")
+		}
+	}, &frames)
+	testing.expect_value(t, frames.calls, 2)
+	testing.expect(t, !ui.file_tree_drag_running(s.state) && !f.t.drop_over)
+	session.release(s, {child.x, -40})
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return (^Files)(s.user).t.ops == 0 }, "the move ended", BOUND)
+	dst := (strings.concatenate([]string{dir, "/into/child/file.txt"}, context.temp_allocator) or_else "")
+	testing.expect(t, os.exists(dst), "the file went into the child that opened during the drag")
+}
+
+@(test)
+a_native_drag_scrolls_the_tree_at_the_viewport_edge :: proc(t: ^testing.T) {
+	crash_reports()
+	dir := testkit.temp_folder(t, "tree-native-scroll")
+	for i in 0 ..< 20 { write(dir, fmt.temp("file-{}.txt", i), "x") }
+	f: Files
+	defer files_destroy(&f)
+	ui.file_tree_set_root(&f.t, dir)
+	s := session.start(t, {build = files_build, user = &f, size = {700, 200}})
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return (^Files)(s.user).t.file_rows.count == 20 }, "the folder listed", BOUND)
+	ui.file_tree_drag_defer_offscreen(s.state)
+	from := session.center(session.get(s, "lrow_0"))
+	viewport := ui.box_from_key(f.t.key).rect
+	bottom: ui.Vec2 = {from.x, viewport.max.y - 2}
+	outside: ui.Vec2 = {from.x, -40}
+	if !platform.drag_script(s.win, {{bottom, {}}, {outside, {}}}) { return }
+	session.press(s, from)
+	session.move(s, outside)
+	ui.file_tree_drag_run(s.state, proc(user: rawptr) { session.frame((^session.Session)(user)) }, s)
+	testing.expect(t, ui.box_from_key(f.t.key).view_off.y > 0, "the native drag scrolled before its release")
+	testing.expect(t, !f.t.drop_over && f.t.ops == 0)
+}
+
+@(test)
+unmounting_the_source_tree_during_a_native_drag_cancels_the_move :: proc(t: ^testing.T) {
+	file_tree_drag_loses_source(t, replace = false)
+}
+
+@(test)
+replacing_the_source_tree_during_a_native_drag_cancels_the_move :: proc(t: ^testing.T) {
+	file_tree_drag_loses_source(t, replace = true)
+}
+
+file_tree_drag_loses_source :: proc(t: ^testing.T, replace: bool) {
+	crash_reports()
+	dir := testkit.temp_folder(t, "tree-native-unmount")
+	write(dir, "into/")
+	write(dir, "file.txt", "x")
+	f: Files
+	defer files_destroy(&f)
+	ui.file_tree_set_root(&f.t, dir)
+	s := session.start(t, {build = files_build, user = &f, size = {700, 500}})
+	session.wait_until(s, Wait_Labels{&f, "into,file.txt"}, labels_are, "the folder listed", BOUND)
+	ui.file_tree_drag_defer_offscreen(s.state)
+	to := session.center(session.get(s, "lrow_0"))
+	from := session.center(session.get(s, "lrow_1"))
+	if !platform.drag_script(s.win, {{to, {}}, {to, {}}, {to, {}}}) { return }
+	session.press(s, from)
+	session.move(s, {from.x, -40})
+	Source_Change :: struct { s: ^session.Session, root: string, replace: bool, frames: int }
+	change := Source_Change{s = s, root = dir, replace = replace}
+	ui.file_tree_drag_run(s.state, proc(user: rawptr) {
+		x := (^Source_Change)(user)
+		s := x.s
+		f := (^Files)(s.user)
+		x.frames += 1
+		if x.frames == 1 {
+			session.frame(s)
+			return
+		}
+		if x.replace {
+			ui.file_tree_destroy(&f.t)
+			f.t = {}
+			ui.file_tree_set_root(&f.t, x.root)
+		} else {
+			f.unmounted = true
+		}
+		session.frame(s)
+	}, &change)
+	testing.expect(t, change.frames == 2 && !ui.file_tree_drag_running(s.state) && f.t.ops == 0)
+	testing.expect(t, !f.t.drop_over)
+	handler, _ := platform.drop_sync_get(s.win)
+	testing.expect(t, handler == nil, "the drag restores the window hook even when the tree leaves")
+	src := (strings.concatenate([]string{dir, "/file.txt"}, context.temp_allocator) or_else "")
+	testing.expect(t, os.exists(src))
 }
 
 ////////////////////////////////

@@ -1,0 +1,243 @@
+#module ui
+
+#import "base:intrinsics"
+i18n :: #import "../i18n"
+#import "../platform"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+@(private)
+File_Tree_Drag :: struct {
+	link:     ^File_Tree_Link,
+	window:   ^platform.Window,
+	key:      Key,
+	press:    u64,
+	build:    u64, // last build in the source State that included the tree
+	files:    collections.Array(string), // owned until the native loop returns
+	self_drop: bool,
+	running, cancelled: bool,
+	frame:    proc(user: rawptr),
+	user:     rawptr,
+	hover:    Maybe(Vec2),
+	allowed:  platform.Drop_Effects,
+	mods:     platform.Modifiers,
+	answer:   Maybe(platform.Drop_Effect),
+	target:   string, // owned: rows can change before drag_start returns
+	effect:   Maybe(platform.Drop_Effect),
+}
+
+// A caller that runs offscreen drags between frames can use the same frame callback with drag_script.
+file_tree_drag_defer_offscreen :: proc(s: ^State) { s.file_tree_drag_deferred = true }
+
+file_tree_drag_pending :: proc(s: ^State) -> bool { return s.file_tree_drag != nil && !s.file_tree_drag.running }
+file_tree_drag_running :: proc(s: ^State) -> bool { return s.file_tree_drag != nil && s.file_tree_drag.running }
+
+@(private)
+file_tree_drag_queue :: proc(s: ^State, t: ^File_Tree, self_drop: bool) {
+	if s.file_tree_drag != nil || t.link == nil { return }
+	// A refused or scripted drag can return while the button is still down.
+	t.dragging, t.drag_spent, t.drag_count = false, true, 0
+	tree_drop_leave(&t.tree)
+	d := memory.new(File_Tree_Drag, os.heap_allocator()) or { file_tree_strings_clear(&t.drag_paths); return }
+	d^ = {link = t.link, window = s.window, key = t.key, press = s.press_serial[.Left], build = s.build_index, files = t.drag_paths, self_drop = self_drop}
+	t.drag_paths = {}
+	intrinsics.atomic_add(&d.link.refs, 1)
+	s.file_tree_drag = d
+}
+
+@(private = "file")
+file_tree_drag_free :: proc(d: ^File_Tree_Drag) {
+	a := os.heap_allocator()
+	for file in collections.to_slice(&d.files) { memory.free(file, a) }
+	collections.destroy(&d.files)
+	memory.free(d.target, a)
+	file_tree_link_release(d.link)
+	memory.free(d, a)
+}
+
+// Cancellation invalidates the target immediately. The native loop still owns the data and hook until it returns.
+file_tree_drag_cancel :: proc(s: ^State) {
+	d := s.file_tree_drag
+	if d == nil || d.cancelled { return }
+	d.cancelled = true
+	if d.answer != nil && s.window == d.window && platform.drag_sending(d.window) {
+		platform.drop_set_effect(d.window, nil)
+	}
+	if t := d.link.tree; t != nil {
+		previous := current
+		use(s)
+		tree_drop_leave(&t.tree)
+		use(previous)
+		s.anim_busy = true
+	}
+	if !d.running {
+		s.file_tree_drag = nil
+		file_tree_drag_free(d)
+	}
+}
+
+@(private)
+file_tree_drag_forget :: proc(t: ^File_Tree) {
+	l := t.link
+	if l == nil { return }
+	if s := l.box.s; s != nil && s.file_tree_drag != nil && s.file_tree_drag.link == l { file_tree_drag_cancel(s) }
+}
+
+@(private = "file")
+file_tree_drag_source :: proc(s: ^State, d: ^File_Tree_Drag) -> ^File_Tree {
+	if d.cancelled || s == nil || s.window != d.window || platform.is_closed(d.window) { return nil }
+	t := d.link.tree
+	if t == nil || t.key != d.key || d.build != s.build_index { return nil }
+	return t
+}
+
+@(private)
+file_tree_drag_prune :: proc(s: ^State) {
+	d := s.file_tree_drag
+	if d == nil { return }
+	if file_tree_drag_source(s, d) == nil || (!d.running && (d.press != s.press_serial[.Left] || .Left not_in s.buttons_down)) {
+		file_tree_drag_cancel(s)
+	}
+}
+
+@(private)
+file_tree_drag_hover :: proc(s: ^State, t: ^File_Tree) {
+	d := s.file_tree_drag
+	if d == nil || !d.running || d.cancelled || d.link != t.link { return }
+	if pos, over := d.hover.?; over {
+		tree_drop_hover(&t.tree, pos, true)
+	} else if t.drop_outside {
+		tree_drop_leave(&t.tree)
+	}
+}
+
+// Run a queued file drag after the picture. The callback can build and draw the source window between native events.
+file_tree_drag_run :: proc(s: ^State, frame: proc(user: rawptr), user: rawptr) {
+	assert(!building(), "ui: file_tree_drag_run during a build")
+	file_tree_drag_start(s, frame, user)
+}
+
+@(private)
+file_tree_drag_start :: proc(s: ^State, frame: proc(user: rawptr), user: rawptr) {
+	if !file_tree_drag_pending(s) { return }
+	d := s.file_tree_drag
+	t := file_tree_drag_source(s, d)
+	if t == nil || d.press != s.press_serial[.Left] || .Left not_in s.buttons_down {
+		file_tree_drag_cancel(s)
+		return
+	}
+	for ev in build_events(s) {
+		if ev.kind == .Key_Press && ev.key == .Escape {
+			file_tree_drag_cancel(s)
+			return
+		}
+	}
+	d.running, d.frame, d.user = true, frame, user
+	defer {
+		if owner := d.link.box.s; owner != nil { owner.file_tree_drag = nil }
+		file_tree_drag_free(d)
+	}
+	use(s)
+	w := d.window
+	data := platform.Drag_Data{files = d.files}
+	carry: platform.Drag_Carry
+	native_cancelled := false
+	if frame != nil { carry.frame, carry.user = file_tree_drag_frame, d }
+	carry.cancelled = &native_cancelled
+	effect: Maybe(platform.Drop_Effect)
+	ok: bool
+	if d.self_drop {
+		enabled := platform.drop_target_enabled(w)
+		handler, handler_user := platform.drop_sync_get(w)
+		if !enabled { platform.drop_target_enable(w, true) }
+		platform.drop_sync_set(w, file_tree_self_drop, d)
+		defer {
+			platform.drop_sync_set(w, handler, handler_user)
+			if !enabled { platform.drop_target_enable(w, false) }
+		}
+		effect, ok = drag_out_start(&t.drag_out, data, {.Copy, .Move}, carry)
+	} else {
+		effect, ok = drag_out_start(&t.drag_out, data, {.Copy, .Move}, carry)
+	}
+	owner := d.link.box.s
+	t = file_tree_drag_source(owner, d)
+	if t == nil {
+		if owner != nil { file_tree_drag_cancel(owner) }
+		return
+	}
+	use(owner)
+	tree_drop_leave(&t.tree)
+	owner.anim_busy = true
+	if native_cancelled { return }
+	paths := collections.to_slice(&d.files)
+	if e, dropped := d.effect.?; dropped {
+		file_tree_op(t, e == .Copy ? .Copy : .Move, paths, i18n.tr("copy"), d.target)
+	} else if e, moved := effect.?; ok && moved && e == .Move {
+		for p in paths { file_tree_dirty(t, file_path_parent(p, LOCAL_SEPARATOR)) }
+	}
+}
+
+@(private = "file")
+file_tree_drag_frame :: proc(user: rawptr) {
+	d := (^File_Tree_Drag)(user)
+	s := d.link.box.s
+	if d.frame == nil || d.cancelled || s == nil || s.window != d.window { return }
+	if platform.is_closed(d.window) {
+		file_tree_drag_cancel(s)
+		d.frame(d.user)
+		return
+	}
+	if file_tree_drag_source(s, d) == nil { return }
+	s.anim_busy = true
+	d.frame(d.user)
+	s = d.link.box.s
+	t := file_tree_drag_source(s, d)
+	if t == nil { return }
+	pos, over := d.hover.?
+	if !over { return }
+	use(s)
+	_, on_tree := tree_drop_target(&t.tree, pos)
+	answer := on_tree ? file_tree_drag_effect(d) : nil
+	if answer == d.answer { return }
+	d.answer = answer
+	platform.drop_set_effect(d.window, answer)
+}
+
+@(private = "file")
+file_tree_drag_effect :: proc(d: ^File_Tree_Drag) -> Maybe(platform.Drop_Effect) {
+	preferred: platform.Drop_Effect = .Ctrl in d.mods ? .Copy : .Move
+	return platform.drop_effect_for(d.allowed & {.Copy, .Move}, {}, preferred)
+}
+
+@(private = "file")
+file_tree_self_drop :: proc(user: rawptr, w: ^platform.Window, ev: platform.Event) -> Maybe(platform.Drop_Effect) {
+	d := (^File_Tree_Drag)(user)
+	if !platform.drag_sending(w) { return nil }
+	if ev.kind == .Drop_Leave {
+		d.hover, d.answer = nil, nil
+		if platform.is_offscreen(w) { file_tree_drag_frame(d) }
+		return nil
+	}
+	d.allowed, d.mods = ev.drop_allowed, ev.mods
+	if ev.kind != .Drop {
+		d.hover = ev.pos
+		// Scripts deliver steps directly, without entering the compositor's frame loop.
+		if platform.is_offscreen(w) { file_tree_drag_frame(d) }
+	}
+	s := d.link.box.s
+	t := file_tree_drag_source(s, d)
+	if t == nil { return nil }
+	if d.effect != nil { return d.effect }
+	use(s)
+	row, over := tree_drop_target(&t.tree, ev.pos)
+	d.answer = over ? file_tree_drag_effect(d) : nil
+	if ev.kind == .Drop && d.answer != nil {
+		a := os.heap_allocator()
+		d.effect = d.answer
+		d.target = row >= 0 ? file_tree_path(t, row, a) : (strings.clone(t.root, a) or_else "")
+		d.hover = nil
+	}
+	return d.answer
+}

@@ -193,9 +193,26 @@ if id, ok := chosen_command(); ok { ui.file_tree_command_run(&app.files, id) }
 
 ### Drags
 
-A row dragged onto a folder moves its file there (Ctrl: copies). Out of the window, it is the system's drag of the
-files. Another program's files dropped on the tree go into the folder under the pointer (copied; Shift moves);
-`File_Tree.no_system_drops` leaves the window's drops to the program.
+A row dragged onto a folder moves its file there. Hold Ctrl to copy it.
+On Wayland, the system drag starts when the pointer crosses the drag threshold.
+On other backends, it starts when the pointer leaves the window.
+In a host window, hold the pointer over a closed folder to open it during the drag.
+Move to a child folder to select it as the destination.
+
+Files from another program go into the folder under the pointer. Hold Shift to move them instead of copying them.
+Set `File_Tree.no_system_drops` to let the program handle incoming drops.
+The tree still handles its own rows when you drop them back on the tree.
+
+### Custom frame loops
+
+`host` runs queued Wayland file drags after drawing the window. In a custom loop, check
+`ui.file_tree_drag_pending(state)` after presenting the frame. If true, call
+`ui.file_tree_drag_run(state, frame, user)` before waiting for input. The callback draws the source window
+with its own temporary allocator. This keeps the destination visible while the pointer rests on a folder.
+
+Call `ui.file_tree_drag_cancel(state)` when the window closes. If `ui.file_tree_drag_running(state)` is true,
+wait for the call to return before destroying the window. In an offscreen test, call
+`ui.file_tree_drag_defer_offscreen(state)` to run a scripted drag between frames.
 
 ## fsx.Ignore
 

@@ -149,8 +149,8 @@ The tree says what was asked; the program does it with its own data and words:
   a floating drag preview pill (`###tree_drag_preview`) follows the pointer on the root overlay layer (non-clickable,
   raised above panels and views so it never steals hits; icon + label + `+N` count badge for multi-item drags), and
   the hovered drop target folder gets an accent tint and border (root drops outline the tree). Escape cancels an active
-  drag cleanly; releasing sets `dropped` when over the tree. The program starts the system's drag when the pointer
-  leaves the window (`platform.drag_start`), and gives the system's drops to `tree_drop_hover`.
+  drag cleanly; releasing sets `dropped` when over the tree. The program chooses when to call `platform.drag_start`
+  and gives the system's drops to `tree_drop_hover`. See [file tree drag timing](drag-out.md) for Wayland.
 
 ## The file tree
 

@@ -70,7 +70,7 @@ file_tree_acts_destroy :: proc(t: ^File_Tree) {
 	open_with_destroy(&t.open_with)
 }
 
-@(private = "file")
+@(private)
 file_tree_strings_clear :: proc(list: ^collections.Array(string)) {
 	a := os.heap_allocator()
 	for p in collections.to_slice(list) { memory.free(p, a) }
@@ -415,6 +415,7 @@ file_tree_drags :: proc(t: ^File_Tree) {
 	// a drag began: its rows' paths kept
 	if len(t.drag_rows) > 0 {
 		file_tree_strings_clear(&t.drag_paths)
+		if t.drag_paths.data == nil { t.drag_paths = collections.array_make(string, len(t.drag_rows), a) }
 		want := collections.map_make(u64, struct{}, len(t.drag_rows), context.temp_allocator)
 		for id in t.drag_rows { collections.set(&want, id, {}) }
 		for r, i in collections.to_slice(&t.file_rows) { if collections.has(&want, r.id) { collections.append(&t.drag_paths, file_tree_path(t, i, a)) } }
@@ -423,27 +424,24 @@ file_tree_drags :: proc(t: ^File_Tree) {
 	if t.dropped && t.drag_paths.count > 0 {
 		target := t.drop_row >= 0 ? file_tree_path(t, t.drop_row) : t.root
 		file_tree_op(t, .Ctrl in s.mods ? .Copy : .Move, collections.to_slice(&t.drag_paths), i18n.tr("copy"), target)
-		file_tree_strings_clear(&t.drag_paths)
 		tree_drop_leave(&t.tree)
 	}
-	// out of the window: the system's drag, with the files (it holds the thread until it ends)
+	if t.drag_released { file_tree_strings_clear(&t.drag_paths) }
 	if t.dragging && t.drag_paths.count > 0 && s.window != nil {
 		m := s.mouse
-		if m.x < 0 || m.y < 0 || m.x >= s.window_size.x || m.y >= s.window_size.y {
-			// (one drag a press: a drag that ended at once, refused by the system or recorded, does not start again)
-			t.dragging, t.drag_spent = false, true
-			tree_drop_leave(&t.tree)
-			d: platform.Drag_Data
-			d.files = collections.array_make(string, t.drag_paths.count, context.temp_allocator)
-			for p in collections.to_slice(&t.drag_paths) { collections.append(&d.files, p) }
-			effect, ok := drag_out_start(&t.drag_out, d, {.Copy, .Move})
-			if e, done := effect.?; ok && done && e == .Move {
-				for p in collections.to_slice(&t.drag_paths) { file_tree_dirty(t, file_path_parent(p, LOCAL_SEPARATOR)) }
+		wayland := platform.native_surface_handles(s.window).backend == .Wayland
+		outside := m.x < 0 || m.y < 0 || m.x >= s.window_size.x || m.y >= s.window_size.y
+		// The compositor needs to take the grab before the pointer enters another surface.
+		if wayland || outside {
+			offscreen := platform.is_offscreen(s.window)
+			file_tree_drag_queue(s, t, wayland || offscreen)
+			if !wayland && !(offscreen && s.file_tree_drag_deferred) {
+				file_tree_drag_start(s, nil, nil)
 			}
-			file_tree_strings_clear(&t.drag_paths)
 		}
 	}
 	// other programs' files over the tree
+	if d := s.file_tree_drag; d != nil && d.link == t.link { return }
 	if t.no_system_drops || s.window == nil { return }
 	hover := t.drop_outside
 	pos := t.drop_pos
@@ -490,7 +488,7 @@ file_tree_drop_has_files :: proc(w: ^platform.Window) -> bool {
 }
 
 // A folder of the tree read again now (an operation changed it; the watch would tell it a little later).
-@(private = "file")
+@(private)
 file_tree_dirty :: proc(t: ^File_Tree, folder: string) {
 	if f, ok := collections.get(&t.folders, folder); ok { file_tree_mark_dirty(t, f) }
 }
@@ -559,7 +557,7 @@ file_name_problem_words :: proc(p: File_Name_Problem, name: string) -> string {
 ////////////////////////////////
 // The operations, on the chores
 
-@(private = "file")
+@(private)
 File_Tree_Op_Kind :: enum u8 { New_File, New_Folder, Rename, Duplicate, Trash, Restore, Copy, Move, Terminal }
 
 @(private = "file")
@@ -576,7 +574,7 @@ File_Tree_Op :: struct {
 	done:    int,                   // entries done
 }
 
-@(private = "file")
+@(private)
 file_tree_op :: proc(t: ^File_Tree, kind: File_Tree_Op_Kind, paths: []string, name: string = "", target: string = "", items: []File_Trashed = nil) {
 	if t.link == nil { return }
 	a := os.heap_allocator()

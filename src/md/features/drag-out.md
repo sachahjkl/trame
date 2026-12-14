@@ -22,8 +22,18 @@ third program would write them again: they belong here.
   (it is the window's to know), a callback (a test reads a list).
 - **The data is made at the start only** (`drag_out_files`): a strip builds every cell each frame; a `Drag_Data` for
   each would be made for nothing.
-- **A program that decides when the drag leaves** (the file tree: rows moved inside the tree, the system's drag past
-  the window's edge) calls `drag_out_start` itself and keeps the press rule (`Tree.drag_spent`).
+- **A program that decides when the drag leaves** calls `drag_out_start` itself and keeps the press rule
+  (`Tree.drag_spent`). On Wayland the file tree starts at the threshold. If it waits for the window edge,
+  the compositor can miss the motion that enters the destination. Other backends keep the edge rule.
+- **The tree owns its own rows.** During a native drag, temporarily route drops back on the tree through a
+  synchronous handler. Record the destination and copy or move choice. Schedule the operation once after
+  the drag returns. Restore the previous handler on all exits. `no_system_drops` leaves incoming files to
+  the application, but a tree rearranging its own files must not also open them in the editor.
+- **Keep the destination visible.** A native drag started inside a row build freezes the layout until release.
+  A host starts the queued drag after the picture, before it waits for input. Its drag frames update the
+  highlight, scroll at the edge and open a folder after a pause. Never reenter an unfinished build.
+  Keep the source paths alive across frames and resolve the destination against the current tree.
+  A disappearing tree must not leave the host with a stale pointer or a pending move.
 
 ## The state machine
 
