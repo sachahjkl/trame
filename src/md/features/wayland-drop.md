@@ -17,6 +17,17 @@ ends its connection. This file records them and how the toolkit keeps them.
   Keep the choice with the pending offer. Only a matching `enter` transfers it to the drag.
   A later action replaces it, including zero. A new offer starts with no choice.
 - The toolkit also tracks whether the last `accept` named a type.
+- A queued enter reaches the application after the first negotiation. Send a changed answer from
+  `drop_set_effect` to the active offer immediately. A pointer can stop inside the target and
+  release without a second motion. Do not renegotiate after leave, during drop, or for another window.
+- Use the client's latest keyboard modifiers for enter, motion and drop. A local file move needs
+  the Ctrl state at release, even if it changed after the last motion.
+- Escape during a local drag cancels the source before release. Some compositors deliver the key
+  to the source and still send a drop. Refuse that drag even if the drop is already queued.
+  Once the drop has occurred, let the transfer finish.
+  The offer does not name its source. A private MIME tag identifies the connection and gesture,
+  so a delayed offer cannot move files from a cancelled gesture or consume the next drag's data.
+  If a toplevel is attached, keep its protocol objects until the compositor ends the gesture.
 
 ## The drop
 

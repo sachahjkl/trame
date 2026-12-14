@@ -68,7 +68,9 @@ One `Tab_Out` per program, shared by all its windows.
 - With `Window` and `Carried`, `Moved` means "the tab leaves the window made for it": the program moves it, and that
   window closes empty. `New_Window` means "keep that window". With `Icon`, `New_Window` asks the program to open one;
   the compositor places it.
-- Wayland cannot tell Escape from a release over nothing: wlroots sends `cancelled` for both, and neither gives the
+- If Wayland delivers Escape to the source during a drag, cancel the tab move. An explicit key event
+  distinguishes cancellation from a release over an empty desktop.
+- Without that key event, Wayland cannot distinguish the two: wlroots sends `cancelled` for both, and neither gives the
   client the key or the button. Both are `New_Window`, as in Firefox and Chromium. With carry the window is already
   where the person sees it, so the result is the same.
 - The pointer is read once a build of the source window, in its first `tab_out_bar`: its position, `State.buttons_down`,
