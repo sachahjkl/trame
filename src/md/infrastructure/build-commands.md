@@ -1,5 +1,10 @@
 # A program's build, test and check commands
 
+Trame's Linux test jobs use prebuilt native archives. Their shell needs Formula, the C linker and
+the runtime libraries. Downloading the Rust and LLVM toolchains on each runner can cost more than
+the entire test run. Keep those tools and the commit hooks in the developer shell. Run the three
+virtual desktops independently so one backend does not delay the start of another.
+
 The program can override Trame's Formula input. CI must use the program's lock first so it builds with the same compiler as Nix.
 
 Every program's tool had its own `run_build`, `run_test` and `run_check`: the same steps, written five times, and the

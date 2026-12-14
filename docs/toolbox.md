@@ -611,7 +611,8 @@ On Linux, the application shell uses the candidate as its Nix input. The first r
 Each result identifies both commits, the Formula pin, the target and the check.
 If a test fails or a selected commit changes during the run, the command rejects the results.
 The release command tests the exact Trame commit that passed CI and Pages.
-GitHub CI checks pinned commits of Classeur and Tower. The release command checks both local applications.
+GitHub CI checks pinned commits with `./build/trame downstream tower --build-only` and the equivalent Classeur command.
+This compiles the application tests and runs each tool's fast checks. The release command runs both full suites locally.
 
 A tool's other commands call them (`live` builds with `program_build(build_options())`), and `release.commands` takes
 the check: `check = proc() -> cli.Exit { return toolbox.ended(toolbox.program_check(build_options())) }`.

@@ -799,7 +799,10 @@ heads of the selected siblings, including local commits. They answer different q
    Print the complete patch before testing. An ambiguous site fails the check. Once the consumer migrates,
    the same step must produce no edits.
 3. Replace the toolkit checkout and override the Nix input. Build the application tool against this candidate.
-4. Run each application's own tests in its own development shell. Tower's capture test fails in Trame's shell.
+4. Use each application's own development shell. Tower's capture test fails in Trame's shell.
+   On a push, compile the application tests and run the fast packages with `test --build-only`.
+   Before a release, run both full suites locally. The fast mode belongs only to the explicit
+   downstream CI command. A build result never substitutes for the release check.
 5. Check every source again after the last result. A change to Classeur during Tower's test invalidates the run.
 6. Require CI and Pages on the exact toolkit commit. Repeat the checks after any release merge.
 7. Only then call the release writer. A failed gate must not reset or stage another person's edits.

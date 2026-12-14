@@ -260,18 +260,23 @@
     checks.${system}.pre-commit = preCommitCheck;
     formatter.${system} = pkgs.alejandra;
 
-    devShells.${system}.default = pkgs.mkShell {
-      # (dbus: dbus-daemon, the notifications' tests start a session bus of their own; curl: the shell's own, a system's curl
-      # loads the shell's glibc through LD_LIBRARY_PATH and stops)
-      # (libwebp: cwebp, which trame screenshots and trame site_build make the site's pictures light with)
-      # (patchelf: trame file_picker_package gives the Linux release's binary the system's interpreter)
-      # (unzip: trame fetch_shokado and trame fetch_d3d12 unpack pinned zip archives)
-      packages = [formulaPkg shokado] ++ (with pkgs; [clang lld cargo rustc dbus curl libwebp patchelf unzip glslang]) ++ desktops ++ preCommitCheck.enabledPackages;
-      buildInputs = [pkgs.fontconfig];
-      # (nix develop clears LD_LIBRARY_PATH when it is an attribute)
-      shellHook =
-        preCommitCheck.shellHook
-        + ''
+    devShells.${system} = rec {
+      default = pkgs.mkShell {
+        inputsFrom = [ci];
+        packages = (with pkgs; [clang lld cargo rustc]) ++ preCommitCheck.enabledPackages;
+        inherit (preCommitCheck) shellHook;
+      };
+
+      ci = pkgs.mkShell {
+        # (dbus: dbus-daemon, the notifications' tests start a session bus of their own; curl: the shell's own, a system's curl
+        # loads the shell's glibc through LD_LIBRARY_PATH and stops)
+        # (libwebp: cwebp, which trame screenshots and trame site_build make the site's pictures light with)
+        # (patchelf: trame file_picker_package gives the Linux release's binary the system's interpreter)
+        # (unzip: trame fetch_shokado and trame fetch_d3d12 unpack pinned zip archives)
+        packages = [formulaPkg shokado] ++ (with pkgs; [dbus curl libwebp patchelf unzip glslang]) ++ desktops;
+        buildInputs = [pkgs.fontconfig];
+        # (nix develop clears LD_LIBRARY_PATH when it is an attribute)
+        shellHook = ''
           export LD_LIBRARY_PATH=${lib.makeLibraryPath runtime}
           export TRAME_TEST_ATSPI=${pkgs.at-spi2-core}
           # (the renderer's tests: lavapipe, Mesa's Vulkan on the CPU, and the validation layer they run under,
@@ -282,6 +287,7 @@
           export SHOKADO_STD=${shokado}/share/shokado/std.sbc
           export XORG_MODULES=${pkgs.xf86-video-dummy}/lib/xorg/modules,${pkgs.xorg-server}/lib/xorg/modules
         '';
+      };
     };
   };
 }
