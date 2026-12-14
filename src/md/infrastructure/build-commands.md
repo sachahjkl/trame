@@ -5,6 +5,10 @@ the runtime libraries. Downloading the Rust and LLVM toolchains on each runner c
 the entire test run. Keep those tools and the commit hooks in the developer shell. Run the three
 virtual desktops independently so one backend does not delay the start of another.
 
+On Windows, schedule whole test packages by measured WARP cost. The compiler runs all tests in
+a package together. Counting a fraction of that cost puts several long graphics runs on the same
+machine. Keep the Linux weights separate because lavapipe has a different cost profile.
+
 The program can override Trame's Formula input. CI must use the program's lock first so it builds with the same compiler as Nix.
 
 Every program's tool had its own `run_build`, `run_test` and `run_check`: the same steps, written five times, and the
