@@ -5,6 +5,18 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.410.0] - 2026-12-14 01:42
+
+### Added
+- **Shape text with fonts already in memory.** Use `font.with_loaded_faces` to avoid system font searches and implicit emoji file reads when drawing a preview.
+- **Compile application tests for quick checks.** Use `trame downstream tower --build-only` or `trame downstream classeur --build-only` to run fast checks and compile the application tests. Releases still run both full suites.
+- **Preview files during a drag.** The file tree shows the file name, icon and selection count when dragging to another window. Use `ui.file_drag_image` to build the same preview for a file manager.
+
+### Fixed
+- **Keep the tree selection during a quick drag.** Dragging a row immediately after adding it with Ctrl-click keeps the other rows selected.
+- **Restore the Wayland drag image after a local preview.** Linux drag scripts now report the fitted image size and pointer offset from the first callback.
+- **Literal hash signs in box labels.** File names and other labels keep every hash sign, including a final hash before the box ID.
+
 ## [0.409.0] - 2026-12-14 01:14
 
 ### Added
@@ -6171,6 +6183,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.410.0]: https://github.com/sachahjkl/trame/releases/tag/v0.410.0
 [0.409.0]: https://github.com/sachahjkl/trame/releases/tag/v0.409.0
 [0.408.0]: https://github.com/sachahjkl/trame/releases/tag/v0.408.0
 [0.407.1]: https://github.com/sachahjkl/trame/releases/tag/v0.407.1
