@@ -79,6 +79,24 @@ If a toolbar check fails, open `build/session/toolbar_matrix/case.txt`.
 It gives the replay command, diagnostic ID, focus path, inputs and label.
 Compare `failure_tree.txt` (box coordinates) with `failure.png` (the failed frame).
 
+## Check the Formula window template (Linux)
+
+Use a Formula compiler with `init --template trame --source` and package collection support.
+The source must be a committed Trame checkout. Start in an empty directory outside both repositories.
+Set `TRAME` to the absolute checkout path. Run these commands on a virtual display:
+
+```sh
+formula init mon_app --template trame --source "$TRAME"
+cd mon_app
+formula vendor check
+cmp "$PWD/src/main.fm" "$PWD/vendor/trame/templates/formula/main.fm"
+timeout 20 formula run src main -- --smoke
+```
+
+Run the last command under Xvfb and headless Sway. Both runs must exit with status 0.
+Unset `DISPLAY` and `WAYLAND_DISPLAY` for a third run. The program must report the missing display and exit with status 1.
+Do not pass collection flags. They hide errors in the package's `collections.lex`.
+
 ## Test project creation offline (Linux)
 
 Seed the [project inputs](getting-started.md#generate-a-local-application-on-linux) first.

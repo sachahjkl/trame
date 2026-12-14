@@ -61,6 +61,7 @@ and its memory, the views, the texts in the user's language.
 
 - [infrastructure/consolidation.md](infrastructure/consolidation.md): ownership, dependencies and acceptance cases for the toolkit, Formula and the applications
 - [infrastructure/starter.md](infrastructure/starter.md): atomic project creation and offline inputs
+- [infrastructure/formula-render.md](infrastructure/formula-render.md): what a portable renderer can take over from Trame and how to prove equivalence
 
 - [features/word-search.md](features/word-search.md): reuse a query across rows without allocating for each comparison.
 

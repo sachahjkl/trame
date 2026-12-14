@@ -39,6 +39,18 @@ with no DirectComposition. `render.vulkan_can_draw(software)` says whether a dev
 (`=gpu` adds GPU-assisted validation); each message it says is logged as an error on the thread whose call made it, which fails a
 test. `TOOLKIT_FORCE_NO_SM69=1` forces Direct3D 12 shader model probes to report 6.8 to test runtime fallback to Vulkan.
 
+## Present a CPU buffer directly
+
+If the program already owns the pixels, use [the window starter](../templates/formula/main.fm).
+It imports `trame:platform` and needs no GPU device. Use the current window size in pixels.
+Provide four bytes per pixel in blue, green, red, alpha order. Premultiply the color channels by alpha.
+For opaque pixels, set alpha to 255. Pack rows without padding.
+
+Call `platform.show_pixels` after opening and showing the window. Check its return value.
+If the window changes size, draw at the new size. If the system requests a repaint, present the pixels again.
+Wait for events between updates. For a program that needs widgets and GPU drawing, use
+[the host](getting-started.md) instead. Its CPU stage handles the first frames while the GPU starts.
+
 ## The neutral public API
 
 A program never names Direct3D, DXGI or Win32 to the renderer. It opens the renderer on a window's **native handles**,
