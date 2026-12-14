@@ -44,6 +44,11 @@ The menu only shows them: the program binds the keys itself (`hotkey_register`, 
   `Super`), then the key's XKB keysym name (`Print`, `q`, `F5`). `dbusmenu_shortcut(text)` makes that list. A text
   that `hotkey_parse` refuses is not sent. The panel decides whether it shows the shortcut.
 
+On Linux, `GetLayout` and `GetGroupProperties` use the same menu IDs for a revision. The root has ID `0`.
+An empty property list selects all non-default properties. `GetGroupProperties` skips unknown IDs. An empty ID list
+selects all items, including the root. `GetLayout` takes a parent ID and a depth. Use `-1` for the whole subtree.
+Run `./build/run_tests platform_pkg` to check the Linux request and reply bodies without opening a window.
+
 Events (`Tray_Event_Kind`): `Click` (left click; Enter or Space on the icon: `keyboard`), `Double_Click` (a double click
 also makes a `Click` first, as the system reports it), `Right_Click`, `Middle_Click`, `Menu_Item` (`item` = the id),
 `Notify_Shown`, `Notify_Click`, `Notify_Timeout`, `Notify_Hidden`, `Hover_Open`, `Hover_Close`, `Recreated`. `pos` is in
