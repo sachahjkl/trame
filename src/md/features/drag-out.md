@@ -10,6 +10,24 @@ third program would write them again: they belong here.
 
 ## Decisions
 
+- **File names are literal.** A row or preview that uses a box label must keep every hash sign.
+  Separate adjacent hashes, including the boundary between a trailing hash and the box ID.
+  A single replacement of non-overlapping pairs leaves a delimiter inside three consecutive hashes.
+
+- **Make the file preview at the threshold.** The compositor needs the image when the drag starts.
+  Waiting for a screenshot can lose the only motion into the next window. Compose one small card
+  from the active theme, a cached thumbnail or Lucide glyph, the pressed name and a selection count.
+  Preserve the extension when space runs out. Keep the pointer clear of the card and the destination visible.
+  The caller owns the pixels across nested frames. Rendering must not load a file, wait for the GPU,
+  or allocate an image in proportion to the length of the name or the selection.
+  Shape the name with fonts already in memory. A missing glyph cannot trigger a system font lookup
+  or an emoji file read on this path. Keep these results separate from normal fallback decisions.
+- **One image per gesture.** The file tree and file manager use the same image. During a native drag,
+  the tree shows the destination, not a second preview. Free the image on cancellation and teardown too.
+- **Scripts follow native image lifetime.** Expose the fitted size and hot spot before the first
+  scripted callback. Clear the previous image when the next gesture has none. On Wayland, mark the
+  icon surface as damaged on first attachment and when restoring it after a local preview.
+
 - **The threshold is the system's** (`platform.drag_threshold`), measured from the press (`Signal.drag_delta`):
   a click's wobble is no drag. `drag_past_threshold` is the one test; the tree's rows use it too.
 - **One drag a press.** `Drag_Out` keeps the box whose press started a drag until that press is let go. The system's

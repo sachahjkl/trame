@@ -93,7 +93,10 @@ direction. A program saves it and reads it back.
 | `table_row_end()` | the room at the end of a row under the last rule's grip, as the titles have (the scroll bar's own room is the list's layout's) |
 | `text_cut_under_mouse(b, text, pad)` | the test of `table_cell`, for a cell a program builds itself |
 | `label_tip(text)` | a label outside a table that does the same: its whole text in a tooltip when it is cut (widgets.md) |
-| `text_shown(text)` | a text with a zero-width space between two `#`: a `##` would end the shown part of an id |
+| `text_shown(text)` | prepares literal text for a box label. It inserts a zero-width space between adjacent `#` signs and after a final `#`. |
+
+Call `text_shown` on the visible text before appending `###id`. For example, the name `café###plan#` stays visible
+in full, and the box key uses only `id`. Text that needs no escaping uses the original string.
 
 ### More than one row (`src/ui/item_selection.fm`, `src/ui/list.fm`)
 

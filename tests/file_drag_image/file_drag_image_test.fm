@@ -1,0 +1,177 @@
+#module file_drag_image
+
+#import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:strings"
+#import "std:testing"
+#import "trame:font"
+#import "trame:lucide"
+#import "trame:platform"
+#import "trame:png"
+#import "trame:testkit"
+#import "trame:ui"
+
+Images :: struct {
+	glyph, badge, thumb, long, other_ext, same_ext, empty: platform.Drag_Image,
+	thumbnail: platform.Drag_Image,
+	owner: Allocator,
+	long_stem, other_stem: string,
+}
+
+make_images :: proc(images: ^Images) {
+	images.glyph = ui.file_drag_image("Réunion.pdf", lucide.FILE_TEXT, tint = ui.Color{1, 0, 0, 1}, allocator = images.owner)
+	images.badge = ui.file_drag_image("Réunion.pdf", lucide.FILE_TEXT, count = 124, allocator = images.owner)
+	images.thumb = ui.file_drag_image("Réunion.pdf", lucide.FILE_TEXT, thumbnail = images.thumbnail, allocator = images.owner)
+	images.long = ui.file_drag_image(format.temp("{}.pdf", images.long_stem), lucide.FILE_TEXT, allocator = images.owner)
+	images.other_ext = ui.file_drag_image(format.temp("{}.zip", images.long_stem), lucide.FILE_TEXT, allocator = images.owner)
+	images.same_ext = ui.file_drag_image(format.temp("{}.pdf", images.other_stem), lucide.FILE_TEXT, allocator = images.owner)
+	images.empty = ui.file_drag_image("", lucide.FILE_TEXT, allocator = images.owner)
+}
+
+pixel :: proc(img: platform.Drag_Image, x, y: int) -> [4]u8 {
+	i := (y * img.size.x + x) * 4
+	return {img.rgba[i], img.rgba[i + 1], img.rgba[i + 2], img.rgba[i + 3]}
+}
+
+continued_build :: proc(s: ^ui.State, p: ui.Build_Params) {
+	ui.build_frame(s, p, 0, proc(_: int) { ui.label("The next frame owns new scratch memory.") })
+}
+
+@(test)
+cards_use_physical_pixels_and_own_their_pixels :: proc(t: ^testing.T) {
+	fs: font.State
+	font.init(&fs)
+	defer font.destroy(&fs)
+	face, ok := font.load_embedded(&fs, font.FALLBACK_MONO_DATA)
+	testing.expect(t, ok)
+	if !ok { return }
+
+	track: testkit.Tracking_Allocator
+	testkit.tracking_allocator_init(&track, context.allocator)
+	defer testkit.tracking_allocator_destroy(&track)
+	owner := testkit.tracking_allocator(&track)
+	path := os.get_env("TRAME_FILE_DRAG_PREVIEW", context.allocator)
+	defer memory.free(path, context.allocator)
+	preview_size: [2]int
+
+	scales := [2]f32{1.25, 1.875}
+	modes := [2]bool{false, true}
+	for dpi in scales {
+		for light in modes {
+			pixels := [8]u8{0, 255, 0, 128, 0, 50, 255, 255}
+			thumb := platform.Drag_Image{pixels[:], {2, 1}, {93, 52}}
+			check := pixels
+			s: ui.State
+			theme: ui.Theme
+			ui.apply_palette(&theme, ui.palette_of("Nord", light))
+			ui.init(&s, &fs, &theme)
+			defer ui.theme_destroy(&theme)
+			defer ui.destroy(&s)
+			p := ui.Build_Params{window_size = {640, 480}, dpi_scale = dpi, base = {font = face, font_size = 15}}
+			stem := strings.repeat("Re\u0301visions-échéance-", 40, context.temp_allocator) or_else ""
+			other := format.temp("{}{}", stem[:180], "the unseen middle")
+			images := Images{thumbnail = thumb, owner = owner, long_stem = stem, other_stem = other}
+			ui.build_frame(&s, p, &images, make_images)
+			memory.free_all(context.temp_allocator)
+			continued_build(&s, p)
+			testing.expect_value(t, track.allocation_map.count, 7)
+			testing.expect(t, pixels == check)
+			pixels = {}
+
+			all := [7]platform.Drag_Image{images.glyph, images.badge, images.thumb, images.long, images.other_ext, images.same_ext, images.empty}
+			defer for img in all { memory.free(img.rgba, owner) }
+			for img in all {
+				testing.expect(t, platform.drag_image_valid(img))
+				testing.expect(t, img.offset.x < 0 && img.offset.y < img.offset.x)
+				testing.expect(t, img.size.x <= 384 && img.size.y <= 120)
+			}
+			g := images.glyph
+			if !platform.drag_image_valid(g) { return }
+			if !light {
+				if dpi == 1.25 { preview_size = g.size }
+				else { testing.expect(t, g.size.x > preview_size.x && g.size.y > preview_size.y) }
+			}
+
+			testing.expect_value(t, pixel(g, 0, 0), [4]u8{})
+			mid := pixel(g, g.size.x - 12, g.size.y / 2)
+			testing.expect(t, mid.a > 210 && mid.a < 250)
+			testing.expect(t, light ? mid.r > 170 : mid.r < 105)
+			rim := pixel(g, dpi == 1.25 ? 4 : 6, g.size.y / 2)
+			testing.expect(t, rim.a > mid.a && abs(int(rim.r) - int(mid.r)) > 22)
+			top := pixel(g, g.size.x / 2, 9)
+			bottom := pixel(g, g.size.x / 2, g.size.y - 17)
+			testing.expect(t, top.r > bottom.r)
+
+			tinted, green, blue := 0, 0, 0
+			for i in 0 ..< len(g.rgba) / 4 {
+				j := i * 4
+				if int(g.rgba[j]) - int(g.rgba[j + 1]) > 75 { tinted += 1 }
+				if int(images.thumb.rgba[j + 1]) - int(images.thumb.rgba[j]) > 55 { green += 1 }
+				if images.thumb.rgba[j] == 0 && images.thumb.rgba[j + 2] == 255 && images.thumb.rgba[j + 3] == 255 { blue += 1 }
+			}
+			testing.expect(t, tinted > 15 && green > 30 && blue > 40)
+			testing.expect(t, images.badge.size.x > g.size.x && images.badge.size.y == g.size.y)
+			badge_ink := 0
+			ref := pixel(images.badge, images.badge.size.x - 18, images.badge.size.y / 2 - 7)
+			for y in images.badge.size.y / 2 - 6 ..< images.badge.size.y / 2 + 6 {
+				for x in g.size.x ..< images.badge.size.x - 18 {
+					p := pixel(images.badge, x, y)
+					if p.a == 255 && abs(int(p.r) - int(ref.r)) > 30 { badge_ink += 1 }
+				}
+			}
+			testing.expect(t, badge_ink > 10)
+
+			a, b := images.long, images.other_ext
+			testing.expect_value(t, a.size, b.size)
+			testing.expect(t, a.size.x > g.size.x && g.size.x > images.empty.size.x)
+			testing.expect(t, slice.equal(a.rgba, images.same_ext.rgba))
+			left_diff, right_diff := 0, 0
+			for y in 0 ..< a.size.y {
+				for x in 0 ..< min(a.size.x, b.size.x) {
+					if pixel(a, x, y) != pixel(b, x, y) {
+						if x < a.size.x * 2 / 3 { left_diff += 1 } else { right_diff += 1 }
+					}
+				}
+			}
+			testing.expect(t, left_diff == 0 && right_diff > 35)
+			if path != "" {
+				label := light ? "light" : "dark"
+				previews := [3]platform.Drag_Image{images.badge, images.thumb, images.long}
+				for img, i in previews {
+					out := png.encode(img.rgba, img.size.x, img.size.y, .Fast, context.temp_allocator)
+					testing.expect(t, os.write_entire_file(format.temp("{}-{}-{}-{}.png", path, label, dpi, i), out) == .None)
+				}
+			}
+		}
+	}
+	testing.expect_value(t, track.allocation_map.count, 0)
+	testing.expect_value(t, track.bad_free_array.count, 0)
+}
+
+@(test)
+loaded_faces_leave_the_normal_fallback_cache_alone :: proc(t: ^testing.T) {
+	fs: font.State
+	font.init(&fs)
+	defer font.destroy(&fs)
+	base, ok := font.load_embedded(&fs, font.FALLBACK_UI_DATA)
+	testing.expect(t, ok)
+	if !ok { return }
+	face := font.cascade(&fs, {{font = base}}, {{tag = {'l', 'i', 'g', 'a'}, value = 0}}, language = "fr")
+	loaded := font.with_loaded_faces(&fs, face)
+	testing.expect(t, loaded != face)
+	testing.expect_value(t, font.with_loaded_faces(&fs, loaded), loaded)
+	testing.expect_value(t, font.with_loaded_faces(&fs, face), loaded)
+	a := font.shape(&fs, face, 20, "Réunion officielle", allocator = context.temp_allocator)
+	b := font.shape(&fs, loaded, 20, "Réunion officielle", allocator = context.temp_allocator)
+	testing.expect_value(t, a.width, b.width)
+	testing.expect_value(t, len(a.glyphs), len(b.glyphs))
+
+	font.set_emoji_source(&fs, "trame-test-no-such-font/not-present.ttf")
+	testing.expect(t, font.has_emoji_source(&fs))
+	_ = font.text_width(&fs, loaded, 20, "😀")
+	testing.expect(t, font.has_emoji_source(&fs))
+	_ = font.text_width(&fs, face, 20, "😀")
+	testing.expect(t, !font.has_emoji_source(&fs))
+}

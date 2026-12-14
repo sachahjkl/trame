@@ -72,7 +72,7 @@ ui.drag_out_files(&app.drag, cell, sig, {path})          // in each box that can
 |---|---|
 | `drag_out(d, b, sig, data, allowed)` | once `b`'s press moved past the threshold, the system's drag with `data` (it holds the thread until the drop), once per press. Returns the effect and whether it started in this build |
 | `drag_out_files(d, b, sig, files, allowed)` | `drag_out` with files; the data is made only when the drag starts |
-| `drag_out_start(d, data, allowed)` | the system's drag now, for a program that decides when (the file tree's, past the window's edge) |
+| `drag_out_start(d, data, allowed, carry, image)` | start the system drag now, with an optional frame callback and preview |
 | `drag_past_threshold(sig)` | the left button, pressed on the box, moved past `drag_threshold` since its press |
 | `Drag_Out.recorded`, `drags` | in an offscreen window: the files (else the text) each drag would have taken, and their count |
 | `drag_out_destroy(d)` | frees what was recorded |
@@ -91,6 +91,17 @@ of the source window. Measure the hot spot from the top left. It can lie outside
 After `drag_start`, `drag_image_held(win)` reports the fitted size and hot spot in physical pixels.
 Wayland converts both to surface units at the source window's scale. A viewport keeps the full buffer resolution.
 Without a viewport, Trame resizes the buffer to the surface dimensions.
+
+### A file preview
+
+During the UI build, call `ui.file_drag_image(title, icon, count, tint, thumbnail, allocator)` once
+when the press crosses the drag threshold. Use the pressed file's name and a Lucide glyph.
+`count` is the total number of selected items. A cached RGBA thumbnail can replace the glyph.
+The preview uses the active theme and keeps the extension visible when it shortens a long name.
+
+Pass the result as `image` to `platform.drag_start` or `ui.drag_out_start`. If the drag draws more frames,
+use a heap allocator. Free `image.rgba` with that allocator after the call returns.
+`ui.file_tree` supplies the preview automatically.
 
 ### A window that follows the drag (tearing off a tab)
 

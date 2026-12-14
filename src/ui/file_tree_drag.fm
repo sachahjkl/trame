@@ -16,6 +16,7 @@ File_Tree_Drag :: struct {
 	press:    u64,
 	build:    u64, // last build in the source State that included the tree
 	files:    collections.Array(string), // owned until the native loop returns
+	image:    platform.Drag_Image, // owned across drag frames
 	self_drop: bool,
 	running, cancelled: bool,
 	frame:    proc(user: rawptr),
@@ -35,13 +36,39 @@ file_tree_drag_pending :: proc(s: ^State) -> bool { return s.file_tree_drag != n
 file_tree_drag_running :: proc(s: ^State) -> bool { return s.file_tree_drag != nil && s.file_tree_drag.running }
 
 @(private)
+file_tree_drag_starting :: proc(s: ^State) -> (native, wayland: bool) {
+	if s.window == nil || s.file_tree_drag != nil { return }
+	wayland = platform.native_surface_handles(s.window).backend == .Wayland
+	m := s.mouse
+	outside := m.x < 0 || m.y < 0 || m.x >= s.window_size.x || m.y >= s.window_size.y
+	// The compositor needs to take the grab before the pointer enters another surface.
+	return wayland || outside, wayland
+}
+
+@(private)
+file_tree_drag_has_native_preview :: proc(s: ^State, t: ^Tree) -> bool {
+	if s.file_tree_stack.count == 0 { return false }
+	ft := s.file_tree_stack.data[s.file_tree_stack.count - 1]
+	if &ft.tree != t { return false }
+	native, _ := file_tree_drag_starting(s)
+	return native
+}
+
+@(private)
 file_tree_drag_queue :: proc(s: ^State, t: ^File_Tree, self_drop: bool) {
 	if s.file_tree_drag != nil || t.link == nil { return }
+	a := os.heap_allocator()
+	d := memory.new(File_Tree_Drag, a) or_else nil
+	image: platform.Drag_Image
+	if d != nil { image = file_drag_image(t.drag_label, t.drag_icon, t.drag_count, t.drag_tint, allocator = a) }
 	// A refused or scripted drag can return while the button is still down.
 	t.dragging, t.drag_spent, t.drag_count = false, true, 0
 	tree_drop_leave(&t.tree)
-	d := memory.new(File_Tree_Drag, os.heap_allocator()) or { file_tree_strings_clear(&t.drag_paths); return }
-	d^ = {link = t.link, window = s.window, key = t.key, press = s.press_serial[.Left], build = s.build_index, files = t.drag_paths, self_drop = self_drop}
+	if d == nil { file_tree_strings_clear(&t.drag_paths); return }
+	d^ = {
+		link = t.link, window = s.window, key = t.key, press = s.press_serial[.Left], build = s.build_index,
+		files = t.drag_paths, image = image, self_drop = self_drop,
+	}
 	t.drag_paths = {}
 	intrinsics.atomic_add(&d.link.refs, 1)
 	s.file_tree_drag = d
@@ -52,6 +79,7 @@ file_tree_drag_free :: proc(d: ^File_Tree_Drag) {
 	a := os.heap_allocator()
 	for file in collections.to_slice(&d.files) { memory.free(file, a) }
 	collections.destroy(&d.files)
+	memory.free(d.image.rgba, a)
 	memory.free(d.target, a)
 	file_tree_link_release(d.link)
 	memory.free(d, a)
@@ -142,6 +170,8 @@ file_tree_drag_start :: proc(s: ^State, frame: proc(user: rawptr), user: rawptr)
 	use(s)
 	w := d.window
 	data := platform.Drag_Data{files = d.files}
+	image: Maybe(platform.Drag_Image)
+	if platform.drag_image_valid(d.image) { image = d.image }
 	carry: platform.Drag_Carry
 	native_cancelled := false
 	if frame != nil { carry.frame, carry.user = file_tree_drag_frame, d }
@@ -157,9 +187,9 @@ file_tree_drag_start :: proc(s: ^State, frame: proc(user: rawptr), user: rawptr)
 			platform.drop_sync_set(w, handler, handler_user)
 			if !enabled { platform.drop_target_enable(w, false) }
 		}
-		effect, ok = drag_out_start(&t.drag_out, data, {.Copy, .Move}, carry)
+		effect, ok = drag_out_start(&t.drag_out, data, {.Copy, .Move}, carry, image = image)
 	} else {
-		effect, ok = drag_out_start(&t.drag_out, data, {.Copy, .Move}, carry)
+		effect, ok = drag_out_start(&t.drag_out, data, {.Copy, .Move}, carry, image = image)
 	}
 	owner := d.link.box.s
 	t = file_tree_drag_source(owner, d)
