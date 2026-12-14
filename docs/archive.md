@@ -61,7 +61,8 @@ A self-installing bundle ships many programs as one download that way (atelier's
 ```formula
 w: archive.Zip_Writer
 archive.zip_begin(&w, "build/bundle", after = "build/host")    // the host's bytes first ("": a zip alone)
-archive.zip_add(&w, "papier/papier", data, mode = 0o755)       // deflated, or stored when that is smaller
+archive.zip_add(&w, "papier/papier", data, mode = 0o755)
+archive.zip_add(&w, "papier/logo.png", png, compression = .Store)
 if err := archive.zip_end(&w); err != .None { ... }            // the first error of the whole writing
 
 // in the program that carries it
@@ -71,10 +72,16 @@ idx, err := archive.open_as(process.executable_path(), .Zip)  // open_as: whatev
 | | |
 |---|---|
 | `zip_begin(w, path, after)` | makes or empties `path`; `after`: a file copied first, as it is |
-| `zip_add(w, name, data, mode)` | a file; `mode`: its Unix permissions, kept in the zip as Info-ZIP keeps them |
+| `zip_add(w, name, data, mode, compression)` | adds a file. `mode` sets its Unix permissions (default: `0o644`). `compression` selects a `Zip_Compression` policy. |
 | `zip_add_directory(w, name)` | preserves an empty directory. Pass the name with or without a final slash. The entry uses Unix mode 0755 and the DOS directory bit. |
 | `zip_end(w)` | the central directory and its end, the file closed; returns the first error of the writing |
 | `open_as(path, kind)` | `open` without the name's guess |
+
+`Zip_Compression` selects the policy for one file:
+
+- `.Auto` (default) tries Deflate on non-empty files. It uses method 8 only if Deflate makes the file smaller.
+  Otherwise it stores the original bytes with method 0.
+- `.Store` writes method 0 without calling Deflate. Use it for files that are already compressed.
 
 An error stops the writing: every later call does nothing and `zip_end` returns it. A name that would leave its folder
 is `Unsafe_Name`. Sizes and offsets stay under 4 GiB (no ZIP64 is written): past that, `Too_Large`. Names are written

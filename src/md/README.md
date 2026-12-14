@@ -45,6 +45,7 @@ and its memory, the views, the texts in the user's language.
 - [features/late-draw.md](features/late-draw.md): reading ready data at recording close while keeping the box's paint order.
 
 - [infrastructure/pins.md](infrastructure/pins.md): one reviewed change for the application gitlink and Nix inputs.
+- [infrastructure/zip-writing.md](infrastructure/zip-writing.md): per-file compression policy for ZIP writing.
 - [infrastructure/geometry-matrix.md](infrastructure/geometry-matrix.md): pair coverage, toolbar actions and failure replay.
 
 - [features/catalogue.md](features/catalogue.md): source identity and ownership in the example catalogue.
