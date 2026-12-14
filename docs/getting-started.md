@@ -22,7 +22,21 @@ the project's `flake.lock`, then `ext/trame/flake.lock`, then the action reposit
 
 The [Formula starter](../templates/formula/main.fm) uses only the standard library and
 `trame:platform`. It presents pixels without a GPU renderer, a font engine or a Rust build.
-On Linux, use a running Wayland or X11 display. From the Trame checkout, run:
+On Linux, install a system C linker driver (`cc`) and use a running Wayland or X11 display.
+If your Formula compiler supports `init --template trame`, run:
+
+```sh
+formula init mon_app --template trame
+cd mon_app
+formula run src
+```
+
+Edit `main.fm` in the `src` directory to change the window. Formula records the Trame revision in
+`pins.lex`. The package supplies its own import paths through `collections.lex`.
+To use a local checkout, append `--source /absolute/path/to/trame` to the first command.
+Formula copies the committed revision.
+
+With Formula 0.19.2 or 0.20.0, build the starter directly from the Trame checkout:
 
 ```sh
 formula build --emit obj --collection trame=src --collection vendor=vendor templates/formula -o window.o
