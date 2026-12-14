@@ -294,8 +294,8 @@ done, user)` does that on the chores and calls `done(user, result)` at a later b
   refresh with no input; a window at rest is not drawn again at each refresh. False and nothing elsewhere. A compositor may also keep the word for a window it shows (ShojiWM,
   counting a window on the wrong output, sent it once a second, and a Fifo barrier held the commit for good): on Wayland
   the renderer presents in a mailbox when the driver offers one (`render.present_may_block` false), and then `host` waits
-  for the word at most `FRAME_SHOWN_PATIENCE_MS` (250 ms) when it has a picture to show, and not at all after the user's
-  input. `frame_shown_waited_ms(w)` says how long it has waited.
+  for the word at most `FRAME_SHOWN_PATIENCE_MS` (250 ms) when it has a picture to show. It stops waiting after input or
+  when the compositor configures a different window size. `frame_shown_waited_ms(w)` says how long it has waited.
 - **Decorations.** Windows and KDE (zxdg-decoration) draw a server title bar; **GNOME draws none** — set an integrated
   title bar (`set_integrated_title`) and draw it yourself (the toolkit's `ui.window_buttons` already does, the same
   frame as Windows). X11 asks the window manager for no decorations through Motif hints when integrated.

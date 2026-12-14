@@ -439,9 +439,7 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 			h.popup_drawn = false
 		}
 	}
-	// (the last picture not shown yet: the compositor does not show the window, covered or minimized. No picture in this
-	// frame: its swap chain's image is not even taken (a present in Fifo would wait for ever for that word, and an image
-	// taken and not presented would hold the next). Decided once, here: the word may come while the input is read)
+	// Do not wait for a swap chain slot while the compositor can hold the last picture's callback.
 	pending := platform.frame_shown_pending(h.win)
 	// (a present that cannot wait (a mailbox): a word kept FRAME_SHOWN_PATIENCE_MS is waited for no longer, so a compositor
 	// that keeps it for a window it shows does not freeze it)
@@ -457,8 +455,7 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 		pending = false
 	}
 	was_occluded := platform.is_window_occluded(h.win)
-	shown := !pending && !was_occluded
-	at_once := shown ? host_pace(h, inner) : false
+	at_once := !pending && !was_occluded ? host_pace(h, inner) : false
 	if h.paced && !inner { host_steps(h) }
 	h.rested = h.slept
 	h.slept = false
@@ -475,21 +472,21 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 		events = collections.to_slice(&kept)
 		h.close_asked(h)
 	}
-	// (the user's input: they look at the window, whatever the compositor says. Drawn at once, when that cannot wait)
-	if !shown && free && len(events) > 0 {
-		platform.frame_shown_forget(h.win)
-		shown = true
-	}
 	// (this frame is the repaint the system asked for: a request left would end every wait, and the loop would never sleep)
 	paint_req := platform.take_paint_request(h.win)
 	woken := platform.take_wake(h.win)
 	if platform.is_closed(h.win) { return }
-	occluded := platform.is_window_occluded(h.win)
-	if occluded {
-		shown = false
-	} else if !pending {
-		shown = true
+	if pending {
+		// The pump can deliver the callback or a configure. A configure can ask for paint without queuing an input event.
+		pending = platform.frame_shown_pending(h.win)
+		resized := paint_req && h.shown != {} && h.win.size != h.shown
+		if pending && free && (resized || len(events) > 0) {
+			platform.frame_shown_forget(h.win)
+			pending = false
+		}
 	}
+	occluded := platform.is_window_occluded(h.win)
+	shown := !pending && !occluded
 	// Another window moving over us fires a WinEvent that wakes WaitMessage: if we stayed fully occluded
 	// with no input, explicit wake, paint request, or pending capture, skip building and drawing to stay at ~0% CPU.
 	if was_occluded && occluded && !inner && len(events) == 0 && !woken && !paint_req && !render.capture_pending(&h.shared.r) {
@@ -497,6 +494,8 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 		return
 	}
 	ui.use(&h.state)   // (a frame of another window may have run in that call)
+	// A resize read after the pacing decision is still a resize step. Do not start another slot wait.
+	if shown && h.paced && h.pacer.presented && h.win.size != h.pacer.size { at_once = host_pace(h, true) }
 	host_picture(h, events, read_at, at_once, shown)
 	if h.after_frame != nil { h.after_frame(h) }
 	if !inner && ui.file_tree_drag_pending(&h.state) {
@@ -622,7 +621,7 @@ host_settle :: proc(h: ^Host) {
 host_pace :: proc(h: ^Host, inner: bool) -> (at_once: bool) {
 	if !h.paced { return }
 	render.surface_scope(&h.shared.r, &h.surface)
-	dragging := h.dragging != nil ? h.dragging(h) : ui.active_key() != 0
+	dragging := !inner && (h.dragging != nil ? h.dragging(h) : ui.active_key() != 0)
 	return render.pace_frame(&h.pacer, &h.shared.r, h.win, idled = h.slept, dragging = dragging, inner = inner)
 }
 
