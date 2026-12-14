@@ -18,6 +18,21 @@ the project's `flake.lock`, then `ext/trame/flake.lock`, then the action reposit
 
 ## 2. Create a project
 
+### Open a window without Nix
+
+The [Formula starter](../templates/formula/main.fm) uses only the standard library and
+`trame:platform`. It presents pixels without a GPU renderer, a font engine or a Rust build.
+On Linux, use a running Wayland or X11 display. From the Trame checkout, run:
+
+```sh
+formula build --emit obj --collection trame=src --collection vendor=vendor templates/formula -o window.o
+cc -no-pie window.o -lm -ldl -lpthread -o window
+./window
+```
+
+Run `./window --smoke` to exit after the first successful presentation.
+If the window cannot open or present the image, the command returns a nonzero status.
+
 ### Generate a local application on Linux
 
 Run these commands from a Trame Git checkout. First populate the Nix cache for the development shell and native libraries:
