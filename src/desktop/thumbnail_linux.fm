@@ -66,6 +66,7 @@ Thumbnailer_Cache :: struct {
 	mutex:  sync.Mutex,
 	arena:  memory.Growing_Arena,
 	ready:  bool,
+	incomplete: bool,
 	key:    string,
 	list:   []Thumbnailer,       // the data directories' order, then their files' names
 	stamps: collections.Array(File_Stamp),
@@ -75,8 +76,8 @@ Thumbnailer_Cache :: struct {
 @(private) thumbnailer_cache: Thumbnailer_Cache
 
 @(private)
-thumbnail_native :: proc(path: string, size: int, mode: Thumbnail_Mode, allocator: Allocator) -> (thumb: Thumbnail, ok: bool) {
-	return thumbnail_in(xdg_roots(), platform.user_dir(.Cache, "", context.temp_allocator), path, size, mode, allocator)
+thumbnail_native :: proc(path: string, size: int, mode: Thumbnail_Mode, allocator: Allocator, missing_mime: ^string = nil) -> (thumb: Thumbnail, ok: bool) {
+	return thumbnail_in(xdg_roots(), platform.user_dir(.Cache, "", context.temp_allocator), path, size, mode, allocator, missing_mime)
 }
 
 @(private)
@@ -86,7 +87,7 @@ thumbnail_store_native :: proc(path: string, rgba: []u8, width, height: int) -> 
 
 // The thumbnail of `path` from the data directories of `roots` and the cache under `cache_home` (the tests give theirs).
 @(private)
-thumbnail_in :: proc(roots: Xdg_Roots, cache_home, path: string, size: int, mode: Thumbnail_Mode, allocator: Allocator) -> (thumb: Thumbnail, ok: bool) {
+thumbnail_in :: proc(roots: Xdg_Roots, cache_home, path: string, size: int, mode: Thumbnail_Mode, allocator: Allocator, missing_mime: ^string = nil) -> (thumb: Thumbnail, ok: bool) {
 	if cache_home == "" { return }
 	src := thumbnail_source(path) or { return }
 	base := (strings.concatenate([]string{cache_home, "/thumbnails"}, context.temp_allocator) or_else "")
@@ -102,8 +103,17 @@ thumbnail_in :: proc(roots: Xdg_Roots, cache_home, path: string, size: int, mode
 	// (it failed on this file as it is: not run again)
 	fail := (strings.concatenate([]string{base, "/fail/", THUMBNAIL_SOFTWARE, "/", src.name}, context.temp_allocator) or_else "")
 	if data, err := os.read_entire_file(fail, context.temp_allocator); err == .None && thumbnail_valid(data, src.uri, src.mtime) { return }
-	exec := thumbnailer_of(roots, path)
-	if exec == "" { return }
+	exec, mime := thumbnailer_of(roots, path)
+	if exec == "" {
+		if missing_mime == nil || mime == "" || mime == OCTET_STREAM { return }
+		// A successful stat does not prove that the worker can read the file.
+		file := os.open(path, {.Read}) or { return }
+		defer os.close(file)
+		probe: [1]u8
+		n, err := os.read(file, probe[:])
+		if n == 1 && err == .None { missing_mime^ = strings.clone(mime, allocator) or_else "" }
+		return
+	}
 	folder := folders[thumbnail_folder(size)]
 	dir := (strings.concatenate([]string{base, "/", folder.name}, context.temp_allocator) or_else "")
 	if !folder_made(dir) { return }
@@ -246,7 +256,7 @@ folder_made :: proc(dir: string) -> bool {
 
 // The Exec line of the thumbnailer of the file at `path` (temporary memory), "" when its type has none.
 @(private)
-thumbnailer_of :: proc(roots: Xdg_Roots, path: string) -> string {
+thumbnailer_of :: proc(roots: Xdg_Roots, path: string) -> (exec, mime: string) {
 	types: []string
 	; {
 		sync.mutex_lock(&mime_cache.mutex); defer sync.mutex_unlock(&mime_cache.mutex)
@@ -260,9 +270,10 @@ thumbnailer_of :: proc(roots: Xdg_Roots, path: string) -> string {
 	list := thumbnailers_get(&thumbnailer_cache, roots)
 	// (the nearest type first: a thumbnailer of application/pdf before one of its parent)
 	for t in types {
-		for th in list { if slice.contains(th.mimes, t) { return (strings.clone(th.exec, context.temp_allocator) or_else "") } }
+		for th in list { if slice.contains(th.mimes, t) { return (strings.clone(th.exec, context.temp_allocator) or_else ""), "" } }
 	}
-	return ""
+	if thumbnailer_cache.incomplete || len(types) == 0 { return }
+	return "", types[0]
 }
 
 // The thumbnailers of the data directories of `roots`: the ones read last while it is the same directories and no file
@@ -276,6 +287,7 @@ thumbnailers_get :: proc(c: ^Thumbnailer_Cache, roots: Xdg_Roots) -> []Thumbnail
 	a := memory.allocator(&c.arena)
 	c.key = (strings.clone(key, a) or_else "")
 	c.stamps = collections.array_make(File_Stamp, 0, a)
+	c.incomplete = false
 	list := collections.array_make(Thumbnailer, 0, a)
 	seen := collections.map_make(string, bool, 0, context.temp_allocator)
 	for root in roots.data {
@@ -284,7 +296,7 @@ thumbnailers_get :: proc(c: ^Thumbnailer_Cache, roots: Xdg_Roots) -> []Thumbnail
 		s.path = (strings.clone(dir, a) or_else "")
 		collections.append(&c.stamps, s)   // (a thumbnailer added or taken off changes its folder)
 		if !s.found { continue }
-		entries := os.read_directory(dir, context.temp_allocator) or { continue }
+		entries := os.read_directory(dir, context.temp_allocator) or { c.incomplete = true; continue }
 		slice.sort_by(entries, proc(x, y: os.File_Info) -> bool { return x.name < y.name })
 		for fi in entries {
 			// (the first data directory with a name wins: the user's before the system's)
@@ -293,7 +305,7 @@ thumbnailers_get :: proc(c: ^Thumbnailer_Cache, roots: Xdg_Roots) -> []Thumbnail
 			fs := stamp_of(fi.fullpath)
 			fs.path = (strings.clone(fi.fullpath, a) or_else "")
 			collections.append(&c.stamps, fs)
-			text := os.read_entire_file(fi.fullpath, context.temp_allocator) or { continue }
+			text := os.read_entire_file(fi.fullpath, context.temp_allocator) or { c.incomplete = true; continue }
 			if th, usable := thumbnailer_read(string(text), a); usable { collections.append(&list, th) }
 		}
 	}

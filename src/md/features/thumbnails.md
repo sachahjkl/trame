@@ -41,12 +41,20 @@ file: classeur made them first (its `thumbs.fm`); the toolkit's file browser and
   JPEG is decoded at the least of 1/2, 1/4, 1/8 that covers the side (`need_side`) when the program has the native
   decoder. An SVG is drawn by `trame:svg` at the side asked, its texts left out (a worker has no fonts): the system's
   thumbnailer is often missing for SVG. `File_Thumbnail.picture` is the size shown (turned), not the scaled decode's.
-- **The local work is public: `file_thumbnail_make(path, side, system, allocator)`.** The local source calls it on the
+- **The local work is public: `file_thumbnail_make(path, side, system, allocator, diagnose = false)`.** The local source calls it on the
   chores; a program with its own pool of workers (classeur) calls it there, so the rules above are written once.
   `system` false never reads nor writes the system's cache and never runs its thumbnailer: a test, or a program
   headless, leaves the person's cache alone. It does disk work: never on the interface's thread. It answers a
   `File_Thumbnail` with the picture's own size beside the pixels, so an inspector that shows that size decodes once;
   `file_thumbnail_decodes` is the extensions it decodes, so a program keeps no copy of the list.
+- **Only a confirmed gap warrants an installation hint.** An inspector can select other image names with
+  `file_thumbnail_system_image` without reading files or querying the desktop. The extension cannot tell us
+  which thumbnailers exist. On Linux, use the same lookup that selects the command, including MIME parents.
+  An inspector requests the diagnosis with `diagnose = true`. By default, grids skip the extra file read
+  and MIME allocation because they only need pixels. Report the original MIME type only for a readable file
+  with a known type and no matching usable command.
+  Copy it into the caller's allocator because the MIME database and worker memory can expire before display.
+  A native decode failure, a size limit and a failed or timed-out command give no evidence of a missing decoder.
 - **`thumb_cache_clear` forgets what was made** (Ready and Failed): the cards shown ask again (a command "Clear
   thumbnails", a thumbnailer installed since). The asks waiting and in flight stay: an ask out holds one of the `asks`
   slots until its answer, so forgetting it would let more than `asks` run at once; its answer lands as any answer (its

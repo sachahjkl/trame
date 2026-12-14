@@ -345,12 +345,21 @@ kept there once made (`desktop.thumbnail_store`, Linux); another type, a picture
 (64 MiB), or a picture `trame:image` fails to decode (a WebP in a program built without `IMAGE_WEBP`), gets the system's
 thumbnail (`desktop.thumbnail`: its cache, else its thumbnailer).
 
-That work is `file_thumbnail_make(path, side, system, allocator) -> (File_Thumbnail, ok)`, for a program that makes
+That work is `file_thumbnail_make(path, side, system, allocator, diagnose = false) -> (File_Thumbnail, ok)`, for a program that makes
 thumbnails on its own workers: `rgba`, straight RGBA8, `width` by `height`, at most `side` pixels on its longer side, in
 `allocator`; `picture`, the size of the picture it was made from (`{0, 0}` when the system made it: an inspector shows
 the size it knows). `file_thumbnail_decodes(name)` says whether the toolkit decodes a file of that name. `system` false
 neither reads nor writes the system's cache and never runs its thumbnailer (a test, a program headless). It reads the
 disk and may wait for a thumbnailer: call it off the interface's thread.
+
+Use `file_thumbnail_system_image(name)` to select other image formats for a preview, including TIFF, HEIC,
+AVIF, JPEG XL and ICO. It checks the extension without reading the file or checking installed thumbnailers.
+
+By default, the call skips the extra readability check and MIME allocation. For an inspector, pass `diagnose = true`.
+If `ok` is false and `t.failure == .No_Thumbnailer`, Linux found no usable thumbnailer for a known type.
+This applies only to readable files outside the built-in decoder list when `system` is true.
+Free the MIME type with `memory.free(t.mime, allocator)` after use.
+For other failures, including decode errors and timeouts, `t.failure` is `.None` and `t.mime` is empty.
 
 The picker keeps them in a `Thumb_Cache` (`src/ui/thumbnails.fm`), which any view of items can use:
 

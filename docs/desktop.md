@@ -447,6 +447,10 @@ if th, ok := desktop.thumbnail(path, 256); ok {
 }
 ```
 
+To diagnose a missing Linux thumbnailer, pass `missing_mime = &mime` to `desktop.thumbnail`.
+If no usable thumbnailer matches a readable file of known type, the call returns false and copies its MIME type.
+Free the nonempty string with `memory.free(mime, allocator)`. All other results leave the string empty.
+
 | System | Where the thumbnail comes from |
 |---|---|
 | Linux | The freedesktop.org Thumbnail Managing Standard. The cache is `$XDG_CACHE_HOME/thumbnails` (default `~/.cache/thumbnails`): `normal` (128 pixels), `large` (256), `x-large` (512), `xx-large` (1024); a file's thumbnail is the MD5 of its `file://` URI (escaped as GLib does) in hex, `.png`. It is valid while its `Thumb::URI` and `Thumb::MTime` (the file's date in seconds) are the file's. The folder of the size asked is read, then the larger ones (reduced). On a miss, the thumbnailer of the file's type (its name's MIME type, then the types it is a kind of): the `*.thumbnailer` files under `thumbnailers/` of each data directory (`[Thumbnailer Entry]`: `TryExec`, `Exec` with `%i` `%u` `%o` `%s` `%%`, `MimeType`). It runs at most 30 seconds; its PNG goes to the cache with `Thumb::URI`, `Thumb::MTime`, `Thumb::Size` and `Software` (`THUMBNAIL_SOFTWARE`), 0600 in 0700 folders, through a file renamed onto its name. A thumbnailer that fails leaves `fail/trame/<name>.png`: it is not run again for that file until the file changes. A type with no thumbnailer has none. |
