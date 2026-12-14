@@ -30,12 +30,27 @@ copy out of it could follow out of its folder. `find` is one look (`Index.by_nam
 ## How it reads
 
 - **zip**: from its end: the end of central directory record (within a comment's 64 KiB), then the central directory,
-  ZIP64's record and extra fields when a size, an offset or the count does not fit 32 bits. Opening a large zip reads a
-  few kilobytes. A file is read at its local header: stored, or deflate (`flate`, `.Raw`); an encrypted one, or another
+  ZIP64's record and extra fields when a size, an offset or the count does not fit 32 bits.
+  A file is read at its local header: stored, or deflate (`flate`, `.Raw`); an encrypted one, or another
   method, is `Unsupported`. A zip's dates are its DOS times, taken as UTC.
 - **tar**: header by header (ustar's prefix, GNU's long names, pax's `path`), its checksum checked; a gzipped one is
   inflated on the way, 256 KiB at a time, its data skipped. Each `open` and each `read` of a gzipped tar goes through it
   from its start (a gzip stream cannot be entered elsewhere).
+
+## Checking a ZIP archive
+
+1. On a worker, call `archive.open_as(path, .Zip, strict = true)`.
+2. If the index opens, call `archive.read` for each file. Skip directories. Set a limit for each file.
+3. Free each result before reading the next file. Destroy the index when done.
+
+Strict indexing checks the central directory counts, local headers and data bounds.
+It returns `Unsafe_Name` for unsafe or absolute paths and `Bad_Data` for duplicate paths.
+An explicit directory and its children are valid. A file and a directory at the same path are not.
+
+Opening the index alone does not check every file's contents. Each ZIP read checks the uncompressed
+size and CRC-32 against the central directory, even outside strict mode. This includes empty files
+and entries with a data descriptor. `Entry.crc32` holds the expected CRC-32.
+On a mismatch, the reader returns `nil, .Bad_Data`. Extraction checks the data before writing it.
 
 ## Writing a zip, alone or after a program
 

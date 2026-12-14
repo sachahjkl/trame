@@ -4,6 +4,7 @@
 #module archive_test
 
 fmt :: #import "std:format"
+#import "std:hash"
 #import "std:os"
 #import "std:slice"
 #import "std:strings"
@@ -18,34 +19,63 @@ flate :: #import "trame:flate"
 le16 :: proc(b: ^collections.Array(u8), v: int) { collections.append_slice(b, []u8{u8(v), u8(v >> 8)}) }
 @(private = "file")
 le32 :: proc(b: ^collections.Array(u8), v: int) { le16(b, v); le16(b, v >> 16) }
+@(private = "file")
+le64 :: proc(b: ^collections.Array(u8), v: int) { le32(b, v); le32(b, v >> 32) }
 
 @(private = "file")
 Zip_File :: struct { name: string, data: string, deflate: bool }
 
 // A zip of `files`, as a zip writer makes one: local headers and data, the central directory, its end.
 @(private = "file")
-make_zip :: proc(files: []Zip_File) -> []u8 {
+make_zip :: proc(files: []Zip_File, descriptor: bool = false, zip64: bool = false) -> []u8 {
 	b := collections.array_make(u8, allocator = context.temp_allocator)
 	central := collections.array_make(u8, allocator = context.temp_allocator)
+	flags := descriptor ? 8 : 0
+	version := zip64 ? 45 : 20
 	for f in files {
 		packed := transmute([]u8)f.data
 		if f.deflate { packed = flate.deflate(.Raw, transmute([]u8)f.data, context.temp_allocator) }
+		crc := int(hash.crc32(transmute([]u8)f.data))
 		at := b.count
-		le32(&b, 0x04034b50); le16(&b, 20); le16(&b, 0); le16(&b, f.deflate ? 8 : 0)
+		le32(&b, 0x04034b50); le16(&b, version); le16(&b, flags); le16(&b, f.deflate ? 8 : 0)
 		le16(&b, 0); le16(&b, 0x5a21)   // (time, date: 2025-01-01)
-		le32(&b, 0); le32(&b, len(packed)); le32(&b, len(f.data)); le16(&b, len(f.name)); le16(&b, 0)
+		le32(&b, descriptor ? 0 : crc)
+		le32(&b, zip64 ? 0xFFFFFFFF : (descriptor ? 0 : len(packed)))
+		le32(&b, zip64 ? 0xFFFFFFFF : (descriptor ? 0 : len(f.data)))
+		le16(&b, len(f.name)); le16(&b, zip64 ? 20 : 0)
 		collections.append_slice(&b, transmute([]u8)f.name)
+		if zip64 {
+			le16(&b, 1); le16(&b, 16)
+			le64(&b, descriptor ? 0 : len(f.data)); le64(&b, descriptor ? 0 : len(packed))
+		}
 		collections.append_slice(&b, packed)
-		le32(&central, 0x02014b50); le16(&central, 20); le16(&central, 20); le16(&central, 0); le16(&central, f.deflate ? 8 : 0)
+		if descriptor {
+			le32(&b, 0x08074b50); le32(&b, crc)
+			if zip64 { le64(&b, len(packed)); le64(&b, len(f.data)) }
+			else { le32(&b, len(packed)); le32(&b, len(f.data)) }
+		}
+		le32(&central, 0x02014b50); le16(&central, version); le16(&central, version); le16(&central, flags); le16(&central, f.deflate ? 8 : 0)
 		le16(&central, 0); le16(&central, 0x5a21)
-		le32(&central, 0); le32(&central, len(packed)); le32(&central, len(f.data)); le16(&central, len(f.name)); le16(&central, 0); le16(&central, 0)
-		le16(&central, 0); le16(&central, 0); le32(&central, 0); le32(&central, at)
+		le32(&central, crc); le32(&central, zip64 ? 0xFFFFFFFF : len(packed)); le32(&central, zip64 ? 0xFFFFFFFF : len(f.data))
+		le16(&central, len(f.name)); le16(&central, zip64 ? 32 : 0); le16(&central, 0)
+		le16(&central, zip64 ? 0xFFFF : 0); le16(&central, 0); le32(&central, 0); le32(&central, zip64 ? 0xFFFFFFFF : at)
 		collections.append_slice(&central, transmute([]u8)f.name)
+		if zip64 {
+			le16(&central, 1); le16(&central, 28)
+			le64(&central, len(f.data)); le64(&central, len(packed)); le64(&central, at); le32(&central, 0)
+		}
 	}
 	cd_at := b.count
 	collections.append_slice(&b, collections.to_slice(&central))
-	le32(&b, 0x06054b50); le16(&b, 0); le16(&b, 0); le16(&b, len(files)); le16(&b, len(files))
-	le32(&b, central.count); le32(&b, cd_at); le16(&b, 0)
+	if zip64 {
+		end_at := b.count
+		le32(&b, 0x06064b50); le64(&b, 44); le16(&b, version); le16(&b, version); le32(&b, 0); le32(&b, 0)
+		le64(&b, len(files)); le64(&b, len(files)); le64(&b, central.count); le64(&b, cd_at)
+		le32(&b, 0x07064b50); le32(&b, 0); le64(&b, end_at); le32(&b, 1)
+	}
+	count := zip64 ? 0xFFFF : len(files)
+	le32(&b, 0x06054b50); le16(&b, 0); le16(&b, 0); le16(&b, count); le16(&b, count)
+	le32(&b, zip64 ? 0xFFFFFFFF : central.count); le32(&b, zip64 ? 0xFFFFFFFF : cd_at); le16(&b, 0)
 	return collections.to_slice(&b)
 }
 
@@ -170,7 +200,7 @@ a_zip_written_after_a_program_reads_back_from_the_whole_file :: proc(t: ^testing
 
 	_, by_name := archive.open(path)
 	testing.expect_value(t, by_name, archive.Error.Not_An_Archive)   // (".exe" names no archive)
-	idx, err := archive.open_as(path, .Zip)
+	idx, err := archive.open_as(path, .Zip, strict = true)
 	defer archive.index_destroy(&idx)
 	testing.expect_value(t, err, archive.Error.None)
 	testing.expect_value(t, idx.entries.count, 2)
@@ -224,4 +254,171 @@ a_name_out_of_its_folder_is_refused :: proc(t: ^testing.T) {
 	testing.expect_value(t, archive.extract(&idx, "ok/../../up.txt", fmt.temp("{}/out/up.txt", dir)), archive.Error.Unsafe_Name)
 	_, kerr := archive.open(fmt.temp("{}/not.txt", dir))
 	testing.expect_value(t, kerr, archive.Error.Not_An_Archive)
+}
+
+@(test)
+zip_records_with_descriptors_and_zip64 :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t)
+	path := fmt.temp("{}/records.zip", dir)
+	files := []Zip_File{
+		{"stored", "hello", false}, {"parent/deflated", "hello", true},
+		{"empty-stored", "", false}, {"empty-deflated", "", true},
+		{"empty-dir/", "", true}, {"parent/", "", false}, {"implicit/child", "", false},
+	}
+	for descriptor in ([]bool{false, true}) {
+		for zip64 in ([]bool{false, true}) {
+			if !testing.expect(t, os.write_entire_file(path, make_zip(files, descriptor, zip64)) == .None) { return }
+			idx, err := archive.open_as(path, .Zip, strict = true)
+			defer archive.index_destroy(&idx)
+			if !testing.expectf(t, err == .None, "descriptor={}, ZIP64={}", descriptor, zip64) { return }
+			testing.expect_value(t, idx.entries.count, len(files))
+			testing.expect(t, archive.find(&idx, "implicit") == nil)
+			for f in files {
+				e := archive.find(&idx, f.name)
+				if !testing.expect(t, e != nil, f.name) { return }
+				if strings.has_suffix(f.name, "/") {
+					testing.expect(t, e.dir && e.size == 0 && e.crc32 == 0, f.name)
+					if f.deflate { testing.expect(t, e.packed > 0) }
+					_, err := archive.read(&idx, f.name)
+					testing.expect_value(t, err, archive.Error.Not_Found)
+					continue
+				}
+				expected: u32 = f.data == "" ? 0 : 0x3610a686
+				testing.expect_value(t, e.crc32, expected)
+				out, err := archive.read(&idx, f.name, allocator = context.temp_allocator)
+				testing.expect(t, err == .None && string(out) == f.data, f.name)
+			}
+			_, limit_err := archive.read(&idx, "stored", limit = 4)
+			testing.expect_value(t, limit_err, archive.Error.Too_Large)
+		}
+	}
+}
+
+@(test)
+zip_reads_reject_corruption_and_wrong_lengths :: proc(t: ^testing.T) {
+	path := fmt.temp("{}/corrupt.zip", testkit.temp_folder(t))
+	for deflate in ([]bool{false, true}) {
+		for text in ([]string{"", "hello"}) {
+			for damage in ([]string{"crc", "unpacked", "short output limit", "packed", "body"}) {
+				if text == "" && !deflate && damage == "body" { continue }
+				if text == "" && damage == "short output limit" { continue }
+				bytes := make_zip({{"x", text, deflate}}, descriptor = true)
+				central := len(bytes) - 22 - 47
+				switch damage {
+				case "crc": bytes[central + 16] ~= 1
+				case "unpacked": bytes[central + 24] += 1
+				case "short output limit": bytes[central + 24] = 0
+				case "packed": bytes[central + 20] += 1
+				case "body": bytes[31] = 7   // Reserved deflate block type; a changed byte if stored.
+				}
+				if !testing.expect(t, os.write_entire_file(path, bytes) == .None) { return }
+				idx, err := archive.open(path)
+				defer archive.index_destroy(&idx)
+				if !testing.expect(t, err == .None) { return }
+				result, read_err := archive.read(&idx, "x")
+				testing.expectf(t, result == nil && read_err == .Bad_Data, "{} of {:q}, deflate={}", damage, text, deflate)
+			}
+		}
+	}
+}
+
+@(test)
+strict_zip_rejects_unsafe_and_duplicate_names :: proc(t: ^testing.T) {
+	path := fmt.temp("{}/names.zip", testkit.temp_folder(t))
+	for name in ([]string{"/file", "\\file", "C:/file", "./C:file", "../file", "a\\..\\file", ".//file", "a//file", "a\x00b"}) {
+		if !testing.expect(t, os.write_entire_file(path, make_zip({{name, "", false}})) == .None) { return }
+		_, err := archive.open_as(path, .Zip, strict = true)
+		testing.expectf(t, err == .Unsafe_Name, "{:q}", name)
+	}
+	for alias in ([]string{"a/b", "./a/b", "a\\b", "a/b/"}) {
+		if !testing.expect(t, os.write_entire_file(path, make_zip({{"a/b", "first", false}, {alias, "last", false}})) == .None) { return }
+		_, err := archive.open_as(path, .Zip, strict = true)
+		testing.expectf(t, err == .Bad_Data, "{:q}", alias)
+		idx, browse_err := archive.open(path)
+		defer archive.index_destroy(&idx)
+		if !testing.expect(t, browse_err == .None && idx.entries.count == 1) { return }
+		testing.expect_value(t, idx.entries.data[0].crc32, hash.crc32(transmute([]u8)"last"))
+	}
+}
+
+@(test)
+strict_zip_rejects_a_file_at_an_implicit_parent_path :: proc(t: ^testing.T) {
+	path := fmt.temp("{}/implicit-parent.zip", testkit.temp_folder(t))
+	for names in ([][]string{{"a", "a-b", "a/b"}, {"./a\\b/c", "a-b", "a"}}) {
+		files := []Zip_File{{names[0], "", false}, {names[1], "", false}, {names[2], "", false}}
+		if !testing.expect(t, os.write_entire_file(path, make_zip(files)) == .None) { return }
+		_, err := archive.open_as(path, .Zip, strict = true)
+		testing.expect_value(t, err, archive.Error.Bad_Data)
+		idx, browse_err := archive.open(path)
+		defer archive.index_destroy(&idx)
+		testing.expect(t, browse_err == .None && idx.entries.count == 3)
+	}
+	files := []Zip_File{{"a", "", false}, {"a-b/c", "", false}, {"ab/c", "", false}}
+	if !testing.expect(t, os.write_entire_file(path, make_zip(files)) == .None) { return }
+	idx, err := archive.open_as(path, .Zip, strict = true)
+	defer archive.index_destroy(&idx)
+	testing.expect(t, err == .None && idx.entries.count == len(files))
+}
+
+@(test)
+strict_zip_checks_directory_and_local_headers :: proc(t: ^testing.T) {
+	path := fmt.temp("{}/headers.zip", testkit.temp_folder(t))
+	for damage in ([]string{"count", "disk count", "central size", "central offset", "local offset",
+		"local name", "local name length", "local extra length", "local crc", "local flags", "local method",
+		"local packed", "local unpacked", "data crosses central", "comment length"}) {
+		bytes := make_zip({{"x", "hello", true}})
+		end := len(bytes) - 22
+		central := end - 47
+		switch damage {
+		case "count": bytes[end + 8], bytes[end + 10] = 0, 0
+		case "disk count": bytes[end + 8] = 0
+		case "central size": bytes[end + 12] += 1
+		case "central offset": bytes[end + 16] += 1
+		case "local offset": bytes[central + 42] = u8(central)
+		case "local name": bytes[30] = 'y'
+		case "local name length": bytes[26] = 0
+		case "local extra length": bytes[28] = 255
+		case "local crc": bytes[14] ~= 1
+		case "local flags": bytes[6] = 8
+		case "local method": bytes[8] = 0
+		case "local packed": bytes[18] += 1
+		case "local unpacked": bytes[22] += 1
+		case "data crosses central": bytes[18] += 1; bytes[central + 20] += 1
+		case "comment length": bytes[end + 20] = 1
+		}
+		if !testing.expect(t, os.write_entire_file(path, bytes) == .None) { return }
+		_, err := archive.open_as(path, .Zip, strict = true)
+		testing.expectf(t, err == .Bad_Data, "{}", damage)
+	}
+}
+
+@(test)
+strict_zip_checks_explicit_directory_payloads :: proc(t: ^testing.T) {
+	path := fmt.temp("{}/directory.zip", testkit.temp_folder(t))
+	for damage in ([]string{"stored payload", "deflated payload", "deflate data", "crc", "DOS attributes", "Unix attributes"}) {
+		text := damage == "deflate data" || damage == "crc" ? "" : "hello"
+		name := damage == "DOS attributes" || damage == "Unix attributes" ? "x" : "x/"
+		bytes := make_zip({{name, text, damage == "deflated payload" || damage == "deflate data"}}, descriptor = true)
+		central := len(bytes) - 22 - 46 - len(name)
+		switch damage {
+		case "deflate data": bytes[32] = 7
+		case "crc": bytes[central + 16] = 1
+		case "DOS attributes": bytes[central + 38] = 0x10
+		case "Unix attributes": bytes[central + 5], bytes[central + 41] = 3, 0x40
+		}
+		if !testing.expect(t, os.write_entire_file(path, bytes) == .None) { return }
+		_, err := archive.open_as(path, .Zip, strict = true)
+		testing.expectf(t, err == .Bad_Data, "{}", damage)
+	}
+}
+
+@(test)
+strict_zip_accepts_an_empty_archive :: proc(t: ^testing.T) {
+	path := fmt.temp("{}/empty.zip", testkit.temp_folder(t))
+	for zip64 in ([]bool{false, true}) {
+		if !testing.expect(t, os.write_entire_file(path, make_zip({}, zip64 = zip64)) == .None) { return }
+		idx, err := archive.open_as(path, .Zip, strict = true)
+		defer archive.index_destroy(&idx)
+		testing.expect(t, err == .None && idx.entries.count == 0)
+	}
 }

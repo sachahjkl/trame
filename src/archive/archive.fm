@@ -15,6 +15,8 @@
 #module archive
 
 #import "std:os"
+#import "std:hash"
+#import "std:slice"
 #import "std:text/strconv"
 #import "std:strings"
 time :: #import "std:temporal"
@@ -34,7 +36,7 @@ Error :: enum u8 {
 	Unsupported,      // an encrypted entry, a compression other than stored and deflate
 	Not_Found,        // no such entry, or a folder
 	Too_Large,        // more than the limit asked
-	Unsafe_Name,      // extract: a name that would leave its folder
+	Unsafe_Name,      // extract or strict ZIP index: an unsafe path
 }
 
 Entry :: struct {
@@ -46,6 +48,7 @@ Entry :: struct {
 	offset: i64,      // zip: its local header; tar: its data in the (inflated) stream
 	method: u16,      // zip: 0 stored, 8 deflate
 	flags:  u16,      // zip: bit 0, encrypted
+	crc32:  u32,      // zip: CRC-32 from the central directory
 }
 
 Index :: struct {
@@ -115,13 +118,13 @@ open :: proc(path: string, allocator: Allocator = context.allocator) -> (idx: In
 
 // The archive at `path` read as `kind`, whatever its name: a program that carries a zip after its own bytes
 // (zip_begin's `after`) opens itself with open_as(process.executable_path(), .Zip).
-open_as :: proc(path: string, kind: Kind, allocator: Allocator = context.allocator) -> (idx: Index, err: Error) {
+open_as :: proc(path: string, kind: Kind, allocator: Allocator = context.allocator, strict: bool = false) -> (idx: Index, err: Error) {
 	idx.kind = kind
 	idx.path = keep(&idx, path)
 	idx.entries = collections.array_make(Entry, 0, allocator)
 	idx.by_name = collections.map_make(string, int, 64, allocator)
 	switch kind {
-	case .Zip:            err = zip_index(&idx)
+	case .Zip:            err = zip_index(&idx, strict)
 	case .Tar, .Tar_Gz:   err = tar_index(&idx)
 	}
 	if err != .None { index_destroy(&idx) }
@@ -233,17 +236,23 @@ _fn_u64le :: proc(b: []u8, at: int) -> u64 { return u64(_fn_u32le(b, at)) | u64(
 read_at :: proc(f: os.File, at: i64, n: int) -> []u8 {
 	if n < 0 || at < 0 { return nil }
 	buf := (memory.make_slice(u8, n, context.temp_allocator) or_else nil)
-	got := 0
-	for got < n {
-		k, err := os.read_at(f, buf[got:], at + i64(got))
-		if err != .None || k <= 0 { return nil }
-		got += k
-	}
+	if len(buf) != n || !read_at_into(f, at, buf) { return nil }
 	return buf
 }
 
 @(private = "file")
-zip_index :: proc(idx: ^Index) -> Error {
+read_at_into :: proc(f: os.File, at: i64, buf: []u8) -> bool {
+	got := 0
+	for got < len(buf) {
+		k, err := os.read_at(f, buf[got:], at + i64(got))
+		if err != .None || k <= 0 { return false }
+		got += k
+	}
+	return true
+}
+
+@(private = "file")
+zip_index :: proc(idx: ^Index, strict: bool) -> Error {
 	f := os.open(idx.path) or { return .Unreadable }
 	defer os.close(f)
 	size, serr := os.file_size(f)
@@ -254,24 +263,45 @@ zip_index :: proc(idx: ^Index) -> Error {
 	if tail == nil { return .Unreadable }
 	at := -1
 	for i := tail_n - EOCD_MIN; i >= 0; i -= 1 {
-		if _fn_u32le(tail, i) == EOCD_SIG { at = i; break }
+		if _fn_u32le(tail, i) == EOCD_SIG {
+			at = i
+			if !strict || i + EOCD_MIN + int(_fn_u16le(tail, i + 20)) == tail_n { break }
+		}
 	}
 	if at < 0 { return .Not_An_Archive }
-	count := i64(_fn_u16le(tail, at + 10))
-	cd_size := i64(_fn_u32le(tail, at + 12))
-	cd_at := i64(_fn_u32le(tail, at + 16))
-	if count == 0xFFFF || cd_size == 0xFFFFFFFF || cd_at == 0xFFFFFFFF {
+	end := tail[at:]
+	count_disk, count := i64(_fn_u16le(end, 8)), i64(_fn_u16le(end, 10))
+	cd_size, cd_at := i64(_fn_u32le(end, 12)), i64(_fn_u32le(end, 16))
+	cd_end := size - i64(tail_n) + i64(at)
+	if strict && (EOCD_MIN + int(_fn_u16le(end, 20)) != len(end) ||
+		_fn_u16le(end, 4) != 0 || _fn_u16le(end, 6) != 0) { return .Bad_Data }
+	zip64 := count == 0xFFFF || cd_size == 0xFFFFFFFF || cd_at == 0xFFFFFFFF || (strict && count_disk == 0xFFFF)
+	if zip64 {
 		// ZIP64: its locator just before, and its record where the locator says
-		eocd := size - i64(tail_n) + i64(at)
-		loc := read_at(f, eocd - 20, 20)
+		loc_at := cd_end - 20
+		loc := read_at(f, loc_at, 20)
 		if loc == nil || _fn_u32le(loc, 0) != EOCD64_LOC { return .Bad_Data }
-		rec := read_at(f, i64(_fn_u64le(loc, 8)), 56)
+		rec_at := i64(_fn_u64le(loc, 8))
+		if rec_at < 0 || rec_at > size - 56 { return .Bad_Data }
+		rec := read_at(f, rec_at, 56)
 		if rec == nil || _fn_u32le(rec, 0) != EOCD64_SIG { return .Bad_Data }
-		count, cd_size, cd_at = i64(_fn_u64le(rec, 32)), i64(_fn_u64le(rec, 40)), i64(_fn_u64le(rec, 48))
+		total, bytes, offset := i64(_fn_u64le(rec, 32)), i64(_fn_u64le(rec, 40)), i64(_fn_u64le(rec, 48))
+		if strict {
+			if rec_at > loc_at - 56 || _fn_u64le(rec, 4) != u64(loc_at - rec_at - 12) ||
+				_fn_u32le(loc, 4) != 0 || _fn_u32le(loc, 16) != 1 ||
+				_fn_u32le(rec, 16) != 0 || _fn_u32le(rec, 20) != 0 || _fn_u64le(rec, 24) != u64(total) ||
+				(count_disk != 0xFFFF && count_disk != total) || (count != 0xFFFF && count != total) ||
+				(cd_size != 0xFFFFFFFF && cd_size != bytes) || (cd_at != 0xFFFFFFFF && cd_at != offset) { return .Bad_Data }
+		}
+		count, cd_size, cd_at, cd_end = total, bytes, offset, rec_at
+	} else if strict && count_disk != count {
+		return .Bad_Data
 	}
-	if cd_at + cd_size > size || cd_size > 1 << 31 { return .Bad_Data }
+	if cd_at < 0 || cd_size < 0 || cd_size > 1 << 31 || cd_at > size - cd_size ||
+		count < 0 || count > cd_size / 46 { return .Bad_Data }
+	if strict && cd_at != cd_end - cd_size { return .Bad_Data }
 	cd := read_at(f, cd_at, int(cd_size))
-	if cd == nil { return .Unreadable }
+	if len(cd) != int(cd_size) { return .Unreadable }
 	p := 0
 	for _ in 0 ..< count {
 		if p + 46 > len(cd) || _fn_u32le(cd, p) != CENTRAL_SIG { return .Bad_Data }
@@ -282,31 +312,151 @@ zip_index :: proc(idx: ^Index) -> Error {
 		offset := i64(_fn_u32le(cd, p + 42))
 		if p + 46 + name_n + extra_n + comment_n > len(cd) { return .Bad_Data }
 		raw := string(cd[p + 46:][:name_n])
-		// ZIP64's sizes and offset, those the record leaves at 0xFFFFFFFF, in that order
 		extra := cd[p + 46 + name_n:][:extra_n]
-		for x := 0; x + 4 <= len(extra); {
-			id, n := _fn_u16le(extra, x), int(_fn_u16le(extra, x + 2))
-			if x + 4 + n > len(extra) { break }
-			if id == 0x0001 {
-				v := extra[x + 4:][:n]
-				k := 0
-				if unpacked == 0xFFFFFFFF && k + 8 <= n { unpacked = i64(_fn_u64le(v, k)); k += 8 }
-				if packed == 0xFFFFFFFF && k + 8 <= n { packed = i64(_fn_u64le(v, k)); k += 8 }
-				if offset == 0xFFFFFFFF && k + 8 <= n { offset = i64(_fn_u64le(v, k)); k += 8 }
-			}
-			x += 4 + n
+		disk := _fn_u16le(cd, p + 34)
+		resolved := zip64_values(extra, &unpacked, &packed, &offset, strict ? &disk : nil)
+		if strict && (!resolved || disk != 0) { return .Bad_Data }
+		dir := strings.has_suffix(raw, "/") || strings.has_suffix(raw, "\\")
+		if strict {
+			if !zip_safe_name(raw, dir) { return .Unsafe_Name }
+			made_by := cd[p + 5]
+			attributes := _fn_u32le(cd, p + 38)
+			dir = dir || attributes & 0x10 != 0 || ((made_by == 3 || made_by == 19) && attributes >> 16 & 0o170000 == 0o040000)
 		}
 		name := clean_name(raw)
-		if name != "" {
-			add_entry(idx, Entry{
-				name = name, dir = strings.has_suffix(raw, "/") || strings.has_suffix(raw, "\\"),
-				size = unpacked, packed = packed, offset = offset, method = method, flags = flags,
-				mtime = time_of(1980 + dos_date >> 9, dos_date >> 5 & 15, dos_date & 31, dos_time >> 11, dos_time >> 5 & 63, (dos_time & 31) * 2),
-			})
+		e := Entry{
+			name = name, dir = dir, size = unpacked, packed = packed, offset = offset, method = method, flags = flags,
+			crc32 = _fn_u32le(cd, p + 16),
+			mtime = time_of(1980 + dos_date >> 9, dos_date >> 5 & 15, dos_date & 31, dos_time >> 11, dos_time >> 5 & 63, (dos_time & 31) * 2),
 		}
+		if strict {
+			if collections.has(&idx.by_name, name) { return .Bad_Data }
+			zip_check_local(f, e, raw, cd_at) or err { return err }
+		}
+		add_entry(idx, e)
 		p += 46 + name_n + extra_n + comment_n
 	}
+	if strict {
+		if p != len(cd) { return .Bad_Data }
+		return zip_check_parents(&idx.entries)
+	}
 	return .None
+}
+
+@(private = "file")
+zip_check_parents :: proc(entries: ^collections.Array(Entry)) -> Error {
+	if entries.count < 2 { return .None }
+	ordered := (memory.make_slice(^Entry, entries.count, context.allocator) or_else nil)
+	if ordered == nil { return .Unreadable }
+	defer memory.free(ordered, context.allocator)
+	for &e, i in collections.to_slice(entries) { ordered[i] = &e }
+	// Sorting '/' before other bytes puts descendants immediately after their parent.
+	slice.sort_by(ordered, proc(a, b: ^Entry) -> bool {
+		for i in 0 ..< min(len(a.name), len(b.name)) {
+			x, y := a.name[i], b.name[i]
+			if x == y { continue }
+			if x == '/' || y == '/' { return x == '/' }
+			return x < y
+		}
+		return len(a.name) < len(b.name)
+	})
+	for i in 0 ..< len(ordered) - 1 {
+		e, next := ordered[i], ordered[i + 1]
+		n := len(e.name)
+		if !e.dir && len(next.name) > n && next.name[n] == '/' && strings.has_prefix(next.name, e.name) {
+			return .Bad_Data
+		}
+	}
+	return .None
+}
+
+// ZIP64 replaces sentinel fields in header order. A local header has no offset or disk field.
+@(private = "file")
+zip64_values :: proc(extra: []u8, unpacked, packed: ^i64, offset: ^i64 = nil, disk: ^u16 = nil) -> bool {
+	fields := [3]^i64{unpacked, packed, offset}
+	disk_needed := disk != nil && disk^ == 0xFFFF
+	needed := 0
+	for field in fields { if field != nil && field^ == 0xFFFFFFFF { needed += 8 } }
+	if disk_needed { needed += 4 }
+	if needed == 0 { return true }
+	for at := 0; at + 4 <= len(extra); {
+		id, n := _fn_u16le(extra, at), int(_fn_u16le(extra, at + 2))
+		at += 4
+		if n > len(extra) - at { break }
+		if id == 0x0001 {
+			if n < needed { return false }
+			for field in fields {
+				if field == nil || field^ != 0xFFFFFFFF { continue }
+				field^ = i64(_fn_u64le(extra, at))
+				at += 8
+			}
+			if disk_needed {
+				if _fn_u32le(extra, at) != 0 { return false }
+				disk^ = 0
+			}
+			return true
+		}
+		at += n
+	}
+	return false
+}
+
+@(private = "file")
+zip_safe_name :: proc(name: string, trailing_separator: bool) -> bool {
+	is_separator :: proc(b: u8) -> bool { return b == '/' || b == '\\' }
+	raw := name
+	for len(raw) >= 2 && raw[0] == '.' && is_separator(raw[1]) { raw = raw[2:] }
+	if raw == "" || is_separator(raw[0]) { return false }
+	if trailing_separator { raw = raw[:len(raw) - 1] }
+	start := 0
+	for i := 0; i <= len(raw); i += 1 {
+		if i < len(raw) {
+			if raw[i] == 0 || raw[i] == ':' { return false }
+			if !is_separator(raw[i]) { continue }
+		}
+		part := raw[start:i]
+		if part == "" || part == "." || part == ".." { return false }
+		start = i + 1
+	}
+	return true
+}
+
+@(private = "file")
+zip_check_local :: proc(f: os.File, e: Entry, raw: string, cd_at: i64) -> Error {
+	local: [30]u8
+	if e.offset < 0 || e.offset > cd_at - len(local) || e.packed < 0 || e.size < 0 ||
+		!read_at_into(f, e.offset, local[:]) || _fn_u32le(local[:], 0) != LOCAL_SIG { return .Bad_Data }
+	if _fn_u16le(local[:], 6) != e.flags || _fn_u16le(local[:], 8) != e.method { return .Bad_Data }
+	name_at := e.offset + len(local)
+	name_n, extra_n := int(_fn_u16le(local[:], 26)), int(_fn_u16le(local[:], 28))
+	if name_n != len(raw) || i64(name_n + extra_n) > cd_at - name_at { return .Bad_Data }
+	extra_at := name_at + i64(name_n)
+	start := extra_at + i64(extra_n)
+	if e.packed > cd_at - start { return .Bad_Data }
+	if e.method == 0 && e.flags & 1 == 0 && e.packed != e.size { return .Bad_Data }
+
+	name_buffer: [1024]u8
+	for at := 0; at < name_n; {
+		n := min(len(name_buffer), name_n - at)
+		if !read_at_into(f, name_at + i64(at), name_buffer[:n]) || string(name_buffer[:n]) != raw[at:at + n] { return .Bad_Data }
+		at += n
+	}
+	if e.flags & 8 == 0 {
+		if _fn_u32le(local[:], 14) != e.crc32 { return .Bad_Data }
+		packed, unpacked := i64(_fn_u32le(local[:], 18)), i64(_fn_u32le(local[:], 22))
+		if packed == 0xFFFFFFFF || unpacked == 0xFFFFFFFF {
+			extra := (memory.make_slice(u8, extra_n, context.allocator) or_else nil)
+			defer memory.free(extra, context.allocator)
+			if len(extra) != extra_n || !read_at_into(f, extra_at, extra) ||
+				!zip64_values(extra, &unpacked, &packed) { return .Bad_Data }
+		}
+		if packed != e.packed || unpacked != e.size { return .Bad_Data }
+	}
+	if !e.dir { return .None }
+	if e.size != 0 || e.crc32 != 0 { return .Bad_Data }
+	out, err := zip_read_data(f, start, e, context.allocator)
+	memory.free(out, context.allocator)
+	return err
 }
 
 @(private = "file")
@@ -314,23 +464,48 @@ zip_read :: proc(idx: ^Index, e: Entry, allocator: Allocator = context.allocator
 	if e.flags & 1 != 0 { return nil, .Unsupported }   // (encrypted)
 	f := os.open(idx.path) or { return nil, .Unreadable }
 	defer os.close(f)
-	local := read_at(f, e.offset, 30)
-	if local == nil || _fn_u32le(local, 0) != LOCAL_SIG { return nil, .Bad_Data }
-	start := e.offset + 30 + i64(_fn_u16le(local, 26)) + i64(_fn_u16le(local, 28))
+	size, serr := os.file_size(f)
+	if serr != .None { return nil, .Unreadable }
+	local: [30]u8
+	if e.offset < 0 || e.offset > size - len(local) || !read_at_into(f, e.offset, local[:]) ||
+		_fn_u32le(local[:], 0) != LOCAL_SIG { return nil, .Bad_Data }
 	if e.packed > 1 << 31 || e.size > 1 << 31 { return nil, .Too_Large }
-	packed := read_at(f, start, int(e.packed))
-	if packed == nil { return nil, .Bad_Data }
+	start := e.offset + len(local)
+	extra := i64(_fn_u16le(local[:], 26)) + i64(_fn_u16le(local[:], 28))
+	if extra > size - start || e.packed > size - start - extra { return nil, .Bad_Data }
+	return zip_read_data(f, start + extra, e, allocator)
+}
+
+@(private = "file")
+zip_read_data :: proc(f: os.File, start: i64, e: Entry, allocator: Allocator) -> (data: []u8, err: Error) {
+	if e.flags & 1 != 0 { return nil, .Unsupported }
+	if e.packed > 1 << 31 || e.size > 1 << 31 { return nil, .Too_Large }
+	if e.packed < 0 || e.size < 0 { return nil, .Bad_Data }
+	out: []u8
 	switch e.method {
 	case 0:
-		out := (memory.make_slice(u8, len(packed), allocator) or_else nil)
-		copy(out, packed)
-		return out, .None
+		if e.packed != e.size { return nil, .Bad_Data }
+		out = (memory.make_slice(u8, int(e.size), allocator) or_else nil)
+		if i64(len(out)) != e.size || !read_at_into(f, start, out) {
+			memory.free(out, allocator)
+			return nil, .Bad_Data
+		}
 	case 8:
-		out, ferr := flate.inflate(.Raw, packed, limit = int(max(e.size, 1)), allocator = allocator)
-		if ferr != .None { memory.free(out, allocator); return nil, .Bad_Data }
-		return out, .None
+		if e.packed == 0 { return nil, .Bad_Data }
+		packed := (memory.make_slice(u8, int(e.packed), context.allocator) or_else nil)
+		defer memory.free(packed, context.allocator)
+		if i64(len(packed)) != e.packed || !read_at_into(f, start, packed) { return nil, .Bad_Data }
+		ferr: flate.Error
+		out, ferr = flate.inflate(.Raw, packed, limit = int(max(e.size, 1)), allocator = allocator)
+		if ferr != .None { return nil, .Bad_Data }
+	case:
+		return nil, .Unsupported
 	}
-	return nil, .Unsupported
+	if i64(len(out)) != e.size || hash.crc32(out) != e.crc32 {
+		memory.free(out, allocator)
+		return nil, .Bad_Data
+	}
+	return out, .None
 }
 
 ////////////////////////////////
