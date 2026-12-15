@@ -20,6 +20,9 @@ Three calls place the tooltip inside the window.
 
 ## Decisions
 
+- **Text tooltips set their own padding.** Use half an em at each side and a fifth of an em above and below the
+  line block, inside the frame. The anchor's style can set zero padding for an icon; it must not set the tooltip's
+  padding. Apply this to `tooltip_text` only. A custom tooltip controls its own layout.
 - **Cover is measured on the anchor, then on what the program names, in its order.** The toolkit does not know what
   else matters around `at`; a program that knows says it in `avoid`: lists of rectangles, the first list worth more
   than all the others. A curve is given as points (rectangles of no size), a title as its rectangle. A graph's link
