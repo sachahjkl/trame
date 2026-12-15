@@ -3,8 +3,11 @@
 A toast has two targets. The corner button dismisses it without running the action.
 The rest of the toast keeps its original click behavior.
 
-The two targets share the toast's position and fade. The button occupies a reserved left gutter so it cannot cover the title or the wrapped message.
-When the area is narrow, the side margin and decorations shrink to keep the button inside the toast and leave room for text.
+The two targets share the toast's position and fade. The top-right button has an inset and no visible face at rest.
+The toast keeps its original width and the original left offsets of the icon and text.
+The title and message stop before the button's reserved space on the right.
+The side margin shrinks only if the original margin would put the toast outside the area.
+When the area is too narrow for the original content offsets, the controls shrink so the button stays inside the toast.
 The button's key is `###toast_close` directly under the toast's serial key.
 The toast uses its current text layout for its height before the stack places it.
 If the text needs more room than the minimum height, the corner still has its final position on the first frame.

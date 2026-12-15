@@ -152,7 +152,7 @@ back here. Click the toast body to run `action(user)` and dismiss the toast.
 
 The toast fits its wrapped message on the first frame.
 
-Use the **Dismiss** button in the top-left corner to close a toast without running its action. Press Tab to reach
+Use the **Dismiss** button in the top-right corner to close a toast without running its action. Press Tab to reach
 the button. Press Enter or Space to activate it. A temporary toast lasts about 3.8 seconds. With `stays = true`,
 the toast has no automatic fade.
 
