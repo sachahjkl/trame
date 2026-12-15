@@ -39,7 +39,8 @@ Free the index with `ui.vlist_destroy`.
 
 `Doc` keeps the blocks of the text it was given with where that text lies and how long it is. `view` (or `read`)
 reads nothing when it is the same text; when it grew in its place (an answer that streams into its buffer) only its
-last block is read again, from where it starts; any other text is read whole. Each block's joined text, its inline
+last block is read again, from where it starts. With a matcher, an append resumes at the last open standard Markdown block.
+Any replacement source or matcher reads the whole text again. Each block's joined text, its inline
 runs, a code block's highlighted runs, a table's cells and its columns' widths are made once, and again only when what
 they are made with changes (the colours, the faces, the sizes). So a long document costs nothing at each frame but its
 boxes: no parse, no highlight, no measure.
@@ -76,6 +77,7 @@ Every field may stay zero.
 | `link(user, url)` | a link clicked or chosen with Enter (nil: links open nothing). The target is as written: a program checks it before it hands it to the system |
 | `link_context(user, url)` | a right press on a link, including any visible line of a wrapped link. The callback receives the target as written |
 | `image(user, id, image: Image)` | builds the visual for an inline image, before its clickable caption (nil: the caption alone) |
+| `custom_block(user, id, block: Custom_Block)` | replaces the display of a matched line (nil: its literal text and optional link) |
 | `code(user, id, c: Code)` | a fenced block, built in its place: its language, text, highlighted runs, whether its fence closed, a version for `rich_paragraph`, its number among the fenced blocks (`fence`: a diagram laid out ahead is found by it) (a diagram, a header with a copy button). nil: `code_block` |
 | `diagrams` | `^Diagrams`: a closed ```` ```mermaid ```` block shows its diagram (below). nil: its text |
 | `frame(user, box, kind)` | paints the box a table or a code block sits in (nil: its colour, rounded) |
@@ -87,6 +89,38 @@ Build the menu after the Markdown view. Copy the target if the menu needs it aft
 The right press uses `ui.context_take` and does not activate the link.
 If the pointer is outside a link or the callback is nil, the parent can take the press.
 This applies to both `view` and `viewport`, including links in table cells.
+
+## Custom blocks
+
+Set `Doc.match_block` before calling `read`, `view` or `viewport_prepare`. A nil matcher leaves Markdown unchanged.
+After a matcher change, prepare a viewport again, even if its source is unchanged.
+
+```formula
+doc.match_block = proc(line: string, allocator: Allocator) -> (markdown.Custom_Block, bool) {
+    if !strings.has_prefix(line, "@note ") { return {}, false }
+    text := strings.clone(line[6:], allocator) or { return {}, false }
+    return {text = text}, true
+}
+```
+
+The matcher receives a complete source line with its indentation and without CR or LF.
+A line at the end of the source is eligible without LF. Trame can match it again as it grows.
+Fenced code and lines inside a Markdown span that starts on an earlier line are not candidates.
+The matcher decides what its syntax accepts, including indentation and escaped forms.
+An accepted line stands alone and cannot open a Markdown span.
+
+Allocate output strings with the supplied allocator. Trame copies the result into document storage and releases the work memory.
+The same document lifetime rules apply to custom blocks, including documents in an arena.
+Do not keep borrowed result strings across a change to the source or matcher.
+
+A match is a `.Para` block with `custom = true`. `block_lines(doc, n)[0]` gives the original line.
+`block_text` and `block_runs` use `custom_block.text` once and do not interpret it as Markdown.
+A nonempty `custom_block.target` makes the text a link.
+
+Set `View_Options.custom_block` to replace the default paragraph. The renderer borrows the ID and the strings for the call.
+The ID uses the document ID and the source line's byte offset. It stays the same as the viewport scrolls.
+The default paragraph supports selection, find and link actions.
+A replacement renderer controls its visible selectable text. Viewport copies across unbuilt blocks use the literal text.
 
 ## Images
 

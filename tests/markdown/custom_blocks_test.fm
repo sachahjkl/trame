@@ -1,0 +1,304 @@
+#module markdown_test
+
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+#import "trame:markdown"
+#import "trame:testkit/session"
+#import "trame:ui"
+
+@(private = "file")
+match_fixture :: proc(line: string, allocator: Allocator) -> (markdown.Custom_Block, bool) {
+	if !strings.has_prefix(strings.trim_space(line), "@box ") { return {}, false }
+	text   := strings.clone(strings.trim_space(line)[5:], allocator) or_else ""
+	target := strings.clone("destination", allocator) or_else ""
+	return {text = text, target = target}, true
+}
+
+@(test)
+custom_blocks_keep_source_and_literal_text :: proc(t: ^testing.T) {
+	source :: "before\r\n  @box **verbatim** \r\nafter\n@box https://example.com"
+	d := markdown.Doc { match_block = proc(line: string, allocator: Allocator) -> (markdown.Custom_Block, bool) {
+			if strings.contains(line, "verbatim") && line != "  @box **verbatim** " { return {}, false }
+			if line == "@box https://example.com" { return { text = strings.clone(line[5:], allocator) or_else "" }, true }
+			return match_fixture(line, allocator)
+		}}
+	defer markdown.doc_destroy(&d)
+	markdown.read(&d, source)
+	if !testing.expect_value(t, d.blocks.count, 4) { return }
+
+	for n in ([2]int { 1, 3 }) {
+		bl := d.blocks.data[n]
+		testing.expect_value(t, bl.kind, markdown.Block_Kind.Para)
+		testing.expect_value(t, bl.custom, true)
+		text := n == 1 ?"**verbatim**": "https://example.com"
+		testing.expect_value(t, bl.custom_block.text, text)
+		testing.expect_value(t, markdown.block_text(&d, n), text)
+		runs := markdown.block_runs(&d, n, {}, {math = true})
+		if testing.expect_value(t, len(runs), 1) {
+			testing.expect_value(t, runs[0].text, text)
+			testing.expect_value(t, runs[0].link, n == 1 ?"destination": "")
+			testing.expect(t, !runs[0].style.bold, "keep custom text literal")
+		}
+	}
+
+	testing.expect_value(t, markdown.block_lines(&d, 1)[0], "  @box **verbatim** ")
+	testing.expect_value(t, markdown.block_lines(&d, 3)[0], "@box https://example.com")
+	d.match_block = nil
+	markdown.read(&d, source)
+	testing.expect_value(t, d.blocks.count, 1)
+	testing.expect_value(t, d.blocks.data[0].custom, false)
+}
+
+@(test)
+custom_blocks_respect_literal_spans_in_whole_and_incremental_reads :: proc(t: ^testing.T) {
+	source :: "~~~txt\r\n@box fenced\r\n~~~\n\nwords ``open\n@box code\nclose`` end\n\n$$\n@box math\n$$\n\n\\[\n@box more math\n\\]\n\n[label\n@box link\n](target)\n\n@box final"
+	whole  := markdown.Doc {match_block = match_fixture}
+	stream := markdown.Doc {match_block = match_fixture}
+	defer markdown.doc_destroy(&whole)
+	defer markdown.doc_destroy(&stream)
+	markdown.read(&whole, source)
+
+	for size in 0..=len(source) { markdown.read(&stream, source[:size]) }
+
+	if !testing.expect_value(t, whole.blocks.count, 6) { return }
+	if !testing.expect_value(t, stream.blocks.count, whole.blocks.count) { return }
+
+	for n in 0..<whole.blocks.count {
+		a, b := whole.blocks.data[n], stream.blocks.data[n]
+		testing.expect_value(t, a.custom, n == 5)
+		testing.expect_value(t, a.custom, b.custom)
+		testing.expect_value(t, a.kind, b.kind)
+		testing.expect_value(t, ui.rich_text(markdown.block_runs(&whole, n, {}, {math = true})),
+			ui.rich_text(markdown.block_runs(&stream, n, {}, {math = true})))
+	}
+}
+
+@(test)
+custom_line_syntax_does_not_open_a_literal_span :: proc(t: ^testing.T) {
+	sources := []string {
+		"**Before**\n@box path=a title=\"A [title] · test\"\n@box path=b title=\"`paired` and $price\"\n[After](https://example.com)",
+		"@box title=\"An unmatched ` tick\"\n`\n@box protected\n`\n@box after",
+	}
+
+	for source, example in sources {
+		d := markdown.Doc {match_block = match_fixture}
+		defer markdown.doc_destroy(&d)
+
+		for size in 0..=len(source) { markdown.read(&d, source[:size]) }
+
+		count := 0
+
+		for n in 0..<d.blocks.count {
+			bl := d.blocks.data[n]
+			if !bl.custom { continue }
+			count += 1
+			testing.expect(t, bl.custom_block.text != "protected", "an external code span protects its interior")
+		}
+
+		testing.expect_value(t, count, 2)
+		if example == 0 && testing.expect_value(t, d.blocks.count, 4) {
+			testing.expect_value(t, ui.rich_text(markdown.block_runs(&d, 3, {})), "After")
+		}
+	}
+}
+
+@(test)
+custom_matcher_only_revisits_the_suffix :: proc(t: ^testing.T) {
+	Counts :: struct { stable, tail: int }
+	counts: Counts
+	ctx         := context
+	ctx.user_ptr = &counts
+	context      = ctx
+	d := markdown.Doc { match_block = proc(line: string, allocator: Allocator) -> (markdown.Custom_Block, bool) {
+			c := (^Counts)(context.user_ptr)
+			if strings.contains(line, "stable") { c.stable += 1 } else { c.tail += 1 }
+			return match_fixture(line, allocator)
+		}}
+	defer markdown.doc_destroy(&d)
+	source :: "@box stable\r\ncontinuation stable\n@box tail\r\n@box next"
+	prefix := len("@box stable\r\ncontinuation stable\n@box tail")
+	markdown.read(&d, source[:prefix])
+	markdown.read(&d, source[:prefix])
+	markdown.read(&d, source[:prefix + 1])
+	markdown.read(&d, source[:prefix + 2])
+	markdown.read(&d, source)
+	testing.expect_value(t, counts.stable, 2)
+	testing.expect_value(t, counts.tail, 2)
+	testing.expect_value(t, d.parses, 4)
+	if testing.expect_value(t, d.blocks.count, 4) {
+		testing.expect_value(t, markdown.block_text(&d, 0), "stable")
+		testing.expect_value(t, markdown.block_text(&d, 2), "tail")
+		testing.expect_value(t, markdown.block_text(&d, 3), "next")
+	}
+}
+
+@(test)
+custom_matcher_keeps_a_result_when_a_partial_span_hides_it :: proc(t: ^testing.T) {
+	attempts    := 0
+	ctx         := context
+	ctx.user_ptr = &attempts
+	context      = ctx
+	d := markdown.Doc { match_block = proc(line: string, allocator: Allocator) -> (markdown.Custom_Block, bool) {
+			if strings.has_prefix(line, "@box ") { (^int)(context.user_ptr)^ += 1 }
+			return match_fixture(line, allocator)
+		}}
+	defer markdown.doc_destroy(&d)
+	body :: "An opening ` code span\n@box stable\nthen "
+	source :: body + "`` more `` more `"
+	markdown.read(&d, source[:len(body)])
+
+	for size in len(body) + 1..=len(source) { markdown.read(&d, source[:size]) }
+
+	testing.expect_value(t, attempts, 1)
+	if testing.expect_value(t, d.blocks.count, 1) {
+		testing.expect(t, !d.blocks.data[0].custom, "the final closing delimiter protects the stable line")
+	}
+}
+
+@(test)
+custom_matcher_bounds_arena_memory_for_revision :: proc(t: ^testing.T) {
+	Attempts :: struct { accepted, refused: int }
+	attempts: Attempts
+	ctx         := context
+	ctx.user_ptr = &attempts
+	context      = ctx
+
+	heap    := os.heap_allocator()
+	backing := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&backing)
+	arena := memory.growing_arena_make(memory.tracking_allocator(&backing))
+	d := markdown.Doc { alloc = memory.growing_arena_allocator(&arena), match_block = proc(line: string, allocator: Allocator) -> (markdown.Custom_Block, bool) {
+			attempts := (^Attempts)(context.user_ptr)
+			// The callback also allocates when rejecting input or giving up before it produces a result.
+			scratch := memory.make_slice(u8, 24 * 1024, allocator) or_else nil
+			if len(scratch) == 0 { return {}, false }
+			scratch[0] = 'x'
+			if !strings.has_prefix(line, "@box ") || len(line) % 2 == 0 {
+				attempts.refused += 1
+				return {}, false
+			}
+			attempts.accepted += 1
+			return match_fixture(line, allocator)
+		}}
+	payload := strings.repeat("x", 512, context.temp_allocator) or_else ""
+	first :: "@box ready!\r\n"
+	source := strings.concatenate({first, "@box ", payload, "\r\n@box final!"}, context.temp_allocator) or_else ""
+
+	for n in len(first)..=len(source) {
+		markdown.read(&d, source[:n])
+
+		for i in 0..<d.blocks.count {
+			_ = markdown.block_text(&d, i)
+			_ = markdown.block_runs(&d, i, {})
+		}
+	}
+
+	testing.expectf(t, attempts.accepted > 250 && attempts.refused > 250,
+		"matcher allocated and accepted {} times and refused {} times", attempts.accepted, attempts.refused)
+	testing.expectf(t, backing.peak_bytes <= 16 * 1024, "document arena peak: {} bytes", backing.peak_bytes)
+	fmt.println(fmt.temp("Custom Markdown arena peak after {} appends: {} bytes ({} matches, {} rejections)",
+			len(source) - len(first), backing.peak_bytes, attempts.accepted, attempts.refused))
+	testing.expect_value(t, markdown.block_text(&d, 0), "ready!")
+	testing.expect_value(t, markdown.block_text(&d, 1), payload)
+	testing.expect_value(t, markdown.block_text(&d, 2), "final!")
+	testing.expect_value(t, d.blocks.data[1].custom_block.target, "destination")
+
+	replacement := strings.clone("@box replacement!", context.temp_allocator) or_else ""
+	markdown.read(&d, replacement)
+	testing.expect_value(t, markdown.block_text(&d, 0), "replacement!")
+	memory.growing_arena_destroy(&arena)
+	testing.expect_value(t, backing.live_bytes, 0)
+	testing.expect_value(t, backing.bad_free_count, 0)
+}
+
+@(test)
+custom_blocks_release_heap_results_and_caches :: proc(t: ^testing.T) {
+	heap     := os.heap_allocator()
+	tracking := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracking)
+	d := markdown.Doc {alloc = memory.tracking_allocator(&tracking), match_block = match_fixture}
+	source :: "@box stable\n@box tail\r\nordinary"
+
+	for n in 0..=len(source) {
+		markdown.viewport_prepare(&d, source[:n])
+
+		for i in 0..<d.blocks.count {
+			_ = markdown.block_text(&d, i)
+			_ = markdown.block_runs(&d, i, {})
+		}
+	}
+
+	d.match_block = proc(line: string, allocator: Allocator) -> (markdown.Custom_Block, bool) {
+		text := strings.clone("partial result on failure", allocator) or_else ""
+		return {text = text}, false
+	}
+	markdown.viewport_prepare(&d, source)
+	testing.expect_value(t, d.blocks.count, 1)
+	markdown.doc_destroy(&d)
+	testing.expect_value(t, tracking.live_count, 0)
+	testing.expect_value(t, tracking.bad_free_count, 0)
+}
+
+@(test)
+custom_view_and_viewport_use_stable_ids_and_literal_selection :: proc(t: ^testing.T) {
+	Run :: struct {
+		doc:    markdown.Doc,
+		source: string,
+		page:   ^ui.Box,
+		virtual, dedicated: bool,
+		built, matches:     int,
+	}
+	prefix := strings.repeat("paragraph\n\n", 80, context.temp_allocator) or_else ""
+	source := strings.concatenate({prefix, "@box **unique**"}, context.temp_allocator) or_else ""
+	r      := Run {doc = {match_block = match_fixture}, source = source, dedicated = true}
+	defer markdown.doc_destroy(&r.doc)
+	id := fmt.temp("preview_custom_{}", len(prefix))
+	markdown.viewport_prepare(&r.doc, source)
+	s := session.start(t, { size = { 580, 400 }, no_renderer = true, user = &r, build = proc(s: ^session.Session) {
+				r := (^Run)(s.user)
+				ui.next({width = ui.px(500), height = ui.px(360), axis = .Y})
+				r.page  = ui.build_box({.Clip, .View_Scroll_Y, .Allow_Overflow_Y}, "###page")
+				r.built = 0
+				if ui.parent(r.page) {
+					o := markdown.View_Options {user = r}
+					if r.dedicated {
+						o.custom_block = proc(user: rawptr, id: string, block: markdown.Custom_Block) {
+							r := (^Run)(user)
+							if block.text == "**unique**" && block.target == "destination" { r.built += 1 }
+							ui.next({width = ui.px(24), height = ui.px(30)})
+							ui.build_box({}, id)
+						}
+					}
+					if r.virtual { _, _ = markdown.viewport(&r.doc, "preview", r.page, o) }
+					else { markdown.view(&r.doc, "preview", r.source, o) }
+				}
+				ui.find_bar(r.page)
+				r.matches = ui.find_count()
+			}})
+	if session.wait_box(s, id) == nil { return }
+	testing.expect_value(t, r.built, 1)
+	r.virtual = true
+	session.frame(s)
+	testing.expect_value(t, r.built, 0)
+	ui.view_jump(r.page, ui.view_limit(r.page, .Y))
+	visual := session.wait_box(s, id)
+	if visual == nil { return }
+	key := visual.key
+	testing.expect_value(t, r.built, 1)
+	ui.view_jump(r.page, 0)
+	session.wait_gone(s, id)
+	ui.view_jump(r.page, ui.view_limit(r.page, .Y))
+	if visual = session.wait_box(s, id); visual != nil { testing.expect_value(t, visual.key, key) }
+	r.dedicated = false
+	session.frame(s)
+	p := session.wait_box(s, id)
+	if p == nil { return }
+	ui.select_box(s.state, p.key)
+	testing.expect_value(t, ui.selected_text(s.state, context.temp_allocator), "**unique**")
+	ui.find_open(s.state, r.page.key, "**unique**")
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return (^Run)(s.user).matches == 1 }, "one literal match")
+	testing.expect_value(t, r.doc.parses, 1)
+}

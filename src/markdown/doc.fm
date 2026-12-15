@@ -6,8 +6,7 @@
 //   doc: Doc                                        // the program keeps it, one per text shown
 //   markdown.view(&doc, "answer", text, cfg)        // at each build; the text is read again only when it changes
 //
-// Doc is the cache: the blocks of a text, read when the text changes (its place or its length), never at each frame. A text
-// that grows in its buffer (an answer that streams) has only its last block read again.
+// Doc caches the blocks until the source or its matcher changes. When the source grows in place, read only its suffix.
 #module markdown
 
 #import "std:math"
@@ -17,7 +16,6 @@ mem :: #import "std:memory"
 syntax :: #import "../syntax"
 #import "../ui"
 #import "std:collections"
-#import "std:os"
 
 // Odd 64-bit constants that spread the bits of what they multiply.
 @(private) HASH_MIX_A :: 0x9e3779b97f4a7c15
@@ -27,8 +25,16 @@ HEADING_LEVEL_MAX :: 6
 
 Block_Kind :: enum u8 { Para, Heading, Bullet, Number, Quote, Rule, Code, Table }
 
+// Literal text and optional link of a line accepted by Doc.match_block.
+Custom_Block :: struct {
+	text, target: string,
+}
+
 Block :: struct {
-	kind:   Block_Kind,
+	kind:         Block_Kind,
+	custom:       bool,
+	custom_block: Custom_Block,
+	custom_version: u64,
 	level:  int, // heading level, list indent
 	marker: string, // "3." of a numbered item, "•" of a bullet
 	lang:   string, // a code block's language, as written after its fence
@@ -46,17 +52,20 @@ Block :: struct {
 	table:    ^Table,
 }
 
-// The blocks of a Markdown text, kept with the text they were read from (its place, its length): a build reads none of it
-// again. The text grows (an answer streams): only its last block is read again, from where it starts. Every block before
-// it is final: a line only ever goes to the last block, and a block that starts reads the same with or without what came
-// before it.
+// The blocks of a Markdown text, kept with the source and matcher used to read them.
+// With a matcher, an append resumes at the last open Markdown block before custom lines split it.
 // Memory: `alloc` (zero: context.allocator at the first read). What is read again is cleared and filled again, it does not
 // grow past the text; a final block's text, runs and table are made in `alloc`, once each. The text itself is the
 // program's: it must live (and stay where it is) as long as the doc shows it. A doc read once does not move (its last
 // block's table is in it).
 Doc :: struct {
-	alloc:     Allocator,
-	parses:    int, // how many times a text was read into it, whole or from its last block (statistics, tests)
+	alloc:        Allocator,
+	match_block:  proc(line: string, allocator: Allocator) -> (Custom_Block, bool), // Set before reading. The allocator is temporary.
+	matcher_read: proc(line: string, allocator: Allocator) -> (Custom_Block, bool),
+	matches:      collections.Array(Custom_Match),
+	match_text, match_target: collections.Array(u8),
+	resume_at, resume_block:  int,
+	parses:    int, // document revision (statistics, tests)
 	read:      bool, // a text was read into it
 	src:       rawptr, // the text read: where it lies, how long it was
 	n:         int,
@@ -81,6 +90,10 @@ doc_destroy :: proc(d: ^Doc) {
 		mem.free(d.viewport, d.alloc)
 	}
 	drop_owned(d)
+	drop_matches(d, 0)
+	collections.destroy(&d.matches)
+	collections.destroy(&d.match_text)
+	collections.destroy(&d.match_target)
 	collections.destroy(&d.blocks)
 	collections.destroy(&d.lines)
 	collections.destroy(&d.tail_text)
@@ -88,7 +101,7 @@ doc_destroy :: proc(d: ^Doc) {
 	collections.destroy(&d.tail_images)
 	table_bufs_destroy(&d.tail_table_bufs)
 	collections.destroy(&d.markers)
-	d^ = {alloc = d.alloc}
+	d^ = {alloc = d.alloc, match_block = d.match_block}
 }
 
 // The lines of block `n` (a heading: its text; a table: its rows as written; code: its lines without the fences).
@@ -97,18 +110,26 @@ block_lines :: proc(d: ^Doc, n: int) -> []string {
 	return collections.to_slice(&d.lines)[bl.first:][:bl.count]
 }
 
-// Reads `src` into `d`: nothing when it is the text read last, its last block and what follows when it grew in its place,
-// else all of it.
+// Reads `src` into `d`. An unchanged source and matcher reuse the document. An append reads only the affected suffix.
 read :: proc(d: ^Doc, src: string) {
-	if d.read && d.src == raw_data(src) && d.n == len(src) { return }
+	same := d.read && d.src == raw_data(src) && d.matcher_read == d.match_block
+	if same && d.n == len(src) { return }
 	if !d.read {
 		if d.alloc.procedure == nil { d.alloc = context.allocator }
 		d.blocks.allocator, d.lines.allocator, d.tail_text.allocator, d.tail_runs.allocator, d.markers.allocator = d.alloc, d.alloc, d.alloc, d.alloc, d.alloc
 		d.tail_images.allocator = d.alloc
+		d.matches.allocator     = d.alloc
+		d.match_text.allocator, d.match_target.allocator = d.alloc, d.alloc
 		table_bufs_init(&d.tail_table_bufs, d.alloc)
 	}
+	growing := same && d.n < len(src)
+	if d.match_block != nil {
+		read_custom(d, src, growing)
+		return
+	}
+	drop_matches(d, 0)
 	from := 0
-	if d.read && d.src == raw_data(src) && d.n < len(src) && d.blocks.count > 0 {
+	if growing && d.blocks.count > 0 {
 		// (the last block's text, runs and table are in the tail buffers: nothing of it to free)
 		last := d.blocks.data[d.blocks.count - 1]
 		from  = last.at
@@ -119,27 +140,35 @@ read :: proc(d: ^Doc, src: string) {
 		collections.clear(&d.blocks)
 		collections.clear(&d.lines)
 	}
-	d.src, d.n, d.read = raw_data(src), len(src), true
+	finish_read(d, src)
+	parse_blocks(d, src, from)
+}
+
+@(private)
+finish_read :: proc(d: ^Doc, src: string) {
+	d.src, d.n, d.read, d.matcher_read = raw_data(src), len(src), true, d.match_block
 	d.parses     += 1
 	d.markers_key = {}
-	parse_blocks(d, src, from)
 }
 
 // Frees what the final blocks made in the doc's memory (the last block's is in the tail buffers).
 @(private)
 drop_owned :: proc(d: ^Doc) {
-	for &bl, i in collections.to_slice(&d.blocks) {
-		if i == d.blocks.count - 1 { break }
-		if bl.has_text && bl.kind != .Heading { mem.free(bl.text, d.alloc) }
-		if bl.runs_key != 0 { mem.free(bl.runs, d.alloc) }
-		mem.free(bl.images, d.alloc)
-		if bl.table != nil { table_cache_free(bl.table, d.alloc) }
-	}
+	for i in 0..<max(0, d.blocks.count - 1) { drop_block_cache(d.blocks.data[i], d.alloc) }
 }
 
 @(private)
-parse_blocks :: proc(d: ^Doc, src: string, from: int) {
-	cur := -1 // the block lines go to (always the last one: a line only ever goes there)
+drop_block_cache :: proc(bl: Block, allocator: Allocator) {
+	if bl.has_text && bl.kind != .Heading { mem.free(bl.text, allocator) }
+	if bl.runs_key != 0 { mem.free(bl.runs, allocator) }
+	mem.free(bl.images, allocator)
+	if bl.table != nil { table_cache_free(bl.table, allocator) }
+}
+
+@(private)
+parse_blocks :: proc(d: ^Doc, src: string, from: int, matches: []Custom_Match = nil, resume: ^int = nil) {
+	resume := resume
+	cur    := -1 // the block lines go to (always the last one: a line only ever goes there)
 	add :: proc(d: ^Doc, b: Block) -> int {
 		b      := b
 		b.first = d.lines.count
@@ -151,15 +180,21 @@ parse_blocks :: proc(d: ^Doc, src: string, from: int) {
 		collections.append(&d.lines, l)
 		d.blocks.data[cur].count += 1
 	}
-	text    := src[from:]
-	in_code := false
-	fence   := ""
+	text        := src[from:]
+	in_code     := false
+	fence       := ""
+	match_index := 0
 
 	for len(text) > 0 {
 		at     := len(src) - len(text)
 		raw, _ := strings.lines_iterator(&text)
 		line   := strings.trim_right(raw, "\r")
 		t      := strings.trim_space(line)
+		if resume != nil && len(text) == 0 && src[len(src) - 1] != '\n' {
+			// A partial line can still change its block kind or absorb a preceding paragraph.
+			resume^ = cur < 0 ?at: d.blocks.data[cur].at
+			resume  = nil
+		}
 		if in_code {
 			if strings.has_prefix(t, fence) && strings.trim_left(t, "`~") == "" { d.blocks.data[cur].closed = true; in_code = false; cur = -1; continue }
 			line_to(d, cur, line)
@@ -176,6 +211,16 @@ parse_blocks :: proc(d: ^Doc, src: string, from: int) {
 			continue
 		}
 		if t == "" { cur = -1; continue }
+		if match_index < len(matches) && matches[match_index].at == at {
+			match       := matches[match_index]
+			match_index += 1
+			if match.ok {
+				n := add(d, {kind = .Para, at = at, custom = true, custom_block = match.block, custom_version = match.version})
+				line_to(d, n, line)
+				cur = -1
+				continue
+			}
+		}
 		if t == "---" || t == "***" || t == "___" {
 			add(d, {kind = .Rule, at = at})
 			cur = -1
@@ -217,12 +262,15 @@ parse_blocks :: proc(d: ^Doc, src: string, from: int) {
 		cur = add(d, {kind = .Para, at = at})
 		line_to(d, cur, t)
 	}
+
+	if resume != nil { resume^ = cur < 0 ?len(src): d.blocks.data[cur].at }
 }
 
 // What block `n` shows as one text: its lines joined (code: as lines; a heading: its line). Made once for a final block,
 // in the doc's memory; the last one's in the tail buffer, made again when the text grew.
 block_text :: proc(d: ^Doc, n: int) -> string {
 	bl := &d.blocks.data[n]
+	if bl.custom { return bl.custom_block.text }
 	if bl.has_text { return bl.text }
 	lines := block_lines(d, n)
 	s: string
@@ -299,6 +347,14 @@ block_runs :: proc(d: ^Doc, n: int, base: ui.Rich_Style, o: Inline = {}) -> []ui
 	if kind == .Code { o.math = false }
 	key := runs_key(base, o)
 	if d.blocks.data[n].runs_key == key { return d.blocks.data[n].runs }
+	if bl := &d.blocks.data[n]; bl.custom {
+		run     := ui.Rich_Run {text = bl.custom_block.text, style = base}
+		run.link = bl.custom_block.target
+		if bl.custom_block.target != "" {
+			run.underline, run.color = true, {}
+		}
+		return keep_runs(d, n, []ui.Rich_Run {run}, key)
+	}
 	list := collections.array_make(ui.Rich_Run, 0, context.temp_allocator)
 	lines: []string
 	if o.math && (kind == .Para || kind == .Quote || kind == .Bullet || kind == .Number) { lines = block_lines(d, n) }
@@ -387,7 +443,7 @@ list_item :: proc(l: string) -> (indent: int, marker: string, rest: string, ok: 
 }
 
 // The lines of a block joined as one paragraph (a line break where the source ends a line with two spaces or "\").
-@(private = "file")
+@(private)
 joined :: proc(lines: []string) -> string {
 	b := strings.builder_make(0, context.temp_allocator)
 
