@@ -70,6 +70,7 @@ and its memory, the views, the texts in the user's language.
 - [features/layout-inspector.md](features/layout-inspector.md): the measured and final sizes of a widget and the parents that constrain it
 
 - [features/widget-keys.md](features/widget-keys.md): how path segments keep widget state separate when a list changes order
+- [features/views.md](features/views.md): view presentations, dock placement and external window gestures.
 
 - [infrastructure/consolidation.md](infrastructure/consolidation.md): ownership, dependencies and acceptance cases for the toolkit, Formula and the applications
 - [infrastructure/starter.md](infrastructure/starter.md): atomic project creation and offline inputs

@@ -370,6 +370,12 @@ ui.views_set_windows(&app.views, session.view_windows(s))        // a test (docs
   `host.view_windows` supplies the renderer and redraws both windows during the drag.
   For a custom backend, set `View_Windows.renderer` and `drag_frame(user, state)`.
   Draw only the requested state in that callback. Call `views_windows_step` after each normal frame, including detached windows.
+- **`View_Options.external_grip(v, data, sig)`** replaces the native drag on the built-in grip.
+  The grip is clickable when a view with home `.Panel` is external and screen positions are unknown.
+  The callback receives the grip's `ui.Signal` on every build, including idle, press, motion and release.
+  It runs before the body, with the same view handle and data pointer as the body.
+  Use the view handle and `sig.box` only during the callback. Keep the data alive through the body build.
+  If the callback is `nil`, Trame handles the grip drag.
 - `View_Options.moved(data, win)`: called when the view is shown in another window of the system than before (a native
   child window follows it). The scroll and the focus of the named boxes follow it (`state_carry`); the program's data
   is the program's.

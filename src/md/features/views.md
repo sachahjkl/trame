@@ -4,6 +4,11 @@ An external window can use its header tools as a tab strip. Keep the system capt
 Use the same baseline as an attached strip. A dark dialog header separates a tab from its content.
 Only the visible title gives way. The window and its accessibility tree still identify the view.
 
+When screen positions are unknown, an external panel's dedicated grip normally starts Trame's native drag.
+A program with its own drag can take over this grip. Pass its signal on every build so the program can track
+the whole gesture, including release. Keep one view handle and one data pointer for the grip and body in that build.
+The header still owns the grip box, so the layout and hit target stay the same.
+
 ## Keep readable content beside panels
 
 Some programs need the content and the active panels at the same time. A rail alone hides a reading.
