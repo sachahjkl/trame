@@ -720,10 +720,13 @@ draws, except the header that a dialog always had. The rules:
    only additions are one small Detach icon and, on a resizable dialog, Maximise (section 2.9), next to the close
    cross, in the same weak colour. Dragging the header also detaches the dialog (it becomes Internal, section 2.6).
 
-The toolkit draws the header of a Dialog, of an Internal window and of an External window. The build procedure draws
-only the body. The header is built in two steps: its box is made before the body with empty slots, then the slots are
-filled after it. So `view_title` and `view_header_tools` in the body change this frame's header. The title is never
-cut (today's `dialog_header` rule).
+The toolkit draws the header of a Dialog, of an Internal window and of an External window.
+It starts the header before the body and adds the remaining buttons after the body.
+The body can add controls with `view_header_tools`. A call to `view_title` changes the title on the next build.
+
+A dialog title wraps by default. A viewer can set `View_Dialog_Options.single_line_title` at registration so a long
+file name does not increase the header height. The title gives way to the header controls and uses the standard
+text ellipsis. The accessible heading keeps the full title. Other presentations keep their own title layout.
 
 | Presentation | Where the header is | What it holds, in order |
 |---|---|---|

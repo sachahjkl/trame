@@ -167,7 +167,8 @@ ui.view_register(&app.views, "files", files_view, {
   Zero `fold_below_em` folds at the extent. To keep the zone open, use `fold = .Never` without a threshold or rail.
   This hides fold controls and overrides saved folds for the whole zone, even when another tab is active.
 - `View_Dialog_Options`: set `width_em`, `height_em` (zero fits the body), `min_width_em`, `min_height_em`,
-  `resizable`, `top`, `quick` and `no_header`. The dialog above stops at 20 em. Its grips never resize the rail.
+  `resizable`, `top`, `quick`, `no_header` and `single_line_title: bool`. The dialog above stops at 20 em.
+  Its grips never resize the rail.
 - `View_Floating_Options`: set `edge` for the first internal window without saved geometry (nil centres it).
   Use `square` for square corners and `dense` for a compact header.
 - For computed registrations, call `ui.view_options_valid(o)` before `view_register`. Invalid options fail an assertion
@@ -250,7 +251,7 @@ size asked. The toolkit's dialogs that a key summons are `quick`: the palette, t
 browser, the key recorder. A box wholly transparent (`transparency` 1) is not drawn: a dialog's unseen frames redraw nothing.
 
 - A dialog that is not resizable is as wide as what is in it asks (its title on one line, its row of buttons on one
-  line), `width_em` at least, `DIALOG_MAX_WIDTH_EM` (46) at most. Past that, its title and the words of a button wrap.
+  line), `width_em` at least, `DIALOG_MAX_WIDTH_EM` (46) at most. Past that, titles and button labels wrap by default.
   What is in it takes its width with `fill()`.
 - `view_size(v, width_em, height_em)` sizes this opening's dialog (an image viewer hugs its picture): it wins over the
   size the user gave the id's dialog, a resize of this opening wins over it and is remembered, and a width past
@@ -268,11 +269,14 @@ browser, the key recorder. A box wholly transparent (`transparency` 1) is not dr
 - Several dialogs can be open; the one opened last is on top. It has the keyboard: Tab goes round its own stops,
   Escape and Ctrl+W close it. A dialog that opens takes the focus, and gives it back when it closes, unless something
   else took it meanwhile.
-- The header: a strip a shade darker than the dialog (`DIALOG_HEADER_EM` tall), the icon in the accent, the title
-  (never cut: it wraps), the program's tools (a box made only when the body calls `view_header_tools`), the Detach icon
+- The header: a strip a shade darker than the dialog (`DIALOG_HEADER_EM` tall), the icon in the accent, the title,
+  the program's tools (a box made only when the body calls `view_header_tools`), the Detach icon
   (`lucide.PICTURE_IN_PICTURE_2`, in the weak colour, `VIEW_DETACH_EM`: it opens the view as an internal window where
   the dialog is), and the close cross (`DIALOG_CLOSE_EM`) at the same margin from the dialog's top and right edges, its
   corners concentric with the dialog's. The close cross is the last stop of Tab.
+- Set `dialog = {single_line_title = true}` at registration to keep the dialog title on one line.
+  If the title runs out of room, Trame draws an ellipsis. The accessible heading still has the full title.
+  With the default `false`, the title wraps. This option only affects the Dialog presentation.
 - A drag of the header past `DOCK_DRAG_EM` detaches the dialog: it is an internal window under the pointer at once,
   and the same press moves it. Escape during the drag puts it back as a dialog.
 - **Maximise.** A `resizable` dialog has a Maximise button (`lucide.MAXIMIZE_2`, `View_Labels.maximize`) just left of
