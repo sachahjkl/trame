@@ -39,6 +39,10 @@ and its memory, the views, the texts in the user's language.
   behaviour, find its siblings of the same concept and give it to them too, or write why not.
 - The corner of a window's resize grip stays square (0.213.0): a choice of look, not a defect. The patch that rounded it
   was refused.
+- The Unicode case check matches each exception by path and source tokens. Indentation and alignment can change without
+  invalidating an exception. A change to a token or a comment in the matched fragment still requires review.
+- The Lucide generator emits formatted Formula directly. CI compares its output to the checked-in source byte for byte,
+  so generation needs no second command and CI still detects edits to the generated file.
 
 ## File Index
 
