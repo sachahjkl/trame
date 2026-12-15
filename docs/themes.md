@@ -311,6 +311,10 @@ drawn; `edged()`: crisp):
 | `machined_pip(dc, c, d, color)` | a small hole with a dab of colour: what is over |
 | `relief_face(dc, r, color, radius)` | a face of colour lit along its top, shaded along its bottom (a tile, a part of a bar) |
 
+Use `machined_groove_edge(background)` when a surface has room for only one line.
+It returns the flat line or the groove's last line as an opaque colour over `background`.
+It uses the current state's theme and blend space. If the relief has no groove lines, the result has the background colour.
+
 What the machined finish draws reaches out of a box by up to `MACHINED_OVERFLOW_PX` logical pixels (a shadow, a halo,
 the lip of a well). A region redrawn on its own must hold that much around its boxes.
 

@@ -152,12 +152,16 @@ A relief is two parts.
 - **Rings**, per surface kind: `raised`, `pressed`, `sunken`, `groove`, `frame` (a panel), `bar` (a rimmed bar or key
   cap). A ring has its width (in pixels of `px1`), the tone of its top and left sides and of its bottom and right sides
   (a step of the face toward white, above 0, or black, below 0), and its blur. `relief_rings` draws them, outermost
-  first; `relief_round` draws a round shape's first ring as two discs a ring apart (straight rings cannot go round);
-  `relief_lines` draws a groove, each ring a line.
+  first; `relief_round` draws a round shape's first ring as two discs a ring apart (straight rings cannot go round).
+  A groove draws each ring as a line.
 
 `extra` names the code a preset draws by, beside or in place of rings. A relief of rings has none (`extra = .None`,
 `carved`): every primitive of `machined.fm` (`machined_bevel`, `machined_well`, `machined_groove`, the plate and its
 frame, `machined_box`'s rimmed bar) then draws its rings.
+
+Some surfaces have room for only one line, such as a window edge. Use the last line of the groove for that edge.
+Resolve the groove's lines once by the same rules for drawing and sampling. Compose the sampled line over the
+caller's background in the frame's blend space. The caller does not need to know how the relief supplies its tones.
 
 `Finish` stays: its values are the names of the presets `RELIEF_FLAT` (the zero value), `RELIEF_GRADIENT`,
 `RELIEF_MACHINED` and `RELIEF_EDGED`, so a program's setting still picks one. `RELIEF_BEVEL` is a preset
