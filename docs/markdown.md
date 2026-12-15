@@ -74,11 +74,18 @@ Every field may stay zero.
 | `colors` | `Colors`: text, headings, quotes, list markers, a quote's rail, inline code, code, a table's header, frame, stripes, rule and scroll bar; alpha 0 takes the theme's (`text`, `weak text`, `accent`, `code_bg`, `well`) |
 | `user` | what the procedures are given |
 | `link(user, url)` | a link clicked or chosen with Enter (nil: links open nothing). The target is as written: a program checks it before it hands it to the system |
+| `link_context(user, url)` | a right press on a link, including any visible line of a wrapped link. The callback receives the target as written |
 | `code(user, id, c: Code)` | a fenced block, built in its place: its language, text, highlighted runs, whether its fence closed, a version for `rich_paragraph`, its number among the fenced blocks (`fence`: a diagram laid out ahead is found by it) (a diagram, a header with a copy button). nil: `code_block` |
 | `diagrams` | `^Diagrams`: a closed ```` ```mermaid ```` block shows its diagram (below). nil: its text |
 | `frame(user, box, kind)` | paints the box a table or a code block sits in (nil: its colour, rounded) |
 | `rule(user, id)` | a rule (nil: `ui.hline`) |
 | `table_corner(user, table, source, size)` | built in a table's top right corner while the pointer is on it, over its rows: a copy button (`table_html`, `source` its lines) |
+
+Use `ui.menu_open(id, ui.mouse_pos())` in `link_context` to open a menu for the target.
+Build the menu after the Markdown view. Copy the target if the menu needs it after the document changes.
+The right press uses `ui.context_take` and does not activate the link.
+If the pointer is outside a link or the callback is nil, the parent can take the press.
+This applies to both `view` and `viewport`, including links in table cells.
 
 ## Tables
 
