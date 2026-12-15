@@ -148,7 +148,13 @@ ui.announce(&app.announcer, .Info, "Version 2 is ready", "Click to install it", 
 `announce` is the one call a program says something with: a toast of the window is always announce's.
 A toast with a `body` has its title in bold on its line and the body under it. A message with an `action` (an update to
 install, a report to open) is a toast of the window whatever the mode, since a notification of the system does not call
-back here: a click on it does `action(user)` and dismisses it.
+back here. Click the toast body to run `action(user)` and dismiss the toast.
+
+The toast fits its wrapped message on the first frame.
+
+Use the **Dismiss** button in the top-left corner to close a toast without running its action. Press Tab to reach
+the button. Press Enter or Space to activate it. A temporary toast lasts about 3.8 seconds. With `stays = true`,
+the toast has no automatic fade.
 
 ## Limits
 

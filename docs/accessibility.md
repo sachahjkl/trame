@@ -75,7 +75,7 @@ What the widgets say:
 | `list`, `vlist` | ListBox of ListBoxOptions | selected, "3 of 120" (virtual lists too) |
 | menus | Menu, MenuItem, MenuItemCheckBox, MenuBar | shortcut, expanded submenus |
 | `tooltip` | Tooltip | its text |
-| toasts | Alert (warn, bad) / Status | live region: announced when they appear |
+| toasts | Alert (warn, bad) / Status and a separate Button | live region: announced when the toast appears; “Dismiss” closes it without running its action |
 | `modal` | Dialog | modal |
 | `splitter` | Splitter | size, min, max |
 | `pane_split` | Splitter | name, size, min, max, expanded (collapsible) |

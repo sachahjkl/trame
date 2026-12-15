@@ -7,6 +7,8 @@ fmt :: #import "std:format"
 #import "std:math"
 #import "std:strings"
 #import "../font"
+#import "../i18n"
+#import "../lucide"
 #import "../platform"
 #import "std:collections"
 #import "std:memory"
@@ -50,7 +52,8 @@ toast_copy :: proc(buf: []u8, text: string) -> int {
 }
 
 // Queues a toast of the state in use (announce says what a program says: it is the one call). It fades in, stays ~3.8 s,
-// fades out; a click dismisses it, and does `action` (nil: nothing more; `user` must still be good when it is clicked).
+// fades out. A click on the body dismisses it and does `action` (nil: nothing more; `user` must still be good).
+// The dismiss button only dismisses it.
 // `title` is in bold on its line, cut with "…" when long, and `msg` is under it, on as many lines as it needs; a toast of
 // no title is `msg` alone. The oldest is replaced when all slots are used.
 // `stays`: it stays until a click (what a person must read once: the news of an update), no fade out.
@@ -78,17 +81,35 @@ toast_add :: proc(kind: Toast_Kind, action: proc(user: rawptr), user: rawptr, ms
 
 toasts_clear :: proc() { for &t in gs().toasts { t.alive = false } }
 
+@(private)
+Toast_Stack :: struct {
+	entries:     []Toast_Placement,
+	area:        Rect,
+	margin, gap: f32,
+	top, bottom: bool,
+}
+
+@(private)
+Toast_Placement :: struct {
+	box:     ^Box,
+	slide_y: f32,
+}
+
 // Builds the toast stack, at the end of every build (end_build): a program never forgets it, and a message it says
 // (ui.announce) always shows. Look: panel background, a 1.5 px border all around tinted by the kind (info = accent,
 // good / warn / bad), the icon in the same tint. Newest toast is nearest to the anchored edge; the others glide to
 // their new place when one leaves.
 @(private)
-toasts_build :: proc() {
-	s    := gs()
-	em   := font_size()
-	area := s.toast_area_set ?s.toast_area: Rect {{0, 0}, s.window_size}
-	w    := min(em * 26, (area.max.x - area.min.x) * 0.9)
-	min_h, gap, margin := em * 3.0, em * 0.6, em * 1.1
+toasts_build :: proc() -> (stack: Toast_Stack) {
+	s      := gs()
+	em     := font_size()
+	area   := s.toast_area_set ?s.toast_area: Rect {{0, 0}, s.window_size}
+	area_w := max(0, area.max.x - area.min.x)
+	w      := min(em * 27.65, area_w * 0.9)
+	// Leave room for the text and the full close target even in a narrow area.
+	rail_em := min(em, w / 6)
+	close_side, close_inset := rail_em * 1.65, rail_em * 0.35
+	min_h, gap, margin      := em * 3.0, em * 0.6, em * 1.1
 	pos := s.toast_pos
 
 	// alive toasts, newest first
@@ -112,25 +133,19 @@ toasts_build :: proc() {
 	n := order.count
 	if n == 0 { return }
 
-	left   := pos == .Top_Left || pos == .Middle_Left || pos == .Bottom_Left
-	right  := pos == .Top_Right || pos == .Middle_Right || pos == .Bottom_Right
-	top    := pos == .Top_Left || pos == .Top_Center || pos == .Top_Right
-	bottom := pos == .Bottom_Left || pos == .Bottom_Center || pos == .Bottom_Right
-	x      := left ?area.min.x + margin: (right ?area.max.x - margin - w: (area.min.x + area.max.x - w) * 0.5)
-	// each as tall as its lines (what its words took in the last layout; a new one the least, while it fades in)
-	heights := (memory.make_slice(f32, int(n), context.temp_allocator) or_else nil)
-	stack_h := f32(n - 1) * gap
+	left     := pos == .Top_Left || pos == .Middle_Left || pos == .Bottom_Left
+	right    := pos == .Top_Right || pos == .Middle_Right || pos == .Bottom_Right
+	top      := pos == .Top_Left || pos == .Top_Center || pos == .Top_Right
+	bottom   := pos == .Bottom_Left || pos == .Bottom_Center || pos == .Bottom_Right
+	margin_x := min(margin, (area_w - w) * 0.5)
+	x        := left ?area.min.x + margin_x: (right ?area.max.x - margin_x - w: (area.min.x + area.max.x - w) * 0.5)
+	stack     = {entries = (memory.make_slice(Toast_Placement, n, context.temp_allocator) or_else nil), area = area, margin = margin, gap = gap, top = top, bottom = bottom}
+	body_height      := children_sum()
+	body_height.least = min_h
 
-	for idx, slot in collections.to_slice(&order) {
-		words        := (collections.get(&s.boxes, key_from_string(key_from_string(s.root.key, fmt.temp("###toast_{}", s.toasts[idx].serial)), "###words")) or_else {})
-		heights[slot] = words != nil ?max(min_h, math.ceiling(words.size.y + em * TOAST_PAD_Y_EM * 2)): min_h
-		stack_h      += heights[slot]
-	}
-
-	before: f32 // the heights and gaps of the toasts nearer the anchored edge
-
-	icons := [Toast_Kind]string {.Info = ICON_INFO, .Good = ICON_CHECK, .Warn = ICON_WARN, .Bad = ICON_WARN_BIG}
-	tag   := [Toast_Kind]string {.Info = "accent", .Good = "good", .Warn = "warn", .Bad = "bad"}
+	icons       := [Toast_Kind]string {.Info = ICON_INFO, .Good = ICON_CHECK, .Warn = ICON_WARN, .Bad = ICON_WARN_BIG}
+	tag         := [Toast_Kind]string {.Info = "accent", .Good = "good", .Warn = "warn", .Bad = "bad"}
+	close_label := i18n.tr("Dismiss")
 	clicked: proc(user: rawptr) // (after the loop: it may queue a toast, in a slot this loop is reading)
 	clicked_user: rawptr
 	defer if clicked != nil { clicked(clicked_user) }
@@ -152,17 +167,7 @@ toasts_build :: proc() {
 			left_ms := int((life - age) * 1000) + WAKE_MARGIN_MS
 			wake_within(s, left_ms)
 		}
-		h := heights[slot]
-		target_y: f32 = switch {
-		case top: area.min.y + margin + before
-		case bottom: area.max.y - margin - h - before
-		case: (area.min.y + area.max.y - stack_h) * 0.5 + before
-		}
-		before += h + gap
-		id     := fmt.temp("###toast_{}", t.serial)
-		key    := key_from_string(s.root.key, id)
-		y      := anim(key_from_string(key, "y"), target_y, TOAST_GLIDE_RATE, target_y)
-		#if #config(TOAST_PROBE, false) { _ = os.write_standard_error(fmt.to_string("build {} toast serial={} slot={} target={:.0f} y={:.0f} alpha={:.2f} age={:.2f}\n", s.build_index, t.serial, slot, target_y, y, alpha, age, allocator = context.allocator)) }
+		id := fmt.temp("###toast_{}", t.serial)
 		// slide in from the anchored edge
 		slide := (1 - ease) * em * 3
 		dx, dy: f32
@@ -179,29 +184,29 @@ toasts_build :: proc() {
 		push_tags(tag[t.kind])
 		tint := color(t.kind == .Info ?"accent": "text")
 		pop_tags()
-		set_next_axis(.X, .Center)
-		s.next_mod.fixed_x, s.next_mod.fixed_y = x + dx, y + dy
-		s.next_mod.fixed_w, s.next_mod.fixed_h = w, h
-		s.next_mod.transparency = 1 - alpha
-		s.next_mod.radius       = em * 0.6
-		s.next_mod.border       = tint
-		b       := build_box({.Clickable, .Draw_Background, .Draw_Border, .Draw_Shadow, .Draw_Hot_Effects, .Clip}, id)
-		b.cursor = .Hand
-		if signal(b).clicked {
-			t.alive = false
-			clicked, clicked_user = t.action, t.user
-		}
+		// Share the position and fade without making the button part of the live announcement.
+		next({fixed_x = x + dx, fixed_y = 0, fixed_w = w, height = children_sum(), transparency = 1 - alpha})
+		panel := build_box({}, id)
+		stack.entries[slot] = {box = panel, slide_y = dy}
+		push_parent(panel)
+		next({axis = .X, cross = .Center, fixed_w = w, height = body_height, radius = em * 0.6, border = tint})
+		b         := build_box({.Clickable, .Draw_Background, .Draw_Border, .Draw_Shadow, .Draw_Hot_Effects, .Clip}, "###toast_body")
+		b.cursor   = .Hand
+		activated := signal(b).clicked
 		// announced when it appears (a live region): a problem at once, the rest when the reader is free
 		urgent := t.kind == .Bad || t.kind == .Warn
 		said   := t.title_len > 0 ?fmt.temp("{}: {}", string(t.title[:t.title_len]), string(t.text[:t.len])): string(t.text[:t.len])
 		a11y_default(b, {role = urgent ? .Alert: .Status, name = (strings.clone(said, frame_allocator()) or_else ""), live = urgent ? .Assertive: .Polite, no_children = true})
 		push_parent(b)
-		spacer(px(em * 0.6))
-		icon(icons[t.kind], em * 1.8, tint, widget_icons())
-		spacer(px(em * 0.4))
+		spacer(px(close_side + rail_em * 0.6))
+		next({width = px(rail_em * 1.8), height = px(em * 1.5), font = widget_icons(), text_align = .Center, fg = tint})
+		build_box({.Draw_Text, .No_Text_Trunc}, fmt.temp("{}###toast_icon", icons[t.kind]))
+		spacer(px(rail_em * 0.4))
 		// the words: a title on its line, the text under it on as many as it needs, centered in the toast
 		next({width = fill(), height = children_sum(), axis = .Y})
 		push_parent(build_box({}, "###words"))
+		pad := px(max(0, em * TOAST_PAD_Y_EM - border_inset(b)))
+		spacer(pad, exact = true)
 		if t.title_len > 0 {
 			st := top_style()
 			next({width = fill(), height = text_size(), text_pad = 0, font = styled_face(st.font, true, false)})
@@ -217,12 +222,47 @@ toasts_build :: proc() {
 			next({width = fill(), height = text_size(), text_pad = 0})
 			build_box({.Draw_Text, .Text_Wrap, .No_Text_Trunc}, fmt.temp("{}###msg", string(t.text[:t.len])))
 		}
+		spacer(pad, exact = true)
 		pop_parent()
-		spacer(px(em * 0.8))
+		spacer(px(rail_em * 0.8))
+		pop_parent()
+		next({fixed_x = close_inset, fixed_y = close_inset, width = px(close_side), height = px(close_side), font_size = rail_em, text_pad = 0, cursor = .Hand})
+		a11y({name = close_label})
+		dismissed := button("###toast_close", icon = lucide.X, o = {icon_font = lucide_icons()}).clicked
+		if dismissed || activated {
+			t.alive     = false
+			s.anim_busy = true
+			if !dismissed { clicked, clicked_user = t.action, t.user }
+		}
 		pop_parent()
 		pop_tags() // floating (push_style_copy is popped with the style stack below)
 		(collections.pop(&s.style_stack) or_else {})
 		pop_parent()
+	}
+
+	return
+}
+
+// Place the stack from the current layout so a new toast does not move after its corner is visible.
+@(private)
+toasts_place :: proc(stack: Toast_Stack) {
+	total := f32(len(stack.entries) - 1) * stack.gap
+
+	for placement in stack.entries { total += placement.box.size.y }
+
+	before: f32
+
+	for placement, slot in stack.entries {
+		b := placement.box
+		target: f32 = switch {
+		case stack.top: stack.area.min.y + stack.margin + before
+		case stack.bottom: stack.area.max.y - stack.margin - b.size.y - before
+		case: (stack.area.min.y + stack.area.max.y - total) * 0.5 + before
+		}
+		y := anim(key_from_string(b.key, "y"), target, TOAST_GLIDE_RATE, target)
+		b.fixed_pos.y = y + placement.slide_y
+		before       += b.size.y + stack.gap
+		#if #config(TOAST_PROBE, false) { _ = os.write_standard_error(fmt.to_string("build {} {} slot={} target={:.0f} y={:.0f} alpha={:.2f}\n", gs().build_index, b.name, slot, target, y, 1 - b.transparency, allocator = context.allocator)) }
 	}
 }
 ////////////////////////////////
