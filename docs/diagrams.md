@@ -23,13 +23,24 @@ svg.draw_doc(dc, &doc, b.rect.min, scale, {regular = regular, bold = bold})
 It reads what diagrams and icons use: `svg`, `g`, `path` (every command, arcs too), `rect` (rounded), `circle`, `ellipse`,
 `line`, `polyline`, `polygon`, `text` and `tspan`, markers (an arrowhead at a line's end, turned to it), `transform`,
 `fill`, `stroke`, `stroke-width`, `stroke-dasharray`, the opacities, `font-size`, `font-weight`, `text-anchor` and the
-`style` attribute. A linear gradient is its first colour. Style sheets, filters, images and clips are left out; the rest
-is drawn. The paths are built at the screen's scale: curves are smooth and strokes as wide as the scale makes them at
+`style` attribute and style sheets. `draw_doc` uses each gradient's first stop colour. It skips filters, images and clips. The paths are built at the screen's scale: curves are smooth and strokes as wide as the scale makes them at
 every zoom. `Draw_Options.recolor` turns the drawing's colours into the program's (its theme).
 
-`svg.raster(&doc, scale, fonts, o, background)` makes the same drawing into pixels on the CPU, where no frame is
-drawn: a `paint.Canvas` to copy (`paint.to_rgba8`) or to save (`paint.png_encode`). Its texts are filled from the outlines
-of the options' faces; a glyph without an outline (a colour emoji) is left out.
+`svg.raster(&doc, scale, fonts, o, background)` draws into a CPU `paint.Canvas`. Use `paint.to_rgba8` to copy it or
+`paint.png_encode` to save it. Text uses glyph outlines from the options' faces. Rasterization skips glyphs without outlines.
+
+Rasterization also supports these effects:
+
+- Local linear and centered radial gradients on fills and strokes, with up to 64 stops. Use
+  `gradientUnits="objectBoundingBox"` (the default) or `gradientUnits="userSpaceOnUse"`. Stops support `stop-opacity`.
+- `clipPath` with shapes such as paths and rounded rectangles. Apply it to a group or to a shape.
+- Isolated group opacity and nested shadows. A shadow uses `feGaussianBlur in="SourceAlpha"`, `feOffset`,
+  `feComponentTransfer` with a linear `feFuncA`, then `feMerge` with `SourceGraphic`.
+- Stroke caps from `stroke-linecap`: `butt`, `round` and `square`.
+
+Rasterization skips unsupported filters and unresolved references. It limits the canvas to 16 million pixels and
+returns an empty canvas if the dimensions exceed the limit. Temporary surfaces use a separate budget. If an effect
+exceeds it, the source draws directly.
 
 ```formula
 c := svg.raster(&doc, 2, &fonts, {regular = regular, bold = bold}, background = {1, 1, 1, 1})

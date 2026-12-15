@@ -117,6 +117,8 @@ written into the file here: what the person sees is what the file gets.
   centre), `margin` pixels in from the sides it touches. `anchor_point` gives the place.
 - `text_image(fonts, face, text, size, color)`: text as a picture, from the outlines of a `font.State`'s faces (as
   `svg.raster` draws its texts). A glyph without an outline, a colour emoji, is left out.
+- `gaussian_alpha` blurs a 16-bit alpha plane in place. Pass one standard deviation per axis, from 0 to 128 pixels.
+  Pad the plane with transparent pixels when the blur must fade out at the edges.
 - `watermark_text(img, fonts, face, text, size, color, anchor, margin, opacity)`: in place, `text_image` then `watermark`.
 - `combine(images, vertical, gap, background)`: a new picture with the pictures side by side, left to right (top to
   bottom when `vertical`), `gap` pixels apart on `background`. Each is centred across. An empty picture takes no room.

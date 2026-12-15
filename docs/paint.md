@@ -55,8 +55,9 @@ stray at most 0.05 pixels from the curve.
   curves visible lines, as GDI+'s `Widen` does. The round joins and caps stay smooth.
 - `Paint`: `solid(color)`, `linear(start, end, from, to, spread)`, `radial(center, radius, from, to, spread)`; more colours
   with `add_stop` or `set_stops`. `.Repeat` starts the gradient again past its ends, as GDI+'s `LinearGradientBrush`
-  does by default; `.Pad` continues the end colours. Colours between stops are interpolated without premultiplying.
-  `shade(paint, point)` gives the colour at a point.
+  does by default; `.Reflect` reverses each tile and `.Pad` continues the end colours. Colours between stops are
+  interpolated without premultiplying. Set `Paint.stop_list` to supply sorted stops beyond `MAX_STOPS`.
+  `Paint.sample` maps path coordinates to gradient coordinates. `shade(paint, point)` gives the colour at a point.
 - `set_clip(&c, path, rule, antialias)` limits drawing and `clear` to the inside of the path until `reset_clip`. Without
   antialiasing, a pixel is in when its centre is in, as GDI+'s clip regions are.
 - `clear(&c, color)` sets every pixel that the clip reaches.

@@ -46,6 +46,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/svg-raster.md](features/svg-raster.md): paint coordinates, isolated groups and limits for CPU SVG rasterization.
+
 - [features/modal-bounds.md](features/modal-bounds.md): panel size and clipping, with separate overlay layers.
 - [features/toast-dismissal.md](features/toast-dismissal.md): separate targets for dismissal and activation, with one live announcement.
 

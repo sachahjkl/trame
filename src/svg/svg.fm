@@ -16,6 +16,7 @@ mem :: #import "std:memory"
 #import "std:strings"
 ascii :: #import "std:text/ascii"
 turn :: #import "../turn"
+brush :: #import "../paint"
 #import "std:collections"
 #import "std:os"
 
@@ -24,9 +25,10 @@ Color :: [4]f32 // straight RGBA, 0..1
 
 // A drawing: what it shows of its plane (`view`: its viewBox, x y width height), its shapes and texts in the order drawn.
 Document :: struct {
-	view:  [4]f32,
-	items: collections.Array(Item),
-	arena: ^mem.Growing_Arena, // (on the heap: the document is returned and copied, its allocator must not point into a copy)
+	view:   [4]f32,
+	items:  collections.Array(Item),
+	layers: collections.Array(Raster_Group),
+	arena:  ^mem.Growing_Arena, // (on the heap: the document is returned and copied, its allocator must not point into a copy)
 }
 
 Item :: union { Shape, Text }
@@ -39,6 +41,8 @@ Shape :: struct {
 	stroke_width: f32, // in the drawing's coordinates
 	dash:         []f32, // stroke-dasharray (empty: solid)
 	evenodd:      bool,
+	cap:       brush.Cap,
+	gradients: ^Shape_Gradients,
 }
 
 Seg_Kind :: enum u8 { Move, Line, Quad, Cubic, Close }
@@ -66,22 +70,32 @@ Group_Visitor :: proc(classes: string, items: []Item)
 
 // Reads `src`. ok false: no <svg> element. The document's memory is its own: destroy frees it.
 parse :: proc(src: string, group: Group_Visitor = nil) -> (doc: Document, ok: bool) {
+	if len(src) > MAX_SOURCE_BYTES { return }
+	scratch := mem.growing_arena_make(os.page_allocator())
+	defer mem.growing_arena_destroy(&scratch)
+	scoped := context
+	scoped.temp_allocator = mem.growing_arena_allocator(&scratch)
+	context      = scoped
 	doc.arena, _ = mem.new(mem.Growing_Arena, context.allocator)
 	if doc.arena == nil { return }
 	doc.arena^ = mem.growing_arena_make(os.page_allocator())
 	a         := mem.growing_arena_allocator(doc.arena)
 	doc.items  = collections.array_make(Item, 0, a)
 	p         := Parser {group = group, src = src, doc = &doc, a = a}
-	p.markers  = collections.map_make(string, ^Node, 0, context.temp_allocator)
-	p.rules    = collections.array_make(Css_Rule, 0, context.temp_allocator)
-	root      := read_tree(&p)
-	p.tree     = root
-	svg       := find_svg(root)
+	doc.layers = collections.array_make(Raster_Group, 0, a)
+	p.ids      = collections.map_make(string, ^Node, 0, context.temp_allocator)
+	p.gradients = collections.map_make(^Node, ^Gradient, 0, context.temp_allocator)
+	p.clips     = collections.map_make(^Node, ^Clip, 0, context.temp_allocator)
+	p.filters   = collections.map_make(^Node, ^Shadow, 0, context.temp_allocator)
+	p.rules     = collections.array_make(Css_Rule, 0, context.temp_allocator)
+	root       := read_tree(&p)
+	if root == nil { destroy(&doc); return }
+	svg := find_svg(root)
 	if svg == nil { destroy(&doc); return }
 	doc.view = view_of(svg)
-	collect_markers(&p, svg)
+	collect_ids(&p, root)
 	collect_sheets(&p, svg)
-	walk(&p, svg, IDENTITY, Style {fill = Color {0, 0, 0, 1}, stroke_width = 1, font_size = 16, opacity = 1})
+	walk(&p, svg, IDENTITY, Style {fill = Color {0, 0, 0, 1}, stroke_width = 1, font_size = 16, opacity = 1, fill_opacity = 1, stroke_opacity = 1})
 	return doc, true
 }
 
@@ -98,11 +112,12 @@ destroy :: proc(doc: ^Document) {
 
 @(private)
 Node :: struct {
-	name:     string,
-	attrs:    collections.Array([2]string),
-	children: collections.Array(^Node),
-	text:     string, // the characters directly in it (text, tspan, style)
-	parent:   ^Node, // (style sheets match by ancestors)
+	name:         string,
+	attrs:        collections.Array([2]string),
+	children:     collections.Array(^Node),
+	text:         string, // the characters directly in it (text, tspan, style)
+	text_builder: strings.Builder,
+	parent:       ^Node, // (style sheets match by ancestors)
 }
 
 @(private)
@@ -112,12 +127,21 @@ Parser :: struct {
 	at:        int,
 	doc:       ^Document,
 	a:         Allocator, // the document's
-	markers:   collections.Map(string, ^Node),
-	tree:      ^Node,
-	rules:     collections.Array(Css_Rule), // the <style> elements'
-	use_depth: int, // the <use> being followed, one in another
+	ids:       collections.Map(string, ^Node),
+	gradients: collections.Map(^Node, ^Gradient),
+	clips:     collections.Map(^Node, ^Clip),
+	filters:   collections.Map(^Node, ^Shadow),
+	walk_depth: int,
+	segments:   int,
+	visits:     int,
+	rules:      collections.Array(Css_Rule), // the <style> elements'
+	use_depth:  int, // the <use> being followed, one in another
 }
 
+@(private) MAX_SOURCE_BYTES :: 4 * 1024 * 1024
+@(private) MAX_NODES :: 32768
+@(private) MAX_TREE_DEPTH :: 64
+@(private) MAX_SEGMENTS :: 262144
 @(private) USE_DEPTH :: 8 // a <use> of a <use>... this deep at most
 
 // The elements of `p.src` under one root (temp memory).
@@ -127,7 +151,8 @@ read_tree :: proc(p: ^Parser) -> ^Node {
 	root.children = collections.array_make(^Node, 0, context.temp_allocator)
 	stack        := collections.array_make(^Node, 0, context.temp_allocator)
 	collections.append(&stack, root)
-	s := p.src
+	s     := p.src
+	nodes := 0
 
 	for p.at < len(s) {
 		top := stack.data[stack.count - 1]
@@ -155,9 +180,14 @@ read_tree :: proc(p: ^Parser) -> ^Node {
 		case:
 			n, closed := read_tag(p)
 			if n == nil { return root }
+			nodes += 1
+			if nodes > MAX_NODES { return nil }
 			n.parent = top
 			collections.append(&top.children, n)
-			if !closed { collections.append(&stack, n) }
+			if !closed {
+				if stack.count >= MAX_TREE_DEPTH { return nil }
+				collections.append(&stack, n)
+			}
 		}
 	}
 
@@ -214,11 +244,17 @@ read_tag :: proc(p: ^Parser) -> (n: ^Node, closed: bool) {
 
 @(private)
 text_add :: proc(n: ^Node, raw: string) {
+	if n.name != "text" && n.name != "tspan" && n.name != "style" { return }
 	t := entities(raw)
 	if n.text == "" {
 		n.text = t
 	} else {
-		n.text, _ = strings.concatenate([]string {n.text, t}, context.temp_allocator)
+		if len(strings.to_string(&n.text_builder)) == 0 {
+			n.text_builder = strings.builder_make(0, context.temp_allocator)
+			strings.builder_write_string(&n.text_builder, n.text)
+		}
+		strings.builder_write_string(&n.text_builder, t)
+		n.text = strings.to_string(&n.text_builder)
 	}
 	// (a text's characters between its tspans go to it as a tspan of its own: their order is kept)
 	if n.name == "text" && n.children.count > 0 && strings.trim_space(t) != "" {
@@ -291,13 +327,10 @@ view_of :: proc(svg: ^Node) -> [4]f32 {
 }
 
 @(private)
-collect_markers :: proc(p: ^Parser, n: ^Node) {
-	if n.name == "marker" {
-		if id, ok := attr(n, "id"); ok { collections.set(&p.markers, id, n) }
-		return
-	}
+collect_ids :: proc(p: ^Parser, n: ^Node) {
+	if id, ok := attr(n, "id"); ok && !collections.has(&p.ids, id) { collections.set(&p.ids, id, n) }
 
-	for c in collections.to_slice(&n.children) { collect_markers(p, c) }
+	for c in collections.to_slice(&n.children) { collect_ids(p, c) }
 }
 
 ////////////////////////////////
@@ -306,8 +339,12 @@ collect_markers :: proc(p: ^Parser, n: ^Node) {
 // What an element inherits from its group, and what it says itself.
 @(private)
 Style :: struct {
-	fill, stroke: Maybe(Color),
-	stroke_width: f32,
+	fill, stroke:         Maybe(Color),
+	fill_ref, stroke_ref: string,
+	fill_gradient, stroke_gradient: ^Gradient,
+	cap: brush.Cap,
+	clip_ref, filter_ref: string,
+	stroke_width:         f32,
 	dash:         []f32,
 	font_size:    f32,
 	bold:         bool,
@@ -386,20 +423,24 @@ transform_of :: proc(s: string) -> Affine {
 @(private)
 style_of :: proc(p: ^Parser, n: ^Node, parent: Style) -> Style {
 	st        := parent
-	st.opacity = 1 // (the group's opacity is multiplied in by walk)
+	st.opacity = 1
+	st.clip_ref, st.filter_ref = "", ""
 	set :: proc(st: ^Style, key, value: string) {
 		v := strings.trim_space(value)
 		switch key {
-		case "fill": st.fill = paint(v, st.fill)
-		case "stroke": st.stroke = paint(v, st.stroke)
+		case "fill": paint_style(v, &st.fill, &st.fill_ref, &st.fill_gradient)
+		case "stroke": paint_style(v, &st.stroke, &st.stroke_ref, &st.stroke_gradient)
+		case "clip-path": st.clip_ref = local_url(v)
+		case "filter": st.filter_ref = local_url(v)
+		case "stroke-linecap": st.cap = v == "round" ? .Round: v == "square" ? .Square: .Flat
 		case "stroke-width": if w, ok := length(v, true); ok { st.stroke_width = w }
 		case "stroke-dasharray": st.dash = v == "none" ? nil: numbers(v)
 		case "font-size": if w, ok := length(v, true); ok { st.font_size = w }
 		case "font-weight": st.bold = v == "bold" || v == "bolder" || (len(v) > 0 && v[0] >= '6' && v[0] <= '9')
 		case "text-anchor": st.anchor = v == "middle" ? .Middle: v == "end" ? .End: .Start
-		case "opacity": if o, ok := strconv.parse_f32(v); ok { st.opacity = clamp(o, 0, 1) }
-		case "fill-opacity": if o, ok := strconv.parse_f32(v); ok { st.fill_opacity = clamp(o, 0, 1) }
-		case "stroke-opacity": if o, ok := strconv.parse_f32(v); ok { st.stroke_opacity = clamp(o, 0, 1) }
+		case "opacity": st.opacity = fraction(v, st.opacity)
+		case "fill-opacity": st.fill_opacity = fraction(v, st.fill_opacity)
+		case "stroke-opacity": st.stroke_opacity = fraction(v, st.stroke_opacity)
 		case "fill-rule": st.evenodd = v == "evenodd"
 		}
 	}
@@ -416,15 +457,9 @@ style_of :: proc(p: ^Parser, n: ^Node, parent: Style) -> Style {
 
 	for d in important { set(&st, d.key, d.value) }
 
+	resolve_paint(p, &st.fill_ref, &st.fill, &st.fill_gradient)
+	resolve_paint(p, &st.stroke_ref, &st.stroke, &st.stroke_gradient)
 	return st
-}
-
-// A fill or a stroke: none, a colour, or what it was (currentColor, a gradient: its first colour is read by walk).
-@(private)
-paint :: proc(v: string, was: Maybe(Color)) -> Maybe(Color) {
-	if v == "none" || v == "transparent" { return nil }
-	if c, ok := color_of(v); ok { return c }
-	return was
 }
 
 // #rgb, #rgba, #rrggbb, #rrggbbaa, rgb(), rgba() and the common names.
@@ -591,11 +626,27 @@ walk :: proc(p: ^Parser, n: ^Node, m: Affine, parent: Style) {
 	case "defs", "marker", "title", "desc", "style", "script", "clipPath", "mask", "pattern", "filter", "symbol", "linearGradient", "radialGradient", "metadata":
 		return
 	}
-	st         := style_of(p, n, parent)
-	st.opacity *= parent.opacity
-	gradient_colors(p, n, &st)
+	if p.walk_depth >= MAX_TREE_DEPTH || p.visits >= MAX_NODES || p.segments >= MAX_SEGMENTS { return }
+	p.visits     += 1
+	p.walk_depth += 1
+	defer p.walk_depth -= 1
+	st := style_of(p, n, parent)
+	local_opacity := st.opacity
+	st.opacity    *= parent.opacity
 	mm := m
 	if t, ok := attr(n, "transform"); ok { mm = mul(m, transform_of(t)) }
+	// A single fill or stroke can apply its opacity without an intermediate surface.
+	if local_opacity != 1 && st.filter_ref == "" && st.clip_ref == "" && p.group == nil {
+		switch n.name {
+		case "path", "rect", "circle", "ellipse", "line", "polyline", "polygon":
+			if (n.name == "line" || st.fill == nil || st.stroke == nil) &&
+			(property(n, "marker-start") or_else "") == "" && (property(n, "marker-end") or_else "") == "" {
+				local_opacity = 1
+			}
+		}
+	}
+	layer := group_begin(p, st, mm, local_opacity)
+	defer group_end(p, layer)
 	switch n.name {
 	case "svg", "g", "a", "switch":
 		start := p.doc.items.count
@@ -611,16 +662,27 @@ walk :: proc(p: ^Parser, n: ^Node, m: Affine, parent: Style) {
 		ref, found := attr(n, "href")
 		if !found { ref, found = attr(n, "xlink:href") }
 		if !found || !strings.has_prefix(ref, "#") || p.use_depth >= USE_DEPTH { return }
-		target := find_id(find_svg_root(p), ref[1:])
+		target, _ := collections.get(&p.ids, ref[1:])
 		if target == nil { return }
 		x, _        := length(attr(n, "x"))
 		y, _        := length(attr(n, "y"))
 		p.use_depth += 1
 		defer p.use_depth -= 1
 		walk(p, target, mul(mm, Affine {1, 0, 0, 1, x, y}), st)
+	case "path", "rect", "circle", "ellipse", "line", "polyline", "polygon":
+		if n.name == "line" { st.fill, st.fill_gradient = nil, nil }
+		shape_add(p, n, shape_path(n), mm, st)
+	case "text":
+		text_items(p, n, mm, st)
+	}
+}
+
+@(private)
+shape_path :: proc(n: ^Node) -> []Seg {
+	switch n.name {
 	case "path":
 		d, _ := attr(n, "d")
-		shape_add(p, n, path_of(d), mm, st)
+		return path_of(d)
 	case "rect":
 		x, _   := length(attr(n, "x"))
 		y, _   := length(attr(n, "y"))
@@ -630,7 +692,7 @@ walk :: proc(p: ^Parser, n: ^Node, m: Affine, parent: Style) {
 		ry, hy := length(attr(n, "ry"))
 		if !hx { rx = ry }
 		if !hy { ry = rx }
-		if w > 0 && h > 0 { shape_add(p, n, rect_path(x, y, w, h, min(rx, w / 2), min(ry, h / 2)), mm, st) }
+		if w > 0 && h > 0 { return rect_path(x, y, w, h, clamp(rx, 0, w / 2), clamp(ry, 0, h / 2)) }
 	case "circle", "ellipse":
 		cx, _ := length(attr(n, "cx"))
 		cy, _ := length(attr(n, "cy"))
@@ -642,14 +704,13 @@ walk :: proc(p: ^Parser, n: ^Node, m: Affine, parent: Style) {
 			rx, _ = length(attr(n, "rx"))
 			ry, _ = length(attr(n, "ry"))
 		}
-		if rx > 0 && ry > 0 { shape_add(p, n, ellipse_path(cx, cy, rx, ry), mm, st) }
+		if rx > 0 && ry > 0 { return ellipse_path(cx, cy, rx, ry) }
 	case "line":
-		x1, _  := length(attr(n, "x1"))
-		y1, _  := length(attr(n, "y1"))
-		x2, _  := length(attr(n, "x2"))
-		y2, _  := length(attr(n, "y2"))
-		st.fill = nil
-		shape_add(p, n, []Seg {{kind = .Move, p = {x1, y1}}, {kind = .Line, p = {x2, y2}}}, mm, st)
+		x1, _ := length(attr(n, "x1"))
+		y1, _ := length(attr(n, "y1"))
+		x2, _ := length(attr(n, "x2"))
+		y2, _ := length(attr(n, "y2"))
+		return []Seg {{kind = .Move, p = {x1, y1}}, {kind = .Line, p = {x2, y2}}}
 	case "polyline", "polygon":
 		pts, _ := attr(n, "points")
 		v      := numbers(pts)
@@ -658,44 +719,9 @@ walk :: proc(p: ^Parser, n: ^Node, m: Affine, parent: Style) {
 		for i := 0; i + 1 < len(v); i += 2 { collections.append(&segs, Seg { kind = i == 0 ? .Move: .Line, p = { v[i], v[i + 1] } }) }
 
 		if n.name == "polygon" && segs.count > 0 { collections.append(&segs, Seg { kind = .Close }) }
-		shape_add(p, n, collections.to_slice(&segs), mm, st)
-	case "text":
-		text_items(p, n, mm, st)
+		return collections.to_slice(&segs)
 	}
-}
-
-// fill="url(#g)": a gradient's first stop colour (the diagram's colours, without the blend).
-@(private)
-gradient_colors :: proc(p: ^Parser, n: ^Node, st: ^Style) {
-	// (a gradient that has no stops of its own takes another's, by href: an editor's gradients often share their stops so)
-	first_stop :: proc(p: ^Parser, ref: string) -> Maybe(Color) {
-		if !strings.has_prefix(ref, "url(#") { return nil }
-		id := strings.trim_suffix(strings.trim_prefix(ref, "url(#"), ")")
-
-		for _ in 0..<USE_DEPTH {
-			g := find_id(find_svg_root(p), id)
-			if g == nil { return nil }
-
-			for c in collections.to_slice(&g.children) {
-				if c.name != "stop" { continue }
-				if col, ok := property(c, "stop-color"); ok { if v, is_ := color_of(col); is_ { return v } }
-			}
-
-			next, linked := attr(g, "href")
-			if !linked { next, linked = attr(g, "xlink:href") }
-			if !linked || !strings.has_prefix(next, "#") { return nil }
-			id = next[1:]
-		}
-
-		return nil
-	}
-
-	for key in ([]string { "fill", "stroke" }) {
-		v, ok := property(n, key)
-		if !ok || !strings.has_prefix(v, "url(") { continue }
-		c := first_stop(p, v)
-		if key == "fill" { st.fill = c } else { st.stroke = c }
-	}
+	return nil
 }
 
 // A property of an element: its style attribute's declaration first, else the attribute of that name (CSS's order:
@@ -714,37 +740,32 @@ property :: proc(n: ^Node, key: string) -> (value: string, ok: bool) {
 	return strings.trim_space(v), found
 }
 
-@(private)
-find_svg_root :: proc(p: ^Parser) -> ^Node { return p.tree }
-
-@(private)
-find_id :: proc(n: ^Node, id: string) -> ^Node {
-	if n == nil { return nil }
-	if v, ok := attr(n, "id"); ok && v == id { return n }
-
-	for c in collections.to_slice(&n.children) { if f := find_id(c, id); f != nil { return f } }
-
-	return nil
-}
-
 // The shape of an element, then its markers.
 @(private)
 shape_add :: proc(p: ^Parser, n: ^Node, segs: []Seg, m: Affine, st: Style) {
-	if len(segs) == 0 { return }
-	sw     := st.stroke_width * scale_of(m)
-	out, _ := mem.make_slice(Seg, len(segs), p.a)
+	if len(segs) == 0 || len(segs) > MAX_SEGMENTS - p.segments { return }
+	p.segments += len(segs)
+	sw         := st.stroke_width * scale_of(m)
+	out, _     := mem.make_slice(Seg, len(segs), p.a)
 
 	for s, i in segs { out[i] = { s.kind, apply(m, s.c1), apply(m, s.c2), apply(m, s.p) } }
 
-	fill   := alpha(st.fill, st.opacity * (st.fill_opacity == 0 ?1: st.fill_opacity))
-	stroke := alpha(st.stroke, st.opacity * (st.stroke_opacity == 0 ?1: st.stroke_opacity))
+	fill   := alpha(st.fill, st.opacity * st.fill_opacity)
+	stroke := alpha(st.stroke, st.opacity * st.stroke_opacity)
 	dash: []f32
 	if len(st.dash) > 0 {
 		dash, _ = mem.make_slice(f32, len(st.dash), p.a)
 
 		for d, i in st.dash { dash[i] = d * scale_of(m) }
 	}
-	collections.append(&p.doc.items, Shape {segs = out, fill = fill, stroke = stroke, stroke_width = sw, dash = dash, evenodd = st.evenodd})
+	fill_gradient   := gradient_brush(st.fill_gradient, segs, m)
+	stroke_gradient := gradient_brush(st.stroke_gradient, segs, m)
+	gradients: ^Shape_Gradients
+	if fill_gradient != nil || stroke_gradient != nil {
+		gradients, _ = mem.new(Shape_Gradients, p.a)
+		gradients^   = {fill_gradient, stroke_gradient, fill, stroke, st.opacity * st.fill_opacity, st.opacity * st.stroke_opacity}
+	}
+	collections.append(&p.doc.items, Shape {segs = out, fill = fill, stroke = stroke, stroke_width = sw, dash = dash, evenodd = st.evenodd, cap = st.cap, gradients = gradients})
 	markers_add(p, n, segs, m, st)
 }
 
@@ -773,8 +794,8 @@ markers_add :: proc(p: ^Parser, n: ^Node, segs: []Seg, m: Affine, st: Style) {
 		}
 		if !strings.has_prefix(ref, "url(#") { continue }
 		id    := strings.trim_suffix(strings.trim_prefix(ref, "url(#"), ")")
-		mk, _ := collections.get(&p.markers, id)
-		if mk == nil { continue }
+		mk, _ := collections.get(&p.ids, id)
+		if mk == nil || mk.name != "marker" { continue }
 		start     := key == "marker-start"
 		at, dir   := ends_of(segs, start)
 		angle: f32 = 0
@@ -800,7 +821,7 @@ markers_add :: proc(p: ^Parser, n: ^Node, segs: []Seg, m: Affine, st: Style) {
 		t         = mul(t, Affine {cs, sn, -sn, cs, 0, 0})
 		t         = mul(t, Affine {k * sx, 0, 0, k * sy, 0, 0})
 		t         = mul(t, Affine {1, 0, 0, 1, -rx, -ry}) // (refX, refY: in the marker's own coordinates, its viewBox's)
-		inner    := style_of(p, mk, Style {fill = Color {0, 0, 0, 1}, stroke_width = 1, font_size = st.font_size, opacity = 1})
+		inner    := style_of(p, mk, Style {fill = Color {0, 0, 0, 1}, stroke_width = 1, font_size = st.font_size, opacity = 1, fill_opacity = 1, stroke_opacity = 1})
 		inner.opacity *= st.opacity
 
 		for c in collections.to_slice(&mk.children) { walk(p, c, t, inner) }
@@ -1086,7 +1107,7 @@ item_text :: proc(p: ^Parser, s: string, at: Vec2, m: Affine, st: Style) {
 	t := strings.trim_space(s)
 	if t == "" { return }
 	col       := st.fill.? or_else Color {0, 0, 0, 1}
-	col.a     *= st.opacity * (st.fill_opacity == 0 ?1: st.fill_opacity)
+	col.a     *= st.opacity * st.fill_opacity
 	t_copy, _ := strings.clone(t, p.a)
 	collections.append(&p.doc.items, Text {at = apply(m, at), anchor = st.anchor, size = st.font_size * scale_of(m), bold = st.bold, color = col, text = t_copy})
 }
