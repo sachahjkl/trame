@@ -30,6 +30,7 @@ Rsvg :: struct {
 	surface_stride:  proc "c" (surface: rawptr) -> i32,
 	surface_destroy: proc "c" (surface: rawptr),
 	create:  proc "c" (surface: rawptr) -> rawptr,
+	status:  proc "c" (cr: rawptr) -> i32,
 	destroy: proc "c" (cr: rawptr),
 }
 
@@ -61,6 +62,7 @@ rsvg_open :: proc() {
 	ok     &= sym(cairo, cstring("cairo_image_surface_get_stride"), &rsvg.surface_stride)
 	ok     &= sym(cairo, cstring("cairo_surface_destroy"), &rsvg.surface_destroy)
 	ok     &= sym(cairo, cstring("cairo_create"), &rsvg.create)
+	ok     &= sym(cairo, cstring("cairo_status"), &rsvg.status)
 	ok     &= sym(cairo, cstring("cairo_destroy"), &rsvg.destroy)
 	rsvg.ok = ok
 }
@@ -73,8 +75,11 @@ svg_available :: proc() -> bool {
 
 // An SVG document rendered into a square of `size` pixels (its viewport fitted, its ratio kept).
 @(private)
-svg_render :: proc(data: []u8, size: int, allocator: Allocator) -> (icon: File_Icon, ok: bool) {
-	if !svg_available() || size <= 0 || len(data) == 0 { return }
+svg_render_native :: proc(data: []u8, size: int, allocator: Allocator) -> (icon: File_Icon, ok: bool) {
+	if size <= 0 || len(data) == 0 { return }
+	// Cairo uses i32 dimensions and stride. The output byte count must also fit in int.
+	if size > int(max(i32)) / 4 || size > max(int) / 4 / size { return }
+	if !svg_available() { return }
 	handle := rsvg.new_from_data(raw_data(data), uint(len(data)), nil)
 	if handle == nil { return }
 	defer rsvg.unref(handle)
@@ -83,29 +88,32 @@ svg_render :: proc(data: []u8, size: int, allocator: Allocator) -> (icon: File_I
 	if surface == nil { return }
 	defer rsvg.surface_destroy(surface)
 	if rsvg.surface_status(surface) != 0 { return }
-	cr       := rsvg.create(surface)
+	cr := rsvg.create(surface)
+	if cr == nil { return }
+	defer rsvg.destroy(cr)
+	if rsvg.status(cr) != 0 { return }
 	viewport := Rsvg_Rect {0, 0, f64(size), f64(size)}
-	drawn    := rsvg.render_document(handle, cr, &viewport, nil) != 0
-	rsvg.destroy(cr)
-	if !drawn { return }
+	if rsvg.render_document(handle, cr, &viewport, nil) == 0 || rsvg.status(cr) != 0 { return }
 	rsvg.surface_flush(surface)
-	src := rsvg.surface_data(surface)
+	if rsvg.surface_status(surface) != 0 { return }
+	src := ([^]u32)(rsvg.surface_data(surface))
 	if src == nil { return }
-	stride := int(rsvg.surface_stride(surface))
-	// cairo's ARGB32: a native-endian word per pixel (B, G, R, A in memory here), premultiplied
-	out := (memory.make_slice(u8, size * size * 4, allocator) or_else nil)
+	stride := int(rsvg.surface_stride(surface)) / 4
+	out    := (memory.make_slice(u8, size * size * 4, allocator) or_else nil)
+	if out == nil { return }
 
+	// Read native-endian ARGB32 words to recover straight RGBA on any byte order.
 	for y in 0..<size {
-		row := src[y * stride:]
-
 		for x in 0..<size {
-			b, g, r, a := row[x * 4], row[x * 4 + 1], row[x * 4 + 2], row[x * 4 + 3]
-			o := out[(y * size + x) * 4:]
+			pixel := src[y * stride + x]
+			a     := int(pixel >> 24)
 			if a == 0 { continue }
-			o[0] = u8(min(255, int(r) * 255 / int(a)))
-			o[1] = u8(min(255, int(g) * 255 / int(a)))
-			o[2] = u8(min(255, int(b) * 255 / int(a)))
-			o[3] = a
+			r, g, b := int((pixel >> 16) & 255), int((pixel >> 8) & 255), int(pixel & 255)
+			o       := out[(y * size + x) * 4:]
+			o[0]     = u8(min(255, r * 255 / a))
+			o[1]     = u8(min(255, g * 255 / a))
+			o[2]     = u8(min(255, b * 255 / a))
+			o[3]     = u8(a)
 		}
 	}
 

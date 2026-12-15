@@ -429,6 +429,16 @@ if ic, ok := desktop.theme_icon(entry.icon, 32); ok {
 }
 ```
 
+## SVG icons
+
+`desktop.svg_render(data, size, allocator)` renders SVG bytes into a square `File_Icon` of `size` pixels per side.
+It fits the SVG viewport without stretching it. It returns straight RGBA8 pixels on a transparent background.
+Release the pixels with `desktop.file_icon_destroy(&icon, allocator)`.
+
+Call `svg_render` from a worker. Linux loads librsvg and cairo at runtime. If the engine is unavailable, including on
+Windows and other targets, the call returns an empty icon and `ok = false`. Invalid SVG, invalid sizes and allocation
+failures also return an empty icon and `ok = false`.
+
 ## Thumbnails
 
 `thumbnail(path, size)` gives the system's thumbnail of a file (`path` absolute), at most `size` pixels on its longer side,
