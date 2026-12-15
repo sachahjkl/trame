@@ -5,6 +5,22 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.417.0] - 2026-12-15 09:40
+
+### Added
+- **`paint.fill_gradient_inside_edge`** fills a path with a vertical gradient and draws a rounded edge inside its outline.
+- **`site.check_downloads`** checks both visible download links for Windows, Linux and Android. The project selects the expected download on Android.
+- **Find copied procedures across the toolkit and its tools.** The hygiene check reports both declarations and their line numbers.
+
+### Changed
+- **Designer and debug panels**: pass `type_info(T)` directly to `designer.format_field_literal`. Both tools now read Formula's public type descriptors.
+- **Inspect fields with Formula type descriptors.** The Designer example now shows how to iterate over `type_info(T).fields` at compile time.
+
+### Fixed
+- **Formula format checks**: Unicode case exceptions still match after formatting, and `trame gen_lucide` emits formatted source.
+- **Theme screenshots**: `trame theme_shots` finds the toolkit's themes after `formula fmt` reformats their source.
+- **Dialog bounds**: Content that does not fit stays inside the dialog for drawing and clicks. Small windows also limit the dialog's size.
+
 ## [0.416.0] - 2026-12-14 17:37
 
 ### Fixed
@@ -6227,6 +6243,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.417.0]: https://github.com/sachahjkl/trame/releases/tag/v0.417.0
 [0.416.0]: https://github.com/sachahjkl/trame/releases/tag/v0.416.0
 [0.415.0]: https://github.com/sachahjkl/trame/releases/tag/v0.415.0
 [0.414.0]: https://github.com/sachahjkl/trame/releases/tag/v0.414.0
