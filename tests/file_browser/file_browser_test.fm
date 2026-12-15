@@ -59,6 +59,7 @@ Fake :: struct {
 	made:    collections.Array(string),
 	finds:   collections.Array(Asked_Find),
 	thumbs:  collections.Array(Asked), // the thumbnails asked (answered when the test says)
+	reads:   collections.Array(ui.File_Reply),
 	// a source that writes (fake_writes): its folder "/f", what it was asked, what its trash holds
 	live:     collections.Array(ui.File_Entry),
 	bin:      collections.Array(ui.File_Entry),
@@ -118,6 +119,7 @@ fake_destroy :: proc(f: ^Fake) {
 	for x in collections.to_slice(&f.thumbs) { memory.free(x.path, os.heap_allocator()) }
 
 	collections.destroy(&f.thumbs)
+	collections.destroy(&f.reads)
 	a := os.heap_allocator()
 
 	for x in collections.to_slice(&f.names) { memory.free(x, a) }
@@ -142,13 +144,15 @@ fake_destroy :: proc(f: ^Fake) {
 App :: struct {
 	fake:    Fake,
 	source:  ui.File_Source,
+	sources: ui.File_Dialog_Sources,
 	local:   bool, // the computer's files (no source given)
 	kind:    platform.File_Dialog_Kind,
 	d:       platform.File_Dialog,
 	ask:     bool, // the next build asks for the dialog
 	answers: int,
 	status:  platform.Dialog_Status,
-	paths:   collections.Array(string),
+	picked_source: platform.Dialog_Source,
+	paths:         collections.Array(string),
 	// the program's own keys, read before the browser is built (as a program reads its shortcuts)
 	watch:   bool,
 	escapes: int, // key_press(.Escape) the program saw
@@ -166,7 +170,7 @@ build :: proc(s: ^session.Session) {
 	}
 	if app.ask {
 		app.ask = false
-		ui.file_dialog(s.state, app.kind, app.d, done, app, source = app.local ? nil: &app.source)
+		ui.file_dialog(s.state, app.kind, app.d, done, app, source = app.local ? nil: &app.source, sources = app.sources)
 	}
 }
 
@@ -175,6 +179,7 @@ done :: proc(r: platform.Dialog_Result, user: rawptr) {
 	app         := (^App)(user)
 	app.answers += 1
 	app.status   = r.status
+	app.picked_source = r.source
 
 	for p in collections.to_slice(&app.paths) { memory.free(p, os.heap_allocator()) }
 
@@ -211,6 +216,196 @@ start :: proc(t: ^testing.T, app: ^App) -> ^session.Session {
 @(private = "file")
 F :: proc(name: string, kind: ui.File_Kind = ui.File_Kind.File, size: i64 = 10) -> ui.File_Entry {
 	return {name = name, kind = kind, size = kind == .Folder ? - 1: size, modified = 1_700_000_000_000}
+}
+
+@(private = "file")
+ask_source_dialog :: proc(s: ^session.Session, app: ^App, kind: platform.File_Dialog_Kind, d: platform.File_Dialog) {
+	app.local = true
+	app.kind, app.d, app.ask = kind, d, true
+	session.wait_until(s, proc(s: ^session.Session) -> bool {
+			control := session.find(s, "file_source_switch")
+			if control == nil { return false }
+
+			for box := control; box != nil; box = box.parent {
+				if box.transparency >= 1 { return false }
+			}
+
+			return true
+		}, "the visible source control", BOUND)
+}
+
+@(private = "file")
+expect_source_control_in_toolbar :: proc(t: ^testing.T, s: ^session.Session) {
+	body    := session.get(s, "fb_body")
+	bar     := session.get(s, "fb_sources", within = body)
+	control := session.get(s, "file_source_switch", within = bar)
+	testing.expect_value(t, bar.rect.min.x, body.rect.min.x)
+	testing.expect_value(t, bar.rect.max.x, body.rect.max.x)
+	testing.expect(t, control.rect.min.x >= bar.rect.min.x && control.rect.max.x <= bar.rect.max.x)
+	testing.expect(t, control.rect.min.y >= bar.rect.min.y && control.rect.max.y <= bar.rect.max.y)
+	testing.expect(t, control.rect.max.x > control.rect.min.x && control.rect.max.y > control.rect.min.y)
+}
+
+@(test)
+the_source_control_fits_and_switches_at_both_widths :: proc(t: ^testing.T) {
+	app: App
+	defer app_destroy(&app)
+	app.source       = fake_source(&app.fake)
+	app.sources      = {remote = &app.source, remote_start_dir = "/project"}
+	app.fake.at_once = true
+	collections.set(&app.fake.folders, "/project", []ui.File_Entry {F("server-file.txt")})
+	palette       := ui.palette_of("Midnight")
+	palette.finish = .Machined
+	s := session.start(t, {build = build, user = &app, no_renderer = true, size = {1600, 1000}, dpi_scale = 1, palette = palette})
+	ui.set_zoom(s.state, 14.0 / 15.0)
+	ask_source_dialog(s, &app, .Open, {start_dir = fsx.temp_dir(context.temp_allocator)})
+	expect_source_control_in_toolbar(t, s)
+	body := session.get(s, "fb_body")
+	testing.expect_value(t, body.parent.rect.min, ui.Vec2 {268, 206})
+	testing.expect_value(t, body.parent.rect.max, ui.Vec2 {1332, 794})
+	testing.expect_value(t, app.fake.asked.count, 0)
+	session.click(s, "seg1")
+	_ = session.wait_text(s, "server-file.txt", BOUND)
+	if !testing.expect_value(t, app.fake.asked.count, 1) { return }
+	testing.expect_value(t, app.fake.asked.data[0].path, "/project")
+	session.click(s, "seg0")
+
+	session.resize(s, {200, 510})
+	session.wait_until(s, proc(s: ^session.Session) -> bool {
+			control := session.find(s, "file_source_switch")
+			return control != nil && control.a11y != nil && control.a11y.role == .Combo_Box
+		}, "the narrow source dropdown", BOUND)
+	expect_source_control_in_toolbar(t, s)
+	testing.expect_value(t, session.get(s, "file_source_switch").a11y.name, "File source")
+	session.click(s, "file_source_switch")
+	_ = session.wait_text(s, "Server", BOUND)
+	session.click_text(s, "Server")
+	_ = session.wait_text(s, "server-file.txt", BOUND)
+	if testing.expect_value(t, app.fake.asked.count, 2) {
+		testing.expect_value(t, app.fake.asked.data[1].path, "/project")
+	}
+}
+
+@(test)
+switching_sources_keeps_their_folders_and_answers_once :: proc(t: ^testing.T) {
+	sep: u8 = target.OS == .Windows ?'\\': '/'
+	root   := fmt.temp("{}/trame_file_sources_{}", fsx.temp_dir(context.temp_allocator), os.pid())
+	sub    := fsx.path_join(root, "local-child", sep)
+	fsx.make_dirs(sub)
+	defer fsx.remove_tree(root)
+
+	app: App
+	defer app_destroy(&app)
+	s := start(t, &app)
+	ui.set_file_dialogs(s.state, .System)
+	app.sources = {remote = &app.source, remote_start_dir = "/server", remote_remember_id = "same", initial = .Remote}
+	local      := platform.File_Dialog {start_dir = root, remember_id = "same", places = {{name = "Local shortcut", path = root}}}
+	ask_source_dialog(s, &app, .Folder, local)
+	control     := session.get(s, "file_source_switch")
+	control_key := control.key
+	computer    := session.get(s, "seg0", within = control)
+	server      := session.get(s, "seg1", within = control)
+	testing.expect_value(t, ui.box_text(computer), "This computer")
+	testing.expect_value(t, ui.box_text(server), "Server")
+	testing.expect(t, computer.a11y != nil && computer.a11y.role == .Radio_Button && computer.a11y.toggled == .False)
+	testing.expect(t, server.a11y != nil && server.a11y.role == .Radio_Button && server.a11y.toggled == .True)
+	if !testing.expect_value(t, app.fake.asked.count, 1) { return }
+	testing.expect_value(t, app.fake.asked.data[0].path, "/server")
+	ui.file_reply_listed(app.fake.asked.data[0].reply, {F("remote-child", .Folder)})
+	_ = session.wait_text(s, "remote-child", BOUND)
+	testing.expect(t, session.find_text(s, "Local shortcut") == nil)
+	session.click_text(s, "remote-child", count = 2)
+	if !testing.expect_value(t, app.fake.asked.count, 2) { return }
+	testing.expect_value(t, counts(s).folder, "/server/remote-child")
+
+	session.click(s, "seg1")
+	session.key(s, .Left)
+	_ = session.wait_text(s, "local-child", BOUND)
+	testing.expect_value(t, session.get(s, "file_source_switch").key, control_key)
+	testing.expect(t, session.focused(s) == session.get(s, "seg0"))
+	testing.expect_value(t, app.answers, 0)
+	testing.expect_value(t, counts(s).folder, root)
+	ui.file_reply_listed(app.fake.asked.data[1].reply, {F("expired.txt")})
+	session.click_text(s, "local-child", count = 2)
+	session.wait_until(s, sub, proc(s: ^session.Session, path: string) -> bool { return counts(s).folder == path }, "the local child folder", BOUND)
+	session.key(s, .Left, {.Alt})
+	testing.expect_value(t, counts(s).folder, root)
+	session.key(s, .Right, {.Alt})
+	testing.expect_value(t, counts(s).folder, sub)
+
+	session.click(s, "seg1")
+	if !testing.expect_value(t, app.fake.asked.count, 3) { return }
+	testing.expect_value(t, counts(s).folder, "/server/remote-child")
+	ui.file_reply_listed(app.fake.asked.data[1].reply, {F("expired.txt")})
+	testing.expect_value(t, counts(s).entries, 0)
+	ui.file_reply_listed(app.fake.asked.data[2].reply, {})
+	session.key(s, .Left, {.Alt})
+	testing.expect_value(t, counts(s).folder, "/server/remote-child")
+	session.click(s, "fb_act")
+	testing.expect_value(t, app.answers, 1)
+	testing.expect_value(t, app.status, platform.Dialog_Status.Chosen)
+	testing.expect_value(t, app.picked_source, platform.Dialog_Source.Remote)
+	if testing.expect_value(t, app.paths.count, 1) { testing.expect_value(t, app.paths.data[0], "/server/remote-child") }
+
+	app.sources.initial = .Local
+	app.sources.remote_start_dir = ""
+	ask_source_dialog(s, &app, .Folder, {remember_id = "same"})
+	testing.expect_value(t, counts(s).folder, sub)
+	testing.expect(t, session.find_text(s, "remote-child") == nil)
+	session.click(s, "fb_act")
+	testing.expect_value(t, app.answers, 2)
+	testing.expect_value(t, app.picked_source, platform.Dialog_Source.Local)
+	if testing.expect_value(t, app.paths.count, 1) { testing.expect_value(t, app.paths.data[0], sub) }
+
+	app.sources.initial = .Remote
+	ask_source_dialog(s, &app, .Folder, {remember_id = "same"})
+	testing.expect_value(t, counts(s).folder, "/server/remote-child")
+	ui.file_reply_listed(app.fake.asked.data[2].reply, {F("expired.txt")})
+	testing.expect_value(t, counts(s).entries, 0)
+	session.click(s, "seg0")
+	session.wait_until(s, sub, proc(s: ^session.Session, path: string) -> bool { return counts(s).folder == path }, "the remembered local folder", BOUND)
+	testing.expect_value(t, app.answers, 2)
+}
+
+@(test)
+switching_sources_rejects_late_previews_and_thumbnails :: proc(t: ^testing.T) {
+	app: App
+	defer app_destroy(&app)
+	s := start(t, &app)
+	app.source.caps += {.Read}
+	app.source.read = proc(source: ^ui.File_Source, path: string, most: int, reply: ui.File_Reply) {
+		fake := (^Fake)(source.user)
+		collections.append(&fake.reads, reply)
+	}
+	app.sources = {remote = &app.source, remote_start_dir = "/server", initial = .Remote}
+	collections.set(&app.fake.folders, "/server", []ui.File_Entry {F("note.txt")})
+	app.fake.at_once = true
+	ask_source_dialog(s, &app, .Open, {start_dir = fsx.temp_dir(context.temp_allocator)})
+	_ = session.wait_text(s, "note.txt", BOUND)
+	session.click_text(s, "note.txt")
+
+	for _ in 0..<ui.TABLE_ZOOM_CARDS { session.key(s, .Equal, { .Ctrl }) }
+
+	session.wait_until(s, proc(s: ^session.Session) -> bool {
+			fake := &(^App)(s.user).fake
+			return fake.reads.count > 0 && fake.thumbs.count > 0
+		}, "the first preview and thumbnail requests", BOUND)
+	if app.fake.reads.count == 0 || app.fake.thumbs.count == 0 { return }
+	read, thumb := app.fake.reads.data[0], app.fake.thumbs.data[0].reply
+
+	session.click(s, "seg0")
+	session.click(s, "seg1")
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return (^App)(s.user).fake.thumbs.count >= 2 }, "a fresh thumbnail request", BOUND)
+	if app.fake.thumbs.count < 2 { return }
+	pixels := [4]u8 {255, 0, 0, 255}
+	ui.file_reply_thumbnail(thumb, pixels[:], 1, 1)
+	ui.file_reply_read(read, transmute([]u8) string("old preview"), 11)
+	testing.expect_value(t, counts(s).thumbs_ready, 0)
+	testing.expect_value(t, len(ui.file_picker_selected(ui.file_dialog_picker(s.state))), 0)
+	testing.expect(t, session.find(s, "fb_preview_lines") == nil)
+	ui.file_reply_thumbnail(app.fake.thumbs.data[1].reply, pixels[:], 1, 1)
+	_ = session.wait_box(s, "thumb", BOUND)
+	testing.expect_value(t, counts(s).thumbs_ready, 1)
 }
 
 ////////////////////////////////

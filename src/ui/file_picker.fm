@@ -108,6 +108,8 @@ File_Picker :: struct {
 	source_places: collections.Array(platform.File_Place), // what the source knows (in places_arena)
 	places_arena:  memory.Growing_Arena,
 	dialog:        bool, // ui.file_dialog's: it holds the keys of its window (as a dialog), else only with the focus in it
+	switchable:    bool,
+	result_source: platform.Dialog_Source,
 	focus_inside:  bool, // the focus was in it at the end of its last build (its keys are read)
 	focus_held:    Key, // ... the box it was in last (still the picker's when that box is gone)
 	// its answer, given by its next build (file_picker_answer)
@@ -401,16 +403,24 @@ file_picker_focus :: proc(fp: ^File_Picker) { fp.focus_list = true }
 // Asks `fp` the request `kind` and `d` (copied) on `source` (nil: the computer's files): what it asked before is
 // given up with no answer.
 file_picker_start :: proc(fp: ^File_Picker, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, source: ^File_Source = nil) {
+	side: platform.Dialog_Source = source != nil && !file_source_is_local(source) ? .Remote: .Local
+	file_picker_start_request(fp, kind, d, source, false, side)
+}
+
+@(private)
+file_picker_start_request :: proc(fp: ^File_Picker, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, source: ^File_Source, switchable: bool, side: platform.Dialog_Source) {
 	s := fp.state
 	a := os.heap_allocator()
 	_ctx_0 := context; _ctx_0.allocator = a; context = _ctx_0
 	if fp.open { file_picker_stop(fp) }
+	if switchable && !fp.switchable { thumb_cache_discard(&fp.thumbs) }
 	fp.serial += 1
 	fp.open    = true
-	fp.kind    = kind
-	fp.d       = platform.file_dialog_clone(d, a)
-	fp.source  = source != nil ?source^: local_files()
-	fp.sep     = fp.source.separator != 0 ?fp.source.separator: '/'
+	fp.switchable, fp.result_source = switchable, side
+	fp.kind   = kind
+	fp.d      = platform.file_dialog_clone(d, a)
+	fp.source = source != nil ?source^: local_files()
+	fp.sep    = fp.source.separator != 0 ?fp.source.separator: '/'
 	// (cleared as the last dialog's list was: a multi one has its set to empty)
 	list_selection_clear(&fp.table.vl)
 	fp.table.vl.multi = kind == .Open && d.multiple
@@ -433,7 +443,7 @@ file_picker_start :: proc(fp: ^File_Picker, kind: platform.File_Dialog_Kind, d: 
 	fp.answered = false
 	platform.dialog_result_destroy(&fp.answer, a)
 	// what this remember_id remembers: its size, its split, its sort, hidden files, the folder it was left in
-	m        := file_memory_of(&s.files.memory, d.remember_id)
+	m        := file_picker_memory(fp)
 	fp.size   = m != nil ?m.size: Vec2 {}
 	fp.split  = m != nil && m.split > 0 ?m.split: FILE_PREVIEW_DEFAULT_EM
 	fp.hidden = m != nil && m.hidden
@@ -446,7 +456,8 @@ file_picker_start :: proc(fp: ^File_Picker, kind: platform.File_Dialog_Kind, d: 
 	if m != nil { fp.table.zoom = m.zoom }
 	fp.table.shown[FILE_COLUMN_SIZE]     = .Size in fp.source.caps
 	fp.table.shown[FILE_COLUMN_MODIFIED] = .Modified in fp.source.caps
-	file_local_warm(s) // (the computer's places)
+	remote_only := switchable && side == .Remote
+	if !remote_only { file_local_warm(s) }
 	file_picker_places_refresh(fp)
 	// (the order: the folder asked, the one this dialog was left in, the system's folder asked, the source's start)
 	start := d.start_dir
@@ -454,6 +465,7 @@ file_picker_start :: proc(fp: ^File_Picker, kind: platform.File_Dialog_Kind, d: 
 	if start == "" { start = file_picker_known(fp) }
 	if start == "" && fp.source.start != nil { start = fp.source.start(&fp.source, context.temp_allocator) }
 	if start == "" && fp.source_places.count > 0 { start = fp.source_places.data[0].path }
+	if start == "" && remote_only { start = string([]u8 { fp.sep }) }
 	// (the computer's folders are read on the chores: the dialog starts once they are known, file_picker_local_ready)
 	if start != "" { file_picker_go(fp, start) }
 }
@@ -472,7 +484,7 @@ file_choice_first :: proc(ch: platform.File_Choice) -> int {
 // The computer's places came (file_local_warm): shown, and the dialog that waited for its first folder starts.
 @(private)
 file_picker_local_ready :: proc(fp: ^File_Picker) {
-	if !fp.open { return }
+	if !fp.open || (fp.switchable && fp.result_source == .Remote) { return }
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	file_picker_places_refresh(fp)
 	if fp.folder != "" { return }
@@ -515,7 +527,8 @@ file_picker_stop :: proc(fp: ^File_Picker) {
 	fp.open, fp.asking, fp.asked = false, false, false
 	fp.ask_views = nil
 	fp.serial   += 1 // (a reply still on its way is of no request now)
-	fp.answered  = false
+	if fp.switchable { thumb_cache_discard(&fp.thumbs) }
+	fp.answered = false
 	platform.dialog_result_destroy(&fp.answer, a)
 	collections.clear(&fp.choice_values)
 	platform.file_dialog_free(&fp.d, a)
@@ -549,6 +562,9 @@ file_picker_stop :: proc(fp: ^File_Picker) {
 	fp.table.highlight = fp.table.query
 	fp.made       = false
 	fp.new_folder = false
+	fp.filter_key, fp.name_key, fp.new_key = 0, 0, 0
+	fp.focus_inside, fp.focus_held         = false, 0
+	fp.open_key, fp.open_ok = {}, false
 	shell_menu_clear(&fp.shell)
 	fp.shell_was_open = false
 	open_with_clear(&fp.open_with)
@@ -564,7 +580,7 @@ file_picker_answer :: proc(fp: ^File_Picker, status: platform.Dialog_Status, pat
 	if !fp.open { return }
 	a := os.heap_allocator()
 	platform.dialog_result_destroy(&fp.answer, a)
-	r := platform.Dialog_Result {status = status, filter = fp.type_index}
+	r := platform.Dialog_Result {status = status, filter = fp.type_index, source = fp.result_source}
 	if len(paths) > 0 {
 		r.paths = (memory.make_slice(string, len(paths), a) or_else nil)
 
@@ -1309,7 +1325,7 @@ file_picker_bar_suggest :: proc(fp: ^File_Picker) {
 	}
 
 	recent := collections.array_make(Path_Bar_Entry, 0, context.temp_allocator)
-	if m := file_memory_of(&fp.state.files.memory, fp.d.remember_id); m != nil {
+	if m := file_picker_memory(fp); m != nil {
 		for r in collections.to_slice(&m.recent) { collections.append(&recent, Path_Bar_Entry { name = file_path_name(r, fp.sep), icon = lucide.HISTORY, path = r, branch = true }) }
 	}
 	groups := [2]Path_Bar_Group {{title = i18n.tr("Places"), entries = collections.to_slice(&places)}, {title = i18n.tr("Recent"), entries = collections.to_slice(&recent)}}

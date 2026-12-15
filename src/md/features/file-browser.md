@@ -160,8 +160,8 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
   several files. The preview pane is the same in every view. The person can close it (its button, Alt+P, as
   Windows Explorer's preview pane); it stays closed for that `remember_id`, and a closed preview reads no file.
 - **A thumbnail is a call of the source, kept in the picker's `Thumb_Cache`** ([thumbnails.md](thumbnails.md)). Its
-  answer is the only one not dropped by the request's serial (only by the picker's id): a file's picture is good for the
-  next request too.
+  answer can reach a later request in a single-source picker. In a switchable dialog, the request's serial protects
+  the thumbnail lookup and the reply. Clear outstanding requests when the picker stops.
 - **A picture's texture is made at the first draw.** The build has no renderer; the draw callback has it.
 - **`dialog_test_hook` still answers for the computer's files.** The end-to-end tests of programs set it.
 - **The memory is in memory for the run; a file only when the program gives one** (`file_dialog_memory`). The toolkit

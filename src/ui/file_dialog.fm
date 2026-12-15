@@ -31,6 +31,14 @@ File_Dialog_Done :: proc(r: platform.Dialog_Result, user: rawptr)
 // program's sources too), or the system's (a preference of the person: general.file_dialog).
 File_Dialogs :: enum u8 { Toolkit, System }
 
+// Enables a choice between the computer's files and one remote source in the toolkit's dialog.
+File_Dialog_Sources :: struct {
+	remote: ^File_Source,
+	remote_start_dir:   string,
+	remote_remember_id: string,
+	initial: platform.Dialog_Source,
+}
+
 set_file_dialogs :: proc(s: ^State, d: File_Dialogs) { s.file_dialogs = d }
 
 file_dialogs :: proc(s: ^State) -> File_Dialogs { return s.file_dialogs }
@@ -44,6 +52,10 @@ File_Dialog_Host :: struct {
 	user:     rawptr,
 	views:    ^Views, // where its view is: its owner window's
 	instance: string, // its view's instance: its owner window's (heap)
+	local_options: platform.File_Dialog,
+	remote:        File_Source,
+	remote_start_dir, remote_remember_id: string,
+	visited: [platform.Dialog_Source]bool,
 }
 
 // Shows a file dialog with no wait here; `done(result, user)` comes at a next build of `s`, on its thread. The strings
@@ -52,10 +64,11 @@ File_Dialog_Host :: struct {
 // is the system's: the system's dialogs are modal loops (Windows) or another process (zenity, kdialog, the portal) that
 // this thread would wait for, the window frozen meanwhile, so it runs on the chores. A dialog asked while the picker
 // shows another one cancels that one. With platform.dialog_test_hook set (a program's end-to-end test), the hook
-// answers for the computer's files, whichever dialog is chosen.
-file_dialog :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, done: File_Dialog_Done, user: rawptr = nil, source: ^File_Source = nil) {
-	if source != nil || (s.file_dialogs == .Toolkit && platform.dialog_test_hook == nil) {
-		file_dialog_open(s, kind, d, done, user, source)
+// answers for the computer's files in a single-source dialog. With sources.remote, the toolkit shows both sources.
+// The source descriptor and strings are copied. The remote source's user data must live until the dialog closes.
+file_dialog :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, done: File_Dialog_Done, user: rawptr = nil, source: ^File_Source = nil, sources: File_Dialog_Sources = {}) {
+	if sources.remote != nil || source != nil || (s.file_dialogs == .Toolkit && platform.dialog_test_hook == nil) {
+		file_dialog_open(s, kind, d, done, user, source, sources)
 		return
 	}
 	a := os.heap_allocator()
@@ -108,7 +121,7 @@ file_dialog_picker :: proc(s: ^State) -> ^File_Picker {
 }
 
 @(private = "file")
-file_dialog_open :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, done: File_Dialog_Done, user: rawptr, source: ^File_Source) {
+file_dialog_open :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, done: File_Dialog_Done, user: rawptr, source: ^File_Source, sources: File_Dialog_Sources) {
 	dh := &file_pickers_of(s).dialog
 	fp := &dh.picker
 	if fp.state == nil {
@@ -119,9 +132,42 @@ file_dialog_open :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform
 	if dh.open { file_picker_answer(fp, .Cancelled) }
 	dh.open = true
 	dh.done, dh.user = done, user
-	file_picker_start(fp, kind, d, source)
-	file_picker_focus(fp)
-	file_dialog_view_open(dh, s)
+	if sources.remote != nil {
+		a := os.heap_allocator()
+		dh.local_options = platform.file_dialog_clone(d, a)
+		dh.remote        = sources.remote^
+		dh.remote_start_dir   = (strings.clone(sources.remote_start_dir, a) or_else "")
+		dh.remote_remember_id = (strings.clone(sources.remote_remember_id, a) or_else "")
+		file_dialog_start_source(dh, kind, sources.initial)
+	} else {
+		file_picker_start(fp, kind, d, source)
+	}
+	if dh.open { file_dialog_view_open(dh, s) }
+}
+
+@(private = "file")
+file_dialog_start_source :: proc(dh: ^File_Dialog_Host, kind: platform.File_Dialog_Kind, side: platform.Dialog_Source) {
+	d := dh.local_options
+	source: ^File_Source
+	if side == .Remote {
+		source = &dh.remote
+		d.start_dir, d.remember_id = dh.remote_start_dir, dh.remote_remember_id
+		d.start_known, d.places    = .None, nil
+	}
+	if dh.visited[side] { d.start_dir = "" }
+	file_picker_start_request(&dh.picker, kind, d, source, true, side)
+}
+
+// Keep the view and its callback. Only the picker request changes.
+@(private)
+file_dialog_switch_source :: proc(fp: ^File_Picker) {
+	dh := &fp.state.files.dialog
+	if !dh.open || !fp.switchable || fp != &dh.picker { return }
+	file_picker_sort_back(fp)
+	file_memory_remember(fp, "")
+	dh.visited[fp.result_source] = fp.folder != ""
+	side: platform.Dialog_Source = fp.result_source == .Local ? .Remote: .Local
+	file_dialog_start_source(dh, fp.kind, side)
 }
 
 // The picker answered (file_picker_answer): the dialog closes, then `done` gets the answer, once (`done` may ask for
@@ -145,6 +191,11 @@ file_dialog_close :: proc(dh: ^File_Dialog_Host) {
 	if !dh.open { return }
 	dh.open = false
 	file_picker_stop(&dh.picker)
+	a := os.heap_allocator()
+	platform.file_dialog_free(&dh.local_options, a)
+	memory.free(dh.remote_start_dir, a)
+	memory.free(dh.remote_remember_id, a)
+	dh.remote, dh.remote_start_dir, dh.remote_remember_id, dh.visited = {}, "", "", {}
 	if dh.views != nil { view_close(dh.views, FILE_DIALOG_VIEW, dh.instance) }
 }
 

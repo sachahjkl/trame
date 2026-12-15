@@ -1,5 +1,7 @@
 # File dialogs and shell actions (`src/platform/dialogs.fm`)
 
+`Dialog_Result.source` is `.Local` for system file dialogs. A [toolkit file dialog](file-browser.md) can return `.Remote`.
+
 The system's Open, Save and folder dialogs, and handing a URL or a file to the system, behind an API of the toolkit's
 own. A program asks `ui.file_dialog`, which shows the toolkit's own browser ([file-browser.md](file-browser.md)) unless
 the person chose the system's (`general.file_dialog`); these are what it calls then. `File_Dialog.places` is the

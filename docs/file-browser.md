@@ -27,12 +27,30 @@ ui.file_dialog(&app.ui, .Open, {owner = win, title = "Open an image", filters = 
 // A server's files: the program's source, and places of its own.
 places := []platform.File_Place{{name = "Last session", path = "/home/me/work"}}
 ui.file_dialog(&app.ui, .Folder, {title = "Start a session in", remember_id = "new_session", places = places}, done, app, source = &app.server_files)
+
+// Let the user switch between local files and the server's files.
+ui.file_dialog(&app.ui, .Open, {remember_id = "open_local"}, done, app,
+    sources = {remote = &app.server_files, remote_start_dir = "/work", remote_remember_id = "open_server", initial = .Remote})
 ```
 
 `done(result, user)` comes on the interface's thread, once: `Chosen` with the paths, or `Cancelled` (the Cancel button,
-Escape, the close button, a press outside the dialog). The paths are the source's (absolute, with its separators as it
-gave them). A dialog asked while another one shows cancels that one. With `platform.dialog_test_hook` set (a program's
-end-to-end test) the hook answers for the computer's files, as it did for the system's dialogs.
+Escape, the close button, a press outside the dialog). Use `result.source` (`.Local` or `.Remote`) to handle the paths.
+All the paths use that source's path rules. A dialog asked while another one shows cancels that one.
+With `platform.dialog_test_hook` set, the hook answers for a local-only dialog.
+
+### Local and remote files
+
+Set `File_Dialog_Sources.remote` to show **This computer** and **Server** in the toolbar.
+This option uses the toolkit's dialog, even if the user selected the system's dialog.
+Leave the single-source `source` parameter unset. If `sources.remote` is nil, the existing single-source modes apply.
+
+- `initial` selects the first source. The default is `.Local`.
+- `d.start_dir`, `d.start_known`, `d.places` and `d.remember_id` apply to local files.
+- `remote_start_dir` and `remote_remember_id` apply to remote files. Choose a stable ID for each remote location.
+- Each source keeps its own last folder and recent folders. An explicit start folder takes priority on a new dialog.
+  When switching back in the same dialog, the picker returns to the folder left on that source.
+- A source change clears the selection, navigation history, edits and preview. Replies from the old request are ignored.
+- The dialog copies the source descriptor and the option strings. Keep the source's user data valid while the dialog is open.
 
 ## A picker in a program's layout
 
