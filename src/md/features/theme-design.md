@@ -9,6 +9,9 @@ The decision: a theme carries its look as data (`Theme_Look`, in `Theme_Def.look
 of data, with no finish of its own. The work goes in layers, in the order of the finding's gaps. Each layer leaves every
 existing theme looking as it did: the pixel baselines do not move.
 
+The `theme_shots` tool reads the names from the top-level `THEMES` literal without importing the interface.
+It uses the Formula parser so a change to whitespace or comments cannot change which names it reads.
+
 ## The finding, and where each gap went
 
 The experiment's file stays on its branch; what it found is here. Its gaps, each with the value that decided it then:
