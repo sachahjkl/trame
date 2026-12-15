@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.421.0] - 2026-12-15 14:54
+
+### Added
+- **Custom Markdown blocks.** Programs can recognize their own standalone lines in Markdown. Each match supplies literal text, an optional link and a custom renderer for full previews and viewports.
+
 ## [0.420.0] - 2026-12-15 13:45
 
 ### Added
@@ -6268,6 +6273,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.421.0]: https://github.com/sachahjkl/trame/releases/tag/v0.421.0
 [0.420.0]: https://github.com/sachahjkl/trame/releases/tag/v0.420.0
 [0.419.0]: https://github.com/sachahjkl/trame/releases/tag/v0.419.0
 [0.418.0]: https://github.com/sachahjkl/trame/releases/tag/v0.418.0
