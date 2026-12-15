@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.423.0] - 2026-12-15 18:12
+
+### Added
+- **SVG raster effects.** Draw SVG logos with gradient fills and strokes, rounded clips, group opacity and nested shadows through `svg.raster`.
+
 ## [0.422.0] - 2026-12-15 17:35
 
 ### Added
@@ -6285,6 +6290,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.423.0]: https://github.com/sachahjkl/trame/releases/tag/v0.423.0
 [0.422.0]: https://github.com/sachahjkl/trame/releases/tag/v0.422.0
 [0.421.0]: https://github.com/sachahjkl/trame/releases/tag/v0.421.0
 [0.420.0]: https://github.com/sachahjkl/trame/releases/tag/v0.420.0
