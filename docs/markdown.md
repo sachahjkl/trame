@@ -75,6 +75,7 @@ Every field may stay zero.
 | `user` | what the procedures are given |
 | `link(user, url)` | a link clicked or chosen with Enter (nil: links open nothing). The target is as written: a program checks it before it hands it to the system |
 | `link_context(user, url)` | a right press on a link, including any visible line of a wrapped link. The callback receives the target as written |
+| `image(user, id, image: Image)` | builds the visual for an inline image, before its clickable caption (nil: the caption alone) |
 | `code(user, id, c: Code)` | a fenced block, built in its place: its language, text, highlighted runs, whether its fence closed, a version for `rich_paragraph`, its number among the fenced blocks (`fence`: a diagram laid out ahead is found by it) (a diagram, a header with a copy button). nil: `code_block` |
 | `diagrams` | `^Diagrams`: a closed ```` ```mermaid ```` block shows its diagram (below). nil: its text |
 | `frame(user, box, kind)` | paints the box a table or a code block sits in (nil: its colour, rounded) |
@@ -86,6 +87,22 @@ Build the menu after the Markdown view. Copy the target if the menu needs it aft
 The right press uses `ui.context_take` and does not activate the link.
 If the pointer is outside a link or the callback is nil, the parent can take the press.
 This applies to both `view` and `viewport`, including links in table cells.
+
+## Images
+
+Use `![alt](https://example.org/image.png)` for an image with a clickable caption. If the alt text is empty, the caption uses the file name.
+The caption uses `link` and `link_context` with the original target. The text before and after the caption keeps its place.
+The caption appears once in the runs returned by `block_runs`.
+
+Set `View_Options.image` to build the visual. `Image` holds the original `url`, the `alt` text and the displayed `label`.
+The callback borrows these strings and its ID for the call. The ID uses the document ID, block number and image occurrence.
+For a table cell, the ID also includes the row and column.
+Build the visual within the available width. Leave its text unselectable to keep the caption as the only copy text.
+If the visual has its own action, give it an accessible name and handle its input in the callback.
+Trame does not load the image. Keep the loading and texture state in the program.
+
+The viewport builds images in its visible range, overscan and retained selection endpoints.
+It measures the height of the visual with the block. The callback can stop running while a block is outside these ranges.
 
 ## Tables
 

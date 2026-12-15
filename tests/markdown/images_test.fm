@@ -1,0 +1,160 @@
+#module markdown_test
+
+#import "std:collections"
+#import "std:strings"
+#import "std:testing"
+#import "trame:markdown"
+#import "trame:platform"
+#import "trame:testkit/session"
+#import "trame:ui"
+
+@(test)
+view_builds_image_visuals_and_keeps_captions_in_the_text :: proc(t: ^testing.T) {
+	image_preview(t, false)
+}
+
+@(test)
+viewport_rebuilds_image_visuals_with_the_same_ids :: proc(t: ^testing.T) {
+	image_preview(t, true)
+}
+
+@(test)
+table_images_use_distinct_cell_ids :: proc(t: ^testing.T) {
+	source :: "| First | Second |\n|---|---|\n| ![A](image.png) | ![B](image.png) |\n"
+	doc: markdown.Doc
+	defer markdown.doc_destroy(&doc)
+	s := session.start(t, { size = { 580, 400 }, no_renderer = true, user = &doc, build = proc(s: ^session.Session) {
+				markdown.view((^markdown.Doc)(s.user), "table", source, { image = proc(user: rawptr, id: string, image: markdown.Image) {
+							ui.next({width = ui.px(8), height = ui.px(8)})
+							ui.build_box({}, id)
+						}})
+			}})
+	a := session.wait_box(s, "table_b0_r1_c0_image_0")
+	b := session.wait_box(s, "table_b0_r1_c1_image_0")
+	if a == nil || b == nil { return }
+	testing.expect(t, a.key != b.key, "table image keys include the column")
+	table := markdown.table_of(&doc, 0, {}, {})
+	testing.expect_value(t, ui.rich_text(markdown.table_cell(table, 1, 0)), "A")
+	testing.expect_value(t, ui.rich_text(markdown.table_cell(table, 1, 1)), "B")
+}
+
+@(private = "file")
+image_preview :: proc(t: ^testing.T, virtual: bool) {
+	target :: "/tmp/opencode/missing-preview-fixture.png"
+	source :: "Before ![First](" + target + ") middle ![](" + target + ") after."
+	logical :: "Before First middle missing-preview-fixture.png after."
+	Run :: struct {
+		doc:        markdown.Doc,
+		source:     string,
+		virtual:    bool,
+		page:       ^ui.Box,
+		seen:       [2]bool,
+		targets_ok: bool,
+		wrong_id:   bool,
+		contexts, activations: int,
+		destinations_ok:       bool,
+		matches, highlights:   int,
+	}
+	r       := Run {virtual = virtual, targets_ok = true, destinations_ok = true}
+	tail    := strings.repeat("\n\nOffscreen paragraph.", 80, context.temp_allocator) or_else ""
+	r.source = strings.concatenate({source, tail}, context.temp_allocator) or_else ""
+	defer markdown.doc_destroy(&r.doc)
+	if virtual { markdown.viewport_prepare(&r.doc, r.source) } else { markdown.read(&r.doc, r.source) }
+	runs := markdown.block_runs(&r.doc, 0, {})
+	if !testing.expect_value(t, len(runs), 5) { return }
+	testing.expect_value(t, ui.rich_text(runs), logical)
+	testing.expect_value(t, runs[1].link, target)
+	testing.expect_value(t, runs[3].link, target)
+
+	s := session.start(t, { size = { 580, 400 }, no_renderer = true, user = &r, build = proc(s: ^session.Session) {
+				r := (^Run)(s.user)
+				ui.next({width = ui.px(500), height = ui.px(370), axis = .Y})
+				r.page = ui.build_box({.Clip, .View_Scroll_Y, .Allow_Overflow_Y}, "###page")
+				if ui.parent(r.page) {
+					o := markdown.View_Options { user = r, image = proc(user: rawptr, id: string, image: markdown.Image) {
+							r := (^Run)(user)
+							switch id {
+							case "###picture_0_b0_image_0": r.seen[0] = image.alt == "First" && image.label == "First"
+							case "###picture_0_b0_image_1": r.seen[1] = image.alt == "" && image.label == "missing-preview-fixture.png"
+							case: r.wrong_id = true
+							}
+							r.targets_ok = r.targets_ok && image.url == target
+							ui.a11y({role = .Image, name = image.label})
+							ui.next({width = ui.px(100), height = ui.px(28)})
+							ui.build_box({}, id)
+						}, link = proc(user: rawptr, url: string) {
+							r := (^Run)(user)
+							r.activations    += 1
+							r.destinations_ok = r.destinations_ok && url == target
+						}, link_context = proc(user: rawptr, url: string) {
+							r := (^Run)(user)
+							r.contexts       += 1
+							r.destinations_ok = r.destinations_ok && url == target
+						}}
+					if r.virtual { _, _ = markdown.viewport(&r.doc, "picture_0", r.page, o) }
+					else { markdown.view(&r.doc, "picture_0", r.source, o) }
+				}
+				ui.find_bar(r.page)
+				r.matches, r.highlights = ui.find_count(), len(ui.find_matches())
+			}})
+	visual  := session.wait_box(s, "picture_0_b0_image_0")
+	second  := session.wait_box(s, "picture_0_b0_image_1")
+	before  := session.wait_box(s, "picture_0_b0_text_0")
+	caption := session.wait_box(s, "picture_0_b0_image_0_caption")
+	after   := session.wait_box(s, "picture_0_b0_text_2")
+	if visual == nil || second == nil || before == nil || caption == nil || after == nil { return }
+	key := visual.key
+	testing.expect(t, r.seen[0] && r.seen[1] && r.targets_ok && !r.wrong_id, "each occurrence has its own ID and image data")
+	testing.expect(t, key != second.key, "repeated targets do not share widget keys")
+	testing.expect(t, before.rect.max.y <= visual.rect.min.y && visual.rect.max.y <= caption.rect.min.y && caption.rect.max.y <= second.rect.min.y, "visuals and captions follow source order")
+
+	session.drag(s, {before.rect.min.x + before.text_pad, session.center(before).y}, {after.rect.max.x - after.text_pad, session.center(after).y})
+	testing.expect_value(t, ui.selected_text(s.state, context.temp_allocator), logical)
+	ui.clear_selection(s.state)
+
+	point := ui.Vec2 {caption.rect.min.x + caption.text_pad + 5, session.center(caption).y}
+	session.click_at(s, point, .Right)
+	testing.expect_value(t, r.contexts, 1)
+	testing.expect_value(t, r.activations, 0)
+	session.click_at(s, point)
+	testing.expect_value(t, r.activations, 1)
+
+	ui.a11y_capture(s.state, true)
+	session.frame(s)
+	caption_node: u64
+	visuals, captions := 0, 0
+	tree := ui.a11y_tree(s.state)
+
+	for node, i in collections.to_slice(&tree.nodes) {
+		role := platform.A11y_Role(node.role)
+		if role == .Image { visuals += 1 }
+		if role != .Link { continue }
+		name := platform.a11y_node_string(tree, i, .Label)
+		if name == "First" { caption_node = node.id; captions += 1 }
+		if name == "missing-preview-fixture.png" { captions += 1 }
+	}
+
+	testing.expect_value(t, visuals, 2)
+	testing.expect_value(t, captions, 2)
+	if !testing.expect(t, caption_node != 0, "the caption exposes a named accessible link") { return }
+	ui.a11y_inject(s.state, {action = .Click, target = caption_node})
+	session.frame(s)
+	testing.expect_value(t, r.activations, 2)
+	testing.expect(t, r.destinations_ok, "the callbacks receive the original target")
+
+	ui.find_open(s.state, r.page.key, "Before First middle")
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return (^Run)(s.user).matches == 1 }, "one match across the image caption")
+	testing.expect_value(t, r.highlights, 3)
+	ui.find_close(s.state)
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return (^Run)(s.user).matches == 0 }, "the closed find clears the previous match")
+	ui.find_open(s.state, r.page.key, "missing-preview-fixture.png after.")
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return (^Run)(s.user).matches == 1 }, "one match across the second caption and the following text")
+	testing.expect_value(t, r.highlights, 2)
+	ui.find_close(s.state)
+	if virtual {
+		ui.view_jump(r.page, ui.view_limit(r.page, .Y))
+		session.wait_gone(s, "picture_0_b0_image_0")
+		ui.view_jump(r.page, 0)
+	}
+	if again := session.wait_box(s, "picture_0_b0_image_0"); again != nil { testing.expect_value(t, again.key, key) }
+}

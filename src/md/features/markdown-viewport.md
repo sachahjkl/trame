@@ -20,6 +20,15 @@ An unmeasured document needs only an estimated extent, not a hidden first layout
 Declare selection rows on the document's parent. Retain at most the two selected endpoints outside the
 normal range. Copy reads intervening text on demand, without building boxes or exposing Markdown syntax.
 
+An inline image contributes one link run in both preview modes. Use the alt text or a file name as its label.
+Keep the original target for activation and the context menu. Store the image metadata next to the cached runs.
+If the program supplies a visual, build it just before the caption, in source order.
+The visual does not contribute copy or search text. The caption and its neighbours form one logical text.
+Link the existing text boxes at build time. Join their frame-owned text only when find visits the paragraph.
+Use the block index and the occurrence within the block for identity, independent of the target and viewport range.
+The viewport measures the visual with its block. A callback can run in overscan or for a retained selection endpoint.
+It can also stop running while its block is outside those ranges. The program owns loading and texture lifetime.
+
 ## Centred reading column
 
 Tower and Plume keep widths in logical pixels before document zoom. Their scroll boxes stay full width.

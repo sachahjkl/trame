@@ -63,8 +63,11 @@ if res.scrolled { app.follow_bottom = false }   // the find moved the view to a 
 ## A view that builds all of its content
 
 A view with no rows is searched in its boxes after each layout: every label, wrapped paragraph and rich paragraph of its
-subtree (a match may span the runs of a rich paragraph, never two boxes). This is enough for a settings page, a dialog, a
-short list. A step brings the match's rect into the view.
+subtree. A step brings the match's rect into the view.
+
+If a visual divides a rich paragraph into several boxes, call `ui.rich_find_join(previous, box)` in text order.
+Pass the preceding text box and the new text box from the same frame. Find joins their text when it searches them.
+The find counts a match once even when it spans several boxes.
 
 ## A view with rows: a lazy column, a terminal, a diff
 
@@ -84,8 +87,9 @@ rows := ui.Text_Rows{
 lz := ui.lazy_begin(rows = rows)
 ```
 
-- `text(user, row, allocator, whole)`: the row's text as its `.Selectable` boxes give it, in their order (two boxes: a line
-  break between them). `whole` false is what they show now (a copy); `whole` true is what they would show with every part
+- `text(user, row, allocator, whole)`: the row's text as its `.Selectable` boxes give it, in their order.
+  A box with `.Selection_Continue` has no separator before it. Other boxes have a line break by default.
+  `whole` false is what they show now (a copy); `whole` true is what they would show with every part
   the program can open opened: a folded tool output, a long reasoning past its preview, a diagram's source. The find reads
   the whole text: what is folded is counted.
 - The find counts the rows in slices, at most `ui.FIND_ROWS_PER_FRAME` rows and `ui.FIND_BYTES_PER_FRAME` bytes a frame,
