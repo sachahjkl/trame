@@ -5,6 +5,12 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.419.0] - 2026-12-15 11:33
+
+### Added
+- **Local and remote files in one dialog.** Switch sources from the file browser toolbar. Each source keeps its own folders, and the result identifies the source of the chosen paths.
+- **Dismiss in-app toasts.** The top-right close button works with a pointer, a keyboard or a screen reader. It leaves the toast's action available on the body.
+
 ## [0.418.0] - 2026-12-15 10:31
 
 ### Added
@@ -6250,6 +6256,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.419.0]: https://github.com/sachahjkl/trame/releases/tag/v0.419.0
 [0.418.0]: https://github.com/sachahjkl/trame/releases/tag/v0.418.0
 [0.417.0]: https://github.com/sachahjkl/trame/releases/tag/v0.417.0
 [0.416.0]: https://github.com/sachahjkl/trame/releases/tag/v0.416.0
