@@ -5,6 +5,18 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.420.0] - 2026-12-15 13:45
+
+### Added
+- **Markdown images and captions**: previews show a clickable caption and let applications render the image above it. The caption uses the alt text or file name.
+
+### Changed
+- **File picker navigation**: Choose the file source above the shortcuts in Places. On narrow layouts, open the shortcuts from the Places menu above the file list. The toolbar wraps, and the dialog scrolls when the list and commands cannot fit together.
+- **File browser type filters.** Open and Save show the type control even with one filter. Turn on Show other files to see excluded files as disabled rows. Save is disabled for an excluded target. The selected type and this option stay the same when you switch sources.
+
+### Fixed
+- **Floating boxes follow their parent's final size.** A floating overlay sized with `fill()` or `pct()` keeps its content centred when a sidebar or another sibling reduces the available space.
+
 ## [0.419.0] - 2026-12-15 11:33
 
 ### Added
@@ -6256,6 +6268,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.420.0]: https://github.com/sachahjkl/trame/releases/tag/v0.420.0
 [0.419.0]: https://github.com/sachahjkl/trame/releases/tag/v0.419.0
 [0.418.0]: https://github.com/sachahjkl/trame/releases/tag/v0.418.0
 [0.417.0]: https://github.com/sachahjkl/trame/releases/tag/v0.417.0
