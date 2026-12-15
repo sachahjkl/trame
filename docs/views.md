@@ -251,18 +251,20 @@ browser, the key recorder. A box wholly transparent (`transparency` 1) is not dr
 
 - A dialog that is not resizable is as wide as what is in it asks (its title on one line, its row of buttons on one
   line), `width_em` at least, `DIALOG_MAX_WIDTH_EM` (46) at most. Past that, its title and the words of a button wrap.
-  Nothing in it is cut, nothing goes past its edge. What is in it takes its width with `fill()`.
+  What is in it takes its width with `fill()`.
 - `view_size(v, width_em, height_em)` sizes this opening's dialog (an image viewer hugs its picture): it wins over the
   size the user gave the id's dialog, a resize of this opening wins over it and is remembered, and a width past
   `DIALOG_MAX_WIDTH_EM` holds (the window's edge still does).
 - `view_size(v, width_em, height_em, min_width_em)` gives this opening a least width too (an image viewer's bar of
   buttons under its picture). The dialog is never narrower: not its size asked, not its fit to what is in it, not
   the user's grips. The window's edge still holds it. A change of the least alone keeps the user's size.
-- It stays within the window however small, and never past its bottom.
+- The window limits the dialog's width and height, even when it cannot fit the requested minimum.
+  The panel clips its contents on all four sides. Menus and popovers can extend outside the panel.
+  The scrim takes clicks outside the panel and other overlays.
 - `resizable`: the user resizes it by its edges and corners; it stays centred. A double click on an edge goes back to
   `width_em` × `height_em`. The size is remembered when the grip is let go. Its bottom right corner is square, with the
   resize grip in it. With `top`, its bottom edge follows the pointer and its top has no grips.
-- A resizable dialog of `height_em` 0 opens as tall as what is in it.
+- If `height_em` is 0, the dialog opens as tall as its content, up to the space available in the window.
 - Several dialogs can be open; the one opened last is on top. It has the keyboard: Tab goes round its own stops,
   Escape and Ctrl+W close it. A dialog that opens takes the focus, and gives it back when it closes, unless something
   else took it meanwhile.
