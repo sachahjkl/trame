@@ -40,17 +40,22 @@ With `platform.dialog_test_hook` set, the hook answers for a local-only dialog.
 
 ### Local and remote files
 
-Set `File_Dialog_Sources.remote` to show **This computer** and **Server** in the toolbar.
+Set `File_Dialog_Sources.remote` to show the **This computer** and **Server** choices at the top of **Places**.
 This option uses the toolkit's dialog, even if the user selected the system's dialog.
 Leave the single-source `source` parameter unset. If `sources.remote` is nil, the existing single-source modes apply.
 
 - `initial` selects the first source. The default is `.Local`.
 - `d.start_dir`, `d.start_known`, `d.places` and `d.remember_id` apply to local files.
-- `remote_start_dir` and `remote_remember_id` apply to remote files. Choose a stable ID for each remote location.
-- Each source keeps its own last folder and recent folders. An explicit start folder takes priority on a new dialog.
+- `remote_start_dir` and `remote_remember_id` apply to remote files. Use the remote source's `File_Source.places`
+  callback to provide its shortcuts. Choose a stable ID for each remote location.
+- Each source keeps its own last folder and recent folders. An explicit start folder takes priority on the first visit
+  to that source in each dialog.
   When switching back in the same dialog, the picker returns to the folder left on that source.
 - A source change clears the selection, navigation history, edits and preview. Replies from the old request are ignored.
 - The dialog copies the source descriptor and the option strings. Keep the source's user data valid while the dialog is open.
+
+On narrow layouts, the source dropdown and the **Places** menu appear above the file list. The toolbar wraps.
+If the dialog is too short to show the commands and the list together, scroll the dialog body.
 
 ## A picker in a program's layout
 

@@ -70,6 +70,13 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
 - **The computer's places are read once per State, on the chores** (`File_Local`). `known_folder_path` and the drives
   are system calls. Refused: a process global (the rule: what is one app's lives in its State). `local_places` reads
   the thread's State for this reason.
+- **The source belongs with Places.** Keep the source dropdown above the scrollable shortcuts. Its box key stays
+  stable when the request changes, so the keyboard can stay on the dropdown. The shortcuts and list use request keys
+  to prevent input or scroll state from crossing sources. When the rail leaves too little room for the list, place
+  the navigation above the list and move the shortcuts into a Places menu. Wrap the toolbar in this layout.
+  If the dialog is too short for the wrapped controls and one file row, scroll its body.
+- **An explicit remote start folder wins on the first visit in each dialog.** When the user returns to that source
+  in the same dialog, use the last folder left on it. Load the remote shortcuts through `File_Source.places`.
 - **The local time's offset is the toolkit's, not the picker's** (`timefmt.local_offset_minutes`). It is the
   machine's, one per process: a global of class `process`, read by one thread `ui.init` starts, again each minute (a
   zone or a daylight saving change during a run). The picker, the scroll marks and every program read the same value.
