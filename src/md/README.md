@@ -43,6 +43,8 @@ and its memory, the views, the texts in the user's language.
   invalidating an exception. A change to a token or a comment in the matched fragment still requires review.
 - The Lucide generator emits formatted Formula directly. CI compares its output to the checked-in source byte for byte,
   so generation needs no second command and CI still detects edits to the generated file.
+- Formula shares immutable `#load` data across inlined calls and compiler workers. Keep font data in its owning module.
+  The compiler can then emit one copy per binary without a runtime font registry.
 
 ## File Index
 
