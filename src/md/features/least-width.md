@@ -69,6 +69,16 @@ that do not float, as CSS's `gap`. It is counted in the box's size, its least an
 of cards takes `gap = {0, ITEM_GAP}`, not a spacer between each two: a card adds nothing after itself (spacing.md), and
 a forgotten spacer let two cards touch.
 
+## Floating percentages
+
+Floating excludes a child from its parent's size and shrink calculations along that axis. Its percentage still uses the
+immediate parent's final content size. Otherwise, an overlay in a pane can keep the width the pane had before the
+sidebar took its share, and place its centred children beyond the pane's centre.
+
+For a parent sized by its children, the downward pass measures floating percentages after it measures the parent.
+This keeps the requested sizes available before the shrink pass. The shrink pass updates the floating percentage
+just before it visits the child, so descendants use the corrected size. This needs no separate walk of the tree.
+
 ## What it does not do
 
 - It changes no choice of the program's. A segmented control of seven words that cannot fit stays as wide as its

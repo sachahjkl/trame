@@ -290,6 +290,10 @@ in it. Design: [src/md/features/least-width.md](../src/md/features/least-width.m
 A row or a column puts its `gap` (`next({gap = ...})`) between two children along its axis, as CSS's `gap`: a stack of
 cards takes `gap = {0, em * ui.ITEM_GAP}` instead of a spacer between each two.
 
+A child with `fixed_x` or `fixed_y` floats on that axis. It takes no space in the row or column on that axis.
+Its `fill()` or `pct()` uses the parent's final content size, including when the parent uses `children_sum()`.
+A pixel size on the floating axis stays as set.
+
 In a `flow`, a child sized as a share of the width (`fill()`, `pct`, `fill_least`) is a column: a line takes as many as
 fit at the width their content needs (at least their own `least`), then they split the rest of the line by their
 values. Two columns of cards `{kind = .Percent, value = 1, least = em * 24}` stand side by side when the page holds
