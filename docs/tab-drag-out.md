@@ -25,6 +25,8 @@ Optionally return a `Tab_Surface` from `card_surface(user, tab)` to choose the b
 Call `ui.tab_out_card(m, win)` once after all bars in each window's build.
 The source draws a 10 × 2.2 em card that fits the client. An insertion marker takes priority.
 Trame requests the capture without blocking. Without a callback it captures the original tab.
+Trame spends at most one readback attempt per source build. If the source stops drawing, a 100 ms deadline
+lets the drag start with a plain accent plate.
 
 To inspect the exact image used by the native drag, call `ui.tab_out_drag_image(m, allocator)`.
 Free the returned pixels with that allocator. The hot spot includes the shadow margin.

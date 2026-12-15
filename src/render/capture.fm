@@ -14,6 +14,7 @@
 vk :: #import "vendor:vulkan"
 #import "std:memory"
 #import "std:math"
+#import "std:os"
 
 _ :: dxgi
 
@@ -24,7 +25,14 @@ Capture_Status :: enum u8 {
 	Failed, // the device was lost, the rectangle is empty, or there was no frame to copy (Vulkan: a hidden window's swap chain gives none)
 }
 
+// One reference belongs to the caller, and one belongs to the capture on its surface. Both stay on the renderer's thread.
+Capture_Ticket :: struct {
+	references: int,
+	abandoned:  bool,
+}
+
 Capture_State :: struct {
+	ticket:    ^Capture_Ticket,
 	blocked:   bool, // a layout-only build borrows another window's renderer
 	requested: bool,
 	pending:   bool, // the copy was issued, the result not taken yet
@@ -46,11 +54,45 @@ Capture_State :: struct {
 // Asks for a copy of the next frame (`rect`: x, y, w, h in the frame's pixels; zeros: the whole frame). False: a capture
 // is already waiting to be taken. Both backends read their frame back.
 capture_request :: proc(r: ^Renderer, rect: [4]int = [4]int {}) -> bool {
+	capture_reap(r)
 	if r.capture.blocked || r.capture.requested || r.capture.pending { return false }
 	#if HAS_VULKAN { if is_vulkan(r) { vk_garbage_buffer(r, &r.vk.capture_vbuf) } } // (the last capture's copy may still be on its way: it goes after its frame)
 	#if HAS_D3D12 { if is_d3d12(r) { d12_garbage_buffer(r, &r.capture.dbuf) } }
+	capture_ticket_release(&r.capture.ticket)
 	r.capture = {requested = true, rect = rect}
 	return true
+}
+
+// A capture whose caller can abandon it after the renderer switches surfaces. Nil if no capture started.
+capture_request_ticket :: proc(r: ^Renderer, rect: [4]int) -> ^Capture_Ticket {
+	if !capture_request(r, rect) { return nil }
+	ticket, _ := memory.new(Capture_Ticket, os.heap_allocator())
+	if ticket == nil { capture_cancel(r); return nil }
+	ticket.references = 2
+	r.capture.ticket  = ticket
+	return ticket
+}
+
+// Releases the caller's ticket. The capture is cancelled when its surface is bound, or released with its surface.
+capture_abandon :: proc(r: ^Renderer, ticket: ^^Capture_Ticket) {
+	if ticket^ == nil { return }
+	ticket^.abandoned = true
+	if r != nil && r.capture.ticket == ticket^ { capture_cancel(r) }
+	capture_ticket_release(ticket)
+}
+
+@(private)
+capture_reap :: proc(r: ^Renderer) {
+	if ticket := r.capture.ticket; ticket != nil && ticket.abandoned { capture_cancel(r) }
+}
+
+@(private = "file")
+capture_ticket_release :: proc(ticket: ^^Capture_Ticket) {
+	t := ticket^
+	if t == nil { return }
+	ticket^       = nil
+	t.references -= 1
+	if t.references == 0 { memory.free(t, os.heap_allocator()) }
 }
 
 // Forgets a capture asked for (not yet copied, or copied and not yet read): the next capture_request is free to start.
@@ -58,6 +100,7 @@ capture_cancel :: proc(r: ^Renderer) {
 	#if HAS_VULKAN { if is_vulkan(r) { vk_garbage_buffer(r, &r.vk.capture_vbuf) } } // (its copy may still be on its way)
 	#if HAS_D3D12 { if is_d3d12(r) { d12_garbage_buffer(r, &r.capture.dbuf) } }
 	r.capture.requested, r.capture.pending, r.capture.failed = false, false, false
+	capture_ticket_release(&r.capture.ticket)
 }
 
 // A capture is waiting for a frame or for the GPU.
@@ -87,6 +130,7 @@ Capture_Raw :: struct {
 // capture_raw_finish on any thread (it touches nothing of the renderer).
 capture_poll_raw :: proc(r: ^Renderer, allocator: Allocator = context.allocator) -> (raw: Capture_Raw, status: Capture_Status) {
 	c := &r.capture
+	defer { if status != .Pending { capture_ticket_release(&c.ticket) } }
 	if c.failed { c.failed = false; return {}, .Failed }
 	if c.requested { return {}, .Pending }
 	if !c.pending { return {}, .None }
@@ -212,5 +256,6 @@ capture_destroy :: proc(r: ^Renderer) {
 			if r.d12.device != nil { d12_garbage_buffer(r, &r.capture.dbuf) } else { d12_buffer_free(&r.capture.dbuf) }
 		}
 	}
+	capture_ticket_release(&r.capture.ticket)
 	r.capture = {}
 }

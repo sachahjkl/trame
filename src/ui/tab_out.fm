@@ -16,12 +16,14 @@ fmt :: #import "std:format"
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
+time :: #import "std:temporal"
 
 TAB_OUT_DETACH_EM :: f32(2.5) // how far from its own bar (across it) the pointer goes before the tab leaves it
 TAB_OUT_ICON_WIDTH_PX :: 320 // the content's thumbnail in the drag icon, at most this wide ...
 TAB_OUT_ICON_HEIGHT_PX :: 200 // ... and this tall
 TAB_OUT_ICON_ALPHA :: f32(0.88) // the icon's opacity: what is under it shows through
-TAB_OUT_PICTURE_FRAMES :: 4 // the turns tab_out_run waits for the window's picture before the icon goes without it
+TAB_OUT_PICTURE_FRAMES :: 4 // pending source builds to wait through before the last readback attempt
+@(private) TAB_OUT_PICTURE_WAIT_MS :: 100
 TAB_OUT_OFF_SCREEN :: -32000 // where a moved window steps aside while the pointer is over a bar (it would hide the marker)
 TAB_OUT_MARKER_ALPHA :: f32(0.24)
 
@@ -113,7 +115,10 @@ Tab_Out :: struct {
 	preview_drawn:  bool,
 	picture:        platform.Drag_Image, // the source window's frame at the lift (Icon)
 	picture_asked:  bool,
+	picture_ticket: ^render.Capture_Ticket, // identity of the capture across renderer surface changes
 	picture_waited: int,
+	picture_pass:   u64, // the source build that last spent a readback attempt
+	picture_until:  time.Monotonic_Instant, // independent of source builds
 	tracked:        u64, // the source State's build that read the pointer last (once a build)
 	bars:     collections.Array(Tab_Out_Bar),
 	ended:    Maybe(Tab_Out_End), // an end not told yet: tab_out_run tells it between frames (the release is read in a build)
@@ -171,9 +176,9 @@ tab_out_move :: proc(m: ^Tab_Out, pos: Vec2, threshold: [2]f32, detach: f32) {
 		if m.program.open == nil && (m.transport == .Carried || (m.transport_set == nil && !platform.is_offscreen(src))) {
 			m.transport = .Icon
 		}
-		if m.transport == .Icon && m.renderer != nil && m.program.card == nil {
+		if m.transport == .Icon && m.program.card == nil && tab_out_picture_bound(m) {
 			r := m.tab_rect
-			m.picture_asked = render.capture_request(m.renderer, {int(r.min.x), int(r.min.y), max(1, int(r.max.x - r.min.x)), max(1, int(r.max.y - r.min.y))})
+			tab_out_picture_request(m, {int(r.min.x), int(r.min.y), max(1, int(r.max.x - r.min.x)), max(1, int(r.max.y - r.min.y))})
 		}
 		tab_out_say(m, i18n.tr("Tab lifted"))
 	case .Lifted:
@@ -327,14 +332,14 @@ tab_out_tell :: proc(m: ^Tab_Out) {
 
 @(private = "file")
 tab_out_reset :: proc(m: ^Tab_Out) {
-	if m.picture_asked && m.renderer != nil && m.renderer.surface_handles == platform.native_surface_handles(m.from.window) {
-		render.capture_cancel(m.renderer)
-	}
+	if m.picture_until != 0 { platform.wait_deadline_clear(m) }
+	tab_out_picture_abandon(m)
 	memory.free(m.picture.rgba, context.allocator)
 	m.phase, m.out, m.started, m.tab, m.dropped = .Idle, false, false, 0, false
 	m.from, m.place, m.window, m.window_grab    = {}, {}, nil, {}
 	m.preview_drawn = false
-	m.picture, m.picture_asked, m.picture_waited = {}, false, 0
+	m.picture, m.picture_waited     = {}, 0
+	m.picture_pass, m.picture_until = 0, 0
 	m.announce = ""
 }
 
@@ -483,9 +488,8 @@ tab_out_track :: proc(m: ^Tab_Out, s: ^State) {
 	// The source surface is bound here. Between frames the renderer can hold another window.
 	// If no frame was submitted, the old rectangle can now contain the document or a marker.
 	// Only abandon an unsubmitted request. A GPU copy already in flight still holds the card.
-	if m.program.card != nil && m.picture_asked && m.renderer != nil && m.renderer.capture.requested {
-		render.capture_cancel(m.renderer)
-		m.picture_asked = false
+	if m.program.card != nil && m.picture_asked && tab_out_picture_bound(m) && m.renderer.capture.ticket == m.picture_ticket && m.renderer.capture.requested {
+		tab_out_picture_abandon(m)
 	}
 	tab_out_picture_poll(m)
 	if key_press(.Escape) { tab_out_cancel(m); return }
@@ -556,8 +560,8 @@ tab_out_card :: proc(m: ^Tab_Out, win: ^platform.Window) {
 	card := build_box({.Floating_X, .Floating_Y, .Draw_Background, .Draw_Border, .Draw_Shadow, .Clip}, "###tab_out_card")
 	card.fixed_pos = at
 	if parent(card) { m.program.card(m.program.user, m.tab) }
-	if m.renderer != nil && !m.picture_asked && !platform.drag_image_valid(m.picture) {
-		m.picture_asked = render.capture_request(m.renderer, {int(at.x), int(at.y), int(size.x), int(size.y)})
+	if !m.picture_asked && !platform.drag_image_valid(m.picture) && tab_out_picture_bound(m) {
+		tab_out_picture_request(m, {int(at.x), int(at.y), int(size.x), int(size.y)})
 		if m.picture_asked { s.anim_busy = true; wake_within(s, 1) }
 	}
 }
@@ -572,7 +576,6 @@ tab_out_run :: proc(m: ^Tab_Out) {
 	tab_out_tell(m)
 	defer tab_out_tell(m)
 	if m.phase != .Lifted || !m.out || m.started { return }
-	if m.renderer != nil && m.renderer.surface_handles == platform.native_surface_handles(m.from.window) { tab_out_picture_poll(m) }
 	switch m.transport {
 	case .Window:
 		m.started = true
@@ -583,10 +586,18 @@ tab_out_run :: proc(m: ^Tab_Out) {
 		if m.program.open != nil { m.window, m.window_grab = m.program.open(m.program.user, m.tab) }
 		tab_out_system_drag(m, nil)
 	case .Icon:
-		if m.picture_asked && !platform.drag_image_valid(m.picture) && m.picture_waited < TAB_OUT_PICTURE_FRAMES {
-			m.picture_waited += 1
-			return
+		tab_out_picture_poll(m)
+		if m.picture_asked && m.picture_waited <= TAB_OUT_PICTURE_FRAMES {
+			now := time.monotonic_now()
+			if m.picture_until == 0 {
+				m.picture_until = time.monotonic_advance(now, TAB_OUT_PICTURE_WAIT_MS * time.Millisecond)
+				// Wake the host loop even when the source schedules no more frames.
+				platform.wait_deadline_set(TAB_OUT_PICTURE_WAIT_MS, proc(user: rawptr) {}, m)
+			}
+			if time.monotonic_diff(now, m.picture_until) > 0 { return }
 		}
+		if m.picture_until != 0 { platform.wait_deadline_clear(m); m.picture_until = 0 }
+		tab_out_picture_abandon(m)
 		m.started = true
 		icon     := tab_out_drag_image(m)
 		defer memory.free(icon.rgba, context.allocator)
@@ -595,15 +606,41 @@ tab_out_run :: proc(m: ^Tab_Out) {
 }
 
 @(private = "file")
+tab_out_picture_bound :: proc(m: ^Tab_Out) -> bool {
+	return m.renderer != nil && m.from.window != nil && m.renderer.surface_handles == platform.native_surface_handles(m.from.window)
+}
+
+@(private = "file")
+tab_out_picture_request :: proc(m: ^Tab_Out, rect: [4]int) {
+	m.picture_ticket = render.capture_request_ticket(m.renderer, rect)
+	m.picture_asked  = m.picture_ticket != nil
+}
+
+@(private = "file")
+tab_out_picture_abandon :: proc(m: ^Tab_Out) {
+	render.capture_abandon(m.renderer, &m.picture_ticket)
+	m.picture_asked = false
+}
+
+@(private)
 tab_out_picture_poll :: proc(m: ^Tab_Out) {
-	if !m.picture_asked || m.renderer == nil || platform.drag_image_valid(m.picture) { return }
+	if !m.picture_asked || !tab_out_picture_bound(m) { return }
+	if m.renderer.capture.ticket != m.picture_ticket {
+		tab_out_picture_abandon(m)
+		return
+	}
 	pixels, size, status := render.capture_poll(m.renderer)
-	#partial switch status {
+	switch status {
+	case .Pending:
+		if m.out && (m.picture_waited == 0 || m.picture_pass != m.tracked) {
+			m.picture_waited += 1
+			m.picture_pass    = m.tracked
+		}
 	case .Ready:
-		m.picture_asked = false
-		m.picture       = {pixels, size, {}}
+		tab_out_picture_abandon(m)
+		m.picture = {pixels, size, {}}
 	case .Failed, .None:
-		m.picture_asked = false
+		tab_out_picture_abandon(m)
 	}
 }
 

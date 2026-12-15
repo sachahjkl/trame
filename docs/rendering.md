@@ -185,6 +185,10 @@ Everything else — `frame_begin` / `frame_submit` / `frame_end`, textures, pool
 (`src/render/capture.fm`), the blend space, `set_max_frame_latency`, resize, DPI — is the same call on every system; each
 dispatches to its backend through `HAS_VULKAN` / `HAS_D3D12` and `Renderer.backend`.
 
+Use `render.capture_request_ticket` if you need to abandon a capture while another surface is bound.
+Keep the ticket until the capture ends. Call `render.capture_abandon` to release the ticket, even after reading the capture.
+The renderer cancels an abandoned capture when it binds its surface again.
+
 `render.adapter_info(&r)` says what draws the frames, for a report of slowness: the adapter's `name`, the graphics `api`
 ("Direct3D 12", "Vulkan"), and `software`, true for a software rasterizer (WARP on Windows: DXGI's vendor 0x1414 and device
 0x8C; lavapipe on Vulkan: a CPU device). It waits on nothing: Vulkan's names were read when the device was made,

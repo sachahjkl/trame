@@ -106,8 +106,13 @@ its live region.
 - Keep the tab opaque. Replace the corner pixels and outer margin before the system sees the image.
 - Each window owns its readback. Poll it in the source build, while the shared renderer holds that
   surface. Between frames the renderer can hold a different window.
-- The capture is asynchronous. `tab_out_run` waits up to `TAB_OUT_PICTURE_FRAMES` turns, then starts without it: a
-  plate of the tab's size in the accent. The icon cannot change once the drag runs.
+- The capture is asynchronous. Count at most one pending readback per source build, including the read between
+  frames if the renderer still holds the source. Calls made with another surface bound spend no attempts.
+  A short monotonic deadline limits the wait if the source stops drawing. On expiry, the accent plate takes over.
+  The icon cannot change once the drag runs.
+- The drag and its capture share a ticket. The drag can abandon the ticket after the renderer switches surfaces.
+  The renderer reaps that capture when it binds its surface again. A new capture has its own ticket, so an old
+  drag cannot cancel it. The ticket never refers to a window or to the address of a surface.
 - The theme's colours are read in the builds (`tab_out_bar`): the icon is made between frames, where no theme is
   current.
 
