@@ -653,14 +653,15 @@ Table_Tone :: enum u8 { Normal, Dim, Bad }
 
 // The rows of a reading: made anew with each reading (table_data_reset), then given to table_apply.
 Table_Data :: struct {
-	arena:  memory.Growing_Arena, // every text of the rows
-	cols:   int,
-	cells:  collections.Array(string), // row by row
-	nums:   collections.Array(f64), // row by row: what a numeric column sorts by
-	ids:    collections.Array(u64), // each row's identity: the selection follows it
-	search: collections.Array(string), // what the filter looks in, in lower case
-	tones:  collections.Array(Table_Tone),
-	groups: collections.Array(int), // row by row: the rows of a lower group come first in every sort (a file manager's folders)
+	arena:      memory.Growing_Arena, // every text of the rows
+	cols:       int,
+	cells:      collections.Array(string), // row by row
+	nums:       collections.Array(f64), // row by row: what a numeric column sorts by
+	ids:        collections.Array(u64), // each row's identity: the selection follows it
+	search:     collections.Array(string), // what the filter looks in, in lower case
+	tones:      collections.Array(Table_Tone),
+	groups:     collections.Array(int), // row by row: the rows of a lower group come first in every sort (a file manager's folders)
+	selectable: collections.Array(bool), // empty when every data row can be selected
 }
 
 table_data_reset :: proc(d: ^Table_Data, cols: int) {
@@ -673,6 +674,7 @@ table_data_reset :: proc(d: ^Table_Data, cols: int) {
 	collections.clear(&d.search)
 	collections.clear(&d.tones)
 	collections.clear(&d.groups)
+	collections.clear(&d.selectable)
 }
 
 table_data_destroy :: proc(d: ^Table_Data) {
@@ -683,6 +685,7 @@ table_data_destroy :: proc(d: ^Table_Data) {
 	collections.destroy(&d.search)
 	collections.destroy(&d.tones)
 	collections.destroy(&d.groups)
+	collections.destroy(&d.selectable)
 	d^ = {}
 }
 
@@ -822,15 +825,20 @@ table_apply :: proc(t: ^Table, d: ^Table_Data, query: string) {
 			})
 	}
 	collections.clear(&t.ids)
+	collections.clear(&t.vl.selectable)
 
-	for i in collections.to_slice(&t.rows) { collections.append(&t.ids, d.ids.data[i]) }
+	for i in collections.to_slice(&t.rows) {
+		collections.append(&t.ids, d.ids.data[i])
+		if d.selectable.count > 0 { collections.append(&t.vl.selectable, i >= d.selectable.count || d.selectable.data[i]) }
+	}
 
 	t.ids_version += 1
 	vlist_invalidate(&t.vl)
 	t.vl.sel = -1
+	rows    := table_item_rows(t)
 	if has_keep {
 		for id, i in collections.to_slice(&t.ids) {
-			if id == keep {
+			if id == keep && item_rows_selectable(rows, i) {
 				t.vl.sel = i
 				// (a cleared filter: the row comes into view; new rows of the same filter scroll nothing: the list stays where
 				// the user scrolled it. Not list_select: the rows selected with it stay selected.)
@@ -839,7 +847,20 @@ table_apply :: proc(t: ^Table, d: ^Table_Data, query: string) {
 			}
 		}
 	}
-	if t.vl.sel < 0 && q != "" && t.ids.count > 0 { list_select(&t.vl, 0) }
+	if t.vl.sel < 0 && q != "" { table_select_first(t) }
+}
+
+// A table applies the new ids before the virtual list takes its own copy.
+@(private)
+table_item_rows :: proc(t: ^Table) -> Item_Rows {
+	return {count = t.ids.count, ids = collections.to_slice(&t.ids), selectable = collections.to_slice(&t.vl.selectable)}
+}
+
+@(private)
+table_select_first :: proc(t: ^Table) {
+	rows := table_item_rows(t)
+	i    := item_rows_next(rows, -1, 1)
+	if item_rows_selectable(rows, i) { list_select(&t.vl, i) }
 }
 
 // The rows shown, by the sort's column (its number, or its text in natural order: ascii.compare_natural), ties by the
@@ -879,6 +900,7 @@ table_sort_rows :: proc(t: ^Table, d: ^Table_Data) {
 table_select_id :: proc(t: ^Table, id: u64) -> bool {
 	for v, i in collections.to_slice(&t.ids) {
 		if v == id {
+			if !item_rows_selectable(table_item_rows(t), i) { return false }
 			list_select(&t.vl, i)
 			return true
 		}
@@ -906,7 +928,7 @@ table_keys :: proc(t: ^Table) -> (ev: Table_Events) {
 	n := t.ids.count
 	if n == 0 { return }
 	// (this build's rows: a table_apply since the last build changed them, the list's copy is still the old one)
-	rows := Item_Rows {count = n, ids = collections.to_slice(&t.ids)}
+	rows := table_item_rows(t)
 	// (by the view: a row of cards in Grid, a name of its column in Columns; Left and Right stay the field's)
 	per, flow, page := table_item_flow(t)
 
@@ -918,6 +940,7 @@ table_keys :: proc(t: ^Table) -> (ev: Table_Events) {
 		for m in ([6]Move { { .Down, mods }, { .Up, mods }, { .Page_Down, mods }, { .Page_Up, mods }, { .Home, mods + { .Ctrl } }, { .End, mods + { .Ctrl } } }) {
 			if !key_press(m.key, m.mods) { continue }
 			to := item_move_target(m.key, t.vl.sel, n, per, flow, page) or { continue }
+			to  = table_selectable_target(rows, m.key, t.vl.sel, to)
 			item_selection_move(&t.vl.selection, rows, to, mods)
 			t.vl.reveal = LIST_REVEAL_FRAMES
 		}
@@ -987,7 +1010,8 @@ table_rows_build :: proc(t: ^Table, d: ^Table_Data, empty: string, em, lead_em: 
 	// Keep half a row of empty space below the last row in multi-select band lists so full lists stay band-selectable.
 	t.vl.end_space         = band_on ?math.round(row_h * 0.5): 0
 	t.vl.defer_empty_press = band_on
-	if rows, ok := vlist("###rows", &t.vl, collections.to_slice(&t.ids), ids_version = t.ids_version); ok {
+	if rows, ok := vlist_open("###rows", &t.vl, collections.to_slice(&t.ids), ids_version = t.ids_version, selectable_prepared = true); ok {
+		defer vlist_end(rows, ok)
 		// (vlist says whether the list has the keyboard; the line below makes `focused` the selection's look)
 		list_keys := t.vl.focused
 		// (the keyboard may be in a filter field, yet the selection is the window's: strong while the window is the user's)
@@ -997,9 +1021,11 @@ table_rows_build :: proc(t: ^Table, d: ^Table_Data, empty: string, em, lead_em: 
 
 		for i in rows.first..<rows.last {
 			r := t.rows.data[i]
+			selectable   := item_rows_selectable(list_rows(&t.vl), i)
 			was_selected := band_on && list_is_selected(&t.vl, i)
+			push_disabled(!selectable)
 			next({width = names ?fill(): fill_least(least), height = px(row_h)})
-			row := list_row(&t.vl, i, table_label(d, r))
+			row := list_row(&t.vl, i, table_label(d, r), selectable = selectable)
 			tip := ""
 			if parent(row.box) {
 				if names {
@@ -1012,6 +1038,7 @@ table_rows_build :: proc(t: ^Table, d: ^Table_Data, empty: string, em, lead_em: 
 					tip = table_cells(t, d, r, em, lead_em, row_h)
 				}
 			}
+			pop_disabled()
 			table_cell_tip(row, tip)
 			if i == t.vl.sel { t.sel_rect = row.box.rect }
 			if row.double_clicked { ev.activated = true }

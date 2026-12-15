@@ -52,6 +52,7 @@ Leave the single-source `source` parameter unset. If `sources.remote` is nil, th
   to that source in each dialog.
   When switching back in the same dialog, the picker returns to the folder left on that source.
 - A source change clears the selection, navigation history, edits and preview. Replies from the old request are ignored.
+- The selected type and **Show other files** stay the same when the source changes.
 - The dialog copies the source descriptor and the option strings. Keep the source's user data valid while the dialog is open.
 
 On narrow layouts, the source dropdown and the **Places** menu appear above the file list. The toolbar wraps.
@@ -123,7 +124,7 @@ Set `idle_loading` only if work starts before the first request, such as resolvi
 │ │ 📄 Documents│ │ 📄 README.md     4.2 KB    Nov 10      │ │         │ │
 │ │ (program's)│ │ ...                                    │ │         │ │
 │ │ RECENT     │ └───────────────────────────────────────┘ └─────────┘ │
-│ └────────────┘  [Name: report.txt     ] [Type: Images ▾]              │
+│ └────────────┘  [Type: Images ▾]              [◌ Show other files]   │
 │  [+ New folder]  [◌ Hidden files]                 [Cancel] [Open]     │
 └───────────────────────────────────────────────────────────────────────┘
 ```
@@ -131,11 +132,11 @@ Set `idle_loading` only if work starts before the first request, such as resolvi
 - **The path bar**: Back, Forward, Up; the folder in the toolkit's path bar ([path-bar.md](path-bar.md)): a breadcrumb
   whose parts a click enters (parts that do not fit go into a `…` menu at the left). `Ctrl+L`, or a click on the bar's
   empty end, turns it into a field with the whole path and a dropdown: the folders of the folder typed (and its files in
-  Open and Save mode: Open's of the type chosen), by fuzzy matching on what follows the last separator; then the places
+  Open and Save mode when they match the selected type), by fuzzy matching on what follows the last separator; then the places
   and the recent folders, under "Places" and "Recent". The folder shown is answered from its entries; another one is
   read through the source (`list`, with `File_Reply.bar`: a reading of its own, the list keeps the folder shown). Enter,
   or a row, goes there: a folder is entered; a path typed or a file is looked for in its folder (a folder is entered, a
-  file chosen in Open mode and named in Save mode). Tab takes the row highlighted, a folder with its separator. Escape
+  matching file chosen in Open mode and named in Save mode). Tab takes the row highlighted, a folder with its separator. Escape
   closes the dropdown, then gives the breadcrumb back, and so does the keyboard leaving the field. The search in
   subfolders stays the filter's (the toggle below): the bar lists one folder at a time.
 - **The view**: the button at the end of the bar shows the list's view and opens its menu: Details, Names, Columns,
@@ -152,9 +153,10 @@ Set `idle_loading` only if work starts before the first request, such as resolvi
   (`table_data_row`'s `group`). Columns the source does not know (`caps`) are not shown. Thousands of entries scroll
   without cost (`vlist`). A row: the icon of its kind (folder, file, image, code, archive, text, link), its name, its
   size in units (`timefmt.size`: `4.2 KB`), its date as `timefmt.moment` tells it (its time today, "yesterday", its
-  date). Hidden entries (a name that starts with `.`, or the source's flag) are shown faded when `Hidden files` is on,
-  else left out. Files that the type chosen does not take are left out (Open), or shown faded (Save, Folder: they tell
-  what is there).
+  date). Hidden entries (a name that starts with `.`, or the source's flag) are shown faded when **Hidden files** is on.
+  In Open and Save mode, **Show other files** displays files outside the selected type as disabled rows.
+  This applies to folder contents and search results in every view. Disabled rows cannot be selected, even with Ctrl+A.
+  A typed path cannot select an excluded file. Folder mode shows files as disabled rows and keeps folders available.
 - **The filter**: typing anywhere but in a field filters the list (`type_to_field`), fuzzy (`Table_Layout.fuzzy`: the
   letters in order), the matched letters marked; the arrows and Enter stay the list's while the keyboard is in it.
 - **In subfolders**: a toggle beside the filter, shown when the source can search (`File_Source.find`), on at first
@@ -177,8 +179,11 @@ Set `idle_loading` only if work starts before the first request, such as resolvi
   `initial`), in a row over the buttons: a drop-down for a choice with options, a check box for one without. Their
   values come back in `Dialog_Result.choices` (`File_Choice_Answer`: `id`, `value`, an option's id or `"true"` /
   `"false"`). The system's dialogs do not show them.
-- **The bottom**: in Save mode the name field (the suggested name selected without its extension) and the type list;
-  in Open mode the type list when there is more than one line; New folder (when the source can make one: an inline row
+- **The bottom**: Open and Save mode show **Type** when the request has at least one filter. Set `all_files` to add
+  **All files**. **Show other files** does not change the active type or **Hidden files**.
+  Save mode also shows the name field and selects the suggested name without its extension. After adding a default
+  extension if needed, Save is enabled for names that match the selected type. An exact child folder name enters it.
+  New folder (when the source can make one: an inline row
   at the top of the list, its name typed in it, Enter makes it, the folder is read again with the new one selected; the
   source's words under it when it fails); Hidden files; Cancel and the act (`Open`, `Choose`, `Save`; the program's own
   word with `File_Dialog.act`: "Start here"). The act is

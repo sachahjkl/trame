@@ -21,6 +21,15 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
 - **Distinguish hidden entries from a genuinely empty folder.** Count skipped hidden entries when building
   the rows. If every entry is hidden, offer to show them. A filter that hides every row offers Clear first.
   Keep the current folder and its cached entries for both actions.
+- **Showing other types does not add them to the selection.** The active type determines which files can be
+  selected or accepted by path. Folders stay available. The picker retains the type and the visibility option
+  when its source changes. The hidden-files control remains independent.
+- **The table uses the same eligibility in every view.** The picker computes it when it builds data rows.
+  The table updates the selection and its selectable rows when it applies changes. A quiet frame does not
+  scan the rows. The path field applies the same type rule even when the file is absent from the table.
+- **Save validates the target before it enables the button.** The button and the action share the path and extension
+  rules. An exact child folder name enters that folder, even if its name looks like an excluded file.
+  Index those names when the listing arrives, so checking the field never scans the listing.
 
 - **A picker the program owns; the dialog is one of them, in a view** ([file-picker.md](file-picker.md) gives the
   layers). A program builds a `ui.File_Picker` in its own layout, or calls `ui.file_dialog` once and nothing per

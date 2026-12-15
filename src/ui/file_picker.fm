@@ -73,6 +73,7 @@ File_Move :: enum u8 {
 File_Rows_Key :: struct {
 	entries:    u64, // the version of the entries they were made of (entries_version, or found_version)
 	hidden:     bool,
+	show_other: bool,
 	type_index: int,
 	found:      bool, // of the find's entries (fp.found), not the folder's
 }
@@ -131,6 +132,7 @@ File_Picker :: struct {
 	entries:    collections.Array(File_Entry), // the folder's (names in entries_arena)
 	entries_arena:   memory.Growing_Arena,
 	entries_version: u64,
+	save_folders:    collections.Map(string, struct {}), // exact child folder names for the Save field
 	pending:         string, // an entry to find in the next listing (the path field's last part)
 	pending_act:     bool, // ... entered or chosen; else selected
 	follow: u64, // counts the follows asked of the source (File_Source.watch): a change of an older one is dropped
@@ -161,6 +163,7 @@ File_Picker :: struct {
 	bar_listing: remote.Remote, // the bar's reading of the folder it wants (not the folder shown's)
 	bar_folder:  string, // ... that folder
 	hidden:      bool,
+	show_other:  bool,
 	preview_off: bool, // the person closed the preview (Alt+P, its button): shown again only when they open it
 	type_index:  int, // the type line chosen (len(d.filters): "All files")
 	new_folder:  bool, // the inline row of a new folder's name
@@ -261,13 +264,14 @@ file_picker_setup :: proc(fp: ^File_Picker, s: ^State) {
 	h.next_id += 1
 	fp.id      = h.next_id
 	collections.set(&h.live, fp.id, fp)
-	fp.instance = (strings.clone(fmt.temp("{:x}_{:x}", uintptr(s), fp.id), a) or_else "")
-	fp.back     = collections.array_make(string, 0, a)
-	fp.forward  = collections.array_make(string, 0, a)
-	fp.entries  = collections.array_make(File_Entry, 0, a)
-	fp.found    = collections.array_make(File_Entry, 0, a)
-	fp.rows     = collections.array_make(int, 0, a)
-	fp.by_id    = collections.map_make(u64, int, 0, a)
+	fp.instance     = (strings.clone(fmt.temp("{:x}_{:x}", uintptr(s), fp.id), a) or_else "")
+	fp.back         = collections.array_make(string, 0, a)
+	fp.forward      = collections.array_make(string, 0, a)
+	fp.entries      = collections.array_make(File_Entry, 0, a)
+	fp.save_folders = collections.map_make(string, struct {}, 0, a)
+	fp.found        = collections.array_make(File_Entry, 0, a)
+	fp.rows         = collections.array_make(int, 0, a)
+	fp.by_id        = collections.map_make(u64, int, 0, a)
 	fp.source_places = collections.array_make(platform.File_Place, 0, a)
 	fp.undo = collections.array_make(File_Trashed, 0, a)
 	fp.choice_values = collections.array_make(int, 0, a)
@@ -314,6 +318,7 @@ file_picker_destroy :: proc(fp: ^File_Picker) {
 	table_destroy(&fp.table)
 	table_data_destroy(&fp.data)
 	collections.destroy(&fp.back); collections.destroy(&fp.forward); collections.destroy(&fp.entries); collections.destroy(&fp.found); collections.destroy(&fp.rows); collections.destroy(&fp.by_id)
+	collections.destroy(&fp.save_folders)
 	collections.destroy(&fp.source_places)
 	collections.destroy(&fp.choice_values)
 	file_trashed_clear(&fp.undo)
@@ -389,7 +394,7 @@ file_picker_selected :: proc(fp: ^File_Picker, allocator: Allocator = context.te
 	chosen := file_picker_chosen(fp)
 	out    := (memory.make_slice(string, len(chosen), allocator) or_else nil)
 
-	for k, i in chosen { out[i] = fsx.path_join(fp.folder, list[k].name, fp.sep, allocator) }
+	for i, k in chosen { out[k] = fsx.path_join(fp.folder, list[i].name, fp.sep, allocator) }
 
 	return out
 }
@@ -426,6 +431,7 @@ file_picker_start_request :: proc(fp: ^File_Picker, kind: platform.File_Dialog_K
 	fp.table.vl.multi = kind == .Open && d.multiple
 	fp.table.vl.sel   = -1
 	fp.type_index     = clamp(d.filter_index, 0, max(len(d.filters) - (d.all_files ?0: 1), 0))
+	fp.show_other     = false
 	fp.made       = false
 	fp.focus_list = true
 	fp.listing_ms = clock_ms(s)
@@ -611,6 +617,7 @@ file_strings_clear :: proc(list: ^collections.Array(string)) {
 @(private)
 file_entries_clear :: proc(fp: ^File_Picker) {
 	fp.offline = false
+	collections.clear(&fp.save_folders)
 	memory.growing_arena_clear(&fp.entries_arena)
 	collections.clear(&fp.entries)
 	fp.entries_version += 1
@@ -742,6 +749,7 @@ file_picker_listed :: proc(fp: ^File_Picker, ticket: u64, entries: []File_Entry)
 	if !remote.answer(&fp.listing, ticket, .Ready) { return }
 	fp.listed_ms = clock_ms(fp.state)
 	fp.offline   = false
+	collections.clear(&fp.save_folders)
 	memory.growing_arena_clear(&fp.entries_arena)
 	collections.clear(&fp.entries)
 	ea := ui_arena_allocator(&fp.entries_arena)
@@ -751,6 +759,7 @@ file_picker_listed :: proc(fp: ^File_Picker, ticket: u64, entries: []File_Entry)
 		c     := e
 		c.name = (strings.clone(e.name, ea) or_else "")
 		collections.append(&fp.entries, c)
+		if fp.kind == .Save && c.kind == .Folder { collections.set(&fp.save_folders, c.name, {}) }
 	}
 
 	fp.entries_version += 1
@@ -760,21 +769,25 @@ file_picker_listed :: proc(fp: ^File_Picker, ticket: u64, entries: []File_Entry)
 	memory.free(fp.pending, os.heap_allocator())
 	fp.pending, fp.pending_act = "", false
 	i := file_entry_named(fp, name)
-	if i < 0 {
-		if act && fp.kind == .Save { line_edit_set(&fp.name, name) } // (a new file's name, in this folder)
-		return
+	if i >= 0 {
+		kind := fp.entries.data[i].kind
+		if act && kind == .Folder {
+			file_picker_go(fp, fsx.path_join(fp.folder, name, fp.sep))
+			return
+		}
+		if !file_picker_eligible(fp, kind, name) { return }
 	}
-	if act && fp.entries.data[i].kind == .Folder {
-		file_picker_go(fp, fsx.path_join(fp.folder, name, fp.sep))
-		return
-	}
-	if act && fp.kind == .Open {
+	if act && fp.kind == .Open && i >= 0 {
 		paths := [1]string {fsx.path_join(fp.folder, name, fp.sep)}
 		file_picker_answer(fp, .Chosen, paths[:])
 		return
 	}
-	if act && fp.kind == .Save { line_edit_set(&fp.name, name) }
-	file_picker_select_later(fp, name)
+	if act && fp.kind == .Save {
+		path, _ := file_picker_save_target(fp, name)
+		if path == "" { return }
+		line_edit_set(&fp.name, name)
+	}
+	if i >= 0 { file_picker_select_later(fp, name) }
 }
 
 @(private)
@@ -939,8 +952,9 @@ file_picker_made :: proc(fp: ^File_Picker, ticket: u64) {
 // when the filter or the sort changed: a build that changed none of them does no work in proportion to the entries.
 @(private)
 file_picker_rows :: proc(fp: ^File_Picker, sorted: bool) {
-	found  := file_picker_finds(fp)
-	key    := File_Rows_Key {entries = found ?fp.found_version: fp.entries_version, hidden = fp.hidden, type_index = fp.type_index, found = found}
+	found := file_picker_finds(fp)
+	key := File_Rows_Key {entries = found ?fp.found_version: fp.entries_version, hidden = fp.hidden, show_other = fp.show_other,
+		type_index = fp.type_index, found = found}
 	remade := false
 	if !fp.made || key != fp.made_for {
 		// (the find's rows in the order found, best first: the folder's sort set aside until they go, unless the person
@@ -967,7 +981,7 @@ file_picker_rows :: proc(fp: ^File_Picker, sorted: bool) {
 		// (the find filtered and ranked them already: the table filters nothing more, and lights the query's letters)
 		table_apply(&fp.table, &fp.data, found ?"": q)
 		fp.table.highlight = found ?fp.applied_query: fp.table.query
-		if found && fp.table.vl.sel < 0 && fp.table.ids.count > 0 { list_select(&fp.table.vl, 0) }
+		if found && fp.table.vl.sel < 0 { table_select_first(&fp.table) }
 		fp.rows_applied += 1
 	}
 	// (looked for once the folder's rows are there, not at every build: a pass over them)
@@ -989,9 +1003,8 @@ file_picker_rows_make :: proc(fp: ^File_Picker) {
 	table_data_reset(&fp.data, len(fp.columns))
 	collections.clear(&fp.rows)
 	collections.clear(&fp.by_id)
-	now     := f64(time.instant_to_unix_nanoseconds(time.instant_now()) / 1_000_000)
-	offset  := timefmt.local_offset_minutes()
-	filters := file_picker_type_filters(fp)
+	now    := f64(time.instant_to_unix_nanoseconds(time.instant_now()) / 1_000_000)
+	offset := timefmt.local_offset_minutes()
 	words := [File_Look]string {
 		.Folder = i18n.tr("Folder"), .File = i18n.tr("File"), .Image = i18n.tr("Image"), .Code = i18n.tr("Code"),
 		.Archive = i18n.tr("Archive"), .Text = i18n.tr("Text"), .Link = i18n.tr("Link"),
@@ -1006,18 +1019,12 @@ file_picker_rows_make :: proc(fp: ^File_Picker) {
 			if !found && (pass == 0) != folder { continue }
 			hidden := file_entry_hidden(e)
 			if hidden && !fp.hidden { fp.hidden_count += 1; continue }
-			tone := hidden ?Table_Tone.Dim: Table_Tone.Normal
-			if !folder {
-				// (Open: what no type of the dialog takes is not there; Save and Folder: faded, it says what is there)
-				if filters != nil && !platform.filter_matches(filters, file_path_name(e.name, fp.sep)) {
-					if fp.kind == .Open { continue }
-					tone = .Dim
-				}
-				if fp.kind == .Folder { tone = .Dim }
-			}
+			eligible := file_picker_eligible(fp, e.kind, e.name)
+			if !eligible && !fp.show_other && fp.kind != .Folder { continue }
 			id := file_row_id(e.name)
 			collections.set(&fp.by_id, id, fp.rows.count)
-			table_data_row(&fp.data, id, e.name, tone, found || folder ?0: 1)
+			table_data_row(&fp.data, id, e.name, hidden ?Table_Tone.Dim: Table_Tone.Normal, found || folder ?0: 1)
+			collections.append(&fp.data.selectable, eligible)
 			table_data_cell(&fp.data, e.name)
 			table_data_cell(&fp.data, !folder && e.size >= 0 ?timefmt.size(e.size): "", folder ? - 1: f64(e.size))
 			table_data_cell(&fp.data, e.modified > 0 ?timefmt.moment(f64(e.modified), now, offset, short = true): "", f64(e.modified))
@@ -1025,6 +1032,15 @@ file_picker_rows_make :: proc(fp: ^File_Picker) {
 			collections.append(&fp.rows, i)
 		}
 	}
+}
+
+// Folders remain available for navigation. Match a file's base name, including in a recursive search.
+@(private)
+file_picker_eligible :: proc(fp: ^File_Picker, kind: File_Kind, name: string) -> bool {
+	if kind == .Folder { return true }
+	if fp.kind == .Folder { return false }
+	filters := file_picker_type_filters(fp)
+	return filters == nil || platform.filter_matches(filters, file_path_name(name, fp.sep))
 }
 
 // The filters of the type chosen (nil: every file).
@@ -1052,17 +1068,21 @@ file_row_entry :: proc(fp: ^File_Picker, r: int) -> ^File_Entry {
 // the entries' order.
 @(private)
 file_picker_chosen :: proc(fp: ^File_Picker, allocator: Allocator = context.temp_allocator) -> []int {
-	out := collections.array_make(int, 0, allocator)
-	n   := len(file_rows_entries(fp))
-	vl  := &fp.table.vl
+	out  := collections.array_make(int, 0, allocator)
+	list := file_rows_entries(fp)
+	vl   := &fp.table.vl
 	if vl.multi {
 		for _me0 in vl.selected.entries { if _me0.state != .Occupied do continue; id := _me0.key;
-			if r, ok := collections.get(&fp.by_id, id); ok && fp.rows.data[r] < n { collections.append(&out, fp.rows.data[r]) }
+			if r, ok := collections.get(&fp.by_id, id); ok {
+				i := fp.rows.data[r]
+				if i < len(list) && file_picker_eligible(fp, list[i].kind, list[i].name) { collections.append(&out, i) }
+			}
 		}
 
 		slice.sort(collections.to_slice(&out))
-	} else if r := table_selected(&fp.table); r >= 0 && fp.rows.data[r] < n {
-		collections.append(&out, fp.rows.data[r])
+	} else if r := table_selected(&fp.table); r >= 0 && fp.rows.data[r] < len(list) {
+		i := fp.rows.data[r]
+		if file_picker_eligible(fp, list[i].kind, list[i].name) { collections.append(&out, i) }
 	}
 	return collections.to_slice(&out)
 }
@@ -1084,7 +1104,9 @@ file_picker_can_act :: proc(fp: ^File_Picker) -> bool {
 		}
 		return fp.open_ok
 	case .Folder: return fp.folder != ""
-	case .Save: return strings.trim_space(line_edit_string(&fp.name)) != "" && fp.folder != ""
+	case .Save:
+		path, _ := file_picker_save_target(fp, line_edit_string(&fp.name))
+		return path != ""
 	}
 	return false
 }
@@ -1121,7 +1143,7 @@ file_picker_act :: proc(fp: ^File_Picker) {
 @(private)
 file_picker_activate :: proc(fp: ^File_Picker, double: bool) {
 	e := file_row_entry(fp, table_selected(&fp.table))
-	if e == nil { return }
+	if e == nil || !file_picker_eligible(fp, e.kind, e.name) { return }
 	if e.kind == .Folder {
 		file_picker_go(fp, fsx.path_join(fp.folder, e.name, fp.sep))
 		return
@@ -1135,26 +1157,33 @@ file_picker_activate :: proc(fp: ^File_Picker, double: bool) {
 	}
 }
 
-// Save: the name typed, in the folder shown (a name with a separator goes to that path), with the type's extension when
-// it has none; over a file of the folder, asked first (`overwrite_prompt`). A name of a folder of this one enters it.
+// Check the target after adding the default extension. An exact child folder name enters that folder.
 @(private)
-file_picker_save :: proc(fp: ^File_Picker) {
-	typed := strings.trim_space(line_edit_string(&fp.name))
-	if typed == "" || fp.folder == "" { return }
+file_picker_save_target :: proc(fp: ^File_Picker, text: string) -> (string, bool) {
+	typed := strings.trim_space(text)
+	if typed == "" || fp.folder == "" { return "", false }
 	has_sep := strings.index_byte(typed, fp.sep) >= 0 || (fp.sep == '\\' && strings.index_byte(typed, '/') >= 0)
-	if !has_sep {
-		if i := file_entry_named(fp, typed); i >= 0 && fp.entries.data[i].kind == .Folder {
-			file_picker_go(fp, fsx.path_join(fp.folder, typed, fp.sep))
-			line_edit_set(&fp.name, file_path_name(fp.d.suggested_name, fp.sep))
-			return
-		}
-	}
+	if !has_sep && collections.has(&fp.save_folders, typed) { return fsx.path_join(fp.folder, typed, fp.sep), true }
 	path: string = switch {
 	case !has_sep: fsx.path_join(fp.folder, typed, fp.sep)
 	case file_path_root(typed, fp.sep) > 0: file_path_clean(typed, fp.sep)
 	case: file_path_clean(fsx.path_join(fp.folder, typed, fp.sep), fp.sep)
 	}
-	path  = file_picker_with_extension(fp, path)
+	path = file_picker_with_extension(fp, path)
+	if !file_picker_eligible(fp, .File, path) { return "", false }
+	return path, false
+}
+
+// Save the accepted target. Require confirmation before replacing a file when requested.
+@(private)
+file_picker_save :: proc(fp: ^File_Picker) {
+	path, folder := file_picker_save_target(fp, line_edit_string(&fp.name))
+	if path == "" { return }
+	if folder {
+		file_picker_go(fp, path)
+		line_edit_set(&fp.name, file_path_name(fp.d.suggested_name, fp.sep))
+		return
+	}
 	name := file_path_name(path, fp.sep)
 	here := file_path_trim(file_path_parent(path, fp.sep), fp.sep) == file_path_trim(fp.folder, fp.sep)
 	if fp.d.overwrite_prompt && here {
@@ -1201,6 +1230,7 @@ file_picker_type_extension :: proc(fp: ^File_Picker) -> string {
 // becomes "report.md". A name without an extension, or a type without one, stays.
 @(private)
 file_picker_type_changed :: proc(fp: ^File_Picker) {
+	fp.open_key = {}
 	if fp.kind != .Save { return }
 	ext  := file_picker_type_extension(fp)
 	name := line_edit_string(&fp.name)
@@ -1289,20 +1319,15 @@ file_picker_bar_failed :: proc(fp: ^File_Picker, ticket: u64, message: string) {
 	path_bar_failed(&fp.bar, fp.bar_folder, message)
 }
 
-// A folder's entries as the bar lists them: its folders, then its files where a file's path can be chosen (Open: of the
-// type chosen; Save), each by name; the hidden ones only with Hidden files. (Temporary memory; once per answer.)
+// The bar suggests paths the picker can accept. Hidden files are suggested only with Hidden files enabled.
 @(private = "file")
 file_picker_bar_children :: proc(fp: ^File_Picker, entries: []File_Entry) -> []Path_Bar_Entry {
-	out     := collections.array_make(Path_Bar_Entry, len(entries), context.temp_allocator)
-	filters := file_picker_type_filters(fp)
+	out := collections.array_make(Path_Bar_Entry, len(entries), context.temp_allocator)
 
 	for e in entries {
 		if file_entry_hidden(e) && !fp.hidden { continue }
 		folder := e.kind == .Folder
-		if !folder {
-			if fp.kind == .Folder { continue }
-			if fp.kind == .Open && filters != nil && !platform.filter_matches(filters, e.name) { continue }
-		}
+		if !file_picker_eligible(fp, e.kind, e.name) { continue }
 		collections.append(&out, Path_Bar_Entry {name = e.name, icon = folder ?"": file_look_icon(file_entry_look(e)), branch = folder})
 	}
 
