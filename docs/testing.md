@@ -35,6 +35,9 @@ For second windows, run `./build/run_tests lifecycle` on a virtual desktop.
 `surface_acquisition_paths` checks a failed Vulkan acquisition, reuse of the slot and cleanup in a deferred block.
 The resource contract tests check four invalid surface operations. Each diagnostic must identify the caller and the contract on `render.Surface`.
 
+Run `./build/trame desktop_tests wayland` to check resize after a skipped Vulkan present.
+The test checks the first image presented after growth and shrink, with and without an explicit `wait_for_frame`.
+
 ## Build callback contracts
 
 Run `./build/trame effects` in the development shell. The local test phase of `./build/trame ci` also runs it.

@@ -122,8 +122,9 @@ leave open:
   `TRANSFER_DST` swap chain (it faulted the same way; the draw alone did not end the faults); a frame image freed at its
   serial (the fault).
 - **The present names the region** (`VK_KHR_incremental_present` when the device offers it): the compositor composes only it.
-- **The image is acquired at `frame_begin`**, before the frame reads its input: in FIFO the acquire paces the frames. An image a
-  frame does not present (a region of nothing) stays acquired for the next one.
+- **Vulkan acquires the image at `frame_end`**, after the damage decision. A frame with no damage leaves the swap chain free to
+  follow a resize before the next present. An explicit `wait_for_frame` still reserves an image early. An unchanged frame can keep
+  that reservation, but a resize invalidates it if the next frame needs a different size.
 - **Semaphores and acquire fences**: an acquire signals both a semaphore and a fence from a ring; the semaphore is reused once the
   submit that waited for it has run, and the fence ensures the presentation engine finished signalling before teardown. The submit
   signals the image's own present semaphore, waited on by its present. Before `vk_submit` signals `present_sems[image]`, the backend
@@ -137,8 +138,8 @@ leave open:
   used for outgrown sized images too so one busy window never collects another window's resources early). Before
   `vkDestroySurfaceKHR`, every retired swap chain matching that surface is collected and destroyed. `vkDeviceWaitIdle` is no answer:
   an idle queue says nothing of the presentation engine, which may still wait for a present's semaphores (NVIDIA's Wayland WSI does,
-  and lost the device when a resize destroyed them). A swap chain is never made again while one of its images is acquired: that
-  image is presented first.
+  and lost the device when a resize destroyed them). If a resize invalidates an explicit reservation, the acquire fence proves
+  that the semaphore signal is complete. Vulkan retires the old chain without presenting its unused image.
 - **Per-window capture buffers**: each window's Vulkan capture host buffer (`capture_vbuf`) lives in `Vk_Window` and retires through
   `Vk_Garbage`, so device teardown releases every window's capture buffer before `vkDestroyDevice` and an in-flight capture on device
   loss is never freed while the copy command runs.

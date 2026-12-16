@@ -46,6 +46,9 @@ leaves a count in Direct3D's latency object that the next wait takes back. Witho
 frame deeper for each such frame, for the rest of the session
 ([src/md/infrastructure/frame-latency-object.md](../src/md/infrastructure/frame-latency-object.md)).
 
+Vulkan has no latency object. `wait_frame_slot` returns immediately.
+Vulkan acquires an image at presentation unless the caller reserves one with `wait_for_frame`.
+
 In the normal Windows loop, a press can end the DXGI slot wait. If a slot is ready, the pacer takes it without blocking.
 Mouse motion and scrolling keep waiting. If at least two counts are still owed after the drain, a press cannot end that
 wait. This limits debt added by press interruptions. Timeouts still use the same accounting. The timer wait and event

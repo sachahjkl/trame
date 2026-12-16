@@ -20,8 +20,8 @@ base :: #import "../base"
 //     The frame image keeps the last frame, so a frame of a region draws that region alone; the present then names it
 //     (VK_KHR_incremental_present), and the compositor composes only it. The pass costs the GPU a read of the frame; buffer
 //     age would spare it, at the price of a region per image of the swap chain.
-//   * The image is acquired at frame_begin (wait_for_frame), before the frame reads its input: in FIFO the acquire is what
-//     paces the frames. An image a frame did not present (a region of nothing) stays acquired for the next one.
+//   * frame_end acquires an image only when it presents. A frame with no damage leaves no image holding the old chain
+//     across a resize. wait_for_frame can reserve an image early, which a later frame of the same size can reuse.
 //   * An acquire signals one semaphore of a ring (acquire_sems), the frame's submit waits for it and signals the image's
 //     own (present_sems), which the present waits for. A semaphore of the ring is used again once the submit that waited
 //     for it has run (acquire_serial).
@@ -356,8 +356,16 @@ vk_swapchain_make :: proc(r: ^Renderer) -> bool {
 	if caps.maxImageCount > 0 { count = min(count, caps.maxImageCount) }
 	count  = min(count, VK_MAX_SWAP_IMAGES)
 	alpha := vk_surface_alpha(r, caps.supportedCompositeAlpha)
-	// (an image acquired is presented first: a retired swap chain must hold no image of ours, nor its semaphore's pending signal)
-	if v.acquired do return v.swapchain != 0
+	// A resize can supersede an explicit wait. The old image was never drawn into, but its acquire can still be signalling.
+	if v.acquired {
+		k   := v.acquire_sem
+		res := vk.WaitForFences(v.device, 1, &v.acquire_fences[k], true, vk_fence_wait_ns(v))
+		if res != .SUCCESS {
+			vk_lost(r, "vkWaitForFences (resize after acquire)", res)
+			return false
+		}
+		v.acquire_fence_used[k] = false
+	}
 	old := v.swapchain
 	info := vk.SwapchainCreateInfoKHR {
 		sType = .SWAPCHAIN_CREATE_INFO_KHR, surface = v.surface, minImageCount = count,
@@ -408,8 +416,8 @@ vk_swapchain_make :: proc(r: ^Renderer) -> bool {
 	}
 
 	v.acquire_serial, v.acquire_fence_used, v.acquire_next = {}, {}, 0
-	v.swap_extent = {int(extent.width), int(extent.height)}
-	v.present_mode, v.alpha = mode, alpha
+	v.swap_extent, v.swap_size = {int(extent.width), int(extent.height)}, r.size
+	v.present_mode, v.alpha    = mode, alpha
 	v.stale = false
 	if render_trace() { fmt.eprint("render: vulkan: swap chain {}x{}, {}, {} images (the old one {}), present fences {}\n", extent.width, extent.height, int(mode), n, old != 0 ?"retired": "none", v.can_present_fence) }
 	present_reset_surface(r, &v.latency)
@@ -541,8 +549,10 @@ vk_swapchain_release :: proc(v: ^Vk_State, w: ^Vk_Window) {
 @(private)
 vk_acquire :: proc(r: ^Renderer, timeout_ns: u64 = VK_ACQUIRE_TIMEOUT_NS) -> bool {
 	v := &r.vk
-	if v.acquired do return true
-	if r.lost || v.surface == 0 || fault_hit(.Acquire) do return false
+	if r.lost || v.surface == 0 do return false
+	if v.acquired && v.swap_size == r.size do return true
+	if fault_hit(.Acquire) do return false
+	if vk_pick_present_mode(r) != v.present_mode { v.stale = true }
 
 	for _ in 0..<2 {
 		if (v.stale || v.swapchain == 0) && !vk_swapchain_make(r) do return false

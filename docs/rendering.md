@@ -261,7 +261,7 @@ frame, never the process. `trame:draw` makes no instance of a rectangle or an im
 
 - **Present pacing.** Direct3D uses a DXGI waitable swap chain (a frame-latency object) and DWM timing for the frame
   statistics (shown / missed refreshes). Vulkan has no frame-latency object: the present mode paces frames at the
-  vblank, and `frame_begin` acquires the next swap chain image. The statistics come from the
+  vblank, and `frame_end` acquires a swap chain image only if the frame will present. The statistics come from the
   display server (Wayland's `wp_presentation`, X11's Present: [platform.md](platform.md), "Vblank timing"); without its
   answers they stay off. Tearing (`set_present_mode`) maps to Vulkan's `IMMEDIATE` where the surface offers it. Both backends take the decision from `render.present_call(mode, tearing_ok, interval, vsync)`: the sync interval (0: at once), the tearing flag (only with no wait, only where the system and the swap chain allow it) and the mode the frame is presented in; `src/render/present_test.fm` checks it as data.
 - **Translucency.** A translucent window (`transparent`) goes through DirectComposition on Windows (premultiplied
@@ -297,8 +297,9 @@ render.frame_end(r)
 The region is the union of the rectangles, with near ones merged so the list stays bounded (`MAX_DAMAGE_RECTS`); they
 never overlap. The renderer draws every frame-target batch once per rectangle it touches (a batch that touches none is
 skipped) and clears only the region; layers and filter passes run whole (they are intermediate images composed back
-into the frame). A frame that opens a region and marks nothing presents nothing (`wait_for_frame` and `wait_frame_slot` then do
-not wait again: the frame keeps its slot). Not calling `damage_begin` means the whole frame is
+into the frame). A frame that opens a region and marks nothing normally skips presentation.
+Vulkan acquires no image for that frame unless the caller explicitly calls `wait_for_frame`.
+The next frame can reuse that image if the size stays the same. Not calling `damage_begin` means the whole frame is
 damaged, exactly as before: the default is lossless.
 
 Three frames with a region are drawn whole all the same: the first one, one after a frame without a region (or with nothing
