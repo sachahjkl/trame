@@ -51,6 +51,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/formula-syntax.md](features/formula-syntax.md): compiler token boundaries and recovery for Formula highlighting.
+
 - [features/svg-raster.md](features/svg-raster.md): paint coordinates, isolated groups and limits for CPU SVG rasterization.
 
 - [features/modal-bounds.md](features/modal-bounds.md): panel size and clipping, with separate overlay layers.

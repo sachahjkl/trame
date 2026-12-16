@@ -44,6 +44,17 @@ The rules of the data languages:
 
 A block comment is tried before a line comment: Lua's `--[[` opens with its `--`.
 
+## Formula
+
+The built-in Formula language (`.fm`, `formula`, `fm`) uses the compiler's lexer. Keywords are `Keyword`.
+Numbers and built-in types are `Type`. Strings and character literals are `Str`. Backticks delimit raw strings across
+lines. Directives, `@`, and the first identifier of each annotation item are `Func`. A name followed by `(` on the same
+line is also a `Func`. Other punctuation stays plain.
+
+Line comments (`//`, `#+`) and nested block comments (`/* ... */`) are `Comment`. An unclosed quote or block comment
+keeps its colour to the end of the input. Invalid bytes outside quotes and comments stay plain. Spans use byte offsets
+in the original input. Matching project languages still use their own rules.
+
 ## Markup
 
 `Language.markup` cuts a text that is not words and statements with a lexer of its own (the fields of the word lexer are
