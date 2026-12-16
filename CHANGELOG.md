@@ -5,6 +5,32 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.425.0] - 2026-12-16 11:51
+
+### Added
+- **Stat row label color.** Set `ui.Stat_Row_Options.label_color` to override the theme's weak color for a label.
+- **Markdown table styling.** Set a header background with `Colors.table_header_fill`. It uses `ui.draw_header_band` for plate shading in Machined and a solid fill in Flat. Use `View_Options.table_fill` to share spare width across the columns.
+- **Optional menu search.** Pass `search = false` to `ui.menu` to show all actions without a search field. Search stays on by default.
+- **Coordinate consumer pins.** Check a tagged Trame release and its Formula revision across consumer builds and tests. Keep staged pin changes in isolated clones after the whole batch passes.
+- **Show keyboard keys in any layout.** Use `ui.keycap` for one key or `ui.shortcut_keys` for a combination or sequence.
+- **Test a Formula update before release.** Use `trame migrate formula` to preview a compiler revision and stage the Nix changes after the tool passes its tests.
+- **System file and Trash icons.** Windows file icons show Shell overlays. Programs can request the system Trash icon on Windows and Linux.
+
+### Changed
+- **Square Markdown blocks.** Code and table frames and Mermaid backgrounds have square corners in every theme.
+- **Action tooltips show shortcut keys in a compact footer.** Hover over a toolbar action or a split button’s primary action to see its current binding. The keys stay visible below custom help and disabled reasons.
+
+### Fixed
+- **Partial redraw on Windows.** An occluded window keeps pixels outside the damage region. Its next frame retries a full presentation.
+- **Thin diagram outlines stay continuous.** Mermaid nodes keep their borders at text scales that make strokes narrower than a pixel.
+- **Square wells keep square rims.** The Machined finish keeps the outer corners square at every display scale.
+- **Fewer buffer reallocations outside the original monitor size.** Growing a Windows window now reserves room on the axis that grows and keeps the room on the other axis.
+- **Keep the last picture during a rejected DirectComposition update.** Direct3D 12 retries a replacement swap chain without exposing it before its first successful present and visual update.
+- **Build the generated project tool on Linux.** The starter instructions and CI select pthreads for tools that use system imports.
+- **Typing in long drafts.** The multiline editor reuses the layout of unchanged paragraphs when you edit a draft.
+- **Blurred dialog backgrounds**: Trame reuses a stable filtered backdrop when the foreground changes. A change behind the dialog refreshes the blur.
+- **Vulkan and Direct3D analyzer checks.** The vendored Formula helper procedures use snake_case, so strict analyzer checks accept them.
+
 ## [0.424.0] - 2026-12-16 08:42
 
 ### Changed
@@ -6302,6 +6328,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.425.0]: https://github.com/sachahjkl/trame/releases/tag/v0.425.0
 [0.424.0]: https://github.com/sachahjkl/trame/releases/tag/v0.424.0
 [0.423.0]: https://github.com/sachahjkl/trame/releases/tag/v0.423.0
 [0.422.0]: https://github.com/sachahjkl/trame/releases/tag/v0.422.0
