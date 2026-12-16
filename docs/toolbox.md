@@ -565,12 +565,15 @@ postUnpack = ''
 cargoDeps = pkgs.rustPlatform.importCargoLock {lockFile = "${trame}/native/trame/Cargo.lock";};
 ```
 
-The commit is then said twice. `Flake_Toolkit` holds them equal: `flake.lock`'s `nodes.trame.locked.rev` must be
-the commit checked out in the toolkit's folder (`toolkit_dir`), else the check says which url to set. A bump of the
-submodule sets the input's url too, then `nix flake lock`. A program whose `flake.lock` has no `trame` node, or a
-tool pointed at another checkout (`$TRAME`), passes.
+The commit appears in the submodule and in `flake.lock`. `Flake_Toolkit` compares the root's `trame` input revision
+with the checkout in `toolkit_dir`. If they differ, the check gives the URL to set. When you bump the submodule,
+set the input URL and run `nix flake lock`. The check skips a program without a readable Trame pin or with a
+toolkit checkout selected by `$TRAME`.
 
-- `flake_pin(lock_text, node_name) -> (rev, ok)`: the revision of a named node such as `trame` or `formula`.
+- `flake_pin(lock_text, input_name) -> (rev, ok)`: resolves an input from `nodes[lock.root].inputs`.
+  It follows input paths from the root and reads the selected node's `locked.rev`.
+  If the root has no `formula` input, it reads `formula` through the root's `trame` input.
+  An absent or invalid pin returns `("", false)`.
 - `checkout_head(dir) -> (rev, ok)`: the commit checked out in a git checkout, a submodule's included (its `.git` file,
   its HEAD, a branch in its refs or `packed-refs`). Files only: no git process.
 - `flake_toolkit_says(pin, head) -> string`: `""` when they agree, else why and what to do.

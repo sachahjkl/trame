@@ -3,7 +3,7 @@
 // A program's flake and its toolkit. `nix run github:owner/program` fetches the program as a tarball, which holds no
 // submodule: the package builds from a flake input `trame` (flake = false) pinned to a commit instead of from
 // ext/trame. That commit is said twice, by the submodule and by flake.lock; the check holds them equal, so the
-// package Nix builds is the program the tool builds. A program whose flake.lock has no `trame` node is not
+// package Nix builds is the program the tool builds. A program whose flake.lock has no root `trame` input is not
 // checked. docs/toolbox.md, "The flake's toolkit".
 
 #import "std:encoding/json"
@@ -16,13 +16,48 @@ filepath :: #import "std:path"
 FLAKE_TOOLKIT_INPUT :: "trame"
 FLAKE_LOCK :: "flake.lock"
 
-// A program can inherit Formula through Trame without a direct compiler input.
-flake_pin :: proc(lock, node_name: string) -> (rev: string, ok: bool) {
-	v, err := json.parse(lock, {}, context.temp_allocator)
+// Nix follows paths start at the lock's root, regardless of which node declares them.
+@(private = "file")
+flake_input_node :: proc(nodes: ^json.Object, root: json.Object, edge: json.Value, depth: int = 0) -> (node: json.Object, ok: bool) {
+	if identifier, direct := edge.(json.String); direct {
+		if identifier == "" do return
+		return (json.object_get(nodes, identifier) or_else nil).(json.Object) or_return, true
+	}
+	// A lock can contain a follows cycle.
+	if depth == 64 do return
+	follows := edge.(json.Array) or_return
+	node = root
+
+	for segment in json.array_slice(&follows) {
+		name := segment.(json.String) or { return {}, false }
+		if name == "" do return {}, false
+		inputs := (json.object_get(&node, "inputs") or_else nil).(json.Object) or { return {}, false }
+		next   := json.object_get(&inputs, name) or { return {}, false }
+		node    = flake_input_node(nodes, root, next, depth + 1) or { return {}, false }
+	}
+
+	return node, true
+}
+
+// A program can inherit Formula through Trame when the root does not declare Formula.
+flake_pin :: proc(lock, input_name: string) -> (rev: string, ok: bool) {
+	value, err := json.parse(lock, {}, context.temp_allocator)
 	if err.kind != .None do return
-	root   := v.(json.Object) or_return
-	nodes  := (json.object_get(&root, "nodes") or_else nil).(json.Object) or_return
-	node   := (json.object_get(&nodes, node_name) or_else nil).(json.Object) or_return
+	document := value.(json.Object) or_return
+	nodes    := (json.object_get(&document, "nodes") or_else nil).(json.Object) or_return
+	root_id  := (json.object_get(&document, "root") or_else nil).(json.String) or_return
+	if root_id == "" do return
+	root   := (json.object_get(&nodes, root_id) or_else nil).(json.Object) or_return
+	inputs := (json.object_get(&root, "inputs") or_else nil).(json.Object) or_return
+	edge, present := json.object_get(&inputs, input_name)
+	if !present && input_name == "formula" {
+		trame_edge := json.object_get(&inputs, FLAKE_TOOLKIT_INPUT) or_return
+		trame      := flake_input_node(&nodes, root, trame_edge) or_return
+		inherited  := (json.object_get(&trame, "inputs") or_else nil).(json.Object) or_return
+		edge, present = json.object_get(&inherited, input_name)
+	}
+	if !present do return
+	node   := flake_input_node(&nodes, root, edge) or_return
 	locked := (json.object_get(&node, "locked") or_else nil).(json.Object) or_return
 	rev     = (json.object_get(&locked, "rev") or_else nil).(json.String) or_return
 	return rev, rev != ""
