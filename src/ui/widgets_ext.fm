@@ -571,6 +571,7 @@ Slider_Draw :: struct {
 	value_text: string,
 	mono:       font.Font_Id,
 	no_text:    bool, // no value at the right end: the track runs to it (a number's value is its field)
+	ticks:      Slider_Ticks,
 }
 
 @(private = "file") SLIDER_PAD_EM :: 0.75 // the track's room at each end, for the knob
@@ -622,6 +623,103 @@ slider_key_track :: proc(x0, x1, cy: f32) -> Rect {
 	return {{math.round(x0), y}, {math.round(x1), y + h}}
 }
 
+@(private = "file")
+Slider_Ticks :: struct {
+	lo, hi, step: f64,
+	first:        f64,
+	last_index:   int,
+}
+
+@(private = "file") SLIDER_TICK_LIMIT :: 256
+@(private = "file") SLIDER_TICK_GAP_PX :: 5
+@(private = "file") SLIDER_TICK_HIT_PX :: 4
+// Beyond this limit, f64 cannot reliably distinguish each grid step from its neighbors.
+@(private = "file") SLIDER_TICK_GRID_LIMIT :: 4503599627370496
+
+@(private = "file")
+slider_ticks :: proc(lo, hi, step: f32) -> Slider_Ticks {
+	if step <= 0 || !slider_finite(step) || !slider_finite(lo) || !slider_finite(hi) || hi <= lo do return {}
+	a, z, k := f64(lo), f64(hi), f64(step)
+	if max(abs(a / k), abs(z / k)) >= SLIDER_TICK_GRID_LIMIT do return {}
+	first := math.floor(a / k) + 1
+	last  := math.ceiling(z / k) - 1
+	// A grid value that rounds to a bound occupies that bound's existing stop.
+	if f32(first * k) <= lo { first += 1 }
+	if f32(last * k) >= hi { last -= 1 }
+	count := max(0, last - first + 1) + 1
+	return {a, z, k, first, int(count)}
+}
+
+@(private = "file")
+slider_tick_value :: proc(ticks: Slider_Ticks, index: int) -> f32 {
+	if index == 0 do return f32(ticks.lo)
+	if index == ticks.last_index do return f32(ticks.hi)
+	return f32((ticks.first + f64(index - 1)) * ticks.step)
+}
+
+@(private = "file")
+slider_tick_step :: proc(ticks: Slider_Ticks, value, steps: f32) -> f32 {
+	count := math.round(f64(steps))
+	if count == 0 || math.is_nan(count) || math.is_nan(value) do return value
+	last  := f64(ticks.last_index)
+	index := f64(0)
+	if f64(value) >= ticks.hi {
+		index = last
+	} else if f64(value) > ticks.lo {
+		index = clamp(math.round(f64(value) / ticks.step) - ticks.first + 1, 0, last)
+		stop := slider_tick_value(ticks, int(index))
+		// If the caller supplies a value between stops, count the next stop in the direction of travel.
+		if count > 0 && value < stop { index -= 1 }
+		if count < 0 && value > stop { index += 1 }
+	}
+	return slider_tick_value(ticks, int(clamp(index + count, 0, last)))
+}
+
+@(private = "file")
+slider_tick_center :: proc(x, cy, em: f32, keys: bool) -> f32 {
+	if !keys do return x
+	key := slider_key_rect(x, cy, em)
+	return (key.min.x + key.max.x) * 0.5
+}
+
+// Keep the same centers and spacing rules for painting and hit testing.
+@(private = "file")
+slider_tick_marks :: proc(ticks: Slider_Ticks, r: Rect, em, x0, x1: f32, keys: bool, mouse_x: f32, dc: ^draw.Context = nil, ink: Color = {}) -> int {
+	if ticks.last_index == 0 do return -1
+	sc      := scale()
+	cy      := (r.min.y + r.max.y) * 0.5
+	gap     := SLIDER_TICK_GAP_PX * sc
+	left    := slider_tick_center(x0, cy, em, keys)
+	right   := slider_tick_center(x1, cy, em, keys)
+	pitch   := f32(ticks.step / (ticks.hi - ticks.lo)) * (x1 - x0)
+	stride  := ticks.last_index >= SLIDER_TICK_LIMIT || pitch < gap ?ticks.last_index: 1
+	width   := max(1, math.round(2 * sc))
+	bottom  := math.floor(cy - em * (SLIDER_KNOB_EM + SLIDER_KNOB_HOT_EM + SLIDER_KNOB_ACTIVE_EM) - sc)
+	y       := max(math.ceiling(r.min.y), bottom - math.round(3 * sc))
+	hit     := -1
+	nearest := SLIDER_TICK_HIT_PX * sc
+
+	for i := 0; i <= ticks.last_index; i += stride {
+		x := left
+		if i == ticks.last_index {
+			x = right
+		} else if i > 0 {
+			v := f64(slider_tick_value(ticks, i))
+			p := f32((v - ticks.lo) / (ticks.hi - ticks.lo))
+			x  = slider_tick_center(math.lerp(x0, x1, p), cy, em, keys)
+			if min(x - left, right - x) < gap do continue
+		}
+		if dc != nil {
+			if bottom > y { draw.rect(dc, { { x - width * 0.5, y }, { x + width * 0.5, bottom } }, ink) }
+		} else if distance := abs(mouse_x - x); distance < nearest {
+			nearest = distance
+			hit     = i
+		}
+	}
+
+	return hit
+}
+
 @(private)
 slider_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 	d      := (^Slider_Draw)(user)
@@ -637,7 +735,11 @@ slider_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 	kr    := em * (SLIDER_KNOB_EM + SLIDER_KNOB_HOT_EM * d.hot + SLIDER_KNOB_ACTIVE_EM * d.active)
 	knobs := [2]f32 {math.lerp(x0, x1, d.t0), fx1}
 	sc    := scale()
-	if knob_shown() == .Keys {
+	keys  := knob_shown() == .Keys
+	if d.ticks.last_index != 0 {
+		_ = slider_tick_marks(d.ticks, r, em, x0, x1, keys, 0, dc, d.text)
+	}
+	if keys {
 		// (a well and keys of the relief; no lit run: the key's place says the value. The key keeps its size and does
 		// not sink, held or not: Windows' thumb did neither, nor does the scroll bar's Keys thumb)
 		machined_well(dc, slider_key_track(x0, x1, cy), 0, color_from_tags(gs(), b.tags_key, "well"))
@@ -700,6 +802,27 @@ slider_pct :: proc(b: ^Box, value_room: bool = true) -> f32 {
 	return clamp((gs().mouse.x - x0) / (x1 - x0), 0, 1)
 }
 
+@(private = "file")
+slider_set :: proc(value: ^f32, v, lo, hi, step: f32, with_ticks, valid: bool) {
+	if !valid || (with_ticks && math.is_nan(v)) do return
+	if !with_ticks || step <= 0 {
+		value^ = clamp(slider_snap(v, step), lo, hi)
+		return
+	}
+	if v <= lo { value^ = lo; return }
+	if v >= hi { value^ = hi; return }
+	snapped := f64(slider_snap(v, step))
+	if math.is_inf(snapped) {
+		k      := f64(step)
+		snapped = math.round(f64(v) / k) * k
+	}
+	snapped   = clamp(snapped, f64(lo), f64(hi))
+	distance := abs(snapped - f64(v))
+	if f64(v) - f64(lo) < distance { snapped = f64(lo); distance = f64(v) - f64(lo) }
+	if f64(hi) - f64(v) < distance { snapped = f64(hi) }
+	value^ = f32(snapped)
+}
+
 // `format` is a format template for the value text, e.g. "{:.0f}" or "{:.1f} C"; text without `{` is shown as is
 // (pick it per value for labels such as "Off"); "": no value text, the track runs to the right end. step 0 = continuous.
 // Keyboard (when focused): Left / Down and Right / Up step the value (`step`, or 1 % of the range), Home / End jump
@@ -707,30 +830,79 @@ slider_pct :: proc(b: ^Box, value_room: bool = true) -> f32 {
 // Wheel (wheel_steps): a notch up is a step more, Shift Feel.step_shift; in a view that scrolls, once the slider has the
 // keyboard.
 // `default`: a double click on the track sets it (the value a person comes back to, as a splitter's size).
+// `ticks` draws discrete stops. `hovered_tick` gets the stop's index from the lower bound, or -1 outside a stop.
 // True when `value` changed this frame.
-slider :: proc(id: string, value: ^f32, lo, hi: f32, step: f32 = 0, format: string = "{:.2f}", default: Maybe(f32) = nil) -> (changed: bool) {
+slider :: proc(id: string, value: ^f32, lo, hi: f32, step: f32 = 0, format: string = "{:.2f}", default: Maybe(f32) = nil, ticks: bool = false, hovered_tick: ^int = nil) -> (changed: bool) {
 	before  := value^
 	b       := build_box({.Clickable, .Focusable}, id)
 	b.cursor = .Hand
-	slider_width(b, format != "")
-	sig := signal(b)
-	k   := slider_unit(lo, hi, step)
-	set :: proc(value: ^f32, v, lo, hi, step: f32) { value^ = clamp(slider_snap(v, step), lo, hi) }
-	if n := wheel_steps(b, sig.focused); n != 0 { set(value, value^ + n * k * shift_steps(gs().mods), lo, hi, step) }
-	if sig.focused {
-		if v, moved := slider_keys(value^, k, lo, hi); moved { set(value, v, lo, hi, step) }
+	room    := format != ""
+	slider_width(b, room)
+	sig        := signal(b)
+	with_ticks := ticks || hovered_tick != nil
+	valid      := !with_ticks || (slider_finite(lo) && slider_finite(hi) && hi > lo)
+	step       := with_ticks && !slider_finite(step) ?0: step
+	marks: Slider_Ticks
+	if with_ticks { marks = slider_ticks(lo, hi, step) }
+	if ticks && marks.last_index != 0 {
+		// Keep the selected tick clear of the thumb even while it grows during a drag.
+		knob := b.font_size * (SLIDER_KNOB_EM + SLIDER_KNOB_HOT_EM + SLIDER_KNOB_ACTIVE_EM)
+		b.pref[.Y].least = max(b.pref[.Y].least, 2 * math.ceiling(knob + 4 * scale()))
 	}
-	if sig.pointer_pressed || sig.dragging { set(value, lo + slider_pct(b, format != "") * (hi - lo), lo, hi, step) }
+	x0, x1, left, right: f32
+	inside := true
+	keys   := false
+	if with_ticks && (hovered_tick != nil || sig.pointer_pressed || sig.dragging || sig.double_clicked) {
+		x0, x1      = slider_geom(b.rect, b.font_size, room)
+		cy         := (b.rect.min.y + b.rect.max.y) * 0.5
+		keys        = knob_shown() == .Keys
+		left, right = slider_tick_center(x0, cy, b.font_size, keys), slider_tick_center(x1, cy, b.font_size, keys)
+		// Keep the value text out of the pointer target without losing the thumb's end pads.
+		inside = !room || gs().press_pos[.Left].x <= right + SLIDER_PAD_EM * b.font_size
+	}
+	if hovered_tick != nil {
+		hovered_tick^ = -1
+		if sig.hovering && marks.last_index != 0 {
+			hovered_tick^ = slider_tick_marks(marks, b.rect, b.font_size, x0, x1, keys, gs().mouse.x)
+		}
+	}
+	k        := slider_unit(lo, hi, step)
+	discrete := marks.last_index != 0
+	if n := wheel_steps(b, sig.focused); n != 0 {
+		shift := shift_steps(gs().mods)
+		if discrete { value^ = slider_tick_step(marks, value^, n * shift) }
+		else { slider_set(value, value^ + n * k * shift, lo, hi, step, with_ticks, valid) }
+	}
+	if sig.focused {
+		if v, moved := slider_keys(value^, k, lo, hi, marks); moved {
+			if discrete { value^ = v }
+			else { slider_set(value, v, lo, hi, step, with_ticks, valid) }
+		}
+	}
+	if inside && (sig.pointer_pressed || sig.dragging) {
+		p := with_ticks ?clamp((gs().mouse.x - left) / (right - left), 0, 1): slider_pct(b, room)
+		v := with_ticks ?f32(math.lerp(f64(lo), f64(hi), f64(p))): lo + p * (hi - lo)
+		slider_set(value, v, lo, hi, step, with_ticks, valid)
+	}
 	// (after the press: the double click's second press moved the knob there first; the default wins)
-	if d, has := default.?; has && sig.double_clicked { set(value, d, lo, hi, step) }
-	if v, ok := a11y_numeric_request(b.key, value^, k); ok { set(value, v, lo, hi, step) }
-	t   := clamp((value^ - lo) / (hi - lo), 0, 1)
-	d   := slider_draw_of(b, format)
-	d.t1 = anim(key_from_string(b.key, "t"), t, SLIDER_RATE, t)
+	if d, has := default.?; has && sig.double_clicked && inside { slider_set(value, d, lo, hi, step, with_ticks, valid) }
+	if v, ok := a11y_numeric_request(b.key, value^, k); ok { slider_set(value, v, lo, hi, step, with_ticks, valid) }
+	t := f32(0)
+	if !with_ticks {
+		t = clamp((value^ - lo) / (hi - lo), 0, 1)
+	} else if valid && !math.is_nan(value^) {
+		t = f32(clamp((f64(value^) - f64(lo)) / (f64(hi) - f64(lo)), 0, 1))
+	}
+	d := slider_draw_of(b, format)
+	if ticks { d.ticks = marks }
+	d.t1         = anim(key_from_string(b.key, "t"), t, SLIDER_RATE, t)
 	d.value_text = slider_text(format, value^)
 	a11y_default(b, {role = .Slider, numeric = f64(value^), min = f64(lo), max = f64(hi), step = step > 0 ?f64(step): nil, value = d.value_text, orientation = .X})
-	return value^ != before
+	return value^ != before && (!with_ticks || !math.is_nan(before) || !math.is_nan(value^))
 }
+
+@(private = "file")
+slider_finite :: proc(v: f32) -> bool { return !math.is_nan(v) && !math.is_inf(v) }
 
 // What the slider and the range slider share: one step (`step`, or a hundredth of the range), a value rounded to `step`
 // (0: as it is), the value's text, the keys that move a thumb, the drawing's common part.
@@ -750,20 +922,24 @@ slider_text :: proc(format: string, v: f32) -> string {
 // The keys of a focused thumb at `v`: Left / Down and Right / Up a step `k`, Page Up / Page Down Feel.step_page steps
 // (Shift: Feel.step_shift times as much), Home / End to `home` / `end`. `moved`: a key was one of those.
 @(private = "file")
-slider_keys :: proc(v, k, home, end: f32) -> (out: f32, moved: bool) {
+slider_keys :: proc(v, k, home, end: f32, ticks: Slider_Ticks = {}) -> (out: f32, moved: bool) {
 	out   = v
 	page := f32(gs().feel.step_page)
+	unit := k
+	if ticks.last_index != 0 { out, unit = 0, 1 }
 
 	for sh in ([2]platform.Modifiers { {}, { .Shift } }) {
-		by := k * shift_steps(sh)
+		by := unit * shift_steps(sh)
 		if key_press(.Left, sh) || key_press(.Down, sh) { out -= by; moved = true }
 		if key_press(.Right, sh) || key_press(.Up, sh) { out += by; moved = true }
 		if key_press(.Page_Down, sh) { out -= page * by; moved = true }
 		if key_press(.Page_Up, sh) { out += page * by; moved = true }
 	}
 
-	if key_press(.Home) { out = home; moved = true }
-	if key_press(.End) { out = end; moved = true }
+	at_home := key_press(.Home)
+	if key_press(.End) do return end, true
+	if at_home do return home, true
+	if ticks.last_index != 0 { out = slider_tick_step(ticks, v, out) }
 	return
 }
 

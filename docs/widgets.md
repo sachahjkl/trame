@@ -545,11 +545,20 @@ ui.number("###width", &app.width, lo = 1, hi = 40, step = 0.5, unit = "px", slid
   "Reset to 10"; a double click on the slider's track sets it too. `ui.slider` takes the same `default` (a double click
   on its track).
 
-`ui.slider(id, &value, lo, hi, step, format, default)` is the track alone, the lowest widget: its keys (arrows a step, Home / End,
+`ui.slider(id, &value, lo, hi, step, format, default, ticks, hovered_tick)` is the track alone, the lowest widget: its keys (arrows a step, Home / End,
 Page Up / Page Down ten steps), its wheel, its screen reader's requests. `format` is a printf format of the value's text
 at its right end ("": none, the track runs to it). Its width is never less than its pads, a track of 4 em and its
 value's room (about 10 em with a value; 3.5 em without one, as in `ui.number`): a share of a narrow row or a width given too small does not leave the knob
 alone. With no width given (in a box as wide as what is in it: a tool bar's control, a menu's control row) it is 12 em.
+
+- Set `ticks = true` to mark the stops for a positive, finite `step`. The two bounds are stops. Interior stops are
+  multiples of `step`, even when `lo` is not a multiple of `step`.
+- With either tick option, the keys and the wheel count stops. A bound counts as one stop even if it is off the step grid.
+- Pass `hovered_tick = &index` to read the index of the stop under the pointer, counting from zero at `lo`.
+  The slider writes `-1` when the pointer leaves a stop or reaches the value text. This option also works without
+  visible ticks. The program can use the index to show a tooltip. Hovering does not change the slider's value.
+- If ticks are too close to draw separately, the slider omits those ticks without renumbering the remaining stops.
+  If it cannot compute distinct grid indices, it shows no ticks and reports `-1`.
 
 `ui.range_slider(id, &lo_v, &hi_v, lo, hi, step, format, default)` has two thumbs on one track. Each thumb is a Tab stop and a
 slider for a screen reader; the active thumb (the one a press took, or the one Tab reached) moves as `slider` does:
