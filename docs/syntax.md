@@ -116,8 +116,19 @@ and cyan (`Palette.blue`, `purple`, `cyan`, `rose`; the accent when a palette ha
 ```formula
 l, ok := syntax.guess(text)
 if ok {
-    runs := make([dynamic]ui.Rich_Run, context.temp_allocator)
+    runs := collections.array_make(ui.Rich_Run, 0, context.temp_allocator)
     ui.code_runs(text, l, {font = mono}, &runs)
-    ui.rich_paragraph("###code", runs[:])
+    ui.rich_paragraph("###code", collections.to_slice(&runs))
 }
 ```
+
+### Prepare runs on a worker
+
+Call `ui.code_palette()` during the build to capture the theme colours for the active tags. Copy the
+`ui.Code_Palette` value to the worker. Compare palette values to detect colour changes, including alpha.
+
+On the worker, pass `&palette` as the last argument to `ui.code_runs` or `ui.code_runs_of`. Both procedures can
+then run without a UI state. Text outside the syntax spans keeps the base style. Comments keep their italic style.
+
+Keep the palette alive until the call returns. Keep the source bytes alive and unchanged while the runs are in use.
+The runs copy the colours and borrow the source bytes. Use an allocator that keeps the run array alive until its last use.

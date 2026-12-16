@@ -1,0 +1,119 @@
+#module markdown_test
+
+#import "std:collections"
+#import "std:testing"
+thread :: #import "std:threads"
+#import "trame:markdown"
+syntax :: #import "trame:syntax"
+#import "trame:testkit/session"
+#import "trame:ui"
+
+@(test)
+code_runs_on_a_worker_with_two_palette_values :: proc(t: ^testing.T) {
+	source :: "x := \"hi\" // note\nreturn x"
+	base :: ui.Rich_Style {size = 17, color = {0.1, 0.2, 0.3, 0.4}, bold = true, underline = true}
+	Work :: struct {
+		palettes:  [2]ui.Code_Palette,
+		runs:      [2]collections.Array(ui.Rich_Run),
+		has_state: bool,
+	}
+	w: Work
+
+	for &runs in w.runs { runs = collections.array_make(ui.Rich_Run, 7) }
+
+	defer for &runs in w.runs { collections.destroy(&runs) }
+	s := session.start(t, { user = &w, no_renderer = true, build = proc(s: ^session.Session) {
+				w := (^Work)(s.user)
+				w.palettes[0] = ui.code_palette()
+				if ui.tags("code_preview") { w.palettes[1] = ui.code_palette() }
+			}})
+	normal :: ui.Color {0.25, 0.5, 0.75, 1}
+	tagged :: ui.Color {0.25, 0.5, 0.75, 0.5}
+	ui.theme_set(s.state.theme, "code_keyword", normal)
+	ui.theme_set(s.state.theme, "code_preview code_keyword", tagged)
+	session.frame(s)
+	testing.expect_value(t, w.palettes[0][.Keyword], normal)
+	testing.expect_value(t, w.palettes[1][.Keyword], tagged)
+	testing.expect(t, w.palettes[0] != w.palettes[1], "the palette comparison includes alpha")
+
+	th := thread.create_and_start_with_data(rawptr(&w), proc(data: rawptr) {
+			w := (^Work)(data)
+			w.has_state = ui.current_state() != nil
+			l, _       := syntax.language("formula")
+			first      := w.palettes[0]
+			ui.code_runs(source, l, base, &w.runs[0], &first)
+			second := w.palettes[1]
+			spans  := collections.array_make(syntax.Span, 0, context.temp_allocator)
+			syntax.spans(source, l, &spans)
+			ui.code_runs_of(source, collections.to_slice(&spans), base, &w.runs[1], &second)
+		})
+	if !testing.expect(t, th != nil, "the worker starts") do return
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect(t, !w.has_state, "the worker has no current UI state")
+
+	pieces  := ["x := ", "\"hi\"", " ", "// note", "\n", "return", " x"]
+	classes := [7]syntax.Class {.Plain, .Str, .Plain, .Comment, .Plain, .Keyword, .Plain}
+
+	for &list, i in w.runs {
+		runs := collections.to_slice(&list)
+		if !testing.expect_value(t, len(runs), len(pieces)) do return
+		at := 0
+
+		for run, j in runs {
+			testing.expect_value(t, run.text, pieces[j])
+			testing.expect(t, raw_data(run.text) == raw_data(source[at:]), "the run borrows the source bytes")
+			at       += len(pieces[j])
+			expected := base
+			class    := classes[j]
+			if class != .Plain { expected.color = w.palettes[i][class] }
+			if class == .Comment { expected.italic = true }
+			testing.expect_value(t, run.style, expected)
+		}
+
+		testing.expect_value(t, ui.rich_text(runs), source)
+	}
+}
+
+@(test)
+code_run_cache_tracks_each_theme_alpha :: proc(t: ^testing.T) {
+	Preview :: struct {
+		doc:  markdown.Doc,
+		runs: []ui.Rich_Run,
+	}
+	source :: "return call(string(\"hi\")) // note"
+	p: Preview
+	defer markdown.doc_destroy(&p.doc)
+	markdown.read(&p.doc, "```formula\n" + source + "\n```")
+	s := session.start(t, { user = &p, no_renderer = true, build = proc(s: ^session.Session) {
+				p     := (^Preview)(s.user)
+				p.runs = markdown.code_runs(&p.doc, 0, {})
+			}})
+	entries := [5]struct { name, text: string } {
+		{"code_keyword", "return"},
+		{"code_func", "call"},
+		{"code_type", "string"},
+		{"code_string", "\"hi\""},
+		{"code_comment", "// note"},
+	}
+
+	for entry in entries {
+		before  := ui.theme_lookup(s.state.theme, {}, entry.name)
+		after   := before
+		after[3] = before[3] == 0.5 ?0.25: 0.5
+		ui.theme_set(s.state.theme, entry.name, after)
+		key := p.doc.blocks.data[0].runs_key
+		session.frame(s)
+		testing.expect(t, p.doc.blocks.data[0].runs_key != key, "changing alpha invalidates the run cache")
+		testing.expect_value(t, ui.rich_text(p.runs), source)
+		found := false
+
+		for run in p.runs {
+			if run.text != entry.text do continue
+			testing.expect_value(t, run.color, after)
+			found = true
+		}
+
+		testing.expect(t, found, "the code block contains the highlighted token")
+	}
+}

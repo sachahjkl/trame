@@ -52,6 +52,7 @@ and its memory, the views, the texts in the user's language.
 ## File Index
 
 - [features/formula-syntax.md](features/formula-syntax.md): compiler token boundaries and recovery for Formula highlighting.
+- [features/code-palette.md](features/code-palette.md): tag-aware colour snapshots for worker runs and Markdown cache keys.
 
 - [features/svg-raster.md](features/svg-raster.md): paint coordinates, isolated groups and limits for CPU SVG rasterization.
 

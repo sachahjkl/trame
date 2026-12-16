@@ -64,6 +64,8 @@ once read does not move: the program keeps it where it made it (a `new` one in a
 | `inline_runs(text, base, &runs, inline)` | the inline Markdown of one text as `ui.Rich_Run`s (no copy of the text) |
 | `doc_destroy(doc)` | frees what the doc holds |
 
+The code run cache uses the active code palette, including each colour's alpha. A change to opacity invalidates the cache.
+
 ## What the program decides: View_Options
 
 Every field may stay zero.
