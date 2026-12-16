@@ -20,14 +20,13 @@ while the drag blocked the thread, so nothing moved and no bar showed a marker.
    - a real window that the compositor moves (Wayland with `xdg_toplevel_drag_v1`: `platform.drag_carry_supported`);
    - the system drag's icon (every system; on Wayland without carry it is the only one).
 2. A bar shows where the tab lands, so its window must draw frames while the pointer is over it. A system drag blocks
-   the thread (`drag_start`). The program draws from inside the drag with `Drag_Carry.frame`.
-   Wayland and X11 call it on each turn of the drag loop, with or without a carried window.
-   Windows calls it between frames, after a local drop target answers and the Shell updates the drag image.
+   the thread (`drag_start`). Wayland and X11 call `Drag_Carry.frame` from the drag loop, with or without a carried window.
+   Windows calls `Drag_Carry.local_drop_frame` between frames, after a local target answers and the Shell updates the drag image.
    Local enter, motion, leave and drop are sufficient to update the marker. The Shell owns pointer feedback elsewhere.
+   The callbacks are separate because a target can already draw within its handler, as the scripted file tree does.
    Keep the source and targets alive until the drag returns. A frame in the drag can draw the preview but cannot start another drag.
-3. Every window of the program answers at once during its own drag. The system asks synchronously, and the program's
-   next frame comes only after the drag. `deliver_drop` calls a window's `Drop_Sync` while any `drag_start` of the
-   thread runs, not only on the source window.
+3. Every window of the program answers at once during its own drag. The system asks synchronously while the normal
+   frame loop is blocked. A local target calls its `Drop_Sync` while any `drag_start` runs on the same thread.
 4. What a drop means belongs to the program: a tab moved, a tab adopted from another process, a folder opened. The
    toolkit says where (a bar and a gap, outside, or taken by another program) and gives the end to the program.
 

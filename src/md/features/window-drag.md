@@ -20,9 +20,10 @@ knows neither the pointer's screen position nor the windows' order.
   `start_drag` (so a newly shown window commits its first buffer without waiting for a poll timeout) and on each turn of
   the drag's loop while it runs. It is called without a carried window too, on Wayland and X11: the program's windows
   draw the drop markers of a tab dragged as an icon ([tab-drag-out.md](tab-drag-out.md)).
-- Without the global (sway, older compositors), `carry` is ignored and `drag_carry_supported` is false. The program
+- Without the global (sway, older compositors), no window is attached and `drag_carry_supported` is false. The program
   makes the window at the drop, where the compositor places it.
-- Windows, X11, and other systems ignore `carry`: their programs move the window themselves.
+- Windows and X11 apps move a window themselves. Windows has no drag-loop callback.
+  Its separate `local_drop_frame` callback runs after synchronous local drop events.
 
 ## Drag icons
 
