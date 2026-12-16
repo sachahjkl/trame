@@ -72,7 +72,8 @@ Every field may stay zero.
 |---|---|
 | `prose`, `face`, `mono` | the text's face, the tables', the code's (0: the current face, `prose`, `ui.mono_font`) |
 | `prose_scale`, `line_ratio`, `cell_scale` | the text's size and the height of its lines, the tables' size, of the size `view` is given |
-| `colors` | `Colors`: text, headings, quotes, list markers, a quote's rail, inline code, code, a table's header, frame, stripes, rule and scroll bar; alpha 0 takes the theme's (`text`, `weak text`, `accent`, `code_bg`, `well`) |
+| `table_fill` | Shares spare width equally across the columns. The default (`false`) keeps their natural widths. |
+| `colors` | `Colors`: text, headings, quotes, list markers, quote rails, code, and table header text, header fill, frame, stripes and rule. Alpha 0 uses each color's default. |
 | `user` | what the procedures are given |
 | `link(user, url)` | a link clicked or chosen with Enter (nil: links open nothing). The target is as written: a program checks it before it hands it to the system |
 | `link_context(user, url)` | a right press on a link, including any visible line of a wrapped link. The callback receives the target as written |
@@ -145,6 +146,12 @@ alignment (`:--`, `:-:`, `--:`). Its first row is the header, under a rule; ever
 wide as its widest cell on one line, no wider than `TABLE_COL_MAX_EM` (its words wrap past it) and never narrower than
 its longest word; a table wider than its place scrolls sideways (the wheel sideways or Shift+wheel, a bar under it, a
 fade on the side that hides more).
+
+Set `colors.table_header_fill` to a `ui.Color` to paint behind the header text. If alpha is 0, the header shows the frame
+background. The rule and body stripes keep their own colors.
+
+Set `table_fill = true` to share spare width equally across the columns. Rounding the cumulative shares makes the last
+column reach the frame's inner edge. If the columns are wider than the frame, the table still scrolls sideways.
 
 ## Lists and code
 

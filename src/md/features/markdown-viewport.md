@@ -4,6 +4,11 @@ Technical blocks share square corners across themes. The table frame defines bot
 and the clip. A program's frame callback can set the radius explicitly. The row group, scroll box
 and rows stay square so the painter does not add a second curve inside a custom frame.
 Keep vertical padding inside the cells so the first and last backgrounds meet the frame.
+Apply the optional header fill to the first row inside the scroll box, behind its cells.
+Zero alpha leaves the frame visible through the header. The rule and body stripes keep their own colors.
+With table fill enabled, use the inner width from the previous layout, inside any frame border.
+Round the cumulative shares so columns meet the inner edge without drift. Keep natural width
+measurements separate so a narrow frame uses the same horizontal scroll as an unfilled table.
 
 Plume owns the scroll box and synchronises it with the editor. A nested virtual list takes the wheel,
 focus and selection from the document. Use only its height index. Prepare the index and list metadata
