@@ -107,7 +107,9 @@ copies, Ctrl+X or Shift+Delete cuts, Ctrl+V or Shift+Insert pastes.
 **Editing wrapped text** (`src/ui/text_lines.fm`, `src/ui/text_edit.fm`). `ui.text_visual_lines(fonts, font, size, text,
 width)` gives the visual lines of edited text: each paragraph ("\n") breaks at the backend's line break opportunities
 (`line_breaks` on the whole paragraph: spaces, hyphens, CJK, Thai / Lao / Khmer / Myanmar words), a word wider than the
-line between grapheme clusters; trailing spaces stay on their line. A wrapped line's end is also the next line's start:
+line between grapheme clusters. The editor tests break opportunities in order and includes the paragraph end.
+It excludes trailing spaces from the fit test but keeps them in the line's byte range.
+A wrapped line's end is also the next line's start:
 `visual_line_of(lines, index, upstream)` says which line the caret is on (`Text_Edit.upstream`: after End, or a click
 past a line's end). `ui.text_edit(id, &edit, {wrap = true, auto_height = true, min_lines = n, max_lines = m})`: lines wrap at the box's
 width (no horizontal scrolling; Up / Down / Home / End and the mouse follow visual lines; line numbers per paragraph), the
