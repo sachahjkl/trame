@@ -308,12 +308,17 @@ drawn; `edged()`: crisp):
 | `machined_groove(dc, a, b, vertical)` | a carved line |
 | `machined_plate(dc, r, radius, top, bottom, shadow, rim, border, glow)` | a raised panel: cards, popovers; `border` a `Maybe(Color)`: nil (the default) the relief's edge, a colour of alpha 0 (`Color{}` included) none |
 | `draw_header_band(dc, r, bg)` | A square header background with no edge or shadow. Use it during UI drawing. Machined uses plate shading. Flat uses `bg` directly. |
-| `machined_lamp(dc, c, d, color, lit, glow)` | a status lamp: a glass bead and its halo |
-| `machined_pip(dc, c, d, color)` | a small hole with a dab of colour: what is over |
+| `machined_lamp(dc, c, d, color, lit, glow)` | A glass status lamp in a round metal housing. |
+| `machined_pip(dc, c, d, color)` | A passive glass indicator in the same housing. |
 | `relief_face(dc, r, color, radius)` | a face of colour lit along its top, shaded along its bottom (a tile, a part of a bar) |
 
 In the Machined finish, a well with `radius = 0` keeps square corners on its outer rim at any display scale.
 For a rounded well, the rim grows by one logical pixel in both extent and radius.
+
+For a lamp or pip, pass the centre `c` and the outside diameter `d` in drawing units. The painter keeps the caller's centre.
+Set `lit` between 0 and 1 to dim or brighten the lens without changing its size. For glass, the default `glow = -1`
+follows `lit`. Pass zero to suppress the halo or a positive value to control it separately. The theme can reduce or
+disable the halo. A pip uses a dim lens without a halo. Flat and ringed reliefs keep their own marks.
 
 Use `machined_groove_edge(background)` when a surface has room for only one line.
 It returns the flat line or the groove's last line as an opaque colour over `background`.
