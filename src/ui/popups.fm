@@ -28,7 +28,7 @@ fmt :: #import "std:format"
 //
 // Keyboard (the open menu owns every key press and typed character of the frame): Up / Down / Home / End move over the
 // enabled items (wrapping), Right / Enter / Space open the selected submenu, Enter / Space choose the selected item,
-// Left / Escape close the innermost submenu, Escape closes the menu, what is typed filters the items (see menu_open).
+// Left / Escape close the innermost submenu, Escape closes the menu. If search is on, typing filters the items.
 // Hover opens a submenu immediately unless Feel.no_delay is off. Clicking chooses; a press outside every open level closes the menu. A menu opens where asked and
 // stays on screen: it flips to the other side of the point (or of the anchor rect) when it does not fit, then is
 // clamped to the window. A level taller than the window is as tall as the window and scrolls (wheel, scroll bar; the
@@ -231,13 +231,9 @@ menu_anchor_follow :: proc(s: ^State, lv: ^Menu_Level) {
 
 // Opens the menu `id` at `at`, replacing any open menu. `anchor`: the box that opens the menu (dropdown button, menu bar
 // entry): pressing it again is not a press "outside", so the widget can toggle the menu itself. `from_keyboard`: the
-// first enabled item starts selected. Every menu filters what is typed (fuzzy, File Pilot's): a field at its top shows it
-// (a magnifier, a caret), the items that do not match go, a submenu's items come up into the menu, the first match is
-// selected (Enter chooses it). A letter typed in an open submenu closes it and goes to its menu's field. (No mode where a
-// typed letter selects the next item starting with it: the filter's first match does that and more, and one way to type
-// in every menu is one thing to learn.) `nested`: called in the block of an open menu, the menu opens over it, in place
-// of any submenu or nested menu that menu had open, and the menu stays open behind it (it does nothing outside a menu's
-// block); it has its own field. `align`: below a rect, the edge the menu lines up with (its width is the toolkit's to know).
+// first enabled item starts selected. `nested`: opens a menu over the current menu and replaces its open submenu or
+// nested menu. The current menu stays open behind it. The nested menu has its own search policy.
+// `align`: below a rect, the edge the menu lines up with.
 menu_open :: proc(id: string, at: Menu_At, anchor: Key = 0, from_keyboard: bool = false, nested: bool = false, align: Menu_Align = Menu_Align.Start) {
 	pos: Vec2
 	around: Rect
@@ -618,21 +614,21 @@ menu_step :: proc(items: []Menu_Item_Info, from, dir: int) -> int {
 // `if menu(id, width) { menu_item(...) ... }`: builds the menu `id` while it is open (a nested menu: in the block of the
 // menu that opened it). `width` 0 = as wide as the widest item; a width given is a minimum. Closes on Escape, on a press
 // outside every open level (a nested menu: outside it and the levels it opened, which closes only it), or when an item is
-// chosen.
+// chosen. Set `search = false` to omit the search band and keep every item visible when the user types.
 //
 // The menu ends where the scope of the call ends (deferred_none): its items go in the block of its `if`. An early
 // return does not work: in `if !ui.menu(id) { return }` the scope is the `if`'s, so the menu ends before the items that
 // follow and they are built outside it. Write `if ui.menu(id) { items(app) }`; for an early return, call it as a
 // statement (`open := ui.menu(id)`), which ends the menu with the procedure.
 @(scoped)
-menu :: proc(id: string, width: f32 = 0) -> bool #expand {
-	__deferred_r0 := __menu_impl(id, width)
+menu :: proc(id: string, width: f32 = 0, search: bool = true) -> bool #expand {
+	__deferred_r0 := __menu_impl(id, width, search)
 	defer menu_end()
 	return __deferred_r0
 }
 
 @(private = "file")
-__menu_impl :: proc(id: string, width: f32 = 0) -> bool {
+__menu_impl :: proc(id: string, width: f32, search: bool) -> bool {
 	s        := gs()
 	key      := menu_key(id)
 	_, depth := menu_current()
@@ -643,13 +639,13 @@ __menu_impl :: proc(id: string, width: f32 = 0) -> bool {
 			collections.append(&s.popup_stack, false)
 			return false
 		}
-		return menu_level_begin(d, width)
+		return menu_level_begin(d, width, search)
 	}
 	// (open as the submenu of another menu's row (menu_submenu_of), built here, where the program always builds it: that
 	// menu's level 0 takes the presses outside, its rows close it when the pointer rests on another)
 	if depth < 0 {
 		for i in 1..<s.menus.count {
-			if s.menus.data[i].key == key && !s.menus.data[i].nested { return menu_level_begin(i, width) }
+			if s.menus.data[i].key == key && !s.menus.data[i].nested { return menu_level_begin(i, width, search) }
 		}
 	}
 	if s.menus.count == 0 || s.menus.data[0].key != key || s.menus.data[0].nested {
@@ -664,7 +660,7 @@ __menu_impl :: proc(id: string, width: f32 = 0) -> bool {
 		collections.append(&s.popup_stack, false)
 		return false
 	}
-	return menu_level_begin(0, width)
+	return menu_level_begin(0, width, search)
 }
 
 // A press of this frame (any button) landed outside the open levels from `from` on, and not on `anchor`.
@@ -691,7 +687,7 @@ menu_pressed_outside :: proc(s: ^State, from: int, anchor: Key) -> bool {
 }
 
 @(private)
-menu_level_begin :: proc(depth: int, width: f32) -> bool {
+menu_level_begin :: proc(depth: int, width: f32, search: bool = true) -> bool {
 	s  := gs()
 	lv := &s.menus.data[depth]
 	lv.prev, lv.items = lv.items, lv.prev
@@ -702,6 +698,20 @@ menu_level_begin :: proc(depth: int, width: f32) -> bool {
 	lv.built_build = s.build_index
 	lv.activate, lv.open_sub = false, false
 	if depth == 0 { menu_anchor_follow(s, lv) }
+	if lv.prev.count > 0 { lv.had_items = true }
+
+	remove_search := !search && lv.filters
+	if remove_search {
+		// Filtered row indices cannot select or activate the restored rows.
+		if menu_query(lv) != "" || lv.pick_first {
+			collections.clear(&lv.prev)
+			lv.sel, lv.from_keyboard = -1, true
+		}
+		line_edit_destroy(&lv.query)
+		lv.query = {}
+		lv.pick_first, lv.held, lv.held_width = false, false, 0
+		if s.paste.key == lv.key { s.paste.step = .Idle }
+	}
 
 	// The pointer's item is the selected one in the frame that sees the pointer there: the rows are built in order, so
 	// a row built before the hovered one would otherwise still be drawn selected (and the hovered one not yet) until the
@@ -721,8 +731,7 @@ menu_level_begin :: proc(depth: int, width: f32) -> bool {
 	// place was held: it ran past the anchor it opened above); from then on only if it built an item, and until it closes
 	// (a filter that keeps no item keeps its field). A panel with no item loses the field before it is shown.
 	own_query := menu_query_owner(s, depth) == depth
-	if lv.prev.count > 0 { lv.had_items = true }
-	lv.filters = own_query && (never_built || lv.had_items)
+	lv.filters = search && own_query && (never_built || lv.had_items)
 	// A letter typed while its submenus are open is this menu's: they close and its field takes it (their items come up
 	// into its filter). A space is no letter: in a submenu it chooses.
 	if lv.filters && depth < s.menus.count - 1 && s.key_owner == .Menu && menu_letter_waits(s) {
@@ -807,8 +816,8 @@ menu_level_begin :: proc(depth: int, width: f32) -> bool {
 	em         := menu_style.font_size
 	id         := fmt.temp("###menu_{}", u64(lv.key))
 	panel      := (collections.get(&s.boxes, key_from_string(s.root.key, id)) or_else {})
-	// (a re-opened menu/submenu whose old box is still cached has never been measured for this opening: eff_width is 0)
-	first := panel == nil || never_built
+	// A cached panel needs a new measurement when it reopens or loses its search band.
+	first := panel == nil || never_built || remove_search
 	// (its content's height: the last layout's; taller than the window, it scrolls, and its panel, as wide as its rows,
 	// grows by the room its layout keeps for the scroll bar)
 	lv.scrolls = !first && panel.view_bounds.y > s.window_size.y

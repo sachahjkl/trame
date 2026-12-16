@@ -45,9 +45,9 @@ if ui.context_take(card) { app.menu_for = card_id; ui.menu_open("card_menu", ui.
 |---|---|
 | ![A context menu: icons, words, keys, two submenus, a check, a row disabled](screenshots/showcase_menus.webp) | ![The menu searched: its band shows what is typed, a submenu's row comes up](screenshots/showcase_menu_search.webp) |
 
-## What is typed filters it
+## Search
 
-Every menu filters what is typed: the context menus, a menu bar's, a tool bar's, a drop-down's list, a field's menu.
+By default, menus filter what the user types. This includes context menus, menu bars, toolbars, dropdowns and field menus.
 A field at its top (`search_band`, as the palette's) shows the letters. The items that do not have them in order go,
 a submenu's items come up into the menu, and the first match is selected: Enter chooses it.
 
@@ -56,8 +56,9 @@ a submenu's items come up into the menu, and the first match is selected: Enter 
 - A drop-down's list opens on its current value: Enter keeps it while nothing is typed.
 - A panel opened as a menu with no item (a slider's) has no field: it has nothing to filter.
 
-There is no mode where a typed letter selects the next item that starts with it: the filter's first match gives the
-same, and one way to type in every menu is one thing to learn.
+Use `ui.menu(id, search = false)` to omit the search field and show all items. Typing leaves the selection and any
+open submenu in place. The navigation keys, activation keys and screen reader actions work as usual.
+A menu opened with `nested = true` has its own search option.
 
 ## Menu shortcuts
 
@@ -77,14 +78,14 @@ if ui.menu("row") {
 Only the menu with keyboard input enters the block. The first matching command closes all levels.
 Personal bindings take priority over defaults. A sequence keeps the menu open until it matches.
 Closing the menu cancels its pending sequence. Unmatched keys remain available for navigation and filtering.
-Use modified keys or function keys for shortcuts. Typing goes to the filter.
+Use modified keys or function keys for shortcuts. If search is on, typing goes to the filter.
 
 ## Its procedures
 
 | Procedure | What it does |
 |---|---|
 | `menu_open(id, at, anchor = 0, from_keyboard = false, nested = false, align = .Start)` | opens the menu `id` at `at`, a `Menu_At`: a point (`Vec2`, its top-left corner) or a rect (`Rect`: below it, above it when there is no room). It replaces any open menu. `anchor`: the box that opens it (a press on it is not a press outside: the widget toggles the menu). `from_keyboard`: its first item starts selected. `nested`: in the block of an open menu, the menu opens over it and that menu stays open behind it. `align` (`Menu_Align`): below a rect, the edge the menu lines up with, `.Start` its left, `.End` its right (a button at the end of a toolbar: the toolkit knows the menu's width) |
-| `menu(id, width = 0)` | `if menu(id) { ... }` builds the menu while it is open, a nested one in the block of the menu that opened it. A tool bar's tool with a `menu`, folded into its "…" menu, opens `id` as a submenu of its row: the same block builds it there |
+| `menu(id, width = 0, search = true)` | `if menu(id) { ... }` builds the menu while it is open. Build a nested menu in the block of the menu that opened it. Set `search = false` to omit search. A toolbar tool folded into the "…" menu opens its menu as a submenu. The same block builds it there. |
 | `menu_item(text, shortcut, checked, icon, disabled, keep_open, icon_font)` | one row; `disabled` (or a `disabled` scope): muted, skipped by the keyboard |
 | `menu_submenu(text, icon, disabled, icon_font)` | `if menu_submenu("Copy", lucide.COPY, icon_font = ui.lucide_icons()) { ... }` a row that opens a submenu (supports arbitrary nesting, safe-triangle diagonal hover, keyboard Right/Enter/Left/Escape, and automatic screen-edge flipping) |
 | `menu_control(label, id = "")` | `if menu_control("Width") { ui.slider(...) }` a row that holds a widget: `label` at its left, in line with the items' labels, the widget at its right. The widgets of every control row of a level start at one column, after the widest label. Not an item: the keyboard skips it, and using its widget does not close the menu |
