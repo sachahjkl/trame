@@ -198,6 +198,7 @@ damage_auto_finish :: proc(c: ^Context) {
 	if d.whole == .No && env != m.environment { d.whole = .Environment }
 	if d.whole == .No && c.auto_whole { d.whole = .Asked }
 	digest_prepare(&d)
+	if c.auto_backdrop.stored { d.made[c.auto_backdrop.image.tex] = false }
 
 	collections.clear(&m.next)
 	from := Span_Cut {}
@@ -238,6 +239,61 @@ damage_auto_finish :: proc(c: ^Context) {
 
 		c.target_frames.data[l.tex] = c.frame_no
 	}
+}
+
+// Uses the same inputs as damage, but only up to the position of the copy. A source the digest cannot prove stable
+// keeps the ordinary capture path.
+@(private)
+backdrop_prefix_key :: proc(c: ^Context, end: int) -> (u64, bool) {
+	d := Digest {.c}
+	digest_prepare(&d)
+
+	for b in collections.to_slice(&c.batches)[:end] {
+		if b.op != 0 || b.app != 0 || b.target != 0 do return 0, false
+
+		for tex in ([3]render.Texture { b.tex, b.image, b.backdrop }) {
+			if tex > 0 && int(tex) < len(d.made) && d.made[tex] do return 0, false
+		}
+
+		if b.replay == 0 {
+			for i in b.first..<b.first + b.count {
+				inst := c.insts.data[i]
+				if inst.flags & (render.FLAG_MATRIX | render.FLAG_BLEND | render.FLAG_PROJECT) != 0 do return 0, false
+			}
+		}
+	}
+
+	stop := Span_Cut {batch = end - 1, insts = c.batches.data[end].first}
+	if c.span_volatile.count > 0 {
+		set := collections.map_make(u64, struct {}, c.span_volatile.count, context.temp_allocator)
+
+		for id in collections.to_slice(&c.span_volatile) { collections.set(&set, id, {}) }
+
+		from := Span_Cut {}
+
+		for i in 0..=c.span_cuts.count {
+			to   := i < c.span_cuts.count ?c.span_cuts.data[i]: stop
+			last := to.batch > stop.batch || to.insts > stop.insts || i == c.span_cuts.count
+			if last { to = stop }
+			if collections.has(&set, from.id) {
+				_, _, _, drew := segment_digest(&d, from, to, draw_only = true)
+				if drew do return 0, false
+			}
+			if last do break
+			from = to
+		}
+	}
+	h, _, volatile, _ := segment_digest(&d, {}, stop)
+	if volatile do return 0, false
+	h  = hash_mix(h, draw_environment(c))
+	h  = hash_mix(h, settings_key(c))
+	r := c.renderer
+
+	for v in r.damage.frame_clear { h = hash_f32(h, v) }
+
+	h = hash_mix(h, u64(r.frame_format))
+	h = hash_mix(h, r.space_epoch)
+	return h, true
 }
 
 // After the frame was submitted: what the renderer drew on the window (the memory's stats, so that each window has its own).
@@ -407,8 +463,9 @@ digest_prepare :: proc(d: ^Digest) {
 
 // The digest of what was drawn between two cuts: its hash, the screen rectangle it can reach, whether it is redrawn every frame,
 // and whether it drew anything.
+// With draw_only, stop at the first draw so the backdrop can check volatile spans without hashing them.
 @(private = "file")
-segment_digest :: proc(d: ^Digest, from, to: Span_Cut) -> (h: u64, bounds: Rect, volatile, drew: bool) {
+segment_digest :: proc(d: ^Digest, from, to: Span_Cut, draw_only := false) -> (h: u64, bounds: Rect, volatile, drew: bool) {
 	c     := d.c
 	bounds = EMPTY_RECT
 
@@ -419,7 +476,9 @@ segment_digest :: proc(d: ^Digest, from, to: Span_Cut) -> (h: u64, bounds: Rect,
 		if b.op > 0 || b.replay > 0 || b.app > 0 {
 			// (a step is the segment's that added it: the batch open at its start is not one)
 			if bi == from.batch do continue
+			if b.op > 0 && c.auto_backdrop.stored && b.op <= c.auto_backdrop.ops do continue
 			drew = true
+			if draw_only do return
 			switch {
 			case b.op > 0:
 				h = hash_mix(h, op_hash(d, c.ops.data[b.op - 1]))
@@ -451,7 +510,8 @@ segment_digest :: proc(d: ^Digest, from, to: Span_Cut) -> (h: u64, bounds: Rect,
 		if bi == to.batch { hi = min(hi, to.insts) }
 		if hi <= lo do continue
 		drew = true
-		h    = hash_mix(h, batch_hash(d, bi))
+		if draw_only do return
+		h = hash_mix(h, batch_hash(d, bi))
 
 		for i in lo..<hi { h, bounds = inst_digest(d, b, i, h, bounds) }
 	}

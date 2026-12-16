@@ -347,6 +347,113 @@ a_frame_that_reads_itself_is_drawn_whole :: proc(t: ^testing.T) {
 	testing.expect(t, !active, "no region in effect: it was whole")
 }
 
+@(test)
+a_backdrop_keeps_its_background_until_it_changes :: proc(t: ^testing.T) {
+	f, reference: Dfx
+	if !dopen(&f) || !dopen(&reference, partial = false) { testing.fail_now(t, "no software device") }
+	defer { dclose(&f); dclose(&reference) }
+	previous: draw.Damage_Memory
+	defer draw.damage_memory_destroy(&previous)
+	tex     := render.create_texture_rgba(&f.r, 1, 1, mips = false)
+	ref_tex := render.create_texture_rgba(&reference.r, 1, 1, mips = false)
+	size    := SIZE
+	paint :: proc(f: ^Dfx, previous: ^draw.Damage_Memory, tex: render.Texture, size: [2]int, foreground, background: draw.Color, image_color: [4]u8, scale: f32, open: bool, upload := false, volatile := false, volatile_foreground := false) -> []u8 {
+		render.frame_begin(&f.r, WHITE)
+		draw.begin_frame(&f.dc, {f32(size.x), f32(size.y)})
+		if previous != nil { draw.damage_auto(&f.dc, previous) }
+		draw.damage_span_begin(&f.dc, 1)
+		if volatile { draw.damage_volatile(&f.dc) }
+		draw.rect(&f.dc, WHOLE, background)
+		draw.image(&f.dc, tex, {{28, 4}, {60, 60}})
+		draw.damage_span_end(&f.dc)
+
+		if open {
+			if volatile_foreground {
+				draw.damage_span_begin(&f.dc, 4)
+				draw.damage_volatile(&f.dc)
+				draw.damage_span_end(&f.dc)
+			}
+			draw.damage_span_begin(&f.dc, 2)
+			draw.push_scale(&f.dc, {32, 32}, scale)
+			draw.backdrop(&f.dc, {{8, 8}, {56, 56}}, {}, {draw.filter_blur(5)})
+			draw.pop_transform(&f.dc)
+			draw.damage_span_end(&f.dc)
+
+			draw.damage_span_begin(&f.dc, 3)
+			if volatile_foreground { draw.damage_volatile(&f.dc) }
+			draw.rect(&f.dc, {{17, 18}, {24, 26}}, foreground)
+			draw.damage_span_end(&f.dc)
+		}
+		if upload {
+			data := image_color
+			render.update_texture_rgba(&f.r, tex, 0, 0, 1, 1, data)
+		}
+		draw.end_frame(&f.dc)
+		render.frame_end(&f.r)
+		return render.read_pixels(&f.r, context.temp_allocator)
+	}
+	image_color := [4]u8 {255, 0, 0, 255}
+	background, foreground, scale, open := BLUE, GREEN, f32(1), true
+	check :: proc(t: ^testing.T, got, want: []u8) {
+		testing.expect(t, len(got) > 0 && string(got) == string(want), "matches an uncached full redraw")
+	}
+	got, want: []u8
+
+	for i in 0..<4 {
+		got  = paint(&f, &previous, tex, size, foreground, background, image_color, scale, open, upload = i == 0)
+		want = paint(&reference, nil, ref_tex, size, foreground, background, image_color, scale, open, upload = i == 0)
+	}
+
+	check(t, got, want)
+	foreground = RED
+	got        = paint(&f, &previous, tex, size, foreground, background, image_color, scale, open)
+	want       = paint(&reference, nil, ref_tex, size, foreground, background, image_color, scale, open)
+	check(t, got, want)
+	_, _, region, full, active := draw.damage_stats(&f.dc)
+	testing.expect(t, active && region > 0 && region < full, "a foreground edit does not redraw the backdrop area")
+	testing.expect_value(t, draw.layer_cache_stats(&f.dc).hits, 1)
+	testing.expect_value(t, f.dc.ops.count, 0)
+
+	got = paint(&f, &previous, tex, size, foreground, background, image_color, scale, open, volatile_foreground = true)
+	check(t, got, want)
+	_, _, region, full, active = draw.damage_stats(&f.dc)
+	testing.expect(t, active && region > 0 && region < full, "a volatile foreground redraws without recapturing the background")
+	testing.expect_value(t, draw.layer_cache_stats(&f.dc).hits, 1)
+	testing.expect_value(t, f.dc.ops.count, 0)
+
+	got = paint(&f, &previous, tex, size, foreground, background, image_color, scale, open, volatile = true)
+	check(t, got, want)
+	testing.expect_value(t, draw.layer_cache_stats(&f.dc).hits, 0)
+	testing.expect(t, f.dc.ops.count > 0, "an unversioned background is captured again")
+
+	image_color = {0, 255, 0, 255}
+	got         = paint(&f, &previous, tex, size, foreground, background, image_color, scale, open, upload = true)
+	want        = paint(&reference, nil, ref_tex, size, foreground, background, image_color, scale, open, upload = true)
+	check(t, got, want)
+	testing.expect_value(t, draw.layer_cache_stats(&f.dc).hits, 0)
+
+	for _ in 0..<3 { _ = paint(&f, &previous, tex, size, foreground, background, image_color, scale, open) }
+
+	testing.expect_value(t, draw.layer_cache_stats(&f.dc).hits, 1)
+	scale = 1.25
+	got   = paint(&f, &previous, tex, size, foreground, background, image_color, scale, open)
+	want  = paint(&reference, nil, ref_tex, size, foreground, background, image_color, scale, open)
+	check(t, got, want)
+	testing.expect_value(t, draw.layer_cache_stats(&f.dc).hits, 0)
+
+	size.y += 8
+	testing.expect(t, render.resize_offscreen(&f.r, size) && render.resize_offscreen(&reference.r, size))
+
+	for opening in ([5]bool { true, true, true, false, true }) {
+		if !opening { background = GREEN }
+		got  = paint(&f, &previous, tex, size, foreground, background, image_color, scale, opening)
+		want = paint(&reference, nil, ref_tex, size, foreground, background, image_color, scale, opening)
+		check(t, got, want)
+	}
+
+	testing.expect_value(t, draw.layer_cache_stats(&f.dc).hits, 0)
+}
+
 // A context destroyed can be made again in the same place: its lists do not point at what it freed.
 @(test)
 a_context_can_be_made_again_in_place :: proc(t: ^testing.T) {

@@ -486,3 +486,22 @@ Total improvement from initial 180 Hz audit baseline -> after Round 2 (`NVIDIA G
 9. **Windows startup regression fixed (`src/host/host.fm`, `src/render/api.fm`, `src/render/d12_agility.fm`)**:
    - Root cause: `host_open` called `render.backend_choose(software = false)` synchronously on the main UI thread before `preload_device` and `CreateWindowExW`. `d12_probe` loaded/SHA-256-verified the 14 MB Agility SDK `D3D12Core.dll` and created a throwaway `ID3D12Device` (~400–600 ms) on the main thread, defeating `cpu_first` instant window startup even on single-backend D3D12 builds.
    - Fix: guarded `host_open`'s `backend_choose` call behind `#if render.DUAL_BACKEND`, and added a 32-byte adapter+driver+Agility probe cache (`%LOCALAPPDATA%\trame\d3d12\probe_v1.cache`) in `d12_probe` keyed by `(VendorId, DeviceId, SubSysId, Revision, UMDVersion, D12_AGILITY_SDK_VERSION, D12_SHADER_MODEL)` so warm Windows launches return in `< 1 ms` and restore instant `cpu_first` startup while `preload_device` builds the real D3D12 device on its background thread.
+
+## Reuse the backdrop behind a dialog
+
+A screen backdrop reads everything drawn before it. A dialog field drawn after the backdrop cannot change those pixels.
+Compare the recorded background at its paint position, before damage decides which pixels to redraw.
+
+Use the existing layer cache and its budget. Keep the final filter result after the background repeats. Keep a single
+automatic candidate per frame. A candidate covers a direct draw to the window with a background the digest can compare.
+Keep the normal capture for an earlier target operation or a source with no comparable pixels.
+
+Make the decision after drawing is recorded so that texture uploads later in the build are visible to the comparison.
+On a hit, retain the composite and remove the candidate's copy and filter operations. Damage can then compare the
+foreground without treating the frame as a read of itself. On a miss, preserve the normal copy and full redraw.
+Include the clear, drawing settings, filter parameters and capture bounds in the comparison.
+
+If any spans are volatile, collect their IDs in a set. Scan the cuts up to the capture once for a volatile span that
+drew. Empty spans and drawing after the capture leave the cache eligible. Hash the background once if it is eligible.
+
+Keep the blur and its precision. Do not retain an unfiltered copy or freeze a changing background.
