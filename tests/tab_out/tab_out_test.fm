@@ -6,6 +6,7 @@
 
 fmt :: #import "std:format"
 time :: #import "std:temporal"
+#import "base:target"
 #import "std:testing"
 #import "trame:platform"
 #import "trame:render"
@@ -250,6 +251,91 @@ an_icon_drag_answers_and_ends :: proc(t: ^testing.T) {
 	testing.expect(t, rec.ends.count == 3 && rec.ends.data[2].kind == .Moved)
 	handler, user := platform.drop_sync_get(a)
 	testing.expect(t, handler != nil && user == rawptr(&rec) && handler(user, a, {}) == .Copy)
+}
+
+// The offscreen script calls the Windows drop target directly, so the preview cannot depend on WM_PAINT.
+@(test)
+windows_icon_drag_frames_follow_local_drop_events :: proc(t: ^testing.T) {
+	#if target.OS != .Windows { return }
+	w := platform.open_window_offscreen("Tab drag preview", {800, 600})
+	testing.expect(t, w != nil)
+	if w == nil do return
+	defer platform.destroy_window(w)
+
+	Preview :: struct {
+		place:   ui.Tab_Out_Place,
+		pointer: [2]f32,
+		dropped: bool,
+	}
+	Trace :: struct {
+		t:        ^testing.T,
+		drag:     ^ui.Tab_Out,
+		want:     []Preview,
+		count:    int,
+		end:      Maybe(ui.Tab_Out_End),
+		painting: bool,
+	}
+	m := ui.Tab_Out {transport_set = .Icon}
+	defer ui.tab_out_destroy(&m)
+	trace := Trace {.t, drag = &m}
+	m.program = {
+		user = &trace,
+		frame = proc(user: rawptr) {
+			r := (^Trace)(user)
+			// tab_out_system_drag draws once before starting an offscreen drag.
+			if !platform.drag_sending(r.drag.from.window) do return
+			testing.expect(r.t, !r.painting && r.end == nil, "one preview frame at a time, before the drag ends")
+			if r.painting do return
+			r.painting = true
+			defer r.painting = false
+			tok, ok := platform.frame_gate_begin(platform.frame_gate(), .Light)
+			testing.expect(r.t, ok && tok.stage == .Idle, "the preview runs between frames")
+			if !ok do return
+			defer platform.frame_gate_end(platform.frame_gate(), tok)
+			platform.poll_events(r.drag.from.window, false)
+			platform.frame_gate_stage(platform.frame_gate(), .Building)
+			ui.tab_out_run(r.drag)
+			testing.expect(r.t, r.count < len(r.want), "exactly one frame per local drop event")
+			if r.count < len(r.want) {
+				testing.expect_value(r.t, Preview {r.drag.place, r.drag.pointer, r.drag.dropped}, r.want[r.count])
+			}
+			r.count += 1
+		},
+		ended = proc(user: rawptr, end: ui.Tab_Out_End) { (^Trace)(user).end = end },
+	}
+	ui.tab_out_bar(&m, w, 1, {{0, 0}, {4 * TAB_PX, BAR_H}}, edges_of(4))
+
+	for drop in ([]bool { true, false }) {
+		trace.count, trace.end = 0, nil
+		expected := []Preview {
+			{{w, 1, 1}, {60, 15}, false}, // Enter.
+			{{w, 1, 3}, {260, 15}, false}, // Over.
+			{{}, {260, 15}, false}, // Leave.
+			{{w, 1, 2}, {160, 15}, false}, // Enter.
+			{{w, 1, 4}, {360, 15}, false}, // Over.
+			{{w, 1, 4}, {360, 15}, true}, // Drop.
+		}
+		steps := []platform.Drag_Step {{pos = {60, 15}}, {pos = {260, 15}}, {pos = {-20, -20}}, {pos = {160, 15}}, {pos = {360, 15}}}
+		if !drop {
+			steps[4].pos = {-20, -20}
+			expected[4]  = {{}, {160, 15}, false}
+			expected     = expected[:5]
+		}
+		trace.want = expected
+		testing.expect(t, ui.tab_out_press(&m, w, 1, 0, 9, tab_rect(0), {50, 15}))
+		ui.tab_out_move(&m, {50, 200}, {4, 4}, DETACH_PX)
+		testing.expect(t, platform.drag_script(w, steps))
+		ui.tab_out_run(&m)
+		testing.expect_value(t, trace.count, len(trace.want))
+		if end, ok := trace.end.?; ok {
+			want := drop ?ui.Tab_Out_End_Kind.Moved: ui.Tab_Out_End_Kind.New_Window
+			testing.expect_value(t, end.kind, want)
+			if drop { testing.expect_value(t, end.to, ui.Tab_Out_Place { w, 1, 4 }) }
+		} else {
+			testing.expect(t, false, "the drag ends after the preview frames")
+		}
+		testing.expect_value(t, m.place, ui.Tab_Out_Place {})
+	}
 }
 
 // The icon: the tab at its size over the content's thumbnail, a border around their shape, translucent, held where the

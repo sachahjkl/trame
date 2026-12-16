@@ -118,6 +118,14 @@ base :: #import "../base"
 Dnd_Thread :: struct {
 	ole: Ole_State,
 	drag_running: int, // drag_starts running on this thread, from whichever window (a drop handler may start one)
+	frame:        ^Drag_Frame,
+}
+
+// A frame belongs to the active drag, even when OLE calls a different window's drop target.
+@(private = "file") Drag_Frame :: struct {
+	carry:   Drag_Carry,
+	caller:  Context,
+	running: bool,
 }
 
 @(private = "file", thread_local) dnd_thread: Dnd_Thread
@@ -194,8 +202,10 @@ shell32_dnd :: #foreign "system:Shell32.lib"
 		d.over    = true
 		d.effect  = nil // a new drag: nothing accepted until the app says so
 		pos      := client_point(w, pt)
-		effect^   = deliver(w, .Drop_Enter, pos, keys)
+		answer, synced := deliver(w, .Drop_Enter, pos, keys)
+		effect^         = answer
 		if d.helper != nil { p := win.POINT { pt.x, pt.y }; d.helper.vt.DragEnter(d.helper, w.hwnd, data, &p, effect^) }
+		drag_frame(synced)
 		return win.S_OK
 	},
 	DragOver = proc "system" (this: ^Drop_Target, keys: u32, pt: POINTL, effect: ^u32) -> win.HRESULT {
@@ -203,17 +213,20 @@ shell32_dnd :: #foreign "system:Shell32.lib"
 		w        := this.w
 		d        := w.dnd
 		d.allowed = effects_from_win(effect^)
-		effect^   = deliver(w, .Drop_Over, client_point(w, pt), keys)
+		answer, synced := deliver(w, .Drop_Over, client_point(w, pt), keys)
+		effect^         = answer
 		if d.helper != nil { p := win.POINT { pt.x, pt.y }; d.helper.vt.DragOver(d.helper, &p, effect^) }
+		drag_frame(synced)
 		return win.S_OK
 	},
 	DragLeave = proc "system" (this: ^Drop_Target) -> win.HRESULT {
-		context = dnd_context(this)
-		w      := this.w
-		d      := w.dnd
-		d.over  = false
-		deliver(w, .Drop_Leave, {}, 0)
+		context    = dnd_context(this)
+		w         := this.w
+		d         := w.dnd
+		d.over     = false
+		_, synced := deliver(w, .Drop_Leave, {}, 0)
 		if d.helper != nil { d.helper.vt.DragLeave(d.helper) }
+		drag_frame(synced)
 		return win.S_OK
 	},
 	Drop = proc "system" (this: ^Drop_Target, data: ^IDataObject, keys: u32, pt: POINTL, effect: ^u32) -> win.HRESULT {
@@ -225,8 +238,10 @@ shell32_dnd :: #foreign "system:Shell32.lib"
 		if !drag_data_empty(fresh) { drag_data_destroy(&d.data); d.data = fresh } else { drag_data_destroy(&fresh) }
 		d.allowed = effects_from_win(effect^)
 		d.over    = false
-		effect^   = deliver(w, .Drop, client_point(w, pt), keys)
+		answer, synced := deliver(w, .Drop, client_point(w, pt), keys)
+		effect^         = answer
 		if d.helper != nil { p := win.POINT { pt.x, pt.y }; d.helper.vt.Drop(d.helper, data, &p, effect^) }
+		drag_frame(synced)
 		return win.S_OK
 	},
 }
@@ -266,20 +281,32 @@ mods_from_keys :: proc(keys: u32) -> (m: Modifiers) {
 
 // One callback of the system as an event: queued for the app's next poll (the app may be waiting in poll_events: the
 // event is queued inside its own message pump, which returns it), or, while a drag_start of this thread runs (from this
-// window or another) and the app asked for it (drop_sync_set), handed to the app at once. Returns the effect to give the system.
+// window or another) and the app asked for it (drop_sync_set), handed to the app at once.
 @(private)
-deliver :: proc(w: ^Window, kind: Event_Kind, pos: [2]f32, keys: u32) -> u32 {
+deliver :: proc(w: ^Window, kind: Event_Kind, pos: [2]f32, keys: u32) -> (effect: u32, synced: bool) {
 	d  := w.dnd
 	ev := Event {.kind, .pos, mods = mods_from_keys(keys), drop_allowed = d.allowed, stamp = time.monotonic_now()}
 	if (d.sending || dnd_thread.drag_running > 0) && d.sync != nil {
 		e := d.sync(d.sync_user, w, ev)
-		if kind == .Drop_Leave do return 0
+		if kind == .Drop_Leave do return 0, true
 		d.effect = e
-		if v, ok := e.?; ok && v in d.allowed { return effects_to_win({ v }) }
-		return 0
+		if v, ok := e.?; ok && v in d.allowed { return effects_to_win({ v }), true }
+		return 0, true
 	}
 	collections.append(&w.events, ev)
-	return kind == .Drop_Leave ?0: answer(d)
+	return kind == .Drop_Leave ?0: answer(d), false
+}
+
+// The target and the Shell helper have finished the update. Draw with the caller's context: this can reset the frame
+// allocator, so no drag state that survives the callback can live there.
+@(private = "file")
+drag_frame :: proc(synced: bool) {
+	f := dnd_thread.frame
+	if !synced || f == nil || f.carry.frame == nil || f.running || frame_gate().stage != .Idle do return
+	f.running = true
+	defer f.running = false
+	context = f.caller
+	f.carry.frame(f.carry.user)
 }
 
 @(private)
@@ -514,10 +541,10 @@ dragdrop_thread_init :: proc() -> bool { return ole_ready() }
 // Runs a drag of the system from the window with `data` until it is dropped (the effect the target chose) or given up
 // (nil). Blocks while the user drags. ok = false when the system could not start it (no OLE on this thread, no data).
 // `image` follows the pointer, over every application, with its hot spot under the pointer (none: the system's
-// default picture of the data). `carry` is Wayland's (Drag_Carry): here the program moves its window itself.
-@(allow("A2006", reason = "The shared drag source passes carry by name. Windows handles the drag without it."))
+// default picture of the data). The Shell moves the image. When the drag starts between frames, `carry.frame` draws
+// after synchronous local drop events. Keep the source and targets alive until the drag returns.
 drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image) = nil, carry: Drag_Carry = Drag_Carry {}) -> (effect: Maybe(Drop_Effect), ok: bool) {
-	if w == nil do return nil, false
+	if w == nil || (dnd_thread.frame != nil && dnd_thread.frame.running) do return nil, false
 	d       := dnd_state(w)
 	steps   := d.script // (this drag's, however it ends)
 	d.script = {}
@@ -536,9 +563,12 @@ drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Ma
 	defer d.sending = false
 	dnd_thread.drag_running += 1
 	defer dnd_thread.drag_running -= 1
+	previous_frame := dnd_thread.frame
+	frame := Drag_Frame {.carry, caller = context}
+	dnd_thread.frame = &frame
+	defer dnd_thread.frame = previous_frame
 	if steps.count > 0 { return run_script(w, obj, collections.to_slice(&steps), allowed), true }
-	// the system's loop pumps the thread's messages: a repaint meanwhile is asked for (take_paint_request), never run
-	// as a frame inside the app's own frame that called drag_start
+	// WM_PAINT still requests a repaint instead of running a frame inside the drag's message pump.
 	pumping += 1
 	defer pumping -= 1
 	// the capture of the press would keep the mouse's messages here: the system's loop takes them

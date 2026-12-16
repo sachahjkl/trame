@@ -77,6 +77,11 @@ ui.tab_out_run(&app.tab_out)            // starts the transport of a tab that le
 ui.tab_out_window_gone(&app.tab_out, w) // a window closes: its bars go, a drag it held ends
 ```
 
+On Windows, `program.frame` runs after each synchronous enter, move, leave or drop on a local target.
+The frame draws the current insertion marker while the Shell keeps the drag image under the pointer.
+Keep the source and local target windows alive until `tab_out_run` returns.
+Do not start a system drag from `program.frame`.
+
 ## The ends
 
 | End | The program |

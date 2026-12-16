@@ -20,8 +20,11 @@ while the drag blocked the thread, so nothing moved and no bar showed a marker.
    - a real window that the compositor moves (Wayland with `xdg_toplevel_drag_v1`: `platform.drag_carry_supported`);
    - the system drag's icon (every system; on Wayland without carry it is the only one).
 2. A bar shows where the tab lands, so its window must draw frames while the pointer is over it. A system drag blocks
-   the thread (`drag_start`). The program draws from inside the drag: `Drag_Carry.frame`, called on each turn of the
-   drag's loop on Wayland and X11, with or without a carried window.
+   the thread (`drag_start`). The program draws from inside the drag with `Drag_Carry.frame`.
+   Wayland and X11 call it on each turn of the drag loop, with or without a carried window.
+   Windows calls it between frames, after a local drop target answers and the Shell updates the drag image.
+   Local enter, motion, leave and drop are sufficient to update the marker. The Shell owns pointer feedback elsewhere.
+   Keep the source and targets alive until the drag returns. A frame in the drag can draw the preview but cannot start another drag.
 3. Every window of the program answers at once during its own drag. The system asks synchronously, and the program's
    next frame comes only after the drag. `deliver_drop` calls a window's `Drop_Sync` while any `drag_start` of the
    thread runs, not only on the source window.
@@ -147,12 +150,11 @@ ui.tab_out_window_gone(&app.tab_out, win)       // a window closes
   say it, and a guess is wrong on one compositor or another.
 - The program's own slot rules (Wren's pinned tabs and groups) in the toolkit: the gap is an index among the bar's
   tabs; the program maps it to its slot in `ended`, as it maps a click.
+- A custom Windows `IDropSource`: the local target's `Drop_Sync` updates the marker before the frame runs.
+  `QueryContinueDrag` has no target state. The default source keeps the Shell image and drop behavior.
 
 ## Open
 
-- Windows: `SHDoDragDrop` uses the system's default drop source, so no frame runs during a system drag there (only
-  `cross_process` uses one on Windows). An `IDropSource` of ours, whose `QueryContinueDrag` calls `Drag_Carry.frame`,
-  closes this.
 - The views' docking drag (`ui.Views`, section 2.6 of [views.md](views.md)) shows nothing outside the owner window
   until the release: it can use `Tab_Out` with the `Window` transport for its External drops.
 - The `Window` transport over two overlapping windows of the program picks the first registered bar under the point;
