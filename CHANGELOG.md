@@ -5,6 +5,15 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.427.0] - 2026-12-16 20:18
+
+### Added
+- **Code palettes for workers.** Capture the theme and active tags with `ui.code_palette`. Pass the palette to
+`ui.code_runs` or `ui.code_runs_of` to colour code on a worker. Markdown refreshes code colours when only opacity changes.
+
+### Fixed
+- **Formula syntax highlighting**: show compiler token boundaries in Formula files and code blocks. Colour annotations, exponent literals, and build comments while preserving byte offsets in incomplete code.
+
 ## [0.426.3] - 2026-12-16 20:06
 
 ### Fixed
@@ -6355,6 +6364,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.427.0]: https://github.com/sachahjkl/trame/releases/tag/v0.427.0
 [0.426.3]: https://github.com/sachahjkl/trame/releases/tag/v0.426.3
 [0.426.2]: https://github.com/sachahjkl/trame/releases/tag/v0.426.2
 [0.426.1]: https://github.com/sachahjkl/trame/releases/tag/v0.426.1
