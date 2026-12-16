@@ -5,6 +5,17 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.426.0] - 2026-12-16 16:38
+
+### Added
+- **Windows drop previews.** Set `Drag_Carry.local_drop_frame` to refresh a preview after a local drop event. Leave it unset if the target already draws the preview.
+- **Custom panel drag.** Set `View_Options.panel_grip` to handle the drag of an attached panel from its tab, title or custom grip.
+- **Command buttons**: Build ordinary buttons from a command set. They share the command's effective shortcut, availability, and checked state. Use the button's signal for custom interactions, or look up a command by ID for a custom control.
+- **Slider ticks.** Mark the stops on a stepped slider and read the hovered stop index to show a tooltip.
+
+### Fixed
+- **Windows tab drag markers.** The insertion marker follows the pointer during a tab drag that uses a Shell drag image.
+
 ## [0.425.0] - 2026-12-16 11:51
 
 ### Added
@@ -6328,6 +6339,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.426.0]: https://github.com/sachahjkl/trame/releases/tag/v0.426.0
 [0.425.0]: https://github.com/sachahjkl/trame/releases/tag/v0.425.0
 [0.424.0]: https://github.com/sachahjkl/trame/releases/tag/v0.424.0
 [0.423.0]: https://github.com/sachahjkl/trame/releases/tag/v0.423.0
