@@ -78,9 +78,27 @@ For a toolbar button with changing text, pass `{words = true, bar_label = count}
 `ui.toolbar_command`. Set `widget_id` to distinguish controls for the same action. The default is the command ID.
 The command supplies the shortcut, checked mark and availability. Use `ui.toolbar_tool` for a submenu.
 
+### Command buttons
+
+Use `ui.command_button(&set, "view.status")` for an ordinary button. It returns true after a click dispatches the command.
+Pass `o` for normal button options. An unavailable command reason overrides `o.tip` and disables the button.
+Use `widget_id` for distinct controls for the same command. The default is the command ID.
+
+The button uses the translated command label and the command icon. Pass `label` or `icon` to replace either.
+Pass `icon_only = true` to hide the label when an icon is available. The label remains the accessible name.
+The label is also the default tooltip text. A nonempty `o.tip` replaces that text.
+
+Use `ui.command_button_signal` with the same arguments to handle a menu, double click, or local action.
+It returns a `ui.Signal` without dispatching. Both functions omit hidden and unknown commands and show the effective shortcut.
+Set the shortcut on the command or in the keymap. The button ignores `o.shortcut`.
+Both functions register the button as a palette destination. They leave shortcut handling to `ui.command_key` or the command bar.
+
+Use `command, state, ok := ui.command_by_id(&set, id)` for a custom control.
+If the ID exists, the function returns the command and its current state, including hidden state.
+
 ### Shortcut footers
 
-Toolbar commands and the primary action of a split button show their current shortcut automatically.
+Command buttons, toolbar commands and the primary action of a split button show their current shortcut automatically.
 For a toolbar tool, set `tip` to replace the explanation. The shortcut stays in the footer.
 For a custom tooltip, add the footer after the content:
 

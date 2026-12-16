@@ -70,6 +70,11 @@ Tower's statistics button displays token counts. Its widget key identifies a par
 `session.stats` identifies the same action in every surface. Let a toolbar choose its widget key, short text,
 icon and folding priority. Keep the command in charge of the shortcut, checked mark and availability.
 
+The same action can appear in an ordinary button or in a control that opens a menu or handles a double click.
+Both need the command's live state and effective shortcut. Build the button without claiming the shortcut.
+Keep dispatch separate so the caller can interpret the signal before choosing an action.
+An icon-only button keeps its accessible name when a custom tooltip or disabled reason changes the description.
+
 ## The problem
 
 A key that types text is a printable key with no modifier or with Shift alone: a letter, a digit, a punctuation mark,
