@@ -9,16 +9,17 @@ From the Trame root, set `odin_root` to that checkout. Set `scratch` to an empty
 Extract the original translator, apply the conversion patch and build it with the Odin compiler.
 
 ```sh
-git archive 3574a35bf166d99c647e6bf5984cd9202cc86c50 tools/odin2fm | tar -x -C "$scratch"
+translator=odin2fm
+git archive 3574a35bf166d99c647e6bf5984cd9202cc86c50 "tools/$translator" | tar -x -C "$scratch"
 git -C "$scratch" apply --unidiff-zero "$PWD/tools/vendor_bindings/odin2fm.patch"
-"$odin_root/odin" build "$scratch/tools/odin2fm" -out:"$scratch/odin2fm" -thread-count:2
+"$odin_root/odin" build "$scratch/tools/$translator" -out:"$scratch/$translator" -thread-count:2
 ```
 
 Convert each input module into the working directory.
 
 ```sh
 for module in vulkan directx/d3d11 directx/d3d12; do
-    "$scratch/odin2fm" convert "$odin_root/vendor/$module" -out:"$scratch/vendor/$module" \
+    "$scratch/$translator" convert "$odin_root/vendor/$module" -out:"$scratch/vendor/$module" \
         -collection:vendor="$odin_root/vendor" -import-map:tools/vendor_bindings/imports.txt -skip-tests
 done
 ```

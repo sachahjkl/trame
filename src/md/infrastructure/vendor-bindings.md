@@ -6,3 +6,6 @@ The conversion uses snake_case for Formula procedures that implement SDK macros 
 
 The historical translator is sufficient for these three files. Keep the changes to that translator as a patch rather than adding Odin to the Trame build.
 See the [regeneration steps](../../../tools/vendor_bindings/README.md).
+
+The conversion notes and patch must name the original compiler and its file extensions.
+Only those three files need this exception to the compiler reference check. The application still builds with Formula.
