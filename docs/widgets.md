@@ -731,6 +731,9 @@ and what goes with it (getting-started.md).
 `committed` and Shift+Enter breaks the line, as in a chat box or a caption typed in place; without it Enter breaks the
 line and Ctrl+Enter is `committed`).
 
+A wrapped `text_edit` keeps the layout of unchanged paragraphs. An edit within a paragraph wraps that paragraph again.
+A change to the font or available width wraps the full text. Call `text_edit_destroy` to free the editor and its layout.
+
 ```formula
 ui.line_edit("###password", &app.password, {kind = .Secret, reveal = &app.shown})
 ui.text_edit("###notes", &app.notes, {placeholder = "Notes", wrap = true, auto_height = true, max_lines = 8})

@@ -1,0 +1,162 @@
+#module ui
+
+#import "std:collections"
+#import "std:memory"
+#import "std:slice"
+#import "std:testing"
+#import "../font"
+#import "../platform"
+
+@(private = "file")
+Wrap_Fixture :: struct {
+	fonts:   font.State,
+	theme:   Theme,
+	s:       State,
+	ui_font: font.Font_Id,
+}
+
+@(private = "file")
+wrap_fixture_open :: proc(f: ^Wrap_Fixture) -> bool {
+	font.init(&f.fonts)
+	id := font.load_embedded(&f.fonts, font.FALLBACK_UI_DATA) or_return
+	apply_palette(&f.theme, palette_of("Midnight"))
+	init(&f.s, &f.fonts, &f.theme)
+	f.ui_font = id
+	return true
+}
+
+@(private = "file")
+wrap_fixture_close :: proc(f: ^Wrap_Fixture) {
+	destroy(&f.s)
+	theme_destroy(&f.theme)
+	font.destroy(&f.fonts)
+}
+
+@(private = "file")
+Wrap_Editor :: struct {
+	area:  Text_Edit,
+	width: f32,
+	res:   Edit_Result,
+}
+
+@(private = "file")
+wrap_fixture_build :: proc(r: ^Wrap_Editor) {
+	next({width = px(r.width), height = px(40)})
+	r.res = text_edit("###w", &r.area, {wrap = true, auto_height = true})
+}
+
+@(private = "file")
+wrap_fixture_frame :: proc(f: ^Wrap_Fixture, r: ^Wrap_Editor, events: []platform.Event = nil, font_size: f32 = 15) {
+	build_frame(&f.s, {
+			window_size = {800, 600}, .events, dt = 1.0 / 60, animations = false, dpi_scale = 1,
+			base = Style {pref = {.X = text_size(), .Y = px(30)}, font = f.ui_font, .font_size, text_pad = 6},
+		}, r, wrap_fixture_build)
+}
+
+@(private = "file")
+wrap_fixture_key :: proc(k: platform.Key, mods: platform.Modifiers = {}) -> platform.Event { return { kind = .Key_Press, key = k, .mods } }
+
+@(private = "file")
+Wrap_Probe :: struct {
+	backend:  font.Text_Backend,
+	original: ^font.Text_Backend,
+	calls:    int,
+}
+
+@(test)
+editor_rewraps_only_changed_paragraphs :: proc(t: ^testing.T) {
+	f: Wrap_Fixture
+	if !testing.expect(t, wrap_fixture_open(&f), "fonts") do return
+	defer wrap_fixture_close(&f)
+	probe := Wrap_Probe {backend = f.fonts.tb^, original = f.fonts.tb}
+	probe.backend.line_breaks = proc(s: ^font.State, text: string, out: ^collections.Array(font.Break_Opportunity)) -> bool {
+		probe := (^Wrap_Probe)(s.tb)
+		probe.calls += 1
+		return probe.original.line_breaks(s, text, out)
+	}
+	f.fonts.tb = &probe.backend
+	defer f.fonts.tb = probe.original
+	r := Wrap_Editor {width = 125}
+	defer text_edit_destroy(&r.area)
+	PREFIX :: "The quick brown fox jumps over the lazy dog\n"
+	MIDDLE :: "Some words éclair שָׁלוֹם and some more words\n"
+	SUFFIX :: "At the end there are several words and e\u0301\n"
+	text_edit_set(&r.area, PREFIX + MIDDLE + SUFFIX)
+	wrap_fixture_frame(&f, &r)
+	wrap_fixture_frame(&f, &r)
+	set_focus(r.res.box.key)
+	wrap_fixture_frame(&f, &r)
+	probe.calls = 0
+	wrap_fixture_frame(&f, &r, {wrap_fixture_key(.Left, {.Shift})})
+	testing.expect_value(t, probe.calls, 0)
+	testing.expect_value(t, r.area.mark, len(PREFIX + MIDDLE + SUFFIX))
+
+	r.area.cursor, r.area.mark = len(PREFIX) + 4, len(PREFIX) + 4
+	probe.calls = 0
+	wrap_fixture_frame(&f, &r, {{kind = .Text, text = '界'}, {kind = .Text, text = '面'}})
+	testing.expect_value(t, probe.calls, 1)
+	testing.expect_value(t, r.area.cursor, len(PREFIX + "Some界面"))
+	testing.expect(t, r.res.changed, "committed text changes the buffer")
+
+	probe.calls = 0
+	wrap_fixture_frame(&f, &r, {wrap_fixture_key(.Return)})
+	testing.expect_value(t, probe.calls, 1)
+
+	// A fresh layout is the oracle for suffix byte offsets, soft-wrap affinity and caret geometry.
+	check_layout :: proc(t: ^testing.T, f: ^Wrap_Fixture, r: ^Wrap_Editor, size: f32) {
+		text  := text_edit_string(&r.area)
+		lines := text_visual_lines(&f.fonts, f.ui_font, size, text, r.width - 12 - r.area.bar_room.x, context.allocator)
+		defer memory.free(lines)
+		lh, _ := text_edit_line(&f.fonts, f.ui_font, size)
+		testing.expect_value(t, r.res.box.size.y, f32(len(lines)) * lh + 12)
+		draw := (^Text_Edit_Draw)(r.res.box.custom_user)
+		testing.expect(t, slice.equal(draw.lines, lines), "every line matches a fresh layout")
+
+		for l, i in lines {
+			r.area.cursor, r.area.mark, r.area.upstream = l.end, 0, l.soft
+			wrap_fixture_frame(f, r, font_size = size)
+			testing.expect_value(t, r.res.caret.min.y, 6 + f32(i) * lh)
+			x := font.x_from_index(&f.fonts, f.ui_font, size, text[l.start:l.end], l.end - l.start)
+			testing.expect_value(t, r.res.caret.min.x, 6 + x)
+			testing.expect_value(t, r.area.mark, 0)
+		}
+	}
+	check_layout(t, &f, &r, 15)
+
+	testing.expect(t, text_edit_undo(&r.area), "undo joins the split paragraphs")
+	wrap_fixture_frame(&f, &r)
+	check_layout(t, &f, &r, 15)
+	testing.expect(t, text_edit_redo(&r.area), "redo splits the paragraph again")
+	wrap_fixture_frame(&f, &r)
+	check_layout(t, &f, &r, 15)
+
+	text_edit_set(&r.area, PREFIX + SUFFIX)
+	probe.calls = 0
+	wrap_fixture_frame(&f, &r)
+	testing.expect_value(t, probe.calls, 0)
+	check_layout(t, &f, &r, 15)
+
+	r.area.buf.data[len(PREFIX)] = 'W'
+	probe.calls = 0
+	wrap_fixture_frame(&f, &r)
+	testing.expect_value(t, probe.calls, 1)
+	check_layout(t, &f, &r, 15)
+
+	r.width = 145
+	wrap_fixture_frame(&f, &r)
+	probe.calls = 0
+	wrap_fixture_frame(&f, &r)
+	testing.expect_value(t, probe.calls, 2)
+	check_layout(t, &f, &r, 15)
+
+	probe.calls = 0
+	wrap_fixture_frame(&f, &r, font_size = 19)
+	testing.expect(t, probe.calls >= 2, "a new size rewraps both paragraphs")
+	wrap_fixture_frame(&f, &r, font_size = 19)
+	check_layout(t, &f, &r, 19)
+
+	font.clear_word_cache(&f.fonts)
+	probe.calls = 0
+	wrap_fixture_frame(&f, &r, font_size = 19)
+	testing.expect_value(t, probe.calls, 2)
+}

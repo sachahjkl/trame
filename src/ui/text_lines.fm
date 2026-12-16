@@ -3,6 +3,7 @@
 #import "std:text/utf8"
 #import "../font"
 #import "std:collections"
+#import "std:strings"
 
 // Visual lines of edited text: each paragraph ("\n"-separated) is one line, or, with a width, as many as it takes to
 // fit: lines break at the font backend's line break opportunities (UAX #14 on the whole paragraph: spaces, hyphens,
@@ -15,6 +16,101 @@ Visual_Line :: struct {
 	soft:       bool, // the line ends at a wrap: index `end` is also the next line's start (the caret's affinity says which)
 	para:       int, // paragraph (logical line) number
 	first:      bool, // first visual line of its paragraph
+}
+
+@(private)
+Edit_Line_Key :: struct {
+	fonts: ^font.State,
+	epoch: u32,
+	face: font.Font_Id,
+	size, width: f32,
+}
+
+@(private)
+Edit_Line_Layout :: struct {
+	key: Edit_Line_Key,
+	bytes: collections.Array(u8),
+	lines: collections.Array(Visual_Line),
+}
+
+// Keep complete paragraphs on both sides. A soft wrap can move when any byte in its paragraph changes.
+@(private)
+edit_line_layout :: proc(cache: ^Edit_Line_Layout, key: Edit_Line_Key, text: string) -> []Visual_Line {
+	old := string(collections.to_slice(&cache.bytes))
+	lines := collections.to_slice(&cache.lines)
+	old_count := len(lines)
+	first, last, start := 0, old_count, 0
+	// With no retained suffix, include the final paragraph even if it is empty.
+	after := len(text) + 1
+	paragraph, byte_shift, paragraph_shift := 0, 0, 0
+
+	if cache.key == key && len(lines) > 0 {
+		if old == text do return lines
+		common := 0
+
+		for common < min(len(old), len(text)) && old[common] == text[common] { common += 1 }
+
+		start = strings.last_index_byte(old[:common], '\n') + 1
+		first = visual_line_of(lines, start)
+		paragraph = lines[first].para
+		old_tail, tail := len(old), len(text)
+
+		for old_tail > common && tail > common && old[old_tail - 1] == text[tail - 1] {
+			old_tail -= 1
+			tail -= 1
+		}
+
+		if tail == 0 || old_tail == 0 || text[tail - 1] != '\n' || old[old_tail - 1] != '\n' {
+			if boundary := strings.index_byte(text[tail:], '\n'); boundary >= 0 {
+				tail += boundary + 1
+				old_tail += boundary + 1
+			} else {
+				tail = after
+			}
+		}
+		if tail < after {
+			after = tail
+			last = visual_line_of(lines, old_tail)
+			byte_shift = tail - old_tail
+			paragraph_shift = paragraph - lines[last].para
+		}
+	}
+
+	middle: []Visual_Line
+	if start < after {
+		// The range excludes the newline before the suffix. Its final line still points past that newline.
+		middle = text_visual_lines(key.fonts, key.face, key.size, text[start:after - 1], key.width, context.temp_allocator)
+		paragraph_shift += middle[len(middle) - 1].para + 1
+	}
+
+	suffix := old_count - last
+	middle_end := first + len(middle)
+	count := middle_end + suffix
+	if collections.array_reserve(&cache.bytes, len(text)) != .None ||
+		collections.array_reserve(&cache.lines, count) != .None {
+		return text_visual_lines(key.fonts, key.face, key.size, text, key.width, context.temp_allocator)
+	}
+	stored := cache.lines.data[:max(old_count, count)]
+	copy(stored[middle_end:count], stored[last:old_count])
+	copy(stored[first:middle_end], middle)
+
+	for &line in stored[first:middle_end] {
+		line.start += start
+		line.end += start
+		line.next += start
+		line.para += paragraph
+	}
+	if byte_shift != 0 || paragraph_shift != 0 {
+		for &line in stored[middle_end:count] {
+			line.start += byte_shift
+			line.end += byte_shift
+			line.next += byte_shift
+			line.para += paragraph_shift
+		}
+	}
+	cache.lines.count, cache.bytes.count, cache.key = count, len(text), key
+	copy(collections.to_slice(&cache.bytes), transmute([]u8) text)
+	return stored[:count]
 }
 
 // The visual lines of `text` in font `f` at `size`, wrapped at `width` pixels (<= 0: no wrapping).
