@@ -342,11 +342,13 @@ differs:
   frames as Direct3D 11 did. `ResizeBuffers` wants every back buffer idle and unreferenced: the queue is waited for
   first; the resize slack (`SetSourceSize`) keeps that rare.
 - **Composition replacement**: keep the old chain attached until the replacement queues a frame (`Present1` returns
-  `S_OK`) and DirectComposition accepts both its content and the commit. A failed or occluded present invalidates
-  the frame's presentation baseline so the next frame retries in full, even if its content is unchanged. A failed
-  composition commit leaves the old chain attached. Restore its pending content before another transaction can
-  commit it. The old chain goes to the retired list only after the switch. It waits there for its last submit
-  and `D12_RETIRED_PRESENTS` presents of the device.
+  `S_OK`) and DirectComposition accepts both its content and the commit. Until that switch, a rejected present or
+  transaction invalidates the redraw baseline. If the current chain needs no switch, `DXGI_STATUS_OCCLUDED` leaves
+  the frame image valid for partial redraw. It still invalidates the DXGI baseline. The next frame presents the
+  whole image, even if no pixels changed. This preserves the pixels outside the damage region while the window
+  cannot present. The old chain goes to the retired list only after the switch. It waits there for its last submit
+  and `D12_RETIRED_PRESENTS` presents of the device. If a composition commit fails, restore the old pending content
+  before another transaction can commit it.
 - **Latency**: the waitable object and its count (`frame-latency-object.md`), as Direct3D 11 had them.
 - **Loss**: `DXGI_ERROR_DEVICE_REMOVED` / `RESET` from a present, a fence that reads `UINT64_MAX`, or
   `GetDeviceRemovedReason` after a submit: `r.lost`, then the recovery of Vulkan's shape (the new device first, the old

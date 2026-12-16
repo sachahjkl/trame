@@ -331,8 +331,9 @@ region covers and the pixels of the whole frame, and whether a region is in effe
   and presents through `IDXGISwapChain1::Present1`. A window draws into a **frame image kept across frames**; a partial
   frame draws only its rectangles there. `frame_end` draws the frame image into the back buffer and passes the dirty
   rectangles in `DXGI_PRESENT_PARAMETERS.pDirtyRects`; DWM composes only them. A frame with no damage skips
-  `Present1` and the back-buffer copy. `render.present_damage_last(r)` reports the damage handed to (or skipped by) the
-  last `frame_end`. After a rejected present, the next frame redraws and presents in full, even if its content is unchanged.
+  `Present1` and the back-buffer copy when the last present established a baseline. `render.present_damage_last(r)`
+  reports the damage handed to (or skipped by) the last `frame_end`. After an occluded present on the current chain,
+  the renderer keeps the frame image. It presents the whole image on the next frame, even if the image is unchanged.
   When the alpha mode changes, the window keeps the previous chain until `Present1` returns `S_OK` and DirectComposition
   accepts the visual update. A rejected present keeps any frame-latency slot already taken for the retry.
 * **Vulkan** (`src/render/vk_window.fm`): a window draws into a frame image of its own, kept across frames; a partial frame
