@@ -286,8 +286,8 @@ relief's data. The default finishes take the same paths as before: each change i
 
 | Place | Before | Under a relief of rings |
 |---|---|---|
-| a lamp (`machined_lamp`; a radio's dot, a node's state) | a glass lens in a metal housing | a flat disc of its colour: a relief of rings has no light |
-| a pip (`machined_pip`) | the same housing with a dim lens | a round well: the sunken ring around the dab |
+| a lamp (`machined_lamp`; a radio's dot, a node's state) | a glass bead: a dark rim, a lit and shaded body, a highlight, a halo | a flat disc of its colour: a relief of rings has no light |
+| a pip (`machined_pip`) | a drilled hole: a shade and a lit lip | a round well: the sunken ring around the dab |
 | a raised tile, a bar's part, a close block (`relief_face`) | a lit line along the top, a shade along the bottom, a dark hairline | the raised rings |
 | a caption's face (`caption_face`) | a vertical gradient with a lit top line | the theme's band (layer 9), else one colour and the bar's rings |
 | a switch's and a slider's knob | a fixed metal grey | the theme's `button background` |
@@ -297,18 +297,6 @@ The halos already followed `no_glow` (`glow_of`); the node's halo did not ask it
 
 Refused: a new ring set per widget (`lamp`, `knob`, …): Windows drew them all with the four rings it had; a new set is
 wanted only when a theme needs a look the sets cannot say.
-
-### Glass indicators
-
-The caller places the centre and supplies the housing's outside diameter. The painter does not snap, shift or grow
-the housing. Its metal rim, gasket and lens share one centre. Their widths scale with the diameter so that the
-same shapes read at 13 pixels and at high zoom. The metal catches the light on its lower arc. A dark gasket
-separates that arc from the colour transmitted by the lower half of the lens.
-
-Each disc uses an ellipse clip over a padded quad. A tight quad cuts off part of the antialiasing at a fractional
-tangent. A small off-centre reflection lights the glass without moving the lens. A pip uses the same glass painter
-at zero illumination. A negative glow follows the lens illumination, and zero suppresses the halo.
-The Flat and ringed looks keep their own marks.
 
 ## Layer 11: a slider's knob and a switch's form (built)
 
