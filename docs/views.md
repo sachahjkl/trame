@@ -160,6 +160,7 @@ ui.view_register(&app.views, "files", files_view, {
 ```
 
 - Keep `title`, `icon`, `icon_font`, `home`, `first`, `backdrop`, `under_children` and `moved` on `View_Options`.
+  Set `panel_grip` and `external_grip` on `View_Options` too.
   Reattach uses `home` (default `.Dialog`) and `panel.place`. A remembered placement takes precedence over `first`.
   Applying a workspace uses its saved splits.
 - `View_Panel_Options`: set `place`, one extent, `header`, `tabs_always`, `surface`, `new_tab` and `new_tab_label`.
@@ -583,6 +584,13 @@ ui.view_register(&app.views, "files", files_view, {title = "Files", home = .Pane
   its moves, its stack's Minimise and Maximise (or Restore), and Close ([The header's menu](#the-headers-menu)).
 - `view_drag_handle(v, box)` marks the program's title box of a view: a lone panel moves by it (it floats, and a drop
   docks it again). A panel without one shows no grip; it moves by its icon, its menu or the palette.
+- Set `View_Options.panel_grip` to replace Trame's drag on a panel tab, a lone title or a box marked with
+  `view_drag_handle`. The callback receives `(v: ^View, data: rawptr, sig: Signal)` for that grip's instance.
+  It runs on each build of the grip, including at rest, on press, during motion and on release.
+  Use the handle and signal only during the callback. The callback can move or close the view.
+  Tab selection, close buttons and context menus still work. With `views_lock_drag` enabled, a new press
+  cannot start a drag. A press that began without the lock still receives motion and release.
+  Leave `panel_grip` nil to use Trame's drag.
 - A zone's extent is the space's: its handle resizes it (the content keeps `DOCK_MIN_EM`), and the memory keeps it
   when the handle is let go. Before that, in this order: the space's `View_Dock_Options.extent_frac[edge]`, its
   `extent_em[edge]`, the first panel's `extent_frac`, its `extent_em` or the matching axis of `size_em`, else

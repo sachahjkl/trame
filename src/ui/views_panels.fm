@@ -1009,23 +1009,34 @@ view_zone_fill :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, z: ^View_Zone_
 			slot    := box_from_key(shown.strip_tools)
 			visible := slot != nil && slot.last_build + 1 == s.build_index && slot.parent != nil && slot.parent.parent == stack
 			held    := visible && is_descendant(box_from_key(active_key()), slot.parent)
-			overlay  = held || (active_key() == 0 && pointer_on(stack) && s.mouse.y < stack.rect.min.y + (visible ?head_h: em))
+			if visible && shown.kind.o.panel_grip != nil {
+				// The overlay must outlive the press long enough to deliver its release.
+				held ||= is_descendant(box_from_key(s.released_key[.Left]), slot.parent) ||
+				is_descendant(box_from_key(s.release_owed), slot.parent)
+			}
+			overlay = held || (active_key() == 0 && pointer_on(stack) && s.mouse.y < stack.rect.min.y + (visible ?head_h: em))
 		}
 		shown.strip_tools = 0
 		// (the shown view placed its zone's fold button in its last build: the head says Minimise no second time)
-		folds := shown.fold_built != 0 && shown.fold_built + 1 >= s.build_index
+		folds  := shown.fold_built != 0 && shown.fold_built + 1 >= s.build_index
+		before := shown.machine
 		head: ^Box
 		if tabs || mode == .Always || overlay || (vs.panel_drag.source != nil && vs.panel_drag.source.owner == s && vs.panel_drag.tabs.started) {
 			head = view_stack_head(vs, sp, e, k, list, shown, only >= 0, tabs, minimise = !folds)
 			if overlay { head.flags += { .Floating_Y }; head.fixed_pos.y = 0 }
 		}
-		if !minimised { view_panel_build(vs, sp, shown) }
+		// A grip can transfer the view before the old stack builds its body.
+		if !minimised && (shown.kind.o.panel_grip == nil || shown.machine == before) { view_panel_build(vs, sp, shown) }
 		// The body needs the tools slot before it builds, but the overlay must take hits first.
 		if overlay { box_raise(head) }
 		pop_parent()
-		view_panel_menu_press(shown, stack, head != nil ?head_h: em, head == nil)
+		if shown.kind.o.panel_grip == nil || shown.machine == before {
+			view_panel_menu_press(shown, stack, head != nil ?head_h: em, head == nil)
+		}
 
-		for r in list { view_header_menu(vs, r, .Panel) }
+		for r in list {
+			if r.kind.o.panel_grip == nil || view_builds_panel(r.machine) { view_header_menu(vs, r, .Panel) }
+		}
 
 		if last || length <= 0 || (minimised && axis == .Y) do continue
 		// (the handle after it: its share of the zone, written when it is let go)
@@ -1070,6 +1081,7 @@ view_stack_head :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, k: int, list:
 	lead := tab_strip_inset()
 	push_style_copy()
 	top_style().font_size = words
+	before := shown.machine
 	if tabs {
 		view_head_tabs(vs, sp, e, k, list, shown, em, lead, minimised)
 	} else {
@@ -1083,13 +1095,15 @@ view_stack_head :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, k: int, list:
 	}
 	// the "+": right after the last tab, where the new one comes (at the strip's end when the tabs scroll); the
 	// controls' size (view_stack_controls builds them in the same small size)
-	if shown.kind.o.panel.new_tab != nil && view_head_icon("view_new_tab", lucide.PLUS, view_new_tab_label(vs, shown.kind)) {
+	current := shown.kind.o.panel_grip == nil || shown.machine == before
+	if current && shown.kind.o.panel.new_tab != nil && view_head_icon("view_new_tab", lucide.PLUS, view_new_tab_label(vs, shown.kind)) {
 		view_new_tab(vs, shown)
 	}
 	(collections.pop(&gs().style_stack) or_else {})
 	pop_parent()
+	if !current do return ground
 	sig := signal(grab)
-	if !tabs && sig.dragging { view_panel_drag(vs, shown, grab.key, sig, em) }
+	if !tabs && shown.kind.o.panel_grip == nil && sig.dragging { view_panel_drag(vs, shown, grab.key, sig, em) }
 	if sig.double_clicked { view_stack_maximise(vs, sp, e, k, !maxed) }
 	if sig.right_clicked { menu_open(view_menu_id(shown), mouse_pos(), grab.key) }
 	// the program's tools of the shown view: its body fills this slot (view_header_tools)
@@ -1099,6 +1113,7 @@ view_stack_head :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, k: int, list:
 	if vs.panel_drag.source != nil && vs.panel_drag.source.owner == gs() && vs.panel_drag.tabs.started {
 		view_panel_slot(vs, list, ground, tabs)
 	}
+	if !tabs && shown.kind.o.panel_grip != nil && shown.machine == before { view_panel_chrome_grip(shown, sig) }
 	return ground
 }
 
@@ -1171,7 +1186,11 @@ view_stack_tab_input :: proc(vs: ^Views, sp: ^View_Space, e: View_Edge, k: int, 
 	}
 	if sig.middle_clicked { view_apply(vs, r, { kind = .User_Close }); return }
 	if sig.right_clicked { menu_open(view_menu_id(r), mouse_pos(), tb.key) }
-	if sig.dragging { view_panel_drag(vs, r, tb.key, sig, em) }
+	if r.kind.o.panel_grip != nil {
+		view_panel_chrome_grip(r, sig)
+	} else if sig.dragging {
+		view_panel_drag(vs, r, tb.key, sig, em)
+	}
 }
 
 // The stack's own controls at the right end of its head (views.md, section 2.5, rule 2b), the same for one view and
@@ -1463,10 +1482,12 @@ view_panel_build :: proc(vs: ^Views, sp: ^View_Space, r: ^View_Record, rail: boo
 	// (its content in its stack's tabs' style and surface, as a dock_panel's: dock_content_inset lines it up with its
 	// tab's words, a row of tabs in it frames its ground)
 	tab_scope_push(sp.defaults.tab_style.? or_else .Underline, k.o.panel.surface)
+	before := r.machine
 	k.build(&v, r.data)
 	tabs_over_end()
 	s.view_keys_root = keys_root
 	pop_parent()
+	if k.o.panel_grip != nil && r.machine != before do return
 	if r.carry_panel {
 		view_carry(r, .External, .Panel)
 		r.carry_panel = false
@@ -1515,9 +1536,7 @@ view_head_icon :: proc(id, glyph, label: string) -> (clicked: bool) {
 	return sig.clicked
 }
 
-// Inside a build: `b`, the program's title box of the view, moves it: in a lone panel, a drag of it past DOCK_DRAG_EM
-// takes the view out as an internal window under the pointer (its drop on a target docks it again). Elsewhere it does
-// nothing: a dialog and an internal window move by the toolkit's header, a panel among tabs by its tab.
+// Inside a build: make the program's box a drag grip for an attached panel or an external view without positions.
 view_drag_handle :: proc(v: ^View, b: ^Box) {
 	if b == nil do return
 	r := v.record
@@ -1530,7 +1549,40 @@ view_drag_handle :: proc(v: ^View, b: ^Box) {
 	if v.presentation != .Panel do return
 	b.flags += {.Clickable}
 	sig     := signal(b)
-	if sig.dragging { view_panel_drag(r.vs, r, b.key, sig, font_size()) }
+	if r.kind.o.panel_grip != nil {
+		view_panel_grip_signal(v, sig)
+	} else if sig.dragging {
+		view_panel_drag(r.vs, r, b.key, sig, font_size())
+	}
+}
+
+@(private = "file")
+view_panel_chrome_grip :: proc(r: ^View_Record, sig: Signal) {
+	if !view_builds_panel(r.machine) do return
+	v      := View {id = r.kind.id, instance = r.instance, presentation = .Panel, place = view_panel_place(r.machine), shown = true, record = r}
+	ending := r.ending
+	view_panel_grip_signal(&v, sig)
+	if r.machine.state != .Closed && ending != r.ending && r.ending != nil { view_build_ended(r.vs, r) }
+}
+
+@(private = "file")
+view_panel_grip_signal :: proc(v: ^View, sig: Signal) {
+	r      := v.record
+	input  := sig
+	locked := r.vs.drag_locked
+	// A lock change during a press must neither start a blocked drag nor interrupt an accepted one.
+	if sig.dragging {
+		Grip_Press :: struct { set, locked: bool }
+		if press := press_data(Grip_Press, sig.box.key); press != nil {
+			if !press.set { press^ = { set = true, .locked } }
+			locked = press.locked
+		}
+	}
+	if locked {
+		if input.pointer_pressed { input.pressed = false }
+		input.pointer_pressed, input.dragging, input.drag_delta = false, false, {}
+	}
+	r.kind.o.panel_grip(v, r.data, input)
 }
 
 // A drag from a panel (its tab, its title) past the threshold: an internal window under the pointer, its header where

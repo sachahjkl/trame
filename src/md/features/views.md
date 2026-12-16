@@ -9,6 +9,12 @@ A program with its own drag can take over this grip. Pass its signal on every bu
 the whole gesture, including release. Keep one view handle and one data pointer for the grip and body in that build.
 The header still owns the grip box, so the layout and hit target stay the same.
 
+A program can also take over the drag of an attached panel. Pass the signal from each built tab,
+lone title grip or custom grip with that panel's instance and data. The program can then start a drag of
+its own content without also undocking the panel. Keep tab selection, close targets and menus in Trame.
+Under the drag lock, keep an existing gesture through release and prevent a new one.
+If the callback moves or closes the panel, stop using its old stack entry for this build.
+
 ## Keep readable content beside panels
 
 Some programs need the content and the active panels at the same time. A rail alone hides a reading.
@@ -339,6 +345,7 @@ View_Options :: struct {
 	panel:          View_Panel_Options,
 	dialog:         View_Dialog_Options,
 	floating:       View_Floating_Options,
+	panel_grip:     proc(v: ^View, data: rawptr, sig: Signal), // replaces the attached panel's native drag
 	backdrop:       proc(v: ^View, data: rawptr),
 	under_children: bool,              // its external window gets a native child window (host Open_Options)
 	moved:          proc(data: rawptr, win: ^platform.Window),   // it is now built in `win` (a native child follows); nil: none
