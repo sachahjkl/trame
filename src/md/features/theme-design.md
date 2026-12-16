@@ -195,6 +195,9 @@ Written as data, each of these would add a field per case, and the "rings" would
 the presets carry the flags (what used to be `finish ==` tests) and their extra; a theme that wants another look gives
 rings. The flat finish is `Relief{}`: its plain face and thin edge are the primitives' flat path.
 
+A header band fills a region whose frame belongs to its container. Share the painter between
+Markdown and applications so both use the same plate tones. Paint only the square face.
+
 The widgets' own machined touches (a radio's lit bead, a caption's face, the lamps) took the relief's rings in layer 10.
 
 ## Layer 7: Old Head as data (built)

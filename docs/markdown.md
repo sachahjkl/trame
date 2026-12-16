@@ -147,8 +147,9 @@ wide as its widest cell on one line, no wider than `TABLE_COL_MAX_EM` (its words
 its longest word; a table wider than its place scrolls sideways (the wheel sideways or Shift+wheel, a bar under it, a
 fade on the side that hides more).
 
-Set `colors.table_header_fill` to a `ui.Color` to paint behind the header text. If alpha is 0, the header shows the frame
-background. The rule and body stripes keep their own colors.
+Set `colors.table_header_fill` to a `ui.Color` to paint behind the header text. Machined shades the header band. Flat
+uses the fill color directly. If alpha is 0, the header shows the frame background. The rule and body stripes keep their
+own colors.
 
 Set `table_fill = true` to share spare width equally across the columns. Rounding the cumulative shares makes the last
 column reach the frame's inner edge. If the columns are wider than the frame, the table still scrolls sideways.
