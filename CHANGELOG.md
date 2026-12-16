@@ -5,6 +5,18 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.424.0] - 2026-12-16 08:42
+
+### Changed
+- **Formula diagnostics.** Builds now treat diagnostics in Trame sources as errors. Use `release.package_archive` to package a release. Pass unused platform arguments by position.
+
+### Fixed
+- **Windows console launcher.** The launcher now uses Formula's process arguments and executable path. It forwards Unicode arguments and reports a missing executable.
+- **View migration.** The migration preserves the `external_grip` callback when it groups view options.
+- **Nix input pins.** Trame's tools read the Trame and Formula revisions selected by the application's lock graph, including inherited Formula inputs.
+- **Command migrations build with the pinned Formula compiler.**
+- **Smaller binaries.** The pinned Formula compiler embeds each font only once, even when several widgets use it.
+
 ## [0.423.0] - 2026-12-15 18:12
 
 ### Added
@@ -6290,6 +6302,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.424.0]: https://github.com/sachahjkl/trame/releases/tag/v0.424.0
 [0.423.0]: https://github.com/sachahjkl/trame/releases/tag/v0.423.0
 [0.422.0]: https://github.com/sachahjkl/trame/releases/tag/v0.422.0
 [0.421.0]: https://github.com/sachahjkl/trame/releases/tag/v0.421.0
