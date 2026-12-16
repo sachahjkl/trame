@@ -522,6 +522,9 @@ Do not duplicate a call or guess the value of an options variable. The Formula m
 registrations, filters by import and rejects ambiguous files before returning edits. Review helpers and
 computed sizes at the application boundary. Published revisions need migration in an isolated checkout.
 
+The migration keeps common options such as `panel_grip` at the top level, even when it groups legacy fields.
+A registration with only current options keeps its source text. An unknown top-level field stops the migration.
+
 The migration has two owners. CI already owns a disposable checkout, so its source pass needs no
 second clone. The interactive command previews the committed application revision. Only an explicit
 apply can touch a clean target. Build and test the patch in a separate clone first. Compare the
