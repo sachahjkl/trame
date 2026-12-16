@@ -10,6 +10,8 @@ It also checks each other preview with its parameter off and on under the same g
 
 Each option has its own annotated boolean. A descriptor binds the option to its entry.
 The guide uses the literal label. The preview resolves the same label in the declaring module's translation domain.
+The note type and descriptor reader live in `i18n` so the site tool can read the records without loading `ui`.
+The widget uses the same descriptor, and the extractor recognizes the note through either import.
 The property grid owns its own toggle so a copied example needs no catalogue types.
 Hiding an editor preserves the edited number until reset.
 
