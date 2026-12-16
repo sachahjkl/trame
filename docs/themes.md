@@ -311,6 +311,9 @@ drawn; `edged()`: crisp):
 | `machined_pip(dc, c, d, color)` | a small hole with a dab of colour: what is over |
 | `relief_face(dc, r, color, radius)` | a face of colour lit along its top, shaded along its bottom (a tile, a part of a bar) |
 
+In the Machined finish, a well with `radius = 0` keeps square corners on its outer rim at any display scale.
+For a rounded well, the rim grows by one logical pixel in both extent and radius.
+
 Use `machined_groove_edge(background)` when a surface has room for only one line.
 It returns the flat line or the groove's last line as an opaque colour over `background`.
 It uses the current state's theme and blend space. If the relief has no groove lines, the result has the background colour.

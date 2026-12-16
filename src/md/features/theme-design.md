@@ -179,6 +179,8 @@ does not reduce to rings of the face:
 - **The edges are filled rounded shapes, drawn from the outside in**, each over the antialiased edge of the one under it
   (the dark edge, then the face inset by a pixel). Straight rings at a radius leave gaps in the curves; that is why the
   machined code stopped drawing strokes side by side.
+- **A square well has a square outer rim.** The rim expands past the dark edge by one logical pixel.
+  Expand rounded corners by the same amount to keep their arcs concentric. Keep zero radii so the rim reaches the square corners.
 - **The lines stay off the corners.** Edged's hairlines and machined's under-shade are inset by a share of the radius
   (`radius * 0.6`, `* 0.8`), not by a ring's width.
 - **Blurred and offset shadows** (`box_shadow` under a key, `inset_shadow` in a well and a pressed key) are a shape's
