@@ -19,3 +19,6 @@ Only the final rename exposes the application. An error removes only the directo
 The menu and palette dispatch the same stable command. Language changes replace labels, never command IDs.
 Load settings before opening the window and save after closing it. The update provider supplies a version,
 not executable code. A test can substitute a release without a network or publishing account.
+
+On Linux the project tool uses system imports and threads. Select pthreads in the build example, CI and offline test.
+The offline test exports HEAD, so a compiler migration must give the test a disposable commit with the candidate lock.

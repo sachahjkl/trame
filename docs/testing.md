@@ -116,7 +116,7 @@ From Trame's development shell, run:
 
 ```sh
 mkdir -p build
-formula build --test tools/trame --collection trame=src --collection vendor=vendor -o build/starter-tests
+formula build -D THREADS_PTHREAD=true --test tools/trame --collection trame=src --collection vendor=vendor -o build/starter-tests
 unshare --user --map-root-user --net ./build/starter-tests
 ```
 
