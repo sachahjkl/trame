@@ -36,7 +36,8 @@ out the blocks with `trame:mermaid`, for each theme lightness, and kept the draw
   every program has it with no code. A viewer gives `diagram_of` a theme of its own (`diagram_theme_dropdown`).
 - **A chosen theme brings its background.** Mermaid's themes are made for their background: white, or #333 for the dark
   one. Drawn on the program's, a light diagram in a dark program loses its contrast. So a chosen theme is drawn on its
-  own background, a margin of `DIAGRAM_PAD_EM` around it, rounded as a table. `.Program` draws on the program's.
+  own background with a margin of `DIAGRAM_PAD_EM` around it. The background shares the square corners of other
+  technical blocks. The diagram keeps the shapes defined by its layout. `.Program` draws on the program's background.
 - **A bound on the entries (`DIAGRAMS_KEPT` by default).** At the bound, the entry used least recently (by the build
   index) goes. A pending entry never goes: its task writes it. An entry the current build asked for never goes either:
   its box draws it after the build. With more diagrams on the screen than the bound, the cache keeps more for a while.

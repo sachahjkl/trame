@@ -1,8 +1,9 @@
 # Long Markdown previews
 
-The table frame alone owns its corners. The row group, scroll box and rows must be square:
-the painter otherwise borrows a matching ancestor's radius. Keep vertical padding inside the cells
-so the first and last backgrounds meet the frame even with a rounded theme.
+Technical blocks share square corners across themes. The table frame defines both the visible edge
+and the clip. A program's frame callback can set the radius explicitly. The row group, scroll box
+and rows stay square so the painter does not add a second curve inside a custom frame.
+Keep vertical padding inside the cells so the first and last backgrounds meet the frame.
 
 Plume owns the scroll box and synchronises it with the editor. A nested virtual list takes the wheel,
 focus and selection from the document. Use only its height index. Prepare the index and list metadata

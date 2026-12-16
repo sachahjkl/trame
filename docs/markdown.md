@@ -80,7 +80,7 @@ Every field may stay zero.
 | `custom_block(user, id, block: Custom_Block)` | replaces the display of a matched line (nil: its literal text and optional link) |
 | `code(user, id, c: Code)` | a fenced block, built in its place: its language, text, highlighted runs, whether its fence closed, a version for `rich_paragraph`, its number among the fenced blocks (`fence`: a diagram laid out ahead is found by it) (a diagram, a header with a copy button). nil: `code_block` |
 | `diagrams` | `^Diagrams`: a closed ```` ```mermaid ```` block shows its diagram (below). nil: its text |
-| `frame(user, box, kind)` | paints the box a table or a code block sits in (nil: its colour, rounded) |
+| `frame(user, box, kind)` | paints the table or code frame (nil: square with its colour from `Colors`). The table's interior clip follows `box.radius`. |
 | `rule(user, id)` | a rule (nil: `ui.hline`) |
 | `table_corner(user, table, source, size)` | built in a table's top right corner while the pointer is on it, over its rows: a copy button (`table_html`, `source` its lines) |
 
@@ -188,8 +188,8 @@ markdown.diagrams_destroy(&app.diagrams)                    // at the end; a lay
   zoomed and moved. Its unit at 100 % is its size beside the text.
 - **The theme.** `ui.set_diagram_theme(state, t)` (the standard preference `appearance.diagram_theme`) gives every
   diagram a `ui.Diagram_Theme`: `.Program` follows the program's lightness; `.Light`, `.Dark`, `.Neutral` and `.Forest` are
-  Mermaid's themes, each drawn on its own background (`DIAGRAM_BACKGROUND`, a margin of `DIAGRAM_PAD_EM`), so a light
-  diagram in a dark program keeps its contrast. `Diagram.theme` is the one it is drawn in, `Diagram.backed` whether it has
-  its background. `diagram_theme_resolve(t, dark)` gives the theme of `.Program`.
+  Mermaid's themes. Each uses a square background (`DIAGRAM_BACKGROUND`) with a margin of `DIAGRAM_PAD_EM`.
+  This keeps the contrast in a program with a different theme. `Diagram.theme` names the active theme.
+  `Diagram.backed` indicates whether the diagram has its own background. `diagram_theme_resolve(t, dark)` resolves `.Program`.
 - **`diagram_theme_dropdown(id, &theme) -> bool`**: a viewer's choice of the theme of the diagram it shows; the program
   keeps `theme` and gives it to `diagram_of`.
