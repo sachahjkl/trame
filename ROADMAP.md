@@ -2,6 +2,9 @@
 
 ## Now
 
+- **Nonblocking overlays.** Keep dialogs, menus and toasts responsive when fonts, storage or the window system are busy.
+  Move requests out of both [frame callbacks](src/md/infrastructure/consolidation.md#overlay-dependencies).
+
 - **Signed release checks.** Extend the [local test profile](src/md/infrastructure/test-proof.md) to Windows
   and the other applications after Tower. Keep the required platforms explicit for each program.
 

@@ -243,6 +243,19 @@ second active scope. This keeps the same contract for a box in a page and a box 
 Layout and native placement run outside both scopes.
 An effect flag cannot identify the current window. Trame still owns the state pointer and its lifetime.
 
+#### Overlay dependencies
+
+The two active scopes must also stay nonblocking. Checking only the content callback misses work in
+`build_overlays`. Even a warm font cache takes a mutex when the reader releases its shared lock.
+Keep text measurements private to the frame owner. Resolve faces and icons before the callback.
+Publish view dimensions, chooser tasks and layout warnings to workers through bounded queues.
+If a queue is full, keep the pending request on its owner. Never wait for space in a frame.
+
+Clipboard, window placement and capture requests need the backend owner. The frame reads completed results.
+Polling a capture must never flush a command buffer or wait for a GPU fence.
+Check both cold and warm caches on Linux and Windows. Fixing one reported path can reveal another
+through the same builder, including native calls from a dialog header.
+
 ## Interaction
 
 ### 6. Panel discovery and recovery
