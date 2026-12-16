@@ -5,6 +5,11 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.426.1] - 2026-12-16 16:54
+
+### Fixed
+- **Faster wrapping in the multiline editor.** Long paragraphs and words no longer cause the editor to measure the remaining text on each wrapped line.
+
 ## [0.426.0] - 2026-12-16 16:38
 
 ### Added
@@ -6339,6 +6344,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.426.1]: https://github.com/sachahjkl/trame/releases/tag/v0.426.1
 [0.426.0]: https://github.com/sachahjkl/trame/releases/tag/v0.426.0
 [0.425.0]: https://github.com/sachahjkl/trame/releases/tag/v0.425.0
 [0.424.0]: https://github.com/sachahjkl/trame/releases/tag/v0.424.0
