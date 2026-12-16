@@ -28,7 +28,7 @@ and its memory, the views, the texts in the user's language.
 
 - Platform stubs keep the same argument order and defaults as the working implementation. Use `_` for unused positional parameters.
   If a caller selects an option by name, keep the name on both systems and document the exception at that procedure.
-- The project treats analyzer findings as build errors. Generated bindings in `vendor/` retain the names from the foreign headers.
+- The project treats analyzer findings as build errors. Generated bindings retain foreign ABI names. The [binding conversion](infrastructure/vendor-bindings.md) names Formula helper procedures separately.
 - A program's catalogue never changes the toolkit's own words: each catalogue answers for the texts of its own files.
 - Only the program knows whether a licence is required. The Licence page uses its localized explanation verbatim.
   An empty explanation selects Trame's wording for free programs. A pricing link alone cannot distinguish the two.
@@ -59,6 +59,7 @@ and its memory, the views, the texts in the user's language.
 - [features/late-draw.md](features/late-draw.md): reading ready data at recording close while keeping the box's paint order.
 
 - [infrastructure/pins.md](infrastructure/pins.md): one reviewed change for the application gitlink and Nix inputs.
+- [infrastructure/vendor-bindings.md](infrastructure/vendor-bindings.md): reproduce the Vulkan and Direct3D helper names without changing the foreign ABI.
 - [infrastructure/zip-writing.md](infrastructure/zip-writing.md): per-file compression policy for ZIP writing.
 - [infrastructure/zip-copy.md](infrastructure/zip-copy.md): ZIP32 record copying, whole-archive rewrite checks and source identity.
 - [infrastructure/geometry-matrix.md](infrastructure/geometry-matrix.md): pair coverage, toolbar actions and failure replay.
