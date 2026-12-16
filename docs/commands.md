@@ -9,7 +9,8 @@ every reader follows them.
 
 Use `ui.command_bar` for actions on the current selection. Give each bar a stable widget ID.
 List each command once, in display order. Lower priorities move into the overflow menu first.
-The toolbar shows the current shortcut in the menu and the disabled reason in the tooltip and accessible description.
+The toolbar shows the first active shortcut in the menu and in a footer below the tooltip.
+If the command is disabled, the tooltip and accessible description give the reason.
 
 ```formula
 ui.next({width = ui.fill(), height = ui.px(ui.font_size() * 2.5)})
@@ -77,6 +78,24 @@ For a toolbar button with changing text, pass `{words = true, bar_label = count}
 `ui.toolbar_command`. Set `widget_id` to distinguish controls for the same action. The default is the command ID.
 The command supplies the shortcut, checked mark and availability. Use `ui.toolbar_tool` for a submenu.
 
+### Shortcut footers
+
+Toolbar commands and the primary action of a split button show their current shortcut automatically.
+For a toolbar tool, set `tip` to replace the explanation. The shortcut stays in the footer.
+For a custom tooltip, add the footer after the content:
+
+```formula
+if ui.hovered_for(action) {
+    if ui.tooltip() {
+        ui.tooltip_text(help)
+        ui.tooltip_shortcut(ui.command_shortcut(command))
+    }
+}
+```
+
+If the command has no active binding, the footer takes no space.
+Use `command_tip` only for plain text. It already includes the shortcut in parentheses.
+
 ![The palette with nothing typed: the program's commands under their groups with their keys, the prefixes at its foot (examples/showcase)](screenshots/showcase_palette.webp)
 
 ```formula
@@ -97,9 +116,11 @@ ui.keymap_use(&app.ui, &app.keymap)
 // each frame, before the page is built, in every page and mode: a window command's keys work whatever has the focus
 for c in Cmd { if ui.command_pressed(COMMANDS[c], can(c)) { run(c) } }
 
-// a menu's line, a tooltip
+// The menu and the button use the same binding.
 if ui.menu_item(COMMANDS[.Kill].label, ui.command_shortcut(COMMANDS[.Kill]), disabled = !can(.Kill)).clicked { run(.Kill) }
-tip := ui.command_tip(COMMANDS[.Kill])          // "Kill… (Shift+Delete)"
+if ui.button("kill", COMMANDS[.Kill].label, o = {
+    tip = "Stop the selected process.", shortcut = ui.command_shortcut(COMMANDS[.Kill]), disabled = !can(.Kill),
+}).clicked { run(.Kill) }
 
 // the palette (palette.md) and the sheet: views (views.md), home Dialog
 disabled: [Cmd]bool

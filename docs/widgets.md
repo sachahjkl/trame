@@ -20,6 +20,25 @@ For direct drawing, `draw.late(dc, paint, user)` reserves the same position for
 `paint(dc: ^draw.Context, user: rawptr)`. In either callback, draw only balanced primitives.
 Leave stack changes, damage span boundaries and recording control to the caller.
 
+## Keycaps
+
+Use `ui.keycap(label)` to draw one literal key, including a symbol such as `+`.
+Use `ui.shortcut_keys(shortcut)` to draw a combination or a sequence in a row or column.
+Both widgets use the current theme and font size. They do not take focus or handle input.
+
+```formula
+if ui.row(.Center) {
+    ui.label("Cancel")
+    ui.keycap("Esc")
+    ui.spacer(ui.px(16))
+    ui.label("Save")
+    ui.shortcut_keys("Ctrl+S")
+}
+```
+
+For a command, pass `ui.command_shortcut(command)` to show the current binding.
+Use `ui.tooltip_shortcut` only inside a tooltip. It adds the keyboard icon and separator around the same keys.
+
 ## Buttons
 
 When Space activates a focused button, it consumes one leading space from the typed text.
@@ -92,6 +111,8 @@ field (the first box in that box).
 - **`lit`**: drawn as under the pointer while what it opened is open (a menu). The box flag `.Lit`.
 - **`tip`**: a tooltip on hover (immediate unless `Feel.no_delay` is false); its description for a screen reader,
   and the name of a glyph alone (else its id: a glyph says nothing).
+- **`shortcut`**: show the keys below the tooltip text. For a command, pass `ui.command_shortcut(command)` on each build.
+  For a fixed binding, pass `ui.chord_text(chord)`. This option displays the binding. It does not handle key presses.
 - **`icon_font`**: the glyph's font.
 
 A row takes what the caller says of it, as any box:
@@ -726,6 +747,7 @@ ui.text_edit("###notes", &app.notes, {placeholder = "Notes", wrap = true, auto_h
 | `tooltip_beside(at)` | a tooltip to the right of the pointer (to its left with no room), for a list's rows; `at`: beside that box instead, its middle, for a row the keyboard reached or a rail's mark the card must not cover. `if ui.tooltip_beside(sig.box.rect) { ... }` |
 | `tooltip_near(at, avoid = nil)` | a tooltip about the rectangle `at` (frame pixels): below it, above it, to its right or to its left, then at its corners, each moved inside the window: the place that covers the least of `at` (on a tie, the one that touches the fewest rectangles of `avoid[0]`, then of `avoid[1]`, and so on; then the first in that order), centred on it along a side. `avoid` (`[][]Rect`): what the tooltip must not hide, the first list first; a point is a rectangle of no size (a curve's). For a part of a drawing that is no box (a node's header in a graph) or a box the keyboard reached. `if ui.tooltip_near(header) { ui.tooltip_text(title) }` |
 | `tooltip_text(text)` | text that wraps in a box up to 28 em wide. It keeps half an em on each side and a fifth of an em above and below its lines, inside the tooltip frame. Custom tooltip contents set their own spacing. |
+| `tooltip_shortcut(shortcut)` | Add a keyboard icon and a keycap for each key below the current tooltip content. An empty string adds nothing. |
 | `focus_by_keys(key)` / `keyboard_focused(sig)` | a list's own Up and Down: the focus moves to `key` as from the keyboard (its ring shows, its scroll boxes bring it into view by its last layout); `keyboard_focused`: the box has the focus and the keyboard put it there, so what a hover shows (a tooltip) shows then too |
 | `morph_label(text)` | a label whose text changes without a blink (a count, a state, an address another source replaces): what stays the same stays still, the rest flips through glyphs of its kind and settles left to right in `MORPH_MS`; its width is the new text's at once; with the animations off, the new text at once |
 | `morph_text(from, to, elapsed, duration, allocator) -> string` | what a change from `from` to `to` shows `elapsed` ms into `duration`: always as many characters as `to`; the characters both share (their longest common subsequence; by index above 128 runes either side) at once, wherever they moved; the others flip through glyphs of their kind and settle left to right, the last at `duration`. `morph_label` and a swap's words use it; a program's own drawing can |

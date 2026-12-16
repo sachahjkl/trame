@@ -5,6 +5,21 @@ menus' and the tooltips' key texts, the palette's commands source and the sheet.
 table: what a key that types text may do, and where a window command's key works. The API is in
 [docs/commands.md](../../../docs/commands.md).
 
+## Shortcut footers
+
+The tooltip body belongs to the action. Its explanation or disabled reason must survive a change of binding.
+Show the first effective shortcut in a separate footer. An unbound action needs no footer or extra space.
+Keep the binding separate from prose: a parenthesis in a file name or translated label is not a shortcut.
+Resolve keys from the same source as the menu. A remap must change both on the next hover.
+
+The footer is secondary. At the default scale it takes about 33 px, including 20 px keycaps.
+Nearly vertical sides and a shallow front edge distinguish keys from buttons without crowding the text.
+Use theme colours and scale with the text. Keep a sequence distinct from simultaneous keys.
+
+Keycaps belong to the interface, not to the tooltip. A standalone key displays one literal label.
+A shortcut group separates modifiers and chords. Both work in ordinary layouts and share the footer's drawing.
+Only the footer supplies the separator, keyboard icon and tinted background.
+
 ## Contextual command bar
 
 A file list can lose its selection while the overflow menu is open. A media queue can change its
