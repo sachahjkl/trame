@@ -1,10 +1,8 @@
 #+build windows
 #module desktop
 
-// The shell's icon of a path, as Explorer shows it: a folder's own (the person's folders, a drive), a program's or a
-// shortcut's own, else its type's. SHGetFileInfoW gives its index in the system's image list; the list of the size
-// asked (16, 32, 48 or 256 pixels: SHGetImageList) gives the icon, its colour bitmap read as 32-bit BGRA (an old icon
-// with no alpha takes it from its mask). COM is started once on each thread that asks (the shell needs it).
+// The shell reports the base and overlay indices for the real path. Use the system image list at the requested size
+// so the overlay and base are drawn together. Use the icon from the shell query if that list cannot supply it.
 
 #import "std:strings"
 win :: #import "std:sys/windows"
@@ -24,26 +22,56 @@ SHFILEINFOW :: struct {
 	szTypeName:    [80]u16,
 }
 
+@(private = "file")
+SHSTOCKICONINFO :: struct {
+	cbSize:         win.DWORD,
+	hIcon:          win.HICON,
+	iSysImageIndex: i32,
+	iIcon:          i32,
+	szPath:         [win.MAX_PATH]u16,
+}
+
 @(private = "file") SHGFI_ICON :: 0x100
 @(private = "file") SHGFI_SMALLICON :: 0x1
 @(private = "file") SHGFI_LARGEICON :: 0x0
 @(private = "file") SHGFI_USEFILEATTRIBUTES :: 0x10
+@(private = "file") SHGFI_ADDOVERLAYS :: 0x20
+@(private = "file") SHGFI_OVERLAYINDEX :: 0x40
 @(private = "file") FILE_ATTRIBUTE_NORMAL :: 0x80
 @(private = "file") FILE_ATTRIBUTE_DIRECTORY :: 0x10
 @(private = "file") SHGFI_SYSICONINDEX :: 0x4000
+@(private = "file") SHGSI_ICON :: 0x100
+@(private = "file") SHGSI_SYSICONINDEX :: 0x4000
+@(private = "file") SIID_RECYCLER :: 31
 @(private = "file") SHIL_LARGE :: 0 // 32
 @(private = "file") SHIL_SMALL :: 1 // 16
 @(private = "file") SHIL_EXTRALARGE :: 2 // 48
 @(private = "file") SHIL_JUMBO :: 4 // 256
 @(private = "file") ILD_TRANSPARENT :: 0x1
 
-// IImageList's interface id: an IImageList is an HIMAGELIST (the shell's documentation says it may be cast).
 @(private = "file", rodata)
 IID_IImageList := win.GUID {0x46EB5926, 0x582E, 0x4017, {0x9F, 0xDF, 0xE8, 0x99, 0x8D, 0xAA, 0x09, 0x50}}
 
+@(private = "file")
+IImageList :: struct { using vtbl: ^IImageList_Vtbl }
+@(private = "file")
+IImageList_Vtbl :: struct {
+	QueryInterface:  rawptr,
+	AddRef:          rawptr,
+	Release:         proc "system" (this: ^IImageList) -> u32,
+	Add:             rawptr,
+	ReplaceIcon:     rawptr,
+	SetOverlayImage: rawptr,
+	Replace:         rawptr,
+	AddMasked:       rawptr,
+	Draw:            rawptr,
+	Remove:          rawptr,
+	GetIcon:         proc "system" (this: ^IImageList, index: i32, flags: u32, icon: ^win.HICON) -> win.HRESULT,
+}
+
 @(private = "file", thread_local) com_started: bool
 
-// COM on this thread, started once and kept while the thread lives (the shell's icons and thumbnails need it).
+// The thumbnail worker keeps COM started while the thread lives.
 @(private)
 com_thread_start :: proc() {
 	if com_started do return
@@ -55,6 +83,7 @@ com_thread_start :: proc() {
 #foreign shell32 {
 	SHGetFileInfoW :: proc(path: win.LPCWSTR, attributes: win.DWORD, info: ^SHFILEINFOW, size: win.UINT, flags: win.UINT) -> uintptr ---
 	SHGetImageList :: proc(list: i32, riid: ^win.GUID, out: ^rawptr) -> win.HRESULT ---
+	SHGetStockIconInfo :: proc(id: i32, flags: win.UINT, info: ^SHSTOCKICONINFO) -> win.HRESULT ---
 }
 
 @(default_calling_convention = "system", private = "file")
@@ -101,20 +130,72 @@ image_list_for :: proc(size: int) -> i32 {
 
 @(private)
 icon_of_path_native :: proc(path: string, folder: bool, size, _: int, allocator: Allocator) -> (icon: File_Icon, ok: bool) {
-	com_thread_start()
-	info: SHFILEINFOW
+	com := com_enter()
+	defer com_leave(com)
 	wpath := base.utf8_to_wstring(path, context.temp_allocator)
+	if wpath == nil do return
+	flags := u32(SHGFI_SYSICONINDEX | SHGFI_ICON | SHGFI_ADDOVERLAYS | SHGFI_OVERLAYINDEX) | shell_icon_size(size)
+	info: SHFILEINFOW
+	badged: SHFILEINFOW
+	found := SHGetFileInfoW(wpath, 0, &badged, size_of(badged), flags) != 0
+	defer if badged.hIcon != nil { win.DestroyIcon(badged.hIcon) }
+	if found {
+		index, overlay := shell_icon_parts(badged.iIcon)
+		if sized, got := icon_from_list(index, size, overlay, allocator); got { return sized, true }
+		if badged.hIcon != nil {
+			if direct, got := icon_pixels(badged.hIcon, allocator); got { return direct, true }
+		}
+		if overlay != 0 { return icon_from_list(index, size, 0, allocator) }
+		return
+	}
+
 	if SHGetFileInfoW(wpath, 0, &info, size_of(info), SHGFI_SYSICONINDEX) == 0 {
-		// (a path that is gone: the icon of its kind)
+		// A path that is gone still has a file-type or folder icon.
 		attrs: win.DWORD = folder ?FILE_ATTRIBUTE_DIRECTORY: FILE_ATTRIBUTE_NORMAL
 		if SHGetFileInfoW(wpath, attrs, &info, size_of(info), SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) == 0 { return }
 	}
-	list: rawptr
-	if SHGetImageList(image_list_for(size), &IID_IImageList, &list) < 0 || list == nil { return }
-	hicon := win.ImageList_GetIcon(win.HIMAGELIST(list), info.iIcon, ILD_TRANSPARENT)
+	return icon_from_list(info.iIcon, size, 0, allocator)
+}
+
+@(private = "file")
+shell_icon_size :: proc(size: int) -> u32 {
+	return size <= 16 ?SHGFI_SMALLICON: SHGFI_LARGEICON
+}
+
+@(private)
+shell_icon_parts :: proc(packed: i32) -> (index: i32, overlay_flags: u32) {
+	bits := u32(packed)
+	// The shell puts the slot in the high byte. INDEXTOOVERLAYMASK puts it in the draw flags at bit 8.
+	return i32(bits & 0x00ff_ffff), (bits >> 24) << 8
+}
+
+@(private = "file")
+icon_from_list :: proc(index: i32, size: int, overlay_flags: u32, allocator: Allocator) -> (icon: File_Icon, ok: bool) {
+	if index < 0 do return
+	list: ^IImageList
+	if SHGetImageList(image_list_for(size), &IID_IImageList, (^rawptr)(&list)) < 0 || list == nil { return }
+	defer list.Release(list)
+
+	hicon: win.HICON
+	result := list.GetIcon(list, index, ILD_TRANSPARENT | overlay_flags, &hicon)
 	if hicon == nil do return
 	defer win.DestroyIcon(hicon)
+	if result < 0 do return
 	return icon_pixels(hicon, allocator)
+}
+
+@(private)
+trash_icon_native :: proc(size: int, allocator: Allocator) -> (icon: File_Icon, ok: bool) {
+	com := com_enter()
+	defer com_leave(com)
+	info := SHSTOCKICONINFO {cbSize = size_of(SHSTOCKICONINFO), iSysImageIndex = -1}
+	flags := u32(SHGSI_ICON | SHGSI_SYSICONINDEX) | shell_icon_size(size)
+	result := SHGetStockIconInfo(SIID_RECYCLER, flags, &info)
+	defer if info.hIcon != nil { win.DestroyIcon(info.hIcon) }
+	if result < 0 do return
+	if sized, got := icon_from_list(info.iSysImageIndex, size, 0, allocator); got { return sized, true }
+	if info.hIcon == nil do return
+	return icon_pixels(info.hIcon, allocator)
 }
 
 // An icon's pixels: its colour bitmap as RGBA; with no alpha in it, the alpha from its mask (black there: shown).
@@ -128,10 +209,12 @@ icon_pixels :: proc(hicon: win.HICON, allocator: Allocator) -> (icon: File_Icon,
 	bm: win.BITMAP
 	if win.GetObjectW(win.HANDLE(ii.hbmColor), size_of(bm), &bm) == 0 do return
 	w, h := int(bm.bmWidth), int(bm.bmHeight)
-	bi   := win.BITMAPINFO {bmiHeader = {biSize = size_of(win.BITMAPINFOHEADER), biWidth = i32(w), biHeight = -i32(h), biPlanes = 1, biBitCount = 32, biCompression = win.BI_RGB}}
-	px   := (memory.make_slice(u8, int(w * h * 4), allocator) or_else nil)
-	dc   := win.CreateCompatibleDC(nil)
+	if w <= 0 || h <= 0 do return
+	dc := win.CreateCompatibleDC(nil)
+	if dc == nil do return
 	defer win.DeleteDC(dc)
+	bi   := win.BITMAPINFO {bmiHeader = {biSize = size_of(win.BITMAPINFOHEADER), biWidth = i32(w), biHeight = -i32(h), biPlanes = 1, biBitCount = 32, biCompression = win.BI_RGB}}
+	px   := memory.make_slice(u8, w * h * 4, allocator) or { return }
 	if win.GetDIBits(dc, ii.hbmColor, 0, u32(h), raw_data(px), &bi, win.DIB_RGB_COLORS) == 0 {
 		memory.free(px, allocator)
 		return
