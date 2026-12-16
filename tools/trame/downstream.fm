@@ -2,14 +2,15 @@
 
 #import "base:target"
 fmt :: #import "std:format"
+#import "std:collections"
 #import "std:os"
 #import "std:path"
 #import "std:strings"
 toolbox :: #import "../../src/toolbox"
 
 // Each clone has its own hooks, build directory and index. No writes reach a developer's checkout.
-downstream_clone :: proc(source, dest: string) -> (string, bool) {
-	if !toolbox.run({ "git", "clone", "--quiet", "--shared", "--", source, dest }) { return "", false }
+downstream_clone :: proc(source, dest: string, shared: bool = true) -> (string, bool) {
+	if !toolbox.run({ "git", "clone", "--quiet", shared ?"--shared": "--no-local", "--", source, dest }) { return "", false }
 	head, code := toolbox.capture({"git", "rev-parse", "HEAD"}, {dir = dest})
 	return strings.trim_space(head), code == 0
 }
@@ -41,18 +42,56 @@ downstream_test :: proc(root, name, expected, toolkit, compiler: string, build_o
 	return ""
 }
 
-downstream_build_test :: proc(app, kit, name, pair: string, build_only: bool = false) -> string {
+downstream_build_test :: proc(app, kit, name, pair: string, build_only: bool = false,
+	locked_shell: []string = nil, compiler_bin: string = "formula", env: []string = nil,
+) -> string {
 	tool := fmt.temp("{}tool", name)
-	exe  := join({ app, "build", fmt.temp("{}.exe", tool) #if target.OS == .Windows else tool })
-	if os.make_directory_all(join({ app, "build" })) != .None { return "cannot create the application build directory" }
-	if !toolbox.formula_build_exe({ pkg = join({ app, "tools", tool }), out = exe, root = kit, collections = toolbox.toolkit_collections(kit) }, { dir = app, echo = true }) {
-		return fmt.temp("{}: tool build failed", pair)
+	pkg  := join({app, "tools", tool})
+	if len(locked_shell) > 0 {
+		pkg = downstream_tool(app) or { return "expected one application tool in tools/*tool or src/tools/wrentool" }
+		tool = path.base_name(pkg)
 	}
+	exe := join({app, "build", fmt.temp("{}{}", tool, toolbox.EXE_SUFFIX)})
+	if os.make_directory_all(join({ app, "build" })) != .None { return "cannot create the application build directory" }
+	run := toolbox.Run_Options {dir = app, echo = true, .env}
+	opts := toolbox.Formula_Build_Options {.pkg, out = exe, root = kit, collections = toolbox.toolkit_collections(kit)}
+	if len(locked_shell) > 0 {
+		if tool == "wrentool" { return test_wren_views(kit, exe, run, locked_shell, compiler_bin) }
+		if !downstream_build_locked(opts, run, locked_shell, compiler_bin) { return fmt.temp("{}: tool build failed", pair) }
+		if !downstream_run_locked(locked_shell, {exe, "build"}, run) { return fmt.temp("{}: application build failed", pair) }
+		if !downstream_run_locked(locked_shell, {exe, "test"}, run) { return fmt.temp("{}: tests failed", pair) }
+		return ""
+	}
+	if !toolbox.formula_build_exe(opts, run) { return fmt.temp("{}: tool build failed", pair) }
 	command := []string { exe, "test", "--build-only" } #if target.OS == .Windows else
 	[]string {"nix", "develop", "--no-write-lock-file", "--override-input", "trame", fmt.temp("path:{}", kit), "-c", exe, "test", "--build-only"}
 	if !build_only { command = command[:len(command) - 1] }
 	if !toolbox.run(command, { dir = app, echo = true }) { return fmt.temp("{}: tests failed", pair) }
 	return ""
+}
+
+downstream_tool :: proc(app: string) -> (string, bool) {
+	tools, code := toolbox.capture({"git", "ls-files", "--", "tools/*tool/main.fm", "src/tools/wrentool/main.fm"}, {dir = app})
+	file        := strings.trim_space(tools)
+	if code != 0 || file == "" || strings.contains(file, "\n") do return "", false
+	return path.parent(file), true
+}
+
+downstream_run_locked :: proc(shell, command: []string, run: toolbox.Run_Options) -> bool {
+	if len(shell) == 0 do return toolbox.run(command, run)
+	args := collections.array_make(string, len(shell) + len(command), context.temp_allocator)
+	collections.append_slice(&args, shell)
+	collections.append_slice(&args, command)
+	return toolbox.run(collections.to_slice(&args), run)
+}
+
+downstream_build_locked :: proc(options: toolbox.Formula_Build_Options, run: toolbox.Run_Options, shell: []string, compiler_bin: string) -> bool {
+	if len(shell) == 0 { return toolbox.formula_build_exe(options, run) }
+	plan := toolbox.formula_build_plan(options)
+	defer if plan.obj_path != "" { _ = os.remove(plan.obj_path) }
+	plan.compile_cmd[0] = compiler_bin
+	if !downstream_run_locked(shell, plan.compile_cmd, run) do return false
+	return len(plan.link_cmd) == 0 || downstream_run_locked(shell, plan.link_cmd, run)
 }
 
 run_downstream :: proc(args: []string) -> string {

@@ -1,0 +1,147 @@
+#+build linux
+#module trame
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+toolbox :: #import "../../src/toolbox"
+
+OLD_TEST_FORMULA :: "1111111111111111111111111111111111111111"
+NEW_TEST_FORMULA :: "2222222222222222222222222222222222222222"
+
+coordinate_fixture_lock :: proc(trame, formula, mode: string) -> string {
+	edge := ""
+	switch mode {
+	case "direct": edge = `,"formula":"compiler"`
+	case "follows": edge = `,"formula":["trame","formula"]`
+	}
+	return fmt.temp(`{{"root":"application","nodes":{{"application":{{"inputs":{{"trame":"toolkit"{}}}}},"toolkit":{{"locked":{{"rev":"{}"}},"inputs":{{"formula":"compiler"}}}},"compiler":{{"locked":{{"rev":"{}"}}}}}}}}`,
+		edge, trame, formula)
+}
+
+coordinate_fixture_resolve :: proc(app: string) -> bool {
+	nix  := read_text(join({ app, "flake.nix" })) or { return false }
+	mode := read_text(join({ app, "mode" })) or { return false }
+	prefix :: "github:sachahjkl/trame/"
+	start := strings.index(nix, prefix)
+	if start < 0 || len(nix) < start + len(prefix) + 40 do return false
+	rev := nix[start + len(prefix):][:40]
+	if mode == "direct" && !strings.contains(nix, NEW_TEST_FORMULA) do return false
+	return toolbox.write_if_changed(join({app, "flake.lock"}), coordinate_fixture_lock(rev, NEW_TEST_FORMULA, mode))
+}
+
+coordinate_fixture_commit :: proc(dir, subject: string) -> bool {
+	return toolbox.run({"git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+			"-c", "core.hooksPath=/dev/null", "commit", "--quiet", "-m", subject}, {.dir})
+}
+
+coordinate_fixture_app :: proc(dir, kit, old, mode: string, fail: bool) -> bool {
+	run := toolbox.Run_Options {.dir}
+	source := `#module fixturetool
+#import "std:os"
+main :: proc() {
+	args := os.args
+	if len(args) != 2 || (args[1] != "build" && args[1] != "test") ||
+	(args[1] == "test" && os.exists("fail-test")) || os.get_env("DISPLAY", context.temp_allocator) != "" ||
+	os.get_env("WAYLAND_DISPLAY", context.temp_allocator) != "" { os.exit(1) }
+}
+`
+	formula := ""
+	switch mode {
+	case "direct": formula = fmt.temp(`inputs.formula.url = "github:sachahjkl/formula/{}";`, OLD_TEST_FORMULA)
+	case "follows": formula = `inputs.formula.follows = "trame/formula";`
+	}
+	nix := fmt.temp(`{{ inputs.trame.url = "github:sachahjkl/trame/{}"; {} outputs = _: {{}}; }}`, old, formula)
+	files := [][2]string {
+		{"flake.nix", nix}, {"flake.lock", coordinate_fixture_lock(old, OLD_TEST_FORMULA, mode)},
+		{".gitignore", "/build/\n"}, {"mode", mode}, {"tools/fixturetool/main.fm", source},
+	}
+
+	for file in files {
+		if !toolbox.write_if_changed(join({ dir, file[0] }), file[1]) do return false
+	}
+
+	if fail && !toolbox.write_if_changed(join({ dir, "fail-test" }), "fail\n") do return false
+	return toolbox.run({"git", "init", "--quiet"}, run) &&
+	toolbox.run({"git", "add", "."}, run) &&
+	toolbox.run({"git", "update-index", "--add", "--cacheinfo", "160000", old, "ext/trame"}, run) &&
+	coordinate_fixture_commit(dir, "Consumer fixture") &&
+	toolbox.run({"git", "clone", "--quiet", "--", kit, join({dir, "ext/trame"})}, run) &&
+	toolbox.run({"git", "checkout", "--quiet", "--detach", old}, {dir = join({dir, "ext/trame"})})
+}
+
+coordinate_fixture_test :: proc(app, kit, source, _: string) -> string {
+	return downstream_build_test(app, kit, path.base_name(source), source,
+		locked_shell = {"env", "-u", "DISPLAY", "-u", "WAYLAND_DISPLAY"})
+}
+
+@(test)
+coordinate_consumer_batch_offline :: proc(t: ^testing.T) {
+	temp := unique_temp_dir("coordinate-test") or { testing.fail_now(t, "cannot create fixture directory"); return }
+	defer _ = os.remove_all(temp)
+	kit := join({temp, "trame"})
+	run := toolbox.Run_Options {dir = kit}
+	if !toolbox.write_if_changed(join({ kit, "src/ui/version.fm" }), "VERSION :: \"1.2.3\"\n") ||
+	!toolbox.write_if_changed(join({kit, "vendor/.keep"}), "\n") ||
+	!toolbox.write_if_changed(join({kit, "flake.lock"}), fmt.temp(`{{"root":"r","nodes":{{"r":{{"inputs":{{"formula":"f"}}}},"f":{{"locked":{{"rev":"{}"}}}}}}}}`, NEW_TEST_FORMULA)) ||
+	!toolbox.run({"git", "init", "--quiet"}, run) || !toolbox.run({"git", "add", "."}, run) ||
+	!coordinate_fixture_commit(kit, "Earlier Trame fixture") {
+		testing.fail_now(t, "cannot create Trame fixture"); return
+	}
+	old := migration_head(kit)
+	if !toolbox.write_if_changed(join({ kit, "release" }), "tagged\n") ||
+	!toolbox.run({"git", "add", "release"}, run) || !coordinate_fixture_commit(kit, "1.2.3: Tagged fixture") ||
+	!toolbox.run({"git", "update-ref", "refs/tags/v1.2.3", "HEAD"}, run) ||
+	!toolbox.write_if_changed(join({kit, "flake.lock"}), fmt.temp(`{{"root":"r","nodes":{{"r":{{"inputs":{{"formula":"f"}}}},"f":{{"locked":{{"rev":"{}"}}}}}}}}`, OLD_TEST_FORMULA)) ||
+	!toolbox.run({"git", "add", "flake.lock"}, run) || !coordinate_fixture_commit(kit, "Newer Trame fixture") {
+		testing.fail_now(t, "cannot tag the release fixture"); return
+	}
+	target := pin_tag(kit, "v1.2.3")
+	direct, follows, inherited, failing := join({temp, "direct"}), join({temp, "follows"}), join({temp, "inherited"}), join({temp, "failing"})
+	if !coordinate_fixture_app(direct, kit, old, "direct", false) ||
+	!coordinate_fixture_app(follows, kit, old, "follows", false) ||
+	!coordinate_fixture_app(inherited, kit, old, "inherited", false) ||
+	!coordinate_fixture_app(failing, kit, old, "direct", true) {
+		testing.fail_now(t, "cannot create consumer fixtures"); return
+	}
+	if !toolbox.write_if_changed(join({ direct, "local" }), "staged edit\n") ||
+	!toolbox.run({"git", "add", "local"}, {dir = direct}) ||
+	!toolbox.write_if_changed(join({direct, "local"}), "unstaged edit\n") ||
+	!toolbox.write_if_changed(join({direct, "ext/trame/local"}), "submodule edit\n") {
+		testing.fail_now(t, "cannot create local edits"); return
+	}
+	before := pin_patch(direct) or { testing.fail_now(t, "cannot inspect the source index"); return }
+	preview, preview_problem := coordinate_batch(kit, "v1.2.3", {direct, follows}, false, coordinate_fixture_resolve, coordinate_fixture_test)
+	testing.expect_value(t, preview_problem, "")
+	testing.expect_value(t, preview, "")
+	failed, failed_problem := coordinate_batch(kit, "v1.2.3", {direct, failing}, true, coordinate_fixture_resolve, coordinate_fixture_test)
+	testing.expect_value(t, failed, "")
+	testing.expect(t, strings.contains(failed_problem, "failing") && strings.contains(failed_problem, "tests failed"))
+	entries, err := os.read_directory(join({kit, "build"}), context.temp_allocator)
+	testing.expect(t, err == .None && len(entries) == 0, "preview and a late failure leave no batch")
+
+	prepared, problem := coordinate_batch(kit, "v1.2.3", {direct, follows, inherited}, true, coordinate_fixture_resolve, coordinate_fixture_test)
+	if problem != "" { testing.fail_now(t, problem); return }
+	testing.expect(t, os.is_dir(prepared))
+
+	for source in ([]string { direct, follows, inherited }) {
+		name  := path.base_name(source)
+		clone := join({prepared, name})
+		patch := pin_patch(clone) or { testing.fail_now(t, "cannot inspect prepared index"); return }
+		testing.expect(t, strings.contains(patch, fmt.temp("+Subproject commit {}", target)))
+		testing.expect(t, strings.contains(patch, NEW_TEST_FORMULA))
+		nix := read_text(join({clone, "flake.nix"})) or_else ""
+		testing.expect_value(t, strings.contains(nix, "github:sachahjkl/formula/"), name == "direct")
+		testing.expect_value(t, strings.contains(nix, `inputs.formula.follows = "trame/formula"`), name == "follows")
+		testing.expect(t, !os.exists(join({clone, ".git/objects/info/alternates"})))
+		testing.expect_value(t, migration_head(clone), migration_head(source))
+	}
+
+	testing.expect_value(t, (pin_patch(direct) or_else ""), before)
+	testing.expect_value(t, (read_text(join({direct, "local"})) or_else ""), "unstaged edit\n")
+	testing.expect_value(t, (read_text(join({direct, "ext/trame/local"})) or_else ""), "submodule edit\n")
+	testing.expect_value(t, migration_head(join({direct, "ext/trame"})), old)
+	testing.expect(t, migration_clean(follows) && migration_clean(inherited) && migration_clean(failing))
+}

@@ -1,0 +1,155 @@
+#+build linux
+#module trame
+
+fmt :: #import "std:format"
+#import "std:collections"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+toolbox :: #import "../../src/toolbox"
+
+Coordinate_Project :: struct {
+	source, revision, clone: string,
+}
+
+run_coordinate :: proc(args: []string) -> string {
+	usage :: "coordinate <vX.Y.Z> [checkout...] [--prepare]"
+	if len(args) == 0 || strings.has_prefix(args[0], "-") do return usage
+	prepare := args[len(args) - 1] == "--prepare"
+	folders := args[1:len(args) - int(prepare)]
+	root := toolkit_root()
+	if len(folders) == 0 do folders = suite_folders(root)
+
+	for folder in folders {
+		if folder == "" || strings.has_prefix(folder, "-") do return usage
+	}
+
+	if problem := migration_git_environment(); problem != "" do return problem
+
+	_, problem := coordinate_batch(root, args[0], folders, prepare)
+	return problem
+}
+
+coordinate_batch :: proc(root, tag: string, folders: []string, prepare: bool,
+	lock_inputs: proc(work: string) -> bool = pin_lock, verify: proc(app, kit, source, compiler: string) -> string = coordinate_test,
+) -> (prepared, problem: string) {
+	target, compiler, release_problem := pin_release(root, tag)
+	if release_problem != "" do return "", release_problem
+	if len(folders) == 0 { return "", "expected at least one consumer checkout" }
+	project_list := collections.array_make(Coordinate_Project, len(folders), context.temp_allocator)
+	build        := join({root, "build"})
+
+	for folder in folders {
+		source := os.absolute_path(folder, context.temp_allocator) or { return "", fmt.temp("cannot resolve {}", folder) }
+		if !os.exists(join({ source, ".git" })) { return "", fmt.temp("{}: expected a Git checkout root", source) }
+		revision := migration_head(source)
+		if revision == "" { return "", fmt.temp("{}: cannot read HEAD", source) }
+
+		for earlier in collections.to_slice(&project_list) {
+			if path.base_name(earlier.source) == path.base_name(source) { return "", fmt.temp("duplicate project name: {}", path.base_name(source)) }
+		}
+
+		collections.append(&project_list, Coordinate_Project {.source, .revision})
+	}
+
+	projects := collections.to_slice(&project_list)
+	if os.make_directory_all(build) != .None { return "", "cannot create Trame's build directory" }
+	stage := os.make_directory_temp(build, ".coordinate-*", context.temp_allocator) or { return "", "cannot create batch directory" }
+	defer _ = os.remove_all(stage)
+	_ = os.write_standard_output(fmt.temp("Trame {} at {}\nFormula {}\n", tag, target, compiler))
+
+	for &project in projects {
+		project.clone = join({stage, path.base_name(project.source)})
+		if why := coordinate_project(project, root, target, compiler, lock_inputs, verify); why != "" {
+			failure := fmt.temp("{}: {}", project.source, why)
+			if problem == "" { problem = failure }
+			else { _ = os.write_standard_error(fmt.temp("{}\n", failure)) }
+		}
+	}
+
+	if problem != "" do return "", problem
+
+	for project in projects {
+		if migration_head(project.source) != project.revision { return "", fmt.temp("{}: source HEAD changed", project.source) }
+	}
+
+	if pin_tag(root, tag) != target { return "", "the release tag changed during validation" }
+	if !prepare do return "", ""
+	prepared = join({build, fmt.temp("coordinate-{}", path.base_name(stage)[len(".coordinate-"):])})
+	if !starter_publish(stage, prepared) { return "", "cannot keep the verified batch directory" }
+	_ = os.write_standard_output(fmt.temp("Prepared staged changes in {}\n", prepared))
+	return prepared, ""
+}
+
+coordinate_project :: proc(project: Coordinate_Project, root, target, compiler: string,
+	lock_inputs: proc(work: string) -> bool, verify: proc(app, kit, source, compiler: string) -> string,
+) -> string {
+	app := project.clone
+	run := toolbox.Run_Options {dir = app}
+	kit := join({app, "ext/trame"})
+	if head, ok := downstream_clone(project.source, app, shared = false); !ok || head != project.revision {
+		return "cannot clone the captured application revision"
+	}
+	if why := pin_plan(app, target, compiler, lock_inputs); why != "" { return why }
+	patch := pin_patch(app) or { return "cannot read staged pin changes" }
+	if why := pin_plan(app, target, compiler, lock_inputs); why != "" { return why }
+	if again, ok := pin_patch(app); !ok || again != patch { return "second pin migration differs" }
+
+	if _, ok := downstream_clone(root, kit, shared = false); !ok ||
+	!toolbox.run({"git", "checkout", "--quiet", "--detach", target}, {dir = kit}) {return "cannot check out tagged Trame"}
+	if why := coordinate_pins(app, kit, target, compiler); why != "" { return why }
+	_ = os.write_standard_output(fmt.temp("Testing {} at {}\n", project.source, project.revision))
+	_ = os.write_standard_output(patch)
+	if why := verify(app, kit, project.source, compiler); why != "" { return why }
+	if why := coordinate_pins(app, kit, target, compiler); why != "" { return why }
+	if again, ok := pin_patch(app); !ok || again != patch || migration_head(app) != project.revision {
+		return "application index or HEAD changed during testing"
+	}
+	if !toolbox.run({ "git", "diff", "--quiet", "--ignore-submodules=none" }, run) ||
+	!migration_clean(kit) {return "tested application or Trame checkout has unstaged changes"}
+	untracked, code := toolbox.capture({"git", "ls-files", "--others", "--exclude-standard"}, run)
+	if code != 0 || untracked != "" { return "tested application has untracked files" }
+	_ = os.write_standard_output(fmt.temp("Passed {}\n", project.source))
+	return ""
+}
+
+coordinate_pins :: proc(app, kit, target, compiler: string) -> string {
+	lock       := read_text(join({ app, "flake.lock" })) or { return "cannot read the application lock" }
+	pin, _     := toolbox.flake_pin(lock, "trame")
+	formula, _ := toolbox.flake_pin(lock, "formula")
+	return suite_pin_status(pin, migration_head(kit), formula, target, compiler)
+}
+
+coordinate_test :: proc(app, kit, source, compiler: string) -> string {
+	tool := downstream_tool(app) or { return "cannot find the application tool" }
+	if tool == "src/tools/wrentool" {
+		if why := view_migration_wren_modules(app, source, include_trame = false); why != "" { return why }
+	}
+	program, code := toolbox.capture({"nix", "build", "--no-link", "--print-out-paths", "--no-update-lock-file", "--no-write-lock-file",
+			fmt.temp("github:sachahjkl/formula/{}#default", compiler)}, {dir = app})
+	bin := join({strings.trim_space(program), "bin/formula"})
+	if code != 0 || !path.is_absolute(bin) || !os.exists(bin) { return "cannot build the pinned Formula compiler with Nix" }
+	build := join({app, "build"})
+	if os.make_directory_all(build) != .None { return "cannot create the isolated build directory" }
+	runtime := os.make_directory_temp(build, "runtime-*", context.temp_allocator) or { return "cannot create the isolated runtime directory" }
+	defer _ = os.remove_all(runtime)
+	without := []string {"DISPLAY", "WAYLAND_DISPLAY", "SWAYSOCK", "DBUS_SESSION_BUS_ADDRESS",
+		"FORMULA_ROOT", "FORMULA_BIN", "FORMULA_TEST_FILTER", "TRAME_TEST_NAMES", "TRAME_ANY_FORMULA",
+		"TRAME", "WREN_TOOLKIT", "WREN_FORMULA", "WREN_FORMULA_EXTRA", "WREN_UI_TESTS", "WREN_FUZZ", "WREN_PERF"}
+	test_env := toolbox.env_with(without, fmt.temp("XDG_RUNTIME_DIR={}", runtime))
+	if len(test_env) == 0 { return "cannot prepare the isolated test environment" }
+	shell := collections.array_make(string, 2 * len(without) + 10, context.temp_allocator)
+	collections.append_slice(&shell, []string {"nix", "develop", "--no-update-lock-file", "--no-write-lock-file", ".", "-c", "env"})
+
+	for name in without {
+		collections.append(&shell, "-u")
+		collections.append(&shell, name)
+	}
+
+	collections.append_slice(&shell, []string {fmt.temp("FORMULA_BIN={}", bin), fmt.temp("WREN_FORMULA={}", bin),
+			fmt.temp("HOME={}", runtime), fmt.temp("XDG_RUNTIME_DIR={}", runtime),
+			fmt.temp("XDG_CONFIG_HOME={}/config", runtime), fmt.temp("XDG_DATA_HOME={}/data", runtime),
+			fmt.temp("XDG_STATE_HOME={}/state", runtime), fmt.temp("XDG_CACHE_HOME={}/cache", runtime)})
+	return downstream_build_test(app, kit, path.base_name(source), source,
+		locked_shell = collections.to_slice(&shell), compiler_bin = bin, env = test_env)
+}

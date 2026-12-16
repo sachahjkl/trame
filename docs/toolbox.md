@@ -570,14 +570,20 @@ with the checkout in `toolkit_dir`. If they differ, the check gives the URL to s
 set the input URL and run `nix flake lock`. The check skips a program without a readable Trame pin or with a
 toolkit checkout selected by `$TRAME`.
 
-- `flake_pin(lock_text, input_name) -> (rev, ok)`: resolves an input from `nodes[lock.root].inputs`.
+- `flake_pin(lock_text, input_name, root_direct = nil) -> (rev, ok)`: resolves an input from `nodes[lock.root].inputs`.
   It follows input paths from the root and reads the selected node's `locked.rev`.
   If the root has no `formula` input, it reads `formula` through the root's `trame` input.
+  Supply a Boolean pointer to distinguish a direct root edge from a follows path or inherited input.
   An absent or invalid pin returns `("", false)`.
 - `checkout_head(dir) -> (rev, ok)`: the commit checked out in a git checkout, a submodule's included (its `.git` file,
   its HEAD, a branch in its refs or `packed-refs`). Files only: no git process.
 - `flake_toolkit_says(pin, head) -> string`: `""` when they agree, else why and what to do.
 - `flake_toolkit_check(p, root = ".") -> bool`: the step.
+
+Before a Trame release, run `./build/trame migrate formula <40-digit-commit>` from a clean Trame checkout.
+Use a Formula commit available on GitHub. The command previews the Nix changes in a temporary clone of HEAD.
+Add `--apply` to build and test the Trame tool with the selected compiler and stage the verified flake files.
+Review and commit the changes. Release Trame before updating the applications.
 
 Run `./build/trame migrate pins <app> <vX.Y.Z> [--check|--apply]` from Trame.
 For example, `./build/trame migrate pins ../classeur v0.401.0` prints the full patch against the application's HEAD.

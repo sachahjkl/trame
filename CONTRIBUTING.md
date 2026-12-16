@@ -40,6 +40,9 @@ Keep committed Tower and Classeur checkouts beside Trame. Run `./build/trame dow
 before publication. The release command repeats these checks after it synchronises with origin and before it
 assembles the changelog. If either consumer fails, the release stops before it creates a tag.
 
+After publication, use [`trame coordinate`](docs/release.md#coordinate-consumer-pins) to check the tagged
+Trame and its Formula pin across a list of consumers.
+
 Build `tools/trame` (via `./build.sh` or `formula build --emit obj --collection trame=src --collection vendor=vendor tools/trame`) and run `./build/trame release <patch|minor|major|x.y.z> "-summary:one-line summary"`, from any clean checkout (a branch,
 a worktree, a detached HEAD), on Windows or Linux. It fetches origin, merges `master` in when HEAD lacks some of it and takes the next number after
 the last tag (`release.publish`, [docs/release.md](docs/release.md)), then:

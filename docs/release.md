@@ -32,6 +32,32 @@ The note contains the in-toto statement and Cosign bundle. Verification uses the
 Logs stay under `~/.local/state/trame/testproof`. The statement binds their SHA-256 digest.
 It covers the Linux profile only. Counts cannot distinguish different tests with the same total.
 
+## Coordinate consumer pins
+
+Run this Linux command from the Trame checkout. Give it a local release tag.
+Omit the checkout paths to check all twelve sibling applications listed by `trame suite`.
+
+```sh
+./build/trame coordinate v0.424.0 ../classeur ../tower
+./build/trame coordinate v0.424.0 ../classeur ../tower --prepare
+```
+
+The tag fixes both revisions: Trame comes from the tag and Formula comes from the tagged `flake.lock`.
+The command takes each consumer's committed `HEAD`, reports its pin patch and checks it in a separate clone.
+It builds the exact Formula revision with Nix. It then builds the consumer and runs its tests in the locked
+development shell without access to the desktop session.
+
+Use consumers with a Trame gitlink, a commit-pinned Trame GitHub URL and a Nix flake.
+A direct Formula input must use a commit-pinned Formula GitHub URL when its revision needs to change.
+For a `follows` edge or inherited Formula input, Nix resolves the existing input graph.
+A graph that resolves a different Formula revision fails the check. Formula vendor manifests are outside this migration.
+For Wren, initialize `ext/lexbor` in the source checkout first. Its batch check runs the browser's quick suites.
+
+Preview discards the clones after verification. If you request `--prepare`, the command keeps the verified clones in
+one `build/coordinate-*` directory. Only a passing batch produces that directory. Review each clone with
+`git diff --cached` before committing there. The command leaves the source checkouts and their local edits intact.
+Nix needs the release inputs and build dependencies in its cache or available from their sources.
+
 ## Release commands
 
 ```formula

@@ -1,0 +1,62 @@
+#module trame
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+#import "std:vendor"
+toolbox :: #import "../../src/toolbox"
+
+pin_url :: proc(nix, name, old, target: string) -> (string, bool) {
+	prefix := fmt.temp("github:sachahjkl/{}/", name)
+	url    := fmt.temp("{}{}\"", prefix, old)
+	if strings.count(nix, prefix) != 1 || !strings.contains(nix, url) do return "", false
+	next := strings.replace_all(nix, url, fmt.temp("{}{}\"", prefix, target), context.temp_allocator) or { return "", false }
+	return next, true
+}
+
+run_migrate_formula :: proc(args: []string) -> string {
+	usage :: "migrate formula <40-digit-commit> [--apply]"
+	if len(args) < 1 || len(args) > 2 || (len(args) == 2 && args[1] != "--apply") do return usage
+	target := args[0]
+	if !vendor.pin_commit_valid(target) do return usage
+	if problem := migration_git_environment(); problem != "" do return problem
+	root := toolkit_root()
+	head := migration_head(root)
+	if head == "" || !migration_clean(root) do return "expected a clean Trame checkout"
+	tmp := unique_temp_dir("trame-formula") or { return "cannot create migration directory" }
+	defer _ = os.remove_all(tmp)
+	work := join({tmp, "trame"})
+	if rev, ok := downstream_clone(root, work); !ok || rev != head do return "Trame revision changed"
+	lock_path := join({work, "flake.lock"})
+	nix_path  := join({work, "flake.nix"})
+	lock      := read_text(lock_path) or { return "cannot read flake.lock" }
+	old       := toolbox.flake_pin(lock, "formula") or { return "missing Formula lock" }
+	nix       := read_text(nix_path) or { return "cannot read flake.nix" }
+	next      := pin_url(nix, "formula", old, target) or { return "expected one Formula URL matching flake.lock" }
+	_ = os.write_standard_output(fmt.temp("Trame {}\nFormula {} -> {}\n", head, old, target))
+	if old == target do return ""
+	run := toolbox.Run_Options {dir = work}
+	if !toolbox.write_if_changed(nix_path, next) || !pin_lock(work) do return "cannot lock Formula"
+	updated := read_text(lock_path) or { return "cannot read the new lock" }
+	if (toolbox.flake_pin(updated, "formula") or_else "") != target do return "Nix selected a different compiler"
+	if !toolbox.run({ "git", "add", "--", "flake.nix", "flake.lock" }, run) do return "cannot stage the candidate"
+	diff := pin_patch(work) or { return "cannot read compiler patch" }
+	_     = os.write_standard_output(diff)
+	if len(args) == 1 do return ""
+	// The starter exports HEAD, not the staged files.
+	if !toolbox.run({ "git", "commit", "--quiet", "--no-gpg-sign", "-m", "Test the candidate Formula revision" }, run) do return "cannot commit the test lock"
+	candidate := migration_head(work)
+	if candidate == "" || os.make_directory_all(join({ work, "build" })) != .None do return "cannot prepare tool tests"
+	tests := join({tmp, "compiler-tests"})
+	if !toolbox.run({ "nix", "develop", "--no-write-lock-file", "-c", "env", "-u", "FORMULA_ROOT", "formula", "build", "--test", "-D", "THREADS_PTHREAD=true",
+			"--collection", "trame=src", "--collection", "vendor=vendor", "tools/trame", "-o", tests}, run) do return "cannot build Trame tool tests"
+	if !toolbox.run({ "nix", "develop", "--no-write-lock-file", "-c", "env", "-u", "FORMULA_ROOT", "-u", "DISPLAY", "-u", "WAYLAND_DISPLAY",
+			tests}, run) do return "Trame tool tests failed"
+	if migration_head(work) != candidate || !migration_clean(work) do return "tested files changed"
+	patch := join({tmp, "formula.patch"})
+	if !toolbox.write_if_changed(patch, diff) do return "cannot save compiler patch"
+	if migration_head(root) != head || !migration_clean(root) do return "Trame changed during verification"
+	if !toolbox.run({ "git", "apply", "--index", "--whitespace=error", "--", patch }, { dir = root }) do return "cannot stage compiler patch"
+	if (pin_patch(root) or_else "") != diff do return "staged compiler patch differs"
+	return ""
+}
