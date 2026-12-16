@@ -104,6 +104,8 @@ Sharpness: the caller picks `raster_scale`: the most screen pixels per plane uni
 
 `draw.line` and `draw.polyline` draw a line at any angle, with round ends and antialiased edges. `draw.Path` holds lines, quadratic and cubic Bézier curves, arcs and rounded rectangles, flattened as they are added (`tolerance`: how far a piece may stray, 0.1 by default).
 
+Direct lines narrower than a screen pixel keep their width and use antialiased coverage even between pixel centers.
+
 ```formula
 p := draw.path_make()
 defer draw.path_destroy(&p)

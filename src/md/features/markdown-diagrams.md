@@ -59,6 +59,10 @@ out the blocks with `trame:mermaid`, for each theme lightness, and kept the draw
   (`htmlLabels: false`), in the classic look; its colours are in a style sheet, which the svg package reads (css.fm).
   On a flowchart of nested subgraphs it took 4 ms.
 
+- **A thin stroke keeps continuous coverage.** A direct line under one screen pixel can miss every pixel center.
+  Keep its width and use the affine rectangle path, which adds room for antialiasing. Apply this in the draw layer
+  for all direct strokes. The test locates the flat top of a stadium and a rectangle from their SVG geometry.
+
 ## Refused
 
 - **mermaid-svg** (the engine until v0.370). Its layout set nested subgraphs over each other and cut the top of the
