@@ -286,6 +286,14 @@ if res.committed { open_hit(app) }
 
 `ui.top_strip_draw` is the band's drawing, as a box's custom draw: a dialog's header uses it too, with a colour of its own.
 
+### Anchored popovers
+
+Build `ui.popover(id, anchor, width, side, align_right)` while the panel is open. It draws on the first frame.
+It measures its content each frame and keeps a gap from the anchor. It uses the opposite side if only that side fits.
+It clamps its position to the window. If `align_right` is true, it aligns its right edge with the anchor before clamping.
+
+`ui.popover_rect(id)` returns the last completed layout for input that the application routes itself.
+
 ### What gives way in a row that is too narrow
 
 When the children of a row are wider together than the row, they give up width in this order:

@@ -54,6 +54,7 @@ and its memory, the views, the texts in the user's language.
 - [features/svg-raster.md](features/svg-raster.md): paint coordinates, isolated groups and limits for CPU SVG rasterization.
 
 - [features/modal-bounds.md](features/modal-bounds.md): panel size and clipping, with separate overlay layers.
+- [features/popover-placement.md](features/popover-placement.md): anchored placement after measurement on each layout pass.
 - [features/toast-dismissal.md](features/toast-dismissal.md): separate targets for dismissal and activation, with one live announcement.
 
 - [features/late-draw.md](features/late-draw.md): reading ready data at recording close while keeping the box's paint order.
