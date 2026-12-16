@@ -127,7 +127,7 @@ After Step 3 (`tk render_bench -frames:6`, lavapipe — GPU ms indicative only; 
 
 Audit: both `upload_instances` (`src/render/wgpu_frame.fm:210`) and `d3d_upload_instances` (`src/render/frame.fm:96`) uploaded the entire instance slice every frame (`wgpu.QueueWriteBuffer` from offset 0 on WebGPU; `Map(.WRITE_DISCARD)` + `mem.copy` on Direct3D 11).
 
-Design (`src/render/inst_diff.fm`):
+Design (range diffing is now exercised by `src/render/inst_diff_helpers_test.fm`):
 - Each instance page keeps a CPU `shadow: [dynamic]Rect_Inst` of the bytes currently in its GPU vertex buffer.
 - `inst_diff_ranges` scans each page in 32-instance (4,608-byte) chunks with `mem.compare_ptrs`, coalesces consecutive dirty chunks, and trims identical leading and trailing instances inside each dirty run. Unchanged frames issue zero GPU writes; a single edited rectangle uploads exactly 144 bytes.
 - WebGPU writes only each dirty range with `wgpu.QueueWriteBuffer(queue, buf, offset, ptr, bytes)`. Direct3D 11 uses a `Usage = .DEFAULT` vertex buffer updated per dirty byte range via `UpdateSubresource` with a 1D `D3D11_BOX` (keeping the `.Map` fault injection hook for `tests/lifecycle`).

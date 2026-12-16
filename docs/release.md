@@ -39,7 +39,7 @@ config :: proc() -> release.Release_Options {
 	@(static) files := [?][2]string{{"README.md", "README.md"}, {"LICENSE", "LICENSE"}}
 	return {project = project(), dist = "build/dist", files = files[:], check = proc() -> cli.Exit { return run_check(nil) }}
 }
-release.package_(config(), args)   // <tool> package [version]
+release.package_archive(config(), args)   // <tool> package [version]
 release.notes(config(), args)      // <tool> notes <version>
 release.ship(config(), args)       // <tool> ship <patch|minor|major|x.y.z> [--dry-run]
 ```
@@ -60,7 +60,7 @@ toolbox.tool_main("classeurtool", {build, test, check, release_commands[0], rele
 
 | Step | What it does |
 |---|---|
-| `package_` | `<dist>/<name>-<version>-linux-x64.tar.gz` (stripped, mode 755, owner 0) or `<name>-<version>-windows-x64.zip`: the program and `files`, and `<archive>.sha256`. A version given (a tag, `v` or not) must be the sources'. |
+| `package_archive` | `<dist>/<name>-<version>-linux-x64.tar.gz` (stripped, mode 755, owner 0) or `<name>-<version>-windows-x64.zip`: the program and `files`, and `<archive>.sha256`. A version given (a tag, `v` or not) must be the sources'. |
 | `notes` | The changelog's section of a version on the standard output: a GitHub release's notes. |
 | `ship` | From a clean checkout (any branch, a worktree, a detached HEAD): the fragments checked (a malformed one stops it, and so does nothing to release), then `publish` (below): the number, the fragments assembled into `## [<version>] - <today>` with the version's link, the sources' version set, `check` run, a commit (the changelog, `changelog.d/` and the version file), the annotated tag `v<version>`, master and the tag pushed at once. `--dry-run` shows the section it would release. |
 
@@ -69,7 +69,7 @@ The changelog is made of fragments ([changelog.md](changelog.md)): a change adds
 (`<repository>/releases/tag/v<version>`), the fragments deleted. A changelog that still has an `## [Unreleased]` section
 written by hand gets its entries in the version too, after the fragments', and loses the section.
 
-A program that updates itself ([update.md](update.md)) gives its product in `Release_Options.update`: `package_` then writes, beside
+A program that updates itself ([update.md](update.md)) gives its product in `Release_Options.update`: `package_archive` then writes, beside
 the archive, the program alone (`expected_file_name`, stripped on Linux as in the archive), what an installed copy downloads,
 and its manifest and `.sig` (`manifest_name`), signed by `$UPDATE_SIGNING_KEY` ([toolbox.md](toolbox.md)). A release (a
 version given) without the key is refused; a package without a version is not signed. The release workflow gives the key

@@ -28,7 +28,7 @@ Splitting a package in two (syntax out of ui, notifications out of platform) the
 ## The parts behind a define
 
 Sizes measured on Linux, `-o:speed`, 2026-11-13. Each row adds its option to the row above it. "Stripped" is the
-executable after `strip`, as `release.package_` ships it on Linux.
+executable after `strip`, as `release.package_archive` ships it on Linux.
 
 | examples/whatsnew | Executable | Stripped |
 |---|---|---|
