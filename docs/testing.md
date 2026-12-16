@@ -8,6 +8,10 @@ builds an interface, the failure hooks, and on Linux the native text library. A 
 A new package is a line of the list in
 `tools/run_tests/main.fm`.
 
+Run `./build/run_tests buttons_optimized` to check rounded button layout with Formula optimizations.
+This step builds only `tests/scenarios/rounded_ends_test.fm` and runs it offscreen on Linux and Windows.
+The debug `scenarios` step also runs this file as part of the full package.
+
 ## Find copied procedures
 
 Run `./build/trame hygiene` before committing a change to the toolkit or its tools.
