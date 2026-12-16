@@ -349,6 +349,9 @@ differs:
   cannot present. The old chain goes to the retired list only after the switch. It waits there for its last submit
   and `D12_RETIRED_PRESENTS` presents of the device. If a composition commit fails, restore the old pending content
   before another transaction can commit it.
+- **Present diagnostics**: keep the final `Present1` result for the frame, including the result of a full retry.
+  Clear it before each frame ends. Tests can distinguish a skipped present from `S_OK`, `DXGI_STATUS_OCCLUDED`,
+  and errors that also leave the present counter unchanged.
 - **Latency**: the waitable object and its count (`frame-latency-object.md`), as Direct3D 11 had them.
 - **Loss**: `DXGI_ERROR_DEVICE_REMOVED` / `RESET` from a present, a fence that reads `UINT64_MAX`, or
   `GetDeviceRemovedReason` after a submit: `r.lost`, then the recovery of Vulkan's shape (the new device first, the old
