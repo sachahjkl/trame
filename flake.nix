@@ -14,7 +14,7 @@
   inputs = {
     nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
     formula = {
-      url = "github:sachahjkl/formula/f1baac61909e5fc9e8f1c984115baae383ea111a";
+      url = "github:sachahjkl/formula/1893ef8e144115fc6cd3d68f3bd6d52d89e5a99a";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     git-hooks = {
