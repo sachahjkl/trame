@@ -220,19 +220,36 @@
 		w.frame_ready, w.side_ready = false, false
 	}
 
+	// Each exceeded axis gets one block of slack at most, to avoid repeated queue idles during growth.
+	@(private)
+	d12_fixed_surface_allocation :: proc(have, size: [2]int, limit: int) -> [2]int {
+		want := have
+
+		for axis in 0..<2 {
+			if size[axis] > have[axis] {
+				want[axis] = min(align_up(size[axis], DEFAULT_RESIZE_SLACK), limit)
+			}
+		}
+
+		return want
+	}
+
 	// The window's client area is now size (render_d3d's d3d_resize: the buffers with a slack, a source region within them).
 	@(private)
 	d12_resize :: proc(r: ^Renderer, size: [2]int) {
 		defer d12_debug_flush(r)
 		if size.x <= 0 || size.y <= 0 || size == r.size do return
+		limit := d12_max_texture_size(r)
+		if r.fixed_surface && (size.x > limit || size.y > limit) do return
 		if r.swapchain == nil { r.size = size; return } // (a recovery half done: the one that makes the chain takes the size)
 		r.present.presented_full = false
 		r.size = size
 		d12_frame_follow(r)
 		if r.fixed_surface {
-			if size.x > r.surface_max.x || size.y > r.surface_max.y {
-				r.surface_max = size
-				d12_resize_buffers(r, size)
+			want := d12_fixed_surface_allocation(r.buffer_size, size, limit)
+			if want != r.buffer_size {
+				d12_resize_buffers(r, want)
+				r.surface_max = r.buffer_size
 			}
 			return
 		}
@@ -249,7 +266,7 @@
 		}
 	}
 
-	// A window grown beyond max_size resizes the buffers to it. False: no composition swap chain.
+	// A window grown beyond max_size increases the buffer capacity. False: no composition swap chain.
 	@(private)
 	d12_set_fixed_surface :: proc(r: ^Renderer, max_size: [2]int) -> bool {
 		if !r.transparent || r.swapchain == nil || max_size.x <= 0 || max_size.y <= 0 { return false }
@@ -345,16 +362,20 @@
 		_ = collections.append(&r.d12.retired, D12_Retired {swapchain = sc, serial = r.d12.serial, presents = r.d12.presents})
 	}
 
-	// The chain made by d12_composition_remake was presented: the visual shows it from the same commit, and the old one retires.
+	// The replacement has queued a frame. Keep the old chain until the composition transaction accepts the switch.
 	@(private)
-	d12_composition_show :: proc(r: ^Renderer) {
-		if r.swap_retired == nil do return
-		if r.dcomp_visual != nil && r.dcomp != nil {
-			r.dcomp_visual.SetContent(r.dcomp_visual, (^win.IUnknown)(r.swapchain))
-			r.dcomp.Commit(r.dcomp)
+	d12_composition_show :: proc(r: ^Renderer) -> bool {
+		if r.swap_retired == nil do return true
+		if r.dcomp_visual == nil || r.dcomp == nil do return false
+		if r.dcomp_visual.SetContent(r.dcomp_visual, (^win.IUnknown)(r.swapchain)) != 0 do return false
+		if r.dcomp.Commit(r.dcomp) != 0 {
+			// A later transaction must not commit the content of this rejected switch.
+			_ = r.dcomp_visual.SetContent(r.dcomp_visual, (^win.IUnknown)(r.swap_retired))
+			return false
 		}
 		d12_retire(r, r.swap_retired)
 		r.swap_retired = nil
+		return true
 	}
 
 	// Records the drawing of the frame into the current back buffer: a full-screen triangle that loads each texel (ps_copy). Texels
@@ -397,7 +418,6 @@
 	// frame_end of a window: the frame drawn into the back buffer, submitted, presented with its dirty rectangles.
 	@(private)
 	d12_window_frame_end :: proc(r: ^Renderer, vsync: bool) {
-		v := &r.d12
 		w := &r.d12_window
 		if r.swapchain == nil {
 			d12_flush(r)
@@ -416,16 +436,22 @@
 			return
 		}
 		d12_submit(r)
-		hr         := r.lost ?DXGI_ERROR_DEVICE_REMOVED: present_frame(r, vsync)
-		v.presents += 1
+		d12_window_present(r, vsync)
+		d12_advance(r)
+		d12_garbage_collect(&r.d12)
+	}
+
+	// Reject the redraw baseline when a present or visual switch fails, so even unchanged content retries.
+	@(private)
+	d12_window_present :: proc(r: ^Renderer, vsync: bool) {
+		hr := r.lost ?DXGI_ERROR_DEVICE_REMOVED: present_frame(r, vsync)
+		r.d12_window.frame_ready = false
 		if is_device_loss(hr) {
 			d12_lost(r, "Present1", hr)
-		} else if win.SUCCEEDED(hr) {
-			d12_composition_show(r)
+		} else if hr == 0 {
+			r.d12.presents += 1
+			r.d12_window.frame_ready = d12_composition_show(r)
 		}
-		d12_advance(r)
-		d12_garbage_collect(v)
-		w.frame_ready = !r.lost
 	}
 
 	// The window's formats follow the blend space (set_blend_space): a translucent window's buffers change format (fp16 scRGB in

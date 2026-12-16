@@ -43,6 +43,8 @@ Consequences:
   (`cadence_inner_frame`) and an input answer do not wait: a wait there stalls the size loop of the system, or a
   program that resizes the window from outside, for a refresh at each step. Their presents add to the debt instead.
 - **A wait that times out adds nothing by itself.** Its present then has no count and adds one to the debt.
+- **A rejected present does not use a count.** Only `S_OK` queues a frame. Keep a count already taken for the
+  next attempt. An occluded or failed attempt cannot retire and supply a count to repay a debt.
 
 ## The bug that this rule fixes
 

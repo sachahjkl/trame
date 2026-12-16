@@ -170,6 +170,9 @@ For a surface in a host field, the host manages cleanup across callbacks.
 To replace the renderer's window permanently, call `render.surface_adopt(&r, &surface)` when the surface is not in use.
 Keep the deferred destroy. On success, adoption empties the surface and destruction does nothing. On failure, the caller still owns it.
 On DirectComposition, use `render.set_under_children(&r, true)` to place the current surface below native child windows.
+`render.set_fixed_surface` starts with the requested buffer dimensions, usually the monitor size.
+If the client outgrows the buffers, round only the exceeded dimensions to a 256-pixel boundary within the device limit.
+The window continues to show the buffers at one buffer pixel per client pixel.
 
 `host.host_close` of the first window calls `surface_adopt` with another open window's surface: that window becomes
 `Shared.main`, paced, and the renderer goes on. With no other window (or a headless first window), it ends what is
@@ -329,7 +332,9 @@ region covers and the pixels of the whole frame, and whether a region is in effe
   frame draws only its rectangles there. `frame_end` draws the frame image into the back buffer and passes the dirty
   rectangles in `DXGI_PRESENT_PARAMETERS.pDirtyRects`; DWM composes only them. A frame with no damage skips
   `Present1` and the back-buffer copy. `render.present_damage_last(r)` reports the damage handed to (or skipped by) the
-  last `frame_end`.
+  last `frame_end`. After a rejected present, the next frame redraws and presents in full, even if its content is unchanged.
+  When the alpha mode changes, the window keeps the previous chain until `Present1` returns `S_OK` and DirectComposition
+  accepts the visual update. A rejected present keeps any frame-latency slot already taken for the retry.
 * **Vulkan** (`src/render/vk_window.fm`): a window draws into a frame image of its own, kept across frames; a partial frame
   draws only its rectangles there. `frame_end` draws the frame image into the swap chain's image and presents it with the
   region (`VkPresentRegionsKHR`, where the device offers `VK_KHR_incremental_present`): the compositor composes only it
