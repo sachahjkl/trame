@@ -2,10 +2,13 @@
 #module render
 
 #import "std:testing"
+#import "std:collections"
+#import "../platform"
+time :: #import "std:temporal"
 win :: #import "std:sys/windows"
 
 // The frame latency object's surplus (latency_lowered, latency_presented, latency_drain,
-// latency_take), against a semaphore that stands for it. No clocks and no window: the semaphore's count is the object's.
+// latency_take), against a semaphore that stands for it. The tests do not create a window.
 // What the system does is modelled as src/md/infrastructure/frame-latency-object.md says: a frame that leaves the queue
 // releases one count (retire), a raise of the latency releases the difference (set_latency).
 
@@ -194,5 +197,116 @@ nothing_owed_takes_nothing :: proc(t: ^testing.T) {
 	defer win.CloseHandle(h)
 	p := Present_State {max_latency = 1}
 	latency_drain(&p, h)
+	testing.expect_value(t, count_of(h), 1)
+}
+
+@(test)
+windows_pacer_checks_the_press_limit_after_draining :: proc(t: ^testing.T) {
+	h := new_object(0)
+	if !testing.expect(t, h != nil) do return
+	defer win.CloseHandle(h)
+	p := Present_State {max_latency = 1, latency_debt = 3}
+	testing.expect(t, !latency_prepare_wait(&p, h, true), "unchanged debt above the limit blocks an interruption")
+	testing.expect_value(t, p.latency_debt, 3)
+	retire(h)
+	testing.expect(t, !latency_prepare_wait(&p, h, true), "debt equal to the limit still blocks an interruption")
+	testing.expect_value(t, p.latency_debt, 2)
+	testing.expect(t, !latency_take(&p, h, 0), "the ordinary wait still times out when no count is available")
+	latency_presented(&p)
+	testing.expect_value(t, p.latency_debt, 3)
+	retire(h)
+	retire(h)
+	testing.expect(t, latency_prepare_wait(&p, h, true), "repaying debt can allow an interruption on this wait")
+	testing.expect_value(t, p.latency_debt, 1)
+	testing.expect_value(t, count_of(h), 0)
+}
+
+@(test)
+windows_pacer_takes_a_ready_slot_and_repays_debt_after_repeated_presses :: proc(t: ^testing.T) {
+	h := new_object()
+	if !testing.expect(t, h != nil) do return
+	defer win.CloseHandle(h)
+	w: platform.Window
+	defer collections.destroy(&w.events)
+	defer collections.destroy(&w.batch)
+	r: Renderer
+	r.latency_handle      = h
+	r.present.max_latency = 1
+	r.present.interval    = 2
+	p := Pacer {presented = true, display_serial = platform.display_info(&w).serial}
+
+	collections.append(&w.events, platform.Event {kind = .Mouse_Press})
+	testing.expect(t, !pace_frame(&p, &r, &w))
+	testing.expect(t, p.slot_held && r.present.slot_taken, "a ready slot wins without discarding the press")
+	events := platform.poll_events(&w, false)
+	if !testing.expect_value(t, len(events), 1) do return
+	testing.expect_value(t, events[0].kind, platform.Event_Kind.Mouse_Press)
+	latency_presented(&r.present)
+	paced_present(&p)
+	testing.expect_value(t, r.present.latency_debt, 0)
+
+	for _ in 0..<32 {
+		collections.append(&w.events, platform.Event {kind = .Key_Press})
+		testing.expect(t, !pace_frame(&p, &r, &w))
+		testing.expect(t, !p.slot_held && !r.present.slot_taken, "a press can proceed while the slot is unavailable")
+		testing.expect_value(t, r.present.latency_debt, 0)
+		events = platform.poll_events(&w, false)
+		if !testing.expect_value(t, len(events), 1) do return
+		testing.expect_value(t, events[0].kind, platform.Event_Kind.Key_Press)
+		latency_presented(&r.present)
+		paced_present(&p)
+		testing.expect_value(t, r.present.latency_debt, 1)
+		retire(h) // The older frame retires; the new frame still occupies the queue.
+	}
+
+	retire(h)
+	testing.expect(t, !pace_frame(&p, &r, &w))
+	testing.expect(t, p.slot_held && r.present.slot_taken, "draining the debt leaves the normal slot")
+	testing.expect_value(t, r.present.latency_debt, 0)
+	testing.expect_value(t, count_of(h), 0)
+	testing.expect_value(t, r.present.max_latency, 1)
+	testing.expect_value(t, r.present.interval, u32(2))
+}
+
+@(test)
+windows_pacer_keeps_the_press_through_the_timer_wait :: proc(t: ^testing.T) {
+	h := new_object(0)
+	if !testing.expect(t, h != nil) do return
+	defer win.CloseHandle(h)
+	w: platform.Window
+	defer collections.destroy(&w.events)
+	defer collections.destroy(&w.batch)
+	r: Renderer
+	r.latency_handle      = h
+	r.present.max_latency = 1
+	p := Pacer {presented = true, display_serial = platform.display_info(&w).serial}
+	collections.append(&w.events, platform.Event {kind = .Mouse_Press, stamp = time.Monotonic_Instant(42)})
+
+	testing.expect(t, !pace_frame(&p, &r, &w))
+	testing.expect(t, !p.slot_held, "the press ends the wait without a slot")
+	platform.wait_slot(&w, time.Duration(16_000_000))
+	events := platform.poll_events(&w, false)
+	if !testing.expect_value(t, len(events), 1) do return
+	testing.expect_value(t, events[0].kind, platform.Event_Kind.Mouse_Press)
+	testing.expect_value(t, events[0].stamp, time.Monotonic_Instant(42))
+	testing.expect_value(t, len(platform.poll_events(&w, false)), 0)
+}
+
+@(test)
+windows_pacer_wait_input_distinguishes_motion_from_a_press :: proc(t: ^testing.T) {
+	h := new_object()
+	if !testing.expect(t, h != nil) do return
+	defer win.CloseHandle(h)
+	w: platform.Window
+	defer collections.destroy(&w.events)
+	defer collections.destroy(&w.batch)
+	collections.append(&w.events, platform.Event {kind = .Mouse_Move})
+	collections.append(&w.events, platform.Event {kind = .Scroll})
+	testing.expect(t, platform.wait_handle(&w, rawptr(h), 1, until_press = true), "movement and scrolling do not end a press wait")
+	testing.expect_value(t, len(platform.poll_events(&w, false)), 2)
+
+	retire(h)
+	collections.append(&w.events, platform.Event {kind = .Key_Press})
+	testing.expect(t, !platform.wait_handle(&w, rawptr(h), 1, until_press = true), "the ordinary press wait still leaves a ready signal alone")
 	testing.expect_value(t, count_of(h), 1)
 }

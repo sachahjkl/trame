@@ -46,6 +46,11 @@ leaves a count in Direct3D's latency object that the next wait takes back. Witho
 frame deeper for each such frame, for the rest of the session
 ([src/md/infrastructure/frame-latency-object.md](../src/md/infrastructure/frame-latency-object.md)).
 
+In the normal Windows loop, a press can end the DXGI slot wait. If a slot is ready, the pacer takes it without blocking.
+Mouse motion and scrolling keep waiting. If at least two counts are still owed after the drain, a press cannot end that
+wait. This limits debt added by press interruptions. Timeouts still use the same accounting. The timer wait and event
+poll still see the press, and the frame uses the same presentation decision.
+
 Why each one:
 - **Resize step**: the composer would stretch the last frame, drawn for the old size, over the new one until a frame at the
   new size reaches the screen.
