@@ -53,6 +53,14 @@ Only the latest answer reaches `done`. Call `ui.task_cancel(&app.project_read)` 
 Do not copy a live slot. Cancellation can skip pending work. It does not interrupt a running call or undo a write.
 Use `urgent` for visible results. It moves the job ahead of queued work.
 
+For periodic checks, call `ui.task_pending(&app.project_read)` on the interface thread before submitting another read.
+If it returns true, the slot still has work or an answer pending. Cancellation detaches the slot immediately.
+
+To skip unchanged answers, pass a predicate to `ui.task_latest` as `deliver_if`.
+The worker calls it with the job data after `work`. Read only data the job owns.
+If the predicate returns false, `lost` disposes of the job without waking the window.
+For example, the themes file watcher compares file timestamps and delivers only a new snapshot.
+
 Inside a view, call `ui.view_task_latest(v, "preview", work, done, job, lost)` on a request change.
 Use a fixed purpose per independent stream of answers. Closing the view cancels every purpose.
 Detaching the view keeps delivery on its original owner. Reopening the same instance starts with fresh slots.
