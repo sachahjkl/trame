@@ -26,6 +26,8 @@ and its memory, the views, the texts in the user's language.
 
 ## Subtleties
 
+- In a test session, a frame without animation can still have provisional text widths.
+  Count idle frames only after the window has processed its font jobs. Other background work can continue.
 - Platform stubs keep the same argument order and defaults as the working implementation. Use `_` for unused positional parameters.
   If a caller selects an option by name, keep the name on both systems and document the exception at that procedure.
 - The project treats analyzer findings as build errors. Generated bindings retain foreign ABI names. The [binding conversion](infrastructure/vendor-bindings.md) names Formula helper procedures separately.
