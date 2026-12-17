@@ -44,6 +44,19 @@ connection (`cdp.connect_wait`) and the waits that let a tool drop its sleeps.
 - **Linux only through sway.** The session's file has no system suffix: `sway_start` already says why it does not run
   elsewhere, and the session returns that.
 
+## Application startup
+
+When the first frame needs saved state, the program can call `tasks.run_startup` before `host_open`.
+The caller joins one worker before it reads the results. Only writes to a queued store are asynchronous.
+The worker opens the store at its final address because its saver keeps a pointer to it.
+Deferring the initial read past the join would expose an empty store to the first frame.
+The join lets the caller pass stack data. The worker's heap allocations can survive the join.
+The worker's temporary allocations expire when it exits.
+
+The blocking contract rejects calls from nonblocking code. A caller already marked as an interface thread
+cannot start this worker, even between frames. Tests that need blocking fixtures after a frame use
+`testkit.run_worker`.
+
 ## Waits
 
 A tool waits for a condition, with a bound; it never sleeps a guess. The window answers the conditions it can see:

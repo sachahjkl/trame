@@ -4,6 +4,16 @@ The interface's thread makes no system call: no file read or written, no process
 not even a `stat`. Each of them can take a second (a disk asleep, a network share, polkit), and the window freezes for
 it. Such work runs on another thread, and its result comes back to the interface's thread to be shown.
 
+## Required startup work
+
+Before calling `host_open`, use `tasks.run_startup(work, data)` for work that must finish before the first window.
+Put the required initialization in one `work(data)` callback. The call starts one worker and joins it before returning.
+True means the callback finished. Store the result of the work in `data`. The caller can pass a pointer to stack data.
+
+The worker uses `os.heap_allocator()` for allocations that must survive the join. Its temporary allocations expire on exit.
+The blocking contract rejects nonblocking callers. A call from a marked interface thread returns false without running
+the callback, even between frames. If a test already built a frame, use `testkit.run_worker` for fixture work.
+
 ## ui.task: the work there, the result here
 
 ```formula

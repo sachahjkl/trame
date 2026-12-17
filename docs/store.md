@@ -45,8 +45,9 @@ Call `flush` outside the frame before reading back queued changes. Call `close` 
 
 ## When it reads, when it writes
 
-`open` reads on the calling thread. Call it at the program's start, before the window and its loop: the first frame needs
-these values (which server to connect, which session to show), the files are small, and no frame is waiting yet.
+`open` and `open_queued` read on the calling thread. If the first frame needs the values, open the store
+in a [startup worker](tasks.md#required-startup-work) before `host_open`. Pass the address of the final store.
+Do not copy an open store. If a window is already open, use a background task and publish the result when ready.
 
 `set`, `remove` and `replace` change memory only, then wake the worker. The worker writes the file once the changes rest
 for `wait_ms` (default `WAIT_MS`, 1 s), and at most `most_ms` (default `MOST_MS`, 5 s) after the first change that is
