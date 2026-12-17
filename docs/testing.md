@@ -50,6 +50,21 @@ It checks deferred cleanup on two early returns and a normal return.
 It then runs separate processes for a blocking callback and a callback after the build.
 Each failure must name the selected procedure. A crash alone fails the test.
 
+## Run blocking fixture work
+
+Use `testkit.run_worker(t, work, data)` from `trame:testkit` for fixture setup or cleanup that calls the system.
+Call it outside a frame, including after a frame has marked the test thread as an interface thread.
+The blocking check stays active on that thread.
+
+The helper starts a fresh worker and joins it before returning.
+Pass stack data if it lives until the helper returns. Keep that data private to the worker until then.
+Write results to the fixture data and check them on the test thread after a successful return.
+Keep `t` on the test thread and use worker temporary allocations only inside the callback.
+Do not make the worker wait for the test thread.
+If the worker cannot start or exits before its callback returns, the helper records a test failure and returns `false`.
+
+Run `./build/run_tests testkit -define:TOOLKIT_BLOCKING_CHECK=true` to check the fixture and the thread-local counters.
+
 ## Windows clipboard contention
 
 Build `tests/clipboard_station` with `--test -D TRAME_CLIPBOARD_CONTENTION=true`.

@@ -55,6 +55,7 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [infrastructure/test-workers.md](infrastructure/test-workers.md): thread isolation and fixture data lifetime.
 - [features/formula-syntax.md](features/formula-syntax.md): compiler token boundaries and recovery for Formula highlighting.
 - [features/code-palette.md](features/code-palette.md): tag-aware colour snapshots for worker runs and Markdown cache keys.
 
