@@ -78,6 +78,9 @@ Accept the old choice. Resolve the ID in the new table and check live state. Nei
 receives a command. Repeat with A still open. One activation queues one action. Tower drains its queue after the
 frame because a handler can free the current view. Classeur can dispatch directly. Keep its numbered tab keys local.
 
+The command migration recognises an append only when the caller explicitly discards its result.
+If the caller handles the error, rewriting the dispatch can change the recovery path.
+
 ### 2. Identity belongs to the record
 
 **Existing:** [key encoding](../../ui/key.fm), [builder](../../ui/state.fm), [Designer layers](../../../examples/designer/app/main.fm).

@@ -512,6 +512,8 @@ Uncommitted edits are outside the comparison.
   Check the exit status before using the printed patch.
 
 Run all three modes inside `nix develop` to select the pinned Formula library.
+The tool recognises queue and table appends written as `_ = collections.append(...)`.
+If the application handles the append error, review the dispatch manually.
 The tool converts old view registrations before Formula resolves the commands. The patch includes both changes.
 All three modes use disposable clones. They check the revisions again and require an empty second pass.
 They discard the clones and leave both source checkouts untouched. A changed revision invalidates the result.
