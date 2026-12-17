@@ -11,6 +11,9 @@ station in an SSH session and fail with access denied. Refuse an existing statio
 The test driver reads the offscreen store between frames. On Windows it must wait for previously queued copies
 before inspecting or replacing that store. Otherwise it can see a previous test's text. The application never waits.
 
+The synchronous rich clipboard getters report blocking calls only on paths that can wait for the desktop clipboard.
+An offscreen window reads the process store. On Linux the getters also use that store when the window owns the selection.
+
 ## What a paste gives
 
 One `ui.Paste_Answer` for the widget that asked, in a later build:

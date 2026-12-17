@@ -129,6 +129,10 @@ a window that presents faster than the screen has some by design. `vblank_presen
 `clipboard_request` (a `Clipboard_Data` event answers it), `clipboard_set` / `_get_image` /
 `_get_html` / `_get_files` / `_formats` / `_sequence` / `_watch` / `_changed`.
 
+The synchronous rich clipboard getters read the process store for an offscreen window without reporting a blocking
+system call. On Linux they also read that store when the window owns the selection. The blocking check still reports
+synchronous reads that can wait for the desktop clipboard.
+
 **Dialogs and shell** — `open_file_dialog`, `save_file_dialog`, `pick_folder_dialog`, `known_folder_path`, `open_url`,
 `open_path`, `reveal_in_folder`. `file_roots()` (a system call: off the interface's thread) is where the file system starts:
 the drives on Windows, `/` elsewhere (the file browser's places). `launch_detached(args)` (Linux) starts a program and does not wait for it, its output
