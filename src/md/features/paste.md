@@ -8,6 +8,9 @@ asked the files, the image and the text itself (`attachments.fm`, `Composer_Past
 On Windows each clipboard test creates its own named window station. An unnamed station can select the service
 station in an SSH session and fail with access denied. Refuse an existing station before touching the clipboard.
 
+The test driver reads the offscreen store between frames. On Windows it must wait for previously queued copies
+before inspecting or replacing that store. Otherwise it can see a previous test's text. The application never waits.
+
 ## What a paste gives
 
 One `ui.Paste_Answer` for the widget that asked, in a later build:
