@@ -2,6 +2,7 @@
 // `@(...)` note inspection (`designer.inspect`) and live `.fm` AST diffing (`designer.struct_patch_entries`).
 #module designer_app
 
+#import "std:collections"
 fmt :: #import "std:format"
 #import "std:math"
 #import "std:memory"
@@ -93,48 +94,110 @@ DEFAULT_LIVE_CARD :: Live_Card_Config{
 }
 `
 
+@(private = "file")
+Live_Diff_Kind :: enum { Context, Hunk, Added, Removed }
+
+@(private)
+Live_Diff_Row :: struct {
+	text: string,
+	kind: Live_Diff_Kind,
+}
+
+@(private = "file")
+Live_Diff_Job :: struct {
+	app: ^App,
+	card: Live_Card_Config,
+	diff: string,
+	rows: []Live_Diff_Row,
+}
+
 live_struct_init :: proc(app: ^App) {
 	app.live_card_baseline = DEFAULT_LIVE_CARD
 	app.live_card = DEFAULT_LIVE_CARD
-	app.live_card_diff_dirty = true
 }
 
 live_struct_destroy :: proc(app: ^App) {
-	a := os.heap_allocator()
+	ui.task_cancel(&app.live_card_preview)
 	designer.inspect_state_destroy(&app.live_card_insp)
-	if len(app.live_card_diff) > 0 {
-		memory.free(app.live_card_diff, a)
-		app.live_card_diff = ""
-	}
+	a := os.heap_allocator()
+	memory.free(app.live_card_diff_rows, a)
+	memory.free(app.live_card_diff, a)
 }
 
-live_struct_refresh_diff :: proc(app: ^App) {
-	if !app.live_card_diff_dirty do return
-	app.live_card_diff_dirty = false
+@(private = "file")
+live_diff_work :: proc(data: rawptr) {
+	job := (^Live_Diff_Job)(data)
 	a := os.heap_allocator()
-	if len(app.live_card_diff) > 0 {
-		memory.free(app.live_card_diff, a)
-		app.live_card_diff = ""
-	}
-	entries := designer.struct_patch_entries(&app.live_card, &app.live_card_baseline, a)
+	baseline := DEFAULT_LIVE_CARD
+	entries := designer.struct_patch_entries(&job.card, &baseline, a)
 	defer {
 		for e in entries { memory.free(e.literal_source, a) }
-
 		memory.free(entries, a)
 	}
-	if len(entries) == 0 do return
 	pr := designer.patch_source(a, LIVE_CARD_TEMPLATE_SOURCE, nil, "DEFAULT_LIVE_CARD", "Live_Card_Config", entries)
 	defer designer.patch_result_destroy(&pr, a)
-	if pr.status == .Ok && len(pr.diff) > 0 {
-		app.live_card_diff = pr.diff
-		pr.diff = ""
+	if pr.status != .Ok do return
+
+	job.diff = pr.diff
+	pr.diff = ""
+	rows := collections.array_make(Live_Diff_Row, 0, a)
+	rest := job.diff
+	for raw in strings.lines_iterator(&rest) {
+		line := strings.trim_right(raw, "\r")
+		kind := Live_Diff_Kind.Context
+		if strings.has_prefix(line, "@@") { kind = .Hunk }
+		else if strings.has_prefix(line, "-") { kind = .Removed }
+		else if strings.has_prefix(line, "+") { kind = .Added }
+		_ = collections.append(&rows, Live_Diff_Row {line, kind})
 	}
+	job.rows = collections.to_slice(&rows)
+}
+
+@(private = "file")
+live_diff_dispose :: proc(data: rawptr) {
+	job := (^Live_Diff_Job)(data)
+	a := os.heap_allocator()
+	memory.free(job.rows, a)
+	memory.free(job.diff, a)
+	memory.free(job.card.title, a)
+	memory.free(job.card.subtitle, a)
+	memory.free(job.card.action, a)
+	memory.free(job, a)
+}
+
+@(private = "file")
+live_struct_update_diff :: proc(app: ^App) {
+	app.live_card_dirty_count = designer.struct_dirty_count(&app.live_card, &app.live_card_baseline)
+	a := os.heap_allocator()
+	memory.free(app.live_card_diff_rows, a)
+	memory.free(app.live_card_diff, a)
+	app.live_card_diff_rows = nil
+	app.live_card_diff = ""
+	if app.live_card_dirty_count == 0 {
+		ui.task_cancel(&app.live_card_preview)
+		return
+	}
+
+	job := memory.new(Live_Diff_Job, a) or {
+		ui.task_cancel(&app.live_card_preview)
+		return
+	}
+	job^ = {app, card = app.live_card}
+	job.card.title = strings.clone(app.live_card.title, a) or_else ""
+	job.card.subtitle = strings.clone(app.live_card.subtitle, a) or_else ""
+	job.card.action = strings.clone(app.live_card.action, a) or_else ""
+	ui.task_latest(&app.main.state, &app.live_card_preview, live_diff_work, proc(data: rawptr, _: u64) {
+		j := (^Live_Diff_Job)(data)
+		j.app.live_card_diff = j.diff
+		j.app.live_card_diff_rows = j.rows
+		j.diff, j.rows = "", nil
+		live_diff_dispose(data)
+	}, job, live_diff_dispose)
 }
 
 build_live_struct_view :: proc(app: ^App, em, sc: f32) {
-	live_struct_refresh_diff(app)
 	pad     := math.round(em * 1.1)
-	dirty_n := designer.struct_dirty_count(&app.live_card, &app.live_card_baseline)
+	dirty_n := app.live_card_dirty_count
 
 	ui.next({width = ui.fill(), height = ui.fill(), axis = .Y})
 	if ui.column(.Start, { .Clip }, "###live_struct_center") {
@@ -207,7 +270,7 @@ build_live_struct_view :: proc(app: ^App, em, sc: f32) {
 					ui.spacer(ui.px(math.round(em * 0.45)))
 					if ui.button("###ld_reset", "Reset", lucide.ROTATE_CCW, { size = .Small, face = .Ghost }).clicked {
 						app.live_card = app.live_card_baseline
-						app.live_card_diff_dirty = true
+						live_struct_update_diff(app)
 					}
 				} else {
 					ui.pill("ld_clean", "Synced", lucide.CHECK, ui.hue(.Green))
@@ -218,21 +281,20 @@ build_live_struct_view :: proc(app: ^App, em, sc: f32) {
 			ui.next({width = ui.fill(), height = ui.fill(), bg = ui.color("well")})
 			if ui.scroll_y("###live_diff_scroll") {
 				ui.spacer(ui.px(math.round(em * 0.45)))
-				if len(app.live_card_diff) == 0 {
+				if ui.task_pending(&app.live_card_preview) {
+					ui.label("Updating preview…###ld_pending")
+				} else if len(app.live_card_diff_rows) == 0 {
 					if ui.tags("weak") {
 						ui.next({width = ui.fill(), height = ui.text_size(em * 0.6), text_pad = pad})
 						ui.build_box({.Draw_Text, .Text_Wrap, .No_Text_Trunc}, "Adjust any property in the right inspector to preview the zero-RTTI .fm AST patch.###ld_empty")
 					}
 				} else {
-					rest     := app.live_card_diff
-					line_idx := 0
-					line_h   := math.round(em * 1.42)
+					line_h := math.round(em * 1.42)
 					red      := ui.hue(.Red)
 					green    := ui.hue(.Green)
 					accent   := ui.color("accent")
 
-					for raw in strings.lines_iterator(&rest) {
-						line   := strings.trim_right(raw, "\r")
+					for row, line_idx in app.live_card_diff_rows {
 						rflags := ui.Box_Flags {.Draw_Text, .No_Text_Trunc}
 						mod := ui.Style_Mod {
 							width     = ui.fill(),
@@ -241,24 +303,24 @@ build_live_struct_view :: proc(app: ^App, em, sc: f32) {
 							font_size = math.round(em * 0.92),
 							text_pad  = pad,
 						}
-						if strings.has_prefix(line, "@@") {
+						switch row.kind {
+						case .Hunk:
 							rflags += {.Draw_Background}
 							mod.bg  = accent * {1, 1, 1, 0.10}
 							mod.fg  = accent
-						} else if strings.has_prefix(line, "-") {
+						case .Removed:
 							rflags += {.Draw_Background}
 							mod.bg  = red * {1, 1, 1, 0.16}
 							mod.fg  = draw.mix(red, ui.color("text"), 0.25)
-						} else if strings.has_prefix(line, "+") {
+						case .Added:
 							rflags += {.Draw_Background}
 							mod.bg  = green * {1, 1, 1, 0.16}
 							mod.fg  = draw.mix(green, ui.color("text"), 0.25)
-						} else {
+						case .Context:
 							mod.fg = ui.color("weak text")
 						}
 						ui.next(mod)
-						ui.build_box(rflags, fmt.temp("{}###ldl_{}", ui.text_shown(line), line_idx))
-						line_idx += 1
+						ui.build_box(rflags, fmt.temp("{}###ldl_{}", ui.text_shown(row.text), line_idx))
 					}
 				}
 				ui.spacer(ui.px(math.round(em * 0.45)))
@@ -285,7 +347,7 @@ build_live_struct_inspector :: proc(app: ^App, em, sc: f32) {
 		ires := designer.inspect(&app.live_card, &app.live_card_insp, &app.live_card_baseline, "live_card")
 		if ires.changed {
 			app.live_card.internal_serial += 1
-			app.live_card_diff_dirty       = true
+			live_struct_update_diff(app)
 		}
 	}
 }

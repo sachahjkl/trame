@@ -57,6 +57,8 @@ Pure, deterministic, headless-testable transformation over source bytes:
 - Refuses non-literal initializers (`Expr_Binary`, `Expr_Call`, `Expr_Ident` other than `true`/`false`) unless the caller explicitly forces overwrite, returning `.Expression_Locked`.
 - Produces both the patched source bytes and a unified line-diff summary for the live code-morph preview pane.
 
+The Designer example submits a snapshot of the card when an edit changes it. A worker parses the source and prepares the diff rows. The latest edit owns delivery. Reset and close cancel delivery so an older job cannot restore an obsolete preview.
+
 ### Layer 3: Async file sync state machine (`sync.fm`)
 
 Each session allows one source job at a time. Submit it through the worker pool's nonblocking ingress ring.
