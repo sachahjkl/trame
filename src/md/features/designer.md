@@ -59,6 +59,10 @@ Pure, deterministic, headless-testable transformation over source bytes:
 
 ### Layer 3: Async file sync state machine (`sync.fm`)
 
+Each session allows one source job at a time. Submit it through the worker pool's nonblocking ingress ring.
+The worker publishes its result before waking the interface. Polling transfers that result without taking a lock.
+The session and the job each hold a reference so a job can finish after the inspector closes.
+
 Explicit state machine per `Session`:
 
 - `Clean`: in-memory values match the last synced source snapshot; `disk_hash` holds the BLAKE3 digest of the file.

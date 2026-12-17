@@ -1,13 +1,13 @@
 // Off-thread `trame:tasks` async sync state machine, baseline/dirty tracking, and `trame:undo` history for `trame:designer`.
 #module designer
 
+#import "base:intrinsics"
 #import "std:collections"
 crypto :: #import "std:hash/blake3"
 fmt :: #import "std:format"
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
-#import "std:sync"
 time :: #import "std:temporal"
 #import "../fsx"
 #import "../tasks"
@@ -52,11 +52,9 @@ Worker_Result :: struct {
 
 @(private)
 Worker_Shared :: struct {
-	lock:       sync.Mutex,
-	refs:       int, // atomic
-	alive:      bool,
+	refs:       int, // atomic; one reference per session and active job
 	link:       ^ui.Task_Box, // optional wake link back to the UI state
-	has_result: bool,
+	has_result: bool, // atomic; transfers ownership of result to the session
 	result:     Worker_Result,
 }
 
@@ -189,12 +187,12 @@ session_init_raw :: proc(
 	w := (memory.new(Worker_Shared, a) or_else nil)
 	w^ = Worker_Shared {
 		refs  = 1,
-		alive = true,
 		link  = ui_state != nil ?ui.task_link(ui_state): nil,
 	}
 	sess.worker = w
 
 	if auto_load && sess.source_path != "" {
+		if pool == nil { _ = ui.chores() }
 		session_reload(sess)
 	}
 }
@@ -202,21 +200,7 @@ session_init_raw :: proc(
 // Releases all heap memory and detaches any in-flight worker job safely.
 session_destroy :: proc(sess: ^Session) {
 	a := os.heap_allocator()
-	if sess.worker != nil {
-		w := sess.worker
-		sync.mutex_lock(&w.lock)
-		w.alive = false
-		if w.has_result {
-			worker_result_destroy(&w.result)
-			w.has_result = false
-		}
-		link  := w.link
-		w.link = nil
-		sync.mutex_unlock(&w.lock)
-		if link != nil { ui.task_link_release(link) }
-		worker_shared_release(w)
-		sess.worker = nil
-	}
+	worker_shared_release(sess.worker)
 
 	snapshot_destroy(&sess.baseline, a)
 	undo.tree_destroy(&sess.history, snapshot_free_heap)
@@ -601,13 +585,9 @@ session_reload :: proc(sess: ^Session) -> bool {
 		is_load     = true,
 		source_path = (strings.clone(sess.source_path, a) or_else ""),
 	}
-	_ = (^Atomic(int))(rawptr(&sess.worker.refs)).add(1, .Acq_Rel)
 	sess.in_flight = true
-	p := sess.pool != nil ?sess.pool: ui.chores()
-	if !tasks.add(p, worker_run, job) {
+	if !worker_submit(sess.pool, job) {
 		sess.in_flight = false
-		worker_job_destroy(job)
-		worker_shared_release(sess.worker)
 		return false
 	}
 	return true
@@ -649,17 +629,13 @@ session_save :: proc(sess: ^Session, ignore_conflict: bool = false, force_overwr
 		has_saved_snap = true,
 		saved_snap     = snapshot_capture(sess, a),
 	}
-	_ = (^Atomic(int))(rawptr(&sess.worker.refs)).add(1, .Acq_Rel)
 	sess.in_flight      = true
 	sess.pending_resync = false
 	sess.sync_state     = .Writing
 
-	p := sess.pool != nil ?sess.pool: ui.chores()
-	if !tasks.add(p, worker_run, job) {
+	if !worker_submit(sess.pool, job) {
 		sess.in_flight  = false
 		sess.sync_state = .Error
-		worker_job_destroy(job)
-		worker_shared_release(sess.worker)
 		return false
 	}
 	return true
@@ -670,18 +646,10 @@ session_save :: proc(sess: ^Session, ignore_conflict: bool = false, force_overwr
 session_poll :: proc(sess: ^Session) {
 	a := os.heap_allocator()
 	if sess.worker != nil {
-		res: Worker_Result
-		got := false
-		sync.mutex_lock(&sess.worker.lock)
-		if sess.worker.has_result {
-			res = sess.worker.result
-			sess.worker.result     = {}
-			sess.worker.has_result = false
-			got = true
-		}
-		sync.mutex_unlock(&sess.worker.lock)
-
-		if got {
+		if intrinsics.atomic_load(&sess.worker.has_result) {
+			res := sess.worker.result
+			sess.worker.result = {}
+			intrinsics.atomic_store(&sess.worker.has_result, false)
 			sess.in_flight = false
 			if res.is_load {
 				if res.load_ok {
@@ -797,7 +765,15 @@ collect_dirty_entries :: proc(sess: ^Session, allocator: Allocator) -> []Patch_E
 }
 
 @(private = "file")
-worker_wake_noop :: proc(_: rawptr, _: u64) {}
+worker_submit :: proc(pool: ^tasks.Pool, job: ^Worker_Job) -> bool {
+	_ = intrinsics.atomic_add(&job.shared.refs, 1)
+	submitted := pool != nil ?tasks.submit(pool, worker_run, job): ui.chore_submit(worker_run, job)
+	if !submitted {
+		worker_shared_release(job.shared)
+		worker_job_destroy(job)
+	}
+	return submitted
+}
 
 @(private = "file")
 worker_run :: proc(data: rawptr) {
@@ -873,31 +849,19 @@ worker_run :: proc(data: rawptr) {
 
 @(private = "file")
 worker_deliver :: proc(shared: ^Worker_Shared, res: ^Worker_Result) {
-	sync.mutex_lock(&shared.lock)
-	if shared.alive {
-		if shared.has_result {
-			worker_result_destroy(&shared.result)
-		}
-		shared.result = res^
-		res^ = {}
-		shared.has_result = true
-		link := shared.link
-		sync.mutex_unlock(&shared.lock)
-		if link != nil {
-			ui.task_link_post(link, worker_wake_noop, nil)
-		}
-		return
-	}
-	sync.mutex_unlock(&shared.lock)
-	worker_result_destroy(res)
+	shared.result = res^
+	res^ = {}
+	intrinsics.atomic_store(&shared.has_result, true)
+	ui.task_link_wake(shared.link)
 }
 
 @(private = "file")
 worker_shared_release :: proc(w: ^Worker_Shared) {
 	if w == nil do return
-	if (^Atomic(int))(rawptr(&w.refs)).sub(1, .Acq_Rel) == 1 {
-		a := os.heap_allocator()
-		memory.free(w, a)
+	if intrinsics.atomic_sub(&w.refs, 1) == 1 {
+		worker_result_destroy(&w.result)
+		ui.task_link_release(w.link)
+		memory.free(w, os.heap_allocator())
 	}
 }
 

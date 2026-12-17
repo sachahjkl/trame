@@ -134,6 +134,10 @@ designer.code_preview(&app.sess)                     // live unified AST diff pr
 designer.history_panel(&app.sess, &app.history_view) // branching undo tree backed by ui.history_tree
 ```
 
+Initialize the session outside the build if it loads source at startup.
+If you supply a custom worker pool, start it with at least one thread and a positive `submission_capacity`.
+Save and Reload return false if the pool cannot accept the request.
+
 ![Branching undo history tree in the live designer](screenshots/designer_history.webp)
 
 | Procedure | Purpose |
