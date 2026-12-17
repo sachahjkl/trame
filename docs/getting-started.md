@@ -213,6 +213,14 @@ See [Cursors](../examples/cursors/main.fm) for a complete loop. Host and standal
 It calls `begin_build`, passes `data` to `build` once if present, then calls `end_build`.
 Formula gives the callback an active, nonblocking scope. Trame opens a second scope for overlays before layout.
 
+If two windows use the same fonts, pass the live source state as `share_faces_from` to `ui.init`.
+The new window can use its prepared icons immediately. Otherwise the window prepares its own faces.
+
+For a change that must run on the window thread after both callbacks, use `ui.frame_effect(owner, data, apply)`.
+Trame applies these changes in order before layout. Outside a build the call runs immediately.
+If `ui.frame_effects_deferred()` is true, copy temporary inputs with `ui.frame_effect_allocator()`.
+Before releasing the owner, call `ui.frame_effects_cancel(owner)`. Use a worker for file and network operations.
+
 ```formula
 status :: proc(s: ^ui.State) {
     assert(ui.current_state() == s)

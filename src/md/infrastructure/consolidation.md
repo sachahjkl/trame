@@ -248,11 +248,35 @@ An effect flag cannot identify the current window. Trame still owns the state po
 The two active scopes must also stay nonblocking. Checking only the content callback misses work in
 `build_overlays`. Even a warm font cache takes a mutex when the reader releases its shared lock.
 Keep text measurements private to the frame owner. Resolve faces and icons before the callback.
-Publish view dimensions, chooser tasks and layout warnings to workers through bounded queues.
+Matched labels have one face and no links. Use the same rich drawing data for their colors,
+but measure their runs with the ready face. They need no font lookup or link hit testing.
+Include the font epoch in wrap and elision keys so that completed measurements invalidate provisional lines.
+Drawing runs after the frame submits its requests. Its exact cuts must not reuse provisional cuts.
+Close the task mailbox and drop queued replies before joining font jobs at destruction.
+Only a caller that owns both windows can supply the source of shared face IDs at initialization.
+The thread's last selected state can belong to a previous session whose storage has expired.
+A timeout cannot transfer ownership: a worker can still read the state or the caller's fonts.
+Keep layout warnings with duplicate widget IDs in window state. The existing `Toolkit.warnings`
+reader can retrieve them on demand. A second copy on stderr can stall the frame on a full pipe.
+Use `panic` at each invalid state access. It already calls the assertion hook with the failing location.
+Publish view dimensions and chooser tasks to workers through bounded queues.
+One idle worker checks the submission ring. Before it runs work, it passes that duty to another idle worker.
+Otherwise a slow first request can strand later work, or every idle worker wakes for the same empty ring.
+Each Kept instance owns its numeric values. Attach its file to the store queue at load time.
+With no file, the owner updates the in-memory entries directly. No worker shares them.
 If a queue is full, keep the pending request on its owner. Never wait for space in a frame.
+
+Setup admits one job at a time. A refusal leaves the dialog usable with its last facts.
+The worker publishes the result before waking the window through a counted link. It cannot
+touch the job after publication: a frame can collect it before the wake reaches the window.
+Only dialog destruction waits for an outstanding job.
 
 Clipboard, window placement and capture requests need the backend owner. The frame reads completed results.
 Polling a capture must never flush a command buffer or wait for a GPU fence.
+Initialize the shared sRGB tables before returning a renderer, including the CPU stage.
+A translucent upload must not contend with another renderer on the first frame.
+Start the system theme watch before the first frame. A frame reads the published preference and serial.
+An uninitialized cache uses the platform default instead of opening the registry or contacting the portal.
 Check both cold and warm caches on Linux and Windows. Fixing one reported path can reveal another
 through the same builder, including native calls from a dialog header.
 

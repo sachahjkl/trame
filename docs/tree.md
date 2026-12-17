@@ -208,14 +208,13 @@ The tree still handles its own rows when you drop them back on the tree.
 
 ### Custom frame loops
 
-`host` runs queued Wayland file drags after drawing the window. In a custom loop, check
+`host` runs queued file drags after drawing the window. In a custom loop, check
 `ui.file_tree_drag_pending(state)` after presenting the frame. If true, call
 `ui.file_tree_drag_run(state, frame, user)` before waiting for input. The callback draws the source window
 with its own temporary allocator. This keeps the destination visible while the pointer rests on a folder.
 
 Call `ui.file_tree_drag_cancel(state)` when the window closes. If `ui.file_tree_drag_running(state)` is true,
-wait for the call to return before destroying the window. In an offscreen test, call
-`ui.file_tree_drag_defer_offscreen(state)` to run a scripted drag between frames.
+wait for the call to return before destroying the window. Offscreen tests also run scripted drags between frames.
 
 ## fsx.Ignore
 

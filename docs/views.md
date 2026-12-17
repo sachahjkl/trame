@@ -119,6 +119,7 @@ again.
 | `view_info(vs, id, instance) -> (View_Info, bool)` | read-only snapshot of an open view: `open`, `presentation`, `space`, `edge`, `stack`, `active` (active tab in its stack), `focused` (keyboard focus inside the view), and `title` |
 | Toolbar, shortcut and palette | Call `view_toggle` in one shared command. Load data only on `.Opened`. Set `toolbar_tool`'s `on` to `info.active`, even before `views_dock`. |
 | `view_was_open(vs, id, instance)` | it was open when the program last quit |
+| `views_memory_read(vs, id, instance)`, `views_memory_write(vs, id, memory, instance)` | read or replace saved preferences; use these before opening a view to select its first presentation and keep its other preferences |
 | `view_restore(vs, id, data, first_start_open, instance, owner) -> bool` | at start-up: opens it if it was open at the last quit, or at the very first start (no line for it yet) when `first_start_open`; a view the user closed stays closed |
 | `view_restored_instances(vs, id, allocator) -> []string` | at start-up: the instances of `id` open at the last quit, in the order their lines were written; the program opens each with its own data, and each opens where it was (section "What is remembered") |
 | `view_has_focus(vs, id, instance)`, `views_focus(vs) -> (id, instance, ok)` | the keyboard focus is in a view (section "A program's command keys") |
@@ -774,8 +775,12 @@ for name in ui.view_restored_instances(&app.views, JOURNAL_VIEW, context.temp_al
 }
 ```
 
- The store writes on its own thread: no disk call runs on the interface's thread after `views_init`.
-`views_format(m)` and `views_parse(text)` are the line's format.
+To set a presentation before opening a view, read its saved preferences with `views_memory_read`.
+Change `memory.as`, then call `views_memory_write` before `view_open`.
+The change is available immediately. The store writes it in the background if it has a path.
+
+`views_space_memory_read(vs, name)` returns the saved dock layout.
+`views_format(m)` and `views_parse(text)` describe the line format.
 
 ## The machine
 

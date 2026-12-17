@@ -14,6 +14,8 @@ i18n :: #import "../i18n"
 #import "std:memory"
 
 Native_Window :: struct {
+	hotkeys_apply: proc(user: rawptr),
+	hotkeys_user: rawptr,
 	hwnd:   win.HWND,
 	cursor: Cursor,
 	tracking_mouse: bool,
@@ -43,6 +45,8 @@ Native_Window :: struct {
 	in_def_proc: int, // depth of DefWindowProc calls of the window procedure: the system's loops run inside them
 	sizemove:    int, // move / size loops of the system open (size_move_step)
 	want_maximized: bool, // set_placement asked for it: show_window shows the window maximized
+	maximized: bool, // recorded in WM_SIZE before the window paints
+	drag_distance: [2]f32, // the system's drag threshold, updated by WM_SETTINGCHANGE
 	dnd: ^Dnd_State, // drag and drop, made on first use
 	no_redirection: bool, // made with WS_EX_NOREDIRECTIONBITMAP (open_window's transparent): GDI shows nothing in it
 	pixels:         win.HWND, // show_pixels' layered popup, until the renderer's first present
@@ -50,6 +54,8 @@ Native_Window :: struct {
 	pointers:       Pointer_State, // fingers and pens
 	trays:        collections.Array(^Tray), // icons of the notification area this window receives
 	notify:       Notify_State, // the toasts it showed
+	notify_commands: collections.Array(Notify_Command),
+	clip_commands: collections.Array(Clip_Command),
 	taskbar_list: ^win.ITaskbarList3, // its taskbar button's, once Explorer said the button exists
 	taskbar_icon: win.HICON, // the count's overlay icon
 	taskbar_com:  bool, // the taskbar joined COM on the window's thread: its end leaves it
@@ -148,6 +154,7 @@ open_window :: proc(title: string, size: [2]int, user: rawptr = nil, on_frame: p
 	w.dpi_scale = 1
 	w.display_stale = true
 	w.integrated    = integrated_title
+	w.drag_distance = read_drag_threshold()
 
 	// made on the monitor the user is on, so that it gets that monitor's DPI and refresh rate from the start: CW_USEDEFAULT puts it on the
 	// primary one whatever program launched it
@@ -237,6 +244,7 @@ open_window_offscreen :: proc(title: string, size: [2]int, dpi_scale: f32 = 1, u
 	w.active    = true
 	w.size      = {max(size.x, 1), max(size.y, 1)}
 	w.off_state = .Normal
+	w.drag_distance = read_drag_threshold()
 	// an emulated place: a sensible top-left and the client size (getBounds reports it; a remote client reads it)
 	w.off_place = {0, 0, w.size.x, w.size.y}
 	offscreen_opened()
@@ -310,54 +318,56 @@ set_size :: proc(w: ^Window, size: [2]int) {
 ////////////////////////////////
 // Integrated title bar, window state
 
-// Switches between the system's title bar and one drawn by the app, at any time: the window keeps its outer rect (the
-// client area grows by the old title bar, or shrinks back). With `on`, the app reports its title bar every frame with
-// set_chrome_regions (the toolkit's ui does it when Build_Params.window is set) and draws the caption buttons
-// (ui.window_buttons).
-set_integrated_title :: proc(w: ^Window, on: bool) {
+@(private = "file")
+title_pump :: proc(w: ^Window, on: bool) {
 	if w.integrated == on do return
 	w.integrated = on
 	chrome_regions_clear(&w.chrome)
-	if w.offscreen do return
 	win.SetWindowPos(w.hwnd, nil, 0, 0, 0, 0, win.SWP_NOMOVE | win.SWP_NOSIZE | win.SWP_NOZORDER | win.SWP_NOACTIVATE | win.SWP_FRAMECHANGED)
 	update_client_size(w)
 }
 
-is_integrated_title :: proc(w: ^Window) -> bool { return w.integrated }
+is_integrated_title :: proc(w: ^Window) -> bool { return w.title_pending.? or_else w.integrated }
 
 // Whether the system can draw this window's title bar (set_integrated_title false): on Windows, always.
 system_title_available :: proc(_: ^Window) -> bool { return true }
 
-is_maximized :: proc(w: ^Window) -> bool { return w.offscreen ?w.off_state == .Maximized: bool(win.IsZoomed(w.hwnd)) }
+is_maximized :: proc(w: ^Window) -> bool { return w.offscreen ?w.off_state == .Maximized: w.maximized }
 
 is_minimized :: proc(w: ^Window) -> bool { return w.offscreen ?w.off_state == .Minimized: bool(win.IsIconic(w.hwnd)) }
 
 is_fullscreen :: proc(w: ^Window) -> bool { return w.offscreen ?w.off_state == .Fullscreen: w.fullscreen }
 
+// The event pump applies the request outside the build.
+@(nonblocking)
 minimize :: proc(w: ^Window) {
 	if w.offscreen { w.off_state = .Minimized; return }
-	win.PostMessageW(w.hwnd, win.WM_SYSCOMMAND, win.SC_MINIMIZE, 0)
+	window_command_queue(w, .Minimize)
 }
 
 // Maximizes, or restores a maximized window (the maximize / restore caption button, a double click on the title bar).
+@(nonblocking)
 toggle_maximize :: proc(w: ^Window) {
 	if w.offscreen { w.off_state = w.off_state == .Maximized ? .Normal: .Maximized; return }
-	set_fullscreen(w, false) // (the frame it restores: a maximized window is not full screen any more)
-	win.PostMessageW(w.hwnd, win.WM_SYSCOMMAND, is_maximized(w) ?win.SC_RESTORE: win.SC_MAXIMIZE, 0)
+	window_command_queue(w, .Toggle_Maximize)
 }
 
 // Asks the window to close as the close button of the system does (the app sees a .Close event).
-request_close :: proc(w: ^Window) {
-	if w.offscreen { inject_event(w, Event { kind = .Close }); win.SetEvent(w.off_event); return }
-	win.PostMessageW(w.hwnd, win.WM_SYSCOMMAND, win.SC_CLOSE, 0)
-}
+@(nonblocking)
+request_close :: proc(w: ^Window) { window_command_queue(w, .Close) }
 
-// Full screen: the window covers its monitor, without frame nor title bar (F11). Off: back to where it was, maximized or not.
+// The event pump covers the monitor or restores the previous window placement.
+@(nonblocking)
 set_fullscreen :: proc(w: ^Window, on: bool) {
 	if w.offscreen {
 		if on { w.off_state = .Fullscreen } else if w.off_state == .Fullscreen { w.off_state = .Normal }
 		return
 	}
+	window_command_queue(w, on ? .Fullscreen: .Exit_Fullscreen)
+}
+
+@(private = "file")
+fullscreen_pump :: proc(w: ^Window, on: bool) {
 	if w.fullscreen == on do return
 	if on {
 		w.saved_place = {length = size_of(win.WINDOWPLACEMENT)}
@@ -377,6 +387,29 @@ set_fullscreen :: proc(w: ^Window, on: bool) {
 	}
 	w.display_stale = true
 	update_client_size(w)
+}
+
+@(private = "file")
+window_commands_pump :: proc(w: ^Window) {
+	if w.commands.count == 0 do return
+	commands := window_commands_take(w)
+	defer window_commands_free(&commands)
+	for request in collections.to_slice(&commands) {
+		switch request.command {
+		case .Minimize: win.SendMessageW(w.hwnd, win.WM_SYSCOMMAND, win.SC_MINIMIZE, 0)
+		case .Toggle_Maximize:
+			fullscreen_pump(w, false)
+			win.SendMessageW(w.hwnd, win.WM_SYSCOMMAND, is_maximized(w) ?win.SC_RESTORE: win.SC_MAXIMIZE, 0)
+		case .Fullscreen: fullscreen_pump(w, true)
+		case .Exit_Fullscreen: fullscreen_pump(w, false)
+		case .Integrated_Title: title_pump(w, true)
+		case .System_Title: title_pump(w, false)
+		case .Close:
+			if w.offscreen { inject_event(w, {kind = .Close}) }
+			else { win.SendMessageW(w.hwnd, win.WM_SYSCOMMAND, win.SC_CLOSE, 0) }
+		case .Taskbar: taskbar_apply(w, request.taskbar)
+		}
+	}
 }
 
 // The system menu (Restore, Move, Size, Minimize, Maximize, Close) at `pos` (client pixels), as a right click on a
@@ -620,6 +653,9 @@ destroy_window :: proc(w: ^Window) {
 	if w.destroy_hook != nil { w.destroy_hook(w, w.destroy_hook_user) }
 	dnd_destroy(w) // (revoked while the window exists)
 	tray_destroy_all(w)
+	clip_commands_drop(w)
+	notify_commands_drop(w)
+	window_commands_free(&w.commands)
 	notify_detach(w)
 	taskbar_end(w) // (while the window exists: the overlay and the progress go with its button)
 	if w.clip_watch { clipboard_watch(w, false) }
@@ -661,7 +697,16 @@ poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
 		if wait { wait_deadline_run() }
 	}
 
+	wait := wait && w.commands.count == 0 && w.clip_commands.count == 0 && w.notify_commands.count == 0 && w.hotkeys_apply == nil
+	if apply := w.hotkeys_apply; apply != nil {
+		user := w.hotkeys_user
+		w.hotkeys_apply, w.hotkeys_user = nil, nil
+		apply(user)
+	}
 	limit := wait ?wait_deadline_bound(timeout_ms): timeout_ms
+	window_commands_pump(w)
+	clip_commands_pump(w)
+	notify_commands_pump(w)
 
 	if w.offscreen {
 		// no message queue: injected events are the only input, handed out in order of arrival
@@ -716,12 +761,12 @@ wait_event :: proc(w: ^Window, timeout_ms: int = 0) {
 	defer wait_deadline_run()
 	limit := wait_deadline_bound(timeout_ms)
 	if w.offscreen {
-		if w.injected.count > 0 || w.events.count > w.returned || w.paint_requested { return } // (what the last poll handed out is read)
+		if events_waiting(w) do return // (what the last poll handed out is read)
 		win.WaitForSingleObject(w.off_event, limit > 0 ?u32(limit): win.INFINITE)
 		return
 	}
 	msg: win.MSG
-	if w.events.count > w.returned || w.injected.count > 0 || w.paint_requested || win.PeekMessageW(&msg, nil, 0, 0, win.PM_NOREMOVE) { return }
+	if events_waiting(w) || win.PeekMessageW(&msg, nil, 0, 0, win.PM_NOREMOVE) { return }
 	if limit > 0 { win.SetTimer(w.hwnd, 1, u32(limit), nil) }
 	win.WaitMessage()
 	if limit > 0 { win.KillTimer(w.hwnd, 1) }
@@ -730,7 +775,7 @@ wait_event :: proc(w: ^Window, timeout_ms: int = 0) {
 // Whether the window has something for its next poll_events, without waiting or taking anything: what the poll of another
 // window of the thread took for this one, an injected event, a repaint asked for. A loop of several windows asks each
 // before it sleeps (wait_event looks at the one it is given, and at the thread's queue).
-events_waiting :: proc(w: ^Window) -> bool { return w.events.count > w.returned || w.injected.count > 0 || w.paint_requested }
+events_waiting :: proc(w: ^Window) -> bool { return w.hotkeys_apply != nil || w.commands.count > 0 || w.clip_commands.count > 0 || w.notify_commands.count > 0 || w.events.count > w.returned || w.injected.count > 0 || w.paint_requested }
 
 // Wayland's word that a picture was shown: Windows' presents do not wait for a window it does not show.
 frame_shown_pending :: proc(_: ^Window) -> bool { return false }
@@ -838,7 +883,7 @@ dark_mode_preferred :: proc(loc := #caller_location) -> bool {
 }
 
 // The preference last read (atomic): not read yet, dark, light.
-@(private = "file") SCHEME_DARK :: 1
+@(private) SCHEME_DARK :: 1
 @(private = "file") SCHEME_LIGHT :: 2
 @(private) scheme_dark: Atomic(i32)
 
@@ -1190,6 +1235,7 @@ window_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM,
 		}
 
 	case win.WM_SETTINGCHANGE:
+		w.drag_distance = read_drag_threshold()
 		if lparam != 0 { // (the light / dark choice of the apps: "ImmersiveColorSet")
 			name := win.wstring(rawptr(uintptr(lparam)))
 			if s, err := base.wstring_to_utf8(name, -1, context.temp_allocator); err == nil && s == "ImmersiveColorSet" { _ = dark_mode_reread(); color_scheme_bump() }
@@ -1280,6 +1326,10 @@ window_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM,
 		if pos.flags & win.SWP_NOMOVE == 0 && pos.x != -32000 {
 			w.outer_position = [2]int {int(pos.x), int(pos.y)}
 		}
+		origin: win.POINT
+		if win.ClientToScreen(hwnd, &origin) {
+			w.client_position = [2]int {int(origin.x), int(origin.y)}
+		}
 
 	case win.WM_MOVE:
 		w.occlusion_dirty = true
@@ -1292,6 +1342,7 @@ window_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM,
 		pixels_sync(w, wparam != 0)
 
 	case win.WM_SIZE:
+		w.maximized = bool(win.IsZoomed(hwnd))
 		// only record the size: CS_HREDRAW|CS_VREDRAW invalidate the window, and WM_PAINT (which follows at once,
 		// also inside the live-resize loop) renders. Rendering here too meant two presents per resize step.
 		w.occlusion_dirty = true

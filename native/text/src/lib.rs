@@ -8,6 +8,7 @@
 //! and may be used from any number of threads at once.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use harfrust::{Buffer, BufferFlags, Direction, Feature, Language, Script, ShapeOptions, ShapePlan, ShapePlanKey, ShaperFont, Tag};
@@ -35,12 +36,13 @@ impl AsRef<[u8]> for Borrowed {
 
 const MAX_PLANS: usize = 32;
 const MAX_HINTERS: usize = 16;   // hinting instances kept per face (one per size), the oldest dropped first
+static FACE_IDENTIFIERS: AtomicU64 = AtomicU64::new(0);
 
 pub struct Face {
     data: Arc<dyn AsRef<[u8]> + Send + Sync>,
     index: u32,
     font: Font,
-    plans: Mutex<Vec<Arc<ShapePlan>>>,
+    identifier: u64,
     hinters: Mutex<Vec<(u32, Arc<HintingInstance>)>>,   // (ppem in 1/64 px, instance)
 }
 
@@ -148,7 +150,8 @@ fn make_face(data: Arc<dyn AsRef<[u8]> + Send + Sync>, index: u32, axes: &[Trame
         let vars: Vec<(Tag, f32)> = axes.iter().map(|a| (Tag::new(&a.tag), a.value)).collect();
         base.instance_builder().variations(vars).build()
     };
-    Some(Box::new(Face { data, index, font, plans: Mutex::new(Vec::new()), hinters: Mutex::new(Vec::new()) }))
+    let identifier = FACE_IDENTIFIERS.fetch_add(1, Ordering::Relaxed);
+    Some(Box::new(Face { data, index, font, identifier, hinters: Mutex::new(Vec::new()) }))
 }
 
 /// A face of font data the caller keeps alive (and unchanged) until trame_face_close. `axes`: user-space variation
@@ -397,24 +400,14 @@ impl Face {
     fn font_ref(&self) -> Result<FontRef<'_>, ()> {
         FontRef::from_index((*self.data).as_ref(), self.index).map_err(|_| ())
     }
-
-    fn plan(&self, sf: &ShaperFont, dir: Direction, script: Option<Script>, lang: Option<&Language>, feats: &[Feature]) -> Arc<ShapePlan> {
-        let key = ShapePlanKey::new(&self.font, script, dir).language(lang).features(feats);
-        if let Ok(plans) = self.plans.lock() {
-            if let Some(p) = plans.iter().find(|p| key.matches(p)) { return p.clone(); }
-        }
-        let _ = sf;
-        let plan = Arc::new(ShapePlan::new(&self.font, dir, script, lang, feats));
-        if let Ok(mut plans) = self.plans.lock() {
-            if plans.len() >= MAX_PLANS { plans.remove(0); }
-            plans.push(plan.clone());
-        }
-        plan
-    }
 }
 
 thread_local! {
     static BUFFER: std::cell::RefCell<Option<Buffer>> = const { std::cell::RefCell::new(None) };
+    // A native face can be released and its address reused while this thread retains plans.
+    static PLANS: std::cell::RefCell<Vec<(u64, ShapePlan)>> = const { std::cell::RefCell::new(Vec::new()) };
+    static SEGMENTER: icu_segmenter::LineSegmenterBorrowed<'static> =
+        icu_segmenter::LineSegmenter::new_lstm(Default::default());
 }
 
 /// Shapes one run: UTF-8 `text`, one direction (`rtl`), one script (ISO 15924 tag; zero bytes: guessed from the text),
@@ -446,8 +439,18 @@ pub unsafe extern "C" fn trame_shape(
             if let Some(l) = lang.clone() { buf.set_language(Some(l)); }
             buf.guess_segment_properties();
             let sf = ShaperFont::new(&face.font);
-            let plan = face.plan(&sf, buf.direction(), buf.script(), buf.language(), &feats);
-            let ok = harfrust::shape(&sf, &mut buf, ShapeOptions::new().plan(Some(&plan)).features(&feats)).is_ok();
+            let ok = PLANS.with(|cell| {
+                let mut plans = cell.borrow_mut();
+                let key = ShapePlanKey::new(&face.font, buf.script(), buf.direction()).language(buf.language()).features(&feats);
+                let index = plans.iter().position(|(id, plan)| *id == face.identifier && key.matches(plan));
+                let index = index.unwrap_or_else(|| {
+                    if plans.len() >= MAX_PLANS { plans.remove(0); }
+                    let plan = ShapePlan::new(&face.font, buf.direction(), buf.script(), buf.language(), &feats);
+                    plans.push((face.identifier, plan));
+                    plans.len() - 1
+                });
+                harfrust::shape(&sf, &mut buf, ShapeOptions::new().plan(Some(&plans[index].1)).features(&feats)).is_ok()
+            });
             let n = buf.len();
             if ok && !out.is_null() && n <= cap {
                 let out = std::slice::from_raw_parts_mut(out, n);
@@ -517,20 +520,15 @@ pub unsafe extern "C" fn trame_bidi_levels(text_ptr: *const u8, text_len: usize,
     })
 }
 
-fn segmenter() -> &'static icu_segmenter::LineSegmenterBorrowed<'static> {
-    static SEG: std::sync::OnceLock<icu_segmenter::LineSegmenterBorrowed<'static>> = std::sync::OnceLock::new();
-    SEG.get_or_init(|| icu_segmenter::LineSegmenter::new_lstm(Default::default()))
-}
-
 /// UAX #14 line break opportunities of UTF-8 `text` (LSTM model for Thai, Lao, Khmer, Myanmar): byte offsets
 /// before which a line may break, without 0 and the end; bit 31 set for a mandatory break. Returns the count (more than
 /// `cap`: call again).
 #[no_mangle]
 pub unsafe extern "C" fn trame_line_breaks(text_ptr: *const u8, text_len: usize, out: *mut u32, cap: usize) -> usize {
-    guard(0, || {
+    guard(0, || SEGMENTER.with(|segmenter| {
         let Some(s) = text(text_ptr, text_len) else { return 0 };
         let mut v: Vec<u32> = Vec::new();
-        for b in segmenter().segment_str(s) {
+        for b in segmenter.segment_str(s) {
             if b == 0 || b >= s.len() { continue; }
             let prev = s[..b].chars().next_back().unwrap_or(' ');
             let hard = matches!(prev, '\n' | '\u{0B}' | '\u{0C}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
@@ -540,7 +538,7 @@ pub unsafe extern "C" fn trame_line_breaks(text_ptr: *const u8, text_len: usize,
             std::ptr::copy_nonoverlapping(v.as_ptr(), out, v.len());
         }
         v.len()
-    })
+    }))
 }
 
 /// The PostScript name of a face (UTF-8) into `out`. Returns its length (more than `cap`: nothing written), 0: none.

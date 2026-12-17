@@ -22,6 +22,8 @@ knows neither the pointer's screen position nor the windows' order.
   draw the drop markers of a tab dragged as an icon ([tab-drag-out.md](tab-drag-out.md)).
 - Without the global (sway, older compositors), no window is attached and `drag_carry_supported` is false. The program
   makes the window at the drop, where the compositor places it.
+- A build updates the drop effect in memory. The Wayland event pump or drag loop sends the latest effect before
+  waiting for input. A synchronous hover callback still answers within the compositor event.
 - Windows and X11 apps move a window themselves. Windows has no drag-loop callback.
   Its separate `local_drop_frame` callback runs after synchronous local drop events.
 

@@ -214,8 +214,8 @@ On systems without Wayland activation, the function returns false.
 
 A window says three things on its button in the task bar or the dock (`taskbar.fm`; the reasons:
 [src/md/features/taskbar.md](../src/md/features/taskbar.md)). Each call sets one part and answers whether it changed: a call
-with the values the button shows already asks nothing of the system, so a program calls it where its state changes, or
-at each build. Nothing waits: Windows' calls are messages to Explorer, Linux's is a D-Bus signal.
+with the current values queues nothing. The requested state is available immediately. The next window poll publishes
+changes in order. Closing the window discards pending changes.
 
 - `taskbar_progress(w, state, fraction = 0)`: `Taskbar_Progress` `.None`, `.Normal`, `.Paused`, `.Error` or
   `.Indeterminate`; `fraction` (0 to 1, kept in thousandths) counts for the three with a bar.
@@ -226,7 +226,7 @@ at each build. Nothing waits: Windows' calls are messages to Explorer, Linux's i
 - `taskbar_attention(w, on, flashes = 0)`: asks the person to look at the window. It ends when the window becomes active;
   a window that is active already gets no attention (false). `flashes` (Windows): that many flashes, then the button
   stays lit; 0 flashes until the window is active.
-- `taskbar_state(w)`: what the button shows (`Taskbar_State`). `taskbar_badge_pixels(count, size, accent)` is the
+- `taskbar_state(w)`: the requested state (`Taskbar_State`). `taskbar_badge_pixels(count, size, accent)` is the
   count's picture (RGBA, straight alpha), `launcher_entry_body(uri, state)` the Linux signal's body and
   `wayland_attention_marks(current_desktop)` whether Wayland's token is asked: pure, for a test.
   `taskbar_offscreen_entry(w, on)`: an offscreen window's calls go to the bus (Linux), for a test.

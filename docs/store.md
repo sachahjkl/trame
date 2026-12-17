@@ -36,6 +36,13 @@ Every procedure can be called from any thread: the entries are behind a mutex, a
 
 A zero `Store` is in memory only (no path, no worker): a test's, or a program run without a profile.
 
+For an interface that keeps its current values, use `open_queued` at startup.
+It accepts the same `separator`, `wait_ms`, `most_ms`, `on_failed` and `user` options as `open`.
+Read the initial values with `list`. Then use `set_later` and `remove_later`.
+These procedures copy the request and return without taking the store mutex or waking the worker.
+The worker applies accepted requests in order. A false result means the worker did not accept the request.
+Call `flush` outside the frame before reading back queued changes. Call `close` after the last producer stops.
+
 ## When it reads, when it writes
 
 `open` reads on the calling thread. Call it at the program's start, before the window and its loop: the first frame needs
@@ -68,6 +75,9 @@ whose key was seen already (the first one stays).
 A `Kept` holds a number per id over a store the program opens (a session's zoom, a shell's, a pane's width per
 document). A value at its rest is not kept: forgotten, it follows the rest when the rest changes (a preference the
 person sets later). The numbers are read once, at `kept_load`, so a frame that shows them reads no text.
+Give the store to one owner. Load it before the first frame. Read changes immediately with `kept_of`.
+The file worker applies changes in order. Outside the frame, call `flush` before reading the file directly.
+Without a file, the same owner updates the entries in memory.
 
 ```formula
 k: store.Kept

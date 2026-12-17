@@ -6,6 +6,7 @@ mem :: #import "std:memory"
 #import "std:slice"
 #import "std:strings"
 #import "../draw"
+#import "../font"
 #import "../ui"
 #import "std:collections"
 
@@ -29,6 +30,11 @@ Table :: struct {
 	runs:        []ui.Rich_Run,
 	images:      []Image_Run,
 	measure_key: u64, // what the widths were measured with (0: none yet)
+	measure_build: u64,
+	measure_epoch: u32,
+	measure_styles: u64,
+	widths_pending: bool,
+	styles_pending: bool,
 	widths, least: []f32, // per column: its widest cell on one line, its longest word (padding in)
 }
 
@@ -95,7 +101,7 @@ table_of :: proc(d: ^Doc, n: int, header, body: ui.Rich_Style, o: Inline = {}) -
 
 			continue
 		}
-		collections.append(&rows, cells)
+		_ = collections.append(&rows, cells)
 	}
 
 	cols := 0
@@ -114,19 +120,19 @@ table_of :: proc(d: ^Doc, n: int, header, body: ui.Rich_Style, o: Inline = {}) -
 			c     := ci < len(r) ?r[ci]: ""
 			first := runs.count
 			inline_runs_joined(c, ri == 0 ?header: body, &runs, o, nil, &images)
-			collections.append(&texts, c)
-			collections.append(&spans, [2]int {first, runs.count - first})
+			_ = collections.append(&texts, c)
+			_ = collections.append(&spans, [2]int {first, runs.count - first})
 		}
 	}
 
 	t: ^Table
 	if n == d.blocks.count - 1 {
 		b := &d.tail_table_bufs
-		collections.clear(&b.aligns); collections.append_slice(&b.aligns, al)
-		collections.clear(&b.texts); collections.append_slice(&b.texts, collections.to_slice(&texts))
-		collections.clear(&b.spans); collections.append_slice(&b.spans, collections.to_slice(&spans))
-		collections.clear(&b.runs); collections.append_slice(&b.runs, collections.to_slice(&runs))
-		collections.clear(&b.images); collections.append_slice(&b.images, collections.to_slice(&images))
+		collections.clear(&b.aligns); _ = collections.append_slice(&b.aligns, al)
+		collections.clear(&b.texts); _ = collections.append_slice(&b.texts, collections.to_slice(&texts))
+		collections.clear(&b.spans); _ = collections.append_slice(&b.spans, collections.to_slice(&spans))
+		collections.clear(&b.runs); _ = collections.append_slice(&b.runs, collections.to_slice(&runs))
+		collections.clear(&b.images); _ = collections.append_slice(&b.images, collections.to_slice(&images))
 		_ = collections.resize(&b.widths, cols); _ = collections.resize(&b.least, cols)
 		t = &d.tail_table
 		t^ = {
@@ -152,29 +158,44 @@ table_of :: proc(d: ^Doc, n: int, header, body: ui.Rich_Style, o: Inline = {}) -
 
 // Measures each column of `t` in the faces and size of `rc` (its widest cell on one line, its longest word, `pad` on both
 // sides of each): only when they changed.
-table_measure :: proc(t: ^Table, rc: ui.Rich_Context, em, pad: f32) {
+table_measure :: proc(t: ^Table, s: ^ui.State, rc: ui.Rich_Context, em, pad: f32) {
 	key := hash_floats(u64(rc.base_font) * HASH_MIX_A ~ u64(uintptr(rc.fonts)), []f32 {rc.base_size, em, pad})
-	if t.measure_key == key do return
+	key = key * HASH_MIX_A ~ u64(rc.mono)
+	key = key * HASH_MIX_A ~ u64(font.word_source_epoch(rc.fonts))
+	key = key * HASH_MIX_A ~ ui.text_faces_serial(s)
+	if t.measure_key == key {
+		widths_current := !t.widths_pending || t.measure_epoch == s.font_epoch
+		styles_current := !t.styles_pending || (t.measure_styles == s.style_faces_serial &&
+			(t.measure_build == s.build_index || s.style_faces_pending.load(.Acquire)))
+		if widths_current && styles_current do return
+	}
+	t.widths_pending, t.styles_pending = false, false
 
 	for ci in 0..<t.cols { t.widths[ci], t.least[ci] = 0, 0 }
 
 	for ri in 0..<t.rows {
 		for ci in 0..<t.cols {
 			runs := table_cell(t, ri, ci)
-			l    := ui.rich_layout(runs, rc, TABLE_MEASURE_W, allocator = context.temp_allocator)
+			l    := ui.rich_layout_ready(runs, rc, TABLE_MEASURE_W, allocator = context.temp_allocator)
+			t.widths_pending ||= l.widths_pending
+			t.styles_pending ||= l.styles_pending
 			t.widths[ci] = max(t.widths[ci], math.ceiling(l.size.x) + 2 * pad)
 
 			for run in runs {
-				face, size := ui.rich_face(rc, run.style)
+				face, size, style_pending := ui.rich_face_ready(rc, run.style)
+				t.styles_pending ||= style_pending
 
 				for word in (strings.split(run.text, " ", context.temp_allocator) or_else nil) {
-					t.least[ci] = max(t.least[ci], math.ceiling(ui.text_width(face, size, word) + (run.style.code ?em * TABLE_CODE_SLACK_EM: 0)) + 2 * pad)
+					width, width_pending := ui.text_width_ready(face, size, word)
+					t.widths_pending ||= width_pending
+					t.least[ci] = max(t.least[ci], math.ceiling(width + (run.style.code ?em * TABLE_CODE_SLACK_EM: 0)) + 2 * pad)
 				}
 			}
 		}
 	}
 
-	t.measure_key = key
+	t.measure_key, t.measure_build = key, s.build_index
+	t.measure_epoch, t.measure_styles = s.font_epoch, s.style_faces_serial
 }
 
 // The cells of a table row: `| a | b |` -> {"a", "b"}.
@@ -205,7 +226,7 @@ table_block :: proc(id: string, d: ^Doc, n: int, o: ^View_Options, c: Colors, fs
 	st        := ui.current_state()
 	if face == 0 { face = ui.top_style().font }
 	rc := ui.Rich_Context {fonts = st.fonts, base_font = face, base_size = cell_size, mono = ui.state_text_face(st, .Mono), faces = ui.state_families(st)}
-	table_measure(t, rc, em, pad)
+	table_measure(t, st, rc, em, pad)
 	widths  := (mem.make_slice(f32, t.cols, context.temp_allocator) or_else nil)
 	col_max := math.round(em * TABLE_COL_MAX_EM)
 	total: f32
@@ -329,46 +350,46 @@ table_html :: proc(t: ^Table) -> string {
 	esc :: proc(b: ^strings.Builder, s: string) {
 		for r in s {
 			switch r {
-			case '&': strings.builder_write_string(b, "&amp;")
-			case '<': strings.builder_write_string(b, "&lt;")
-			case '>': strings.builder_write_string(b, "&gt;")
-			case '"': strings.builder_write_string(b, "&quot;")
-			case: strings.builder_write_rune(b, r)
+			case '&': _, _ = strings.builder_write_string(b, "&amp;")
+			case '<': _, _ = strings.builder_write_string(b, "&lt;")
+			case '>': _, _ = strings.builder_write_string(b, "&gt;")
+			case '"': _, _ = strings.builder_write_string(b, "&quot;")
+			case: _, _ = strings.builder_write_rune(b, r)
 			}
 		}
 	}
 	b := strings.builder_make(0, context.temp_allocator)
-	strings.builder_write_string(&b, `<table style="border-collapse:collapse">`)
+	_, _ = strings.builder_write_string(&b, `<table style="border-collapse:collapse">`)
 
 	for ri in 0..<t.rows {
-		if ri == 0 { strings.builder_write_string(&b, "<thead>") }
-		if ri == 1 { strings.builder_write_string(&b, "<tbody>") }
-		strings.builder_write_string(&b, "<tr>")
+		if ri == 0 { _, _ = strings.builder_write_string(&b, "<thead>") }
+		if ri == 1 { _, _ = strings.builder_write_string(&b, "<tbody>") }
+		_, _ = strings.builder_write_string(&b, "<tr>")
 		tag := ri == 0 ?"th": "td"
 
 		for ci in 0..<t.cols {
 			al   := t.aligns[ci]
 			side := al == .Center ?"center": al == .Right ?"right": "left"
-			fmt.write(&b, `<{} style="border:1px solid #bbb;padding:4px 8px;text-align:{}">`, tag, side)
+			_, _ = fmt.write(&b, `<{} style="border:1px solid #bbb;padding:4px 8px;text-align:{}">`, tag, side)
 
 			for run in table_cell(t, ri, ci) {
-				if run.style.code { strings.builder_write_string(&b, "<code>") }
-				if run.style.bold && ri > 0 { strings.builder_write_string(&b, "<b>") }
-				if run.style.italic { strings.builder_write_string(&b, "<i>") }
+				if run.style.code { _, _ = strings.builder_write_string(&b, "<code>") }
+				if run.style.bold && ri > 0 { _, _ = strings.builder_write_string(&b, "<b>") }
+				if run.style.italic { _, _ = strings.builder_write_string(&b, "<i>") }
 				esc(&b, run.text)
-				if run.style.italic { strings.builder_write_string(&b, "</i>") }
-				if run.style.bold && ri > 0 { strings.builder_write_string(&b, "</b>") }
-				if run.style.code { strings.builder_write_string(&b, "</code>") }
+				if run.style.italic { _, _ = strings.builder_write_string(&b, "</i>") }
+				if run.style.bold && ri > 0 { _, _ = strings.builder_write_string(&b, "</b>") }
+				if run.style.code { _, _ = strings.builder_write_string(&b, "</code>") }
 			}
 
-			fmt.write(&b, "</{}>", tag)
+			_, _ = fmt.write(&b, "</{}>", tag)
 		}
 
-		strings.builder_write_string(&b, "</tr>")
-		if ri == 0 { strings.builder_write_string(&b, "</thead>") }
+		_, _ = strings.builder_write_string(&b, "</tr>")
+		if ri == 0 { _, _ = strings.builder_write_string(&b, "</thead>") }
 	}
 
-	if t.rows > 1 { strings.builder_write_string(&b, "</tbody>") }
-	strings.builder_write_string(&b, "</table>")
+	if t.rows > 1 { _, _ = strings.builder_write_string(&b, "</tbody>") }
+	_, _ = strings.builder_write_string(&b, "</table>")
 	return strings.to_string(&b)
 }

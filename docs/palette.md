@@ -44,7 +44,7 @@ sessions_read :: proc(p: ^ui.Command_Palette, src: ^ui.Palette_Source, q: ui.Pal
 	for s, i in app.sessions_list {
 		a.items[i] = ui.palette_item_clone({id = s.id, title = s.title, detail = s.folder, icon = lucide.MESSAGE_SQUARE}, al)
 	}
-	ui.palette_answer(q, &a)
+	_ = ui.palette_answer_here(q, &a)
 }
 ```
 
@@ -110,6 +110,9 @@ program's test compares it with the list it means, as `command_typing_keys` for 
 | `Palette_Question{link, source, serial, prefix, query}` | a counted handle on the palette. The source ends each question exactly once, from any thread. `prefix`: where the query was typed (`.None`: the plain search; a source in two places tells them apart, and is asked again in the other place for the same query). `query`, after the prefix, is valid during `read` |
 | `Palette_Answer{arena, items}`, `palette_answer_allocator(&a)` | the source's answer: its items and their strings in its own arena (or constants) |
 | `palette_item_clone(item, allocator)` | an item with its strings copied in an answer's arena |
+| `palette_answer_here(q, &a) -> bool` | completes `q` on the interface thread; use it in a source's build or its posted completion |
+| `palette_answer_error_here(q, message) -> bool` | reports a failed read on the interface thread |
+| `palette_question_drop_here(q)` | drops a question on the interface thread without posting it |
 | `palette_answer(q, &a) -> bool` | ends `q`: the palette takes `a` whole, no copy (it is zero after). On the interface's thread: true when kept (the source's question in flight), else dropped and freed. On another thread: posted there, false |
 | `palette_answer_error(q, message) -> bool` | ends `q`: the source could not read. One weak row, "Sessions: could not read (message)" |
 | `palette_question_drop(q)` | ends `q` without an answer (a source that gives it up): the source is asked again at a next build |

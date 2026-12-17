@@ -11,6 +11,7 @@
 fmt :: #import "std:format"
 #import "std:text/strconv"
 #import "std:strings"
+#import "std:sync"
 #import "../fsx"
 #import "../platform"
 store :: #import "../store"
@@ -41,10 +42,26 @@ File_Memory :: struct {
 
 @(private)
 File_Memories :: struct {
-	by_source: [platform.Dialog_Source]collections.Map(string, File_Memory), // (keys and strings in the heap)
-	writer:    store.Writer,
-	saving:    bool,
+	by_source: File_Memory_Entries,
+	path:      string,
 	read:      ^File_Memory_Read,
+	pending:   Atomic(^File_Memory_Update),
+	running:   Atomic(bool),
+	writes:    sync.Wait_Group,
+	written:   File_Memory_Entries, // the save worker's copy
+	writer:    store.Writer, // the save worker opens it on the first write
+	writer_opened: bool,
+}
+
+@(private = "file")
+File_Memory_Entries :: [platform.Dialog_Source]collections.Map(string, File_Memory)
+
+@(private = "file")
+File_Memory_Update :: struct {
+	next:  ^File_Memory_Update,
+	id:    string,
+	side:  platform.Dialog_Source,
+	entry: File_Memory,
 }
 
 // The reading of the file, shared by its task and the memories: the last of the two to let go frees it.
@@ -62,10 +79,9 @@ File_Memory_Read :: struct {
 // the interface's thread.
 file_dialog_memory :: proc(s: ^State, path: string) {
 	m := &file_pickers_of(s).memory
-	if m.saving || path == "" do return
+	if m.path != "" || path == "" do return
 	a := os.heap_allocator()
-	store.writer_open(&m.writer, path, wait_ms = FILE_MEMORY_SAVE_WAIT_MS, most_ms = FILE_MEMORY_SAVE_MOST_MS, allocator = a)
-	m.saving = true
+	m.path = strings.clone(path, a) or { return }
 	r       := (memory.new(File_Memory_Read, a) or_else nil)
 	r^       = {state = s, path = (strings.clone(path, a) or_else ""), refs = 2}
 	m.read   = r
@@ -79,7 +95,7 @@ file_dialog_memory :: proc(s: ^State, path: string) {
 		if r.state != nil && r.state.files != nil {
 			m     := &r.state.files.memory
 			m.read = nil
-			if r.found { file_memories_merge(m, string(r.data)) }
+			if r.found { file_memories_merge(&m.by_source, string(r.data)) }
 			file_memory_read_release(r) // (the memories' share)
 		}
 		file_memory_read_release(r)
@@ -105,9 +121,18 @@ file_memories_close :: proc(m: ^File_Memories) {
 		m.read.state = nil
 		file_memory_read_release(m.read)
 	}
-	if m.saving { store.writer_close(&m.writer) }
+	sync.wait_group_wait(&m.writes)
+	file_memory_save_drain(m)
+	if m.writer_opened { store.writer_close(&m.writer) }
+	file_memory_entries_free(&m.by_source)
+	file_memory_entries_free(&m.written)
+	memory.free(m.path, os.heap_allocator())
+	m^ = {}
+}
 
-	for &by_id in m.by_source {
+@(private = "file")
+file_memory_entries_free :: proc(entries: ^File_Memory_Entries) {
+	for &by_id in entries^ {
 		for slot in by_id.entries {
 			if slot.state != .Occupied do continue
 			e := slot.value
@@ -117,8 +142,6 @@ file_memories_close :: proc(m: ^File_Memories) {
 
 		collections.destroy(&by_id)
 	}
-
-	m^ = {}
 }
 
 @(private = "file")
@@ -146,7 +169,7 @@ file_picker_memory :: proc(fp: ^File_Picker) -> ^File_Memory {
 
 // The dialog closes: what it is now is remembered (`chosen`: the folder of what it chose, first of the recent ones; ""
 // for none), and written when a file keeps it.
-@(private)
+@(private, nonblocking)
 file_memory_remember :: proc(fp: ^File_Picker, chosen: string) {
 	a     := os.heap_allocator()
 	m     := &fp.state.files.memory
@@ -155,7 +178,11 @@ file_memory_remember :: proc(fp: ^File_Picker, chosen: string) {
 	id := fp.d.remember_id
 	e  := collections.get_ptr(by_id, id)
 	if e == nil {
-		_ = collections.set(by_id, (strings.clone(id, a) or_else ""), {recent = collections.array_make(string, 0, a)})
+		key := strings.clone(id, a) or { return }
+		if collections.set(by_id, key, {recent = collections.array_make(string, 0, a)}) != .None {
+			memory.free(key, a)
+			return
+		}
 		e = collections.get_ptr(by_id, id)
 	}
 	if fp.folder != "" { memory.free(e.folder, a); e.folder = (strings.clone(fp.folder, a) or_else "") }
@@ -171,7 +198,91 @@ file_memory_remember :: proc(fp: ^File_Picker, chosen: string) {
 
 		for e.recent.count > FILE_PICKER_RECENT { memory.free((collections.pop(&e.recent) or_else {}), a) }
 	}
-	if m.saving { store.writer_put(&m.writer, transmute([]byte) file_memories_text(m)) }
+	if m.path != "" {
+		file_memory_publish(m, file_picker_memory_side(fp), id, e)
+		file_memory_retry(fp.state)
+	}
+}
+
+// The frame copies only the entry it changed. The worker applies deltas in publication order.
+@(private = "file")
+file_memory_publish :: proc(m: ^File_Memories, side: platform.Dialog_Source, id: string, entry: ^File_Memory) {
+	a := os.heap_allocator()
+	update := memory.new(File_Memory_Update, a) or { return }
+	update.id = strings.clone(id, a) or { memory.free(update, a); return }
+	update.side = side
+	update.entry = entry^
+	update.entry.folder = strings.clone(entry.folder, a) or_else ""
+	update.entry.recent = collections.array_make(string, entry.recent.count, a)
+	for folder in collections.to_slice(&entry.recent) {
+		_ = collections.append(&update.entry.recent, strings.clone(folder, a) or_else "")
+	}
+	for head := m.pending.load(.Acquire);; {
+		update.next = head
+		before, accepted := m.pending.compare_exchange(head, update, .Acq_Rel, .Acquire)
+		if accepted do return
+		head = before
+	}
+}
+
+@(private)
+file_memory_retry :: proc(s: ^State) {
+	if s.files == nil do return
+	m := &s.files.memory
+	if m.pending.load(.Acquire) == nil || m.running.exchange(true, .Acq_Rel) do return
+	sync.wait_group_add(&m.writes, 1)
+	if !chore_submit(file_memory_save_work, m) {
+		m.running.store(false, .Release)
+		sync.wait_group_done(&m.writes)
+		s.anim_busy = true
+	}
+}
+
+@(private = "file")
+file_memory_save_work :: proc(data: rawptr) {
+	m := (^File_Memories)(data)
+	defer sync.wait_group_done(&m.writes)
+	for {
+		file_memory_save_drain(m)
+		m.running.store(false, .Release)
+		if m.pending.load(.Acquire) == nil || m.running.exchange(true, .Acq_Rel) do return
+	}
+}
+
+@(private = "file")
+file_memory_save_drain :: proc(m: ^File_Memories) {
+	pending := m.pending.exchange(nil, .Acq_Rel)
+	if pending == nil do return
+	a := os.heap_allocator()
+	if !m.writer_opened {
+		// A dialog can close before the initial read reaches its State. Load the untouched entries before the first write.
+		if data, found := fsx.read_all(m.path, context.temp_allocator); found { file_memories_merge(&m.written, string(data)) }
+		store.writer_open(&m.writer, m.path, wait_ms = FILE_MEMORY_SAVE_WAIT_MS, most_ms = FILE_MEMORY_SAVE_MOST_MS, allocator = a)
+		m.writer_opened = true
+	}
+	first: ^File_Memory_Update
+	for pending != nil {
+		next := pending.next
+		pending.next, first, pending = first, pending, next
+	}
+	for update := first; update != nil; {
+		next := update.next
+		by_id := &m.written[update.side]
+		if saved := collections.get_ptr(by_id, update.id); saved != nil {
+			file_memory_free(saved)
+			saved^ = update.entry
+			memory.free(update.id, a)
+		} else {
+			if by_id.entries == nil { by_id^ = collections.map_make(string, File_Memory, 0, a) }
+			if collections.set(by_id, update.id, update.entry) != .None {
+				file_memory_free(&update.entry)
+				memory.free(update.id, a)
+			}
+		}
+		memory.free(update, a)
+		update = next
+	}
+	store.writer_put(&m.writer, transmute([]byte) file_memories_text(&m.written))
 }
 
 // A text that cannot be a field of a line (a path with a line break, a tab or the list's separator: never kept).
@@ -183,12 +294,12 @@ file_memory_bad :: proc(s: string) -> bool { return strings.index_any(s, "\t\r\n
 // <tab> preview` (the view: the step's stable name, table_zoom_key; a line without it is in Details. The preview: 0 shown,
 // 1 closed; a line without it shows it). A remote entry ends in a tab and "remote".
 @(private)
-file_memories_text :: proc(m: ^File_Memories, allocator: Allocator = context.temp_allocator) -> string {
+file_memories_text :: proc(entries: ^File_Memory_Entries, allocator: Allocator = context.temp_allocator) -> string {
 	b := strings.builder_make(0, allocator)
 	_, _ = strings.builder_write_string(&b, FILE_MEMORY_HEADER)
 	_ = strings.builder_write_byte(&b, '\n')
 
-	for by_id, side in m.by_source {
+	for by_id, side in entries^ {
 		for slot in by_id.entries {
 			if slot.state != .Occupied do continue
 			id, e := slot.key, slot.value
@@ -215,7 +326,7 @@ file_memories_text :: proc(m: ^File_Memories, allocator: Allocator = context.tem
 // The dialogs of a file's text that are not remembered already (a dialog closed before the file came is newer). A
 // line that does not read is skipped; a text of another header adds nothing.
 @(private)
-file_memories_merge :: proc(m: ^File_Memories, text: string) {
+file_memories_merge :: proc(entries: ^File_Memory_Entries, text: string) {
 	a     := os.heap_allocator()
 	rest  := text
 	first := true
@@ -230,7 +341,7 @@ file_memories_merge :: proc(m: ^File_Memories, text: string) {
 		f := (strings.split(line, "\t", context.temp_allocator) or_else nil)
 		if len(f) < 9 do continue
 		side: platform.Dialog_Source = len(f) >= 12 && f[11] == "remote" ? .Remote: .Local
-		by_id := &m.by_source[side]
+		by_id := &entries[side]
 		if collections.has(by_id, f[0]) do continue
 		w, w_ok         := strconv.parse_f32(f[2])
 		h, h_ok         := strconv.parse_f32(f[3])

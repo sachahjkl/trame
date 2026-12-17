@@ -18,6 +18,7 @@ time :: #import "std:temporal"
 #import "trame:dbus"
 #import "trame:platform"
 #import "trame:png"
+#import "trame:testkit"
 #import "std:collections"
 #import "std:memory"
 #import "base:intrinsics"
@@ -57,6 +58,7 @@ Fake :: struct {
 	calls:    collections.Array(Notify_Call),
 	commands: collections.Array(Command),
 	next_id:  u32,
+	last_close: u32,
 	ready:    bool, // (atomic)
 	stop:     bool, // (atomic)
 	failed:   bool,
@@ -118,7 +120,7 @@ fake_handler :: proc(user: rawptr, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
 	case "Notify":
 		sync.mutex_lock(&f.mutex)
 		call := parse_notify(msg.body_bytes, msg.big, memory.growing_arena_allocator(&f.arena))
-		collections.append(&f.calls, call)
+		_ = collections.append(&f.calls, call)
 		id := call.replaces
 		if id == 0 { f.next_id += 1; id = f.next_id }
 		sync.mutex_unlock(&f.mutex)
@@ -129,6 +131,7 @@ fake_handler :: proc(user: rawptr, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
 	case "CloseNotification":
 		r  := dbus.msg_reader(msg)
 		id := dbus.r_u32(&r)
+		intrinsics.atomic_store(&f.last_close, id)
 		dbus.reply_return(c, msg, "", nil)
 		fake_emit(c, {member = "NotificationClosed", .id, code = 3})
 		return true
@@ -139,7 +142,7 @@ fake_handler :: proc(user: rawptr, c: ^dbus.Conn, msg: ^dbus.Message) -> bool {
 @(private = "file")
 fake_send :: proc(f: ^Fake, cmd: Command) {
 	sync.mutex_lock(&f.mutex)
-	collections.append(&f.commands, cmd)
+	_ = collections.append(&f.commands, cmd)
 	sync.mutex_unlock(&f.mutex)
 }
 
@@ -160,7 +163,7 @@ wait_for :: proc(w: ^platform.Window, kind: platform.Event_Kind, seen: ^collecti
 	for time.monotonic_since(start) < limit {
 		for e in platform.poll_events(w, true, 20) {
 			if e.kind < .Notification_Click do continue
-			collections.append(seen, e)
+			_ = collections.append(seen, e)
 			if e.kind == kind do return e, true
 		}
 	}
@@ -178,9 +181,9 @@ Bus :: struct {
 @(private = "file")
 bus_start :: proc(t: ^testing.T) -> (b: Bus, ok: bool) {
 	b.dir = fmt.temp("/tmp/trame-notify-test-{}", posix.getpid())
-	os.make_directory(b.dir)
+	_ = os.make_directory(b.dir)
 	socket := fmt.temp("{}/bus", b.dir)
-	os.remove(socket)
+	_ = os.remove(socket)
 	config := fmt.temp("{}/bus.conf", b.dir)
 	if os.write_entire_file(config, transmute([]u8)(fmt.temp(BUS_CONFIG, socket))) != .None { return }
 	pidfile := fmt.temp("{}/pid", b.dir)
@@ -200,7 +203,7 @@ bus_start :: proc(t: ^testing.T) -> (b: Bus, ok: bool) {
 @(private = "file")
 bus_stop :: proc(b: Bus) {
 	if b.pid > 0 { posix.kill(b.pid, .SIGTERM) }
-	os.remove_all(b.dir)
+	_ = os.remove_all(b.dir)
 }
 
 @(test)
@@ -296,6 +299,7 @@ a_notification_round_trip_on_a_private_bus :: proc(t: ^testing.T) {
 	testing.expect_value(t, call.replaces, u32(first))
 	testing.expect_value(t, second, first)
 	platform.notify_close(w, second)
+	testing.expect(t, platform.events_waiting(w), "the queued close makes the window ready to poll")
 	e, heard = wait_for(w, .Notification_Closed, &seen)
 	testing.expect(t, heard, "closed by the program")
 	testing.expect_value(t, e.notification.id, second)
@@ -307,6 +311,19 @@ a_notification_round_trip_on_a_private_bus :: proc(t: ^testing.T) {
 	_, heard = wait_for(other, .Notification_Click, &others, 100 * time.Millisecond)
 	testing.expect(t, !heard)
 	testing.expect_value(t, others.count, 0)
+
+	// A window can be destroyed before polling again. It still sends any close already requested.
+	closing := platform.open_window_offscreen("closing", {200, 100})
+	if !testing.expect(t, closing != nil) do return
+	closing_id, shown := platform.notify(closing, {title = "Closing"})
+	if shown { platform.notify_close(closing, closing_id) }
+	platform.destroy_window(closing)
+	if !testing.expect(t, shown) do return
+	Close_Wait :: struct { server: ^Fake, id: u32 }
+	check := Close_Wait {server = f, id = u32(closing_id)}
+	testing.expect(t, testkit.await(&check, proc(wait: ^Close_Wait) -> bool {
+		return intrinsics.atomic_load(&wait.server.last_close) == wait.id
+	}, WAIT), "destroy sends the queued close")
 }
 
 libc :: #foreign "system:c"

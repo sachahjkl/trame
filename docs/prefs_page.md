@@ -125,9 +125,10 @@ shares `MONO_FONT_PREF`'s row as its `Features (N)` button (`line_of`), rather t
 `Build_Params.base.font`: the toolkit puts the chosen one in its place. `Standard_Targets.font_source` gives the
 families another way (a test's; zero: the system's).
 
-`standard_watch(w, prefs, state, targets)` applies them, then watches the registry (`config.watch`): a change of one
-applies that one alone, at once, on the thread that changed it. A zoom by Ctrl+wheel is not undone by a change of the
-density. `standard_unwatch(w)` ends it; keep `w` where it is until then. With `Standard_Targets.keymap` (the program's
+`standard_watch(w, prefs, state, targets)` applies them, then watches the registry (`config.watch`). A change applies
+only that preference, on the thread that changed it. During a build, changes that need the renderer, font settings or
+the window system run after the overlays. Later changes wait behind them in order. A density change keeps the current
+zoom. `standard_unwatch(w)` ends the watch and cancels its pending changes. With `Standard_Targets.keymap` (the program's
 `ui.Keymap`) and the `Keys` set: `keys.custom` and `keys.aliases` are read into it, and its `changed` writes the one
 that changed when the person sets a key or an alias in the palette (a value it wrote itself is not read back).
 
@@ -272,6 +273,10 @@ up to date, a version available, downloading, installed, the last check's failur
 copy), a **Check now** button, **Install <version>** when one is on offer, and **Restart now** when one is installed and the
 program gives `Page_Options.restart`. That procedure calls `host.restart_after_exit(&program)` and quits
 ([getting-started.md](getting-started.md), "A restart after the end").
+
+For custom buttons, use `prefs_page.update_check(updater)` and `prefs_page.update_install(updater, status.serial)`.
+Both return false if the queue refuses the request. A true result confirms submission only.
+Read the next published status to show the result.
 
 ## Changes
 

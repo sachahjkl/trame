@@ -1,7 +1,7 @@
 #module ui
 
 fmt :: #import "std:format"
-#import "std:log"
+#import "std:sync"
 #import "std:strings"
 #import "std:math"
 mem :: #import "std:memory"
@@ -14,26 +14,17 @@ turn :: #import "../turn"
 timefmt :: #import "../timefmt"
 #import "std:collections"
 #import "std:os"
-#import "std:threads"
 
 // The state selected by the last `begin_build` (or `init`, `use`). Public procs operate on it (like raddebugger's `ui_state`), through `gs`.
 @(private, thread_local) current: ^State // (of this thread: several apps of a process build their interfaces on threads of their own)
 
 NO_STATE_MESSAGE :: "ui: no begin_build on this thread"
 
-@(private)
-ui_trap :: proc(msg: string, loc := #caller_location) -> ! {
-	if context.assertion_failed != nil {
-		context.assertion_failed(msg, loc)
-	}
-	panic(msg)
-}
-
 // The thread's current state. A public proc called on a thread where no begin_build (nor init, use) selected one stops here, saying so,
 // instead of crashing further on a nil state: one branch.
 @(private)
 gs :: #force_inline proc() -> ^State {
-	if current == nil { ui_trap(NO_STATE_MESSAGE) }
+	if current == nil { panic(NO_STATE_MESSAGE) }
 	return current
 }
 
@@ -48,7 +39,7 @@ ui_arena_allocator :: proc(a: ^mem.Growing_Arena) -> Allocator {
 	return mem.growing_arena_allocator(a)
 }
 
-init :: proc(s: ^State, fonts: ^font.State, theme: ^Theme) {
+init :: proc(s: ^State, fonts: ^font.State, theme: ^Theme, share_faces_from: ^State = nil) {
 	// the state is current from here: an app may read it (scale, font_size, focus...) before its first build, e.g.
 	// routing the input of its first frame
 	use(s)
@@ -76,6 +67,8 @@ init :: proc(s: ^State, fonts: ^font.State, theme: ^Theme) {
 	s.wrap_cache    = collections.map_make(Wrap_Key, Wrap_Entry, 0, context.allocator)
 	s.elide_cache   = collections.map_make(Elide_Key, Elide_Entry, 0, context.allocator)
 	post_init(s)
+	_ = chores()
+	icon_faces_prepare(s, share_faces_from)
 	_, _ = tick_origin.compare_exchange(0, i64(time.monotonic_now()), .Seq_Cst, .Seq_Cst)
 	// (every program's dates on the local clock: the machine's offset, read on its own thread; the first init starts it)
 	timefmt.local_offset_watch()
@@ -86,13 +79,11 @@ init :: proc(s: ^State, fonts: ^font.State, theme: ^Theme) {
 // is the caller's and stays selected until `destroy` forgets it, wherever it lives (rawptr: kept on purpose).
 use :: proc(s: ^State) { current = (^State)(rawptr(s)) }
 
-// How long destroy waits for the family loads that still read the fonts (State.font_jobs).
-FONT_JOBS_BOUND :: 5 * time.Second
-
-// Frees everything `init` and the builds allocated (the fonts and the theme are the caller's). It waits for the
-// family loads still reading the fonts (at most FONT_JOBS_BOUND), so the caller may free them once it returns.
+// Releases the window state after the last font job. The caller can then release its fonts and theme.
 destroy :: proc(s: ^State) {
+	post_close(s) // Release producers before teardown waits for work on the same pool.
 	file_tree_drag_cancel(s)
+	if s.drag_out_pending != nil { drag_out_cancel(s.drag_out_pending) }
 	// (the file browser first: its view is closed as the program's close, its `done` not called; then the other views
 	// end with VIEW_CANCELLED and their Views forget it)
 	file_pickers_destroy(s)
@@ -104,15 +95,11 @@ destroy :: proc(s: ^State) {
 	collections.destroy(&s.edits)
 	draw.damage_memory_destroy(&s.damage)
 	task_box_shut(s) // (first: a task that ends from now on posts nothing to this State)
+	overlay_text_width_destroy(s)
 	logo_destroy(&s.logo) // (before the renderer goes: host destroys the State first)
 	post_destroy(s) // (then: the threads still posting get false from now on)
 
-	// A family's load still reads `fonts` on a chore, and the owner frees them once this returns: wait for it, bounded
-	// (a system's font lookup ends; the bound only keeps a hung lookup from holding the window's close forever).
-	for start := time.monotonic_now(); s.font_jobs.load(.Seq_Cst) > 0; {
-		if time.monotonic_since(start) > FONT_JOBS_BOUND { log.warn(fmt.to_string("ui.destroy: {} font loads still running", s.font_jobs.load(.Seq_Cst), allocator = context.allocator)); break }
-		threads.sleep(time.Millisecond)
-	}
+	sync.wait_group_wait(&s.font_jobs)
 
 	for _me0 in s.boxes.entries { if _me0.state != .Occupied do continue; b := _me0.value; mem.free(b, os.heap_allocator()) }
 
@@ -256,12 +243,6 @@ Build_Params :: struct {
 	// the caret of a focused text field is not drawn and does not blink (inactive())
 }
 
-// Build_Params.clipboard_set of the system's clipboard, for the window of the build being made (Build_Params.window):
-// what a program would otherwise keep a global for, the procedure taking no argument.
-window_clipboard_set :: proc(text: string) {
-	if current != nil && current.window != nil { platform.set_clipboard(current.window, text) }
-}
-
 // The state whose build is open on this thread (between begin_build and the end of end_build), nil when none is.
 @(private, thread_local) build_of: ^State
 
@@ -307,7 +288,8 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 	base.trace_zone(s.tracer, "ui.begin_build", "ui")
 	base.interface_thread_mark() // (from now on, a call of the toolkit that blocks on this thread is said: base.blocking)
 	// (a frame made from a message pumped during a build: a loop of the system such as TrackPopupMenu, a modal dialog)
-	if build_of != nil { ui_trap("ui: begin_build inside another build") }
+	if build_of != nil { panic("ui: begin_build inside another build") }
+	chrome_window_prepare(s, p.window)
 	build_of = s
 	use(s)
 	s.build_index += 1
@@ -326,7 +308,6 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 	collections.clear(&s.tag_bases); s.tag_base = 0
 	collections.clear(&s.tag_sets); collections.clear(&s.color_memo)
 	s.base_colors       = {}
-	s.font_epoch        = font.word_epoch(s.fonts)
 	s.box_text_measures = 0
 	collections.clear(&s.disabled_stack); s.disabled_depth = 0
 	collections.clear(&s.tab_stops_off); s.tab_skip = 0
@@ -387,6 +368,7 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 
 	// calls posted from other threads change the app's data before the frame reads it
 	post_begin_build(s, p.window)
+	s.font_epoch = font.word_epoch(s.fonts)
 	paste_begin_build(s, p.events)
 	selection_begin(s)
 	// (a view's window looks like its owner, on open and at every change of the owner's: its settings now, before its
@@ -426,6 +408,7 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 	// (set_text_faces): s.base_style keeps what the build was given)
 	text_theme_follow(s)
 	if f := state_text_face(s, .Interface); f != 0 { base.font = f }
+	font_faces_follow(s, base.font)
 	// (the theme's factor scales the program's size, the person's text size: they still set it. 0 or 1: the old path)
 	if k := s.theme != nil ?s.theme.look.font.size: 0; k > 0 && k != 1 { base.font_size *= k }
 	base.font_size = math.round(base.font_size * s.scale)
@@ -447,6 +430,7 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 	s.root = root
 	_ = collections.append(&s.parent_stack, root)
 	push_tags_key(s)
+	s.defer_frame_effects = true
 }
 
 @(private, active, nonblocking)
@@ -490,6 +474,7 @@ end_build :: proc() {
 	assert(s.menu_build.count == 0, "ui: unbalanced menu scopes")
 
 	toasts   := build_overlays(s)
+	frame_effects_apply(s)
 	t_layout := real_ms()
 	s.metrics.build_ms = t_layout - s.build_start
 	_ = base.trace_begin(s.tracer, "ui.layout", "ui")
@@ -520,6 +505,7 @@ end_build :: proc() {
 	boxes_gone(s)
 	press_data_sweep(s) // (a press whose box went: what it kept with it)
 	paste_end_build(s)
+	file_memory_retry(s)
 	selection_update(s)
 	modals_settle(s)
 	handle_tab_navigation(s)
@@ -594,9 +580,11 @@ end_build :: proc() {
 	s.a11y.pressed     = 0
 	s.double_key       = 0
 	s.caption_clicked  = false
+	overlay_text_width_submit(s)
 	s.metrics.total_ms = real_ms() - s.build_start
 	if s.tracer != nil { s.tracer.key = nil }
 	build_of = nil
+	chrome_window_apply(s)
 }
 
 // True while something is still animating, or posted calls wait beyond the last build's budget: the app loop should
@@ -894,7 +882,7 @@ build_box :: proc(flags: Box_Flags, id: string = "", loc := #caller_location, re
 			b.text_dim = {tc.width, tc.line_height}
 		} else {
 			m         := font.metrics(s.fonts, b.font, b.font_size)
-			b.text_dim = {font.text_width(s.fonts, b.font, b.font_size, b.text), m.line_height}
+			b.text_dim = {overlay_text_width(s, b.font, b.font_size, b.text), m.line_height}
 			s.box_text_measures += 1
 		}
 	}
@@ -1445,8 +1433,7 @@ handle_tab_navigation :: proc(s: ^State) {
 
 	for k, i in collections.to_slice(&stops) { if k == s.focus_key { cur = i; break } }
 
-	next: int
-	if cur < 0 { next = dir > 0 ?0: stops.count - 1 } else { next = (cur + dir + stops.count) % stops.count }
+	next: int = if cur < 0 { dir > 0 ?0: stops.count - 1 } else { (cur + dir + stops.count) % stops.count }
 	s.focus_key     = stops.data[next]
 	s.focus_visible = true
 	s.tab_dir       = dir
@@ -1468,8 +1455,7 @@ focus_step :: proc(s: ^State, from: Key, dir: int) {
 
 	for k, i in collections.to_slice(&stops) { if k == from { cur = i; break } }
 
-	next: int
-	if cur < 0 { next = dir > 0 ?0: n - 1 } else { next = (cur + (dir > 0 ?1: -1) + n) % n }
+	next: int = if cur < 0 { dir > 0 ?0: n - 1 } else { (cur + (dir > 0 ?1: -1) + n) % n }
 	s.focus_key     = stops.data[next]
 	s.focus_visible = true
 	// (tab_direction speaks of the next build: one open now ends before it)

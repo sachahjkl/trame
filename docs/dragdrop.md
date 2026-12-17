@@ -70,7 +70,8 @@ ui.drag_out_files(&app.drag, cell, sig, {path})          // in each box that can
 
 | Call | What it does |
 |---|---|
-| `drag_out(d, b, sig, data, allowed)` | once `b`'s press moved past the threshold, the system's drag with `data` (it holds the thread until the drop), once per press. Returns the effect and whether it started in this build |
+| `drag_out(d, b, sig, data, allowed)` | Queue a drag once per press after the pointer crosses the threshold. Returns the previous drop effect for this box and whether this build queued a drag. |
+| `drag_out_run(s)` | Custom hosts call this after drawing. Trame hosts and test sessions do this automatically. |
 | `drag_out_files(d, b, sig, files, allowed)` | `drag_out` with files; the data is made only when the drag starts |
 | `drag_out_start(d, data, allowed, carry, image)` | start the system drag now, with an optional frame callback and preview |
 | `drag_past_threshold(sig)` | the left button, pressed on the box, moved past `drag_threshold` since its press |
@@ -94,8 +95,9 @@ Without a viewport, Trame resizes the buffer to the surface dimensions.
 
 ### A file preview
 
-During the UI build, call `ui.file_drag_image(title, icon, count, tint, thumbnail, allocator)` once
-when the press crosses the drag threshold. Use the pressed file's name and a Lucide glyph.
+When the press crosses the drag threshold, keep the preview inputs. After the build, call
+`ui.file_drag_image(state, title, icon, count, tint, thumbnail, allocator)`.
+Use the pressed file's name and a Lucide glyph.
 `count` is the total number of selected items. A cached RGBA thumbnail can replace the glyph.
 The preview uses the active theme and keeps the extension visible when it shortens a long name.
 

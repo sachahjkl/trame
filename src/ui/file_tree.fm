@@ -18,14 +18,12 @@ fmt :: #import "std:format"
 #import "std:hash"
 #import "std:slice"
 #import "std:strings"
-#import "std:sync"
 #import "std:text/ascii"
 #import "../fsx"
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
 
-@(private = "file") FILE_TREE_WATCH_THREAD :: "trame file tree watch"
 // The open file's mark at the end of its row, in the row's ems.
 @(private = "file") FILE_TREE_OPEN_DOT_EM :: 0.38
 // "Expand here" opens at most this many folders: a disk's root is not read whole.
@@ -74,18 +72,13 @@ File_Tree :: struct {
 	using acts:  File_Tree_Acts_State, // the menu, the acts, the drags
 }
 
-// What the tree's work holds of it (counted: the tree's, each reading's, the watching thread's, each wake's): a work
-// that ends after the tree is destroyed finds `tree` nil.
+// Work that ends after the tree is destroyed finds `tree` nil.
 @(private)
 File_Tree_Link :: struct {
 	refs:        int, // (atomic)
 	tree:        ^File_Tree, // nil once destroyed (the interface's thread only)
 	box:         ^Task_Box, // (one reference of its own)
-	watch:       fsx.Watch,
-	watched:     bool, // the watching thread started (the interface's thread only)
-	lock:        sync.Mutex,
-	told:        collections.Map(string, bool), // the folders told, not taken yet (heap; under lock)
-	posted:      bool, // a wake is on its way (under lock)
+	watch:       ^Folder_Watch,
 	find_serial: u64, // (atomic) the filter's search running: an older one stops
 }
 
@@ -99,7 +92,7 @@ file_tree_destroy :: proc(t: ^File_Tree) {
 		}
 		intrinsics.atomic_add(&l.find_serial, 1)
 		l.tree = nil
-		if l.watched { fsx.watch_stop(&l.watch) }
+		if l.watch != nil { folder_watch_end(l.watch) }
 		file_tree_link_release(l)
 		t.link = nil
 	}
@@ -161,6 +154,7 @@ file_tree_set_root :: proc(t: ^File_Tree, path: string) {
 	file_tree_drag_forget(t)
 	file_tree_filter_close(t)
 	file_tree_forget(t)
+	if t.link != nil && t.link.watch != nil { folder_watch_replace(t.link.watch, nil) }
 	memory.free(t.root, a)
 	t.root = (strings.clone(clean, a) or_else "")
 	collections.clear(&t.open)
@@ -327,7 +321,6 @@ file_tree_update :: proc(t: ^File_Tree) {
 		a := os.heap_allocator()
 		l := (memory.new(File_Tree_Link, a) or_else nil)
 		l.refs, l.tree = 1, t
-		l.told         = collections.map_make(string, bool, 0, a)
 		l.box = task_box_of(s)
 		intrinsics.atomic_add(&l.box.refs, 1)
 		t.link  = l
@@ -552,14 +545,8 @@ file_tree_key_of :: proc(m: collections.Map(string, $V), path: string) -> (strin
 @(private)
 file_tree_link_release :: proc(l: ^File_Tree_Link) {
 	if intrinsics.atomic_sub(&l.refs, 1) != 1 do return
-	a := os.heap_allocator()
-
-	for _me0 in l.told.entries { if _me0.state != .Occupied do continue; p := _me0.key; memory.free(p, a) }
-
-	collections.destroy(&l.told)
-	fsx.watch_close(&l.watch)
 	task_box_release(l.box)
-	memory.free(l, a)
+	memory.free(l, os.heap_allocator())
 }
 
 ////////////////////////////////
@@ -581,66 +568,20 @@ file_tree_watch :: proc(t: ^File_Tree) {
 		_ = collections.append(&paths, path)
 	}
 
-	if paths.count == 0 && !l.watched do return
-	if !l.watched {
-		l.watched = true
-		intrinsics.atomic_add(&l.refs, 1)
-		// (made with the process's heap: with a test's tracker, destroyed before the thread, its call went to address 0
-		// on Windows)
-		if folder_watch_thread_start(l, file_tree_watch_run, FILE_TREE_WATCH_THREAD) == nil {
-			l.watched = false
-			file_tree_link_release(l)
-			return
-		}
+	if l.watch == nil {
+		if paths.count == 0 do return
+		l.watch = folder_watch_start(l.box.s, file_tree_told, t)
+		if l.watch == nil do return
 	}
-	fsx.watch_set(&l.watch, collections.to_slice(&paths))
+	folder_watch_replace(l.watch, collections.to_slice(&paths))
 }
-
-// The waiting thread: the folders told go to `told`, one wake at a time is posted.
-@(private = "file")
-file_tree_watch_run :: proc(d: rawptr) {
-	l    := (^File_Tree_Link)(d)
-	heap := os.heap_allocator()
-	if fsx.watch_open(&l.watch) {
-		for {
-			changed, closed := fsx.watch_wait(&l.watch)
-			if closed do break
-			sync.mutex_lock(&l.lock)
-
-			for p in changed { if !collections.has(&l.told, p) { _ = collections.set(&l.told, (strings.clone(p, heap) or_else ""), true) } }
-
-			wake    := !l.posted
-			l.posted = true
-			sync.mutex_unlock(&l.lock)
-			if wake {
-				intrinsics.atomic_add(&l.refs, 1)
-				task_post(l.box, file_tree_told, l, file_tree_told_lost)
-			}
-			memory.free_all(context.temp_allocator)
-		}
-	}
-	memory.free_all(context.temp_allocator)
-	file_tree_link_release(l)
-}
-
-@(private = "file")
-file_tree_told_lost :: proc(d: rawptr) { file_tree_link_release((^File_Tree_Link)(d)) }
 
 // On the interface's thread: each folder told is marked to be read again.
 @(private = "file")
-file_tree_told :: proc(d: rawptr, _: u64) {
-	l := (^File_Tree_Link)(d)
-	defer file_tree_link_release(l)
-	heap := os.heap_allocator()
-	sync.mutex_lock(&l.lock)
-	t := l.tree
-
-	for _me0 in l.told.entries { if _me0.state != .Occupied do continue; p := _me0.key;
-		if t != nil { if f, ok := collections.get(&t.folders, p); ok { file_tree_mark_dirty(t, f) } }
-		memory.free(p, heap)
+file_tree_told :: proc(user: rawptr, paths: collections.Map(string, bool)) {
+	t := (^File_Tree)(user)
+	for entry in paths.entries {
+		if entry.state != .Occupied do continue
+		if folder, ok := collections.get(&t.folders, entry.key); ok { file_tree_mark_dirty(t, folder) }
 	}
-
-	collections.clear(&l.told)
-	l.posted = false
-	sync.mutex_unlock(&l.lock)
 }

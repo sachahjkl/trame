@@ -35,7 +35,7 @@ Edit_Line_Layout :: struct {
 
 // Keep complete paragraphs on both sides. A soft wrap can move when any byte in its paragraph changes.
 @(private)
-edit_line_layout :: proc(cache: ^Edit_Line_Layout, key: Edit_Line_Key, text: string) -> []Visual_Line {
+edit_line_layout :: proc(s: ^State, cache: ^Edit_Line_Layout, key: Edit_Line_Key, text: string) -> []Visual_Line {
 	old       := string(collections.to_slice(&cache.bytes))
 	lines     := collections.to_slice(&cache.lines)
 	old_count := len(lines)
@@ -79,7 +79,7 @@ edit_line_layout :: proc(cache: ^Edit_Line_Layout, key: Edit_Line_Key, text: str
 	middle: []Visual_Line
 	if start < after {
 		// The range excludes the newline before the suffix. Its final line still points past that newline.
-		middle = text_visual_lines(key.fonts, key.face, key.size, text[start:after - 1], key.width, context.temp_allocator)
+		middle = visual_lines(s, key.fonts, key.face, key.size, text[start:after - 1], key.width, context.temp_allocator, true)
 		paragraph_shift += middle[len(middle) - 1].para + 1
 	}
 
@@ -88,7 +88,7 @@ edit_line_layout :: proc(cache: ^Edit_Line_Layout, key: Edit_Line_Key, text: str
 	count      := middle_end + suffix
 	if collections.array_reserve(&cache.bytes, len(text)) != .None ||
 	collections.array_reserve(&cache.lines, count) != .None {
-		return text_visual_lines(key.fonts, key.face, key.size, text, key.width, context.temp_allocator)
+		return visual_lines(s, key.fonts, key.face, key.size, text, key.width, context.temp_allocator, true)
 	}
 	stored := cache.lines.data[:max(old_count, count)]
 	copy(stored[middle_end:count], stored[last:old_count])
@@ -116,6 +116,11 @@ edit_line_layout :: proc(cache: ^Edit_Line_Layout, key: Edit_Line_Key, text: str
 
 // The visual lines of `text` in font `f` at `size`, wrapped at `width` pixels (<= 0: no wrapping).
 text_visual_lines :: proc(fonts: ^font.State, f: font.Font_Id, size: f32, text: string, width: f32, allocator: Allocator = context.temp_allocator) -> []Visual_Line {
+	return visual_lines(nil, fonts, f, size, text, width, allocator, false)
+}
+
+@(private)
+visual_lines :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, text: string, width: f32, allocator: Allocator, $ready: bool) -> []Visual_Line {
 	lines := collections.array_make(Visual_Line, 8, allocator)
 	ps    := 0
 	para  := 0
@@ -127,10 +132,10 @@ text_visual_lines :: proc(fonts: ^font.State, f: font.Font_Id, size: f32, text: 
 
 		last  := pe >= len(text)
 		after := last ?len(text) + 1: pe + 1
-		if width <= 0 || pe - ps == 0 || font.measure(fonts, f, size, text[ps:pe]) <= width {
+		if width <= 0 || pe - ps == 0 || visual_line_width(s, fonts, f, size, text[ps:pe], ready) <= width {
 			_ = collections.append(&lines, Visual_Line {start = ps, end = pe, next = after, .para, first = true})
 		} else {
-			wrap_paragraph(fonts, f, size, text, ps, pe, width, para, &lines)
+			wrap_paragraph(s, fonts, f, size, text, ps, pe, width, para, &lines, ready)
 			lines.data[lines.count - 1].next = after
 		}
 		if last do break
@@ -142,9 +147,11 @@ text_visual_lines :: proc(fonts: ^font.State, f: font.Font_Id, size: f32, text: 
 }
 
 @(private)
-wrap_paragraph :: proc(fonts: ^font.State, f: font.Font_Id, size: f32, text: string, ps, pe: int, width: f32, para: int, lines: ^collections.Array(Visual_Line)) {
+wrap_paragraph :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, text: string, ps, pe: int, width: f32, para: int, lines: ^collections.Array(Visual_Line), $ready: bool) {
 	p         := text[ps:pe]
-	breaks    := font.line_breaks(fonts, p, context.temp_allocator)
+	breaks: []font.Break_Opportunity
+	#if ready { breaks, _ = overlay_text_breaks(s, p) }
+	else { breaks = font.line_breaks(fonts, p, context.temp_allocator) }
 	ls        := 0 // line start, relative to the paragraph
 	bi        := 0
 	split_end := 0 // trimmed end of an opportunity already rejected on its own
@@ -159,18 +166,18 @@ wrap_paragraph :: proc(fonts: ^font.State, f: font.Font_Id, size: f32, text: str
 			at := bi < len(breaks) ?breaks[bi].at: len(p)
 			if split_end > ls {
 				// Retry the full candidate only when the grapheme scan reaches its end or hanging spaces.
-				grapheme := grapheme_cut(fonts, f, size, p, ls, at, width)
-				if grapheme < split_end || font.measure(fonts, f, size, p[ls:split_end]) > width {
+				grapheme := grapheme_cut(s, fonts, f, size, p, ls, at, width, ready)
+				if grapheme < split_end || visual_line_width(s, fonts, f, size, p[ls:split_end], ready) > width {
 					cut = grapheme
 					break
 				}
 				split_end = 0
 			} else {
 				end := trim_end(p, ls, at)
-				if font.measure(fonts, f, size, p[ls:end]) > width {
+				if visual_line_width(s, fonts, f, size, p[ls:end], ready) > width {
 					if cut == ls {
 						split_end = end
-						cut       = grapheme_cut(fonts, f, size, p, ls, at, width)
+						cut       = grapheme_cut(s, fonts, f, size, p, ls, at, width, ready)
 					}
 					break
 				}
@@ -187,18 +194,24 @@ wrap_paragraph :: proc(fonts: ^font.State, f: font.Font_Id, size: f32, text: str
 
 // The largest grapheme boundary b in (ls, limit] with p[ls:b] no wider than `width` (at least one grapheme).
 @(private)
-grapheme_cut :: proc(fonts: ^font.State, f: font.Font_Id, size: f32, p: string, ls, limit: int, width: f32) -> int {
+grapheme_cut :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, p: string, ls, limit: int, width: f32, $ready: bool) -> int {
 	best := -1
 	it   := utf8.decode_grapheme_iterator_make(p[ls:limit])
 
 	for {
 		cl, gr := utf8.decode_grapheme_iterate(&it) or_break
 		b      := ls + gr.byte_index + len(cl)
-		if best >= 0 && font.measure(fonts, f, size, p[ls:b]) > width do break
+		if best >= 0 && visual_line_width(s, fonts, f, size, p[ls:b], ready) > width do break
 		best = b
 	}
 
 	return best < 0 ?limit: best
+}
+
+@(private)
+visual_line_width :: proc(s: ^State, fonts: ^font.State, face: font.Font_Id, size: f32, text: string, $ready: bool) -> f32 {
+	#if ready { return overlay_text_width(s, face, size, text) }
+	else { return font.measure(fonts, face, size, text) }
 }
 
 // The visual line of byte `index`. At the end of a wrapped line (`index` == its end == the next line's start),

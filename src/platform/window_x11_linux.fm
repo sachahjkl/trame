@@ -70,7 +70,7 @@ X11_Window_State :: struct {
 	title:       string,
 	map_phase:   X11_Map_Phase,
 	frame_inset: [2]int,
-	client_position: Maybe([2]int),
+	position_request: u32,
 	withdrawn:       bool, // hide_window took it off the screen (show_window maps it again)
 	first_state:     collections.Array(Xcb_Atom), // what _NET_WM_STATE asks for before the first map
 	// the reads of a selection: the waiting one of x11_selection_read, and clipboard_request's
@@ -94,6 +94,7 @@ X11_Selection_Read :: struct {
 	phase: X11_Paste_Phase,
 	selection, target, property: Xcb_Atom,
 	buf: collections.Array(u8),
+	property_request: u32,
 }
 
 // Where a window is with the server. Unmapped: an iconified window, under a window manager that does not say
@@ -394,6 +395,7 @@ x11_open :: proc(w: ^Window, title: string, size: [2]int, transparent: bool) -> 
 	x.change_property(x11c.c, XCB_PROP_MODE_REPLACE, id, x11c.net_wm_window_type, XCB_ATOM_ATOM, X11_FORMAT_32, 1, &nt)
 	if w.integrated { x11_set_decorations(w, false) }
 	x11_extensions_select(id)
+	x11_position_request(st)
 	x.flush(x11c.c)
 	return true
 }
@@ -408,6 +410,7 @@ x11_destroy :: proc(w: ^Window) {
 	if x11c.dnd_target.window == w { x11c.dnd_target.window = nil }
 	if x11c.clip_owner == st.id { x11c.clip_owner = 0; memory.free(x11c.clip_text, context.allocator); x11c.clip_text = "" }
 	x11_drop_pixels(w)
+	x11_position_discard(st)
 	xcb.destroy_window(x11c.c, st.id)
 	if st.colormap != 0 && xcb.free_colormap != nil { xcb.free_colormap(x11c.c, st.colormap) } // (an overlay's)
 	xcb.flush(x11c.c)
@@ -591,6 +594,37 @@ x11_client_origin :: proc(w: ^Window) -> [2]int {
 	return p
 }
 
+@(private = "file")
+x11_position_discard :: proc(st: ^X11_Window_State) {
+	if st.position_request == 0 do return
+	xcb.discard_reply(x11c.c, st.position_request)
+	st.position_request = 0
+}
+
+@(private = "file")
+x11_position_request :: proc(st: ^X11_Window_State) {
+	if xcb.poll_for_reply == nil || xcb.discard_reply == nil || xcb.translate_coordinates == nil do return
+	x11_position_discard(st)
+	cookie := xcb.translate_coordinates(x11c.c, st.id, x11c.screen.root, 0, 0)
+	st.position_request = cookie.sequence
+}
+
+@(private = "file")
+x11_position_read :: proc(w: ^Window) {
+	st := x11_state(w)
+	if st.position_request == 0 do return
+	reply: rawptr
+	if xcb.poll_for_reply(x11c.c, st.position_request, &reply, nil) == 0 do return
+	st.position_request = 0
+	if reply == nil do return
+	defer posix.free(reply)
+	bytes := ([^]u8)(reply)
+	if bytes[1] == 0 do return
+	position := [2]int {int(i16(u16(bytes[12]) | u16(bytes[13]) << 8)), int(i16(u16(bytes[14]) | u16(bytes[15]) << 8))}
+	w.client_position = position
+	w.outer_position = position - st.frame_inset
+}
+
 // Whether the window manager draws a frame around the window: _NET_FRAME_EXTENTS says how wide (all zero: none).
 @(private)
 x11_read_frame_extents :: proc(w: ^Window) {
@@ -598,7 +632,7 @@ x11_read_frame_extents :: proc(w: ^Window) {
 	if st == nil do return
 	w.system_frame   = false
 	st.frame_inset   = {}
-	w.outer_position = st.client_position
+	w.outer_position = w.client_position
 	reply := xcb.get_property_reply(x11c.c, xcb.get_property(x11c.c, 0, st.id, x11c.net_frame_extents, XCB_ATOM_CARDINAL, 0, X11_FRAME_EXTENTS_WORDS), nil)
 	if reply == nil do return
 	defer posix.free(reply)
@@ -606,7 +640,7 @@ x11_read_frame_extents :: proc(w: ^Window) {
 	e := ([^]u32)(xcb.get_property_value(reply))
 	w.system_frame = e[0] > 0 || e[1] > 0 || e[2] > 0 || e[3] > 0
 	st.frame_inset = {int(e[0]), int(e[2])}
-	if p, ok := st.client_position.?; ok { w.outer_position = p - st.frame_inset }
+	if p, ok := w.client_position.?; ok { w.outer_position = p - st.frame_inset }
 }
 
 // The window's outer rectangle: its corner is the frame's (what a move sets, under a window manager), the frame read from
@@ -697,6 +731,10 @@ x11_drain :: proc(w: ^Window) -> (any: bool) {
 		posix.free(ev)
 	}
 
+	for window in collections.to_slice(&x11c.windows) {
+		x11_position_read(window)
+		if x11_state(window).request.property_request != 0 { clip_reads_pump(window) }
+	}
 	x11_check_link()
 	return
 }
@@ -827,6 +865,14 @@ x11_handle_event :: proc(polling: ^Window, raw: ^Xcb_Generic_Event) {
 
 		return
 	}
+	if type == XCB_BUTTON_PRESS || type == XCB_BUTTON_RELEASE || type == XCB_MOTION_NOTIFY {
+		// The same pointer in root and client coordinates gives the current origin, even during a grab.
+		x11_position_discard(st)
+		root := [2]int {int(i16(u16(b[16]) | u16(b[17]) << 8)), int(i16(u16(b[18]) | u16(b[19]) << 8))}
+		local := [2]int {int(i16(u16(b[24]) | u16(b[25]) << 8)), int(i16(u16(b[26]) | u16(b[27]) << 8))}
+		w.client_position = root - local
+		w.outer_position = root - local - st.frame_inset
+	}
 	switch type {
 	case XCB_KEY_PRESS, XCB_KEY_RELEASE:
 		// xcb_key_press_event_t: detail(1)=keycode at [1]; state at [28]; event window at [12]
@@ -904,11 +950,14 @@ x11_handle_event :: proc(polling: ^Window, raw: ^Xcb_Generic_Event) {
 	case XCB_CONFIGURE_NOTIFY:
 		// A real event can be relative to a reparenting window manager's frame.
 		if raw.response_type & 0x80 != 0 {
+			x11_position_discard(st)
 			x := i16(u16(b[16]) | u16(b[17]) << 8)
 			y := i16(u16(b[18]) | u16(b[19]) << 8)
 			p := [2]int {int(x), int(y)}
-			st.client_position = p
+			w.client_position = p
 			w.outer_position   = p - st.frame_inset
+		} else {
+			x11_position_request(st)
 		}
 		nw := int(u16(b[20]) | u16(b[21]) << 8)
 		nh := int(u16(b[22]) | u16(b[23]) << 8)
@@ -1087,56 +1136,64 @@ x11_handle_selection_notify :: proc(w: ^Window, b: [^]u8) {
 @(private = "file")
 x11_read_notify :: proc(st: ^X11_Window_State, r: ^X11_Selection_Read, b: [^]u8) -> bool {
 	// xcb_selection_notify_event_t: requestor at [8], selection, target, property
-	if r.phase != .Waiting || Xcb_Atom(get_u32(b[12:])) != r.selection || Xcb_Atom(get_u32(b[16:])) != r.target { return false }
+	if r.phase != .Waiting || r.property_request != 0 || Xcb_Atom(get_u32(b[12:])) != r.selection || Xcb_Atom(get_u32(b[16:])) != r.target { return false }
 	property := Xcb_Atom(get_u32(b[20:]))
 	if property == 0 { r.phase = .Done; return true }
 	if property != r.property do return false
 	// read the property without deleting it first, so we can tell an INCR hand-off (type = INCR) from real data
-	cookie := xcb.get_property(x11c.c, 0, st.id, property, 0, 0, X11_SELECTION_PROP_MAX_WORDS)
-	reply  := xcb.get_property_reply(x11c.c, cookie, nil)
-	if reply == nil { r.phase = .Done; return true }
-	// xcb_get_property_reply_t: type at [8]
-	ptype := Xcb_Atom(get_u32(([^]u8)(reply)[8:]))
-	n     := int(xcb.get_property_value_length(reply))
-	if ptype == x11c.atom_incr {
-		// the real data streams in: delete the property to ask for the first chunk, then read on each PropertyNotify
-		posix.free(reply)
-		r.phase = .Receiving
-		collections.clear(&r.buf)
-		xcb.delete_property(x11c.c, st.id, property)
-		xcb.flush(x11c.c)
-		return true
-	}
-	if n > 0 {
-		data := ([^]u8)(xcb.get_property_value(reply))
-		collections.clear(&r.buf)
-		_ = collections.append_slice(&r.buf, data[:n])
-	}
-	posix.free(reply)
-	xcb.delete_property(x11c.c, st.id, property) // (the answer is read: nothing of it stays on the window)
-	xcb.flush(x11c.c)
-	r.phase = .Done
+	x11_read_property(st, r)
 	return true
 }
 
-// One INCR chunk arrived on read `r`'s property (PropertyNotify NewValue while Receiving): append it, delete the property
-// to ask for the next. A zero-length chunk ends the transfer. Whether it was `r`'s.
-@(private)
-x11_incr_receive_chunk :: proc(st: ^X11_Window_State, r: ^X11_Selection_Read, property: Xcb_Atom) -> bool {
-	if r.phase != .Receiving || property != r.property do return false
+@(private = "file")
+x11_read_property :: proc(st: ^X11_Window_State, r: ^X11_Selection_Read) {
 	cookie := xcb.get_property(x11c.c, 0, st.id, r.property, 0, 0, X11_SELECTION_PROP_MAX_WORDS)
-	reply  := xcb.get_property_reply(x11c.c, cookie, nil)
-	if reply == nil do return true
-	n := int(xcb.get_property_value_length(reply))
+	if r == &st.request {
+		r.property_request = cookie.sequence
+		xcb.flush(x11c.c)
+	} else {
+		x11_read_property_done(st, r, xcb.get_property_reply(x11c.c, cookie, nil))
+	}
+}
+
+@(private)
+x11_read_property_poll :: proc(st: ^X11_Window_State, r: ^X11_Selection_Read) {
+	if r.property_request == 0 do return
+	reply: rawptr
+	if xcb.poll_for_reply(x11c.c, r.property_request, &reply, nil) == 0 do return
+	r.property_request = 0
+	x11_read_property_done(st, r, reply)
+}
+
+@(private = "file")
+x11_read_property_done :: proc(st: ^X11_Window_State, r: ^X11_Selection_Read, reply: rawptr) {
+	if reply == nil { r.phase = .Done; return }
+	defer {
+		posix.free(reply)
+		xcb.delete_property(x11c.c, st.id, r.property)
+		xcb.flush(x11c.c)
+	}
+	// xcb_get_property_reply_t: type at [8]
+	ptype := Xcb_Atom(get_u32(([^]u8)(reply)[8:]))
+	n     := int(xcb.get_property_value_length(reply))
+	if r.phase == .Waiting {
+		collections.clear(&r.buf)
+		if ptype == x11c.atom_incr { r.phase = .Receiving; return }
+		r.phase = .Done
+	} else if n == 0 {
+		r.phase = .Done // An empty INCR chunk ends the transfer.
+	}
 	if n > 0 {
 		data := ([^]u8)(xcb.get_property_value(reply))
 		_ = collections.append_slice(&r.buf, data[:n])
-	} else {
-		r.phase = .Done // the empty terminator
 	}
-	posix.free(reply)
-	xcb.delete_property(x11c.c, st.id, r.property) // (ask for the next chunk; after the last, nothing stays)
-	xcb.flush(x11c.c)
+}
+
+// Deleting each property after reading it asks the INCR owner for the next chunk.
+@(private)
+x11_incr_receive_chunk :: proc(st: ^X11_Window_State, r: ^X11_Selection_Read, property: Xcb_Atom) -> bool {
+	if r.phase != .Receiving || property != r.property || r.property_request != 0 do return false
+	x11_read_property(st, r)
 	return true
 }
 

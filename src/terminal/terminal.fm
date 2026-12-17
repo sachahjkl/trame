@@ -84,6 +84,13 @@ Terminal :: struct {
 	core:      ^Core,
 	allocator: Allocator,
 	group:     ^Group,
+	wake_pending: bool,
+}
+
+@(private = "file")
+Input_Batch :: struct {
+	bytes: string,
+	next:  ^Input_Batch,
 }
 
 // What the threads and the posts share with the interface. Its memory is the heap's: the last reference frees it on
@@ -95,6 +102,8 @@ Core :: struct {
 	command: []string, // the start's (copies)
 	dir:     string,
 	env:     []string,
+	requested_size: Atomic(u64), // both grid dimensions in one publication
+	outbox:  Atomic(^Input_Batch), // published by the interface, drained by the writer
 	lock:    sync.Mutex, // guards what follows
 	work:    sync.Cond, // the writer and the keeper wait on it
 	room:    sync.Cond, // the reader waits on it while the inbox is full
@@ -104,9 +113,7 @@ Core :: struct {
 	p:         ^pty.Pty,
 	reader:    ^thread.Thread,
 	writer:    ^thread.Thread,
-	outbox:    collections.Array(u8), // for the child
-	size:      [2]int, // the grid's, as it rests
-	size_sent: [2]int, // the keeper's, as it takes it
+	size_sent: u64, // both grid dimensions, as the keeper takes them
 	size_told: [2]int, // the child's, once its pseudo-terminal has it
 	inbox:     collections.Array(u8), // from the child, not fed yet
 	wake_posted: bool, // a post to feed the inbox is in flight
@@ -130,7 +137,8 @@ start :: proc(s: ^ui.State, o: Options, allocator: Allocator = context.allocator
 	cols := o.cols > 0 ?o.cols: COLS_DEFAULT
 	rows := o.rows > 0 ?o.rows: ROWS_DEFAULT
 	c    := core_new()
-	c.t, c.size, c.size_sent = t, {cols, rows}, {cols, rows}
+	c.t, c.size_sent = t, transmute(u64)([2]u32 {u32(cols), u32(rows)})
+	c.requested_size.store(c.size_sent)
 	t.core      = c
 	callbacks  := vt.Callbacks {user = c, send = on_send, title = on_title, resized = on_resized}
 	t.emulation = vt.create(cols, rows, callbacks, o.colours, o.scrollback > 0 ?o.scrollback: vt.SCROLLBACK_DEFAULT, allocator)
@@ -159,6 +167,7 @@ start :: proc(s: ^ui.State, o: Options, allocator: Allocator = context.allocator
 // child wrote is fed before the build, when the posts run.
 build :: proc(t: ^Terminal, style: term.Style, take_focus: bool = false, zoom_key: string = "") -> (box: ^ui.Box, sig: ui.Signal) {
 	box, sig = term.build(&t.view, style, take_focus, zoom_key)
+	if t.wake_pending { submit_wake(t) }
 	if g := t.group; g != nil {
 		group_sync(g)
 	}
@@ -249,16 +258,25 @@ fail :: proc(t: ^Terminal, why: string) {
 }
 
 // The emulation's bytes for the child: what is typed, pasted, the mouse, its answers.
-@(private = "file")
+@(private = "file", nonblocking)
 on_send :: proc(user: rawptr, bytes: string) {
 	c := (^Core)(user)
-	if len(bytes) == 0 do return
-	sync.mutex_lock(&c.lock)
-	if !c.closing {
-		collections.append_slice(&c.outbox, transmute([]u8) bytes)
-		sync.cond_broadcast(&c.work)
+	t := c.t
+	if t == nil || t.state == .Exited || t.state == .Failed || len(bytes) == 0 do return
+	allocator := os.heap_allocator()
+	batch := memory.new(Input_Batch, allocator) or { return }
+	batch.bytes = strings.clone(bytes, allocator) or {
+		memory.free(batch, allocator)
+		return
 	}
-	sync.mutex_unlock(&c.lock)
+	head := c.outbox.load(.Acquire)
+	for {
+		batch.next = head
+		previous, published := c.outbox.compare_exchange(head, batch, .Acq_Rel, .Acquire)
+		if published do break
+		head = previous
+	}
+	if head == nil || t.wake_pending { submit_wake(t) }
 }
 
 @(private = "file")
@@ -267,12 +285,29 @@ on_title :: proc(user: rawptr, title: string) {
 	if t := c.t; t != nil && t.options.on_title != nil { t.options.on_title(t.options.user, title) }
 }
 
-// The grid rests at a new size (trame:term says it once): the keeper tells the child.
-@(private = "file")
+// A worker wakes the keeper after the grid rests, so the build does not take the keeper's lock.
+@(private = "file", nonblocking)
 on_resized :: proc(user: rawptr, cols, rows: int, _: [2]int) {
 	c := (^Core)(user)
+	c.requested_size.store(transmute(u64)([2]u32 {u32(cols), u32(rows)}), .Release)
+	if t := c.t; t != nil { submit_wake(t) }
+}
+
+@(private = "file")
+submit_wake :: proc(t: ^Terminal) {
+	c := t.core
+	c.refs.add(1)
+	t.wake_pending = !ui.chore_submit(wake_work, c)
+	if !t.wake_pending do return
+	core_release(c)
+	if s := ui.current_state(); s != nil { ui.wake_within(s, 1) }
+}
+
+@(private = "file")
+wake_work :: proc(data: rawptr) {
+	c := (^Core)(data)
+	defer core_release(c)
 	sync.mutex_lock(&c.lock)
-	c.size = {cols, rows}
 	sync.cond_broadcast(&c.work)
 	sync.mutex_unlock(&c.lock)
 }
@@ -334,7 +369,6 @@ core_new :: proc() -> ^Core {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	c, _ := memory.new(Core, context.allocator)
 	c.refs.store(1)
-	c.outbox  = collections.array_make(u8, 0, context.allocator)
 	c.inbox   = collections.array_make(u8, 0, context.allocator)
 	c.feeding = collections.array_make(u8, 0, context.allocator)
 	live_cores.add(1)
@@ -354,7 +388,12 @@ core_release :: proc(c: ^Core) {
 	for e in c.env { memory.free(e, context.allocator) }
 
 	memory.free(c.env, context.allocator)
-	collections.destroy(&c.outbox)
+	for batch := c.outbox.exchange(nil, .Acq_Rel); batch != nil; {
+		next := batch.next
+		memory.free(batch.bytes, context.allocator)
+		memory.free(batch, context.allocator)
+		batch = next
+	}
 	collections.destroy(&c.inbox)
 	collections.destroy(&c.feeding)
 	memory.free(c.why, context.allocator)
@@ -383,9 +422,12 @@ start_work :: proc(d: rawptr) {
 	c := (^Core)(d)
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	sync.mutex_lock(&c.lock)
-	closing, size := c.closing, c.size
+	closing := c.closing
 	sync.mutex_unlock(&c.lock)
 	if closing do return
+	requested := c.requested_size.load(.Acquire)
+	dimensions := transmute([2]u32)requested
+	size := [2]int {int(dimensions.x), int(dimensions.y)}
 	command := c.command
 	shell: [1]string
 	if len(command) == 0 {
@@ -412,7 +454,7 @@ start_work :: proc(d: rawptr) {
 	sync.mutex_lock(&c.lock)
 	closing = c.closing
 	if !closing {
-		c.p, c.size_sent, c.size_told, c.pid = p, size, size, p.tree.pid
+		c.p, c.size_sent, c.size_told, c.pid = p, requested, size, p.tree.pid
 		c.started = true
 	}
 	sync.mutex_unlock(&c.lock)
@@ -456,12 +498,12 @@ environment :: proc(process, extra: []string) -> []string {
 	for e in process {
 		name := env_name(e)
 		if same_name(name, "TERM") || same_name(name, "COLORTERM") || given(extra, name) { continue }
-		collections.append(&out, e)
+		_ = collections.append(&out, e)
 	}
 
-	if !given(extra, "TERM") { collections.append(&out, "TERM=" + TERM_DEFAULT) }
-	if !given(extra, "COLORTERM") { collections.append(&out, "COLORTERM=" + COLORTERM_DEFAULT) }
-	collections.append_slice(&out, extra)
+	if !given(extra, "TERM") { _ = collections.append(&out, "TERM=" + TERM_DEFAULT) }
+	if !given(extra, "COLORTERM") { _ = collections.append(&out, "COLORTERM=" + COLORTERM_DEFAULT) }
+	_ = collections.append_slice(&out, extra)
 	return collections.to_slice(&out)
 }
 
@@ -493,7 +535,7 @@ reader_run :: proc(d: rawptr) {
 
 		post := false
 		if !c.closing {
-			collections.append_slice(&c.inbox, buf[:n])
+			_ = collections.append_slice(&c.inbox, buf[:n])
 			post = !c.wake_posted
 			c.wake_posted = true
 		}
@@ -519,11 +561,25 @@ writer_run :: proc(d: rawptr) {
 	for {
 		sync.mutex_lock(&c.lock)
 
-		for !c.closing && c.outbox.count == 0 { sync.cond_wait(&c.work, &c.lock) }
+		for !c.closing && c.outbox.load(.Acquire) == nil { sync.cond_wait(&c.work, &c.lock) }
 
 		if c.closing { sync.mutex_unlock(&c.lock); break }
-		mine, c.outbox = c.outbox, mine
+		incoming := c.outbox.exchange(nil, .Acq_Rel)
 		sync.mutex_unlock(&c.lock)
+		// Reverse the detached batches to restore input order.
+		ordered: ^Input_Batch
+		for incoming != nil {
+			next := incoming.next
+			incoming.next, ordered = ordered, incoming
+			incoming = next
+		}
+		for ordered != nil {
+			next := ordered.next
+			_ = collections.append_slice(&mine, transmute([]u8)ordered.bytes)
+			memory.free(ordered.bytes, os.heap_allocator())
+			memory.free(ordered, os.heap_allocator())
+			ordered = next
+		}
 		_, _ = pty.write(c.p, collections.to_slice(&mine)) // (an error: the child is gone, and its end comes through the reader)
 		collections.clear(&mine)
 	}
@@ -539,17 +595,21 @@ keeper_run :: proc(d: rawptr) {
 	for {
 		sync.mutex_lock(&c.lock)
 
-		for !c.closing && !c.stop_asked && c.size == c.size_sent { sync.cond_wait(&c.work, &c.lock) }
+		for !c.closing && !c.stop_asked && c.requested_size.load(.Acquire) == c.size_sent {
+			sync.cond_wait(&c.work, &c.lock)
+		}
 
 		closing, stop := c.closing, c.stop_asked
 		c.stop_asked   = false
-		size       := c.size
-		resize     := size != c.size_sent
-		c.size_sent = size
+		requested  := c.requested_size.load(.Acquire)
+		resize     := requested != c.size_sent
+		c.size_sent = requested
 		sync.mutex_unlock(&c.lock)
 		if closing do break
 		if stop { pty.stop(c.p) }
 		if resize {
+			dimensions := transmute([2]u32)requested
+			size := [2]int {int(dimensions.x), int(dimensions.y)}
 			_ = pty.resize(c.p, size.x, size.y)
 			c.resizes.add(1)
 			sync.mutex_lock(&c.lock)
@@ -605,7 +665,7 @@ group_menu_forward :: proc(user: rawptr, v: ^term.View, at: [2]f32) {
 group_add :: proc(g: ^Group, t: ^Terminal) {
 	if t == nil || t.group == g do return
 	t.group = g
-	collections.append(&g.list, t)
+	_ = collections.append(&g.list, t)
 	term.group_add(&g.grids, &t.view)
 }
 

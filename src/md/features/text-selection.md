@@ -16,6 +16,11 @@ The line between the two is what the text is for, not how it is drawn.
   moves, a row is picked), and a person who wants a field's name copies it from the documentation, not from the field.
 - **Transient text** is not: a tooltip or a toast goes when the pointer moves, so no drag can reach its end.
 
+Rich paragraphs use prepared widths and clusters for wrapping, hit testing, selection and accessible link bounds.
+A worker resolves missing faces. A width result refreshes a layout only if the layout used a provisional width.
+DirectWrite also runs shaping and line-break analysis on a worker. Until its result arrives, use estimated advances
+and preserve grapheme boundaries for carets. A line-break result invalidates provisional wrapping.
+
 ## Defaults
 
 The widgets follow the line, so a program gets it without a flag:

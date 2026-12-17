@@ -25,7 +25,7 @@ Emoji_Source :: struct {
 	path:   string, // heap, owned
 	data:   []byte, // compiled in: not owned
 	face:   Atomic(Font_Id), // atomic: the loaded face (0: none yet)
-	failed: bool,
+	failed: Atomic(bool),
 }
 
 // The emoji font: a font file read from `path`, or font `data` (compiled into the exe with #load: kept, never freed; it
@@ -39,7 +39,7 @@ set_emoji_source :: proc(s: ^State, path: string = "", data: []byte = nil) {
 	memory.free(e.path, context.allocator)
 	e.path   = (strings.clone(path, context.allocator) or_else "")
 	e.data   = data
-	e.failed = false
+	e.failed.store(false, .Release)
 	sync.mutex_unlock(&e.mu)
 	if old != 0 { unload(s, old) }
 	words_clear(&s.words)
@@ -53,11 +53,11 @@ emoji_face :: proc(s: ^State) -> Font_Id {
 	sync.mutex_lock(&e.mu)
 	defer sync.mutex_unlock(&e.mu)
 	if f := e.face.load(.Acquire); f != 0 && valid(s, f) { return f }
-	if e.failed || (e.path == "" && len(e.data) == 0) do return 0
+	if e.failed.load(.Acquire) || (e.path == "" && len(e.data) == 0) do return 0
 	id: Font_Id
 	ok: bool
 	if len(e.data) > 0 { id, ok = load_embedded(s, e.data) } else { id, ok = load_from_file(s, e.path) }
-	if !ok { e.failed = true; return 0 }
+	if !ok { e.failed.store(true, .Release); return 0 }
 	e.face.store(id, .Release)
 	return id
 }
@@ -67,13 +67,23 @@ has_emoji_source :: proc(s: ^State) -> bool {
 	e := &s.emoji
 	sync.mutex_lock(&e.mu)
 	defer sync.mutex_unlock(&e.mu)
-	return !e.failed && (e.path != "" || len(e.data) > 0)
+	return !e.failed.load(.Acquire) && (e.path != "" || len(e.data) > 0)
 }
 
 // The emoji face if there is one and it has a glyph for `r`, else 0.
 @(private)
-emoji_pick :: proc(s: ^State, r: rune) -> Font_Id {
-	id := emoji_face(s)
+emoji_pick_for_shape :: proc(s: ^State, r: rune, $ready: bool, pending: ^bool) -> Font_Id {
+	id: Font_Id
+	#if ready {
+		e := &s.emoji
+		id = e.face.load(.Acquire)
+		if !valid(s, id) {
+			pending^ ||= !e.failed.load(.Acquire) && (e.path != "" || len(e.data) > 0)
+			return 0
+		}
+	} else {
+		id = emoji_face(s)
+	}
 	if id == 0 do return 0
 	f := face_ptr(s, id)
 	if f != nil && face_has(s, f, r) do return id

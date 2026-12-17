@@ -32,7 +32,7 @@ for e in platform.poll_events(w, true) {
 | `notify(w, Notification) -> (Notification_Id, bool)` | shows a notification and waits for the system (a blocking call); its results come as events of `w` |
 | `notify_async(w, Notification, done, user) -> bool` | the same without waiting: it returns at once, `done(user, id, ok)` runs from the window loop when the system answers (Linux: the D-Bus reply; Windows: the notification thread's answer). False: nothing was sent, and `done` does not run. What the interface's thread calls |
 | `notification_clone`, `notification_destroy` | a notification that owns its text, kept until it is sent |
-| `notify_close(w, id)` | takes it away; `Notification_Closed` (reason `Closed`) follows |
+| `notify_close(w, id)` | call on the window's thread; its event pump closes a live notification and reports `Notification_Closed` (reason `Closed`) |
 | `notify_activation_token(w) -> string` | Linux: the xdg-activation token of the last click on a notification of `w`, for 10 s |
 
 `Notification`:

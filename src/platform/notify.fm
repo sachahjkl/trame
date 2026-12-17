@@ -13,7 +13,9 @@
 // The pure parts (the D-Bus arguments, the toast's XML, the escaping, the image) are here, tested on every system.
 
 fmt :: #import "std:format"
+#import "base:target"
 #import "std:hash"
+#import "std:os"
 #import "std:slice"
 #import "std:text/strconv"
 #import "std:strings"
@@ -61,6 +63,82 @@ Notification_Progress :: struct {
 // What notify_async calls once the system answered: the notification's id, or ok false (no notification server, or it
 // refused). From the window loop, on the interface's thread.
 Notify_Done :: proc(user: rawptr, id: Notification_Id, ok: bool)
+
+Notify_Refused :: proc(user: rawptr, notification: Notification, word: u64)
+
+@(private)
+Notify_Command :: struct {
+	close_id: Notification_Id, // nonzero: close instead of showing a notification
+	notification: Notification,
+	done: Notify_Done,
+	refused: Notify_Refused,
+	user: rawptr,
+	word: u64,
+}
+
+// Keep native notification calls in the window's event pump, where the window owns its connection.
+@(nonblocking)
+notify_later :: proc(w: ^Window, n: Notification, done: Notify_Done, refused: Notify_Refused, user: rawptr, word: u64) -> bool {
+	#if target.OS == .Linux || target.OS == .Windows {
+		if w == nil || w.closed do return false
+		#if target.OS == .Windows { if w.offscreen do return false }
+		allocator := os.heap_allocator()
+		command := Notify_Command {notification = notification_clone(n, allocator), .done, .refused, .user, .word}
+		if !notify_command_add(w, command) {
+			notification_destroy(&command.notification, allocator)
+			return false
+		}
+		return true
+	} else {
+		return false
+	}
+}
+
+// Queue a close on the window's thread. If the notification is still live, the pump closes it and delivers Notification_Closed (reason Closed).
+@(nonblocking)
+notify_close :: proc(w: ^Window, id: Notification_Id) {
+	#if target.OS == .Linux || target.OS == .Windows {
+		if w == nil || id == 0 do return
+		_ = notify_command_add(w, Notify_Command {close_id = id})
+	}
+}
+
+#if target.OS == .Linux || target.OS == .Windows {
+	@(private = "file")
+	notify_command_add :: proc(w: ^Window, command: Notify_Command) -> bool {
+		queue := &w.notify_commands
+		if queue.allocator.procedure == nil { queue.allocator = os.heap_allocator() }
+		return collections.append(queue, command) == .None
+	}
+
+	@(private)
+	notify_commands_pump :: proc(w: ^Window) {
+		if w.notify_commands.count == 0 do return
+		commands := w.notify_commands
+		w.notify_commands = {}
+		for &command in collections.to_slice(&commands) {
+			if command.close_id != 0 {
+				notify_close_native(w, command.close_id)
+				continue
+			}
+			if !notify_async(w, command.notification, command.done, command.user) && command.refused != nil {
+				command.refused(command.user, command.notification, command.word)
+			}
+			notification_destroy(&command.notification, os.heap_allocator())
+		}
+		collections.destroy(&commands)
+	}
+
+	@(private)
+	notify_commands_drop :: proc(w: ^Window) {
+		for &command in collections.to_slice(&w.notify_commands) {
+			// A requested close still applies when the window is destroyed before its next poll.
+			if command.close_id != 0 { notify_close_native(w, command.close_id) }
+			else { notification_destroy(&command.notification, os.heap_allocator()) }
+		}
+		collections.destroy(&w.notify_commands)
+	}
+}
 
 // A copy of `n` that owns its strings and bytes (notification_destroy): what an asynchronous send keeps until it is out.
 notification_clone :: proc(n: Notification, allocator: Allocator = context.allocator) -> Notification {

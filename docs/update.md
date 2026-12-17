@@ -21,10 +21,18 @@ u := update.updater_start({
 update.set_auto(u, .Install)   // from the program's preference: .Off, .Check (offer what it finds) or .Install
 ...
 st := update.status(u)          // on the interface's thread, in on_update_news: phase, version, result, failed, asked, serial
-update.check_now(u)             // "Check for updates": its result is said even when nothing is new (st.asked)
-update.install_now(u)           // the version on offer (phase Available), when the mode is not .Install
+prefs_page.update_check(u)      // queue a check from a widget
+prefs_page.update_install(u, st.serial) // queue the displayed offer only
 update.updater_stop(u)          // at the end: no news after it; a download under way ends by itself
 ```
+
+Each call to `update.status` copies the last published status into the requested allocator without taking the updater lock.
+The default allocator is temporary. Keep the serial with the version shown on the button.
+If the offer changes before the worker handles the click, the updater rejects that serial.
+
+Outside a frame, call `update.check_now(u)` or `update.install_now(u, serial)` directly.
+If a worker needs the updater after the owner stops it, call `update.retain(u)` before submitting work.
+Match each reference with `update.release(u)`, including when the queue refuses the request.
 
 ### Channels
 

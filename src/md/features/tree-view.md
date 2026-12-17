@@ -163,15 +163,15 @@ The tree says what was asked; the program does it with its own data and words:
 - Hidden entries (the system's mark, a name that starts with ".") are left out unless `hidden` is on.
 - The icon is the file's type (`file_icon`: about fifty extensions on Lucide's file icons); a folder's is open or
   closed with its row.
-- The open folders are watched (`fsx.Watch`, one waiting thread per file tree, started with the first reading). A
-  change reads the folder again; its rows are made again when the listing comes, the cursor kept by identity.
+- The open folders use the same watch worker as the local file picker. The build publishes the paths; the worker
+  starts and updates the system watch. A change reads the folder again and keeps the cursor by row identity.
 - `file_tree_reveal(t, path)` opens each folder from the root to the path, reads those not read yet, then reveals the
   row.
 - `open_file` is marked: its label in the bright ink and a dot at the end of its row.
 - Its rows select several (`multi`): the acts and the drags take them all.
 
-The answers of the chores and of the watching thread come back through a link the tree and each piece of work hold
-(counted): a tree destroyed before an answer leaves the answer nothing to change. A folder read for an earlier root
+The watch detaches its callback when the tree is destroyed. Folder reads keep a counted link and check that the tree
+still exists before applying the answer. A folder read for an earlier root
 (`file_tree_set_root` since) is dropped by its generation.
 
 Refused: the file picker's source (`File_Source`). Its replies go to pickers by id, through the picker's tickets and
@@ -246,9 +246,13 @@ table a program gives its palette) act on the rows selected, else the cursor's r
 - A drag of rows onto a folder row moves them there, Ctrl copies. The folder a drag rests on opens.
 - A drag that leaves the window becomes the system's drag of the files (`platform.drag_start`): a file manager takes
   them; a move there reads their folders again.
+- The build keeps the paths and the preview's appearance. After the frame, the host makes the preview and starts
+  the native drag. The queued drag owns its data because the source tree can change or disappear during native events.
 - Another program's files dragged over the tree go into the folder under the pointer (`build_events`: Drop_Enter,
   Drop_Over, Drop), copied, or moved with Shift (`drop_effect_for`). `no_system_drops` leaves the window's drops to
   the program.
+- The tree checks the offered URI-list format without reading the data. On X11 it compares the pre-interned atom
+  because resolving its name would ask the server during the build.
 
 
 ## Subtleties

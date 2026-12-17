@@ -100,6 +100,9 @@ progress :: proc(st: Status) -> f32 {
 }
 
 Updater :: struct {
+	published: Atomic(^Published_Status),
+	readers:   Atomic(int),
+	retired:   ^Published_Status,
 	options:  Updater_Options, // (its strings owned)
 	mutex:    sync.Mutex,
 	cond:     sync.Cond,
@@ -121,7 +124,13 @@ Updater :: struct {
 	stop_flag:  Atomic(bool), // atomic mirror of stopped: polled unlocked while writing <exe>.update
 	placing:    bool, // true while place_with_stop has <exe>.update open on disk
 	place_done: sync.Cond, // signalled when placing clears so updater_stop waits before exit
-	holders:    int, // the program and the thread: the last one frees it
+	holders:    Atomic(int), // program, updater thread and queued requests
+}
+
+@(private)
+Published_Status :: struct {
+	value: Status,
+	next:  ^Published_Status,
 }
 
 @(private = "file")
@@ -155,15 +164,17 @@ updater_start :: proc(o: Updater_Options) -> ^Updater {
 	// administrator's process then runs; base.restricted)
 	if base.restricted() {
 		u.phase   = .Refused
-		u.holders = 1
+		u.holders.store(1, .Relaxed)
+		publish_status(u)
 		return u
 	}
 	if strings.has_prefix(o.exe, "/nix/store/") { // (desktop.in_nix_store: Nix updates it)
 		u.phase   = .Managed
-		u.holders = 1
+		u.holders.store(1, .Relaxed)
+		publish_status(u)
 		return u
 	}
-	u.holders = 2
+	u.holders.store(2, .Relaxed)
 	// (the thread frees itself when it ends, maybe after the caller's allocator: it is the heap's, like the rest)
 	_ctx_0 := context; _ctx_0.allocator = heap(); context = _ctx_0
 	thread.create_and_start_with_poly_data(u, updater_run, self_cleanup = true)
@@ -208,20 +219,26 @@ set_auto :: proc(u: ^Updater, mode: Auto_Mode) {
 // version is being installed or is installed.
 check_now :: proc(u: ^Updater) {
 	sync.mutex_lock(&u.mutex); defer sync.mutex_unlock(&u.mutex)
-	if u.phase == .Managed { u.result, u.failed, u.asked, u.install = replace(u.result, i18n.tr("a package manager updates this copy")), false, true, false; u.serial += 1; return }
-	if u.phase == .Administered { u.result, u.failed, u.asked, u.install = replace(u.result, i18n.tr("an administrator updates this copy")), false, true, false; u.serial += 1; return }
-	if u.phase == .Refused { u.asked = true; u.serial += 1; return }
+	if u.stopped do return
+	if u.phase == .Managed || u.phase == .Administered || u.phase == .Refused {
+		if u.phase == .Managed { u.result = replace(u.result, i18n.tr("a package manager updates this copy")) }
+		if u.phase == .Administered { u.result = replace(u.result, i18n.tr("an administrator updates this copy")) }
+		u.failed, u.asked, u.install = false, true, false
+		tell(u)
+		return
+	}
 	if u.phase == .Checking || u.phase == .Downloading || u.phase == .Installed { return }
 	u.want_check, u.want_asked = true, true
 	sync.cond_signal(&u.cond)
 }
 
-// Installs the version on offer (Available).
-install_now :: proc(u: ^Updater) {
+// Request the current offer. A nonnegative serial rejects an offer that changed since the user saw it.
+install_now :: proc(u: ^Updater, serial: int = -1) -> bool {
 	sync.mutex_lock(&u.mutex); defer sync.mutex_unlock(&u.mutex)
-	if u.phase != .Available do return
+	if u.stopped || u.phase != .Available || (serial >= 0 && serial != u.serial) do return false
 	u.want_install, u.want_asked = true, true
 	sync.cond_signal(&u.cond)
+	return true
 }
 
 // Follows `channel` (a name of Updater_Options.channels) from now on. What was on offer was the other channel's: it is
@@ -258,14 +275,44 @@ latest_release_folder :: proc(repository: string, allocator: Allocator = context
 	return out
 }
 
+// A reader enters before loading the pointer. The writer retires the old pointer before checking for readers.
+@(nonblocking)
 status :: proc(u: ^Updater, allocator: Allocator = context.temp_allocator) -> Status {
-	sync.mutex_lock(&u.mutex); defer sync.mutex_unlock(&u.mutex)
+	_ = u.readers.add(1, .Seq_Cst)
+	defer _ = u.readers.sub(1, .Seq_Cst)
+	p := u.published.load(.Seq_Cst)
+	if p == nil do return {}
+	value := p.value
+	value.version, _ = strings.clone(value.version, allocator)
+	value.result, _ = strings.clone(value.result, allocator)
+	return value
+}
+
+@(private = "file")
+publish_status :: proc(u: ^Updater) {
+	p := memory.new(Published_Status, heap()) or { return }
 	version     := u.phase == .Installed ?u.version: (u.phase == .Available || u.phase == .Downloading) ?u.offer.version: ""
 	size        := u.phase == .Downloading ?u.offer.size: 0
 	received    := u.phase == .Downloading ?u.received: 0
-	ver_copy, _ := strings.clone(version, allocator)
-	res_copy, _ := strings.clone(u.result, allocator)
-	return {u.phase, ver_copy, res_copy, u.failed, u.asked, u.install, u.serial, received, size}
+	ver_copy, _ := strings.clone(version, heap())
+	res_copy, _ := strings.clone(u.result, heap())
+	p.value = {u.phase, ver_copy, res_copy, u.failed, u.asked, u.install, u.serial, received, size}
+	if old := u.published.exchange(p, .Seq_Cst); old != nil {
+		old.next = u.retired
+		u.retired = old
+	}
+	if u.readers.load(.Seq_Cst) == 0 { release_retired(u) }
+}
+
+@(private = "file")
+release_retired :: proc(u: ^Updater) {
+	for u.retired != nil {
+		p := u.retired
+		u.retired = p.next
+		memory.free(p.value.version, heap())
+		memory.free(p.value.result, heap())
+		memory.free(p, heap())
+	}
 }
 
 // The state in a sentence, for the Updates page (prefs_page): the one place that says the whole state. A program's bar
@@ -325,10 +372,21 @@ replace :: proc(old, new_text: string) -> string {
 // (called locked; unlocks)
 @(private = "file")
 updater_release :: proc(u: ^Updater) {
-	u.holders -= 1
-	last      := u.holders == 0
 	sync.mutex_unlock(&u.mutex)
-	if !last do return
+	release(u)
+}
+
+// Keep the updater alive for one queued request. The caller must own a live reference.
+retain :: proc(u: ^Updater) { _ = u.holders.add(1, .Relaxed) }
+
+// Release a request's reference even when its queue refused it.
+release :: proc(u: ^Updater) {
+	if u.holders.sub(1, .Acq_Rel) != 1 do return
+	if p := u.published.load(.Relaxed); p != nil {
+		p.next = u.retired
+		u.retired = p
+	}
+	release_retired(u)
 	o := &u.options
 	memory.free(o.folder, heap()); memory.free(o.channel, heap()); memory.free(o.current, heap()); memory.free(o.exe, heap()); memory.free(o.user_agent, heap())
 
@@ -344,6 +402,7 @@ updater_release :: proc(u: ^Updater) {
 @(private = "file")
 tell :: proc(u: ^Updater) {
 	u.serial += 1
+	publish_status(u)
 	if u.options.news != nil && !u.stopped { u.options.news(u.options.user) }
 }
 

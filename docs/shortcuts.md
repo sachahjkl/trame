@@ -21,11 +21,11 @@ st := shortcuts.status(s, "region")   // {.Bound, "Print"}
 | `start(o) -> ^Service` | starts the system's side (Linux: a thread). `Service_Options`: `app_id` (the `.desktop` file's name), `window` (Windows), `wake(user)` (called from any thread when there is something to take). |
 | `bind(s, list)` | the whole set of actions and their keys, replacing the one before. Each is `Waiting` until the system answers. |
 | `take(s, allocator) -> []string` | the ids pressed since the last call. |
-| `status(s, id, allocator) -> Status` | `{state, trigger}`: `trigger` is the keys as the system words them. |
+| `status(s, id, allocator) -> Status` | Call on the thread that calls `bind`. Read the latest reply without waiting. The system supplies the key names in `trigger`. |
 | `backend(s)` | `.Portal`, `.Windows` or `.None`. |
 | `can_configure(s)`, `configure(s)` | the system's own page of the program's shortcuts (the portal's version 2). |
 | `feed(s, event) -> bool` | Windows: a `Hotkey` event of the window that is one of the service's, taken. |
-| `hold(s, held)` | Windows: while a field records keys, the shortcuts let them go. |
+| `hold(s, held)` | Windows applies the last request before the next poll reads keyboard messages. Stop the service before destroying its window. |
 | `portal_trigger(hotkey) -> string` | the portal's format of a combination: `CTRL+SHIFT+a`, `LOGO+Print`. |
 | `status_text(asked, status, allocator) -> string` | a settings page's words of the state, plainly: "Works in every program: Print.", "The system gave other keys: …", "Waiting for the system's answer…" (`""`: nothing to say). `asked`: the keys the program asked for. |
 | `problem_text(asked, status, allocator) -> string` | what went wrong, for a red line: keys another program holds, refused, keys that do not parse, no shortcuts on this desktop (`""`: nothing). |

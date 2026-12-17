@@ -7,6 +7,13 @@ table: what a key that types text may do, and where a window command's key works
 
 ## Shortcut footers
 
+The window owns the global shortcut table. Only bind and stop change its keys.
+Each backend publishes one owned reply per key. A newer reply replaces an unread one.
+The window takes that reply on the next status lookup. The key stays valid until the next bind.
+This keeps a slow portal response out of the preferences frame.
+Windows registers keys on the window thread. The recording field requests a hold during the build.
+The next native poll applies the final hold before taking keyboard messages. Stop clears that request.
+
 The tooltip body belongs to the action. Its explanation or disabled reason must survive a change of binding.
 Show the first effective shortcut in a separate footer. An unbound action needs no footer or extra space.
 Keep the binding separate from prose: a parenthesis in a file name or translated label is not a shortcut.

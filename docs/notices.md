@@ -67,8 +67,11 @@ notices.close(&log)                              // at the end: written, freed
 - `counts: [State]int`: how many entries are in each state. It is always a recount. A badge shows `counts[.New]`, or
   `counts[.New] + counts[.Seen]`.
 - `ver`: bumped at every change. A view compares it to know that it must redraw.
+- `persistence_failed`: the store refused at least one request.
 
-The log belongs to the interface's thread: it has no lock. Only `open` reads the disk. The store's worker writes the file.
+The log belongs to the interface thread. Changes are visible there immediately.
+Only `open` reads the file. The store's worker applies queued updates in order and writes the file.
+`close` drains accepted updates before it returns.
 
 ## Groups
 

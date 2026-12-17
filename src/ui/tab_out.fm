@@ -9,12 +9,14 @@
 // (Tab_Out_Program.ended).
 
 fmt :: #import "std:format"
+#import "base:intrinsics"
 #import "std:math"
 #import "../i18n"
 #import "../platform"
 #import "../render"
 #import "std:collections"
 #import "std:memory"
+#import "std:os"
 time :: #import "std:temporal"
 
 TAB_OUT_DETACH_EM :: f32(2.5) // how far from its own bar (across it) the pointer goes before the tab leaves it
@@ -91,6 +93,19 @@ Tab_Out_Bar :: struct {
 	build:    u64,
 }
 
+@(private)
+Tab_Out_Move :: struct {
+	window: ^platform.Window,
+	at: [2]int,
+}
+
+@(private)
+Tab_Out_Picture_Work :: struct {
+	raw: render.Capture_Raw,
+	ready: bool,
+	references: int,
+}
+
 Tab_Out :: struct {
 	program:       Tab_Out_Program,
 	renderer:      ^render.Renderer, // the icon's picture is read from it (nil: an icon without the tab's picture)
@@ -110,11 +125,13 @@ Tab_Out :: struct {
 	place:       Tab_Out_Place,
 	window:      ^platform.Window, // the window carried or moved (Window, Carried)
 	window_grab: [2]int,
+	window_move: Maybe(Tab_Out_Move),
 	dropped:     bool, // a drop of the running system drag came to one of the program's windows
 	preview_drawn:  bool,
 	picture:        platform.Drag_Image, // the source window's frame at the lift (Icon)
 	picture_asked:  bool,
 	picture_ticket: ^render.Capture_Ticket, // identity of the capture across renderer surface changes
+	picture_work:   ^Tab_Out_Picture_Work, // owns the copied pixels while a worker converts them
 	picture_waited: int,
 	picture_pass:   u64, // the source build that last spent a readback attempt
 	picture_until:  time.Monotonic_Instant, // independent of source builds
@@ -191,9 +208,9 @@ tab_out_move :: proc(m: ^Tab_Out, pos: Vec2, threshold: [2]f32, detach: f32) {
 	if m.place != was { tab_out_say_place(m) }
 	if m.transport == .Window && m.started && m.window != nil {
 		if m.place.window != nil {
-			platform.move_window(m.window, TAB_OUT_OFF_SCREEN, TAB_OUT_OFF_SCREEN)
+			tab_out_move_request(m, {TAB_OUT_OFF_SCREEN, TAB_OUT_OFF_SCREEN})
 		} else if at, ok := tab_out_window_at(m); ok {
-			platform.move_window(m.window, at.x, at.y)
+			tab_out_move_request(m, at)
 		}
 	}
 }
@@ -210,9 +227,13 @@ tab_out_release :: proc(m: ^Tab_Out) {
 		e.kind, e.to = .Moved, m.place
 	} else {
 		e.kind = .New_Window
-		if at, ok := tab_out_window_at(m); ok && m.window != nil { platform.move_window(m.window, at.x, at.y) }
 		if m.window != nil {
-			if platform.positions_known(m.window) { r := platform.outer_rect(m.window); e.at = [2]int { r[0], r[1] } }
+			if at, ok := tab_out_window_at(m); ok {
+				tab_out_move_request(m, at)
+				e.at = at
+			} else {
+				e.at = platform.outer_origin_cached(m.window)
+			}
 		} else if at, ok := tab_out_window_at(m); ok {
 			e.at = at
 		}
@@ -333,7 +354,7 @@ tab_out_tell :: proc(m: ^Tab_Out) {
 tab_out_reset :: proc(m: ^Tab_Out) {
 	if m.picture_until != 0 { platform.wait_deadline_clear(m) }
 	tab_out_picture_abandon(m)
-	memory.free(m.picture.rgba, context.allocator)
+	memory.free(m.picture.rgba, os.heap_allocator())
 	m.phase, m.out, m.started, m.tab, m.dropped = .Idle, false, false, 0, false
 	m.from, m.place, m.window, m.window_grab    = {}, {}, nil, {}
 	m.preview_drawn = false
@@ -375,12 +396,12 @@ tab_out_hit :: proc(m: ^Tab_Out, pos: Vec2) -> Tab_Out_Place {
 	src := m.from.window
 	if p := tab_out_hit_window(m, src, pos); p.window != nil && !(m.out && src == m.window) { return p }
 	if src == nil || !platform.positions_known(src) do return {}
-	o      := platform.client_origin(src)
+	o      := platform.client_origin_cached(src).? or { return {} }
 	screen := pos + Vec2 {f32(o.x), f32(o.y)}
 
 	for b in collections.to_slice(&m.bars) {
 		if b.window == src || b.window == m.window || !platform.positions_known(b.window) { continue }
-		wo := platform.client_origin(b.window)
+		wo := platform.client_origin_cached(b.window).? or { continue }
 		if p := tab_out_hit_window(m, b.window, screen - Vec2 { f32(wo.x), f32(wo.y) }); p.window != nil { return p }
 	}
 
@@ -409,7 +430,7 @@ tab_out_hit_window :: proc(m: ^Tab_Out, win: ^platform.Window, pos: Vec2) -> Tab
 tab_out_window_at :: proc(m: ^Tab_Out) -> (at: [2]int, ok: bool) {
 	src := m.from.window
 	if src == nil || !platform.positions_known(src) do return
-	o      := platform.client_origin(src)
+	o      := platform.client_origin_cached(src).? or { return }
 	sx, sy := o.x + int(math.round(m.pointer.x)), o.y + int(math.round(m.pointer.y))
 	grab   := m.window_grab
 	if m.window == nil { grab = { int(m.grab.x), int(m.grab.y) } }
@@ -464,6 +485,7 @@ tab_out_bar :: proc(m: ^Tab_Out, win: ^platform.Window, id: u64, rect: Rect, edg
 
 // A window that closes: its bars go; the drag it carried ends.
 tab_out_window_gone :: proc(m: ^Tab_Out, win: ^platform.Window) {
+	if move, ok := m.window_move.?; ok && move.window == win { m.window_move = nil }
 	if m.phase != .Idle && (m.from.window == win || m.window == win) { tab_out_cancel(m) }
 
 	for i := m.bars.count - 1; i >= 0; i -= 1 {
@@ -490,7 +512,6 @@ tab_out_track :: proc(m: ^Tab_Out, s: ^State) {
 	if m.program.card != nil && m.picture_asked && tab_out_picture_bound(m) && m.renderer.capture.ticket == m.picture_ticket && m.renderer.capture.requested {
 		tab_out_picture_abandon(m)
 	}
-	tab_out_picture_poll(m)
 	if key_press(.Escape) { tab_out_cancel(m); return }
 	pos := mouse_pos()
 	if .Left not_in s.buttons_down {
@@ -501,7 +522,7 @@ tab_out_track :: proc(m: ^Tab_Out, s: ^State) {
 			pos = e.pos
 		}
 	}
-	tab_out_move(m, pos, platform.drag_threshold(m.from.window), TAB_OUT_DETACH_EM * font_size())
+	tab_out_move(m, pos, s.chrome_window.drag_threshold, TAB_OUT_DETACH_EM * font_size())
 	if m.picture_asked { s.anim_busy = true; wake_within(s, 1) }
 	if .Left not_in s.buttons_down { tab_out_release(m) }
 }
@@ -568,10 +589,23 @@ tab_out_card :: proc(m: ^Tab_Out, win: ^platform.Window) {
 ////////////////////////////////
 // between frames: the transport
 
+@(private = "file")
+tab_out_move_request :: proc(m: ^Tab_Out, at: [2]int) {
+	if platform.is_offscreen(m.window) {
+		m.window.off_place[0], m.window.off_place[1] = at.x, at.y
+		return
+	}
+	m.window_move = Tab_Out_Move {m.window, at}
+}
+
 // Between two frames (never inside a build): tells the program a drag's end (Tab_Out_Program.ended), and starts the
 // transport of a tab that left its bar. A system drag (Carried, Icon) blocks here until its release; its end is told
 // before this returns.
 tab_out_run :: proc(m: ^Tab_Out) {
+	if move, ok := m.window_move.?; ok {
+		m.window_move = nil
+		platform.move_window(move.window, move.at.x, move.at.y)
+	}
 	tab_out_tell(m)
 	defer tab_out_tell(m)
 	if m.phase != .Lifted || !m.out || m.started do return
@@ -585,7 +619,7 @@ tab_out_run :: proc(m: ^Tab_Out) {
 		if m.program.open != nil { m.window, m.window_grab = m.program.open(m.program.user, m.tab) }
 		tab_out_system_drag(m, nil)
 	case .Icon:
-		tab_out_picture_poll(m)
+		tab_out_capture_step(m)
 		if m.picture_asked && m.picture_waited <= TAB_OUT_PICTURE_FRAMES {
 			now := time.monotonic_now()
 			if m.picture_until == 0 {
@@ -618,17 +652,31 @@ tab_out_picture_request :: proc(m: ^Tab_Out, rect: [4]int) {
 @(private = "file")
 tab_out_picture_abandon :: proc(m: ^Tab_Out) {
 	render.capture_abandon(m.renderer, &m.picture_ticket)
+	if work := m.picture_work; work != nil {
+		m.picture_work = nil
+		tab_out_picture_work_release(work)
+	}
 	m.picture_asked = false
 }
 
-@(private)
-tab_out_picture_poll :: proc(m: ^Tab_Out) {
-	if !m.picture_asked || !tab_out_picture_bound(m) do return
+// Collect the picture after submitting the source frame, while its surface is still bound. The host can call this
+// before switching surfaces. tab_out_run also collects it before starting the drag.
+tab_out_capture_step :: proc(m: ^Tab_Out) {
+	if !m.picture_asked do return
+	if work := m.picture_work; work != nil {
+		if intrinsics.atomic_load(&work.ready) {
+			m.picture = {work.raw.pixels, work.raw.size, {}}
+			work.raw.pixels = nil
+			tab_out_picture_abandon(m)
+		}
+		return
+	}
+	if !tab_out_picture_bound(m) do return
 	if m.renderer.capture.ticket != m.picture_ticket {
 		tab_out_picture_abandon(m)
 		return
 	}
-	pixels, size, status := render.capture_poll(m.renderer)
+	raw, status := render.capture_poll_raw(m.renderer, os.heap_allocator(), submitted_only = true)
 	switch status {
 	case .Pending:
 		if m.out && (m.picture_waited == 0 || m.picture_pass != m.tracked) {
@@ -636,11 +684,36 @@ tab_out_picture_poll :: proc(m: ^Tab_Out) {
 			m.picture_pass    = m.tracked
 		}
 	case .Ready:
-		tab_out_picture_abandon(m)
-		m.picture = {pixels, size, {}}
+		render.capture_abandon(m.renderer, &m.picture_ticket)
+		work := memory.new(Tab_Out_Picture_Work, os.heap_allocator()) or {
+			memory.free(raw.pixels, os.heap_allocator())
+			m.picture_asked = false
+			return
+		}
+		work^ = {.raw, references = 2}
+		m.picture_work = work
+		if !chore_submit(tab_out_picture_convert, work) {
+			tab_out_picture_work_release(work)
+			tab_out_picture_abandon(m)
+		}
 	case .Failed, .None:
 		tab_out_picture_abandon(m)
 	}
+}
+
+@(private = "file")
+tab_out_picture_convert :: proc(data: rawptr) {
+	work := (^Tab_Out_Picture_Work)(data)
+	work.raw.pixels = render.capture_raw_finish(work.raw)
+	intrinsics.atomic_store(&work.ready, true)
+	tab_out_picture_work_release(work)
+}
+
+@(private = "file")
+tab_out_picture_work_release :: proc(work: ^Tab_Out_Picture_Work) {
+	if intrinsics.atomic_sub(&work.references, 1) != 1 do return
+	memory.free(work.raw.pixels, os.heap_allocator())
+	memory.free(work, os.heap_allocator())
 }
 
 // Add the shadow after capture so it cannot contain neighbouring pixels.

@@ -25,9 +25,10 @@ ui.task(&app.ui, save_work, save_done, new_clone(Save{path = path, text = text})
 
 | Procedure | |
 |---|---|
-| `task(s, work, done, data, lost = nil)` | `work(data)` on the chores, then `done(data, 0)` on `s`'s thread at its next build (ui.post; the window wakes). Called on the interface's thread. When `s` is destroyed by then, `done` never runs and `lost(data)` does, on the thread that found it out. `done` nil: nothing comes back |
-| `chores()` | the program's pool for that: `CHORES_THREADS` threads, up to `CHORES_GROW` more while some hang; started at its first use, and again at the first use after `chores_stop` |
-| `chores_stop(bound = CHORES_STOP_BOUND)` | at the program's end, before `ui.destroy`: the work waiting runs (its results are posted), then the threads are joined, within `bound` (2 s; 0: no bound). False: a chore that hangs was left to the process's end. While the stop drains, an ask (a chore asking for one more) is refused, as after the end; once it is over, a later task starts the chores again: a second app in the same process (a test after a test) gets its answers |
+| `task(s, work, done, data, lost = nil)` | Submit `work(data)` to the chores. `done(data, 0)` runs on the interface thread at the start of the State's next build. If submission fails or the State closes before delivery, `lost(data)` runs instead. When `done` is nil, the job posts no result. |
+| `chore_submit(work, data, options = {})` | Submit immediate work without posting a result. False leaves ownership of `data` with the caller. The submission ring can be full, disabled or closed. |
+| `chores()` | Get or start the program's pool. `ui.init` starts it before the first build. Call `chores()` before submitting work from an application with no State. |
+| `chores_stop(bound = CHORES_STOP_BOUND)` | Close submissions, drain accepted work and join the workers. False means a worker exceeded the time limit. A later `chores()` starts a new pool. |
 
 The data of a task is the caller's until `done` or `lost` runs: allocate it with an allocator other threads may use
 (the heap), not the frame's temporary memory.
@@ -155,6 +156,8 @@ own order (a pool per connection; the pictures last asked for first).
 |---|---|
 | `start(p, Pool_Options)` | `threads` started now (0: none, see below), `grow` more while all are held for `stuck` (1 s), an added one ending after `extra_idle` (5 s) with nothing to do; `newest_first`; `clock` a test's clock |
 | `add(p, work, data, Add_Options{after_ms, urgent, priority})` | Queue work in arrival order or newest first. Give urgent work priority. Delay a job with `after_ms`. Returns false after `stop` begins. |
+| `submit(p, work, data, Add_Options{urgent, priority})` | Submit immediate work without locking or waking a worker on the caller's thread. Set `Pool_Options.submission_capacity` to enable it. False leaves ownership of `data` with the caller. |
+| `Pool_Options.submission_capacity` | Maximum pending submissions. One idle worker checks the ring every 4 ms. A busy pool admits work when a worker becomes available. |
 | `stop(p, lost = nil, bound = 0)` | without `lost`, what waits runs first (timed work too); with it, what waits does not run and `lost` gets its data (as `ui.task`'s `lost`). The threads are joined: work that hangs holds the stop, unless `bound` > 0: then it returns false after that long and leaves the pool to the process's end (a later `stop` joins it) |
 | `job_ask(p, &job, Add_Options{})` | a run of a `Job{work, data}`: asked while one waits, nothing more; asked while it runs, one more run after it |
 | `job_busy(p, &job)` | a run waits or goes on |

@@ -48,6 +48,8 @@ and its memory, the views, the texts in the user's language.
   so generation needs no second command and CI still detects edits to the generated file.
 - Formula shares immutable `#load` data across inlined calls and compiler workers. Keep font data in its owning module.
   The compiler can then emit one copy per binary without a runtime font registry.
+- Window controls queue commands on their window. The native event pump sends them in order so a build cannot enter
+  the compositor connection or the native window procedure.
 
 ## File Index
 

@@ -801,7 +801,7 @@ Fake_Target_Client :: struct {
 	take:       bool, // the app takes the drop (drop_set_effect at Drop_Enter)
 	kinds:      collections.Array(Event_Kind),
 	link_error: i32, // wl_display_get_error after the drag (0: still connected)
-	flushed:    bool,
+	queued:     bool,
 	other_target: bool,
 }
 
@@ -855,8 +855,14 @@ run_fake_wayland_drop :: proc(t: ^testing.T, take: bool, order: Fake_Action_Orde
 			wl.display_roundtrip(wlc.display) // (its sync starts the drag)
 			// the app's loop, until the drag over it ended (a bound, not a delay: each poll returns on an event)
 			start := time.monotonic_now()
+			refused := false
 
 			loop: for time.duration_seconds(time.monotonic_since(start)) < 5 && wlc.link == .Connected {
+				if c.srv.refuse_late && !refused && c.srv.typed_seen.load() {
+					if other != nil { drop_set_effect(other, .Move) }
+					drop_set_effect(w, nil)
+					refused = true
+				}
 				for ev in poll_events(w, true, 50) {
 					#partial switch ev.kind {
 					case .Drop_Enter, .Drop_Over, .Drop_Leave, .Drop:
@@ -865,22 +871,7 @@ run_fake_wayland_drop :: proc(t: ^testing.T, take: bool, order: Fake_Action_Orde
 						if ev.kind == .Drop_Enter && c.take {
 							drop_set_effect(w, .Copy)
 							drop_set_effect(w, .Copy)
-							// Only the setter can flush here: the event pump stays idle until the server sees the answer.
-							deadline := time.monotonic_now()
-
-							for !c.srv.typed_seen.load() && time.duration_seconds(time.monotonic_since(deadline)) < 2 { thread.yield() }
-
-							c.flushed = c.srv.typed_seen.load()
-							if c.srv.refuse_late && c.flushed {
-								if other != nil { drop_set_effect(other, .Move) }
-								drop_set_effect(w, nil)
-								deadline = time.monotonic_now()
-
-								for !c.srv.refusal_seen.load() && time.duration_seconds(time.monotonic_since(deadline)) < 2 { thread.yield() }
-
-								c.flushed = c.srv.refusal_seen.load()
-							}
-							if !c.flushed do break loop
+							c.queued = wlc.dnd_answer_pending && !wlc.dnd_typed
 						}
 						if ev.kind == .Drop || ev.kind == .Drop_Leave {
 							drop_set_effect(w, .Move)
@@ -913,7 +904,7 @@ run_fake_wayland_drop :: proc(t: ^testing.T, take: bool, order: Fake_Action_Orde
 	thread.destroy(client)
 	thread.join(server)
 	thread.destroy(server)
-	cli = {kinds = c.kinds, link_error = c.link_error, flushed = c.flushed, other_target = c.other_target}
+	cli = {kinds = c.kinds, link_error = c.link_error, queued = c.queued, other_target = c.other_target}
 	return
 }
 
@@ -921,7 +912,7 @@ run_fake_wayland_drop :: proc(t: ^testing.T, take: bool, order: Fake_Action_Orde
 Fake_Client_Target_Result :: struct {
 	kinds:        collections.Array(Event_Kind),
 	link_error:   i32,
-	flushed:      bool,
+	queued:       bool,
 	other_target: bool,
 }
 
@@ -956,7 +947,7 @@ wayland_drop_needs_a_current_action :: proc(t: ^testing.T) {
 		one    := []Event_Kind {.Drop_Enter, .Drop_Leave}
 		two    := []Event_Kind {.Drop_Enter, .Drop_Leave, .Drop_Enter, .Drop_Leave}
 		testing.expectf(t, slice.equal(events, order == .Revoked ?one: two), "{}: {}", order, events)
-		testing.expect(t, cli.flushed, "the setter flushed without an event pump")
+		testing.expect(t, cli.queued, "the setter queues the effect until the pump")
 		testing.expect(t, srv.dropped && slice.contains(reqs, Fake_Offer_Request.Accept_Typed))
 		testing.expect(t, !slice.contains(reqs, Fake_Offer_Request.Receive))
 		testing.expect(t, !slice.contains(reqs, Fake_Offer_Request.Finish))
@@ -979,7 +970,7 @@ wayland_drop_taken_finishes_then_destroys :: proc(t: ^testing.T) {
 		testing.expect(t, srv.accepted_uris && srv.received_uris, "accept and receive the file list")
 		want := []Fake_Offer_Request {.Set_Actions, .Accept_None, .Set_Actions, .Accept_Typed, .Receive, .Finish, .Destroy}
 		testing.expectf(t, slice.equal(reqs, want), "offer requests: got {}, want {}", reqs, want)
-		testing.expect(t, cli.flushed, "the setter flushed without an event pump")
+		testing.expect(t, cli.queued, "the setter queues the effect until the pump")
 		testing.expect(t, !srv.finish_error, "no invalid_finish posted")
 		testing.expect_value(t, cli.link_error, i32(0))
 		testing.expectf(t, slice.equal(collections.to_slice(&cli.kinds), []Event_Kind {.Drop_Enter, .Drop}), "enter and drop without motion: {}", collections.to_slice(&cli.kinds))
@@ -995,7 +986,7 @@ wayland_late_refusal_updates_the_offer_without_motion :: proc(t: ^testing.T) {
 	want := []Fake_Offer_Request {.Set_Actions, .Accept_None, .Set_Actions, .Accept_Typed, .Set_Actions, .Accept_None, .Destroy}
 	testing.expectf(t, slice.equal(reqs, want), "offer requests: got {}, want {}", reqs, want)
 	testing.expect(t, cli.other_target, "the second Wayland drop target was enabled")
-	testing.expect(t, cli.flushed && srv.dropped && !srv.finish_error)
+	testing.expect(t, cli.queued && srv.refusal_seen.load() && srv.dropped && !srv.finish_error)
 	testing.expect_value(t, cli.link_error, i32(0))
 	testing.expectf(t, slice.equal(collections.to_slice(&cli.kinds), []Event_Kind {.Drop_Enter, .Drop_Leave}), "enter and leave without motion: {}", collections.to_slice(&cli.kinds))
 }

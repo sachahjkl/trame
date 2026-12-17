@@ -45,6 +45,8 @@ Native_Window :: struct {
 	stats:        Pump_Stats,
 	clip_seen:    u32, // clipboard_changed: the count last told, plus one (0: not asked yet)
 	clip_reads:   collections.Array(Clip_Read), // clipboard_request's reads of another client's clipboard, the first one running
+	clip_commands: collections.Array(Clip_Command),
+	notify_commands: collections.Array(Notify_Command),
 	buttons_down: Mouse_Buttons,
 	// the frame of an integrated title bar: the resize band under the pointer, the last caption press
 	frame_hover:  Hit,
@@ -261,6 +263,9 @@ destroy_window :: proc(w: ^Window) {
 	if w.destroy_hook != nil { w.destroy_hook(w, w.destroy_hook_user) }
 	clipboard_watch(w, false)
 	clip_reads_drop(w) // (before the backend's state goes: an X11 read is its)
+	clip_commands_drop(w)
+	notify_commands_drop(w)
+	window_commands_free(&w.commands)
 	idle_release_window(w)
 	tray_destroy_all(w)
 	notify_detach(w)
@@ -420,10 +425,17 @@ is_minimized :: proc(w: ^Window) -> bool { return w.show == .Minimized }
 
 is_fullscreen :: proc(w: ^Window) -> bool { return w.show == .Fullscreen }
 
-is_integrated_title :: proc(w: ^Window) -> bool { return w.integrated }
+is_integrated_title :: proc(w: ^Window) -> bool { return w.title_pending.? or_else w.integrated }
 
+// Sends the request from poll_events, where the Wayland and X11 connections are pumped.
+@(nonblocking)
 minimize :: proc(w: ^Window) {
 	if w.offscreen { w.show = .Minimized; return }
+	window_command_queue(w, .Minimize)
+}
+
+@(private = "file")
+minimize_pump :: proc(w: ^Window) {
 	switch w.backend {
 	case .Wayland: wl_minimize(w)
 	case .X11: x11_minimize(w)
@@ -431,9 +443,10 @@ minimize :: proc(w: ^Window) {
 	}
 }
 
+@(nonblocking)
 toggle_maximize :: proc(w: ^Window) {
 	if w.offscreen { w.show = w.show == .Maximized ? .Normal: .Maximized; return }
-	set_maximized(w, w.show != .Maximized)
+	window_command_queue(w, .Toggle_Maximize)
 }
 
 // (the state changes when the server says it did)
@@ -446,24 +459,45 @@ set_maximized :: proc(w: ^Window, on: bool) {
 	}
 }
 
-request_close :: proc(w: ^Window) {
-	if w.offscreen { inject_event(w, Event { kind = .Close }); return }
-	// the app sees a .Close event and decides; a backend has no "ask to close" of its own, so queue it directly
-	inject_event(w, Event {kind = .Close})
-	wake(w)
-}
+@(nonblocking)
+request_close :: proc(w: ^Window) { window_command_queue(w, .Close) }
 
+// The event pump applies the request before taking the next native batch.
+@(nonblocking)
 set_fullscreen :: proc(w: ^Window, on: bool) {
 	if w.offscreen {
 		if on { w.show = .Fullscreen } else if w.show == .Fullscreen { w.show = .Normal }
 		return
 	}
-	if (w.show == .Fullscreen) == on do return
+	window_command_queue(w, on ? .Fullscreen: .Exit_Fullscreen)
+}
+
+@(private = "file")
+fullscreen_pump :: proc(w: ^Window, on: bool) {
 	w.display_stale = true
 	switch w.backend {
 	case .Wayland: wl_set_fullscreen(w, on)
 	case .X11: x11_set_fullscreen(w, on)
 	case .None:
+	}
+}
+
+@(private = "file")
+window_commands_pump :: proc(w: ^Window) {
+	if w.commands.count == 0 do return
+	commands := window_commands_take(w)
+	defer window_commands_free(&commands)
+	for request in collections.to_slice(&commands) {
+		switch request.command {
+		case .Minimize: minimize_pump(w)
+		case .Toggle_Maximize: set_maximized(w, w.show != .Maximized)
+		case .Fullscreen: fullscreen_pump(w, true)
+		case .Exit_Fullscreen: fullscreen_pump(w, false)
+		case .Integrated_Title: title_pump(w, true)
+		case .System_Title: title_pump(w, false)
+		case .Close: inject_event(w, {kind = .Close})
+		case .Taskbar: taskbar_apply(w, request.taskbar)
+		}
 	}
 }
 
@@ -480,11 +514,11 @@ system_title_available :: proc(w: ^Window) -> bool {
 	return false
 }
 
-set_integrated_title :: proc(w: ^Window, on: bool) {
+@(private = "file")
+title_pump :: proc(w: ^Window, on: bool) {
 	if w.integrated == on do return
 	w.integrated = on
 	chrome_regions_clear(&w.chrome)
-	if w.offscreen do return
 	switch w.backend {
 	case .Wayland: wl_set_decorations(w, !on)
 	case .X11: x11_set_decorations(w, !on)
@@ -621,7 +655,11 @@ poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
 
 	if !w.keep_events { drop_returned(w) }
 	w.keep_events = false
+	wait := wait && w.commands.count == 0 && w.clip_commands.count == 0 && w.notify_commands.count == 0
 	limit        := wait ?wait_deadline_bound(timeout_ms): timeout_ms
+	window_commands_pump(w)
+	clip_commands_pump(w)
+	notify_commands_pump(w)
 
 	if w.offscreen {
 		if wait && w.events.count == 0 && w.injected.count == 0 { off_wait(w, limit) }
@@ -817,7 +855,7 @@ vblank_timing :: proc(h: Surface_Handles) -> (v: Vblank_Timing, ok: bool) {
 @(private)
 wait_is_over :: proc(w: ^Window) -> bool {
 	// (a repaint of a hidden window shows nothing: its request waits for the show)
-	return w.events.count > w.returned || w.injected.count > 0 || (w.paint_requested && w.show != .Hidden)
+	return w.commands.count > 0 || w.clip_commands.count > 0 || w.notify_commands.count > 0 || w.events.count > w.returned || w.injected.count > 0 || (w.paint_requested && w.show != .Hidden)
 }
 
 @(private) Pollfd :: struct { fd: i32, events: i16, revents: i16 }

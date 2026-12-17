@@ -20,6 +20,8 @@
 
 time :: #import "std:temporal"
 #import "std:collections"
+@(require) #import "std:memory" // window commands on Linux and Windows
+@(require) #import "std:os" // window commands on Linux and Windows
 #import "base:target"
 
 @(private) DPI_BASE :: 96 // dpi of a scale of 1 (dpi_scale is dpi / 96)
@@ -233,11 +235,19 @@ input_defaults :: proc() -> Input_Defaults { return input_defaults_set.? or_else
 
 os_animations_enabled :: proc() -> bool {
 	animations_watch()
+	return os_animations_enabled_cached()
+}
+
+// Read the last published value after os_animations_enabled starts the watch.
+@(nonblocking)
+os_animations_enabled_cached :: proc() -> bool {
 	return !animations_off.load()
 }
 
-@(private)
-animations_set :: proc(on: bool) { animations_off.store(!on) }
+#if target.OS != .Modus {
+	@(private)
+	animations_set :: proc(on: bool) { animations_off.store(!on) }
+}
 
 // Bumped each time the system's light / dark preference may have changed (Windows: WM_SETTINGCHANGE "ImmersiveColorSet";
 // Linux: the appearance portal's SettingChanged). An app that follows dark_mode_preferred keeps the last value it saw and
@@ -246,11 +256,31 @@ animations_set :: proc(on: bool) { animations_off.store(!on) }
 
 color_scheme_serial :: proc() -> u32 {
 	color_scheme_watch()
+	return color_scheme_serial_cached()
+}
+
+// Read the serial without starting the system watch.
+@(nonblocking)
+color_scheme_serial_cached :: proc() -> u32 {
 	return scheme_serial.load()
 }
 
-@(private)
-color_scheme_bump :: proc() { _ = scheme_serial.add(1) }
+// Read the last published preference. Call dark_mode_preferred before the first frame to prime the cache.
+@(nonblocking)
+dark_mode_cached :: proc() -> bool {
+	#if target.OS == .Linux || target.OS == .Windows {
+		return scheme_dark.load() == SCHEME_DARK
+	} else #if target.OS == .Modus {
+		return !modus_light.load()
+	} else {
+		return false
+	}
+}
+
+#if target.OS != .Modus {
+	@(private)
+	color_scheme_bump :: proc() { _ = scheme_serial.add(1) }
+}
 
 Custom_Cursor_Error :: enum u8 {
 	None,
@@ -290,6 +320,7 @@ Window :: struct {
 	keys_down:    Keys, // pressed in this window and not yet released
 	size:         [2]int, // client size in pixels
 	outer_position: Maybe([2]int), // Last reported screen position. Reading it never queries the window server.
+	client_position: Maybe([2]int), // Last reported client origin in screen pixels.
 	dpi_scale:      f32,
 	focused:        bool,
 	active:         bool, // the foreground window (title bars of inactive windows are drawn dimmed)
@@ -302,9 +333,55 @@ Window :: struct {
 	destroy_hook_user: rawptr,
 	shown_again:       u32, // counts the show_window calls that brought back a hidden window (the host remakes its swap chain then)
 	clip_request_id:   u64, // the id of the last clipboard_request
+	commands:          collections.Array(Window_Request), // consumed by the native event pump
+	title_pending:     Maybe(bool), // let builds select the requested title before the native change runs
 	taskbar: Taskbar_State, // what its taskbar button shows
 	taskbar_offscreen_entry: bool, // an offscreen window's launcher entry goes to the bus (taskbar_offscreen_entry: tests)
 	woken: bool, // platform.wake arrived since the last frame (distinguishes app wakes from WinEvents while occluded)
+}
+
+@(private)
+Window_Command :: enum u8 { Minimize, Toggle_Maximize, Fullscreen, Exit_Fullscreen, Integrated_Title, System_Title, Close, Taskbar }
+
+@(private)
+Window_Request :: struct {
+	command: Window_Command,
+	taskbar: Taskbar_Update,
+}
+
+#if target.OS == .Linux || target.OS == .Windows {
+	// Report the requested title immediately. Apply native decoration changes in order at the next poll.
+	@(nonblocking)
+	set_integrated_title :: proc(w: ^Window, on: bool) {
+		if is_integrated_title(w) == on do return
+		if w.offscreen {
+			w.integrated = on
+			chrome_regions_clear(&w.chrome)
+		} else if window_command_queue(w, on ? .Integrated_Title: .System_Title) {
+			w.title_pending = on
+		}
+	}
+
+	// Keep native calls out of builds and preserve the order of requests made in one build.
+	@(private)
+	window_command_queue :: proc(w: ^Window, command: Window_Command, taskbar: Taskbar_Update = {}) -> bool {
+		if w.commands.allocator.procedure == nil { w.commands.allocator = os.heap_allocator() }
+		return collections.append(&w.commands, Window_Request {.command, .taskbar}) == nil
+	}
+
+	@(private)
+	window_commands_take :: proc(w: ^Window) -> collections.Array(Window_Request) {
+		commands := w.commands
+		w.commands = {}
+		w.title_pending = nil
+		return commands
+	}
+
+	@(private)
+	window_commands_free :: proc(commands: ^collections.Array(Window_Request)) {
+		for request in collections.to_slice(commands) { memory.free(request.taskbar.state.words, os.heap_allocator()) }
+		collections.destroy(commands)
+	}
 }
 
 // `fn(w, user)` runs when `w` is destroyed, before it is freed (nil: nothing). One per window: returns what was there. For
@@ -464,16 +541,18 @@ event_is_input :: proc(k: Event_Kind) -> bool {
 
 WAIT_SLOT_MARGIN_MS :: 2 // the timer that ends a slot's wait is what ends it: this limit is a net under it
 
-// A key or a button came and is not handed out yet: what ends the wait of a slot. (Not a pointer that moves, nor the wheel.)
-@(private)
-press_waits :: proc(w: ^Window) -> bool {
-	for e in collections.to_slice(&w.events) {
-		#partial switch e.kind {
-		case .Key_Press, .Text, .Mouse_Press, .Mouse_Release, .Pointer_Down, .Pointer_Up: return true
+#if target.OS != .Modus {
+	// A key or a button came and is not handed out yet: what ends the wait of a slot. (Not a pointer that moves, nor the wheel.)
+	@(private)
+	press_waits :: proc(w: ^Window) -> bool {
+		for e in collections.to_slice(&w.events) {
+			#partial switch e.kind {
+			case .Key_Press, .Text, .Mouse_Press, .Mouse_Release, .Pointer_Down, .Pointer_Up: return true
+			}
 		}
-	}
 
-	return false
+		return false
+	}
 }
 
 // Whether the user's input waits, without taking it: what arrived is read (without waiting) and kept for the next
@@ -488,6 +567,20 @@ input_pending :: proc(w: ^Window) -> bool {
 	w.keep_events = true
 	w.returned    = 0 // (kept, not read: a wait does not sleep over them)
 	return pending
+}
+
+// The most recent client origin reported by the backend, without querying the window system.
+client_origin_cached :: proc(w: ^Window) -> Maybe([2]int) {
+	if w == nil do return nil
+	if w.offscreen do return [2]int {w.off_place[0], w.off_place[1]}
+	return w.client_position
+}
+
+// The most recent outer origin reported by the backend, without querying the window system.
+outer_origin_cached :: proc(w: ^Window) -> Maybe([2]int) {
+	if w == nil do return nil
+	if w.offscreen do return [2]int {w.off_place[0], w.off_place[1]}
+	return w.outer_position
 }
 
 // The title bar the app drew this frame (client pixels): copied, the caller keeps its regions.
@@ -543,91 +636,93 @@ pump_stats :: proc(w: ^Window) -> Pump_Stats { return w.stats }
 // and is_closed says so again.
 cancel_close :: proc(w: ^Window) { w.closed = false }
 
-// A button's change, in the set the window keeps. False for a release of a button not held here: pressed elsewhere, or
-// already released when the pointer was taken. It says nothing to the app.
-@(private)
-button_changes :: proc(w: ^Window, b: Mouse_Button, press: bool) -> bool {
-	if press { w.buttons_down += { b }; return true }
-	if b not_in w.buttons_down do return false
-	w.buttons_down -= {b}
-	return true
-}
-
-// A key's change, in the set the window keeps. False for a release of a key not held here: pressed elsewhere (the Alt of an
-// Alt+Tab that brought the window), or already released when the focus left.
-@(private)
-key_changes :: proc(w: ^Window, k: Key, press: bool) -> bool {
-	if press { w.keys_down += { k }; return true }
-	if k not_in w.keys_down do return false
-	w.keys_down -= {k}
-	return true
-}
-
-// The focus left with keys held: their releases go elsewhere, they are made here.
-@(private)
-keys_released :: proc(w: ^Window, mods: Modifiers) {
-	down       := w.keys_down
-	w.keys_down = {}
-
-	for k in down { _ = collections.append(&w.events, Event { kind = .Key_Release, key = k, .mods, stamp = time.monotonic_now() }) }
-}
-
-// The pointer was taken with buttons held (a capture lost, a grab, the compositor): their releases will not come, they
-// are made here, or what is under the press stays pressed for good.
-@(private)
-buttons_released :: proc(w: ^Window, pos: [2]f32, mods: Modifiers) {
-	down := w.buttons_down
-	w.buttons_down = {}
-
-	for b in down { _ = collections.append(&w.events, Event { kind = .Mouse_Release, button = b, .pos, .mods, stamp = time.monotonic_now(), lost = true }) }
-}
-
-// What poll_events returns: a copy, which stays whole while the app reads it. What runs from an event may pump the system
-// (a paste on X11, drag_start), and what comes then is appended to w.events, which may move.
-@(private)
-hand_out :: proc(w: ^Window) -> []Event {
-	w.returned = w.events.count
-	collections.clear(&w.batch)
-	_ = collections.append_slice(&w.batch, collections.to_slice(&w.events))
-	return collections.to_slice(&w.batch)
-}
-
-// Removes the events the last poll_events handed out (they have been read); the ones queued since stay.
-@(private)
-drop_returned :: proc(w: ^Window) {
-	n         := min(w.returned, w.events.count)
-	w.returned = 0
-	if n == 0 do return
-
-	for &e in collections.to_slice(&w.events)[:n] { if e.kind == .Clipboard_Data { clipboard_reply_free(&e.clipboard) } }
-
-	copy(collections.to_slice(&w.events), collections.to_slice(&w.events)[n:])
-	_ = collections.resize(&w.events, w.events.count - n)
-}
-
-// Frees what the window's events not handed out hold (a clipboard reply), before the window goes.
-@(private)
-events_release :: proc(w: ^Window) {
-	for &e in collections.to_slice(&w.events) { if e.kind == .Clipboard_Data { clipboard_reply_free(&e.clipboard) } }
-
-	collections.clear(&w.events)
-}
-
-@(private)
-take_injected :: proc(w: ^Window) {
-	if w.injected.count == 0 do return
-	now := time.monotonic_now()
-
-	for &e in collections.to_slice(&w.injected) {
-		e.stamp    = now
-		e.injected = true
-		if e.kind == .Close { w.closed = true } // as WM_CLOSE: a loop that tests is_closed ends
-		// (a reply made by a test, of another program's clipboard: its strings become the window's, as a real one's)
-		if e.kind == .Clipboard_Data { e.clipboard = clipboard_reply_clone(e.clipboard) }
-		_ = collections.append(&w.events, e)
+#if target.OS != .Modus {
+	// A button's change, in the set the window keeps. False for a release of a button not held here: pressed elsewhere, or
+	// already released when the pointer was taken. It says nothing to the app.
+	@(private)
+	button_changes :: proc(w: ^Window, b: Mouse_Button, press: bool) -> bool {
+		if press { w.buttons_down += { b }; return true }
+		if b not_in w.buttons_down do return false
+		w.buttons_down -= {b}
+		return true
 	}
 
-	collections.clear(&w.injected)
+	// A key's change, in the set the window keeps. False for a release of a key not held here: pressed elsewhere (the Alt of an
+	// Alt+Tab that brought the window), or already released when the focus left.
+	@(private)
+	key_changes :: proc(w: ^Window, k: Key, press: bool) -> bool {
+		if press { w.keys_down += { k }; return true }
+		if k not_in w.keys_down do return false
+		w.keys_down -= {k}
+		return true
+	}
+
+	// The focus left with keys held: their releases go elsewhere, they are made here.
+	@(private)
+	keys_released :: proc(w: ^Window, mods: Modifiers) {
+		down       := w.keys_down
+		w.keys_down = {}
+
+		for k in down { _ = collections.append(&w.events, Event { kind = .Key_Release, key = k, .mods, stamp = time.monotonic_now() }) }
+	}
+
+	// The pointer was taken with buttons held (a capture lost, a grab, the compositor): their releases will not come, they
+	// are made here, or what is under the press stays pressed for good.
+	@(private)
+	buttons_released :: proc(w: ^Window, pos: [2]f32, mods: Modifiers) {
+		down := w.buttons_down
+		w.buttons_down = {}
+
+		for b in down { _ = collections.append(&w.events, Event { kind = .Mouse_Release, button = b, .pos, .mods, stamp = time.monotonic_now(), lost = true }) }
+	}
+
+	// What poll_events returns: a copy, which stays whole while the app reads it. What runs from an event may pump the system
+	// (a paste on X11, drag_start), and what comes then is appended to w.events, which may move.
+	@(private)
+	hand_out :: proc(w: ^Window) -> []Event {
+		w.returned = w.events.count
+		collections.clear(&w.batch)
+		_ = collections.append_slice(&w.batch, collections.to_slice(&w.events))
+		return collections.to_slice(&w.batch)
+	}
+
+	// Removes the events the last poll_events handed out (they have been read); the ones queued since stay.
+	@(private)
+	drop_returned :: proc(w: ^Window) {
+		n         := min(w.returned, w.events.count)
+		w.returned = 0
+		if n == 0 do return
+
+		for &e in collections.to_slice(&w.events)[:n] { if e.kind == .Clipboard_Data { clipboard_reply_free(&e.clipboard) } }
+
+		copy(collections.to_slice(&w.events), collections.to_slice(&w.events)[n:])
+		_ = collections.resize(&w.events, w.events.count - n)
+	}
+
+	// Frees what the window's events not handed out hold (a clipboard reply), before the window goes.
+	@(private)
+	events_release :: proc(w: ^Window) {
+		for &e in collections.to_slice(&w.events) { if e.kind == .Clipboard_Data { clipboard_reply_free(&e.clipboard) } }
+
+		collections.clear(&w.events)
+	}
+
+	@(private)
+	take_injected :: proc(w: ^Window) {
+		if w.injected.count == 0 do return
+		now := time.monotonic_now()
+
+		for &e in collections.to_slice(&w.injected) {
+			e.stamp    = now
+			e.injected = true
+			if e.kind == .Close { w.closed = true } // as WM_CLOSE: a loop that tests is_closed ends
+			// (a reply made by a test, of another program's clipboard: its strings become the window's, as a real one's)
+			if e.kind == .Clipboard_Data { e.clipboard = clipboard_reply_clone(e.clipboard) }
+			_ = collections.append(&w.events, e)
+		}
+
+		collections.clear(&w.injected)
+	}
 }
 
 // Whether Windows windows keep their GDI redirection surface (no WS_EX_NOREDIRECTIONBITMAP) because the active renderer

@@ -17,6 +17,11 @@ if .Image in fmts {
 }
 ```
 
+## Writing from a build
+
+Use `clipboard_set_later(w, content)` on the window's thread. It copies the content and queues publication for
+`poll_events` on Linux and Windows. The return value reports whether the window accepted the request.
+
 ## Reading without waiting
 
 Another program owns what it copied: a read asks it, and it may be slow or hung. `get_clipboard` and the

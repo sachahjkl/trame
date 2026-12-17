@@ -18,9 +18,9 @@
 // screen.
 //
 // Nothing is read or written on the interface thread: reading the state, Install, Uninstall and the folder picker run on
-// a thread of the dialog's, one at a time; meanwhile the dialog says so and its buttons wait, and the end of the work
-// wakes the program (ui.post to the State of the dialog's last frame: destroy the dialog before that State). While the dialog is open, the places of the install are watched (desktop.watch_start, started and stopped on a thread of
-// its own: setup.watching): what changes them elsewhere (another copy, the system's settings, a file removed by hand) is read again at once.
+// the worker pool, one at a time; meanwhile the dialog says so and its buttons wait, and the end of the work
+// wakes the program (destroy the dialog before its UI State). The worker pool opens and closes the native watch.
+// While the dialog is open, a change to the install marks the facts stale and wakes the next frame.
 //
 // The events tell the program what to keep (Choice_*) and when to end (Launched: the installed copy runs).
 
@@ -29,7 +29,6 @@ fmt :: #import "std:format"
 #import "std:slice"
 #import "std:strings"
 #import "std:sync"
-thread :: #import "std:threads"
 base :: #import "../base"
 desktop :: #import "../desktop"
 i18n :: #import "../i18n"
@@ -59,9 +58,9 @@ Dialog :: struct {
 	at_restart:  bool, // uninstalled, and the program for everyone goes at the next restart (Windows: Facts.at_restart)
 	copied:      string, // the line whose path was just copied (its id, owned): a check until the pointer leaves
 	confirm:     bool, // Uninstall was clicked once: the next click does it
-	job:         ^Job, // the work out on the dialog's thread (nil: none)
+	job:         ^Job, // The dialog owns the job until completion.
 	watch:       ^Watch_Task, // the watch of the places while open (nil: closed)
-	watch_ended: collections.Array(^Watch_Task), // watches let go of, their thread stopping its watcher (update frees each that ended)
+	watch_ended: ^Watch_Task, // retired watches awaiting cleanup
 	stale_flag:  Atomic(bool), // the watcher (or the program) says the install changed
 	state:       Atomic(^ui.State), // the State of its last frame, which the threads wake (nil before one)
 	at:         [Button_Role]draw.Rect, // where the last frame put its buttons ({}: not shown): a program's automation clicks them
@@ -125,18 +124,26 @@ open :: proc(d: ^Dialog, o: Setup_Options, logo: Maybe(Logo) = nil, vendor_mark:
 				dialog = {width_em = DIALOG_EM.x, height_em = DIALOG_EM.y, min_width_em = DIALOG_MIN_EM.x, min_height_em = DIALOG_MIN_EM.y, resizable = true}})
 	}
 	// (a controller already started, by the page or by the program's own facts, goes on in the view)
-	if !d.open { start(d, o) }
+	if !d.open { start_with_state(d, o, ui.current_state()) }
 	d.in_page = false
 	d.views, d.options, d.logo, d.vendor_mark, d.pending = vs, o, logo, vendor_mark, .None
 	ui.view_open(vs, VIEW, d)
 }
 
-// Starts the controller without the toolkit's view: the facts are read on the dialog's thread, the places watched. A
-// screen of the program's own (a view of its own, a page) calls it; open and page do.
+// Starts the controller without the toolkit's view: the worker reads the facts and the watcher follows changes. A
+// screen of the program's own can call this while preparing the controller.
 start :: proc(d: ^Dialog, o: Setup_Options) {
 	if d.open do return
+	state := ui.current_state()
+	if state == nil { _ = ui.chores() }
+	start_with_state(d, o, state)
+}
+
+// State initialization starts the chores before either view can build.
+@(private, nonblocking)
+start_with_state :: proc(d: ^Dialog, o: Setup_Options, state: ^ui.State) {
 	d.open, d.known, d.confirm, d.in_page = true, false, false, false
-	if s := ui.current_state(); s != nil { d.state.store(s, .Release) }
+	if state != nil { d.state.store(state, .Release) }
 	collections.clear(&d.choices)
 
 	for x in o.choices { _ = collections.append(&d.choices, x.on) }
@@ -218,12 +225,19 @@ finish :: proc(d: ^Dialog, o: Setup_Options) {
 
 // Waits for the work out, stops the watcher, frees everything.
 destroy :: proc(d: ^Dialog) {
-	if d.job != nil { job_join(d.job); job_free(d.job) }
+	if d.job != nil { sync.wait_group_wait(&d.job.pending); job_free(d.job) }
 	watch_end(d)
 
-	for w in collections.to_slice(&d.watch_ended) { watch_task_join(w) }
-
-	collections.destroy(&d.watch_ended)
+	for w := d.watch_ended; w != nil; {
+		next := w.next
+		sync.wait_group_wait(&w.pending)
+		if w.phase.load(.Acquire) != .Done {
+			sync.wait_group_add(&w.pending, 1)
+			watch_finish(w)
+		}
+		watch_task_free(w)
+		w = next
+	}
 	facts_free(&d.facts)
 	memory.free(d.note, context.allocator)
 	memory.free(d.installed, context.allocator)
@@ -241,6 +255,8 @@ destroy :: proc(d: ^Dialog) {
 @(private)
 facts_free :: proc(f: ^Facts) {
 	memory.free(f.dir, context.allocator); memory.free(f.exe, context.allocator); memory.free(f.running, context.allocator); memory.free(f.version, context.allocator)
+	for folder in f.protected_folders { memory.free(folder, context.allocator) }
+	memory.free(f.protected_folders, context.allocator)
 	f^ = {}
 }
 
@@ -251,6 +267,8 @@ facts_clone :: proc(f: Facts) -> Facts {
 	o.exe, _ = strings.clone(f.exe, context.allocator)
 	o.running, _ = strings.clone(f.running, context.allocator)
 	o.version, _ = strings.clone(f.version, context.allocator)
+	o.protected_folders = memory.make_slice(string, len(f.protected_folders), context.allocator) or_else nil
+	for &folder, index in o.protected_folders { folder, _ = strings.clone(f.protected_folders[index], context.allocator) }
 	return o
 }
 
@@ -264,107 +282,141 @@ say :: proc(d: ^Dialog, good: bool, text: string) {
 ////////////////////////////////
 // The watch
 
-// The watch lives on a thread of its own, from its start to its stop: making the options reads the disk (the record,
-// the manifest, the person's folders), desktop.watch_start opens every place, and desktop.watch_stop waits for the
-// watcher's thread. None of it may run on the interface thread. The thread starts the watcher, waits until the dialog
-// lets go of it, then stops it; the dialog only posts and reads flags.
+// The worker pool opens and closes the native watch. A close during startup gives cleanup to the startup worker.
+// Native callbacks share the watch's flags and link. They never hold or access the dialog.
+@(private = "file")
+Watch_Phase :: enum u8 { Starting, Active, Cancelled, Stopping, Done }
+
 @(private)
 Watch_Task :: struct {
-	lock:      sync.Mutex, // held while a wake reaches the dialog, and while the dialog lets go
-	d:         ^Dialog, // nil once let go: a wake after that touches nothing
+	next:      ^Watch_Task,
 	c:         Setup_Options, // (its strings and procedures are the program's: they outlive the work)
 	choices:   []bool, // owned
-	allocator: Allocator, // the opener's: the watcher's memory, made and freed on the thread
-	ended:     sync.Sema, // posted when the dialog lets go
-	thread:    ^thread.Thread,
-	watching:  Atomic(bool), // a watcher runs (false: none could start; setup.stale reads again)
-	done:      Atomic(bool), // the thread ended, its watcher stopped
+	watcher:   ^desktop.Watcher,
+	phase:     Atomic(Watch_Phase),
+	pending:   sync.Wait_Group,
+	link:      Atomic(^ui.Task_Box),
+	watching:  Atomic(bool),
+	changed:   Atomic(bool),
 }
 
 @(private = "file")
 watch_begin :: proc(d: ^Dialog, o: Setup_Options) {
 	if d.watch != nil do return
-	w, _ := memory.new(Watch_Task, context.allocator)
-	w.d, w.c, w.allocator = d, o, context.allocator
-	w.choices, _ = memory.make_slice(bool, d.choices.count, context.allocator)
-	copy(w.choices, collections.to_slice(&d.choices))
-	w.thread = thread.create_and_start_with_data(rawptr(w), watch_run)
-	if w.thread == nil {
-		// (no thread: no watch; setup.stale reads again)
-		memory.free(w.choices, context.allocator)
-		memory.free(w, context.allocator)
+	heap := os.heap_allocator()
+	w := memory.new(Watch_Task, heap) or_else nil
+	if w == nil do return
+	w.c = o
+	w.choices = slice.clone(collections.to_slice(&d.choices), heap) or { memory.free(w, heap); return }
+	watch_bind(w, d)
+	sync.wait_group_add(&w.pending, 1)
+	if !ui.chore_submit(watch_run, w) {
+		ui.task_link_release(w.link.load(.Acquire))
+		watch_task_free(w)
+		if s := d.state.load(.Acquire); s != nil { s.anim_busy = true }
 		return
 	}
 	d.watch = w
 }
 
 @(private = "file")
+watch_bind :: proc(w: ^Watch_Task, d: ^Dialog) {
+	if w.link.load(.Acquire) != nil do return
+	if s := d.state.load(.Acquire); s != nil { w.link.store(ui.task_link(s), .Release) }
+}
+
+@(private)
 watch_run :: proc(data: rawptr) {
 	w := (^Watch_Task)(data)
-	_ctx_0 := context; _ctx_0.allocator = w.allocator; context = _ctx_0
-	integration, _ := options(w.c, w.choices)
-	// (the options are temp memory, as options() makes them: the watcher copies the places)
-	watcher := desktop.watch_start(&integration, proc(user: rawptr) { watch_wake((^Watch_Task)(user)) }, w)
-	memory.free_all(context.temp_allocator)
-	if watcher != nil {
-		w.watching.store(true, .Release)
-		// (the first read may have ended before the places were watched: what changed in between is read again)
-		watch_wake(w)
+	if w.phase.load(.Acquire) == .Starting {
+		ctx := context; ctx.allocator = os.heap_allocator(); context = ctx
+		integration, _ := options(w.c, w.choices)
+		w.watcher = desktop.watch_start(&integration, watch_wake, w)
+		if w.watcher != nil {
+			w.watching.store(true, .Release)
+			// A change between the first read and watch registration must not be lost.
+			watch_wake(w)
+		}
 	}
-	sync.sema_wait(&w.ended)
-	desktop.watch_stop(watcher)
-	w.watching.store(false, .Release)
-	w.done.store(true, .Release)
+	_, active := w.phase.compare_exchange(.Starting, .Active, .Acq_Rel, .Acquire)
+	if active { sync.wait_group_done(&w.pending) } else { watch_finish(w) }
 }
 
 // From the watcher's thread: the install changed.
 @(private = "file")
-watch_wake :: proc(w: ^Watch_Task) {
-	sync.mutex_lock(&w.lock)
-	defer sync.mutex_unlock(&w.lock)
-	if w.d == nil do return
-	w.d.stale_flag.store(true, .Release)
-	wake(w.d)
+watch_wake :: proc(data: rawptr) {
+	w := (^Watch_Task)(data)
+	phase := w.phase.load(.Acquire)
+	if phase != .Starting && phase != .Active do return
+	w.changed.store(true, .Release)
+	ui.task_link_wake(w.link.load(.Acquire))
 }
 
-// Lets go of the watch: its thread stops the watcher; update frees it once that ended.
-@(private = "file")
+// Retire the watch without waiting for startup or for a native callback.
+@(private = "file", nonblocking)
 watch_end :: proc(d: ^Dialog) {
 	w := d.watch
 	if w == nil do return
+	watch_bind(w, d)
 	d.watch = nil
-	sync.mutex_lock(&w.lock)
-	w.d = nil
-	sync.mutex_unlock(&w.lock)
-	sync.sema_post(&w.ended)
-	_ = collections.append(&d.watch_ended, w)
+	_, _ = w.phase.compare_exchange(.Starting, .Cancelled, .Acq_Rel, .Acquire)
+	w.next, d.watch_ended = d.watch_ended, w
 }
 
-// Frees the watches whose thread ended (their join waits on nothing).
+// Submit cleanup only after startup releases the watch. Retry a refused submission in the next frame.
 @(private = "file")
 watch_reap :: proc(d: ^Dialog) {
-	for i := d.watch_ended.count - 1; i >= 0; i -= 1 {
-		w := d.watch_ended.data[i]
-		if !w.done.load(.Acquire) do continue
-		watch_task_join(w)
-		_ = collections.unordered_remove(&d.watch_ended, i)
+	for entry := &d.watch_ended; entry^ != nil; {
+		w := entry^
+		if sync.wait_group_count(&w.pending) == 0 {
+			switch w.phase.load(.Acquire) {
+			case .Done:
+				entry^ = w.next
+				watch_task_free(w)
+				continue
+			case .Active:
+				w.phase.store(.Stopping, .Release)
+				sync.wait_group_add(&w.pending, 1)
+				if !ui.chore_submit(watch_stop_worker, w) {
+					sync.wait_group_done(&w.pending)
+					w.phase.store(.Active, .Release)
+					if s := d.state.load(.Acquire); s != nil { s.anim_busy = true }
+				}
+			case .Starting, .Cancelled, .Stopping:
+			}
+		} else if w.phase.load(.Acquire) == .Active {
+			// Startup published the watcher but has not released its last reference yet.
+			if s := d.state.load(.Acquire); s != nil { s.anim_busy = true }
+		}
+		entry = &w.next
 	}
 }
 
-// Waits for the thread of a watch let go of, then frees it (destroy: the end of the dialog waits for its threads).
 @(private = "file")
-watch_task_join :: proc(w: ^Watch_Task) {
-	thread.join(w.thread)
-	thread.destroy(w.thread)
-	memory.free(w.choices, context.allocator)
-	memory.free(w, context.allocator)
+watch_stop_worker :: proc(data: rawptr) { watch_finish((^Watch_Task)(data)) }
+
+@(private = "file")
+watch_finish :: proc(w: ^Watch_Task) {
+	ctx := context; ctx.allocator = os.heap_allocator(); context = ctx
+	desktop.watch_stop(w.watcher)
+	link := w.link.exchange(nil, .Acq_Rel)
+	w.phase.store(.Done, .Release)
+	sync.wait_group_done(&w.pending)
+	ui.task_link_wake(link)
+	ui.task_link_release(link)
+}
+
+@(private = "file")
+watch_task_free :: proc(w: ^Watch_Task) {
+	memory.free(w.choices, os.heap_allocator())
+	memory.free(w, os.heap_allocator())
 }
 
 // The places of the install are watched now (false: not yet, or no watcher could start; setup.stale reads again).
 watching :: proc(d: ^Dialog) -> bool { return d.watch != nil && d.watch.watching.load(.Acquire) }
 
 ////////////////////////////////
-// The work, on the dialog's thread
+// The worker publishes the result before it wakes the window.
 
 @(private)
 Job_Kind :: enum u8 { Read, Install, Uninstall, Pick_Folder }
@@ -380,8 +432,8 @@ Job :: struct {
 	folder:    string, // owned
 	removed:   bool, // the facts say Removal_Scheduled
 	allocator: Allocator, // the opener's: what the work gives back is freed by the dialog
-	thread:    ^thread.Thread,
-	done:      Atomic(bool),
+	pending:   sync.Wait_Group,
+	link:      ^ui.Task_Box,
 	// what it gives back
 	facts:      Facts,
 	ok:         bool,
@@ -400,15 +452,17 @@ job_start :: proc(d: ^Dialog, o: Setup_Options, kind: Job_Kind) {
 	copy(j.choices, collections.to_slice(&d.choices))
 	j.folder, _ = strings.clone(strings.trim_space(ui.line_edit_string(&d.folder)), context.allocator)
 	j.allocator = context.allocator
-	j.thread    = thread.create_and_start_with_data(rawptr(j), job_run)
-	job_started(j)
+	if s := d.state.load(.Acquire); s != nil { j.link = ui.task_link(s) }
+	sync.wait_group_add(&j.pending, 1)
+	job_started(j, ui.chore_submit(job_run, j))
 }
 
 @(private)
-job_started :: proc(j: ^Job) {
+job_started :: proc(j: ^Job, accepted: bool) {
 	d := j.d
 	if j.kind != .Read { d.confirm = false }
-	if j.thread == nil {
+	if !accepted {
+		ui.task_link_release(j.link)
 		job_free(j)
 		say(d, false, i18n.tr("Setup could not start the task. Try again."))
 		if d.known { d.details = true }
@@ -423,9 +477,12 @@ job_run :: proc(data: rawptr) {
 	j := (^Job)(data)
 	_ctx_0 := context; _ctx_0.allocator = j.allocator; context = _ctx_0
 	defer {
-		memory.free_all(context.temp_allocator)
-		j.done.store(true, .Release)
-		wake(j.d)
+		link := j.link
+		sync.wait_group_done(&j.pending)
+		if link != nil {
+			ui.task_link_post(link, proc(_: rawptr, _: u64) {}, nil)
+			ui.task_link_release(link)
+		}
 	}
 	switch j.kind {
 	case .Read:
@@ -450,11 +507,6 @@ job_run :: proc(data: rawptr) {
 }
 
 @(private = "file")
-job_join :: proc(j: ^Job) {
-	if j.thread != nil { thread.join(j.thread); thread.destroy(j.thread); j.thread = nil }
-}
-
-@(private = "file")
 job_free :: proc(j: ^Job) {
 	facts_free(&j.facts)
 	memory.free(j.choices, context.allocator); memory.free(j.folder, context.allocator); memory.free(j.text, context.allocator)
@@ -469,8 +521,7 @@ job_free :: proc(j: ^Job) {
 @(private = "file")
 job_collect :: proc(d: ^Dialog, o: Setup_Options) -> (ev: Event) {
 	j := d.job
-	if j == nil || !j.done.load(.Acquire) do return
-	job_join(j)
+	if j == nil || sync.wait_group_count(&j.pending) != 0 do return
 	d.job = nil
 	defer job_free(j)
 	if j.kind == .Pick_Folder {
@@ -610,6 +661,7 @@ view_build :: proc(v: ^ui.View, d: ^Dialog) {
 // Each frame, open or not: collects the work that ended (its event) and the answer of the view (closed by its cross,
 // Escape or a press outside: Dismissed, unless there is nothing to ask), reads the install again when it changed, stops
 // watching once closed.
+@(nonblocking)
 update :: proc(d: ^Dialog, o: Setup_Options) -> (ev: Event) {
 	if s := ui.current_state(); s != nil { d.state.store(s, .Release) }
 	ev = job_collect(d, o)
@@ -626,10 +678,16 @@ update :: proc(d: ^Dialog, o: Setup_Options) -> (ev: Event) {
 			d.open, d.in_page, d.confirm = false, false, false
 		}
 	}
-	watch_reap(d)
 	if !d.open {
 		watch_end(d)
+		watch_reap(d)
 		return
+	}
+	watch_reap(d)
+	if d.watch == nil { watch_begin(d, o) }
+	if w := d.watch; w != nil {
+		watch_bind(w, d)
+		if w.changed.exchange(false, .Acq_Rel) { d.stale_flag.store(true, .Release) }
 	}
 	if d.job == nil && d.stale_flag.load(.Acquire) { job_start(d, o, .Read) }
 	return
@@ -677,10 +735,10 @@ closing :: proc(d: ^Dialog, o: Setup_Options) -> Closing {
 	return .Close
 }
 
-// Starts Install (with Dialog.shortcut, choices and folder) on the dialog's thread; nothing while work is out.
+// Submit Install with the current shortcut, choices and folder when the dialog is idle.
 start_install :: proc(d: ^Dialog, o: Setup_Options) { if d.known && d.job == nil { job_start(d, o, .Install) } }
 
-// Starts Uninstall on the dialog's thread (a screen asks first: Dialog.confirm); nothing while work is out.
+// Submit Uninstall after confirmation when the dialog is idle.
 start_uninstall :: proc(d: ^Dialog, o: Setup_Options) { if d.known && d.job == nil { job_start(d, o, .Uninstall) } }
 
 // Opens the system's folder picker for the install folder (Dialog.folder takes the answer).
@@ -701,6 +759,7 @@ close :: proc(d: ^Dialog, how: Closing) -> Event {
 	if d.views != nil && !d.in_page && !d.building { ui.view_close(d.views, VIEW) }
 	d.open, d.in_page = false, false
 	watch_end(d)
+	watch_reap(d)
 	switch how {
 	case .Keep_Standalone: return .Kept_Standalone
 	case .Not_Now: return .Dismissed
@@ -1004,7 +1063,7 @@ location :: proc(d: ^Dialog, o: Setup_Options, em: f32, busy: bool) {
 		ui.space(ui.PAGE_MARGIN)
 	}
 	if choose {
-		if why := desktop.check_install_dir(strings.trim_space(ui.line_edit_string(&d.folder)), o.identity.name); why != "" {
+		if why := desktop.install_dir_refusal(ui.line_edit_string(&d.folder), o.identity.name, f.protected_folders); why != "" {
 			line_next()
 			if ui.row(id = "###setup_folder_why_row") {
 				ui.space(ui.PAGE_MARGIN)

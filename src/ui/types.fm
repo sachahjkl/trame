@@ -12,6 +12,7 @@
 #module ui
 
 #import "std:memory"
+#import "std:sync"
 trace :: #import "../base"
 #import "../draw"
 #import "../font"
@@ -404,6 +405,7 @@ State :: struct {
 	base_colors: Base_Colors_Cache, // 1-slot cache for build_box's (background, border, text) triple
 	text_cache:  collections.Map(Key, Box_Text_Cache), // per-box shaped glyph cache (invalidated on text/font/size/epoch change)
 	font_epoch:  u32, // font.word_epoch(s.fonts) captured at begin_build
+	overlay_text_widths: Overlay_Text_Widths,
 	box_text_measures: int, // box widths missing from the shaped text cache this build
 	// persistent
 	boxes:         collections.Map(Key, ^Box),
@@ -438,8 +440,9 @@ State :: struct {
 	fonts:     ^font.State,
 	icon_font: font.Font_Id, // the program's icons (icon, a button's icon, a menu item's icon); any icon font
 	menu_icon_font:   font.Font_Id, // the menus' icons when not icon_font (a program whose menus use Lucide: lucide_icons()); 0: icon_font
-	widget_icon_font: font.Font_Id, // the toolkit's own (ICON_FONT_DATA): the widgets' marks, loaded when first needed
+	widget_icon_font: font.Font_Id, // the toolkit's own (ICON_FONT_DATA): prepared before widgets draw their marks
 	lucide_font:      font.Font_Id, // the lucide package's face: the marks the toolkit's own has not (lucide_icons)
+	icon_faces_pending: Atomic(bool), // a worker prepares the embedded faces
 	mono_font:        font.Font_Id, // optional: used by sliders, key caps and tables (falls back to the UI font)
 	// the text faces: the program's own (set_text_faces), where the chosen families come from, the
 	// families chosen (use_text_family: their faces replace the program's once loaded), the changes of text_own
@@ -448,14 +451,19 @@ State :: struct {
 	text_chosen:   [Text_Face]Family_Face,
 	text_themed:   Family_Face, // the interface's family the theme names (Theme_Font.family), under the person's
 	text_features: [Text_Face]Text_Features, // the OpenType features each face draws with (use_text_features)
-	paper_mono:    font.Font_Id, // the embedded Paper Mono: the monospace face of a program that gives none, loaded when first needed
+	paper_mono:    font.Font_Id, // the embedded Paper Mono: the monospace face of a program that gives none
+	paper_mono_default: font.Font_Id, // Paper Mono with its default OpenType features
 	// family loads still reading `fonts` on a chore (atomic): destroy waits for them, as the owner frees `fonts` next
-	font_jobs:    Atomic(i32),
+	font_jobs:    sync.Wait_Group,
 	text_serial:  u64,
 	timers:       collections.Map(Key, Timer),
 	drag_payload: Drag_Payload, // data stored at press time for the active drag (see drag_store / drag_load)
 	hotkey_recorder: Key, // the hotkey_field that records the next combination (0: none)
 	toasts:        [TOAST_SLOTS]Toast,
+	toast_face:    Toast_Face, // the interface's prepared title face
+	style_faces_cache: collections.Map(Style_Face_Key, [4]font.Font_Id),
+	style_faces_pending: Atomic(bool), // one regular face's variants are being prepared
+	style_faces_serial: u64,
 	toast_pos:     Toast_Position,
 	diagram_theme: Diagram_Theme, // set_diagram_theme
 	logo:         Program_Logo, // set_logo
@@ -465,6 +473,8 @@ State :: struct {
 	bar: Menu_Bar_State, // the menu bar's entries and its keyboard
 
 	// per build
+	frame_effects:  collections.Array(Frame_Effect),
+	defer_frame_effects: bool,
 	parent_stack:   collections.Array(^Box),
 	style_stack:    collections.Array(Style),
 	tag_stack:      collections.Array(string),
@@ -489,7 +499,7 @@ State :: struct {
 	scroll_smooth:   bool, // scrolling glides this build (smooth_scroll, with the animations)
 	smooth_scroll:   Smooth_Scroll, // the setting (set_smooth_scroll)
 	animations:      Animations, // the setting (set_animations): the system's word, or the user's over it
-	layout_warnings: bool, // print the layout mistakes it can see (layout_warn); default: debug builds
+	layout_warnings: bool, // Collect one warning per box in debug builds by default.
 	layout_warned:   collections.Map(Key, string), // the layout warnings given, by box (owned messages)
 	duplicate_ids:   collections.Map(Key, string),
 	// lazy columns: the heights items had when last built, the width each column was measured at
@@ -639,7 +649,7 @@ State :: struct {
 	file_trees:      collections.Array(^File_Tree), // the file trees built in this State: a trash's toast finds its tree among them
 	file_tree_serial: u64, // counts the file trees' trashes: a toast's undo names its trash by it
 	file_tree_drag:   ^File_Tree_Drag, // the file drag queued or running from this window
-	file_tree_drag_deferred: bool, // an offscreen caller runs the native drag between frames
+	drag_out_pending: ^Drag_Out,
 	strip_stack:  collections.Array(Strip_Build), // strips being built
 	card_stack:   collections.Array(^Box), // the .Plate boxes of the cards being built, innermost last (card_box)
 	strips:       collections.Array(Strip_Build), // the strips of this build, for strips_settle after its layout
@@ -655,6 +665,7 @@ State :: struct {
 	// integrated title bar
 	window:        ^platform.Window, // Build_Params.window: gets the title bar regions after each build
 	chrome:        platform.Chrome_Regions,
+	chrome_window: Chrome_Window_State,
 	caption_keys:  [platform.Caption_Button]Key,
 	caption_built: bool, // a box with .Window_Caption was built this build
 	caption_font:  font.Font_Id,

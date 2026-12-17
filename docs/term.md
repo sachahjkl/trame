@@ -55,6 +55,8 @@ selection starts once the pointer leaves that cell (`Extend`), the release ends 
 
 ## Where the cells are
 
+Use the window's font state for `Style.fonts`. The grid uses the window's prepared text widths for both faces.
+
 The grid holds as many whole cells as its box takes, at least `Style.pad` from each edge. It starts at the box's top left,
 past `Style.pad` (`grid_origin(&v, rect)`, kept in `v.origin` at each build); what the cells leave goes to the right and
 under the last row. The pointer reads the cell under it from there (`cell_at`), and a program that tracks the mouse is
@@ -120,6 +122,8 @@ Pointer hits check `ui.pointer_on_at`, so a floating panel or modal scrim blocks
 Optional callbacks on `Group` (`on_menu`, `on_copy`, `on_focus`, `pass_key`, `is_covered`, `keeps_press_when_covered`)
 let an application pass global shortcuts through a focused shell, declare main-window overlays, or keep a press active
 inside a dialog-hosted grid (`read_only` grids keep their press automatically).
+If `on_copy` is absent, `group_events` calls `ui.window_clipboard_copy_later(st, text)`. This queues the selected text
+for the window's clipboard even if the build has not started.
 
 ## Tests
 

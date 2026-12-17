@@ -378,15 +378,16 @@ The deprecated codes (`%d`, `%D`, `%n`, `%N`, `%v`, `%m`) are dropped. A line wi
 `Context_Menu` queries and invokes the system shell's third-party context-menu actions asynchronously on a dedicated
 worker thread so opening a file menu never blocks the interface thread ([context-menu.md](../src/md/features/context-menu.md)).
 
-- `context_menu_query(m, target, on_ready, user) -> serial` queues a query for `Context_Target` (`paths`, `background`
+- `context_menu_query(m, target, submit, on_ready, user, on_lost = nil) -> serial` queues a query for `Context_Target` (`paths`, `background`
   for a folder's empty area, and `exclude_verbs` to omit verbs the program already provides such as `"open"`, `"cut"`,
   `"copy"`, `"paste"`, `"delete"`, `"rename"`, `"properties"`). A newer query supersedes any older queued query. When
   ready, `on_ready(user, serial, items)` runs on the worker thread with a plain `[]Context_Item` tree (allocated from
-  the heap; free with `context_items_destroy`).
+  the heap; free with `context_items_destroy`). The caller supplies a nonblocking `submit` for starting the worker.
+  If the serial is zero, the caller retains ownership. If an accepted query is discarded, `on_lost(user)` releases its data.
 - `context_menu_invoke(m, serial, id, win)` invokes the chosen item on the worker thread if `serial` still matches the
   active session.
-- `context_menu_clear(m)` releases the held native session when the menu closes; `context_menu_destroy(m)` stops and
-  joins the worker.
+- `context_menu_clear(m)` releases the native session when the menu closes.
+  `context_menu_destroy(m)` requests shutdown without joining the worker. Keep callback data alive until delivery or cancellation.
 
 | System | Where the items come from |
 |---|---|

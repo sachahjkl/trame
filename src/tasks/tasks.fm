@@ -33,6 +33,7 @@ Pool_Options :: struct {
 	extra_idle:   time.Duration, // a thread added ends after this long with nothing to do (0: EXTRA_IDLE_DEFAULT)
 	newest_first: bool, // the work last added runs first (the pictures last asked for are the ones on the screen)
 	clock:        ^i64, // (atomic) a test's clock in ms; nil: the monotonic one. Threads then wait for poke, not for a time
+	submission_capacity: int, // enables submit: workers check an ingress ring even when no work is ready
 }
 
 // How a work is added.
@@ -48,6 +49,15 @@ promote :: proc(priority: ^Priority) { intrinsics.atomic_store(&priority.urgent,
 
 @(private)
 Item :: struct { work: Work, data: rawptr, due_ms: i64, priority: ^Priority }
+
+@(private)
+Submission :: struct {
+	item:  Item,
+	ready: bool,
+}
+
+@(private) SUBMISSION_CLOSED :: u64(1) << 63
+@(private) SUBMISSION_POLL :: 4 * time.Millisecond
 
 Pool :: struct {
 	urgent_run, promotable: int,
@@ -68,6 +78,11 @@ Pool :: struct {
 	origin:   time.Monotonic_Instant,
 	watch:    ^thread.Thread, // starts the threads added (nil: the pool does not grow)
 	watch_wake: sync.Cond, // the stop, for the watcher (its own: a signal for a work must reach a worker)
+	submissions: []Submission,
+	submission_allocator: Allocator,
+	submission_head, submission_tail: u64,
+	submission_polling: bool, // protected by lock
+	submission_lost: Work,
 }
 
 // How much work and how many threads a pool has now (counts).
@@ -79,11 +94,58 @@ start :: proc(p: ^Pool, o: Pool_Options) {
 	p.o, p.origin, p.moved = o, time.monotonic_now(), time.monotonic_now()
 	if p.o.stuck <= 0 { p.o.stuck = STUCK_DEFAULT }
 	if p.o.extra_idle <= 0 { p.o.extra_idle = EXTRA_IDLE_DEFAULT }
+	if o.submission_capacity > 0 && o.threads > 0 {
+		p.submission_allocator = context.allocator
+		p.submissions = memory.make_slice(Submission, o.submission_capacity, p.submission_allocator) or_else nil
+		assert(p.submissions != nil, "tasks: cannot allocate the submission ring")
+	}
 	p.alive = o.threads
 
 	for _ in 0..<o.threads { _ = collections.append(&p.threads, thread.create_and_start_with_poly_data(p, worker, context)) }
 
 	if o.threads > 0 && o.grow > 0 { p.watch = thread.create_and_start_with_poly_data(p, watcher, context) }
+}
+
+// Submits immediate work without locking or waking a worker on the caller's thread.
+// False leaves ownership with the caller: the ring is full, disabled or closed.
+@(nonblocking)
+submit :: proc(p: ^Pool, work: Work, data: rawptr, o: Add_Options = {}) -> bool {
+	assert(o.after_ms == 0, "tasks.submit: work must be immediate")
+	if p == nil || p.o.threads == 0 || p.o.submission_capacity <= 0 do return false
+	capacity := u64(p.o.submission_capacity)
+	head := intrinsics.atomic_load(&p.submission_head)
+	for {
+		if head & SUBMISSION_CLOSED != 0 do return false
+		tail := intrinsics.atomic_load(&p.submission_tail)
+		if tail > head { head = intrinsics.atomic_load(&p.submission_head); continue }
+		if head - tail >= capacity do return false
+		previous, claimed := intrinsics.atomic_compare_exchange_strong(&p.submission_head, head, head + 1)
+		if claimed do break
+		head = previous
+	}
+	slot := &p.submissions[head % capacity]
+	slot.item = {work, data, o.urgent ?-1: 0, o.priority}
+	intrinsics.atomic_store(&slot.ready, true)
+	return true
+}
+
+@(private)
+submissions_pending :: proc(p: ^Pool) -> bool {
+	return intrinsics.atomic_load(&p.submission_head) & ~SUBMISSION_CLOSED != p.submission_tail
+}
+
+// Workers admit a bounded batch under the pool lock. A reserved but unpublished slot keeps the pool busy.
+@(private)
+submissions_admit :: proc(p: ^Pool) {
+	head := intrinsics.atomic_load(&p.submission_head) & ~SUBMISSION_CLOSED
+	for tail := p.submission_tail; tail != head; tail += 1 {
+		slot := &p.submissions[tail % u64(len(p.submissions))]
+		if !intrinsics.atomic_load(&slot.ready) do break
+		item := slot.item
+		intrinsics.atomic_store(&slot.ready, false)
+		intrinsics.atomic_store(&p.submission_tail, tail + 1)
+		if p.submission_lost != nil { p.submission_lost(item.data) } else { queue(p, item, item.due_ms < 0) }
+	}
 }
 
 // Work for a thread of the pool. False once stop has begun: the work will not run (the data is the caller's again).
@@ -132,6 +194,8 @@ pump :: proc(p: ^Pool, all_timed: bool = false) -> (ran: int) {
 // joins them).
 stop :: proc(p: ^Pool, lost: Work = nil, bound: time.Duration = 0) -> (all: bool) {
 	sync.mutex_lock(&p.lock)
+	intrinsics.atomic_or(&p.submission_head, SUBMISSION_CLOSED)
+	p.submission_lost = lost
 	p.stopping = true
 	if lost != nil {
 		for it in collections.to_slice(&p.ready) { lost(it.data) }
@@ -171,6 +235,8 @@ stop :: proc(p: ^Pool, lost: Work = nil, bound: time.Duration = 0) -> (all: bool
 
 	if p.o.threads == 0 { pump(p, all_timed = true) }
 	collections.destroy(&p.threads); collections.destroy(&p.ready); collections.destroy(&p.timed)
+	memory.free(p.submissions, p.submission_allocator)
+	p.submissions = nil
 	p.threads, p.ready, p.timed = {}, {}, {}
 	return true
 }
@@ -188,7 +254,7 @@ wait_rest :: proc(p: ^Pool, bound: time.Duration) -> bool {
 	sync.mutex_lock(&p.lock)
 	defer sync.mutex_unlock(&p.lock)
 
-	for !(p.ready.count == 0 && p.running == 0 && p.waiting == p.threads.count) {
+	for !(p.ready.count == 0 && p.running == 0 && p.waiting == p.threads.count && !submissions_pending(p)) {
 		left := bound - time.monotonic_since(began)
 		if left <= 0 do return false
 		_ = sync.cond_wait_with_timeout(&p.rested, &p.lock, left)
@@ -347,11 +413,15 @@ work_loop :: proc(p: ^Pool, extra: bool) {
 	sync.mutex_lock(&p.lock)
 
 	for {
+		submissions_admit(p)
 		soonest := due(p, false)
 		p.looks += 1
 		sync.cond_broadcast(&p.rested)
 		if p.ready.count > 0 {
 			it        := take_ready(p)
+			if p.waiting > 0 && len(p.submissions) > 0 && (!p.submission_polling || p.ready.count > 0) {
+				sync.cond_broadcast(&p.changed)
+			}
 			p.running += 1
 			p.moved    = time.monotonic_now()
 			sync.mutex_unlock(&p.lock)
@@ -363,11 +433,17 @@ work_loop :: proc(p: ^Pool, extra: bool) {
 			sync.cond_broadcast(&p.rested)
 			continue
 		}
-		if p.stopping do break
+		if p.stopping && !submissions_pending(p) do break
 		p.waiting += 1
 		sync.cond_broadcast(&p.rested)
 		woke := true
-		if extra {
+		if !extra && len(p.submissions) > 0 && !p.submission_polling {
+			p.submission_polling = true
+			wait := SUBMISSION_POLL
+			if soonest >= 0 && p.o.clock == nil { wait = min(wait, time.Duration(soonest - now(p)) * time.Millisecond) }
+			_ = sync.cond_wait_with_timeout(&p.changed, &p.lock, wait)
+			p.submission_polling = false
+		} else if extra {
 			wait := p.o.extra_idle
 			if soonest >= 0 && p.o.clock == nil { wait = min(wait, time.Duration(soonest - now(p)) * time.Millisecond) }
 			woke = sync.cond_wait_with_timeout(&p.changed, &p.lock, wait)
@@ -395,6 +471,10 @@ watcher :: proc(p: ^Pool) {
 
 	for !p.stopping {
 		_ = sync.cond_wait_with_timeout(&p.watch_wake, &p.lock, p.o.stuck)
+		if !p.stopping && submissions_pending(p) {
+			submissions_admit(p)
+			sync.cond_broadcast(&p.changed)
+		}
 		if p.stopping do break
 		held := p.ready.count > 0 && p.waiting == 0 && time.monotonic_since(p.moved) >= p.o.stuck
 		if held && p.extras < p.o.grow {

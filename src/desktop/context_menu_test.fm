@@ -3,9 +3,12 @@
 // Pure logic and async lifecycle of desktop.Context_Menu: mnemonic stripping, canonical verb filtering, empty submenu
 // and redundant separator pruning, and worker start/query/clear/destroy with zero leaks.
 
+#import "base:intrinsics"
 #import "std:sync"
 #import "std:testing"
 time :: #import "std:temporal"
+thread :: #import "std:threads"
+#import "std:memory"
 #import "std:os"
 
 @(test)
@@ -71,14 +74,26 @@ context_menu_worker_lifecycle :: proc(t: ^testing.T) {
 	State :: struct {
 		lock:   sync.Mutex,
 		done:   sync.Cond,
+		refs:   int,
 		got:    bool,
 		serial: u64,
 		items:  []Context_Item,
 	}
-	st: State
+	st := memory.new(State, os.heap_allocator()) or_else nil
+	st.refs = 2
 	m: Context_Menu
+	release :: proc(user: rawptr) {
+		state := (^State)(user)
+		if intrinsics.atomic_sub(&state.refs, 1) != 1 do return
+		context_items_destroy(state.items, os.heap_allocator())
+		memory.free(state, os.heap_allocator())
+	}
+	defer release(st)
 
-	serial := context_menu_query(&m, { paths = { "/nonexistent/sample.txt" } }, proc(user: rawptr, serial: u64, items: []Context_Item) {
+	submit :: proc(work: proc(data: rawptr), data: rawptr) -> bool {
+		return thread.create_and_start_with_data(data, work, self_cleanup = true) != nil
+	}
+	serial := context_menu_query(&m, {paths = {"/nonexistent/sample.txt"}}, submit, proc(user: rawptr, serial: u64, items: []Context_Item) {
 			st := (^State)(user)
 			sync.mutex_lock(&st.lock)
 			st.serial = serial
@@ -86,8 +101,9 @@ context_menu_worker_lifecycle :: proc(t: ^testing.T) {
 			st.got    = true
 			sync.cond_signal(&st.done)
 			sync.mutex_unlock(&st.lock)
-		}, &st)
-	testing.expect(t, serial > 0, "query returns positive serial")
+			release(st)
+		}, st, on_lost = release)
+	if !testing.expect(t, serial > 0, "query returns positive serial") { release(st); return }
 
 	// A barrier, not a latency check: the first query of a process loads the system shell, whose time no code bounds
 	// (it passed 2 s on a loaded CI runner). The bound only ends a run where on_ready never comes.
@@ -98,18 +114,36 @@ context_menu_worker_lifecycle :: proc(t: ^testing.T) {
 		_ = sync.cond_wait_with_timeout(&st.done, &st.lock, CONTEXT_MENU_READY_BOUND - time.monotonic_since(start))
 	}
 
+	got, got_serial := st.got, st.serial
 	sync.mutex_unlock(&st.lock)
-
 	context_menu_clear(&m)
-	// Join the worker before reading: an on_ready that comes after the bound then writes before the read, and its
-	// items are freed, not leaked.
 	context_menu_destroy(&m)
-	sync.mutex_lock(&st.lock)
-	got, got_serial, items := st.got, st.serial, st.items
-	sync.mutex_unlock(&st.lock)
-	defer context_items_destroy(items, os.heap_allocator())
 	testing.expectf(t, got, "worker called on_ready within {}", i64(CONTEXT_MENU_READY_BOUND))
 	testing.expect_value(t, got_serial, serial)
+}
+
+@(test)
+context_menu_releases_superseded_requests_before_the_worker_starts :: proc(t: ^testing.T) {
+	Menu_Results :: struct { received, discarded: int }
+	results: Menu_Results
+	menu: Context_Menu
+	submit :: proc(_: proc(data: rawptr), _: rawptr) -> bool { return true }
+	ready :: proc(data: rawptr, _: u64, _: []Context_Item) { (^Menu_Results)(data).received += 1 }
+	lost :: proc(data: rawptr) { (^Menu_Results)(data).discarded += 1 }
+	target := Context_Target {paths = {"/nonexistent/sample.txt"}}
+	first := context_menu_query(&menu, target, submit, ready, &results, on_lost = lost)
+	second := context_menu_query(&menu, target, submit, ready, &results, on_lost = lost)
+	worker := menu.worker
+	defer if worker != nil { context_menu_destroy(&menu); context_menu_start(worker) }
+	if !testing.expect(t, first > 0 && second > first) do return
+	testing.expect_value(t, results.discarded, 1)
+	context_menu_clear(&menu)
+	testing.expect_value(t, results.discarded, 2)
+	third := context_menu_query(&menu, target, submit, ready, &results, on_lost = lost)
+	testing.expect(t, third > second)
+	context_menu_destroy(&menu)
+	testing.expect_value(t, results.discarded, 3)
+	testing.expect_value(t, results.received, 0)
 }
 
 @(test)

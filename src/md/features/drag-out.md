@@ -10,6 +10,10 @@ third program would write them again: they belong here.
 
 ## Decisions
 
+- **The host starts a box drag after drawing.** The system can run a nested event loop.
+  Keep the payload on the heap until that loop returns. Either owner can cancel an unstarted drag.
+  Deliver the effect on the source box's next visit, even when the button is already up.
+
 - **File names are literal.** A row or preview that uses a box label must keep every hash sign.
   Separate adjacent hashes, including the boundary between a trailing hash and the box ID.
   A single replacement of non-overlapping pairs leaves a delimiter inside three consecutive hashes.

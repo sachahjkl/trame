@@ -49,6 +49,7 @@ Saver :: struct {
 	user:       rawptr,
 	owner:      rawptr,
 	produce:    proc(owner: rawptr, b: ^strings.Builder), // the file's content, under the mutex
+	queued_store: ^Store, // this worker drains its interface thread's published updates
 	merge:      Merge_Proc, // the next write reads the file and merges it first (writer_put_merged)
 	merge_user: rawptr,
 	mutex:      sync.Mutex,
@@ -69,6 +70,7 @@ Store :: struct {
 	separator: u8,
 	entries:   collections.Array(Entry), // in the file's order (keys and values owned)
 	index:     collections.Map(string, int), // a key's place in entries (its keys are the entries')
+	updates:   ^Store_Update,
 }
 
 // Reads the file at `path` into `s` and starts its worker. `loaded` is false when there was no file to read (absent,
@@ -86,7 +88,7 @@ open :: proc(s: ^Store, path: string, separator: u8 = SEPARATOR, wait_ms := WAIT
 			loaded = true
 		}
 	}
-	saver_start(&s.saver, path, wait_ms, most_ms, private, on_failed, user, s, store_produce, allocator)
+	saver_start(&s.saver, path, wait_ms, most_ms, private, on_failed, user, s, store_produce, allocator, s.saver.queued_store)
 	return
 }
 
@@ -104,22 +106,32 @@ set :: proc(s: ^Store, key, value: string) -> bool {
 	if !fits(s, key, value) do return false
 	sync.mutex_lock(&s.saver.mutex); defer sync.mutex_unlock(&s.saver.mutex)
 	ready(s, context.allocator)
+	if set_locked(s, key, value) { saver_touch(&s.saver) }
+	return true
+}
+
+@(private)
+set_locked :: proc(s: ^Store, key, value: string) -> bool {
 	if i, known := collections.get(&s.index, key); known {
 		e := &s.entries.data[i]
-		if e.value == value do return true
+		if e.value == value do return false
 		memory.free(e.value, s.saver.allocator)
 		e.value, _ = strings.clone(value, s.saver.allocator)
 	} else {
 		add(s, key, value)
 	}
-	saver_touch(&s.saver)
 	return true
 }
 
 // Forgets `key` (nothing when it is not there).
 remove :: proc(s: ^Store, key: string) {
 	sync.mutex_lock(&s.saver.mutex); defer sync.mutex_unlock(&s.saver.mutex)
-	i := collections.get(&s.index, key) or { return }
+	if remove_locked(s, key) { saver_touch(&s.saver) }
+}
+
+@(private)
+remove_locked :: proc(s: ^Store, key: string) -> bool {
+	i := collections.get(&s.index, key) or { return false }
 	e := s.entries.data[i]
 	collections.remove(&s.index, e.key)
 	collections.ordered_remove(&s.entries, i)
@@ -128,7 +140,7 @@ remove :: proc(s: ^Store, key: string) {
 
 	memory.free(e.key, s.saver.allocator)
 	memory.free(e.value, s.saver.allocator)
-	saver_touch(&s.saver)
+	return true
 }
 
 // Every entry becomes `entries`, in their order, at once: the worker never writes a part of the change (a list a program
@@ -304,11 +316,12 @@ writer_produce :: proc(owner: rawptr, b: ^strings.Builder) {
 }
 
 @(private)
-saver_start :: proc(v: ^Saver, path: string, wait_ms, most_ms: int, private: bool, on_failed: Failed_Proc, user, owner: rawptr, produce: proc(owner: rawptr, b: ^strings.Builder), allocator: Allocator) {
+saver_start :: proc(v: ^Saver, path: string, wait_ms, most_ms: int, private: bool, on_failed: Failed_Proc, user, owner: rawptr, produce: proc(owner: rawptr, b: ^strings.Builder), allocator: Allocator, queued_store: ^Store = nil) {
 	if v.allocator.procedure == nil { v.allocator = allocator } // (a store used before it was opened keeps the one it has)
 	v.wait = time.Duration(max(wait_ms, 0)) * time.Millisecond
 	v.most = time.Duration(max(most_ms, wait_ms, 0)) * time.Millisecond
 	v.private, v.on_failed, v.user, v.owner, v.produce = private, on_failed, user, owner, produce
+	v.queued_store = queued_store
 	if path == "" do return
 	v.path, _ = strings.clone(path, allocator)
 	// (its own context: the worker's temporary allocator is its own, not the opener's)
@@ -332,7 +345,7 @@ saver_flush :: proc(v: ^Saver) {
 	v.flushes += 1
 	sync.cond_signal(&v.changed)
 
-	for v.dirty || v.writing { sync.cond_wait(&v.written, &v.mutex) }
+	for v.dirty || v.writing || store_updates_pending(v.queued_store) { sync.cond_wait(&v.written, &v.mutex) }
 
 	v.flushes -= 1
 }
@@ -363,15 +376,21 @@ saver_run :: proc(data: rawptr) {
 	for {
 		sync.mutex_lock(&v.mutex)
 
-		for !v.closing && !(v.dirty && v.flushes > 0) {
+		for {
+			if v.queued_store != nil && store_updates_drain(v.queued_store) {
+				if v.flushes > 0 && !v.dirty { sync.cond_broadcast(&v.written) }
+			}
+			if v.closing || v.dirty && v.flushes > 0 do break
 			if !v.dirty {
-				sync.cond_wait(&v.changed, &v.mutex)
+				if v.queued_store == nil { sync.cond_wait(&v.changed, &v.mutex) }
+				else { _ = sync.cond_wait_with_timeout(&v.changed, &v.mutex, STORE_UPDATE_POLL) }
 				continue
 			}
 			due := time.monotonic_advance(v.last, v.wait)
 			if latest := time.monotonic_advance(v.first, v.most); time.monotonic_diff(latest, due) > 0 { due = latest }
 			left := time.monotonic_diff(time.monotonic_now(), due)
 			if left <= 0 do break
+			if v.queued_store != nil { left = min(left, STORE_UPDATE_POLL) }
 			_ = sync.cond_wait_with_timeout(&v.changed, &v.mutex, left)
 		}
 

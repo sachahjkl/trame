@@ -3,11 +3,9 @@
 fmt :: #import "std:format"
 #import "std:os"
 @(require) #import "std:strings" // (Vulkan's adapter_info)
-#import "std:sync"
 time :: #import "std:temporal"
 base :: #import "../base"
 #import "../platform"
-#import "std:collections"
 #import "std:memory"
 #import "std:math"
 #import "base:target"
@@ -203,7 +201,7 @@ init :: proc(r: ^Renderer, surface: platform.Surface_Handles, size: [2]int, tran
 		r.backend = .D3D12
 		ok        = d12_init(r, surface, size, transparent, space, under_children)
 	}
-	if ok { r.id = renderer_live_alloc(); cpu_shadow_start(r) } else { init_release(r) }
+	if ok { srgb_tables_init(); renderer_kept_init(r); cpu_shadow_start(r) } else { init_release(r) }
 	return ok
 }
 
@@ -254,49 +252,13 @@ set_under_children :: proc(r: ^Renderer, on: bool) {
 	r.under_children = on
 }
 
-@(private) renderer_ids: Atomic(u64)
-
-// Live renderer ids: kept_release checks this before dereferencing a stored ^Renderer that may have been freed.
-@(private = "file")
-Live_Renderers :: struct {
-	lock: sync.Mutex,
-	ids:  collections.Map(u64, bool),
-}
-
-@(private = "file") live_renderers: Live_Renderers
-
-@(private)
-renderer_live_alloc :: proc() -> u64 {
-	id := renderer_ids.add(1, .Acq_Rel) + 1
-	sync.mutex_lock(&live_renderers.lock); defer sync.mutex_unlock(&live_renderers.lock)
-	if live_renderers.ids.allocator.procedure == nil {
-		live_renderers.ids = collections.map_make(u64, bool, 0, os.heap_allocator())
-	}
-	_ = collections.set(&live_renderers.ids, id, true)
-	return id
-}
-
-@(private)
-renderer_live_remove :: proc(id: u64) {
-	if id == 0 do return
-	sync.mutex_lock(&live_renderers.lock); defer sync.mutex_unlock(&live_renderers.lock)
-	if (live_renderers.ids.entries != nil) { _ = collections.remove(&live_renderers.ids, id) }
-}
-
-@(private)
-renderer_live :: proc(id: u64) -> bool {
-	if id == 0 do return false
-	sync.mutex_lock(&live_renderers.lock); defer sync.mutex_unlock(&live_renderers.lock)
-	return collections.has(&live_renderers.ids, id)
-}
-
 // A number no other renderer of this process has had (a renderer destroyed and made again at the same address is another one):
 // what caches of GPU objects keyed by renderer compare, together with `device_generation` (a device recovered keeps the id and
 // loses its textures' contents).
 renderer_id :: proc(r: ^Renderer) -> u64 { return r.id }
 
 destroy :: proc(r: ^Renderer) {
-	renderer_live_remove(r.id)
+	renderer_kept_drain(r, closing = true)
 	cpu_stage_destroy(r)
 	#if HAS_VULKAN && HAS_D3D12 {
 		if is_vulkan(r) { vk_destroy(r) } else { d12_destroy(r) }
@@ -337,7 +299,7 @@ init_offscreen :: proc(r: ^Renderer, size: [2]int, software: bool = false, space
 		r.backend = .D3D12
 		ok        = d12_init_offscreen(r, size, software, space)
 	}
-	if ok { r.id = renderer_live_alloc(); cpu_shadow_start(r) } else { init_release(r) }
+	if ok { srgb_tables_init(); renderer_kept_init(r); cpu_shadow_start(r) } else { init_release(r) }
 	return ok
 }
 
@@ -634,6 +596,7 @@ destroy_texture :: proc(r: ^Renderer, t: Texture) {
 }
 
 frame_begin :: proc(r: ^Renderer, clear: [4]f32) {
+	renderer_kept_drain(r)
 	r.damage.have_region = false
 	r.damage.frame_clear = clear
 	#if DAMAGE_CHECK { r.damage.mode = .On }

@@ -1,9 +1,9 @@
 #module platform
 
+#import "base:target"
+
 // A window's taskbar button (src/md/features/taskbar.md): a progress, a count and attention, one call per part. Each call
-// sets one part of Window.taskbar; a call that changes nothing does nothing and answers false. The backends read the whole
-// state when they apply it, so the state is never kept
-// twice.
+// sets one part of Window.taskbar. A call that changes nothing does nothing and answers false.
 //
 //   platform.taskbar_progress(w, .Normal, 0.4)
 //   ui.taskbar_badge(w, 3, "3 sessions are waiting for you")
@@ -17,6 +17,7 @@ fmt :: #import "std:format"
 i18n :: #import "../i18n"
 #import "std:collections"
 #import "std:memory"
+@(require) #import "std:os"
 
 // The state of a progress on the button. Windows draws each one (normal green, paused yellow, error red, indeterminate
 // a moving band); Linux docks show Normal, Paused and Error as one bar and Indeterminate not at all.
@@ -44,32 +45,80 @@ Taskbar_State :: struct {
 @(private) Taskbar_Part :: enum u8 { Progress, Badge, Attention }
 @(private) Taskbar_Parts :: bit_set[Taskbar_Part; u8]
 
-// Shows a progress on the window's button. `fraction` (0 to 1) counts for Normal, Paused and Error. False when the button
-// already showed it: nothing was asked of the system.
+@(private)
+Taskbar_Update :: struct {
+	state: Taskbar_State,
+	parts: Taskbar_Parts,
+	sequence: u64, // Linux: preserve the latest launcher entry across window pumps
+}
+
+#if target.OS == .Linux || target.OS == .Windows {
+	@(private = "file", nonblocking)
+	taskbar_queue :: proc(w: ^Window, state: Taskbar_State, parts: Taskbar_Parts) -> bool {
+		update := Taskbar_Update {.state, .parts}
+		update.state.words = ""
+		#if target.OS == .Linux {
+			if w.offscreen && !w.taskbar_offscreen_entry do return true
+			session.launcher_next += 1
+			update.sequence = session.launcher_next
+		} else {
+			if w.offscreen do return true
+			if .Badge in parts {
+				update.state.words = strings.clone(state.words, os.heap_allocator()) or { return false }
+			}
+		}
+		if window_command_queue(w, .Taskbar, update) do return true
+		memory.free(update.state.words, os.heap_allocator())
+		return false
+	}
+}
+
+// Sets the progress on the window's button. `fraction` (0 to 1) counts for Normal, Paused and Error.
+// True when the window accepts a change.
+@(nonblocking)
 taskbar_progress :: proc(w: ^Window, state: Taskbar_Progress, fraction: f32 = 0) -> (changed: bool) {
 	if w == nil do return false
-	taskbar_progress_step(&w.taskbar, state, fraction) or_return
-	taskbar_apply(w, {.Progress})
+	next := w.taskbar
+	taskbar_progress_step(&next, state, fraction) or_return
+	#if target.OS == .Linux || target.OS == .Windows {
+		taskbar_queue(w, next, {.Progress}) or_return
+	}
+	w.taskbar = next
 	return true
 }
 
 // Shows `count` on the window's button (0 takes it away). `words` is what a screen reader says of it ("3 sessions are
 // waiting for you"; "": the toolkit's "3 waiting"). `accent`: the disc's colour where the toolkit draws it (Windows);
-// ui.taskbar_badge gives the theme's. False when the button already showed it.
+// ui.taskbar_badge gives the theme's. True when the window accepts a change.
+@(nonblocking)
 taskbar_badge :: proc(w: ^Window, count: int, words: string = "", accent := TASKBAR_BADGE_RED) -> (changed: bool) {
 	if w == nil do return false
-	taskbar_badge_step(&w.taskbar, count, words, accent) or_return
-	taskbar_apply(w, {.Badge})
+	next := w.taskbar
+	taskbar_badge_step(&next, count, words, accent) or_return
+	next.words = strings.clone(next.words, context.allocator) or { return false }
+	#if target.OS == .Linux || target.OS == .Windows {
+		if !taskbar_queue(w, next, {.Badge}) {
+			memory.free(next.words, context.allocator)
+			return false
+		}
+	}
+	memory.free(w.taskbar.words, context.allocator)
+	w.taskbar = next
 	return true
 }
 
 // Asks the person to look at the window (on), or stops asking (off). It ends by itself when the window becomes active.
 // `flashes` (Windows): flash that many times, then keep the button lit; 0 flashes until the window is active. False when
 // nothing changed, or when the window is active already: there is nothing to draw the eyes to.
+@(nonblocking)
 taskbar_attention :: proc(w: ^Window, on: bool, flashes: int = 0) -> (changed: bool) {
 	if w == nil do return false
-	taskbar_attention_step(&w.taskbar, on, flashes, w.active) or_return
-	taskbar_apply(w, {.Attention})
+	next := w.taskbar
+	taskbar_attention_step(&next, on, flashes, w.active) or_return
+	#if target.OS == .Linux || target.OS == .Windows {
+		taskbar_queue(w, next, {.Attention}) or_return
+	}
+	w.taskbar = next
 	return true
 }
 
@@ -111,8 +160,7 @@ taskbar_badge_step :: proc(s: ^Taskbar_State, count: int, words: string, accent:
 	said := n > 0 ?words: ""
 	disc := accent & 0xFFFFFF
 	if s.count == n && s.words == said && (n == 0 || s.accent == disc) { return false }
-	memory.free(s.words, context.allocator)
-	s.count, s.words, s.accent = n, (strings.clone(said, context.allocator) or_else ""), disc
+	s.count, s.words, s.accent = n, said, disc
 	return true
 }
 
@@ -130,15 +178,19 @@ taskbar_attention_step :: proc(s: ^Taskbar_State, on: bool, flashes: int, active
 taskbar_focused :: proc(w: ^Window) {
 	if !w.taskbar.attention do return
 	w.taskbar.attention, w.taskbar.flashes = false, 0
-	taskbar_apply(w, {.Attention})
+	#if target.OS == .Linux || target.OS == .Windows {
+		_ = taskbar_queue(w, w.taskbar, {.Attention})
+	}
 }
 
-// The window is going: what it showed is taken away, its words freed.
-@(private)
-taskbar_end :: proc(w: ^Window) {
-	taskbar_detach(w)
-	memory.free(w.taskbar.words, context.allocator)
-	w.taskbar = {}
+#if target.OS != .Modus {
+	// The window is going: what it showed is taken away, its words freed.
+	@(private)
+	taskbar_end :: proc(w: ^Window) {
+		taskbar_detach(w)
+		memory.free(w.taskbar.words, context.allocator)
+		w.taskbar = {}
+	}
 }
 
 ////////////////////////////////

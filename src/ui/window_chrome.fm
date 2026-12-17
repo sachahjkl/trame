@@ -1,12 +1,15 @@
 #module ui
 
 #import "std:math"
+#import "std:sync"
 #import "std:text/utf8"
 #import "../draw"
 i18n :: #import "../i18n"
 #import "../font"
 #import "../platform"
 #import "std:collections"
+#import "std:memory"
+#import "std:os"
 
 // An integrated title bar (platform.set_integrated_title): the app's own boxes are the title bar.
 //
@@ -134,6 +137,78 @@ Caption_Draw :: struct {
 	keys:       bool, // the theme's keys (Caption_Buttons.Keys), not the system's buttons
 }
 
+@(private)
+Chrome_Window_State :: struct {
+	maximized: bool,
+	drag_threshold: Vec2,
+	requested: collections.Array(platform.Caption_Button),
+}
+
+// Read the native state at the host boundary, before building the caption and tab strips.
+@(private)
+chrome_window_prepare :: proc(s: ^State, win: ^platform.Window) {
+	s.chrome_window.maximized = win != nil && platform.is_integrated_title(win) && platform.is_maximized(win)
+	s.chrome_window.drag_threshold = platform.drag_threshold(win)
+}
+
+// Native window commands belong to the window owner, outside the build.
+@(private)
+chrome_window_apply :: proc(s: ^State) {
+	requests := s.chrome_window.requested
+	s.chrome_window.requested = {}
+	window := s.window
+	if window == nil do return
+	for button in collections.to_slice(&requests) {
+		switch button {
+		case .Minimize: platform.minimize(window)
+		case .Maximize: platform.toggle_maximize(window)
+		case .Close: platform.request_close(window)
+		}
+	}
+}
+
+@(private = "file")
+Caption_Font_Job :: struct {
+	state: ^State,
+	face: font.Font_Id,
+	worked: bool,
+}
+
+@(private = "file")
+caption_font_request :: proc(s: ^State) {
+	if s.caption_font_tried || s.fonts == nil do return
+	job := memory.new(Caption_Font_Job, os.heap_allocator()) or { return }
+	job.state = s
+	sync.wait_group_add(&s.font_jobs, 1)
+	s.caption_font_tried = task_submit(s, caption_font_load, caption_font_ready, job, caption_font_release, nil, false)
+	if !s.caption_font_tried { s.anim_busy = true }
+}
+
+@(private = "file")
+caption_font_load :: proc(data: rawptr) {
+	job := (^Caption_Font_Job)(data)
+	job.worked = true
+	defer sync.wait_group_done(&job.state.font_jobs)
+	face, found := font.load_system(job.state.fonts, "Segoe Fluent Icons")
+	if !found { face, _ = font.load_system(job.state.fonts, "Segoe MDL2 Assets") }
+	job.face = face
+}
+
+@(private = "file")
+caption_font_ready :: proc(data: rawptr, _: u64) {
+	job := (^Caption_Font_Job)(data)
+	job.state.caption_font = job.face
+	if job.face != 0 { job.state.anim_busy = true }
+	caption_font_release(data)
+}
+
+@(private = "file")
+caption_font_release :: proc(data: rawptr) {
+	job := (^Caption_Font_Job)(data)
+	if !job.worked { sync.wait_group_done(&job.state.font_jobs) }
+	memory.free(job, os.heap_allocator())
+}
+
 // The caption buttons (minimize, maximize or restore, close) in the current row, as tall as it, at the system's width
 // times the person's zoom (caption_button_size) and with the system's colours (the close button red under the pointer; dimmed glyphs while the window is inactive). Clicks
 // act on Build_Params.window; the button clicked is returned too (`ok` false: none). Nothing when the window's title bar
@@ -141,7 +216,7 @@ Caption_Draw :: struct {
 window_buttons :: proc() -> (clicked: platform.Caption_Button, ok: bool) {
 	s := gs()
 	if s.window != nil && !platform.is_integrated_title(s.window) do return
-	maxed  := s.window != nil && platform.is_maximized(s.window)
+	maxed  := s.chrome_window.maximized
 	active := s.window == nil || s.window.active
 	// (a name the program did not set is the toolkit's, in the language in use)
 	names    := s.caption_names
@@ -152,11 +227,11 @@ window_buttons :: proc() -> (clicked: platform.Caption_Button, ok: bool) {
 	ids := [platform.Caption_Button]string {.Minimize = "###wb_min", .Maximize = "###wb_max", .Close = "###wb_close"}
 	clicked, ok, s.caption_keys = caption_row(ids, {.Minimize, .Maximize, .Close}, maxed, active, names)
 	if ok && s.window != nil {
-		switch clicked {
-		case .Minimize: platform.minimize(s.window)
-		case .Maximize: platform.toggle_maximize(s.window)
-		case .Close: platform.request_close(s.window)
+		requests := &s.chrome_window.requested
+		if requests.allocator.procedure == nil {
+			requests^ = collections.array_make(platform.Caption_Button, 1, frame_allocator())
 		}
+		_ = collections.append(requests, clicked)
 	}
 	return
 }
@@ -176,13 +251,7 @@ caption_row :: proc(ids: [platform.Caption_Button]string, shown: bit_set[platfor
 	s    := gs()
 	w, _ := caption_button_size(s)
 	dpi  := s.scale
-	if !s.caption_font_tried {
-		s.caption_font_tried = true
-		// Windows 11's icon font, else Windows 10's; without either the glyphs are drawn as shapes
-		id, found := font.load_system(s.fonts, "Segoe Fluent Icons")
-		if !found { id, found = font.load_system(s.fonts, "Segoe MDL2 Assets") }
-		s.caption_font = found ?id: 0
-	}
+	caption_font_request(s)
 	under := parent_box().bg
 	if under.a < 0.5 { under = s.backdrop }
 	dark    := color("hover").r > 0.5 // the palette's hover tint is white on dark themes

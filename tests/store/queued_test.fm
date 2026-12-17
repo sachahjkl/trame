@@ -1,0 +1,68 @@
+#module store_test
+
+fmt :: #import "std:format"
+#import "base:intrinsics"
+#import "std:os"
+#import "std:testing"
+#import "trame:fsx"
+#import "trame:store"
+
+@(test)
+queued_updates_are_ordered_and_durable_at_close :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-store-queued", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/store.txt", root)
+	file: store.Store
+	testing.expect(t, !store.open_queued(&file, path, separator = '=', wait_ms = 60_000, most_ms = 60_000))
+	testing.expect(t, !store.set_later(&file, "bad=key", "value"))
+	testing.expect(t, !store.set_later(&file, "bad_value", "line\nbreak"))
+
+	payload := [3]byte {'o', 'l', 'd'}
+	testing.expect(t, store.set_later(&file, "copy", string(payload[:])))
+	payload[0] = 'n'
+	testing.expect(t, store.remove_later(&file, "absent"))
+	store.flush(&file)
+	value, _ := store.get(&file, "copy")
+	testing.expect_value(t, value, "old")
+
+	for index in 0..<1000 {
+		testing.expect(t, store.set_later(&file, "gone", "remove me"))
+		testing.expect(t, store.remove_later(&file, "gone"))
+		testing.expect(t, store.remove_later(&file, "latest"))
+		testing.expect(t, store.set_later(&file, "latest", fmt.temp("{}", index)))
+	}
+	old_file, _ := fsx.read_all(path, context.temp_allocator)
+	testing.expect_value(t, string(old_file), "copy=old\n")
+	store.close(&file)
+
+	testing.expect(t, store.open(&file, path, separator = '='))
+	defer store.close(&file)
+	keys := store.keys(&file)
+	if testing.expect_value(t, len(keys), 2) {
+		testing.expect_value(t, keys[0], "copy")
+		testing.expect_value(t, keys[1], "latest")
+	}
+	value, _ = store.get(&file, "latest")
+	testing.expect_value(t, value, "999")
+}
+
+@(test)
+queued_updates_report_write_failure_to_the_caller :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-store-queued-failure", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/taken", root)
+	fsx.make_dirs(fmt.temp("{}/inside", path))
+	Failure :: struct { path: string, reported: bool }
+	failure := Failure {.path}
+	file: store.Store
+	_ = store.open_queued(&file, path, on_failed = proc(user: rawptr, path: string) {
+		failure := (^Failure)(user)
+		intrinsics.atomic_store(&failure.reported, path == failure.path)
+	}, user = &failure)
+	defer store.close(&file)
+	testing.expect(t, store.set_later(&file, "key", "value"))
+	store.flush(&file)
+	testing.expect(t, intrinsics.atomic_load(&failure.reported))
+}

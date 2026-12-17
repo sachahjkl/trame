@@ -182,6 +182,9 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
 - **`dialog_test_hook` still answers for the computer's files.** The end-to-end tests of programs set it.
 - **The memory is in memory for the run; a file only when the program gives one** (`file_dialog_memory`). The toolkit
   does not know where a program keeps its state.
+- Closing a dialog copies its changed entry to the save worker. The worker keeps the file's other entries and applies
+  changes in order before it formats the file. This also preserves entries from disk if a dialog closes before its
+  initial read arrives.
 
 ## Refused
 

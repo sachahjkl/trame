@@ -19,6 +19,7 @@
 store :: #import "../store"
 #import "std:collections"
 #import "std:memory"
+#import "std:os"
 
 // The history kept when the program says none (entries acknowledged; open ones come on top).
 CAP :: 200
@@ -75,6 +76,8 @@ Log :: struct {
 	close_user:   rawptr,
 	kept:         [2]Kept_Groups, // groups(), without and with the acknowledged
 	file:         store.Store,
+	persistent:   bool,
+	persistence_failed: bool, // a storage request was refused
 	allocator:    Allocator,
 }
 
@@ -95,14 +98,15 @@ open :: proc(log: ^Log, path: string, cap := CAP, allocator: Allocator = context
 	log.next_id   = 1
 	log.entries   = collections.array_make(^Entry, 0, allocator)
 	log.live      = collections.map_make(string, ^Entry, 0, allocator)
-	loaded        = store.open(&log.file, path, allocator = allocator)
+	log.persistent = path != ""
+	loaded        = store.open_queued(&log.file, path, os.heap_allocator())
 
 	for line in store.list(&log.file) {
 		e := decode(log, line.key, line.value) or {
-			store.remove(&log.file, line.key)
+			forget_saved(log, line.key)
 			continue
 		}
-		collections.append(&log.entries, e)
+		_ = collections.append(&log.entries, e)
 	}
 
 	slice.sort_by(collections.to_slice(&log.entries), proc(a, b: ^Entry) -> bool { return a.id < b.id })
@@ -112,7 +116,7 @@ open :: proc(log: ^Log, path: string, cap := CAP, allocator: Allocator = context
 		if e.state != .Acknowledged {
 			// (two open entries of one key: a file written by hand; the newer stays open)
 			if old, ok := collections.get(&log.live, e.key); ok { set_state(log, old, .Acknowledged); save(log, old) }
-			collections.set(&log.live, e.key, e)
+			_ = collections.set(&log.live, e.key, e)
 		}
 		log.counts[e.state] += 1
 	}
@@ -173,8 +177,8 @@ put :: proc(log: ^Log, d: Desc) -> (e: ^Entry, fresh: bool) {
 			title = t_copy, text = tx_copy,
 		}
 		log.next_id += 1
-		collections.append(&log.entries, e)
-		collections.set(&log.live, e.key, e)
+		_ = collections.append(&log.entries, e)
+		_ = collections.set(&log.live, e.key, e)
 		log.counts[e.state] += 1
 	}
 	save(log, e)
@@ -377,7 +381,7 @@ drop :: proc(log: ^Log, e: ^Entry) {
 	if cur, ok := collections.get(&log.live, e.key); ok && cur == e { collections.remove(&log.live, e.key) }
 	close_system(log, e)
 	log.counts[e.state] -= 1
-	store.remove(&log.file, id_key(e.id))
+	if log.persistent { forget_saved(log, id_key(e.id)) }
 	free_entry(log, e)
 }
 
@@ -440,31 +444,37 @@ id_key :: proc(id: u64) -> string {
 
 @(private)
 save :: proc(log: ^Log, e: ^Entry) {
+	if !log.persistent do return
 	b := strings.builder_make(0, context.temp_allocator)
-	strings.builder_write_i64(&b, i64(int(e.state))); strings.builder_write_byte(&b, '\t')
-	strings.builder_write_i64(&b, i64(e.count)); strings.builder_write_byte(&b, '\t')
-	strings.builder_write_i64(&b, i64(e.at)); strings.builder_write_byte(&b, '\t')
-	strings.builder_write_u64(&b, u64(uint(e.kind))); strings.builder_write_byte(&b, '\t')
-	strings.builder_write_u64(&b, u64(uint(e.outcome))); strings.builder_write_byte(&b, '\t')
-	strings.builder_write_u64(&b, u64(e.user))
+	_, _ = strings.builder_write_i64(&b, i64(int(e.state))); _ = strings.builder_write_byte(&b, '\t')
+	_, _ = strings.builder_write_i64(&b, i64(e.count)); _ = strings.builder_write_byte(&b, '\t')
+	_, _ = strings.builder_write_i64(&b, i64(e.at)); _ = strings.builder_write_byte(&b, '\t')
+	_, _ = strings.builder_write_u64(&b, u64(uint(e.kind))); _ = strings.builder_write_byte(&b, '\t')
+	_, _ = strings.builder_write_u64(&b, u64(uint(e.outcome))); _ = strings.builder_write_byte(&b, '\t')
+	_, _ = strings.builder_write_u64(&b, u64(e.user))
 
 	for s in ([4]string { e.key, e.group, e.title, e.text }) {
-		strings.builder_write_byte(&b, '\t')
+		_ = strings.builder_write_byte(&b, '\t')
 		escape(&b, s)
 	}
 
-	store.set(&log.file, id_key(e.id), strings.to_string(&b))
+	if !store.set_later(&log.file, id_key(e.id), strings.to_string(&b)) { log.persistence_failed = true }
+}
+
+@(private = "file")
+forget_saved :: proc(log: ^Log, key: string) {
+	if !store.remove_later(&log.file, key) { log.persistence_failed = true }
 }
 
 @(private)
 escape :: proc(b: ^strings.Builder, s: string) {
 	for i in 0..<len(s) {
 		switch s[i] {
-		case '\\': strings.builder_write_string(b, `\\`)
-		case '\t': strings.builder_write_string(b, `\t`)
-		case '\n': strings.builder_write_string(b, `\n`)
-		case '\r': strings.builder_write_string(b, `\r`)
-		case: strings.builder_write_byte(b, s[i])
+		case '\\': _, _ = strings.builder_write_string(b, `\\`)
+		case '\t': _, _ = strings.builder_write_string(b, `\t`)
+		case '\n': _, _ = strings.builder_write_string(b, `\n`)
+		case '\r': _, _ = strings.builder_write_string(b, `\r`)
+		case: _ = strings.builder_write_byte(b, s[i])
 		}
 	}
 }
@@ -484,7 +494,7 @@ unescape :: proc(s: string, allocator: Allocator) -> string {
 			case: c = s[i]
 			}
 		}
-		strings.builder_write_byte(&b, c)
+		_ = strings.builder_write_byte(&b, c)
 	}
 
 	return strings.to_string(&b)

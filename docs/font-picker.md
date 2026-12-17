@@ -83,9 +83,10 @@ ui.font_features_destroy(&app.mono_features)
   feature wrapper is stripped via `font.features_base`); `value` is the stored preference string (`""` for the
   family's defaults). Returns a new formatted feature list (`font.features_format`, temporary memory; `""` for
   Defaults) when changed in this build.
-- `Font_Features_Picker`, `font_features_destroy(&st)`: the button's open state and cached per-feature sample faces.
+- `Font_Features_Picker`, `font_features_destroy(&st)`: the button's open state.
 - `Font_Face_Facts`, `font_families_facts(&families, face) -> ^Font_Face_Facts`: caches a face's OpenType features
-  and variable `wght` range inside `Font_Families`, read once on a chore (returns `nil` until ready).
+  and variable `wght` range inside `Font_Families`. The same chore prepares the sample faces and the detail card face.
+  Returns `nil` until the results are ready.
 - `font_feature_shown(f)`: filters out positional text-editor forms (`subs`, `sups`, `ordn`, `case`).
 - `font_features_active(facts, list) -> int`: counts shown non-default-on features enabled by `list` (the `N` in
   `Features (N)`).

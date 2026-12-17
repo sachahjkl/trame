@@ -170,6 +170,7 @@ reader.
 | `theme_palettes(list, finish)` | every version of every theme as `Named_Palette` ("Nord", "Nord Light"): pickers, tests |
 | `palette_of(name, light)` | a palette of `THEMES` by name: examples and tests |
 | `theme_wants_light(mode)` | whether a mode shows the light version now (`System`: `platform.dark_mode_preferred`) |
+| `theme_wants_light_cached(mode)` | Read the published preference during a build. Before the first frame, call `platform.color_scheme_serial()` and `platform.dark_mode_preferred()`. In the build, compare `platform.color_scheme_serial_cached()` with the previous serial. |
 | `theme_mode_of(name)`, `THEME_MODE_NAMES` | the modes by name: "system", "dark", "light" |
 | `finish_of(name)`, `FINISH_NAMES` | the finishes by name: "flat", "gradient", "machined", "edged" |
 
