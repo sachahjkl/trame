@@ -1,0 +1,74 @@
+#+build windows
+#module clipboard_station_test
+
+#import "std:testing"
+#import "std:memory"
+#import "std:os"
+time :: #import "std:temporal"
+win :: #import "std:sys/windows"
+#import "trame:platform"
+#import "trame:base"
+
+desktop_user32 :: #foreign "system:User32.lib"
+#if #config(TRAME_CLIPBOARD_CONTENTION, false) {
+	@(default_calling_convention = "system")
+	#foreign desktop_user32 {
+		CreateDesktopW :: proc(name: win.LPCWSTR, device, mode: rawptr, flags, access: u32, attrs: rawptr) -> win.HANDLE ---
+		SetThreadDesktop :: proc(desktop: win.HANDLE) -> win.BOOL ---
+	}
+
+	Clipboard_Gate :: struct {
+		opened, release: win.HANDLE,
+		held, released: Atomic(bool),
+	}
+
+	@(test)
+	rich_copy_while_the_clipboard_is_busy :: proc(t: ^testing.T) {
+		station := CreateWindowStationW(nil, 0, WINSTA_ALL_ACCESS, nil)
+		if !testing.expect(t, station != nil && bool(SetProcessWindowStation(station)), "private station") do return
+		desktop := CreateDesktopW(base.utf8_to_wstring("Default"), nil, nil, 0, 0x1ff, nil)
+		if !testing.expect(t, desktop != nil && bool(SetThreadDesktop(desktop)), "private desktop") do return
+		window := platform.open_window("Clipboard test", {128, 128})
+		if !testing.expect(t, window != nil, "hidden owner") do return
+		defer platform.destroy_window(window)
+		gate := memory.new(Clipboard_Gate, os.heap_allocator()) or { testing.fail_now(t, "clipboard gate"); return }
+		gate.opened = win.CreateEventW(nil, true, false, nil)
+		gate.release = win.CreateEventW(nil, true, false, nil)
+		drained := false
+		defer {
+			win.SetEvent(gate.release)
+			if drained || platform.clipboard_worker_stop(10 * time.Second) {
+				win.CloseHandle(gate.opened)
+				win.CloseHandle(gate.release)
+				memory.free(gate, os.heap_allocator())
+			}
+		}
+		hold :: proc(user: rawptr, reply: platform.Clipboard_Reply) {
+			answer := reply
+			platform.clipboard_reply_free(&answer)
+			gate := (^Clipboard_Gate)(user)
+			held := bool(win.OpenClipboard(nil))
+			gate.held.store(held, .Release)
+			win.SetEvent(gate.opened)
+			if !held do return
+			signalled := win.WaitForSingleObject(gate.release, 10000) == win.WAIT_OBJECT_0
+			gate.released.store(bool(win.CloseClipboard()) && signalled, .Release)
+		}
+		if !testing.expect(t, platform.clipboard_read_later(window, .Text, hold, gate), "queue the owner") do return
+		if !testing.expect(t, win.WaitForSingleObject(gate.opened, 10000) == win.WAIT_OBJECT_0 && gate.held.load(.Acquire), "worker holds the clipboard") do return
+		if win.OpenClipboard(window.hwnd) {
+			win.CloseClipboard()
+			testing.fail_now(t, "the owner did not exclude the window thread")
+		}
+		if !testing.expect(t, platform.clipboard_set_later(window, {text = "queued", html = "<b>queued</b>"}), "queue the copy") do return
+		_ = platform.poll_events(window, false)
+		win.SetEvent(gate.release)
+		drained = platform.clipboard_worker_stop(10 * time.Second)
+		if !testing.expect(t, drained, "drain the copy") do return
+		testing.expect(t, gate.released.load(.Acquire), "the pump returned before the owner gave up")
+		testing.expect_value(t, platform.get_clipboard(window, context.temp_allocator), "queued")
+		html, _, ok := platform.clipboard_get_html(window, context.temp_allocator)
+		testing.expect(t, ok)
+		testing.expect_value(t, html, "<b>queued</b>")
+	}
+}

@@ -50,6 +50,13 @@ It checks deferred cleanup on two early returns and a normal return.
 It then runs separate processes for a blocking callback and a callback after the build.
 Each failure must name the selected procedure. A crash alone fails the test.
 
+## Windows clipboard contention
+
+Build `tests/clipboard_station` with `--test -D TRAME_CLIPBOARD_CONTENTION=true`.
+Run the executable with `FORMULA_TEST_FILTER=rich_copy_while_the_clipboard_is_busy`.
+The test uses a hidden window on a private window station. A worker holds the clipboard open until the window
+has polled. The queued HTML and plain text must reach the clipboard after the worker releases it.
+
 ## Replay a session failure
 
 Use [the session tests](../tests/session/replay_test.fm) as a template. Run `./build/run_tests session` offscreen.

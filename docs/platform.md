@@ -126,7 +126,7 @@ a window that presents faster than the screen has some by design. `vblank_presen
 `_info`, `cursors_destroy`.
 
 **Text clipboard** — `get_clipboard`, `set_clipboard`. **Rich clipboard** (`clipboard.fm`) —
-`clipboard_request` (a read that does not wait: a `Clipboard_Data` event answers it), `clipboard_set` / `_get_image` /
+`clipboard_request` (a `Clipboard_Data` event answers it), `clipboard_set` / `_get_image` /
 `_get_html` / `_get_files` / `_formats` / `_sequence` / `_watch` / `_changed`.
 
 **Dialogs and shell** — `open_file_dialog`, `save_file_dialog`, `pick_folder_dialog`, `known_folder_path`, `open_url`,

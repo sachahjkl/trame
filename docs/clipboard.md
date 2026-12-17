@@ -19,15 +19,18 @@ if .Image in fmts {
 
 ## Writing from a build
 
-Use `clipboard_set_later(w, content)` on the window's thread. It copies the content and queues publication for
-`poll_events` on Linux and Windows. The return value reports whether the window accepted the request.
+Use `clipboard_set_later(w, content)` on the window's thread. It copies the content before queuing it.
+On Linux, `poll_events` publishes the content. On Windows, one worker per process publishes deferred text and
+rich copies and serves widget pastes in submission order, even across windows.
+The return value reports admission, not publication. A stopped or full queue refuses the request.
 
 ## Reading without waiting
 
 Another program owns what it copied: a read asks it, and it may be slow or hung. `get_clipboard` and the
 `clipboard_get_*` procedures wait for it (on Linux up to 0.5 s for the text, 2 to 3 s for the other flavours: the window
-does not move meanwhile). A paste reads with `clipboard_request`, which returns at once; the answer comes in a later
-`poll_events`, as a `Clipboard_Data` event:
+does not move meanwhile). `clipboard_request` delivers an answer in a later `poll_events`, as a `Clipboard_Data`
+event. It returns at once on Linux; on Windows it reads in the call. For a Windows read from a frame, use the
+widget paste API or `clipboard_read_later`.
 
 ```formula
 // Ctrl+V: ask, and remember where the files go
@@ -90,9 +93,8 @@ if a, ok := ui.paste_answer(view_key); ok && a.image.rgba != nil { show(a.image.
 
 - One kind wins, among those asked: files, then text, then an image. A file manager offers the paths as text too; a
   spreadsheet's cells come as text and as a picture.
-- The kinds are asked one after the other, the next only when the last came empty: an image is read only when there
-  are no files and no text. Each step is a `clipboard_request`; a step costs a frame on Windows and on an offscreen
-  window, the owner's answer on Linux.
+- The kinds are asked one after the other. The next is asked only when the last came empty. Each Windows step uses
+  the clipboard worker. Each Linux step uses `clipboard_request`.
 - An image is decoded on the chores (`ui.task`) when the request said `decode`: its answer comes in a later build. A
   decode that fails still answers `.Image`, `rgba` nil.
 - A text field takes `{.Text}` and only while it has the focus. An image-only clipboard pasted into it gives the field
@@ -112,8 +114,7 @@ only.
   own requests.
 - `Build_Params.window` is the clipboard asked. `Build_Params.clipboard_get` (a program's own clipboard in memory, a test
   without a window) is read at the request instead, and its text is given in the next build.
-- A test's offscreen window: the process's store answers at the next poll, so the frame after the key has the text
-  (`session.key` makes two).
+- A test's offscreen window reads the process's store. Wait for the paste result instead of counting frames.
 
 ## The procedures
 
@@ -168,6 +169,14 @@ An offscreen window keeps the flag in the process's store, as it keeps the files
 | files | `CF_HDROP` (UTF-16) + `Preferred DropEffect` = copy, or move for a cut | `CF_HDROP`; `Preferred DropEffect` for `clipboard_files_cut` |
 
 The clipboard is shared: opening it is retried for a few milliseconds when another program holds it.
+
+- `clipboard_read_later(w, format, answer, user)` queues a read with the deferred writes. On acceptance, the worker
+  calls `answer(user, reply)` once. The receiver owns the reply and must call `clipboard_reply_free` when done.
+  On refusal, the caller keeps `user` and the worker does not call `answer`.
+- Opening a window prepares the worker, including for offscreen use without UI. `clipboard_worker_start()` also
+  prepares it explicitly. Call it outside a frame callback.
+- `ui.chores_stop` stops the worker within its shutdown bound. A program without UI can call
+  `clipboard_worker_stop(bound)` to close admission and drain accepted requests. A zero bound waits for completion.
 
 ## Linux types (Wayland and X11)
 
