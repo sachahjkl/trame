@@ -187,7 +187,9 @@ in their order.
 (64 shards, each with two generations: a full generation is dropped when the next one fills, so it stays bounded:
 `Settings.word_cache` words); a shard's lock is shared by the threads that find their word in its current generation,
 so the threads of a page shaping the same words read side by side. Each thread keeps the widths of the short words it
-measured last in a small cache of its own (no lock on a hit). Every lock, and what was measured: [locks.md](locks.md).
+measured last in a small cache of its own (no lock on a hit). If the shared cache clears while shaping a word,
+`text_width` retries that word with the new settings. `measure_ready` never waits for the shared cache.
+Every lock, and what was measured: [locks.md](locks.md).
 
 ## Analyses
 

@@ -21,6 +21,13 @@ A worker resolves missing faces. A width result refreshes a layout only if the l
 DirectWrite also runs shaping and line-break analysis on a worker. Until its result arrives, use estimated advances
 and preserve grapheme boundaries for carets. A line-break result invalidates provisional wrapping.
 
+The frame pacing example samples its counters on input. A counter that changes on every build asks for another
+text measurement. The result requests another build, so the example can keep itself busy after input stops.
+
+Width and cluster jobs resolve independently. If the font source changes during shaping, retry the exact
+width before publishing it. A completed job for unrelated text changes only the layout epoch and must not
+trigger a retry. The ready path must never wait for a shard lock or cache a provisional width.
+
 ## Defaults
 
 The widgets follow the line, so a program gets it without a flag:
