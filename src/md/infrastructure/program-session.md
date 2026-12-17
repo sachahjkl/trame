@@ -67,6 +67,10 @@ The blocking contract rejects calls from nonblocking code. A caller already mark
 cannot start this worker, even between frames. Tests that need blocking fixtures after a frame use
 `testkit.run_worker`.
 
+The test runner can retain its interface mark between tests. Resolve the artifact directory on a fixture worker.
+For a standalone session, prime the system theme on the same worker before the first frame.
+An attached application owns its theme setup. The joined worker returns a heap string, independent of its temporary allocator.
+
 ## Waits
 
 A tool waits for a condition, with a bound; it never sleeps a guess. The window answers the conditions it can see:
