@@ -15,6 +15,7 @@
 #import "base:intrinsics"
 fmt :: #import "std:format"
 #import "std:math"
+#import "std:sync"
 #import "std:strings"
 #import "../draw"
 #import "../font"
@@ -69,6 +70,7 @@ Mark_Filter :: struct {
 
 @(private)
 Mark_Filter_Job :: struct {
+	refs:    int, // the editor and the task
 	editor:  ^Mark_Editor, // nil once the editor went
 	pixels:  ^Mark_Pixels,
 	size:    [2]int,
@@ -81,6 +83,10 @@ Mark_Filter_Job :: struct {
 
 @(private)
 Mark_Flatten_Job :: struct {
+	refs:     int, // the editor and the task
+	state:    ^State,
+	fonts:    ^font.State,
+	face, bold: font.Font_Id,
 	editor:   ^Mark_Editor, // nil once the editor went
 	pixels:   ^Mark_Pixels,
 	input:    marks.Flatten_Input,
@@ -162,12 +168,14 @@ mark_editor_destroy :: proc(e: ^Mark_Editor) {
 	if j := e.flat; j != nil {
 		j.editor = nil
 		intrinsics.atomic_store(&j.cancel, true)
+		mark_flatten_release(j)
 	}
 
 	for &f in collections.to_slice(&e.filters) {
 		if f.job != nil {
 			f.job.editor = nil
 			intrinsics.atomic_store(&f.job.cancel, true)
+			mark_filter_release(f.job)
 		}
 		mark_filter_free(e, &f)
 	}
@@ -193,20 +201,26 @@ mark_editor_done :: proc(e: ^Mark_Editor) {
 	if _, typing := m.mode.(marks.Typing); typing { marks.step(m, marks.Type_End { keep = true }) }
 	if !marks.idle(m) do return
 	heap      := os.heap_allocator()
-	job       := (memory.new(Mark_Flatten_Job, heap) or_else nil)
+	job       := memory.new(Mark_Flatten_Job, heap) or { e.pending += {.Failed}; return }
+	job.refs = 2
 	job.editor = e
 	job.pixels = e.picture
 	intrinsics.atomic_add(&e.picture.refs, 1)
 	job.input = marks.flatten_input_make(m, e.picture.rgba, e.size, heap)
 
-	// (the texts' outlines here: the fonts are this thread's)
-	for &s, i in job.input.shapes {
-		if s.kind != .Text do continue
-		_ = collections.append(&job.input.texts, marks.Flatten_Text {shape = i, glyphs = mark_text_path(e, &s, heap)})
-	}
+	job.state, job.fonts, job.face, job.bold = e.state, e.fonts, e.face, e.face_bold
+	sync.wait_group_add(&job.state.font_jobs, 1)
 
 	work :: proc(data: rawptr) {
 		job := (^Mark_Flatten_Job)(data)
+		for &shape, index in job.input.shapes {
+			if intrinsics.atomic_load(&job.cancel) do break
+			if shape.kind != .Text do continue
+			path := mark_text_path(job, &shape, os.heap_allocator())
+			_ = collections.append(&job.input.texts, marks.Flatten_Text {shape = index, glyphs = path})
+		}
+		sync.wait_group_done(&job.state.font_jobs)
+		job.state = nil
 		job.out, job.out_size = marks.flatten(&job.input, &job.cancel, os.heap_allocator())
 	}
 
@@ -214,6 +228,7 @@ mark_editor_done :: proc(e: ^Mark_Editor) {
 		job := (^Mark_Flatten_Job)(data)
 		if e := job.editor; e != nil {
 			e.flat = nil
+			defer mark_flatten_release(job)
 			if job.out != nil {
 				memory.free(e.result, os.heap_allocator())
 				e.result, e.result_size = job.out, job.out_size
@@ -223,19 +238,20 @@ mark_editor_done :: proc(e: ^Mark_Editor) {
 				e.pending += {.Failed}
 			}
 		}
-		mark_flatten_free(job)
+		mark_flatten_release(job)
 	}
 
 	lost :: proc(data: rawptr) {
 		job := (^Mark_Flatten_Job)(data)
-		if e := job.editor; e != nil {
-			e.flat     = nil
-			e.pending += {.Failed}
-		}
-		mark_flatten_free(job)
+		if job.state != nil { sync.wait_group_done(&job.state.font_jobs) }
+		mark_flatten_release(job)
 	}
 	e.flat = job
-	task(e.state, work, done, job, lost)
+	if !task(e.state, work, done, job, lost) {
+		e.flat = nil
+		e.pending += {.Failed}
+		mark_flatten_release(job)
+	}
 }
 
 // The person gave up: the next build returns .Cancelled.
@@ -262,7 +278,8 @@ mark_pixels_release :: proc(p: ^Mark_Pixels) {
 }
 
 @(private)
-mark_flatten_free :: proc(job: ^Mark_Flatten_Job) {
+mark_flatten_release :: proc(job: ^Mark_Flatten_Job) {
+	if intrinsics.atomic_sub(&job.refs, 1) != 1 do return
 	heap := os.heap_allocator()
 	marks.flatten_input_destroy(&job.input)
 	memory.free(job.out, heap)
@@ -277,7 +294,7 @@ mark_measure :: proc(user: rawptr, text: string, size: f32, bold: bool) -> marks
 	if e.fonts == nil || e.face == 0 { return { f32(len(text)) * size * 0.5, size * 1.2 } }
 	face := mark_face(e, bold)
 	m    := font.metrics(e.fonts, face, size)
-	return {font.text_width(e.fonts, face, size, text), m.line_height}
+	return {overlay_text_width(e.state, face, size, text), m.line_height}
 }
 
 @(private)
@@ -291,23 +308,27 @@ MARK_OUTLINE_EM :: 1.0 / 1024
 
 // A text's letters as a path in the picture's pixels, line by line from its top left, as the canvas draws them.
 @(private)
-mark_text_path :: proc(e: ^Mark_Editor, s: ^marks.Shape, allocator: Allocator) -> paint.Path {
+mark_text_path :: proc(job: ^Mark_Flatten_Job, s: ^marks.Shape, allocator: Allocator) -> paint.Path {
 	path := paint.Path {verbs = collections.array_make(paint.Verb, 0, allocator), points = collections.array_make([2]f32, 0, allocator)}
-	if e.fonts == nil || e.face == 0 do return path
-	face := mark_face(e, s.style.bold)
-	size := marks.text_px(&e.model.doc, s)
-	m    := font.metrics(e.fonts, face, size)
+	if job.fonts == nil || job.face == 0 do return path
+	face := job.face
+	if s.style.bold {
+		if job.bold == job.face { job.bold = font.styled_face(job.fonts, face, true, false) }
+		if job.bold != 0 { face = job.bold }
+	}
+	size := s.style.text_size * job.input.scale
+	m    := font.metrics(job.fonts, face, size)
 	y    := s.a.y + m.ascent
 	rest := s.text
 
 	for {
 		nl     := strings.index_byte(rest, '\n')
 		line   := nl < 0 ?rest: rest[:nl]
-		shaped := font.shape(e.fonts, face, size, line, {}, context.temp_allocator)
+		shaped := font.shape(job.fonts, face, size, line, {}, context.temp_allocator)
 
 		for g in shaped.glyphs {
 			o := font.Outline {quads = collections.array_make(font.Quad, 0, context.temp_allocator), ends = collections.array_make(int, 0, context.temp_allocator)}
-			if !font.glyph_outline(e.fonts, g.face, g.id, MARK_OUTLINE_EM, &o) do continue
+			if !font.glyph_outline(job.fonts, g.face, g.id, MARK_OUTLINE_EM, &o) do continue
 			at    := [2]f32 {s.a.x + g.x, y + g.y}
 			first := 0
 
@@ -357,8 +378,8 @@ mark_filter_ask :: proc(e: ^Mark_Editor, blur: bool, amount: int) {
 	for f in collections.to_slice(&e.filters) { if f.blur == blur && f.amount == amount do return }
 
 	heap := os.heap_allocator()
-	job  := (memory.new(Mark_Filter_Job, heap) or_else nil)
-	job^  = {editor = e, pixels = e.picture, size = e.size, .blur, .amount}
+	job  := memory.new(Mark_Filter_Job, heap) or { return }
+	job^  = {refs = 2, editor = e, pixels = e.picture, size = e.size, .blur, .amount}
 	intrinsics.atomic_add(&e.picture.refs, 1)
 	work :: proc(data: rawptr) {
 		job  := (^Mark_Filter_Job)(data)
@@ -378,24 +399,32 @@ mark_filter_ask :: proc(e: ^Mark_Editor, blur: bool, amount: int) {
 				f.job = nil
 				f.mosaic, f.blurred     = job.mosaic, job.blurred
 				job.mosaic, job.blurred = {}, {}
+				mark_filter_release(job)
+				break
 			}
 		}
-		mark_filter_job_free(job)
+		mark_filter_release(job)
 	}
 
 	lost :: proc(data: rawptr) {
-		job := (^Mark_Filter_Job)(data)
-		if e := job.editor; e != nil {
-			for &f in collections.to_slice(&e.filters) { if f.job == job { f.job = nil } }
-		}
-		mark_filter_job_free(job)
+		mark_filter_release((^Mark_Filter_Job)(data))
 	}
-	_ = collections.append(&e.filters, Mark_Filter {.blur, .amount, .job})
-	task(e.state, work, done, job, lost)
+	if collections.append(&e.filters, Mark_Filter {.blur, .amount, .job}) != .None {
+		job.refs = 1
+		mark_filter_release(job)
+		return
+	}
+	if !task(e.state, work, done, job, lost) {
+		e.filters.count -= 1
+		mark_filter_release(job)
+		e.filters_changes = 0
+		e.state.anim_busy = true
+	}
 }
 
 @(private = "file")
-mark_filter_job_free :: proc(job: ^Mark_Filter_Job) {
+mark_filter_release :: proc(job: ^Mark_Filter_Job) {
+	if intrinsics.atomic_sub(&job.refs, 1) != 1 do return
 	heap := os.heap_allocator()
 	marks.mosaic_destroy(&job.mosaic, heap)
 	marks.blur_destroy(&job.blurred, heap)
@@ -535,11 +564,8 @@ mark_editor :: proc(id: string, e: ^Mark_Editor) -> (events: Mark_Editor_Events)
 	e.state = s
 	events, e.pending = e.pending, {}
 	if e.picture == nil do return
-	if e.fonts != s.fonts || e.face != text_face(.Interface) {
-		// (the bold face of the interface's: warmed on a chore with the family, so no read of the disk here)
-		e.fonts, e.face = s.fonts, text_face(.Interface)
-		e.face_bold     = e.fonts != nil && e.face != 0 ?font.styled_face(e.fonts, e.face, true, false): 0
-	}
+	e.fonts, e.face = s.fonts, text_face(.Interface)
+	e.face_bold = e.fonts != nil && e.face != 0 ?styled_face(e.face, true, false): 0
 	e.accent, e.ui_scale = color("accent"), scale()
 	em := font_size()
 
@@ -907,7 +933,7 @@ mark_text_field :: proc(e: ^Mark_Editor, em: f32) {
 
 	for {
 		nl := strings.index_byte(rest, '\n')
-		if e.fonts != nil { text_w = max(text_w, font.text_width(e.fonts, face, size, nl < 0 ?rest: rest[:nl])) }
+		if e.fonts != nil { text_w = max(text_w, overlay_text_width(e.state, face, size, nl < 0 ?rest: rest[:nl])) }
 		if nl < 0 do break
 		rest   = rest[nl + 1:]
 		lines += 1
