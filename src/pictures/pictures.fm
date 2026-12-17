@@ -106,7 +106,9 @@ Cache :: struct {
 	renderer:  ^render.Renderer,
 	state:     ^ui.State,
 	most:      int, // the longest side of a texture here
-	frame_no:  u64,
+	frame_no:    u64,
+	frame_state: ^ui.State,
+	frame_build: u64,
 	serial:    u64,
 	pictures:  collections.Map(Entry_Key, ^Picture),
 	queue:     collections.Array(^Job), // waiting, the last asked at the end
@@ -145,6 +147,7 @@ cache_init :: proc(c: ^Cache, renderer: ^render.Renderer, state: ^ui.State, o: O
 
 // Every texture destroyed. Decodes still out end on their thread; their answers are dropped.
 cache_destroy :: proc(c: ^Cache) {
+	ui.frame_effects_cancel(c)
 	_ctx_0 := context; _ctx_0.allocator = c.allocator; context = _ctx_0
 
 	for _me0 in c.pictures.entries { if _me0.state != .Occupied do continue; p := _me0.value;
@@ -209,9 +212,13 @@ get :: proc(c: ^Cache, key: u64, data: []u8, need_px: f32, prepare: Prepare = ni
 	return p
 }
 
-// Once a frame, before the pictures are asked: the textures let go since the last frame destroyed, then the pictures
-// shown longest ago dropped while the textures hold more than the budget.
+// Call before the pictures are asked. In a build, one effect per cache transfers bands and trims the budget.
 frame :: proc(c: ^Cache) {
+	if ui.frame_effects_deferred() {
+		s := ui.current_state()
+		if c.frame_state == s && c.frame_build == s.build_index do return
+		c.frame_state, c.frame_build = s, s.build_index
+	}
 	c.frame_no += 1
 	if c.renderer != nil && c.renderer.device_generation != c.generation {
 		// (a new device, a recovery or the end of a rest: the textures came back empty, and their pixels went once
@@ -225,12 +232,18 @@ frame :: proc(c: ^Cache) {
 		for ek in collections.to_slice(&gone) { entry_drop(c, ek) }
 	}
 	textures_destroy(c)
-	uploads_step(c)
-	trim(c)
+	if c.uploads.count == 0 {
+		trim(c)
+		return
+	}
+	ui.frame_effect(c, c, proc(data: rawptr) {
+		cache := (^Cache)(data)
+		uploads_step(cache)
+		trim(cache)
+	})
 }
 
-// The large pictures' uploads go on, the oldest first, within the frame's budget; one that ends is Ready. While some
-// remain, the next frame comes at once. Only frame calls it: one budget a frame for every picture of the cache.
+// The large pictures' uploads go on, the oldest first, within the frame's budget; one that ends is Ready.
 @(private)
 uploads_step :: proc(c: ^Cache) {
 	if c.uploads.count == 0 do return
@@ -254,7 +267,8 @@ uploads_step :: proc(c: ^Cache) {
 		c.held  += p.bytes
 	}
 
-	if c.uploads.count > 0 { ui.wake_within(c.state, 1) }
+	// The page can show a newly ready picture only after it builds again.
+	ui.wake_within(c.state, 1)
 }
 
 // The picture of `key` is gone or changed: every size of it leaves the cache (its decodes' answers are dropped).

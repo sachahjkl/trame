@@ -27,7 +27,7 @@ case p.state == .Failed:    ui.label(pictures.failure_words(p.why))
 |---|---|
 | `cache_init(c, renderer, state, o)` | a cache whose textures are `renderer`'s and whose decodes answer to `state` |
 | `get(c, key, data, need_px, prepare = nil) -> ^Picture` | the picture of `key` for a place whose longest side is `need_px` frame pixels; 0: the whole picture, mipmapped. `prepare` (a `Prepare`): `data` is not the file yet (base64, a data URL), and it makes the file on the chores, before the decode; not ok: `Unknown_Format` |
-| `frame(c)` | once a frame, before the asks: textures let go are destroyed, then the least recent go while over the budget |
+| `frame(c)` | call before `get`. It retires released textures and schedules at most one staged upload pass per build. |
 | `forget(c, key)` | every size of `key` leaves the cache (its bytes changed, or it is gone) |
 | `held_bytes(c)` | the bytes the textures hold |
 | `class_side(need_px, most)` | the longest side decoded for a place (pure) |
@@ -54,6 +54,8 @@ case p.state == .Failed:    ui.label(pictures.failure_words(p.why))
 | `keep_frames` | 2 | a picture asked this many frames ago counts as shown |
 | `max_side` | 2048 | the longest side decoded |
 | `staged_from_bytes` | 16 MiB | a texture this large and more is uploaded over several frames (`render.Upload`): it stays `.Pending` until its last band |
-| `upload_budget` | 2 ms | what a frame spends on those uploads, every picture of the cache together (`frame` steps them, the oldest first; one band at least) |
+| `upload_budget` | 2 ms | the time budget for staged uploads in the cache. The oldest upload goes first, and each pass transfers at least one band. |
 
 Call every procedure on the interface's thread of `state`. Nothing in a frame reads a file or decodes.
+When called from a build, `frame` transfers bands after the page and overlays. The final band requests another
+build so the page can replace its placeholder. If the cache is destroyed before the transfer, the pending pass is canceled.
