@@ -70,6 +70,8 @@ cannot start this worker, even between frames. Tests that need blocking fixtures
 The test runner can retain its interface mark between tests. Resolve the artifact directory on a fixture worker.
 For a standalone session, prime the system theme on the same worker before the first frame.
 An attached application owns its theme setup. The joined worker returns a heap string, independent of its temporary allocator.
+Use the same ownership rule for required fixture bytes. Report a read failure at the requesting test after the worker returns.
+When a test waits for a new file, absence is not yet a failure. Return the read status and allocate in the caller's chosen storage.
 
 ## Waits
 

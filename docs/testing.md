@@ -59,6 +59,11 @@ The blocking check stays active on that thread.
 The helper starts a fresh worker and joins it before returning.
 Pass stack data if it lives until the helper returns. Keep that data private to the worker until then.
 Write results to the fixture data and check them on the test thread after a successful return.
+
+To inspect a saved file between frames, call `bytes := testkit.read_fixture(t, path)`.
+The helper reports read failures at the call site. Release the bytes with `defer memory.free(bytes, os.heap_allocator())`.
+If a job is still writing the file, use `bytes, ok := testkit.try_read_fixture(t, path, allocator)`.
+Pass an allocator that the worker can use. A missing file returns `false` without failing the test.
 Keep `t` on the test thread and use worker temporary allocations only inside the callback.
 Do not make the worker wait for the test thread.
 If the worker cannot start or exits before its callback returns, the helper records a test failure and returns `false`.
