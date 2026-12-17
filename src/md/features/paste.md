@@ -5,6 +5,9 @@ takes; the toolkit asks the clipboard, decides which kind wins once the clipboar
 the chores when the widget asks for its pixels. Before this, the toolkit's paste knew only text, and opencode native
 asked the files, the image and the text itself (`attachments.fm`, `Composer_Paste`).
 
+On Windows each clipboard test creates its own named window station. An unnamed station can select the service
+station in an SSH session and fail with access denied. Refuse an existing station before touching the clipboard.
+
 ## What a paste gives
 
 One `ui.Paste_Answer` for the widget that asked, in a later build:
