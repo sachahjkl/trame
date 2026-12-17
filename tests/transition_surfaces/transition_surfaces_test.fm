@@ -1,0 +1,211 @@
+#module transition_surfaces_test
+
+#import "std:slice"
+#import "std:testing"
+#import "trame:draw"
+#import "trame:font"
+#import "trame:render"
+#import "trame:transition"
+
+@(private) WIDTH :: 144
+@(private) HEIGHT :: 96
+@(private) BOUNDS :: draw.Rect {{0, 0}, {WIDTH, HEIGHT}}
+@(private) ORIGIN :: draw.Vec2 {16, 20}
+
+@(private)
+Fixture :: struct {
+	renderer: render.Renderer,
+	fonts:    font.State,
+	drawing:  draw.Context,
+	shader:   render.App_Shader,
+	outgoing, incoming:     transition.Surface,
+	old_pixels, new_pixels: [WIDTH * HEIGHT * 4]u8,
+}
+
+@(private)
+open :: proc(t: ^testing.T, f: ^Fixture, space: render.Blend_Space) {
+	if !render.init_offscreen(&f.renderer, { WIDTH, HEIGHT }, software = true, space = space) {
+		testing.fail_now(t, "no offscreen renderer")
+	}
+	draw.init(&f.drawing, &f.renderer, &f.fonts)
+	f.shader = transition.create_shader(&f.renderer)
+	if f.shader == 0 { testing.fail_now(t, "surface shader refused on the offscreen renderer") }
+
+	for y in 0..<HEIGHT {
+		for x in 0..<WIDTH {
+			index := (y * WIDTH + x) * 4
+			// Stable, high contrast marks make displacement visible on both captures.
+			stripe := u8((x / 8 + y / 12) % 2 * 24)
+			old    := [4]u8 {220 + stripe, 0, stripe, 255}
+			new    := [4]u8 {0, 225 + stripe, stripe, 255}
+			copy(f.old_pixels[index:index + 4], old[:])
+			copy(f.new_pixels[index:index + 4], new[:])
+		}
+	}
+
+	f.outgoing = {pixels = f.old_pixels[:], width = WIDTH, height = HEIGHT}
+	f.incoming = {pixels = f.new_pixels[:], width = WIDTH, height = HEIGHT}
+}
+
+@(private)
+close :: proc(f: ^Fixture) {
+	transition.release(&f.incoming)
+	transition.release(&f.outgoing)
+	render.destroy_app_shader(&f.renderer, f.shader)
+	draw.destroy(&f.drawing)
+	render.destroy(&f.renderer)
+}
+
+@(private)
+begin :: proc(f: ^Fixture, size: draw.Vec2 = { WIDTH, HEIGHT }) {
+	draw.begin_frame(&f.drawing, size)
+	render.frame_begin(&f.renderer, {0, 0, 0, 0})
+}
+
+@(private)
+finish :: proc(f: ^Fixture) -> []u8 {
+	draw.end_frame(&f.drawing)
+	render.frame_end(&f.renderer)
+	return render.read_pixels(&f.renderer, context.temp_allocator)
+}
+
+@(private)
+paint_effect :: proc(t: ^testing.T, f: ^Fixture, effect: transition.Effect, fraction: f32, origin: draw.Vec2 = ORIGIN) -> []u8 {
+	begin(f)
+	testing.expect(t, transition.composite(&f.drawing, f.shader, BOUNDS, &f.outgoing, &f.incoming, origin, fraction, effect))
+	testing.expect(t, f.drawing.apps.count == 1, "expected the shader, not its fallback")
+	return finish(f)
+}
+
+@(private)
+pixel :: proc(image: []u8, x, y: int, width: int = WIDTH) -> [4]u8 {
+	index := (y * width + x) * 4
+	return {image[index], image[index + 1], image[index + 2], image[index + 3]}
+}
+
+@(test)
+presentation_clock_has_exact_endpoints :: proc(t: ^testing.T) {
+	start :: 10_000_000_000
+	testing.expect(t, transition.progress(start - 1, start, 400) == 0)
+	testing.expect(t, transition.progress(start, start, 400) == 0)
+	testing.expect(t, transition.progress(start + 100_000_000, start, 400) == 0.25)
+	testing.expect(t, transition.progress(start + 400_000_000, start, 400) == 1)
+	testing.expect(t, transition.progress(start + 60_000_000, start, 400, .Reduced) == 0.5)
+	testing.expect(t, transition.progress(start + 40_000_000, start, 80, .Reduced) == 0.5)
+	testing.expect(t, transition.progress(start, start, 400, .None) == 1)
+	testing.expect(t, transition.progress(start, start, 0) == 1)
+}
+
+@(test)
+two_captures_render_each_effect_without_an_alpha_dip :: proc(t: ^testing.T) {
+	for space in render.Blend_Space {
+		f: Fixture
+		open(t, &f, space)
+		defer close(&f)
+
+		samples: [transition.Effect][]u8
+
+		for effect in transition.Effect {
+			image := paint_effect(t, &f, effect, 0.42)
+			samples[effect] = image
+
+			for i := 3; i < len(image); i += 4 { if image[i] != 255 { testing.fail_now(t, "an opaque frame lost coverage") } }
+
+			testing.expect(t, slice.equal(image, paint_effect(t, &f, effect, 0.42)), "identical phase must give identical pixels")
+			testing.expect(t, !slice.equal(image, paint_effect(t, &f, effect, 0.68)), "the presentation clock must change the effect")
+		}
+
+		for image, index in samples {
+			for other in samples[:int(index)] { testing.expect(t, !slice.equal(image, other), "two effects produced the same image") }
+		}
+
+		wave := samples[.Wave]
+		testing.expect(t, pixel(wave, 22, 23).y > 215 && pixel(wave, 22, 23).x < 5, "old pixels near the origin remained")
+		testing.expect(t, pixel(wave, 137, 89).x > 215 && pixel(wave, 137, 89).y < 5, "far pixels changed before the wave")
+		mirrored := paint_effect(t, &f, .Wave, 0.42, {128, 76})
+		testing.expect(t, pixel(mirrored, 137, 89).y > 215 && pixel(mirrored, 22, 23).x > 215, "wave did not follow its origin")
+	}
+}
+
+@(test)
+overlay_reveals_the_live_frame_after_zoom :: proc(t: ^testing.T) {
+	f: Fixture
+	open(t, &f, .Srgb)
+	defer close(&f)
+	begin(&f)
+	draw.rect(&f.drawing, BOUNDS, {0, 1, 0, 1})
+	draw.push_scale(&f.drawing, {0, 0}, 2)
+	testing.expect(t, transition.composite(&f.drawing, f.shader, {{0, 0}, {WIDTH / 2, HEIGHT / 2}}, &f.outgoing, nil,
+			{ORIGIN.x / 2, ORIGIN.y / 2}, 0.42))
+	testing.expect(t, f.drawing.apps.count == 1)
+	draw.pop_transform(&f.drawing)
+	image := finish(&f)
+	testing.expect(t, pixel(image, 22, 23) == {0, 255, 0, 255})
+	testing.expect(t, pixel(image, 137, 89).x > 215 && pixel(image, 137, 89).y < 5)
+}
+
+@(test)
+fallback_and_reduced_motion_draw_the_same_fade :: proc(t: ^testing.T) {
+	f: Fixture
+	open(t, &f, .Srgb)
+	defer close(&f)
+	begin(&f)
+	testing.expect(t, transition.composite(&f.drawing, 0, BOUNDS, &f.outgoing, &f.incoming, ORIGIN, 0.5))
+	testing.expect(t, f.drawing.apps.count == 0)
+	fallback := finish(&f)
+
+	begin(&f)
+	testing.expect(t, transition.composite(&f.drawing, f.shader, BOUNDS, &f.outgoing, &f.incoming, ORIGIN, 0.5, .Wave, .Reduced))
+	testing.expect(t, f.drawing.apps.count == 0)
+	reduced := finish(&f)
+	testing.expect(t, slice.equal(fallback, reduced))
+	mixed := pixel(reduced, 32, 32)
+	testing.expect(t, mixed.x > 100 && mixed.y > 100 && mixed.w == 255, "the image fallback dipped through the clear color")
+}
+
+@(test)
+inactive_and_aspect_changes_record_no_draws :: proc(t: ^testing.T) {
+	context_without_renderer: draw.Context
+	surface := transition.Surface {width = WIDTH, height = HEIGHT}
+	testing.expect(t, !transition.composite(&context_without_renderer, 0, BOUNDS, &surface, nil, ORIGIN, 1))
+	testing.expect(t, !transition.composite(&context_without_renderer, 0, BOUNDS, &surface, nil, ORIGIN, 0.5, .Wave, .None))
+	testing.expect(t, !transition.composite(&context_without_renderer, 0, {{0, 0}, {WIDTH - 8, HEIGHT}}, &surface, nil, ORIGIN, 0.5))
+	testing.expect(t, context_without_renderer.insts.count == 0)
+}
+
+@(test)
+resize_keeps_uniform_scale_and_yields_if_the_aspect_changes :: proc(t: ^testing.T) {
+	f: Fixture
+	open(t, &f, .Srgb)
+	defer close(&f)
+	wide :: WIDTH * 3 / 2
+	tall :: HEIGHT * 3 / 2
+	testing.expect(t, render.resize_offscreen(&f.renderer, {wide, tall}))
+	begin(&f, {wide, tall})
+	draw.rect(&f.drawing, {{}, {wide, tall}}, {0, 1, 0, 1})
+	testing.expect(t, transition.composite(&f.drawing, f.shader, {{}, {wide, tall}}, &f.outgoing, nil, ORIGIN * 1.5, 0.42))
+	image := finish(&f)
+	testing.expect(t, pixel(image, 33, 35, wide) == {0, 255, 0, 255})
+	testing.expect(t, pixel(image, 205, 133, wide).x > 215)
+
+	testing.expect(t, render.resize_offscreen(&f.renderer, {WIDTH, tall}))
+	begin(&f, {WIDTH, tall})
+	draw.rect(&f.drawing, {{}, {WIDTH, tall}}, {0, 1, 0, 1})
+	testing.expect(t, !transition.composite(&f.drawing, f.shader, {{}, {WIDTH, tall}}, &f.outgoing, nil, ORIGIN, 0.42))
+	testing.expect(t, f.drawing.apps.count == 0)
+	testing.expect(t, pixel(finish(&f), 80, 90) == {0, 255, 0, 255})
+}
+
+@(test)
+kept_surfaces_restore_after_device_loss :: proc(t: ^testing.T) {
+	f: Fixture
+	open(t, &f, .Linear)
+	defer close(&f)
+	testing.expect(t, transition.prepare(&f.renderer, &f.outgoing) != 0)
+	before     := paint_effect(t, &f, .Wave, 0.42)
+	generation := f.renderer.device_generation
+	render.simulate_device_loss(&f.renderer)
+	after := paint_effect(t, &f, .Wave, 0.42)
+	testing.expect(t, f.renderer.device_generation != generation)
+	testing.expect(t, slice.equal(before, after), "restored images differ")
+}

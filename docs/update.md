@@ -111,6 +111,34 @@ if st.serial != app.update_serial {
 ```
 Downloads go through `http` (`docs/http.md`): WinHTTP on Windows, libcurl on Linux.
 
+### Live handoff
+
+Set `Updater_Options.stage_for_handoff` to prepare a signed candidate without changing the installed file.
+Use these calls on a worker. Serialize them for one handoff.
+
+1. If the phase is `Staged`, call `candidate_executable` to get the verified candidate path.
+   If it returns an empty path, abort the handoff.
+2. Start the candidate from that path. Give it the canonical path of the installed executable.
+   The candidate must delay normal installer and updater startup until commit.
+3. If the candidate is ready, call `apply_handoff(u, decision_path)`. The updater records the path before replacing
+   the installed file. Use the private ticket's `commit` file from `trame:handoff`.
+4. If placement succeeds, publish the handoff decision. Then call `finish_handoff(u, true)` to publish `Installed`
+   and mark the backup for normal cleanup. If this call returns `Recovery_Required`, the handoff has committed and
+   the recovery backup remains.
+5. If the handoff fails, stop and reap the candidate. Call `finish_handoff(u, false)` to restore the previous executable
+   if placement ran. If restoration fails, the backup remains as `<exe>.handoff-old` and the call can be retried.
+
+Keep the ticket until the updater resolves the handoff. If the owner exits first, the next updater start acquires
+the lock and reads the durable decision. It restores the previous executable if there is no commit. It keeps the
+new executable if commit is valid. If the files or decision are ambiguous, it reports the error and keeps the backup.
+If recovery restored the previous executable, restart to run it. A launcher with a known installed path can call
+`recover_handoff(exe)` on a worker before launching it.
+
+The recovery directory and the handoff ticket must be private. The recovery record is limited to 8 KiB. Recovery
+hashes each executable in chunks and rejects files larger than 1 GiB. Live placement on Windows requires a volume
+that supports hard links and POSIX replacement of the running executable.
+If you run the Windows tests under Wine, keep the prefix private on the host. Wine also uses Unix permissions.
+
 The release publishes the files with `toolbox.update_command` (`docs/toolbox.md`): a manifest and its `.sig` for each
 platform, and the program alone under `expected_file_name`.
 

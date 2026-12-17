@@ -14,6 +14,9 @@ signing :: #import "../signing"
 #import "base:target"
 #import "std:net/socket"
 #import "std:sys/linux"
+process :: #import "../process"
+handoff :: #import "../handoff"
+security :: #import "security"
 
 // A release served on the loopback: its files by name, 404 for the others. Stopped by a last connection of its own.
 @(private = "file")
@@ -26,15 +29,17 @@ Release_Server :: struct {
 	thread: ^thread.Thread,
 	// `hold` (before a request): the first half of `held`'s body is sent, the rest when the test sets `go` (atomic), so a
 	// test sees a download midway
-	held: string,
-	hold: Atomic(bool),
-	go:   Atomic(bool),
+	held:       string,
+	hold:       Atomic(bool),
+	go:         Atomic(bool),
+	short_body: string, // close this response before its announced Content-Length
 }
 
 @(private = "file")
-release_serve :: proc(t: ^testing.T, files: collections.Map(string, []byte)) -> ^Release_Server {
-	s, _   := memory.new(Release_Server, context.allocator)
-	s.files = files
+release_serve :: proc(t: ^testing.T, files: collections.Map(string, []byte), short_body: string = "") -> ^Release_Server {
+	s, _        := memory.new(Release_Server, context.allocator)
+	s.files      = files
+	s.short_body = short_body
 	listener, err := socket.tcp_listen(net.Socket_Address {address = net.IP4_LOOPBACK, port = 0}, 128)
 	testing.expect(t, err == .None, "listen")
 	s.socket = listener.handle
@@ -54,7 +59,9 @@ release_serve :: proc(t: ^testing.T, files: collections.Map(string, []byte)) -> 
 				if body, ok := collections.get(&s.files, name); ok {
 					head := fmt.temp("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", len(body))
 					_, _  = socket.tcp_write(client_stream, transmute([]u8) head)
-					if s.hold.load(.Acquire) && name == s.held {
+					if name == s.short_body {
+						body = body[:len(body) / 2]
+					} else if s.hold.load(.Acquire) && name == s.held {
 						_, _      = socket.tcp_write(client_stream, body[:len(body) / 2])
 						deadline := time.instant_add(time.instant_now(), 10 * time.Second)
 
@@ -158,6 +165,377 @@ program_folder :: proc(name: string) -> (dir, exe: string) {
 	exe = fmt.temp("{}/app", dir)
 	_   = os.write_entire_file(exe, program_bytes(1))
 	return
+}
+
+@(private = "file")
+handoff_updater :: proc(exe: string, server: ^Release_Server) -> ^Updater {
+	return updater_start({
+			product = updater_product(), current = "1.0.0", .exe, stage_for_handoff = true,
+			folder = fmt.temp("http://127.0.0.1:{}/", server.port),
+		})
+}
+
+@(private = "file")
+test_decision_path :: proc(t: ^testing.T, directory: string) -> string {
+	root   := fsx.path_join(directory, "tickets")
+	ticket := fsx.path_join(root, "0123456789abcdef0123456789abcdef0123456789abcdef")
+	testing.expect(t, security.ensure_private_directory(root) && security.ensure_private_directory(ticket))
+	return fsx.path_join(ticket, "commit")
+}
+
+@(private = "file")
+expect_program :: proc(t: ^testing.T, path: string, bytes: []byte) {
+	stored, err := os.read_entire_file(path, context.temp_allocator)
+	testing.expectf(t, err == .None && string(stored) == string(bytes), "expected executable bytes at {}", path)
+}
+
+@(test)
+a_failed_candidate_leaves_the_installed_file_in_place :: proc(t: ^testing.T) {
+	if PLATFORM == "" do return
+	dir, exe := program_folder("failed_launch")
+	defer fsx.remove_tree(dir)
+	installed := program_bytes(1)
+	candidate := program_bytes(2)
+	server    := release_serve(t, release_files("2.0.0", candidate))
+	defer release_end(server)
+	u := handoff_updater(exe, server)
+	defer updater_stop(u)
+	check_now(u)
+	testing.expect_value(t, wait_phase(u, .Available).phase, Phase.Available)
+	testing.expect(t, install_now(u))
+	testing.expect_value(t, wait_phase(u, .Staged).phase, Phase.Staged)
+	path := candidate_executable(u)
+	expect_program(t, path, candidate)
+	expect_program(t, exe, installed)
+
+	// This fixture has the correct magic and signature, but the system cannot run it.
+	child, err := process.start({command = []string {path}})
+	if err == .None {
+		result, wait_error := os.process_wait(&child, 2 * time.Second)
+		testing.expect(t, wait_error == .None && result.exit_code != 0)
+		_ = os.process_close(&child)
+	}
+	testing.expect_value(t, finish_handoff(u, false), Error.None)
+	testing.expect_value(t, status(u).phase, Phase.Available)
+	expect_program(t, exe, installed)
+	testing.expect(t, !os.exists(path) && !os.exists(backup_path(exe)))
+}
+
+@(test)
+handoff_keeps_a_backup_until_commit_and_blocks_a_second_instance :: proc(t: ^testing.T) {
+	if PLATFORM == "" do return
+	dir, exe := program_folder("handoff")
+	defer fsx.remove_tree(dir)
+	decision  := test_decision_path(t, dir)
+	installed := program_bytes(1)
+	candidate := program_bytes(2)
+	server    := release_serve(t, release_files("2.0.0", candidate))
+	defer release_end(server)
+	u := handoff_updater(exe, server)
+	defer updater_stop(u)
+	other := handoff_updater(exe, server)
+	defer updater_stop(other)
+	check_now(other)
+	testing.expect_value(t, wait_phase(other, .Available).phase, Phase.Available)
+	check_now(u)
+	testing.expect_value(t, wait_phase(u, .Available).phase, Phase.Available)
+	testing.expect(t, install_now(u))
+	testing.expect_value(t, wait_phase(u, .Staged).phase, Phase.Staged)
+	path := candidate_executable(u)
+	expect_program(t, path, candidate)
+
+	second_manifest := manifest_of(updater_product(), candidate, {version = "2.0.0", platform = PLATFORM}, context.temp_allocator)
+	remove_leftovers(exe)
+	expect_program(t, path, candidate)
+	testing.expect_value(t, place(exe, candidate, second_manifest), Error.Busy)
+	testing.expect_value(t, finish_handoff(u, true), Error.No_Candidate)
+	testing.expect_value(t, apply_handoff(u, decision), Error.None)
+	expect_program(t, exe, candidate)
+	expect_program(t, backup_path(exe), installed)
+	remove_leftovers(exe)
+	expect_program(t, backup_path(exe), installed)
+	testing.expect_value(t, finish_handoff(u, false), Error.None)
+	expect_program(t, exe, installed)
+	testing.expect(t, !os.exists(path) && !os.exists(backup_path(exe)))
+
+	testing.expect(t, install_now(u))
+	testing.expect_value(t, wait_phase(u, .Staged).phase, Phase.Staged)
+	testing.expect_value(t, apply_handoff(u, decision), Error.None)
+	testing.expect(t, fsx.write_atomic(decision, transmute([]u8) string(handoff.DECISION), {private = true, flush = true}))
+	testing.expect_value(t, finish_handoff(u, false), Error.Recovery_Ambiguous)
+	testing.expect_value(t, finish_handoff(u, true), Error.None)
+	testing.expect_value(t, status(u).phase, Phase.Installed)
+	expect_program(t, exe, candidate)
+	expect_program(t, fmt.temp("{}.old", exe), installed)
+	testing.expect(t, !os.exists(path) && !os.exists(backup_path(exe)))
+	testing.expect(t, install_now(other))
+	deadline := time.instant_add(time.instant_now(), 10 * time.Second)
+	st       := status(other)
+
+	for !st.failed && time.instant_difference(time.instant_now(), deadline) > 0 {
+		thread.sleep(5 * time.Millisecond)
+		st = status(other)
+	}
+
+	testing.expect_value(t, st.result, error_text(.Installation_Changed))
+	expect_program(t, exe, candidate)
+}
+
+@(test)
+failed_placement_puts_the_previous_executable_back :: proc(t: ^testing.T) {
+	if PLATFORM == "" do return
+	dir, exe := program_folder("placement_failure")
+	defer fsx.remove_tree(dir)
+	installed := program_bytes(1)
+	backup    := backup_path(exe)
+	testing.expect_value(t, apply_with_backup(exe, staged_path(exe), backup), Error.Not_Placed)
+	expect_program(t, exe, installed)
+	expect_program(t, backup, installed)
+}
+
+@(test)
+recovery_child_fixture :: proc(t: ^testing.T) {
+	exe, child := os.lookup_env("TRAME_UPDATE_CRASH_EXE", context.temp_allocator)
+	if !child do return
+	decision, _      := os.lookup_env("TRAME_UPDATE_CRASH_DECISION", context.temp_allocator)
+	point, _         := os.lookup_env("TRAME_UPDATE_CRASH_POINT", context.temp_allocator)
+	lock, lock_error := take_placement_lock(exe)
+	testing.expect_value(t, lock_error, Error.None)
+	if lock_error != .None do return
+	defer fsx.file_unlock(&lock)
+	program  := program_bytes(2)
+	manifest := manifest_of(updater_product(), program, {version = "2.0.0", platform = PLATFORM}, context.temp_allocator)
+	staged   := stage_binary(staged_path(exe), program, manifest, nil)
+	testing.expect_value(t, staged, Error.None)
+	if staged != .None do return
+	recorded := record_handoff(exe, decision, manifest.sha256)
+	testing.expect_value(t, recorded, Error.None)
+	if recorded != .None do return
+
+	if point == "during" {
+		// Model an interruption after the backup exists, before publishing a replacement.
+		testing.expect(t, link_backup(exe, backup_path(exe)))
+	} else if point == "missing" {
+		// Exercise recovery of the gap left by earlier two-rename placement.
+		testing.expect_value(t, os.rename(exe, backup_path(exe)), os.Error.None)
+	} else {
+		testing.expect_value(t, apply_with_backup(exe, staged_path(exe), backup_path(exe)), Error.None)
+	}
+	if point == "committed" {
+		testing.expect(t, fsx.write_atomic(decision, transmute([]u8) string(handoff.DECISION), {private = true, flush = true}))
+	}
+	ready := fmt.temp("{}.fixture-ready", exe)
+	testing.expect_value(t, os.write_entire_file(ready, []byte {1}), os.Error.None)
+	deadline := time.instant_add(time.instant_now(), 10 * time.Second)
+
+	for time.instant_difference(time.instant_now(), deadline) > 0 { thread.sleep(5 * time.Millisecond) }
+}
+
+@(private = "file")
+crash_fixture :: proc(exe, decision, point: string) -> (os.Process, os.Error) {
+	return process.start({
+			command = {process.executable_path()},
+			env = {
+				"FORMULA_TEST_FILTER=recovery_child_fixture",
+				fmt.temp("TRAME_UPDATE_CRASH_EXE={}", exe),
+				fmt.temp("TRAME_UPDATE_CRASH_DECISION={}", decision),
+				fmt.temp("TRAME_UPDATE_CRASH_POINT={}", point),
+			},
+		})
+}
+
+@(test)
+startup_recovers_only_after_the_owner_exits :: proc(t: ^testing.T) {
+	if PLATFORM == "" do return
+	points := ["during", "missing", "placed", "committed"]
+
+	for point in points {
+		directory, exe := program_folder(fmt.temp("crash_{}", point))
+		defer fsx.remove_tree(directory)
+		exe       = installed_path(exe)
+		decision := test_decision_path(t, directory)
+		child, launch_error := crash_fixture(exe, decision, point)
+		testing.expect_value(t, launch_error, os.Error.None)
+		if launch_error != .None do return
+		defer _ = os.process_close(&child)
+		ready    := fmt.temp("{}.fixture-ready", exe)
+		deadline := time.instant_add(time.instant_now(), 5 * time.Second)
+
+		for !os.exists(ready) && time.instant_difference(time.instant_now(), deadline) > 0 { thread.sleep(5 * time.Millisecond) }
+
+		testing.expect(t, os.exists(ready), "child reached the crash point")
+		_, active := recover_handoff(exe)
+		testing.expect_value(t, active, Error.Busy)
+		testing.expect_value(t, os.process_kill(&child), os.Error.None)
+		state, wait_error := os.process_wait(&child, 2 * time.Second)
+		testing.expect(t, wait_error == .None && state.exited)
+		if point == "committed" {
+			// A real destination directory prevents the backup rename. The next startup can retry.
+			obstacle := fmt.temp("{}.old", exe)
+			testing.expect_value(t, os.make_directory_all(obstacle), os.Error.None)
+			testing.expect_value(t, os.write_entire_file(fsx.path_join(obstacle, "present"), []byte {1}), os.Error.None)
+			_, blocked := recover_handoff(exe)
+			testing.expect_value(t, blocked, Error.Recovery_Required)
+			expect_program(t, exe, program_bytes(2))
+			expect_program(t, backup_path(exe), program_bytes(1))
+			testing.expect(t, os.exists(recovery_record_path(exe)))
+			testing.expect(t, fsx.remove_tree(obstacle))
+		}
+		if point == "placed" {
+			u := updater_start({product = updater_product(), .exe, current = "2.0.0", stage_for_handoff = true})
+			defer updater_stop(u)
+			deadline = time.instant_add(time.instant_now(), 5 * time.Second)
+			st      := status(u)
+
+			for !st.failed && time.instant_difference(time.instant_now(), deadline) > 0 {
+				thread.sleep(5 * time.Millisecond)
+				st = status(u)
+			}
+
+			testing.expect_value(t, st.result, "the previous executable was restored; restart the program")
+		} else {
+			restored, recovery_error := recover_handoff(exe)
+			testing.expect_value(t, recovery_error, Error.None)
+			testing.expect_value(t, restored, point == "missing")
+		}
+		expect_program(t, exe, program_bytes(point == "committed" ?2: 1))
+		testing.expect(t, !has_recovery(exe) && !os.exists(staged_path(exe)))
+		_, retry := recover_handoff(exe)
+		testing.expect_value(t, retry, Error.None)
+	}
+}
+
+@(test)
+a_damaged_recovery_record_is_reported_without_replacing_either_file :: proc(t: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder("damaged_record")
+	defer fsx.remove_tree(directory)
+	testing.expect(t, security.ensure_private_directory(recovery_directory(exe)))
+	data, _ := memory.make_slice(byte, RECOVERY_RECORD_LIMIT + 1, context.temp_allocator)
+	testing.expect_value(t, os.write_entire_file(recovery_record_path(exe), data), os.Error.None)
+	testing.expect_value(t, os.write_entire_file(backup_path(exe), program_bytes(2)), os.Error.None)
+	u := updater_start({product = updater_product(), .exe, current = "1.0.0", stage_for_handoff = true})
+	defer updater_stop(u)
+	deadline := time.instant_add(time.instant_now(), 5 * time.Second)
+	st       := status(u)
+
+	for !st.failed && time.instant_difference(time.instant_now(), deadline) > 0 {
+		thread.sleep(5 * time.Millisecond)
+		st = status(u)
+	}
+
+	testing.expect_value(t, st.result, error_text(.Recovery_Ambiguous))
+	expect_program(t, exe, program_bytes(1))
+	expect_program(t, backup_path(exe), program_bytes(2))
+}
+
+@(test)
+recovery_rejects_an_invalid_decision_and_a_nonprivate_directory :: proc(t: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder("invalid_decision")
+	defer fsx.remove_tree(directory)
+	decision  := test_decision_path(t, directory)
+	previous  := program_bytes(1)
+	candidate := program_bytes(2)
+	manifest  := manifest_of(updater_product(), candidate, {version = "2.0.0", platform = PLATFORM}, context.temp_allocator)
+	testing.expect_value(t, stage_binary(staged_path(exe), candidate, manifest, nil), Error.None)
+	testing.expect_value(t, record_handoff(exe, decision, manifest.sha256), Error.None)
+	testing.expect_value(t, apply_with_backup(exe, staged_path(exe), backup_path(exe)), Error.None)
+	testing.expect_value(t, os.write_entire_file(decision, transmute([]u8) string("trame-handoff/2")), os.Error.None)
+	_, invalid := recover_handoff(exe)
+	testing.expect_value(t, invalid, Error.Recovery_Ambiguous)
+	expect_program(t, exe, candidate)
+	expect_program(t, backup_path(exe), previous)
+	testing.expect_value(t, os.remove(decision), os.Error.None)
+	#if target.OS == .Linux {
+		state := recovery_directory(exe)
+		testing.expect_value(t, os.chmod(state, {.Read_User, .Write_User, .Execute_User, .Read_Other}), os.Error.None)
+		_, public_directory := recover_handoff(exe)
+		testing.expect_value(t, public_directory, Error.Recovery_Ambiguous)
+		expect_program(t, exe, candidate)
+		expect_program(t, backup_path(exe), previous)
+		testing.expect(t, fsx.private_dir(state))
+	}
+	restored, err := recover_handoff(exe)
+	testing.expect(t, restored && err == .None)
+	expect_program(t, exe, previous)
+}
+
+@(test)
+handoff_refuses_an_altered_candidate_and_an_unresolved_backup :: proc(t: ^testing.T) {
+	if PLATFORM == "" do return
+	dir, exe := program_folder("altered_candidate")
+	defer fsx.remove_tree(dir)
+	installed := program_bytes(1)
+	candidate := program_bytes(2)
+	server    := release_serve(t, release_files("2.0.0", candidate))
+	defer release_end(server)
+	u := handoff_updater(exe, server)
+	defer updater_stop(u)
+	check_now(u)
+	testing.expect_value(t, wait_phase(u, .Available).phase, Phase.Available)
+	testing.expect(t, install_now(u))
+	testing.expect_value(t, wait_phase(u, .Staged).phase, Phase.Staged)
+	path := candidate_executable(u)
+	testing.expect_value(t, os.write_entire_file(path, installed), os.Error.None)
+	testing.expect_value(t, candidate_executable(u), "")
+	testing.expect_value(t, apply_handoff(u, test_decision_path(t, dir)), Error.Not_Written_Whole)
+	testing.expect_value(t, finish_handoff(u, false), Error.None)
+	expect_program(t, exe, installed)
+	testing.expect(t, !os.exists(path))
+
+	backup := backup_path(exe)
+	testing.expect_value(t, os.write_entire_file(backup, installed), os.Error.None)
+	remove_leftovers(exe)
+	expect_program(t, backup, installed)
+	manifest := manifest_of(updater_product(), candidate, {version = "2.0.0", platform = PLATFORM}, context.temp_allocator)
+	testing.expect_value(t, place(exe, candidate, manifest), Error.Recovery_Required)
+	expect_program(t, exe, installed)
+}
+
+@(test)
+handoff_does_not_stage_a_short_download_an_archive_or_a_bad_signature :: proc(t: ^testing.T) {
+	if PLATFORM == "" do return
+	installed := program_bytes(1)
+	candidate := program_bytes(2)
+	archive   := program_bytes(3)
+	copy(archive, "PK\x03\x04")
+	name := manifest_name(PLATFORM, "", context.temp_allocator)
+	file := expected_file_name(updater_product(), "2.0.0", PLATFORM, context.temp_allocator)
+
+	for kind in 0..<3 {
+		dir, exe := program_folder(fmt.temp("invalid_release_{}", kind))
+		defer fsx.remove_tree(dir)
+		files := release_files("2.0.0", kind == 1 ?archive: candidate)
+		if kind == 2 {
+			// A valid detached signature over different manifest bytes is rejected.
+			another        := release_files("2.0.1", candidate)
+			signature_name := fmt.temp("{}.sig", name)
+			signature, _   := collections.get(&another, signature_name)
+			_ = collections.set(&files, signature_name, signature)
+		}
+		server := release_serve(t, files, kind == 0 ?file: "")
+		defer release_end(server)
+		u := handoff_updater(exe, server)
+		defer updater_stop(u)
+		check_now(u)
+		if kind != 2 {
+			testing.expect_value(t, wait_phase(u, .Available).phase, Phase.Available)
+			testing.expect(t, install_now(u))
+		}
+		deadline := time.instant_add(time.instant_now(), 10 * time.Second)
+		st       := status(u)
+
+		for !st.failed && time.instant_difference(time.instant_now(), deadline) > 0 {
+			thread.sleep(5 * time.Millisecond)
+			st = status(u)
+		}
+
+		testing.expect(t, st.failed)
+		testing.expect_value(t, candidate_executable(u), "")
+		testing.expect(t, !os.exists(staged_path(exe)) && !os.exists(backup_path(exe)))
+		expect_program(t, exe, installed)
+	}
 }
 
 // Asked: a check finds the newer version and offers it; asked again, it is installed in place of the program.
@@ -357,13 +735,15 @@ a_folder_given_holds_every_channel :: proc(t: ^testing.T) {
 // A copy of the Nix store: its package manager updates it; nothing is asked.
 @(test)
 a_managed_copy_is_left_alone :: proc(t: ^testing.T) {
-	u := updater_start({product = updater_product(), folder = "http://127.0.0.1:9/", current = "1.0.0", exe = "/nix/store/abc-app-1.0.0/bin/app"})
+	u := updater_start({product = updater_product(), folder = "http://127.0.0.1:9/", current = "1.0.0",
+			exe = "/nix/store/abc-app-1.0.0/bin/app", stage_for_handoff = true})
 	defer updater_stop(u)
 	set_auto(u, .Install)
 	check_now(u)
 	st := status(u)
 	testing.expect_value(t, st.phase, Phase.Managed)
 	testing.expect(t, st.asked && !st.failed && st.result != "", "it says why")
+	testing.expect_value(t, candidate_executable(u), "")
 }
 
 // A copy in a folder this account cannot write (an install for everyone): an administrator updates it. Nothing is

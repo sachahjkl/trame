@@ -1,0 +1,125 @@
+#module main
+
+fmt :: #import "std:format"
+#import "std:media/image/png"
+#import "std:memory"
+#import "std:os"
+#import "std:text/strconv"
+#import "trame:draw"
+#import "trame:font"
+#import "trame:image"
+#import "trame:render"
+#import "trame:transition"
+
+@(private) FRAME_RATE :: 60
+@(private) HOLD_FRAMES :: 18
+@(private) DURATION_MS :: 900
+@(private) EFFECT_NAMES :: [transition.Effect]string {"wave", "scanline", "materialize", "morph", "chromatic-reveal"}
+
+@(private)
+fatal :: proc(message: string) -> ! {
+	fmt.eprintln("transition-replay: {}", message)
+	os.exit(1)
+}
+
+@(private)
+read_png :: proc(path: string) -> image.Image {
+	data, error := os.read_entire_file(path, context.temp_allocator)
+	if error != .None do fatal(fmt.temp("cannot read {}", path))
+	decoded, decode_error := png.decode(data, os.heap_allocator())
+	if decode_error != .None do fatal(fmt.temp("cannot decode {}", path))
+
+	for index := 3; index < len(decoded.pixels); index += 4 {
+		if decoded.pixels[index] != 255 do fatal(fmt.temp("{} must be opaque", path))
+	}
+
+	return {pixels = decoded.pixels, width = int(decoded.width), height = int(decoded.height)}
+}
+
+@(private)
+fit_capture :: proc(capture: ^image.Image, width, height: int) {
+	if capture.width == width && capture.height == height do return
+	// Crop before resizing so a different window aspect does not stretch glyphs.
+	crop_width  := min(capture.width, max(1, capture.height * width / height))
+	crop_height := min(capture.height, max(1, capture.width * height / width))
+	heap        := os.heap_allocator()
+	cropped := image.crop(capture^, (capture.width - crop_width) / 2, (capture.height - crop_height) / 2,
+		crop_width, crop_height, heap)
+	defer image.destroy(&cropped, heap)
+	image.destroy(capture, heap)
+	capture^ = image.resize(cropped, width, height, allocator = heap)
+	if len(capture.pixels) != width * height * 4 do fatal("cannot resize the incoming image")
+}
+
+@(private)
+write_frame :: proc(renderer: ^render.Renderer) {
+	heap  := os.heap_allocator()
+	bytes := render.read_pixels(renderer, heap)
+	defer memory.free(bytes, heap)
+	if len(bytes) == 0 do fatal("cannot read the rendered frame")
+	if !os.write_standard_output(transmute(string) bytes) do fatal("cannot write the rendered frame")
+}
+
+main :: proc() {
+	if len(os.args) != 6 {
+		fatal("usage: transition-replay OUTGOING.png INCOMING.png EFFECT ORIGIN_X ORIGIN_Y")
+	}
+	effect: transition.Effect
+	found: bool
+
+	for name, value in EFFECT_NAMES {
+		if os.args[3] == name {
+			effect, found = value, true
+			break
+		}
+	}
+
+	if !found do fatal("expected wave, scanline, materialize, morph or chromatic-reveal")
+	origin_x, valid_x := strconv.parse_int(os.args[4], 10)
+	origin_y, valid_y := strconv.parse_int(os.args[5], 10)
+	if !valid_x || !valid_y do fatal("expected the action origin in outgoing image pixels")
+
+	old_image := read_png(os.args[1])
+	new_image := read_png(os.args[2])
+	defer image.destroy(&old_image, os.heap_allocator())
+	defer image.destroy(&new_image, os.heap_allocator())
+	fit_capture(&new_image, old_image.width, old_image.height)
+
+	size         := [2]int {old_image.width, old_image.height}
+	display_size := draw.Vec2 {f32(size.x), f32(size.y)}
+	bounds       := draw.Rect {{}, display_size}
+	origin       := draw.Vec2 {f32(origin_x), f32(origin_y)}
+	renderer: render.Renderer
+	if !render.init_offscreen(&renderer, size, software = true, space = .Srgb) do fatal("cannot open the offscreen renderer")
+	defer render.destroy(&renderer)
+	shader := transition.create_shader(&renderer)
+	if shader == 0 do fatal("cannot create the surface shader")
+	defer render.destroy_app_shader(&renderer, shader)
+	fonts: font.State
+	drawing: draw.Context
+	draw.init(&drawing, &renderer, &fonts)
+	defer draw.destroy(&drawing)
+
+	outgoing := transition.Surface {pixels = old_image.pixels, width = size.x, height = size.y}
+	incoming := transition.Surface {pixels = new_image.pixels, width = size.x, height = size.y}
+	defer transition.release(&outgoing)
+	defer transition.release(&incoming)
+	old_texture := transition.prepare(&renderer, &outgoing)
+	new_texture := transition.prepare(&renderer, &incoming)
+	if old_texture == 0 || new_texture == 0 do fatal("cannot upload a capture")
+
+	frame_count :: 2 * HOLD_FRAMES + DURATION_MS * FRAME_RATE / 1000
+
+	for frame in 0..<frame_count {
+		draw.begin_frame(&drawing, display_size)
+		render.frame_begin(&renderer, {0, 0, 0, 1})
+		relative := u64(max(0, frame - HOLD_FRAMES))
+		fraction := transition.progress(relative * 1_000_000_000 / FRAME_RATE, 0, DURATION_MS)
+		if !transition.composite(&drawing, shader, bounds, &outgoing, &incoming, origin, fraction, effect) {
+			draw.image(&drawing, new_texture, bounds)
+		}
+		draw.end_frame(&drawing)
+		render.frame_end(&renderer)
+		write_frame(&renderer)
+	}
+}

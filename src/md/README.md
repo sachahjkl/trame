@@ -55,6 +55,10 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [infrastructure/reveal-bench.md](infrastructure/reveal-bench.md): how to measure the cost of a reveal over a live view.
+
+- [features/live-update.md](features/live-update.md): application identity, update handoff and presentation
+
 - [infrastructure/test-workers.md](infrastructure/test-workers.md): thread isolation and fixture data lifetime.
 - [features/formula-syntax.md](features/formula-syntax.md): compiler token boundaries and recovery for Formula highlighting.
 - [features/code-palette.md](features/code-palette.md): tag-aware colour snapshots for worker runs and Markdown cache keys.

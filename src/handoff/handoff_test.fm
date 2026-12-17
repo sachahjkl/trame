@@ -1,0 +1,97 @@
+#module handoff
+
+#import "std:os"
+#import "std:testing"
+time :: #import "std:temporal"
+#import "../fsx"
+#import "../store"
+security :: #import "../update/security"
+
+@(test)
+only_the_claimed_candidate_can_read_the_snapshot_and_observe_commit :: proc(t: ^testing.T) {
+	if !supported() do return
+	root, error := os.make_directory_temp("", "trame-handoff-*", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer _ = fsx.remove_tree(root)
+	ticket :: "0123456789ab0123456789ab0123456789ab0123456789ab"
+	directory := fsx.path_join(root, ticket)
+	if !testing.expect(t, security.ensure_private_directory(root) && security.ensure_private_directory(directory)) do return
+	parent, locked := fsx.file_lock(fsx.path_join(directory, PARENT_LOCK), 0)
+	if !testing.expect(t, locked == .Locked) do return
+	defer fsx.file_unlock(&parent)
+	testing.expect(t, fsx.write_atomic(fsx.path_join(directory, "snapshot"), {1, 0, 3}, {private = true}))
+	testing.expect(t, fsx.write_atomic(fsx.path_join(directory, "metadata"), transmute([]u8) string("version"), {private = true}))
+
+	incoming, data, metadata, ok := open(root, ticket, context.temp_allocator)
+	if !testing.expect(t, ok) do return
+	testing.expect_value(t, len(data), 3)
+	testing.expect_value(t, data[1], u8(0))
+	testing.expect_value(t, metadata, "version")
+	_, _, _, repeated := open(root, ticket, context.temp_allocator)
+	testing.expect(t, !repeated)
+	_, _, _, escaped := open(root, "../3456789ab0123456789ab0123456789ab0123456789ab", context.temp_allocator)
+	testing.expect(t, !escaped)
+
+	testing.expect(t, ready(&incoming))
+	testing.expect(t, marker_read(directory, .Ready))
+	testing.expect(t, !wait(&incoming, .Grant, time.Millisecond))
+	testing.expect(t, marker_write(directory, .Grant))
+	testing.expect(t, wait(&incoming, .Grant))
+	testing.expect(t, claimed(&incoming))
+	testing.expect(t, marker_read(directory, .Claimed))
+	testing.expect(t, !wait(&incoming, .Commit, time.Millisecond))
+	testing.expect(t, marker_write(directory, .Commit))
+	testing.expect(t, wait(&incoming, .Commit))
+	close(&incoming, true, context.temp_allocator)
+	testing.expect(t, marker_read(directory, .Seen))
+	testing.expect(t, marker_read(directory, .Commit))
+}
+
+@(test)
+a_launch_failure_never_cedes_authority_and_cleans_the_offer :: proc(t: ^testing.T) {
+	if !supported() do return
+	root, error := os.make_directory_temp("", "trame-handoff-*", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer _ = fsx.remove_tree(root)
+	State :: struct { ceded, finished, committed: bool }
+	state: State
+	result := run({
+			.root, executable = fsx.path_join(root, "no-executable"), argument_prefix = "--candidate=",
+			snapshot = {1, 2, 3}, user = &state,
+			cede = proc(user: rawptr) -> bool {
+				(^State)(user).ceded = true
+				return true
+			},
+			finish = proc(user: rawptr, committed: bool) -> bool {
+				state := (^State)(user)
+				state.finished, state.committed = true, committed
+				return true
+			},
+		})
+	testing.expect_value(t, result, Result.Launch_Failed)
+	testing.expect(t, state.finished && !state.ceded && !state.committed)
+	entries, err := fsx.read_folder(root, context.temp_allocator)
+	testing.expect_value(t, err, os.Error.None)
+	testing.expect_value(t, len(entries), 0)
+}
+
+@(test)
+shared_store_workers_publish_only_after_authorization :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-handoff-store-*", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer _ = fsx.remove_tree(root)
+	path := fsx.path_join(root, "prefs.txt")
+	writer: store.Writer
+	store.writes_suspend()
+	defer store.writes_resume()
+	store.writer_open(&writer, path)
+	defer store.writer_close(&writer)
+	store.writer_put(&writer, transmute([]u8) string("value"))
+	store.writer_flush(&writer)
+	testing.expect_value(t, fsx.path_kind(path), fsx.Path_Kind.Absent)
+	store.writes_resume()
+	store.writer_flush(&writer)
+	data, read := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, read)
+	testing.expect_value(t, string(data), "value")
+}

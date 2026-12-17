@@ -1,0 +1,79 @@
+#module reveal
+
+#import "../draw"
+#import "../host"
+#import "../render"
+#import "../transition"
+#import "../ui"
+#import "std:memory"
+#import "std:os"
+
+// The worker publishes the image before the first tick. The renderer owns the shader until teardown.
+Reveal :: struct {
+	image:       host.Frame_Image,
+	surface:     transition.Surface,
+	shader:      render.App_Shader,
+	effect:      transition.Effect,
+	motion:      transition.Motion,
+	curve:       ui.Ease,
+	duration_ms: f32,
+	start_ms:    f64,
+	committed, finished: bool,
+}
+
+// Called from the startup worker. A missing picture does not change application readiness.
+load :: proc(view: ^Reveal, directory: string) {
+	view.image = host.frame_take(directory, os.heap_allocator())
+}
+
+// Attach before the first visible frame. Hold the outgoing face until the application commits.
+tick :: proc(view: ^Reveal, h: ^host.Host, paint: proc(h: ^host.Host, dc: ^draw.Context, size: draw.Vec2),
+	effect: transition.Effect, duration_ms: f32, motion: transition.Motion = .Full, curve: ui.Ease = .Linear) {
+	if view.image.pixels == nil do return
+	if view.finished || motion == .None {
+		release(view, h)
+		return
+	}
+	if view.surface.pixels != nil do return
+	view.effect, view.duration_ms, view.motion, view.curve = effect, duration_ms, motion, curve
+	view.surface = {pixels = view.image.pixels, width = view.image.size.x, height = view.image.size.y}
+	if motion == .Full && view.shader == 0 { view.shader = transition.create_shader(&h.shared.r) }
+	h.composite = paint
+	host.host_settle(h)
+}
+
+commit :: proc(view: ^Reveal, h: ^host.Host) {
+	if view.image.pixels == nil do return
+	view.committed = true
+	host.host_settle(h)
+}
+
+// The first revealed frame starts the clock. Startup and synchronization do not consume animation time.
+paint :: proc(view: ^Reveal, h: ^host.Host, dc: ^draw.Context, size: draw.Vec2) {
+	// A temporary configure size can reject the overlay before the owner grants the transfer.
+	// Keep the capture until commit. Only the first committed frame starts the clock.
+	fraction: f32
+	if view.committed {
+		if view.start_ms == 0 { view.start_ms = h.last_ms }
+		fraction = transition.progress(u64(h.last_ms * 1e6), u64(view.start_ms * 1e6), view.duration_ms / max(h.state.anim_rate, 0.01), view.motion)
+		if view.motion == .Full { fraction = ui.ease_at(view.curve, fraction) }
+	}
+	drawn := h.state.anim_rate != 0 && transition.composite(dc, view.shader, {{}, size}, &view.surface, nil, view.image.origin * size, fraction, view.effect, view.motion)
+	if !view.committed do return
+	if !drawn {
+		view.finished = true
+		h.composite   = nil
+	}
+	ui.wake_within(&h.state, 1)
+}
+
+// After submission only. Direct3D can still reference the pipeline, so its lifetime follows the renderer.
+release :: proc(view: ^Reveal, h: ^host.Host) {
+	if view.image.pixels == nil do return
+	if view.surface.pixels != nil {
+		h.composite = nil
+		transition.release(&view.surface)
+	}
+	memory.free_slice(view.image.pixels, os.heap_allocator())
+	view^ = {shader = view.shader}
+}

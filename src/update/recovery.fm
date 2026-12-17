@@ -1,0 +1,204 @@
+#module update
+
+sha256 :: #import "std:crypto/sha256"
+fmt :: #import "std:format"
+#import "std:os"
+filepath :: #import "std:path"
+#import "std:strings"
+base :: #import "../base"
+fsx :: #import "../fsx"
+handoff :: #import "../handoff"
+security :: #import "security"
+
+@(private) RECOVERY_RECORD_LIMIT :: 8192
+@(private) RECOVERY_EXECUTABLE_LIMIT :: 1 << 30
+@(private = "file") RECOVERY_FORMAT :: "trame-update-recovery/1"
+
+@(private)
+recovery_directory :: proc(exe: string) -> string { return fmt.temp("{}.update-state", exe) }
+
+@(private)
+recovery_record_path :: proc(exe: string) -> string {
+	return fsx.path_join(recovery_directory(exe), "transaction")
+}
+
+@(private = "file")
+Recovery_Record :: struct {
+	previous_hash, candidate_hash, ticket: string,
+}
+
+@(private = "file")
+Decision :: enum { Pending, Committed, Invalid }
+
+@(private = "file")
+File_Match :: enum { Absent, Previous, Candidate, Unknown }
+
+// Accept the existing ticket only. Neither recovery nor a malformed journal can create a ticket.
+@(private = "file")
+validated_ticket :: proc(ticket: string) -> string {
+	if !filepath.is_absolute(ticket) || len(ticket) >= RECOVERY_RECORD_LIMIT do return ""
+
+	for character in transmute([]u8) ticket {
+		if character < ' ' || character == 0x7f do return ""
+	}
+
+	name := filepath.base_name(ticket)
+	if len(name) != 48 do return ""
+
+	for digit in transmute([]u8) name {
+		if (digit < '0' || digit > '9') && (digit < 'a' || digit > 'f') do return ""
+	}
+
+	resolved := os.canonical_path(ticket, context.temp_allocator) or { return "" }
+	if !fsx.same_entry(ticket, resolved) || !security.controlled_directory(ticket, true) ||
+	!security.controlled_directory(filepath.parent(resolved), true) do return ""
+	return resolved
+}
+
+@(private = "file")
+read_decision :: proc(ticket: string) -> Decision {
+	ticket := validated_ticket(ticket)
+	if ticket == "" do return .Invalid
+	marker    := fsx.path_join(ticket, "commit")
+	info, err := os.lstat(marker, Allocator {})
+	if err == .Not_Found do return .Pending
+	if err != .None || info.type != .Regular || info.size != len(handoff.DECISION) do return .Invalid
+	data, ok := fsx.read_all(marker, context.temp_allocator, len(handoff.DECISION))
+	return ok && string(data) == handoff.DECISION ? .Committed: .Invalid
+}
+
+@(private)
+record_handoff :: proc(exe, decision_path, candidate_hash: string) -> Error {
+	if filepath.base_name(decision_path) != "commit" do return .Recovery_Ambiguous
+	ticket := validated_ticket(filepath.parent(decision_path))
+	if ticket == "" || read_decision(ticket) != .Pending do return .Recovery_Ambiguous
+	if !security.controlled_directory(filepath.parent(exe), false) do return .Recovery_Ambiguous
+	directory := recovery_directory(exe)
+	if !security.ensure_private_directory(directory) do return .Recovery_Ambiguous
+	digest, readable := recovery_hash(exe)
+	if !readable do return .Recovery_Ambiguous
+	text := fmt.temp("{}\n{}\n{}\n{}", RECOVERY_FORMAT, digest, candidate_hash, ticket)
+	if len(text) > RECOVERY_RECORD_LIMIT do return .Recovery_Ambiguous
+	record := recovery_record_path(exe)
+	next   := fsx.path_join(directory, "transaction.next")
+	if !remove_if_present(next) do return .Recovery_Required
+	defer _ = os.remove(next)
+	if !fsx.write_parts(next, { transmute([]u8) text }, true, true) do return .Recovery_Required
+	if !fsx.replace(next, record, true) do return .Recovery_Required
+	return .None
+}
+
+@(private = "file")
+recovery_hash :: proc(path: string) -> (string, bool) {
+	info := os.lstat(path, Allocator {}) or { return "", false }
+	if info.type != .Regular || info.size < 1 || info.size > RECOVERY_EXECUTABLE_LIMIT do return "", false
+	file := os.open(path, { .Read }) or { return "", false }
+	defer _ = os.close(file)
+	opened := os.fstat(file, Allocator {}) or { return "", false }
+	if opened.size != info.size do return "", false
+	digest    := sha256.init()
+	remaining := info.size
+	buffer: [64 * 1024]byte
+
+	for remaining > 0 {
+		count, err := os.read(file, buffer[:min(int(remaining), len(buffer))])
+		if count <= 0 || err != .None do return "", false
+		sha256.update(&digest, buffer[:count])
+		remaining -= i64(count)
+	}
+
+	handle_info := os.fstat(file, Allocator {}) or { return "", false }
+	// Windows fstat only reports length. Compare timestamps from the same API.
+	final := os.lstat(path, Allocator {}) or { return "", false }
+	if handle_info.size != opened.size || handle_info.modification_time != opened.modification_time ||
+	final.type != .Regular || final.size != info.size || final.modification_time != info.modification_time ||
+	final.creation_time != info.creation_time do return "", false
+	hash := sha256.final(&digest)
+	return digest_hex(hash, context.temp_allocator), true
+}
+
+@(private = "file")
+match_file :: proc(path: string, record: Recovery_Record) -> File_Match {
+	if _, err := os.lstat(path, Allocator {}); err == .Not_Found do return .Absent
+	digest, ok := recovery_hash(path)
+	if !ok do return .Unknown
+	if digest == record.previous_hash do return .Previous
+	if digest == record.candidate_hash do return .Candidate
+	return .Unknown
+}
+
+@(private = "file")
+read_recovery_record :: proc(exe: string) -> (Recovery_Record, Error) {
+	path      := recovery_record_path(exe)
+	info, err := os.lstat(path, Allocator {})
+	if err != .None || info.type != .Regular || info.size > RECOVERY_RECORD_LIMIT ||
+	!security.controlled_directory(filepath.parent(exe), false) ||
+	!security.controlled_directory(recovery_directory(exe), true) do return {}, .Recovery_Ambiguous
+	data, ok := fsx.read_all(path, context.temp_allocator, RECOVERY_RECORD_LIMIT)
+	if !ok do return {}, .Recovery_Ambiguous
+	fields := strings.split(string(data), "\n", context.temp_allocator) or { return {}, .Recovery_Ambiguous }
+	if len(fields) != 4 || fields[0] != RECOVERY_FORMAT || !hex_digest_ok(fields[1]) || !hex_digest_ok(fields[2]) {
+		return {}, .Recovery_Ambiguous
+	}
+	return {fields[1], fields[2], fields[3]}, .None
+}
+
+@(private)
+has_recovery :: proc(exe: string) -> bool {
+	if _, err := os.lstat(recovery_record_path(exe), Allocator {}); err != .Not_Found do return true
+	_, err := os.lstat(backup_path(exe), Allocator {})
+	return err != .Not_Found
+}
+
+// Resolve an abandoned handoff before starting another. Requires the placement lock.
+@(private)
+recover_locked :: proc(exe: string, expected: Decision = .Invalid) -> (restored: bool, err: Error) {
+	if !has_recovery(exe) do return false, .None
+	record   := read_recovery_record(exe) or e { return false, e }
+	decision := read_decision(record.ticket)
+	if decision == .Invalid || (expected != .Invalid && decision != expected) do return false, .Recovery_Ambiguous
+	backup   := backup_path(exe)
+	previous := match_file(backup, record)
+	current  := match_file(exe, record)
+	if previous != .Previous && previous != .Absent do return false, .Recovery_Ambiguous
+	if decision == .Committed {
+		if current != .Candidate && !(current == .Previous && record.previous_hash == record.candidate_hash) {
+			return false, .Recovery_Ambiguous
+		}
+		if previous == .Previous && !fsx.replace(backup, fmt.temp("{}.old", exe), true) do return false, .Recovery_Required
+	} else if current == .Previous {
+		if previous == .Previous && !remove_if_present(backup) do return false, .Recovery_Required
+	} else {
+		if (current != .Candidate && current != .Absent) || previous != .Previous do return false, .Recovery_Ambiguous
+		if !replace_live(backup, exe) do return false, .Recovery_Required
+		restored = true
+	}
+	// A pending candidate can still exit after seeing its parent disappear. Retry cleanup later if it is mapped.
+	if !remove_if_present(staged_path(exe)) || !remove_if_present(recovery_record_path(exe)) {
+		return restored, .Recovery_Required
+	}
+	return restored, .None
+}
+
+@(private)
+installed_path :: proc(exe: string) -> string {
+	resolved, err := os.canonical_path(exe, context.temp_allocator)
+	if err == .None do return resolved
+	if err != .Not_Found || !filepath.is_absolute(exe) do return ""
+	parent := os.canonical_path(filepath.parent(exe), context.temp_allocator) or { return "" }
+	return fsx.path_join(parent, filepath.base_name(exe))
+}
+
+// Recover the installed path on a worker. A live updater returns Busy without changing files.
+recover_handoff :: proc(exe: string) -> (restored: bool, err: Error) {
+	if base.restricted() do return false, .Refused
+	if strings.has_prefix(exe, "/nix/store/") do return false, .Managed
+	exe := installed_path(exe)
+	if strings.has_prefix(exe, "/nix/store/") do return false, .Managed
+	if exe == "" do return false, .Not_Written
+	if !has_recovery(exe) do return false, .None
+	if !folder_takes_files(filepath.parent(exe)) do return false, .Not_Written
+	lock := take_placement_lock(exe) or e { return false, e }
+	defer fsx.file_unlock(&lock)
+	return recover_locked(exe)
+}

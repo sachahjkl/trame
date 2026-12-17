@@ -2,6 +2,10 @@
 
 ## Now
 
+- **Live updates on more devices.** Verify the [handoff](src/md/features/live-update.md) on native Windows and
+  measure [transition frame times](docs/surface-transition-bench.md) on hardware GPUs at 60, 120 and 144 Hz.
+  Reduce the cost of large surfaces on software renderers.
+
 - **Signed release checks.** Extend the [local test profile](src/md/infrastructure/test-proof.md) to Windows
   and the other applications after Tower. Keep the required platforms explicit for each program.
 

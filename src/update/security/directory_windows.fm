@@ -1,0 +1,148 @@
+#+build windows
+#module update_security
+
+filepath :: #import "std:path"
+win :: #import "std:sys/windows"
+base :: #import "../../base"
+fsx :: #import "../../fsx"
+
+advapi32_update_security :: #foreign "system:Advapi32.lib"
+ntdll_update_security :: #foreign "system:Ntdll.lib"
+
+@(private = "file", default_calling_convention = "system")
+#foreign advapi32_update_security {
+	GetSecurityInfo :: proc(handle: win.HANDLE, kind, information: u32, owner: ^win.PSID, group, dacl, sacl: ^rawptr, descriptor: ^rawptr) -> u32 ---
+	GetAce :: proc(acl: rawptr, index: u32, ace: ^rawptr) -> win.BOOL ---
+	EqualSid :: proc(left, right: win.PSID) -> win.BOOL ---
+	IsWellKnownSid :: proc(sid: win.PSID, kind: u32) -> win.BOOL ---
+	InitializeAcl :: proc(acl: rawptr, length, revision: u32) -> win.BOOL ---
+	AddAccessAllowedAceEx :: proc(acl: rawptr, revision, flags, access: u32, sid: win.PSID) -> win.BOOL ---
+	InitializeSecurityDescriptor :: proc(descriptor: ^Security_Descriptor, revision: u32) -> win.BOOL ---
+	SetSecurityDescriptorDacl :: proc(descriptor: ^Security_Descriptor, present: win.BOOL, acl: rawptr, defaulted: win.BOOL) -> win.BOOL ---
+	SetSecurityDescriptorControl :: proc(descriptor: ^Security_Descriptor, mask, control: u16) -> win.BOOL ---
+}
+
+@(private = "file", default_calling_convention = "system")
+#foreign ntdll_update_security {
+	NtSetSecurityObject :: proc(handle: win.HANDLE, information: u32, descriptor: ^Security_Descriptor) -> i32 ---
+}
+
+@(private = "file") OWNER_AND_DACL_INFORMATION :: 0x5
+@(private = "file") PROTECTED_DACL_INFORMATION :: 0x80000004
+@(private = "file") SE_FILE_OBJECT :: 1
+@(private = "file") WIN_LOCAL_SYSTEM_SID :: 22
+@(private = "file") WIN_BUILTIN_ADMINISTRATORS_SID :: 26
+@(private = "file") WIN_CREATOR_OWNER_SID :: 3
+@(private = "file") INHERIT_ONLY_ACE :: 0x8
+@(private = "file") NO_PROPAGATE_INHERIT_ACE :: 0x4
+@(private = "file") ACCESS_ALLOWED_ACE_TYPE :: 0
+@(private = "file") ACCESS_DENIED_ACE_TYPE :: 1
+@(private = "file") WRITE_OR_CONTROL_ACCESS :: 0x500d0156
+@(private = "file") READ_CONTROL :: 0x20000
+@(private = "file") WRITE_DAC :: 0x40000
+@(private = "file") ACL_REVISION :: 2
+@(private = "file") INHERIT_FILES_AND_DIRECTORIES :: 3
+@(private = "file") FILE_ALL_ACCESS :: 0x1f01ff
+@(private = "file") SECURITY_DESCRIPTOR_REVISION :: 1
+@(private = "file") SE_DACL_PROTECTED :: 0x1000
+@(private = "file") SID_Buffer :: [96]u64
+
+@(private = "file")
+Security_Descriptor :: struct {
+	revision, reserved: u8,
+	control: u16,
+	owner, group, sacl, dacl: rawptr,
+}
+
+@(private = "file")
+user_sid :: proc(buffer: ^SID_Buffer) -> win.PSID {
+	token: win.HANDLE
+	if !win.OpenProcessToken(win.GetCurrentProcess(), win.TOKEN_QUERY, &token) do return nil
+	defer win.CloseHandle(token)
+	returned: u32
+	if !win.GetTokenInformation(token, .TokenUser, buffer, size_of(buffer^), &returned) do return nil
+	return (^win.PSID)(buffer)^
+}
+
+@(private = "file")
+open_directory :: proc(path: string, access: u32) -> win.HANDLE {
+	handle := win.CreateFileW(base.utf8_to_wstring(path, context.temp_allocator), access | win.FILE_READ_ATTRIBUTES,
+		win.FILE_SHARE_READ | win.FILE_SHARE_WRITE | win.FILE_SHARE_DELETE, nil, win.OPEN_EXISTING,
+		win.FILE_FLAG_BACKUP_SEMANTICS | win.FILE_FLAG_OPEN_REPARSE_POINT, nil)
+	if handle == win.INVALID_HANDLE_VALUE do return handle
+	info: win.BY_HANDLE_FILE_INFORMATION
+	if !win.GetFileInformationByHandle(handle, &info) ||
+	info.dwFileAttributes & (win.FILE_ATTRIBUTE_DIRECTORY | win.FILE_ATTRIBUTE_REPARSE_POINT) != win.FILE_ATTRIBUTE_DIRECTORY {
+		win.CloseHandle(handle)
+		return win.INVALID_HANDLE_VALUE
+	}
+	return handle
+}
+
+// Check the owner and the ACL of the opened directory. No reparse point is followed.
+controlled_directory :: proc(path: string, private: bool) -> bool {
+	handle := open_directory(path, READ_CONTROL)
+	if handle == win.INVALID_HANDLE_VALUE do return false
+	defer win.CloseHandle(handle)
+	buffer: SID_Buffer
+	user := user_sid(&buffer)
+	return user != nil && controlled_handle(handle, user, private)
+}
+
+@(private = "file")
+controlled_handle :: proc(handle: win.HANDLE, user: win.PSID, private: bool) -> bool {
+	owner: win.PSID
+	acl, descriptor: rawptr
+	result := GetSecurityInfo(handle, SE_FILE_OBJECT, OWNER_AND_DACL_INFORMATION, &owner, nil, &acl, nil, &descriptor)
+	if result != 0 do return false
+	defer _ = win.LocalFree(descriptor)
+	if acl == nil || !EqualSid(owner, user) do return false
+	count := (^[4]u16)(acl)^[2]
+	if count > 256 do return false
+	inherits_user_access := false
+
+	for index in 0..<u32(count) {
+		ace: rawptr
+		if !GetAce(acl, index, &ace) do return false
+		header := (^[4]u8)(ace)
+		if header^[0] == ACCESS_DENIED_ACE_TYPE do continue
+		if header^[0] != ACCESS_ALLOWED_ACE_TYPE do return false
+		sid  := win.PSID(uintptr(ace) + 8)
+		mask := (^u32)(uintptr(ace) + 4)^
+		if EqualSid(sid, user) {
+			inheritance := header^[1] & (INHERIT_FILES_AND_DIRECTORIES | INHERIT_ONLY_ACE | NO_PROPAGATE_INHERIT_ACE)
+			if inheritance == INHERIT_FILES_AND_DIRECTORIES && mask & FILE_ALL_ACCESS == FILE_ALL_ACCESS {
+				inherits_user_access = true
+			}
+			continue
+		}
+		if IsWellKnownSid(sid, WIN_LOCAL_SYSTEM_SID) ||
+		IsWellKnownSid(sid, WIN_BUILTIN_ADMINISTRATORS_SID) do continue
+		if header^[1] & INHERIT_ONLY_ACE != 0 && IsWellKnownSid(sid, WIN_CREATOR_OWNER_SID) do continue
+		if private || mask & WRITE_OR_CONTROL_ACCESS != 0 do return false
+	}
+
+	return !private || inherits_user_access
+}
+
+// Do not rely on the inherited ACL, even in a user profile. Tighten and verify it before any private writes.
+ensure_private_directory :: proc(path: string) -> bool {
+	if !controlled_directory(filepath.parent(path), false) || !fsx.private_dir(path) do return false
+	handle := open_directory(path, READ_CONTROL | WRITE_DAC)
+	if handle == win.INVALID_HANDLE_VALUE do return false
+	defer win.CloseHandle(handle)
+	buffer: SID_Buffer
+	user := user_sid(&buffer)
+	if user == nil || !controlled_handle(handle, user, false) do return false
+	if controlled_handle(handle, user, true) do return true
+	acl: [32]u32
+	if !InitializeAcl(&acl, size_of(acl), ACL_REVISION) ||
+	!AddAccessAllowedAceEx(&acl, ACL_REVISION, INHERIT_FILES_AND_DIRECTORIES, FILE_ALL_ACCESS, user) do return false
+	descriptor: Security_Descriptor
+	if !InitializeSecurityDescriptor(&descriptor, SECURITY_DESCRIPTOR_REVISION) ||
+	!SetSecurityDescriptorDacl(&descriptor, true, &acl, false) ||
+	!SetSecurityDescriptorControl(&descriptor, SE_DACL_PROTECTED, SE_DACL_PROTECTED) do return false
+	// Set the protected descriptor on the same handle. Inheriting the parent ACL here would grant access again.
+	if NtSetSecurityObject(handle, PROTECTED_DACL_INFORMATION, &descriptor) != 0 do return false
+	return controlled_directory(path, true)
+}

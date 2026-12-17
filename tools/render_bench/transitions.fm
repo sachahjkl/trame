@@ -1,0 +1,340 @@
+#module render_bench
+
+fmt :: #import "std:format"
+time :: #import "std:temporal"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "trame:draw"
+#import "trame:font"
+#import "trame:image"
+#import "trame:png"
+#import "trame:render"
+#import "trame:transition"
+
+@(private = "file")
+Transition_Case :: struct {
+	name:   string,
+	effect: transition.Effect,
+	motion: transition.Motion,
+	fallback, overlay, live_only, paired: bool,
+}
+
+@(private = "file")
+Transition_Bench :: struct {
+	renderer: render.Renderer,
+	fonts:    font.State,
+	drawing:  draw.Context,
+	outgoing, incoming: transition.Surface,
+	live_texture:       render.Texture,
+	shader:   render.App_Shader,
+	logical:  draw.Vec2,
+	physical: [2]int,
+	scale:    f32,
+}
+
+@(private)
+run_transitions :: proc(outgoing_path, incoming_path: string, logical: [2]int, scales: [2]bool, frames: int, use_gpu: bool,
+	only: []string, shot_prefix: string) -> bool {
+	outgoing := load_capture(outgoing_path)
+	defer memory.free(outgoing.pixels, context.allocator)
+	incoming := load_capture(incoming_path)
+	defer memory.free(incoming.pixels, context.allocator)
+	if outgoing.pixels == nil || incoming.pixels == nil do return false
+
+	for enabled, index in scales {
+		if !enabled do continue
+		if !run_transition_size(outgoing, incoming, logical, index + 1, frames, use_gpu, only, shot_prefix) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+load_capture :: proc(path: string) -> image.Image {
+	bytes, err := os.read_entire_file(path, context.allocator)
+	if err != .None {
+		fmt.eprintln("render_bench: cannot read transition PNG {:q}: {}", path, err)
+		return {}
+	}
+	defer memory.free(bytes, context.allocator)
+	pixels, width, height, ok := png.decode(bytes)
+	if !ok {
+		fmt.eprintln("render_bench: cannot decode transition PNG {:q}", path)
+		return {}
+	}
+	return {.pixels, .width, .height}
+}
+
+@(private = "file")
+resize_capture :: proc(source: image.Image, size: [2]int) -> transition.Surface {
+	resized := image.resize(source, size.x, size.y, .Bilinear)
+
+	// Captures represent opaque window contents, including when a PNG contains transparent outer pixels.
+	for offset := 3; offset < len(resized.pixels); offset += 4 { resized.pixels[offset] = 255 }
+
+	return {pixels = resized.pixels, width = size.x, height = size.y}
+}
+
+@(private = "file")
+run_transition_size :: proc(outgoing, incoming: image.Image, logical: [2]int, scale, frames: int, use_gpu: bool,
+	only: []string, shot_prefix: string) -> bool {
+	bench := Transition_Bench {
+		logical = {f32(logical.x), f32(logical.y)}, physical = {logical.x * scale, logical.y * scale}, scale = f32(scale),
+	}
+	renderer := &bench.renderer
+	if !render.init_offscreen(renderer, bench.physical, software = !use_gpu) {
+		fmt.eprintln("render_bench: offscreen renderer init failed at {}x{}: {}", bench.physical.x, bench.physical.y, renderer.failure.error)
+		return false
+	}
+	defer render.destroy(renderer)
+	if !render.gpu_timestamps_supported(renderer) {
+		fmt.eprintln("render_bench: offscreen adapter does not support GPU timestamps")
+		return false
+	}
+	render.set_partial_redraw(renderer, false)
+	// Use the runtime switch for builds without the GPU_TIMING define.
+	if !render.GPU_TIMING { render.set_gpu_timing(renderer, true) }
+	draw.init(&bench.drawing, renderer, &bench.fonts)
+	defer draw.destroy(&bench.drawing)
+	bench.shader = transition.create_shader(renderer)
+	if bench.shader == 0 {
+		fmt.eprintln("render_bench: offscreen adapter refused the transition shader")
+		return false
+	}
+	defer render.destroy_app_shader(renderer, bench.shader)
+
+	baseline      := render.texture_memory(renderer).images
+	bench.outgoing = resize_capture(outgoing, bench.physical)
+	bench.incoming = resize_capture(incoming, bench.physical)
+	old_pixels, new_pixels := bench.outgoing.pixels, bench.incoming.pixels
+	defer memory.free(old_pixels, context.allocator)
+	defer memory.free(new_pixels, context.allocator)
+	defer transition.release(&bench.outgoing)
+	defer transition.release(&bench.incoming)
+	bench.live_texture = transition.prepare(renderer, &bench.incoming)
+	if bench.live_texture == 0 || transition.prepare(renderer, &bench.outgoing) == 0 {
+		fmt.eprintln("render_bench: cannot upload transition captures at {}x{}", bench.physical.x, bench.physical.y)
+		return false
+	}
+
+	info := render.adapter_info(renderer)
+	fmt.println("transitions: backend={} adapter={:q} api={} software={} logical={}x{} scale={}x physical={}x{} frames={}",
+		render.backend_name(renderer), info.name, info.api, info.software, logical.x, logical.y, scale, bench.physical.x, bench.physical.y, frames)
+	fmt.println("memory: retained RGBA={} B, capture textures={} B",
+		len(old_pixels) + len(new_pixels), render.texture_memory(renderer).images - baseline)
+	fmt.println("case                 clock   samples    p50 ms    p95 ms    max ms   over 60/120/144 Hz")
+
+	variants := [10]Transition_Case {
+		{name = "Wave", effect = .Wave},
+		{name = "Scanline", effect = .Scanline},
+		{name = "Materialize", effect = .Materialize},
+		{name = "Morph", effect = .Morph},
+		{name = "Chromatic_Reveal", effect = .Chromatic_Reveal},
+		{name = "wave_overlay", overlay = true},
+		{name = "reduced", motion = .Reduced},
+		{name = "missing_shader", fallback = true},
+		{name = "live_only", live_only = true},
+		{name = "wave_overlay_pair", overlay = true, paired = true},
+	}
+
+	selected := false
+
+	for variant in variants {
+		if variant.paired && len(only) == 0 do continue
+		if len(only) > 0 && !contains(only, variant.name) do continue
+		selected = true
+		if !measure_transition(&bench, variant, frames) do return false
+		if shot_prefix != "" {
+			if !save_transition_shots(&bench, variant, shot_prefix) do return false
+			if variant.paired && !save_transition_shots(&bench, variant, shot_prefix, full_rectangle = true) do return false
+		}
+	}
+
+	if !selected { fmt.eprintln("render_bench: -only did not select a transition case") }
+	return selected
+}
+
+@(private = "file")
+transition_frame :: proc(bench: ^Transition_Bench, variant: Transition_Case, fraction: f32, shader_pixels: ^int = nil,
+	full_rectangle: bool = false) -> bool {
+	render.frame_begin(&bench.renderer, {0, 0, 0, 0})
+	drawing := &bench.drawing
+	draw.begin_frame(drawing, {f32(bench.physical.x), f32(bench.physical.y)})
+	draw.push_scale(drawing, {0, 0}, bench.scale)
+	bounds   := draw.Rect {{0, 0}, bench.logical}
+	origin   := bench.logical * draw.Vec2 {0.28, 0.35}
+	incoming := &bench.incoming
+	if variant.overlay || variant.live_only {
+		draw.image(drawing, bench.live_texture, bounds)
+		incoming = nil
+	}
+	shader := variant.fallback ?render.App_Shader(0): bench.shader
+	drawn: bool
+	if full_rectangle {
+		// The reference draws the same Wave shader over the full live frame.
+		center := origin / bench.logical
+		drawn = draw.app_shader(drawing, shader, bounds, {{center.x, center.y, fraction, 0}, {}},
+			{transition.prepare(&bench.renderer, &bench.outgoing), 0})
+	} else {
+		drawn = variant.live_only || transition.composite(drawing, shader, bounds, &bench.outgoing, incoming, origin, fraction, variant.effect, variant.motion)
+	}
+	shader_drawn := drawing.apps.count > 0
+	if shader_pixels != nil {
+		for batch in collections.to_slice(&drawing.batches) {
+			if batch.app == 0 do continue
+			left   := int(clamp(batch.clip.x, 0, f32(bench.physical.x)))
+			top    := int(clamp(batch.clip.y, 0, f32(bench.physical.y)))
+			right  := int(clamp(batch.clip.z, 0, f32(bench.physical.x)))
+			bottom := int(clamp(batch.clip.w, 0, f32(bench.physical.y)))
+			shader_pixels^ += max(right - left, 0) * max(bottom - top, 0)
+		}
+	}
+	draw.pop_transform(drawing)
+	draw.end_frame(drawing)
+	render.frame_end(&bench.renderer, vsync = false)
+	return drawn && shader_drawn == (!variant.live_only && !variant.fallback && variant.motion == .Full) && !bench.renderer.lost
+}
+
+@(private = "file")
+save_transition_shots :: proc(bench: ^Transition_Bench, variant: Transition_Case, prefix: string, full_rectangle: bool = false) -> bool {
+	name := variant.name
+	if variant.paired { name = full_rectangle ?"wave_full_rectangle": "wave_scissored" }
+
+	for phase in [20, 50, 80] {
+		shader_pixels: int
+		if !transition_frame(bench, variant, f32(phase) / 100, &shader_pixels, full_rectangle) do return false
+		width, height := bench.physical.x, bench.physical.y
+		rgba := render.read_pixels(&bench.renderer)
+		defer memory.free(rgba, context.allocator)
+		encoded := png.encode(rgba, width, height, .Fast)
+		defer memory.free(encoded, context.allocator)
+		path := fmt.temp("{}-{}-{}x{}-{}.png", prefix, name, width, height, phase)
+		if len(encoded) == 0 || os.write_entire_file(path, encoded) != .None {
+			fmt.eprintln("render_bench: cannot write transition snapshot {:q}", path)
+			return false
+		}
+		fmt.println("{} phase {}%: {} app shader scissor pixels", name, phase, shader_pixels)
+	}
+
+	return true
+}
+
+@(private = "file")
+store_timestamp :: proc(renderer: ^render.Renderer, first: int, sample_by_submit: []int, gpu: []f64) {
+	ms, submit, ok := render.gpu_result(renderer)
+	offset         := submit - first
+	if !ok || offset < 0 || offset >= len(sample_by_submit) do return
+	sample := sample_by_submit[offset]
+	if sample >= 0 { gpu[sample] = f64(ms) }
+}
+
+@(private = "file")
+measure_transition :: proc(bench: ^Transition_Bench, variant: Transition_Case, frames: int) -> bool {
+	for _ in 0..<WARMUP_FRAMES {
+		if !transition_frame(bench, variant, 0.5) {
+			fmt.eprintln("render_bench: {} did not record its expected transition draw", variant.name)
+			return false
+		}
+	}
+
+	count := variant.paired ?frames * 2: frames
+	cpu   := memory.make_slice(f64, count, context.allocator) or { return false }
+	defer memory.free(cpu, context.allocator)
+	gpu := memory.make_slice(f64, count, context.allocator) or { return false }
+	defer memory.free(gpu, context.allocator)
+	sample_by_submit := memory.make_slice(int, count, context.allocator) or { return false }
+	defer memory.free(sample_by_submit, context.allocator)
+
+	for &ms in gpu { ms = -1 }
+
+	for &sample in sample_by_submit { sample = -1 }
+
+	renderer := &bench.renderer
+	first    := render.gpu_next_frame(renderer)
+
+	for sample in 0..<count {
+		phase := variant.paired ?sample / 2: sample
+		// Reverse the order at each phase so the two paths share the cost of running first.
+		full_rectangle := variant.paired && sample % 2 == phase % 2
+		// Midpoints cover the same active phases for the effects and the fade.
+		fraction   := (f32(phase) + 0.5) / f32(frames)
+		submit     := render.gpu_next_frame(renderer)
+		start      := time.monotonic_now()
+		ok         := transition_frame(bench, variant, fraction, full_rectangle = full_rectangle)
+		cpu[sample] = time.duration_milliseconds(time.monotonic_since(start))
+		if !ok {
+			fmt.eprintln("render_bench: {} failed on measured frame {}", variant.name, sample + 1)
+			return false
+		}
+		if render.gpu_next_frame(renderer) != submit { sample_by_submit[submit - first] = sample }
+		store_timestamp(renderer, first, sample_by_submit, gpu)
+	}
+
+	// Complete outstanding offscreen work and give the renderer a submit to collect its last queries.
+	pixels := render.read_pixels_bgra(renderer)
+	defer memory.free(pixels, context.allocator)
+	if len(pixels) != bench.physical.x * bench.physical.y * 4 ||
+	!transition_frame(bench, variant, 0.5) {
+		fmt.eprintln("render_bench: {} could not drain offscreen frames", variant.name)
+		return false
+	}
+	store_timestamp(renderer, first, sample_by_submit, gpu)
+	if variant.paired do return print_wave_pairs(gpu, frames)
+	gpu_count := 0
+
+	for ms in gpu {
+		if ms < 0 do continue
+		gpu[gpu_count] = ms
+		gpu_count     += 1
+	}
+
+	if gpu_count == 0 {
+		fmt.eprintln("render_bench: {} returned no GPU timestamps", variant.name)
+		return false
+	}
+	print_transition_times(variant.name, "CPU", cpu, frames)
+	print_transition_times(variant.name, "GPU", gpu[:gpu_count], frames)
+	return true
+}
+
+@(private = "file")
+print_wave_pairs :: proc(gpu: []f64, frames: int) -> bool {
+	times := memory.make_slice(f64, 2 * frames, context.allocator) or { return false }
+	defer memory.free(times, context.allocator)
+	full_rectangle, scissored := times[:frames], times[frames:]
+	paired := 0
+
+	for phase in 0..<frames {
+		full_index    := 2 * phase + phase % 2
+		clipped_index := 2 * phase + (phase + 1) % 2
+		if gpu[full_index] < 0 || gpu[clipped_index] < 0 do continue
+		full_rectangle[paired], scissored[paired] = gpu[full_index], gpu[clipped_index]
+		paired += 1
+	}
+
+	if paired == 0 {
+		fmt.eprintln("render_bench: no matched Wave GPU timestamps")
+		return false
+	}
+	print_transition_times("wave_full_rectangle", "GPU", full_rectangle[:paired], frames)
+	print_transition_times("wave_scissored", "GPU", scissored[:paired], frames)
+	return true
+}
+
+@(private = "file")
+print_transition_times :: proc(name, clock: string, times: []f64, requested: int) {
+	miss: [3]int
+
+	for ms in times {
+		for hz, index in [60, 120, 144] {
+			if ms > 1000.0 / f64(hz) { miss[index] += 1 }
+		}
+	}
+
+	slice.sort(times)
+	median, p95 := times[(len(times) - 1) / 2], times[(len(times) - 1) * 95 / 100]
+	fmt.println("{:<20} {:<5} {:>3}/{:<3} {:9.3f} {:9.3f} {:9.3f}   {}/{}/{}",
+		name, clock, len(times), requested, median, p95, times[len(times) - 1], miss[0], miss[1], miss[2])
+}

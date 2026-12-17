@@ -187,11 +187,11 @@ count :: proc(s: ^Store) -> int {
 	return s.entries.count
 }
 
-// Writes what changed now, and returns once it is on the disk (or failed). It waits on the disk: the end of a program, a
-// test; never the interface's frames.
+// Writes what changed now, and returns once it is on the disk (or failed). It returns without writing when publication
+// is suspended. Call it at the end of a program or in a test.
 flush :: proc(s: ^Store) { saver_flush(&s.saver) }
 
-// Writes what changed, ends the worker and frees the store. It is zero after.
+// Ends the worker and frees the store. It writes what changed if publication is enabled. It is zero after.
 close :: proc(s: ^Store) {
 	saver_stop(&s.saver) // (the worker ended: nothing else holds the store, and the mutex goes with it)
 	clear_all(s)
@@ -341,11 +341,14 @@ saver_touch :: proc(v: ^Saver) {
 @(private)
 saver_flush :: proc(v: ^Saver) {
 	if v.thread == nil do return
+	if writes_paused.load(.Acquire) do return
 	sync.mutex_lock(&v.mutex); defer sync.mutex_unlock(&v.mutex)
 	v.flushes += 1
 	sync.cond_signal(&v.changed)
 
-	for v.dirty || v.writing || store_updates_pending(v.queued_store) { sync.cond_wait(&v.written, &v.mutex) }
+	for !writes_paused.load(.Acquire) && (v.dirty || v.writing || store_updates_pending(v.queued_store)) {
+		sync.cond_wait(&v.written, &v.mutex)
+	}
 
 	v.flushes -= 1
 }
@@ -380,6 +383,12 @@ saver_run :: proc(data: rawptr) {
 			if v.queued_store != nil && store_updates_drain(v.queued_store) {
 				if v.flushes > 0 && !v.dirty { sync.cond_broadcast(&v.written) }
 			}
+			if writes_paused.load(.Acquire) {
+				if v.closing { sync.mutex_unlock(&v.mutex); return }
+				if v.flushes > 0 { sync.cond_broadcast(&v.written) }
+				_ = sync.cond_wait_with_timeout(&v.changed, &v.mutex, STORE_UPDATE_POLL)
+				continue
+			}
 			if v.closing || v.dirty && v.flushes > 0 do break
 			if !v.dirty {
 				if v.queued_store == nil { sync.cond_wait(&v.changed, &v.mutex) }
@@ -398,6 +407,12 @@ saver_run :: proc(data: rawptr) {
 			sync.mutex_unlock(&v.mutex)
 			return
 		}
+		_ = active_writes.add(1, .Seq_Cst)
+		if writes_paused.load(.Seq_Cst) {
+			_ = active_writes.add(-1, .Seq_Cst)
+			sync.mutex_unlock(&v.mutex)
+			continue
+		}
 		strings.clear(&b)
 		v.produce(v.owner, &b)
 		merge, merge_user    := v.merge, v.merge_user
@@ -414,6 +429,7 @@ saver_run :: proc(data: rawptr) {
 			payload = merged.buffer[:merged.length]
 		}
 		ok := saver_write(v, payload)
+		_   = active_writes.add(-1, .Acq_Rel)
 		if !ok && v.on_failed != nil { v.on_failed(v.user, v.path) }
 		memory.free_all(context.temp_allocator)
 

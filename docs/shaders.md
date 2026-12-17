@@ -53,6 +53,8 @@ Vulkan embeds SPIR-V and Direct3D 12 embeds DXIL, as the toolkit's own shaders d
 
 and load the three files and your source with `#load` (the toolkit's own licence card does: `src/ui/licence_card_kept.fm`). `create_app_shader` compares the SHA-256 of the sources (`render.app_module_hash`: Shokado's version, `rect.bento`, `app.bento` and your module) with the one in `foil.sha256`: a blob built from other sources is refused with a message, never drawn. Shokado comes from the toolkit's flake (`nix develop`) or `tools/trame fetch_shokado` (tools/shaders fetches it when it is missing); a program that only embeds blobs does not need it. The vertex shader is the renderer's (`vs_main`).
 
+See [Surface transitions](transition-surfaces.md) for a shader that composites two ordinary image textures.
+
 ## Data textures
 
 `render.create_texture_data(r, w, h, format = .RGBA8, mips = true)` makes a texture of raw 8-bit values: `.RGBA8` (a normal map, a mask pack) or `.R8` (a height map). Unlike `create_texture_rgba` nothing converts them: no sRGB decoding, no premultiplication, whatever the blend space, so `texel * 2 - 1` is a vector. `update_texture_data(r, t, x, y, w, h, pixels, stride = 0)` uploads a block. With `mips` the full chain is built (box filter) before the next frame after an update, so a texture seen smaller than itself is filtered, not aliased. Destroy with `destroy_texture`. After a device loss the contents are gone (same handle): upload again when `render.Renderer.device_generation` changes, as for images.

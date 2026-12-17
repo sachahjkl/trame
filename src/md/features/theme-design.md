@@ -340,3 +340,26 @@ Cancellation and unchanged results release that reference without writing to a d
 ## Left for later
 
 - A themes file's keys for the look (a radius, a focus style, the bar's form): the file says colours today.
+
+## Application look
+
+An application can install an `App_Look` on its shared theme. The same choice follows every window
+that draws with that theme. With a look installed, a palette switch supplies colours without
+changing the application's geometry or materials. Without a look, existing themes keep their own
+forms. Keep the last palette so that a look can change or be removed without asking the application
+to apply the palette again.
+
+Reuse `Theme_Look` for shape, relief, focus, font family, motion and control forms. Keep its explicit
+colours with the palette. Let the app choose state intensity, text roles, spacing roles, control
+proportions, icon size and surface texture as data. Put each choice where its widget is built or
+drawn. A page chooses the meaning of its labels, so it requests a text role; it does not name a font
+weight or encode an application's identity in a widget branch.
+
+An explicit relief defines the application's material. If the application exposes a finish
+setting, omit the relief so the selected finish controls both built-in and custom surfaces.
+A default flat relief would silently disable that preference.
+
+The user's interface font, zoom, density, rounding and motion settings still apply. The selected
+palette remains the source of contrast; derive texture and state tints from its colours. Limit
+texture to the background canvas and bound the work spent drawing it. Focus and disabled
+behaviour still follow the widget's state; a look cannot remove a keyboard target.

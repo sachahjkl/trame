@@ -54,7 +54,7 @@ resolve :: proc(name: string, env: []string) -> (path: string, ok: bool) {
 
 // A plain child (start): its three ends, the file `resolved`, argv[0] as the caller wrote it.
 @(private)
-spawn :: proc(desc: os.Process_Desc, resolved: string) -> (p: os.Process, err: os.Error) {
+spawn :: proc(desc: os.Process_Desc, resolved: string, independent := false) -> (p: os.Process, err: os.Error) {
 	argv := cstrings(desc.command)
 	envp := desc.env != nil ?env_cstrings(desc.env): environment_cstrings()
 	dir: cstring
@@ -64,7 +64,7 @@ spawn :: proc(desc: os.Process_Desc, resolved: string) -> (p: os.Process, err: o
 	defer linux.close(null)
 	fds := [3]i32 {end_fd(desc.stdin, null), end_fd(desc.stdout, null), end_fd(desc.stderr, null)}
 	cresolved, _ := strings.clone_to_cstring(resolved, context.temp_allocator)
-	pid, serr    := spawn_raw(cresolved, argv, envp, dir, fds)
+	pid, serr    := spawn_raw(cresolved, argv, envp, dir, fds, independent)
 	if serr != .NONE do return {}, errno_to_os_error(serr)
 	return os.process_open(int(pid))
 }
@@ -110,7 +110,7 @@ environment_cstrings :: proc() -> [^]cstring {
 // Forks; the child puts fds[i] at descriptor i, marks every other descriptor close-on-exec, moves to `dir` (nil:
 // stays), and execs `path`. An error of the child before or at its exec comes back on a pipe, and the child is reaped.
 @(private)
-spawn_raw :: proc(path: cstring, argv: [^]cstring, envp: [^]cstring, dir: cstring, fds: []i32) -> (pid: linux.Pid, err: linux.Errno) {
+spawn_raw :: proc(path: cstring, argv: [^]cstring, envp: [^]cstring, dir: cstring, fds: []i32, independent := false) -> (pid: linux.Pid, err: linux.Errno) {
 	assert(len(fds) < SPAWN_SPARE_FD)
 	report: [2]i32
 	if e := linux.pipe2(&report, { .CLOEXEC }); e != .NONE { return 0, e }
@@ -120,7 +120,7 @@ spawn_raw :: proc(path: cstring, argv: [^]cstring, envp: [^]cstring, dir: cstrin
 		return 0, err
 	}
 	if pid == 0 {
-		child_exec(path, argv, envp, dir, fds, report[1])
+		child_exec(path, argv, envp, dir, fds, report[1], independent)
 	}
 	linux.close(report[1])
 	code: i32
@@ -148,13 +148,16 @@ spawn_raw :: proc(path: cstring, argv: [^]cstring, envp: [^]cstring, dir: cstrin
 
 // The child's side, between the fork and the exec: system calls only.
 @(private = "file")
-child_exec :: proc "contextless" (path: cstring, argv: [^]cstring, envp: [^]cstring, dir: cstring, fds: []i32, report: i32) -> ! {
+child_exec :: proc "contextless" (path: cstring, argv: [^]cstring, envp: [^]cstring, dir: cstring, fds: []i32, report: i32, independent: bool) -> ! {
 	fail :: proc "contextless" (report: i32, e: linux.Errno) -> ! {
 		code := i32(e)
 		linux.write(report, ([^]u8)(&code)[:size_of(code)])
 		linux.exit_group(127)
 	}
 	// (each source above the targets first: a source may be another's target)
+	if independent {
+		if _, error := linux.setsid(); error != .NONE { fail(report, error) }
+	}
 	out := report
 	if out < SPAWN_SPARE_FD {
 		moved, e := linux.fcntl(report, linux.F_DUPFD_CLOEXEC, SPAWN_SPARE_FD)

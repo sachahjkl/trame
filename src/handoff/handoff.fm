@@ -1,0 +1,260 @@
+#module handoff
+
+#import "base:target"
+#import "std:crypto"
+encoding :: #import "std:encoding/base"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+time :: #import "std:temporal"
+#import "std:threads"
+#import "../base"
+#import "../fsx"
+#import "../process"
+security :: #import "../update/security"
+
+SNAPSHOT_LIMIT :: 32 * 1024 * 1024
+METADATA_LIMIT :: 8192
+DEFAULT_TIMEOUT :: 25 * time.Second
+
+@(private) POLL_INTERVAL :: 20 * time.Millisecond
+@(private) TICKET_BYTES :: 24
+DECISION :: "trame-handoff/1"
+@(private) PARENT_LOCK :: "parent.lock"
+@(private) CANDIDATE_LOCK :: "candidate.lock"
+
+supported :: proc() -> bool {
+	return (target.OS == .Linux || target.OS == .Windows) && !base.elevated() && !base.restricted()
+}
+
+Result :: enum {
+	Committed,
+	Refused,
+	Cancelled,
+	Timed_Out,
+	Launch_Failed,
+	Candidate_Exited,
+	Transport_Failed,
+	Activation_Failed,
+}
+
+// All callbacks run on the worker that runs the transaction. A successful cede must be reversible.
+Outgoing :: struct {
+	root, executable, argument_prefix: string,
+	snapshot:       []u8,
+	metadata:       string,
+	stdout, stderr: os.File,
+	timeout:        time.Duration,
+	user:      rawptr,
+	prepare:   proc(user: rawptr, directory: string) -> bool,
+	cancelled: proc(user: rawptr) -> bool,
+	cede:      proc(user: rawptr) -> bool,
+	apply:     proc(user: rawptr, decision_path: string) -> bool,
+	finish:    proc(user: rawptr, committed: bool) -> bool, // false keeps the decision file for recovery
+}
+
+Stage :: enum { Ready, Grant, Claimed, Commit, Refused, Seen }
+
+Incoming :: struct {
+	directory: string,
+	lock:      fsx.File_Lock,
+}
+
+@(private)
+marker_name :: proc(stage: Stage) -> string {
+	switch stage {
+	case .Ready: return "ready"
+	case .Grant: return "grant"
+	case .Claimed: return "claimed"
+	case .Commit: return "commit"
+	case .Refused: return "refused"
+	case .Seen: return "seen"
+	}
+	return ""
+}
+
+@(private)
+marker_read :: proc(dir: string, stage: Stage) -> bool {
+	data, ok := fsx.read_all(fsx.path_join(dir, marker_name(stage)), context.temp_allocator, len(DECISION))
+	return ok && string(data) == DECISION
+}
+
+@(private)
+marker_write :: proc(dir: string, stage: Stage) -> bool {
+	path    := fsx.path_join(dir, marker_name(stage))
+	written := fsx.write_atomic(path, transmute([]u8) string(DECISION), {private = true, flush = stage == .Commit})
+	// A rename can succeed before a directory sync fails. Once visible, the candidate can act on Commit.
+	return written || (stage == .Commit && marker_read(dir, .Commit))
+}
+
+@(private)
+expired :: proc(deadline: time.Monotonic_Instant) -> bool {
+	return time.monotonic_diff(time.monotonic_now(), deadline) <= 0
+}
+
+@(private)
+wait_child :: proc(o: ^Outgoing, dir: string, child: ^os.Process, deadline: time.Monotonic_Instant, stage: Stage) -> (result: Result, exited: bool) {
+	for {
+		/* temp_guard */
+		if o.cancelled != nil && o.cancelled(o.user) do return .Cancelled, false
+		if marker_read(dir, .Refused) do return .Refused, false
+		state, _ := os.process_wait(child, 0)
+		if state.exited do return .Candidate_Exited, true
+		if expired(deadline) do return .Timed_Out, false
+		if marker_read(dir, stage) do return .Committed, false
+		threads.sleep(POLL_INTERVAL)
+	}
+
+	return .Timed_Out, false
+}
+
+// Launch the named executable with exactly one private argument. The application supplies a trusted executable.
+run :: proc(o: Outgoing) -> (result: Result) {
+	base.blocking("handoff.run")
+	/* temp_guard */
+	directory := ""
+	remove    := true
+	defer {
+		if o.finish != nil && result != .Committed { remove = o.finish(o.user, false) }
+		if remove && directory != "" { _ = fsx.remove_tree(directory) }
+	}
+	if !supported() || o.root == "" || o.argument_prefix == "" do return .Refused
+	if o.executable == "" do return .Launch_Failed
+	if o.cancelled != nil && o.cancelled(o.user) do return .Cancelled
+	if len(o.snapshot) > SNAPSHOT_LIMIT || len(o.metadata) > METADATA_LIMIT do return .Refused
+	if !security.ensure_private_directory(o.root) do return .Transport_Failed
+
+	random: [TICKET_BYTES]u8
+	crypto.rand_bytes(random)
+	ticket, err := encoding.hex_encode(random, allocator = context.temp_allocator)
+	if err != .None do return .Transport_Failed
+	dir := fsx.path_join(o.root, ticket)
+	if os.make_directory(dir, { .Read_User, .Write_User, .Execute_User }) != .None do return .Transport_Failed
+	if !security.ensure_private_directory(dir) {
+		_ = os.remove(dir)
+		return .Transport_Failed
+	}
+	directory       = dir
+	parent, locked := fsx.file_lock(fsx.path_join(dir, PARENT_LOCK), 0)
+	if locked != .Locked do return .Transport_Failed
+	defer fsx.file_unlock(&parent)
+	if !fsx.write_atomic(fsx.path_join(dir, "snapshot"), o.snapshot, { private = true }) ||
+	!fsx.write_atomic(fsx.path_join(dir, "metadata"), transmute([]u8) o.metadata, {private = true}) do return .Transport_Failed
+	if o.prepare != nil && !o.prepare(o.user, dir) do return .Refused
+	if o.cancelled != nil && o.cancelled(o.user) do return .Cancelled
+	arg := strings.concatenate({ o.argument_prefix, ticket }, context.temp_allocator) or { return .Transport_Failed }
+	child, error := process.start({command = {o.executable, arg}, stdout = o.stdout, stderr = o.stderr}, independent = true)
+	if error != .None do return .Launch_Failed
+	exited := false
+	defer {
+		if result != .Committed && !exited {
+			_    = os.process_kill(&child)
+			_, _ = os.process_wait(&child, time.Second)
+		}
+		_ = os.process_close(&child)
+	}
+	limit         := o.timeout > 0 ?o.timeout: DEFAULT_TIMEOUT
+	deadline      := time.monotonic_advance(time.monotonic_now(), limit)
+	result, exited = wait_child(&o, dir, &child, deadline, .Ready)
+	if result != .Committed do return result
+	if o.cede != nil && !o.cede(o.user) {
+		if o.cancelled != nil && o.cancelled(o.user) do return .Cancelled
+		return .Activation_Failed
+	}
+	if !marker_write(dir, .Grant) do return .Transport_Failed
+	result, exited = wait_child(&o, dir, &child, deadline, .Claimed)
+	if result != .Committed do return result
+	if o.apply != nil && !o.apply(o.user, fsx.path_join(dir, marker_name(.Commit))) do return .Activation_Failed
+	if state, _ := os.process_wait(&child, 0); state.exited {
+		exited = true
+		return .Candidate_Exited
+	}
+	if expired(deadline) do return .Timed_Out
+	if o.cancelled != nil && o.cancelled(o.user) do return .Cancelled
+	if !marker_write(dir, .Commit) do return .Transport_Failed
+	remove = false
+	if o.finish == nil || o.finish(o.user, true) {
+		read_deadline := time.monotonic_advance(time.monotonic_now(), time.Second)
+
+		for !expired(read_deadline) {
+			/* temp_guard */
+			if marker_read(dir, .Seen) { remove = true; break }
+			threads.sleep(POLL_INTERVAL)
+		}
+	}
+	return .Committed
+}
+
+// Read the candidate's snapshot once. Reject arbitrary paths and repeated opens of the same ticket.
+open :: proc(root, ticket: string, allocator: Allocator = context.allocator) -> (incoming: Incoming, snapshot: []u8, metadata: string, ok: bool) {
+	base.blocking("handoff.open")
+	/* temp_guard */
+	if !supported() || root == "" || len(ticket) != 2 * TICKET_BYTES do return {}, nil, "", false
+
+	for c in transmute([]u8) ticket {
+		if !(c >= '0' && c <= '9') && !(c >= 'a' && c <= 'f') do return {}, nil, "", false
+	}
+
+	dir := fsx.path_join(root, ticket, allocator = allocator)
+	defer { if !ok { memory.free(dir, allocator) } }
+	if !security.controlled_directory(root, true) || !security.controlled_directory(dir, true) ||
+	!parent_alive(dir) do return {}, nil, "", false
+	lock, locked := fsx.file_lock(fsx.path_join(dir, CANDIDATE_LOCK), 0)
+	if locked != .Locked do return {}, nil, "", false
+	defer { if !ok { fsx.file_unlock(&lock) } }
+	data, got := fsx.read_all(fsx.path_join(dir, "metadata"), allocator, METADATA_LIMIT)
+	if !got do return {}, nil, "", false
+	snapshot, got = fsx.read_all(fsx.path_join(dir, "snapshot"), allocator, SNAPSHOT_LIMIT)
+	if !got { memory.free(data, allocator); return {}, nil, "", false }
+	_ = fsx.delete_file(fsx.path_join(dir, "snapshot"))
+	_ = fsx.delete_file(fsx.path_join(dir, "metadata"))
+	return {dir, lock}, snapshot, string(data), true
+}
+
+@(private)
+parent_alive :: proc(dir: string) -> bool {
+	lock, result := fsx.file_lock(fsx.path_join(dir, PARENT_LOCK), 0)
+	if result == .Locked { fsx.file_unlock(&lock) }
+	return result == .Busy
+}
+
+// Signal readiness only after the application has restored its state and rendered a frame.
+ready :: proc(incoming: ^Incoming) -> bool {
+	return marker_write(incoming.directory, .Ready)
+}
+
+// Signal that the candidate has claimed an exclusive resource, while keeping mutation disabled.
+claimed :: proc(incoming: ^Incoming) -> bool {
+	return marker_write(incoming.directory, .Claimed)
+}
+
+// Signal a refusal. The old process remains responsible and cleans up the rendezvous.
+refuse :: proc(incoming: ^Incoming) {
+	_ = marker_write(incoming.directory, .Refused)
+}
+
+// Wait for authorization on the worker. Before Commit, failure leaves authority with the old process.
+wait :: proc(incoming: ^Incoming, stage: Stage, timeout := DEFAULT_TIMEOUT) -> bool {
+	base.blocking("handoff.wait")
+	if stage != .Grant && stage != .Commit do return false
+	deadline := time.monotonic_advance(time.monotonic_now(), timeout)
+
+	for !expired(deadline) {
+		/* temp_guard */
+		if marker_read(incoming.directory, stage) do return true
+		if !parent_alive(incoming.directory) do return marker_read(incoming.directory, stage)
+		threads.sleep(POLL_INTERVAL)
+	}
+
+	return false
+}
+
+// End the candidate's lease. Acknowledge Commit so the parent can remove the rendezvous after finalizing recovery.
+close :: proc(incoming: ^Incoming, committed: bool, allocator: Allocator = context.allocator) {
+	base.blocking("handoff.close")
+	if incoming.directory == "" do return
+	fsx.file_unlock(&incoming.lock)
+	if committed { _ = marker_write(incoming.directory, .Seen) }
+	memory.free(incoming.directory, allocator)
+	incoming^ = {}
+}

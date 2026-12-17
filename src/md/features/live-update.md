@@ -1,0 +1,56 @@
+# Live updates and application looks
+
+## Focus during a switch
+
+A pointer click on an update action does not start a new editing task. Keep the current
+keyboard target on pointer press so the snapshot includes its focus and selection.
+The same button remains a Tab stop for keyboard users.
+
+## Frame ownership
+
+The old host requests a capture only for an explicit handoff. Its render thread polls
+the submitted ticket without waiting. The transfer worker converts the raw rows and
+writes one bounded RGBA image into the private rendezvous. A missing image must never
+prevent recovery. The incoming worker validates dimensions and removes the file after
+reading. Treat it as sensitive session state. The image is not part of the durable store.
+
+A temporary host paint hook runs after the UI tree and before presentation. It disables
+partial redraw while the old image covers the new client. Keep drawing the actual
+incoming tree underneath so late tokens are visible through the reveal. A fixed
+screenshot of the incoming window would freeze the generation. Release the texture only
+after the last draw has been submitted. An unavailable capture or disabled motion
+uses the ordinary window directly.
+
+Wayland can propose a temporary size before the incoming surface settles. A rejected
+draw at that size does not consume the capture. Only a committed frame can start the
+clock or end the reveal. Otherwise a successful transfer can lose its entire transition.
+
+## Update authority
+
+An installed file and a running application have different lifetimes. Keep the existing
+signed updater and installation rules. A managed installation stays with its package manager.
+Use a separate handoff for a running client. The old client keeps authority while the
+candidate restores a versioned snapshot and connects to the same services. A spawned process
+is not evidence of readiness. Commit only after restoration and a usable frame. A refusal,
+timeout or failed candidate leaves the old client responsible. Keep all transport and
+process work off the frame thread. Never transfer raw pointers or replay commands.
+
+A normal restart closes the only working client before proving its successor. Loading a new
+module into that process couples heaps and callbacks across releases. A second process can
+fail independently. The application owns the meaning of its state and its readiness checks;
+Trame owns the common protocol and transition primitives.
+
+Keep the outgoing image visible until the incoming one is ready. Reveal it from the action
+origin using the presentation clock. Do not copy the blank interval before the reveal in
+the reference. Reduced motion can skip composition without skipping the handoff.
+Reuse tween, swap and the renderer where they already express the effect.
+
+An application chooses geometry, typography, materials and movement. A theme supplies
+colours. Explicit user preferences take precedence, including motion and contrast.
+Resolve these choices when they change. Widgets must not branch on a product name.
+
+A private rendezvous holds the snapshot and versioned protocol markers. The old process
+starts the candidate and checks its exit status against a deadline. The candidate reports a
+ready frame, then waits for permission to claim authority. The old process ends its instance
+service only after readiness. It can reclaim it if the candidate fails before the final
+authorization. A candidate cannot write shared state before this authorization.

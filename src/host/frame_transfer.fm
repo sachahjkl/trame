@@ -1,0 +1,137 @@
+#module host
+
+#import "../draw"
+#import "../fsx"
+#import "../render"
+#import "../ui"
+#import "std:bytes"
+#import "std:io"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+time :: #import "std:temporal"
+
+// One explicit handoff owns the frame until its worker returns. Only the render thread touches the ticket.
+Frame_Transfer :: struct {
+	ticket: ^render.Capture_Ticket,
+	raw:    render.Capture_Raw,
+	origin: draw.Vec2,
+	done:   sync.Futex,
+}
+
+Frame_Image :: struct {
+	pixels: []u8,
+	size:   [2]int,
+	origin: draw.Vec2,
+}
+
+@(private = "file") FRAME_FILE :: "outgoing.rgba"
+@(private = "file") FRAME_LIMIT :: 4096 * 4096
+@(private = "file") HEADER_BYTES :: 20
+
+// Call before the worker starts. Origin is in window pixels.
+frame_request :: proc(h: ^Host, frame: ^Frame_Transfer, origin: draw.Vec2) {
+	frame_cancel(h, frame)
+	frame.done.store(0, .Relaxed)
+	size := h.win.size
+	if size.x > 0 && size.y > 0 && size.x <= FRAME_LIMIT / size.y && h.state.anim_rate != 0 {
+		frame.origin = {clamp(origin.x / f32(size.x), 0, 1), clamp(origin.y / f32(size.y), 0, 1)}
+		r := &h.shared.r
+		render.surface_scope(r, &h.surface)
+		frame.ticket = render.capture_request_ticket(r, {})
+	}
+	if frame.ticket == nil { frame.done.store(1, .Release) } else { host_settle(h) }
+}
+
+// Poll on the frame thread. Never submit or wait for GPU work from a poll.
+frame_collect :: proc(h: ^Host, frame: ^Frame_Transfer) {
+	if frame.ticket == nil do return
+	r := &h.shared.r
+	render.surface_scope(r, &h.surface)
+	if r.capture.ticket == frame.ticket {
+		raw, status := render.capture_poll_raw(r, os.heap_allocator(), submitted_only = true)
+		if status == .Pending {
+			ui.wake_within(&h.state, 8)
+			return
+		}
+		if status == .Ready { frame.raw = raw }
+	}
+	render.capture_abandon(nil, &frame.ticket)
+	frame.done.store(1, .Release)
+	sync.futex_signal(&frame.done)
+}
+
+// Cancel only after the worker stops using the transfer.
+frame_cancel :: proc(h: ^Host, frame: ^Frame_Transfer) {
+	if frame.ticket != nil {
+		r := &h.shared.r
+		render.surface_scope(r, &h.surface)
+		render.capture_abandon(r, &frame.ticket)
+	}
+	if frame.raw.pixels != nil { memory.free_slice(frame.raw.pixels, os.heap_allocator()) }
+	frame.raw = {}
+}
+
+// On the worker, save the optional picture before launching the reader. A hidden window can have no next frame.
+frame_save :: proc(frame: ^Frame_Transfer, directory: string) -> bool {
+	start := time.monotonic_now()
+
+	for frame.done.load(.Acquire) == 0 {
+		remaining := 750 * time.Millisecond - time.monotonic_since(start)
+		if remaining <= 0 do return false
+		_ = sync.futex_wait_with_timeout(&frame.done, 0, remaining)
+	}
+
+	if frame.raw.pixels == nil do return false
+	defer {
+		memory.free_slice(frame.raw.pixels, os.heap_allocator())
+		frame.raw = {}
+	}
+	pixels := render.capture_raw_finish(frame.raw)
+	if len(pixels) > 4 * FRAME_LIMIT do return false
+	path := fsx.path_join(directory, FRAME_FILE)
+	file := os.open(path, { .Write, .Create, .Excl }, { .Read_User, .Write_User }) or { return false }
+	defer _ = os.close(file)
+	writer := os.file_to_writer(&file)
+	header: [HEADER_BYTES]u8
+	copy(header[:4], transmute([]u8) "RGA1")
+
+	for i in 0..<2 {
+		bytes.unchecked_put_u32_le(header[4 + 4 * i:], u32(frame.raw.size[i]))
+		bytes.unchecked_put_u32_le(header[12 + 4 * i:], u32(frame.origin[i] * 65535))
+	}
+
+	if _, err := io.write_all(writer, header); err != .None do return false
+	_, err := io.write_all(writer, pixels)
+	return err == .None
+}
+
+// Read once on the incoming worker, before publishing the image to the renderer.
+frame_take :: proc(directory: string, allocator: Allocator = context.allocator) -> Frame_Image {
+	path := fsx.path_join(directory, FRAME_FILE)
+	file := os.open(path) or { return {} }
+	defer _ = os.remove(path)
+	defer _ = os.close(file)
+	length := os.file_size(file) or { return {} }
+	if length < HEADER_BYTES || length > HEADER_BYTES + 4 * FRAME_LIMIT do return {}
+	reader := os.file_to_reader(&file)
+	header: [HEADER_BYTES]u8
+	if _, err := io.read_exact(reader, header); err != .None || string(header[:4]) != "RGA1" do return {}
+	image: Frame_Image
+
+	for i in 0..<2 {
+		size   := bytes.unchecked_get_u32_le(header[4 + 4 * i:])
+		origin := bytes.unchecked_get_u32_le(header[12 + 4 * i:])
+		if size == 0 || size > 16384 || origin > 65535 do return {}
+		image.size[i]   = int(size)
+		image.origin[i] = f32(origin) / 65535
+	}
+
+	if i64(image.size.x * image.size.y * 4) != length - HEADER_BYTES do return {}
+	image.pixels = memory.make_slice_non_zeroed(u8, int(length) - HEADER_BYTES, allocator) or { return {} }
+	if _, err := io.read_exact(reader, image.pixels); err != .None {
+		memory.free_slice(image.pixels, allocator)
+		return {}
+	}
+	return image
+}

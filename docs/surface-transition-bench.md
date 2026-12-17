@@ -1,0 +1,171 @@
+# Surface transition benchmark
+
+## Reproduce the run
+
+Run from the Trame repository root in the Linux development environment. Build or obtain the native library first.
+Set `OUTGOING_PNG` and `INCOMING_PNG` to two captures. Set `VK_DRIVER_FILES` to the lavapipe ICD manifest.
+If the Vulkan loader is outside the dynamic linker search path, add its library directory to `LD_LIBRARY_PATH`.
+
+```sh
+: "${OUTGOING_PNG:?Set OUTGOING_PNG to the outgoing capture}"
+: "${INCOMING_PNG:?Set INCOMING_PNG to the incoming capture}"
+: "${VK_DRIVER_FILES:?Set VK_DRIVER_FILES to the lavapipe ICD}"
+formula=${FORMULA:-formula}
+cc=${CC:-cc}
+native_lib=${NATIVE_LIB:-build/native/libtrame_native.a}
+fontconfig=${FONTCONFIG_LIB:--lfontconfig}
+
+"$formula" --threads 2 build tools/render_bench --collection trame=src --collection vendor=vendor \
+  --release --emit obj -D GPU_TIMING=true -W no-A2004 -o build/render_bench_release.o
+"$cc" -no-pie build/render_bench_release.o "$native_lib" \
+  -lm -ldl -lpthread "$fontconfig" -o build/render_bench_release
+
+for size in 960x540 1280x720; do
+  env -u DISPLAY -u WAYLAND_DISPLAY LP_NUM_THREADS=4 VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+    ./build/render_bench_release "-transition:$OUTGOING_PNG" "-incoming:$INCOMING_PNG" "-size:$size" -scale:both -frames:32
+done
+```
+
+`-W no-A2004` suppresses the compiler diagnostic for an always-true condition in the renderer when `GPU_TIMING=true`.
+The same benchmark enables the timestamp queries at run time in a build without that define.
+
+## Method
+
+The renderer uses Vulkan offscreen with an 8-bit target and linear blending. It resizes both captures to the physical frame and sets their alpha to opaque.
+The benchmark uploads the captures before four warm-up frames per case.
+Each sample draws at the midpoint of one of 32 equal phase intervals. The origin is at 28% of the width and 35% of the height.
+The benchmark checks whether `transition.composite` records a shader draw or the expected image fallback.
+
+The overlay draws the prepared incoming texture as the live frame's content, then draws the outgoing-only wave over it.
+The `live_only` case draws the same incoming content without the transition. It measures the cost that the shader cannot remove.
+Reduced motion and the missing-shader fallback both use the same fade, over the same active phases.
+Their frame costs do not measure the reduced-motion duration.
+
+Select cases with `-only:wave_overlay,live_only`. Use `-shot:build/name` to save the 20%, 50% and 80% phases after measurement.
+The snapshot output includes the number of pixels inside the application shader scissors.
+
+- **CPU:** Wall time on the caller thread from frame start to submission. It includes any wait for a renderer slot.
+- **GPU:** Timestamp difference for the Vulkan frame submit. The benchmark matches each result to its submit number.
+- **Budget:** Count samples above 16.67, 8.33 and 6.94 ms, in that order. The CPU and GPU counts are separate.
+- **Memory:** Retained capture bytes and the increase reported by `render.texture_memory`. This excludes the frame target, staging memory and allocator overhead.
+
+The benchmark reads back once per case after the timed interval to collect the last timestamp. It prints the number of GPU timestamps received.
+The percentiles use sorted sample indices `floor((n - 1) × p)`.
+There is no swap chain, compositor, event loop or frame pacing. The results exclude application build work, screenshot decode and capture transfer.
+
+## Initial Workhorse results
+
+Measured on 17 December 2026 on an Intel Xeon E-2388G. Mesa 26.3.2 lavapipe reported `llvmpipe (LLVM 21.1.8, 256 bits)`.
+Formula 0.23.0+f7f5bb6 built the optimized benchmark. The SPIR-V SHA-256 was
+`6e444c3bdd01f2ecf34cd66e18b35cfa8cdf7c5b198645dfe8a1fad60977cd5e`.
+All cases returned 32 CPU samples and 32 GPU timestamps. These are single-run results from a shared machine.
+These results predate Wave scissoring. They used a Tower capture (1460×920) and a Formula inspector capture (1160×720).
+Their SHA-256 digests are `5268153c7603982b79b96b1f73f256c1f4a40a687fe08971b4006e88365b4955`
+and `e61751c5f8eee8e9bf2cd02488428ddbc6b3e6863d850de82a4790e9c62576aa`.
+
+| Logical size | Scale | Physical size | Retained RGBA | Capture textures | Total payload |
+|---|---:|---|---:|---:|---:|
+| 960×540 | 1× | 960×540 | 4,147,200 B | 4,147,200 B | 8,294,400 B |
+| 1280×720 | 1× | 1280×720 | 7,372,800 B | 7,372,800 B | 14,745,600 B |
+| 960×540 | 2× | 1920×1080 | 16,588,800 B | 16,588,800 B | 33,177,600 B |
+| 1280×720 | 2× | 2560×1440 | 29,491,200 B | 29,491,200 B | 58,982,400 B |
+
+Time columns list p50 / p95 / max in ms. Budget columns list counts over 60 / 120 / 144 Hz, out of 32 samples.
+
+| Physical size | Case | CPU ms | GPU ms | CPU over budget | GPU over budget |
+|---|---|---:|---:|---:|---:|
+| 960×540 | Wave | 4.829 / 5.178 / 5.553 | 4.658 / 5.012 / 5.410 | 0 / 0 / 0 | 0 / 0 / 0 |
+| 960×540 | Scanline | 4.207 / 4.901 / 5.264 | 4.063 / 4.727 / 5.077 | 0 / 0 / 0 | 0 / 0 / 0 |
+| 960×540 | Materialize | 4.443 / 4.711 / 5.311 | 4.362 / 4.570 / 5.199 | 0 / 0 / 0 | 0 / 0 / 0 |
+| 960×540 | Morph | 4.566 / 4.779 / 6.063 | 4.446 / 4.655 / 5.893 | 0 / 0 / 0 | 0 / 0 / 0 |
+| 960×540 | Chromatic Reveal | 4.077 / 4.632 / 4.850 | 3.938 / 4.501 / 4.711 | 0 / 0 / 0 | 0 / 0 / 0 |
+| 960×540 | Wave overlay | 10.697 / 12.755 / 13.019 | 10.473 / 12.531 / 12.728 | 0 / 32 / 32 | 0 / 32 / 32 |
+| 960×540 | Reduced motion | 10.399 / 12.243 / 13.145 | 10.243 / 12.109 / 13.011 | 0 / 32 / 32 | 0 / 32 / 32 |
+| 960×540 | Missing shader | 10.582 / 12.345 / 12.648 | 10.428 / 12.204 / 12.545 | 0 / 32 / 32 | 0 / 32 / 32 |
+| 1280×720 | Wave | 6.996 / 7.931 / 8.886 | 6.835 / 7.766 / 8.713 | 0 / 1 / 22 | 0 / 1 / 10 |
+| 1280×720 | Scanline | 6.972 / 7.497 / 8.127 | 6.833 / 7.296 / 7.969 | 0 / 0 / 24 | 0 / 0 / 9 |
+| 1280×720 | Materialize | 8.016 / 8.742 / 9.117 | 7.794 / 8.570 / 8.949 | 0 / 9 / 32 | 0 / 6 / 32 |
+| 1280×720 | Morph | 8.106 / 10.695 / 11.013 | 7.907 / 10.581 / 10.920 | 0 / 10 / 32 | 0 / 9 / 32 |
+| 1280×720 | Chromatic Reveal | 7.103 / 8.043 / 8.902 | 6.999 / 7.766 / 8.415 | 0 / 2 / 24 | 0 / 1 / 18 |
+| 1280×720 | Wave overlay | 15.418 / 18.626 / 19.368 | 15.398 / 18.490 / 19.222 | 11 / 32 / 32 | 11 / 32 / 32 |
+| 1280×720 | Reduced motion | 18.410 / 20.307 / 22.157 | 18.182 / 21.952 / 22.448 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 1280×720 | Missing shader | 17.747 / 19.344 / 20.475 | 17.620 / 19.173 / 20.320 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 1920×1080 | Wave | 15.961 / 17.427 / 19.620 | 15.718 / 17.256 / 19.413 | 9 / 32 / 32 | 9 / 32 / 32 |
+| 1920×1080 | Scanline | 15.994 / 18.295 / 19.193 | 15.720 / 17.930 / 18.937 | 6 / 32 / 32 | 5 / 32 / 32 |
+| 1920×1080 | Materialize | 17.889 / 21.330 / 23.439 | 17.676 / 21.666 / 23.211 | 32 / 32 / 32 | 30 / 32 / 32 |
+| 1920×1080 | Morph | 18.396 / 20.834 / 21.980 | 18.221 / 20.692 / 21.783 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 1920×1080 | Chromatic Reveal | 16.032 / 18.341 / 21.174 | 15.852 / 18.171 / 21.047 | 8 / 32 / 32 | 8 / 32 / 32 |
+| 1920×1080 | Wave overlay | 33.519 / 36.994 / 37.547 | 33.182 / 36.835 / 37.355 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 1920×1080 | Reduced motion | 41.005 / 48.709 / 64.755 | 40.860 / 48.559 / 64.608 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 1920×1080 | Missing shader | 39.717 / 41.334 / 42.020 | 39.406 / 41.132 / 41.740 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 2560×1440 | Wave | 28.227 / 30.784 / 33.740 | 28.021 / 30.538 / 33.537 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 2560×1440 | Scanline | 28.545 / 30.075 / 36.332 | 28.389 / 29.933 / 36.129 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 2560×1440 | Materialize | 35.834 / 80.547 / 128.327 | 37.170 / 78.067 / 128.003 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 2560×1440 | Morph | 45.486 / 143.401 / 166.800 | 47.602 / 134.458 / 166.483 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 2560×1440 | Chromatic Reveal | 36.870 / 46.190 / 47.537 | 37.340 / 45.891 / 47.282 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 2560×1440 | Wave overlay | 93.807 / 147.545 / 166.925 | 93.121 / 118.723 / 166.629 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 2560×1440 | Reduced motion | 73.921 / 88.703 / 147.814 | 73.665 / 78.015 / 111.267 | 32 / 32 / 32 | 32 / 32 / 32 |
+| 2560×1440 | Missing shader | 74.061 / 88.790 / 93.461 | 73.898 / 87.869 / 93.299 | 32 / 32 / 32 | 32 / 32 / 32 |
+
+The five two-capture shaders stayed below the 60 Hz budget at both 1× sizes. They all stayed below the 144 Hz budget at 960×540.
+At 1920×1080 each shader exceeded the 60 Hz budget on both clocks. At 2560×1440 all measured frames exceeded it.
+The overlay and the two fade paths exceeded the 120 Hz budget even at 960×540.
+
+Lavapipe runs the timestamped Vulkan commands on CPU cores. The caller can wait for that work, so do not add the two times.
+The counts do not measure display deadlines. They do not predict frame rates or memory residency on a hardware GPU.
+
+## Wave overlay: omit the revealed area
+
+The overlay still draws the original Wave shader at its full bounds. Up to four disjoint scissors omit pixels inside the fully revealed area.
+The shader keeps its original coordinates and the same refraction at the front. The incoming frame remains the application content underneath it.
+This path needs a translation or uniform scale. It uses one full rectangle when the area saved is small.
+
+Set `OUTGOING_PNG` to the Tower trial's `01-initial.png`. Set `INCOMING_PNG` to its `03-committed.png`.
+Both captures are 1460×920. Their SHA-256 digests are `874faae3d40c6e87e637eb840041685d68eece1705653ed15c8c40316242dda2`
+and `601492d1b27ac45a8a828b427dfd349a7bff6d58ba39234e10b6f937f17d74a9`.
+
+```sh
+for size in 960x540 1280x720; do
+  env -u DISPLAY -u WAYLAND_DISPLAY LP_NUM_THREADS=4 VK_DRIVER_FILES="$VK_DRIVER_FILES" \
+    ./build/render_bench_release "-transition:$OUTGOING_PNG" "-incoming:$INCOMING_PNG" "-size:$size" \
+    -scale:both -only:wave_overlay_pair -frames:32 -shot:build/wave
+done
+
+for phase in 20 50 80; do
+  cmp "build/wave-wave_full_rectangle-2560x1440-$phase.png" "build/wave-wave_scissored-2560x1440-$phase.png"
+done
+```
+
+In the paired case, one renderer draws the full rectangle and the scissored rectangle at each phase.
+The draws alternate which path runs first. The exact same shader and incoming content run in both draws.
+The table reports matched GPU timestamps only. The caller can wait on an earlier frame from either path, so the pair does not isolate caller time.
+
+Measured on workhorse on 18 December 2026 with lavapipe limited to four workers. The process affinity was CPUs 0, 2, 3, 4 and 6.
+All rows have 32 matched pairs. The counts are samples over the 60 / 120 / 144 Hz budgets.
+
+| Physical size | GPU p50 full → scissored | GPU p95 full → scissored | Over budget full → scissored |
+|---|---:|---:|---:|
+| 960×540 | 10.23 → 8.44 ms | 11.00 → 12.14 ms | 0 / 32 / 32 → 0 / 17 / 24 |
+| 1280×720 | 16.45 → 14.12 ms | 19.72 → 17.99 ms | 15 / 32 / 32 → 6 / 32 / 32 |
+| 1920×1080 | 35.83 → 28.87 ms | 44.98 → 42.45 ms | 32 / 32 / 32 → 32 / 32 / 32 |
+| 2560×1440 | 63.35 → 52.02 ms | 71.83 → 69.69 ms | 32 / 32 / 32 → 32 / 32 / 32 |
+
+A second run of the published command produced the same scissor areas under higher machine load. All rows again have 32 matched pairs.
+
+| Physical size | GPU p50 full → scissored | GPU p95 full → scissored | Over budget full → scissored |
+|---|---:|---:|---:|
+| 960×540 | 28.49 → 25.21 ms | 46.79 → 39.86 ms | 32 / 32 / 32 → 31 / 32 / 32 |
+| 1280×720 | 45.96 → 42.67 ms | 69.76 → 70.46 ms | 32 / 32 / 32 → 32 / 32 / 32 |
+| 1920×1080 | 82.98 → 68.92 ms | 107.45 → 100.96 ms | 32 / 32 / 32 → 32 / 32 / 32 |
+| 2560×1440 | 127.35 → 112.60 ms | 192.12 → 146.86 ms | 32 / 32 / 32 → 32 / 32 / 32 |
+
+At 2560×1440 the full rectangle covers 3,686,400 pixels. The scissors cover 3,236,093 at 20%, 1,500,342 at 50%, and 285,120 at 80%.
+This count measures rectangle area; the Vulkan driver decides how to execute the fragments.
+
+Separate unpaired runs were noisy. At 2560×1440 the median caller time ranged from 75.5 to 81.8 ms before and from 79.6 to 93.8 ms after.
+The median GPU time of the incoming content alone ranged from 53.4 to 66.8 ms in those runs.
+Those runs do not establish a caller-time improvement. In the first paired run, the 1440p GPU maximum rose from 83.1 to 96.8 ms.
+
+The 36 before/after PNGs of the five effects and the Wave overlay matched byte for byte at 640×360 and 1280×720.
+The 12 pairs of overlay PNGs from the published command also matched at the four physical sizes in the table.
+The two shader binaries and their fingerprint are unchanged. The shader tool's check, `spirv-val`, `dxv` and the seven transition tests passed.

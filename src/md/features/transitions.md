@@ -179,3 +179,23 @@ starts. The button's green shape morphs into the bar's well, and the share's gre
   either side its table costs too much for a frame, and the pairing goes back to the index.
 - **A transition per widget** (a button that knows it becomes a bar). The swap knows nothing of its faces, and any place
   that changes what it shows can use it.
+
+## Surface transitions
+
+A live update replaces an entire surface, outside the lifetime of either widget tree. Compose the two captured images
+in the renderer, or composite the outgoing capture over the live incoming frame. The latter can reveal the live frame
+without another readback. It can refract only the outgoing image.
+
+The caller owns immutable straight RGBA8 captures and decides when the successor is ready. A surface keeps its texture
+lease and reuploads after device loss. Capture and transport are outside the compositor. The caller supplies its
+presentation clock, motion preference and action origin in the same space as the draw rectangle.
+
+The default wave puts refraction and dispersion at the moving elliptical edge. It leaves the pixels on either side
+still, so the eye can read the content. The other effects use the same clocks and captures: scanline, materialize,
+morph and chromatic reveal. The host applies the application's easing curve to elapsed time, not to
+frame increments. Frame drops cannot extend the duration. Reduced motion uses a short opacity fade;
+no motion uses the live frame.
+
+The active transition records one app draw with two texture slots. It holds no per-frame images or clock callbacks.
+If the shader is unavailable, image draws provide an opacity fade. If the aspect changes beyond pixel rounding, the
+live frame takes over so text in the captures never stretches. Uniform scale changes preserve the layout.

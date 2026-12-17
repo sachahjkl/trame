@@ -51,6 +51,37 @@ them are `prefs_page`'s already, and `update` stays a package with no interface.
   child's working directory outside the install folder and strips only the installer-added
   `__COMPAT_LAYER=DetectorsAppHealth` token while keeping user compatibility layers.
 
+## Live handoff
+
+The regular updater installs a signed executable. An application that supports a live handoff asks the same updater
+to stage it instead. The download and the signed manifest checks are the same in both modes. Update feeds carry raw
+executables. A release archive belongs to the manual install path and never supplies a live candidate.
+
+The installed executable keeps its name until the application reports readiness. The candidate runs from a separate
+path next to it. It must defer normal updater startup and use the canonical path for its own installation after commit.
+The updater reads the candidate back after staging and checks it against the signed manifest again before launch and
+placement.
+
+An exclusive file lock covers staging, placement and the handoff decision. Other instances cannot install or clean up
+those files while the lock is held. A successful placement keeps the old executable under a separate recovery name until
+the application publishes the final handoff decision. If the handoff fails, stop and reap the candidate before
+restoring the old executable. If a replacement or restore fails, keep the backup for recovery.
+
+Before placement, the updater writes a bounded recovery record in a verified private directory. It records both
+executable hashes and the location of the application's durable decision. The decision file is the only commit
+authority. The application keeps its private ticket until the updater has resolved the record.
+On Windows, the ticket and recovery directories need a verified private ACL before any payload is written. A user
+profile can inherit access for other users. Restrict an owner-controlled directory if its inherited ACL is too broad.
+
+The operating system releases the file lock if the owner exits. The next start acquires it before reading the
+recovery record. An absent decision in an intact ticket means rollback. A valid commit decision keeps the new
+executable. If the file identities or decision are ambiguous, the updater preserves both files and reports the
+problem. A failed restore leaves the record and backup for retry. A live owner keeps the lock and prevents recovery.
+
+Placement and restoration replace the canonical name in one step after preserving the old file. On Windows,
+live placement requires POSIX rename semantics. If the volume or system refuses the operation, keep the old
+canonical file and fail the handoff. Managed or elevated copies do not enter this flow.
+
 ## Refused
 
 - `update.app_start` in `trame:update`: it would pull `setup`, `config` and `ui` into the release tools.

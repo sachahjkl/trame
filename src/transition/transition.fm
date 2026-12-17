@@ -1,0 +1,161 @@
+#module transition
+
+#import "std:math"
+#import "../draw"
+#import "../render"
+
+Effect :: enum { Wave, Scanline, Materialize, Morph, Chromatic_Reveal }
+
+Motion :: enum { Full, Reduced, None }
+
+// The caller keeps the immutable straight RGBA8 bytes alive until release.
+Surface :: struct {
+	pixels:        []u8,
+	width, height: int,
+	@(private) kept: render.Kept_Texture,
+}
+
+@(private) BENTO :: #load("surface.bento", string)
+@(private) SPIRV :: #load("shaders/surface.spv")
+@(private) DXIL :: #load("shaders/surface.dxil")
+@(private) HASH :: #load("shaders/surface.sha256", string)
+
+// Create once per renderer. A zero handle selects the image fallback.
+create_shader :: proc(renderer: ^render.Renderer) -> render.App_Shader {
+	return render.create_app_shader(renderer, {name = "surface-transition", bento = BENTO, spirv = SPIRV, dxil = DXIL, hash = HASH})
+}
+
+// Convert presentation timestamps in nanoseconds to a fraction. Reduced motion caps the duration at 120 ms.
+progress :: proc(now, start: u64, duration_ms: f32, motion: Motion = .Full) -> f32 {
+	if motion == .None || !(duration_ms > 0) do return 1
+	if now <= start do return 0
+	duration := motion == .Reduced ?min(duration_ms, 120): duration_ms
+	return min(f32(now - start) / (duration * 1_000_000), 1)
+}
+
+// Upload before the first active frame if the renderer and capture are already available.
+prepare :: proc(renderer: ^render.Renderer, surface: ^Surface) -> render.Texture {
+	return render.kept_texture(renderer, &surface.kept, surface.pixels, surface.width, surface.height, mips = false)
+}
+
+// Release the texture lease. Free the pixels separately.
+release :: proc(surface: ^Surface) {
+	render.kept_release(&surface.kept)
+	surface^ = {}
+}
+
+// Reject stretched text on resize. Allow rounding of one capture pixel on either axis.
+@(private)
+fits :: proc(surface: ^Surface, size: draw.Vec2) -> bool {
+	if surface == nil || surface.width <= 0 || surface.height <= 0 do return false
+	aspect     := size.x / size.y
+	difference := abs(f32(surface.width) - f32(surface.height) * aspect)
+	return difference <= max(1, aspect)
+}
+
+// Draw two opaque captures, or draw the outgoing capture over the live incoming frame when incoming is nil.
+// False leaves the live frame untouched. The caller schedules frames only while it needs the composite.
+composite :: proc(c: ^draw.Context, shader: render.App_Shader, bounds: draw.Rect, outgoing, incoming: ^Surface,
+	origin: draw.Vec2, fraction: f32, effect: Effect = .Wave, motion: Motion = .Full) -> bool {
+	if motion == .None || !(fraction < 1) do return false
+	size := bounds.max - bounds.min
+	if !(size.x > 0 && size.y > 0) || !fits(outgoing, size) || (incoming != nil && !fits(incoming, size)) { return false }
+
+	old_texture := prepare(c.renderer, outgoing)
+	if old_texture == 0 do return false
+	if fraction <= 0 {
+		draw.image(c, old_texture, bounds)
+		return true
+	}
+
+	new_texture: render.Texture
+	if incoming != nil {
+		new_texture = prepare(c.renderer, incoming)
+		if new_texture == 0 do return false
+	}
+
+	if motion == .Full {
+		center := (origin - bounds.min) / size
+		center  = {clamp(center.x, 0, 1), clamp(center.y, 0, 1)}
+		params := [2]draw.Vec4 {
+			{center.x, center.y, fraction, f32(effect)},
+			{f32(incoming != nil), 0, 0, 0},
+		}
+		textures := [old_texture, new_texture]
+		if incoming == nil && effect == .Wave && draw_wave_strips(c, shader, bounds, center, fraction, params, textures) {
+			return true
+		}
+		if draw.app_shader(c, shader, bounds, params, textures) do return true
+	}
+
+	// Draw the old image over the opaque incoming image to avoid a dip through the background.
+	if incoming != nil { draw.image(c, new_texture, bounds) }
+	opacity := 1 - fraction * fraction * (3 - 2 * fraction)
+	draw.image(c, old_texture, bounds, tint = {1, 1, 1, opacity})
+	return true
+}
+
+// Keep the full shader rectangle and its UVs. Scissors omit an inscribed rectangle where Wave has zero alpha.
+@(private = "file")
+draw_wave_strips :: proc(c: ^draw.Context, shader: render.App_Shader, bounds: draw.Rect, center: draw.Vec2, fraction: f32,
+	params: []draw.Vec4, textures: []render.Texture) -> bool {
+	if shader == 0 || draw.recording(c) != nil do return false
+	transform := draw.current_transform(c)
+	if !draw.affine_is_scale_translate(transform) do return false
+
+	travel   := 1 - (1 - fraction) * (1 - 0.46 * fraction)
+	pixel    := 1 / transform.a
+	size     := bounds.max - bounds.min
+	axes     := draw.Vec2 {0.83, 1}
+	farthest := draw.Vec2 {max(center.x, 1 - center.x), max(center.y, 1 - center.y)} * size * axes
+	reach    := math.sqrt(farthest.x * farthest.x + farthest.y * farthest.y)
+	// Bound the feather in surface.bento from the side that gives a smaller fully revealed radius.
+	feather_weight := 4 * travel - 2
+	feather        := min(size.x, size.y) * 0.043
+	if feather_weight < 0 { feather = max(feather, 2 * pixel) }
+
+	// Leave room for scissor rounding and for the shader rectangle's antialiasing at its outer edge.
+	inner := travel * reach + feather_weight * feather - 2 * pixel
+	if inner <= 0 do return false
+	outer    := draw.Rect {bounds.min - 2 * pixel, bounds.max + 2 * pixel}
+	pivot    := bounds.min + center * size
+	farthest += 2 * pixel * axes
+	// A strip across the whole width or height can cover more than the square at the centre.
+	half_sides := [3]draw.Vec2 {
+		{inner * 0.70710677, inner * 0.70710677},
+		{math.sqrt(max(0, inner * inner - farthest.y * farthest.y)), farthest.y},
+		{farthest.x, math.sqrt(max(0, inner * inner - farthest.x * farthest.x))},
+	}
+	hole: draw.Rect
+	biggest_area: f32
+
+	for sides in half_sides {
+		half      := sides / axes
+		candidate := draw.rect_intersect(outer, {pivot - half, pivot + half})
+		cut_size  := (candidate.max - candidate.min) * transform.a
+		area      := cut_size.x * cut_size.y
+		if area > biggest_area { hole, biggest_area = candidate, area }
+	}
+
+	// Small holes do not pay for the extra batches.
+	if biggest_area < 256 * 256 do return false
+
+	strips := [4]draw.Rect {
+		{outer.min, {outer.max.x, hole.min.y}},
+		{{outer.min.x, hole.max.y}, outer.max},
+		{{outer.min.x, hole.min.y}, {hole.min.x, hole.max.y}},
+		{{hole.max.x, hole.min.y}, {outer.max.x, hole.max.y}},
+	}
+	drawn := false
+
+	for strip in strips {
+		if strip.min.x >= strip.max.x || strip.min.y >= strip.max.y do continue
+		draw.push_clip(c, strip)
+		accepted := draw.app_shader(c, shader, bounds, params, textures)
+		draw.pop_clip(c)
+		if !accepted do return false
+		drawn = true
+	}
+
+	return drawn
+}

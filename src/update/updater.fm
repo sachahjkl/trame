@@ -25,6 +25,7 @@ fmt :: #import "std:format"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
 base :: #import "../base"
+fsx :: #import "../fsx"
 http :: #import "../http"
 i18n :: #import "../i18n"
 process :: #import "../process"
@@ -51,12 +52,13 @@ Updater_Options :: struct {
 	product: Product,
 	// the URL of the folder of the release's files, "/" at the end: its manifest, .sig and program. A product with channels:
 	// "" takes each channel's own folder; set, it holds every channel's files (a mirror: their manifests' names differ)
-	folder:      string,
-	channels:    []Channel, // a product with channels: each one's folder (nil: none; the caller's, read at the start only)
-	channel:     string, // the channel followed, a name of `channels` ("": a product without channels); set_channel changes it
-	current:     string, // the running version (X.Y.Z)
-	exe:         string, // the running program, the one replaced ("": its own executable, found on the updater's thread)
-	user_agent:  string, // "": tk_http's
+	folder:     string,
+	channels:   []Channel, // a product with channels: each one's folder (nil: none; the caller's, read at the start only)
+	channel:    string, // the channel followed, a name of `channels` ("": a product without channels); set_channel changes it
+	current:    string, // the running version (X.Y.Z)
+	exe:        string, // the running program, the one replaced ("": its own executable, found on the updater's thread)
+	user_agent: string, // "": tk_http's
+	stage_for_handoff: bool, // retain the installed executable until a live candidate is ready
 	every:       time.Duration, // between two checks (0: CHECK_EVERY)
 	retry:       time.Duration, // after a check that failed (0: RETRY_AFTER)
 	first_check: time.Duration, // after the start (0: FIRST_CHECK)
@@ -71,6 +73,7 @@ Phase :: enum {
 	Checking,
 	Available, // a newer version, signed and checked, not installed (the mode is not Install)
 	Downloading, // and put in place
+	Staged, // the signed candidate is ready to start; the old executable is still installed
 	Installed, // the new program is in place: it runs at the next start
 	Managed, // a package manager updates this copy: nothing is checked
 	// an administrator updates this copy (an install for everyone): its folder takes no file from this process, so
@@ -118,13 +121,18 @@ Updater :: struct {
 	percent:   int, // Downloading: the whole percent last told
 	auto:      Auto_Mode,
 	want_check, want_install: bool,
-	want_asked: bool, // the check or install wanted was asked by the user
-	next_check: time.Instant,
-	stopped:    bool,
-	stop_flag:  Atomic(bool), // atomic mirror of stopped: polled unlocked while writing <exe>.update
-	placing:    bool, // true while place_with_stop has <exe>.update open on disk
-	place_done: sync.Cond, // signalled when placing clears so updater_stop waits before exit
-	holders:    Atomic(int), // program, updater thread and queued requests
+	want_asked:      bool, // the check or install wanted was asked by the user
+	next_check:      time.Instant,
+	stopped:         bool,
+	stop_flag:       Atomic(bool), // atomic mirror of stopped: polled unlocked while writing <exe>.update
+	placing:         bool, // true while place_with_stop has <exe>.update open on disk
+	place_done:      sync.Cond, // signalled when placing clears so updater_stop waits before exit
+	installed:       os.File_Info, // checked after taking the placement lock, before a stale instance can replace a newer file
+	staged_lock:     fsx.File_Lock,
+	handoff_applied: bool,
+	handoff_recovery: bool,
+	recovery_blocked: bool,
+	holders: Atomic(int), // program, updater thread and queued requests
 }
 
 @(private)
@@ -133,7 +141,7 @@ Published_Status :: struct {
 	next:  ^Published_Status,
 }
 
-@(private = "file")
+@(private)
 heap :: proc() -> Allocator { return os.heap_allocator() }
 
 // Starts the updater of the running program, its thread waiting. Nothing is checked before set_auto or check_now. What an
@@ -220,6 +228,7 @@ set_auto :: proc(u: ^Updater, mode: Auto_Mode) {
 check_now :: proc(u: ^Updater) {
 	sync.mutex_lock(&u.mutex); defer sync.mutex_unlock(&u.mutex)
 	if u.stopped do return
+	if u.recovery_blocked do return
 	if u.phase == .Managed || u.phase == .Administered || u.phase == .Refused {
 		if u.phase == .Managed { u.result = replace(u.result, i18n.tr("a package manager updates this copy")) }
 		if u.phase == .Administered { u.result = replace(u.result, i18n.tr("an administrator updates this copy")) }
@@ -227,7 +236,7 @@ check_now :: proc(u: ^Updater) {
 		tell(u)
 		return
 	}
-	if u.phase == .Checking || u.phase == .Downloading || u.phase == .Installed { return }
+	if u.phase == .Checking || u.phase == .Downloading || u.phase == .Staged || u.phase == .Installed { return }
 	u.want_check, u.want_asked = true, true
 	sync.cond_signal(&u.cond)
 }
@@ -291,7 +300,7 @@ status :: proc(u: ^Updater, allocator: Allocator = context.temp_allocator) -> St
 @(private = "file")
 publish_status :: proc(u: ^Updater) {
 	p        := memory.new(Published_Status, heap()) or { return }
-	version  := u.phase == .Installed ?u.version: (u.phase == .Available || u.phase == .Downloading) ?u.offer.version: ""
+	version  := u.phase == .Installed ?u.version: (u.phase == .Available || u.phase == .Downloading || u.phase == .Staged) ?u.offer.version: ""
 	size     := u.phase == .Downloading ?u.offer.size: 0
 	received := u.phase == .Downloading ?u.received: 0
 	ver_copy, _ := strings.clone(version, heap())
@@ -329,6 +338,7 @@ status_words :: proc(st: Status, allocator: Allocator = context.temp_allocator) 
 	case .Available:
 		if st.failed && st.install { return fmt.to_string(i18n.tr("Version {} is available. The update failed: {}."), st.version, st.result, allocator = allocator) }
 		return fmt.to_string(i18n.tr("Version {} is available."), st.version, allocator = allocator)
+	case .Staged: return fmt.to_string(i18n.tr("Version {} is ready to start."), st.version, allocator = allocator)
 	case .Installed: return fmt.to_string(i18n.tr("Version {} is installed: it runs at the next start."), st.version, allocator = allocator)
 	case .Idle:
 	}
@@ -362,7 +372,7 @@ notice :: proc(st: Status, allocator: Allocator = context.temp_allocator) -> (wo
 ////////////////////////////////
 // The thread
 
-@(private = "file")
+@(private)
 replace :: proc(old, new_text: string) -> string {
 	memory.free(old, heap())
 	out, _ := strings.clone(new_text, heap())
@@ -399,7 +409,7 @@ release :: proc(u: ^Updater) {
 }
 
 // A change said: the program hears of it (locked: updater_stop waits for a news under way).
-@(private = "file")
+@(private)
 tell :: proc(u: ^Updater) {
 	u.serial += 1
 	publish_status(u)
@@ -408,38 +418,55 @@ tell :: proc(u: ^Updater) {
 
 @(private = "file")
 updater_run :: proc(u: ^Updater) {
-	// (here, not in updater_start: the caller is the interface's thread, which makes no system call; options.exe never
-	// changes once known)
-	if u.options.exe == "" {
-		exe := process.executable_path(heap())
+	// Resolve aliases here, before taking a lock or removing leftovers at the installed path.
+	exe := u.options.exe
+	if exe == "" { exe = process.executable_path(context.temp_allocator) }
+	resolved := installed_path(exe)
+	if strings.has_prefix(exe, "/nix/store/") || strings.has_prefix(resolved, "/nix/store/") {
 		sync.mutex_lock(&u.mutex)
-		u.options.exe = exe
-		if strings.has_prefix(exe, "/nix/store/") { // (desktop.in_nix_store: Nix updates it)
-			u.phase = .Managed
-			tell(u)
-			updater_release(u) // (unlocks)
-			return
-		}
-		sync.mutex_unlock(&u.mutex)
+		u.phase = .Managed
+		tell(u)
+		updater_release(u)
+		return
 	}
 	// (an install for everyone: this process cannot write the program's folder. Nothing is downloaded that could not be
 	// put in place, and nothing there is touched, not even an earlier update's leftovers)
-	if !folder_takes_files(process.parent_dir(u.options.exe)) {
+	if resolved == "" || !folder_takes_files(process.parent_dir(resolved)) {
 		sync.mutex_lock(&u.mutex)
 		u.phase = .Administered
 		tell(u)
 		updater_release(u) // (unlocks)
 		return
 	}
-	remove_leftovers(u.options.exe)
+	lock, lock_error := take_placement_lock(resolved)
+	restored: bool
+	recovery_error: Error
+	if lock_error == .None {
+		restored, recovery_error = cleanup_locked(resolved)
+		fsx.file_unlock(&lock)
+	} else if lock_error != .Busy {
+		recovery_error = lock_error
+	}
+	info, err := os.lstat(resolved, Allocator {})
 	sync.mutex_lock(&u.mutex)
+	u.options.exe = replace(u.options.exe, resolved)
+	u.installed   = info
+	if recovery_error != .None || restored || err != .None || info.type != .Regular {
+		reason := i18n.tr("the previous executable was restored; restart the program")
+		if recovery_error != .None { reason = error_text(recovery_error) }
+		if err != .None && recovery_error == .None { reason = error_text(.Recovery_Required) }
+		u.result, u.failed, u.install, u.recovery_blocked = replace(u.result, reason), true, true, true
+		tell(u)
+		updater_release(u)
+		return
+	}
 
 	for !u.stopped {
 		install := u.want_install && u.phase == .Available
 		check   := u.want_check || (u.auto != .Off && time.instant_difference(time.instant_now(), u.next_check) <= 0)
-		if u.phase == .Installed { check, install = false, false }
+		if u.phase == .Installed || u.phase == .Staged { check, install = false, false }
 		if !install && !check {
-			if u.auto != .Off && u.phase != .Installed {
+			if u.auto != .Off && u.phase != .Installed && u.phase != .Staged {
 				_ = sync.cond_wait_with_timeout(&u.cond, &u.mutex, max(time.instant_difference(time.instant_now(), u.next_check), time.Millisecond))
 			} else {
 				sync.cond_wait(&u.cond, &u.mutex)
@@ -457,7 +484,18 @@ updater_run :: proc(u: ^Updater) {
 		memory.free_all(context.temp_allocator)
 	}
 
-	updater_release(u)
+	// An off-thread handoff call can still hold its reference when stop arrives.
+	for u.placing { sync.cond_wait(&u.place_done, &u.mutex) }
+
+	lock         := u.staged_lock
+	u.staged_lock = {}
+	sync.mutex_unlock(&u.mutex)
+	if lock.held {
+		// If placement ran, leave the backup available. The caller owns the candidate process.
+		if !has_recovery(u.options.exe) { _ = os.remove(staged_path(u.options.exe)) }
+		fsx.file_unlock(&lock)
+	}
+	release(u)
 }
 
 // (locked; unlocked during the requests)
@@ -533,13 +571,14 @@ updater_install :: proc(u: ^Updater, asked: bool) {
 		// Release u.mutex while writing/flushing/swapping on disk so update.status() on the UI thread never blocks.
 		u.placing = true
 		sync.mutex_unlock(&u.mutex)
-		place_err := place_with_stop(o.exe, data, m, &u.stop_flag)
+		lock, place_err := updater_stage(u, data, m)
 		sync.mutex_lock(&u.mutex)
-		u.placing = false
+		u.staged_lock = lock
+		u.placing     = false
 		sync.cond_broadcast(&u.place_done)
 		if place_err != .None {
 			why = u.stopped ?i18n.tr("stopped"): error_text(place_err)
-		} else if !u.stopped {
+		} else if !u.stopped && !lock.held {
 			// Warm Windows Defender on the freshly swapped binary off the UI thread and without holding u.mutex.
 			sync.mutex_unlock(&u.mutex)
 			_ = process.warm_defender(o.exe)
@@ -559,6 +598,8 @@ updater_install :: proc(u: ^Updater, asked: bool) {
 			manifest_destroy(&u.offer, heap())
 			u.phase = .Idle
 		}
+	} else if u.staged_lock.held {
+		u.phase = .Staged
 	} else {
 		u.version = replace(u.version, m.version)
 		u.result, u.failed = replace(u.result, fmt.temp(i18n.tr("version {} is installed: it runs at the next start"), m.version)), false
@@ -611,7 +652,12 @@ fetch_release :: proc(o: Updater_Options) -> (m: Manifest, why: string, nothing_
 	if sig_status != 200 { return {}, i18n.tr("the update has no signature: refused"), false }
 	found, e := check_release(o.product, manifest, strings.trim_space(string(signature)), {platform = PLATFORM, channel = o.channel, current = o.current}, heap())
 	#partial switch e {
-	case .None: return found, "", false
+	case .None:
+		if o.stage_for_handoff && found.size > RECOVERY_EXECUTABLE_LIMIT {
+			manifest_destroy(&found, heap())
+			return {}, error_text(.Bad_Size), false
+		}
+		return found, "", false
 	case .Not_Newer: return {}, "", true
 	}
 	return {}, error_text(e), false

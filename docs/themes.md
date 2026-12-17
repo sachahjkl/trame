@@ -44,7 +44,65 @@ text on its accent (`accent_text`; 0 picks the darkest step or the brightest tex
 
 `look` (a `ui.Theme_Look`, last in the literal) is the theme's form beside its colours: its corners, its selections,
 its focus, its motion, its font. `{}` is the toolkit's look; each part says only what differs from it. It rides in
-`Palette.look` and in `Theme.look` (`apply_palette` copies it), so a program's palette and a test's carry one too.
+`Palette.look` and in `Theme.look`, so a program's palette and a test's carry one too.
+
+## Application look
+
+Install an application look on the theme shared by your windows. Continue to apply the selected palette as usual.
+Call `set_app_look` before building a frame. Pass `nil` to restore the current palette's own form.
+
+```formula
+ui.set_app_look(&app.theme, {
+	form = {
+		shape = ui.Theme_Shape{},
+		relief = ui.RELIEF_FLAT,
+		focus = {style = .Ring, width = 2},
+	},
+	type = {.Display = {3, .Regular}},
+	spacing = {.Page = 2, .Group = 1.25},
+	card_frame = .Rule,
+	control_height = 2.25,
+	state_ms = 80,
+})
+```
+
+In the page, use `ui.look_label(.Display, "Title")` for a display heading. Use `ui.space(ui.look_space(.Group))`
+between groups. Continue to use the standard widgets.
+
+| Field | Effect |
+|---|---|
+| `form` | Reuses `Theme_Look` for radii, relief, focus, family, stillness, scroll bars, caption buttons, sliders and switches. A missing relief is flat. |
+| `type` | Sets size relative to the interface size and regular or bold weight for Body, Note, Heading and Display. |
+| `spacing` | Sets gaps and insets in em. Cards use the Card and Row roles. Use the other roles in page layout. |
+| `control_height`, `button_inset`, `icon_size`, `slider_track` | Set control size in em, button end insets in em, button icon size relative to text, and standard slider track height in em. |
+| `card_frame` | Uses the standard card surface or substitutes a top rule. An explicit `Card_Options.look` still takes precedence. |
+| `texture`, `texture_strength` | Add a grid or a wash to the root canvas, with a strength from 0 to 1. Opaque widgets cover it. |
+| `selection`, `hover_strength`, `press_strength` | Set selection opacity per role and multiply the palette's hover and press tint strengths. |
+| `state_ms` | Sets the duration of a widget's state transition. Nil keeps the theme's duration. Zero changes the state immediately. |
+
+Zero retains the standard value unless stated otherwise. The palette keeps its explicit selection colours, focus ink,
+caption stops and scroll track colour. The application look does not change the user's text size. Keep the look's
+font family string valid while the look is installed; the toolkit loads the family on a worker.
+
+The user's font family, rounding, density, zoom and motion preferences still apply. If the application has a high
+contrast setting, pass it to `ui.set_app_look_contrast` alongside the selected palette. High contrast suppresses
+the canvas texture and the look's state tint overrides. It draws a solid keyboard focus ring with at least 3:1
+contrast against the control surface.
+
+[The offscreen gallery](../examples/look_gallery/main.fm) applies three looks to the same palette and controls.
+On Linux, build the native library first with `./build/trame build_native`. Run these commands in the development shell:
+
+```sh
+mkdir -p build/look-gallery
+formula build --emit obj --collection trame=src --collection vendor=vendor \
+  examples/look_gallery -o build/look-gallery/gallery.o
+cc -no-pie build/look-gallery/gallery.o build/native/libtrame_native.a \
+  -lfontconfig -lm -ldl -lpthread -o build/look-gallery/gallery
+./build/look-gallery/gallery build/look-gallery
+```
+
+The program writes `machinery.png`, `editorial.png` and `cinematic.png` into that directory. The Machinery and editorial
+looks request DejaVu Sans Mono and Liberation Serif. If those families are absent, the gallery uses the bundled face.
 
 ## A theme's look
 
