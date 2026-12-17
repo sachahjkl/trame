@@ -65,7 +65,7 @@ Themes_File :: struct {
 	stamp:  i64, // the file's time of change when last read (ns; 0: none)
 	serial: int, // counts the reloads: a program that keeps the theme shown shows it again
 	seen:   int, // the serial the last poll told of
-	busy:   bool, // a task on the file is on its way
+	poll:   ui.Task_Slot,
 	due_ms: f64, // when the next look is due (the state's clock)
 	error:  string, // the last open that failed, in words (owned; "": none)
 }
@@ -80,6 +80,7 @@ themes_file_init :: proc(tf: ^Themes_File, path: string, catalog: []ui.Theme_Def
 }
 
 themes_file_destroy :: proc(tf: ^Themes_File) {
+	ui.task_cancel(&tf.poll)
 	for t in collections.to_slice(&tf.all)[tf.own:] { memory.free(t.name, context.allocator) }
 
 	collections.destroy(&tf.all)
@@ -162,18 +163,12 @@ Theme_Read_Job :: struct {
 
 // Looks whether the file changed, at most every THEMES_FILE_POLL_MS (a task: its stamp, and its text when it changed,
 // read and parsed off this thread). True on the build its new themes came in: `all` changed.
-@(private = "file") THEMES_FILE_LOST_MS :: 30_000
-
 themes_file_poll :: proc(tf: ^Themes_File, s: ^ui.State) -> (changed: bool) {
 	changed = tf.serial != tf.seen
 	tf.seen = tf.serial
 	if tf.path == "" do return
 	now := ui.now_ms()
-	// (a poll whose task was dropped with its state, a window closed, never answers: past THEMES_FILE_LOST_MS it is
-	// taken as lost and the file is asked again)
-	if tf.busy && now < tf.due_ms + THEMES_FILE_LOST_MS do return
-	if now < tf.due_ms do return
-	tf.busy   = true
+	if now < tf.due_ms || ui.task_pending(&tf.poll) do return
 	tf.due_ms = now + THEMES_FILE_POLL_MS
 	a        := os.heap_allocator()
 	j, _     := memory.new(Theme_Read_Job, a)
@@ -195,15 +190,14 @@ themes_file_poll :: proc(tf: ^Themes_File, s: ^ui.State) -> (changed: bool) {
 	done :: proc(d: rawptr, _: u64) {
 		j      := (^Theme_Read_Job)(d)
 		tf     := j.tf
-		tf.busy = false
-		if j.read {
-			tf.stamp = j.stamp
-			themes_take(tf, collections.to_slice(&j.themes))
-			tf.serial += 1
-		}
+		tf.stamp = j.stamp
+		themes_take(tf, collections.to_slice(&j.themes))
+		tf.serial += 1
 		theme_read_job_free(d)
 	}
-	ui.task(s, work, done, j, theme_read_job_free)
+	ui.task_latest(s, &tf.poll, work, done, j, theme_read_job_free, deliver_if = proc(data: rawptr) -> bool {
+		return (^Theme_Read_Job)(data).read
+	})
 	return
 }
 

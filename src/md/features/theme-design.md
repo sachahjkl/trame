@@ -330,6 +330,13 @@ Refused:
 - **The knob's width and height as theme data**: one theme needs them, and the sizes are Windows', not a choice a
   second theme has made yet.
 
+## Polling the themes file
+
+A poll that finds the same stamp must not wake the window. Even an empty reply draws another frame
+and can start a second round of status updates. The worker checks whether its result needs delivery.
+The task slot owns one reference. While another reference exists, work or delivery is pending.
+Cancellation and unchanged results release that reference without writing to a destroyed window.
+
 ## Left for later
 
 - A themes file's keys for the look (a radius, a focus style, the bar's form): the file says colours today.
