@@ -109,6 +109,9 @@ config.load_file(&p, profile_path, .User)    // missing file = no changes
 config.save_user(&p, profile_path)           // export then write_user_file, on the calling thread
 ```
 
+On Unix, a failed rename leaves the old profile in place. If the directory sync fails after a successful rename,
+the new profile is visible and its durability is unconfirmed. In both cases, `save_user` returns false.
+
 `load_text(p, text, source, origin := "", change := false)` reads the text of such a file, read elsewhere: a task reads the
 file (the disk is not the interface's thread's), the interface's thread sets the values (the registry is its own). It
 answers as `load_file`, whose `origin` names the file in the problems. With `change`, what it sets is a change of the

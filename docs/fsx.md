@@ -22,6 +22,12 @@ ok = fsx.write_atomic(path, data, fsx.DOCUMENT, &rep) // a person's document: fl
 
 `Write_Options`: the zero value is for a program's own file (its settings, its state).
 
+On Unix, a failed rename leaves the old file in place. If the directory sync fails after replacement,
+`write_atomic` returns false even though readers see the new file.
+The Linux configuration test uses scoped `replace` on `fsx.rename_entry` and `fsx.sync_directory`.
+The real retry loop handles the injected error. After one interruption, the replacement calls the original
+`fsx.sync_directory` to sync the directory on disk. See `src/config/save_user_linux_test.fm`.
+
 | option | |
 |---|---|
 | `flush` | the file, then its folder, on the disk before it returns (`fsync` of both on POSIX; Windows: `FlushFileBuffers` and `MOVEFILE_WRITE_THROUGH`) |
