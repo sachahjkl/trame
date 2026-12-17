@@ -12,3 +12,6 @@ Session artifacts follow the same rule. Read renderer pixels and build the failu
 Pass the captured data to a worker for directory creation, PNG encoding and decoding, and file access.
 Copy decoded pixels into test temporary memory after the join. The worker must not use the test's temporary allocator.
 Failure artifacts use the same file operations as explicit saves. An artifact error must not trigger another failure capture.
+
+The frame counter test injects a blocking notification without doing I/O. A real disk read stops the callback
+at Formula's effect check before the session can count it. The effects fixtures check that rejection separately.
