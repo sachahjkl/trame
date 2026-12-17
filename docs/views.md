@@ -243,6 +243,7 @@ fade in together (`MODAL_FADE_MS`, 120 ms; `View_Options.dialog.quick`, a dialog
 once with the animations off). A frame moves the fade by 25 ms at most, so a late frame does not jump it. What had the
 focus loses it on that first frame shown, not before.
 
+An opening dialog waits for its label widths within the same 100 ms limit as its content.
 A view whose content waits for an answer (a source's, a worker's) calls `view_not_ready(v)` in its build: its dialog,
 or its internal window, stays unseen, built at each frame, until a build no longer calls it, for 100 ms at most from its
 opening. A content that came later than that, or that changed size, calls `view_refit(v)`: an internal window the person

@@ -487,6 +487,8 @@ read and change the program's state through `data` with no lock. The rules:
    shows the toast in the window where the view is.
 4. **An unseen build takes no input** (`v.shown == false`). Its events are nil and its dt is 0. It only measures the
    layout. A build procedure acts on signals, and an unseen build has none.
+   Two equal label widths can both be estimates. During opening, a dialog treats a pending label measurement
+   like other missing content. The same 100 ms bound prevents a slow font worker from hiding the dialog.
 5. **A view does not keep a pointer to a box.** A view moves between States. Its boxes are found by key in the State
    of the frame.
 
