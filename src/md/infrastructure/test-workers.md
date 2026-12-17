@@ -7,3 +7,8 @@ An inline callback or a guard reset hides the difference between fixture work an
 The test owns the callback data until the worker exits. Joining the worker before returning lets fixtures pass stack data and read results without atomics.
 Use the worker's own context so its temporary allocations do not depend on the caller's context.
 Keep assertions on the test thread. Do not join a worker from a frame or run work that needs the test thread to make progress.
+
+Session artifacts follow the same rule. Read renderer pixels and build the failure tree on the test thread.
+Pass the captured data to a worker for directory creation, PNG encoding and decoding, and file access.
+Copy decoded pixels into test temporary memory after the join. The worker must not use the test's temporary allocator.
+Failure artifacts use the same file operations as explicit saves. An artifact error must not trigger another failure capture.

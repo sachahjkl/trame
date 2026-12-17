@@ -13,7 +13,7 @@
 //       testing.expect(t, session.pixel(session.capture(s), 10, 10).a == 255)
 //   }
 //
-// Everything runs in the test's own thread and process, through the toolkit's own paths: the window is offscreen (no window of
+// The application runs in the test's own thread and process, through the toolkit's own paths: the window is offscreen (no window of
 // the system exists, nothing can take the focus, the mouse or the keyboard of whoever is at the machine), its events go through
 // platform.inject_event and poll_events, the frames are the real renderer's, offscreen, made as fast as they are asked for and
 // readable pixel by pixel. Its time is a clock of its own: `advance` moves it, and nothing here sleeps. A barrier makes frames
@@ -44,6 +44,7 @@ time :: #import "std:temporal"
 #import "../../ui"
 base :: #import "../../base"
 crashsite :: #import "../crashsite"
+testkit :: #import ".."
 #import "std:collections"
 #import "std:memory"
 
@@ -145,7 +146,7 @@ Own :: struct {
 	no_renderer: bool,
 }
 
-// The session a frame runs for (the clipboard callbacks of Build_Params take no argument). A test's only: one test at a time.
+// The active frame includes the attached application's work after its UI build.
 @(private) current: ^Session
 // The thread of the test running, while one runs: a second thread at once means the runner was not told -define:TRAME_TEST_THREADS=1.
 @(private) owner_thread: Atomic(int)
@@ -244,7 +245,6 @@ session_end :: proc(s: ^Session) {
 		}
 	}
 	if testing.failed(s.t) { keep_failure(s) }
-	if current == s { current = nil }
 	if s.state != nil { ui.set_clock(s.state, nil) }
 	if own := s.own; own != nil {
 		clipboard_settle(s)
@@ -302,9 +302,25 @@ repo_root :: proc(allocator: Allocator = context.temp_allocator) -> string {
 
 // A file of this test's folder (what is there stays only as long as the next run of the test).
 out_path :: proc(s: ^Session, name: string) -> string {
-	_     = os.make_directory_all(s.out)
+	if artifact_in_frame() { failed(s, "out_path inside a frame") }
+	dir := s.out
+	_ = testkit.run_worker(s.t, proc(data: rawptr) { make_artifact_dir((^string)(data)^) }, &dir)
+	return artifact_path(s, name)
+}
+
+@(private)
+artifact_in_frame :: proc() -> bool { return current != nil || ui.building() }
+
+@(private)
+artifact_path :: proc(s: ^Session, name: string) -> string {
 	p, _ := strings.join([]string {s.out, name}, "/", s.test.temp_allocator)
 	return p
+}
+
+@(private)
+make_artifact_dir :: proc(dir: string) {
+	base.blocking("session.make_artifact_dir")
+	_ = os.make_directory_all(dir)
 }
 
 // An action failed: the test ends here, and says what to read.
@@ -319,9 +335,10 @@ failed :: proc(s: ^Session, why: string, loc := #caller_location) -> ! {
 // What a failure is read with: the last frame as it was, the tree of boxes.
 @(private)
 keep_failure :: proc(s: ^Session) {
-	if s.win == nil || s.state == nil || ui.building() do return
-	if s.renderer != nil && render.is_offscreen(s.renderer) { save_png(s, FAILURE_CAPTURE) }
-	_ = os.write_entire_file(out_path(s, FAILURE_TREE), transmute([]byte) tree_text(s))
+	if s.win == nil || s.state == nil || artifact_in_frame() do return
+	img: Image
+	if s.renderer != nil && render.is_offscreen(s.renderer) { img = read_frame(s) }
+	write_artifacts(s, FAILURE_CAPTURE, img, tree_text(s))
 }
 
 ////////////////////////////////
@@ -333,7 +350,9 @@ frame :: proc(s: ^Session) {
 	// (a view's window is drawn by its parent's frames: one frame of the program)
 	if s.parent != nil { frame(s.parent); return }
 	test := context
+	previous := current
 	defer context = test
+	defer current = previous
 	current   = s
 	context   = s.ctx
 	s.frames += 1

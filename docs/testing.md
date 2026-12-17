@@ -65,6 +65,11 @@ If the worker cannot start or exits before its callback returns, the helper reco
 
 Run `./build/run_tests testkit -define:TOOLKIT_BLOCKING_CHECK=true` to check the fixture and the thread-local counters.
 
+Call `session.out_path`, `session.save_png`, `session.load_png` and `session.expect_like` outside a frame.
+The session reads renderer pixels on the test thread and joins a worker for file access and PNG processing.
+The worker also writes failure artifacts. Loaded pixels stay valid in the test's temporary memory.
+Run `./build/run_tests session -define:TOOLKIT_BLOCKING_CHECK=true` to check the PNG round trip and the test thread's blocking counter.
+
 ## Windows clipboard contention
 
 Build `tests/clipboard_station` with `--test -D TRAME_CLIPBOARD_CONTENTION=true`.
