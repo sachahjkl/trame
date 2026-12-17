@@ -51,6 +51,8 @@ Release the unpublished inputs and report the failure. Keep the last facts and l
 unknown. An empty result can falsely offer an install. Never retry a destructive action automatically.
 The view and the settings page use the pool that UI initialization already started. A standalone controller
 can start the pool before it opens.
+A view can also take over a controller with supplied facts. Only a controller started by Setup requests a watch.
+If the pool refuses the watch, `update` retries while the controller is open. Closing cancels the retry.
 
 - The settings' Installation page (`src/setup/page.fm`) keeps its own denser layout: it lives inside the settings,
   which have their own header.
