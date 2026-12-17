@@ -11,6 +11,7 @@ fmt :: #import "std:format"
 #import "std:strings"
 #import "std:testing"
 time :: #import "std:temporal"
+base :: #import "trame:base"
 host :: #import "trame:host"
 tk_log :: #import "trame:log"
 #import "trame:render"
@@ -49,7 +50,8 @@ program_child :: proc "contextless" () {
 		host.program_end(&p)
 		os.exit(0)
 	}
-	p := host.program_start({name = PROGRAM_NAME, folder = PROGRAM_NAME, version = "1.2.3", .dir, quiet = true})
+	if mode == "refused" { base.interface_thread_mark() }
+	p := host.program_start({name = PROGRAM_NAME, folder = PROGRAM_NAME, version = "1.2.3", .dir, quiet = true, no_session = mode == "no-session"})
 	_ctx_1 := context; _ctx_1.logger = p.logger; context = _ctx_1
 	cli_args, _ := os.command_line_arguments(context.temp_allocator)
 	if len(cli_args) > 1 && cli_args[1] == RESTARTED_ARG {
@@ -63,7 +65,7 @@ program_child :: proc "contextless" () {
 	log.info(PROGRAM_LINE)
 	_ = os.write_standard_output(p.last_crash != "" ?p.last_crash: NO_CRASH)
 	if mode == "restart" { host.restart_after_exit(&p, { RESTARTED_ARG }) }
-	if mode == "end" || mode == "restart" {
+	if mode == "end" || mode == "restart" || mode == "no-session" {
 		_ctx_3 := context; _ctx_3.logger = {}; context = _ctx_3
 		host.program_end(&p)
 	} else {
@@ -74,6 +76,13 @@ program_child :: proc "contextless" () {
 
 @(private = "file")
 program_run :: proc(t: ^testing.T, mode, dir: string, extra_env: []string = nil) -> string {
+	out, err, code := program_run_result(t, mode, dir, extra_env)
+	testing.expectf(t, code == 0, "the child ({}) exits cleanly: {}", mode, err)
+	return out
+}
+
+@(private = "file")
+program_run_result :: proc(t: ^testing.T, mode, dir: string, extra_env: []string = nil) -> (string, string, int) {
 	parent, _ := os.environ_list(context.temp_allocator)
 	env       := collections.array_make(string, allocator = context.temp_allocator)
 
@@ -83,15 +92,39 @@ program_run :: proc(t: ^testing.T, mode, dir: string, extra_env: []string = nil)
 		// (one entry a name: the first one found is the one read)
 		for x in extra_env { if strings.has_prefix(e, x[:strings.index_byte(x, '=') + 1]) do continue next }
 
-		collections.append(&env, e)
+		_ = collections.append(&env, e)
 	}
 
-	collections.append_slice(&env, []string {fmt.temp("{}={}", PROGRAM_CHILD_ENV, mode), fmt.temp("{}={}", PROGRAM_DIR_ENV, dir)})
-	collections.append_slice(&env, extra_env)
+	_ = collections.append_slice(&env, []string {fmt.temp("{}={}", PROGRAM_CHILD_ENV, mode), fmt.temp("{}={}", PROGRAM_DIR_ENV, dir)})
+	_ = collections.append_slice(&env, extra_env)
 	exe, _   := os.executable_path(context.temp_allocator)
 	res, err := os.process_run({command = {exe}, env = collections.to_slice(&env)}, context.temp_allocator)
 	testing.expectf(t, err == .None, "the child ({}) runs: {}", mode, int(err))
-	return string(res.stdout_bytes)
+	return string(res.stdout_bytes), string(res.stderr_bytes), int(res.exit_code)
+}
+
+@(test)
+an_auxiliary_process_skips_the_crash_session :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t, "no-session")
+	testing.expect_value(t, program_run(t, "no-session", dir), NO_CRASH)
+	crashes, _ := strings.join([]string {dir, "crashes"}, "/", context.temp_allocator)
+	testing.expect(t, !os.exists(crashes), "the auxiliary process does not open a session")
+	testing.expect_value(t, program_run(t, "killed", dir), NO_CRASH)
+	report := program_run(t, "killed", dir)
+	testing.expect(t, report != NO_CRASH && os.exists(report), "a previous report exists")
+	testing.expect_value(t, program_run(t, "no-session", dir), NO_CRASH)
+	testing.expectf(t, program_run(t, "end", dir) != NO_CRASH, "the next session still sees the unclean end")
+}
+
+@(test)
+startup_exits_when_the_crash_session_worker_is_refused :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t, "refused-session")
+	out, err, code := program_run_result(t, "refused", dir)
+	testing.expect_value(t, code, 1)
+	testing.expect_value(t, out, "")
+	testing.expect(t, strings.contains(err, "crash session startup worker did not complete"), err)
+	crashes, _ := strings.join([]string {dir, "crashes"}, "/", context.temp_allocator)
+	testing.expect(t, !os.exists(crashes), "the caller did not run the session after refusal")
 }
 
 // A start after a session that ended with no report (a kill) says it: the session begins before the last report is read.
@@ -108,6 +141,8 @@ a_start_says_the_last_session_that_did_not_end_cleanly :: proc(t: ^testing.T) {
 	text, read  := os.read_entire_file(log_file, context.temp_allocator)
 	testing.expect(t, read == .None, "the log is in its folder")
 	testing.expect(t, strings.contains(string(text), PROGRAM_LINE), "with the child's line")
+	warning := fmt.temp("the last session did not end cleanly: {}", report)
+	testing.expect(t, strings.contains(string(text), warning), "with the report warning")
 }
 
 // The graphics device is asked for by program_start, never before main: a process that opens no window (a command line's
@@ -125,9 +160,9 @@ the_device_is_asked_by_the_program_s_start_not_before :: proc(t: ^testing.T) {
 the_end_starts_the_program_again_when_asked :: proc(t: ^testing.T) {
 	defer { for s in collections.to_slice(&launched) { memory.free(s) }; collections.destroy(&launched); launched = nil }
 	record := proc(exe: string, args: []string) -> bool {
-		collections.append(&launched, (strings.clone(exe) or_else ""))
+		_ = collections.append(&launched, (strings.clone(exe) or_else ""))
 
-		for a in args { collections.append(&launched, (strings.clone(a) or_else "")) }
+		for a in args { _ = collections.append(&launched, (strings.clone(a) or_else "")) }
 
 		return true
 	}

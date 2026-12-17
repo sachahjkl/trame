@@ -53,6 +53,16 @@ Deferring the initial read past the join would expose an empty store to the firs
 The join lets the caller pass stack data. The worker's heap allocations can survive the join.
 The worker's temporary allocations expire when it exits.
 
+`host.program_start` installs the logger and crash handlers on the initial thread. The Linux alternate signal stack
+and the Windows stack guarantee apply to the thread that installs them. After installation, one startup worker
+creates the session marker and then finds the previous report. The order lets the worker find unclean reports
+that it just created. The worker returns a heap path, which the initial thread copies into the owner's allocator.
+`no_session` skips the worker. If the worker cannot complete, startup logs the failure and exits with status 1.
+
+On Linux, installing the crash handler can load the unwinder during its first backtrace.
+Windows can resolve a default state folder through the shell when `LOCALAPPDATA` is missing.
+These operations remain part of initial setup. The logger's writer handles all log file access during startup.
+
 The blocking contract rejects calls from nonblocking code. A caller already marked as an interface thread
 cannot start this worker, even between frames. Tests that need blocking fixtures after a frame use
 `testkit.run_worker`.

@@ -168,7 +168,11 @@ crash_bar.init(&app.crash_bar, p.last_crash)     // holds the previous crash rep
 | `no_session` | Disables session markers and crash checks for auxiliary helper processes. |
 | `launch` | Custom relaunch hook called by `program_end` (`nil` defaults to `setup.launch`). |
 
-`program_start` initializes the log, installs the crash handler with the log tail, starts the session marker, and reads any crash report from the previous run into `Program_Start.last_crash`. `program_end` frees `last_crash`, clears the session marker, and closes the log.
+`program_start` initializes the log and installs the crash handlers on the initial thread.
+It joins a worker that creates the session marker and then reads the previous crash report.
+The report path is ready in `Program_Start.last_crash` when `program_start` returns.
+If the worker cannot complete, the program prints a diagnostic to standard error and exits with status 1.
+`program_end` frees `last_crash`, clears the session marker, and closes the log.
 
 To restart after an update, call `host.restart_after_exit(&p, args)` (passing `nil` or flags such as `{"--hidden"}`) and exit normally. `program_end` relaunches `Program_Start.executable` after releasing single-instance locks and `prefs_page.install_launch`.
 
