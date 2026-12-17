@@ -5,6 +5,44 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.428.0] - 2026-12-17 11:15
+
+### Added
+- **Read saved files between test frames.** `testkit.read_fixture` reads a file on a worker and reports a failure at the test call site.
+- **`tasks.run_startup`**: run required initialization on one worker and read its results before opening the first window.
+- **`testkit.run_worker`**: run blocking fixture work on a worker thread and read the results before the test continues.
+- **Conditional task delivery.** Use `ui.task_pending` to avoid overlapping checks. Pass `deliver_if` to `ui.task_latest` to discard unchanged results without waking the window.
+- **Read system preferences during a frame.** After startup, programs can read the cached theme, color scheme serial and animation preference without waiting for the system.
+- **Typed toggle metadata without widgets.** Command-line tools can read the same toggle descriptors as the interface through `trame:i18n`.
+
+### Changed
+- **Window commands run in the event loop.** Menus can request changes to window state without waiting for the window server. Native context menus now take a submission procedure and can report discarded requests.
+- **Menus and dialogs use background workers.** The interface can show text with an available font while a worker finds missing characters. It updates line breaks and cursor positions when the font is ready.
+- **Update buttons keep the displayed offer.** The interface reads update progress without waiting for the updater. If the channel or version changes before installation starts, select the new offer to install it.
+- **Layout warnings stay in window state.** Read them through `Toolkit.warnings` or `ui.layout_warnings()`. A full stderr pipe can no longer stall menu layout.
+
+### Fixed
+- **Dialog layout.** Dialogs that size themselves to their content wait for text measurements so their titles and buttons stay in place.
+- **Frame pacing example.** The example updates its displayed counters on input and resize so text measurements can finish when the window is idle.
+- **Text width after a font change.** If the word cache clears during measurement, `font.text_width` now measures the affected word again.
+- **Designer inspector**: source sync no longer blocks the interface build. Typed toggles and Undo work while the inspector checks for completed jobs.
+- **Example windows.** Designer prepares source previews after edits and discards obsolete results on reset.
+Designer, Fidget and Showcase queue clipboard copies. Fidget reads the cached animation preference while drawing.
+- **Staged picture uploads:** Fix a Vulkan crash when a frame uploads a large picture in stages.
+- **Command migration.** The tool recognises command queues and tables that explicitly discard append results in Formula 0.22.
+- **Session screenshot files**: PNG saves, reference images, and failure artifacts use a fixture worker for file access and PNG processing.
+- **Offscreen clipboard reads**: Reading images, HTML or files from the offscreen clipboard no longer reports a blocking system call.
+- **Crash recovery at startup**: Trame creates the session marker and looks for the previous report on a worker.
+- **Idle windows.** Checking an unchanged themes file no longer redraws the window between caret blinks.
+- **Windows font preparation.** Text layout uses prepared DirectWrite results instead of calling DirectWrite during a build.
+- **Terminal grids.** Building a terminal grid no longer waits for font fallback or locks the child process queue.
+- **Windows registry watches link correctly.** The desktop integration now imports the change notification procedure from Advapi32.
+- **Windows clipboard order**: Deferred text and rich copies share one worker with widget paste. Clipboard contention no longer stalls the window pump.
+- **Drawing on an attachment no longer waits for fonts.** The preview uses prepared text measurements. A worker draws the final letters, even when the preview first used a temporary face.
+- **Setup with supplied facts**: Opening a view for a prepared setup controller no longer starts a disk watch that replaces its facts.
+- **Reopening a window no longer reads a previous window's storage.** Hosts share prepared icon fonts only with a live source window. Closing a window cancels pending frame changes and file drags.
+- **Taskbar updates and terminal copy**: Progress updates and terminal copies no longer block a window build on the desktop.
+
 ## [0.427.2] - 2026-12-16 23:09
 
 ### Fixed
@@ -6374,6 +6412,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.428.0]: https://github.com/sachahjkl/trame/releases/tag/v0.428.0
 [0.427.2]: https://github.com/sachahjkl/trame/releases/tag/v0.427.2
 [0.427.1]: https://github.com/sachahjkl/trame/releases/tag/v0.427.1
 [0.427.0]: https://github.com/sachahjkl/trame/releases/tag/v0.427.0
