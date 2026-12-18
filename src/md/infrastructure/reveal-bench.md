@@ -65,6 +65,9 @@ For a live Materialize overlay in linear light, the second sample is transparent
 This effect never splits colour channels. Sample the filtered outgoing surface once at
 the original UV. Keep the premultiplied fade before division, including the alpha floor.
 Moving the division ahead of the fade can change rounding near the transparent edge.
+Select this path before the other effects. Moving the Materialize case to the
+front alone saved little on lavapipe. Keep one mask calculation for both paths
+so the live and two-surface variants agree on reveal and sheen.
 
 For Wave, compare the overlay with the incoming draw alone. Use a fixed number of horizontal bands
 to approximate the transparent ellipse. The row farthest from the origin bounds each band's cut.
