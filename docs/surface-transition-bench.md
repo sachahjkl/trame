@@ -866,3 +866,37 @@ Keep the cap: it limits frame production when the compositor accepts frames earl
 
 All 736 raw image pairs and ten Wayland comparisons matched. Revert `969623d4`
 restored the reference source and shader binaries because presentation regressed.
+
+### Glyph damage and presentation variance
+
+Plume `511fa5f` ran on a 1920 × 1080 headless Wayland output at scale 1 with
+16 software Vulkan workers. Each run opened the page once cold and four times warm.
+The table counts warm presentation intervals over one refresh period. It excludes
+the first interval of each opening. The percentiles and maxima are in milliseconds.
+
+| Trame | Hz | Late / warm | p95 | Maximum |
+| --- | ---: | ---: | ---: | ---: |
+| `36d1937c` | 60 | 0/80 | 16.064 | 16.101 |
+| `36d1937c` | 120 | 0/153 | 8.045 | 8.061 |
+| `36d1937c` | 144 | 6/198 | 6.836 | 11.299 |
+| `36d1937c` | 144 | 2/198 | 6.640 | 7.201 |
+
+For the longest interval, 10.189 ms elapsed between the presentation request
+and the compositor timestamp. This interval includes driver and compositor work.
+It does not measure glyph rendering in isolation.
+
+The next trial compared the same reference with `08256070`. That revision skipped
+untransformed Slug glyphs outside the damage margin. Discard the first four runs:
+another test suite ran at the same time. The repeat used the following order.
+
+| 144 Hz | Late / warm | p95 | Maximum |
+| --- | ---: | ---: | ---: |
+| Candidate | 22/192 | 7.878 | 9.557 |
+| Reference | 33/179 | 9.605 | 17.765 |
+| Reference | 7/196 | 6.805 | 7.857 |
+| Candidate | 47/183 | 7.790 | 12.625 |
+
+Each frame had one presentation report. The direction of the difference reversed
+in the second pair. The reference itself varied from 7 to 33 late intervals.
+Revert `f8b1029b` keeps the conservative glyph bounds. These results do not
+establish a sustained 144 Hz rate or predict hardware GPU performance.
