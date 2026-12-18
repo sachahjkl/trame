@@ -926,3 +926,31 @@ candidate, reference, reference, candidate. The reference kept the trackless swi
 Keep the shared control with the machined key. It retains the slide, accessible names,
 tooltips and keyboard handling. The other finishes keep the trackless highlight.
 The first two trials do not support attributing the regression to the subpixel tail alone.
+
+### Rounded compositor intervals at 1280 × 720
+
+Plume `4a54c20` used software Vulkan with 16 workers on a private Sway output at scale 1.
+The output advertised 144 Hz. The presentation timestamps often advanced by 6.03 ms.
+The feedback reported neither a refresh counter nor a refresh period. Count an interval
+above 1000/144 ms as over budget. These timestamps cannot count physical refreshes.
+
+With Trame `ec1126c0`, eight short waits could switch the 6.25 ms safety grid to
+6.94 ms. A separate probe counted 27, 27, 28 and 28 frames on the strict grid across
+four warm opens. With fresh feedback for rounded ticks, those counts were all zero.
+The slot deadlines still apply. Explicit limits and variable refresh keep their own rules.
+
+The comparison used a fresh profile for each run, one cold open and four warm opens.
+Only the frame slot and pacer changes differed between executables. The timed runs
+did not collect Vulkan queries or log the slot state.
+
+| Order at 144 Hz | Over budget / warm intervals | p95 (ms) | Maximum (ms) |
+| --- | ---: | ---: | ---: |
+| Candidate | 8/203 | 6.922 | 8.070 |
+| Reference | 39/196 | 7.567 | 8.011 |
+| Reference | 39/196 | 7.468 | 7.981 |
+| Candidate | 12/203 | 7.094 | 8.009 |
+
+At 1920 × 1080 the candidate exceeded the budget on 0/80 warm intervals at 60 Hz,
+0/152 at 120 Hz and 3/394 at 144 Hz. The first cold interval reached 11.33 ms at 144 Hz.
+All 1,774 presentation requests across the eight runs had exactly one positive reply.
+The result does not establish a hardware GPU or native Windows frame rate.
