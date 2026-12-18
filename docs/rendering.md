@@ -347,8 +347,9 @@ region covers and the pixels of the whole frame, and whether a region is in effe
   draws only its rectangles there. With software Vulkan, a matching frame can go directly into the swap chain
   if the surface accepts transfers. Hardware devices use a full-screen draw. The window presents the damaged
   region (`VkPresentRegionsKHR`, where the device offers `VK_KHR_incremental_present`): the compositor composes only it
-  (`render.present_regions_supported`, `render.present_rects_sent`). A frame with no damage presents nothing. Why:
-  [src/md/infrastructure/gpu-backends.md](../src/md/infrastructure/gpu-backends.md), "Step 2 as built".
+  (`render.present_regions_supported`, `render.present_rects_sent`). An unchanged frame skips presentation when the window
+  already has the current image. After a missed acquire or a rejected present, the next successful present sends the whole
+  retained frame. See [GPU backends](../src/md/infrastructure/gpu-backends.md#step-2-as-built).
 
 ## Frame statistics and GPU profiling
 

@@ -135,9 +135,13 @@ leave open:
   `TRANSFER_DST` swap chain (it faulted the same way; the draw alone did not end the faults); a frame image freed at its
   serial (the fault).
 - **The present names the region** (`VK_KHR_incremental_present` when the device offers it): the compositor composes only it.
-- **Vulkan acquires the image at `frame_end`**, after the damage decision. A frame with no damage leaves the swap chain free to
-  follow a resize before the next present. An explicit `wait_for_frame` still reserves an image early. An unchanged frame can keep
+- **Vulkan acquires the image at `frame_end`**, after the damage decision. A frame whose image is already current leaves the
+  swap chain free to follow a resize. An explicit `wait_for_frame` still reserves an image early. An unchanged frame can keep
   that reservation, but a resize invalidates it if the next frame needs a different size.
+- **Unchanged content can still need presentation.** A skipped acquire or a rejected present invalidates the presentation
+  baseline, even when the retained frame is valid. On the next frame, present the retained image in full. An unchanged retry
+  does not wait for an available image or request another frame. Success and suboptimal both establish the baseline;
+  suboptimal also marks the swap chain for recreation before the next acquire.
 - **Semaphores and acquire fences**: an acquire signals both a semaphore and a fence from a ring; the semaphore is reused once the
   submit that waited for it has run, and the fence ensures the presentation engine finished signalling before teardown. The submit
   signals the image's own present semaphore, waited on by its present. Before `vk_submit` signals `present_sems[image]`, the backend
