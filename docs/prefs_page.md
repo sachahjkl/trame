@@ -252,9 +252,10 @@ category, em)` draws the program's own content under a page's preferences (not i
 
 Each line whose value is the user's and differs from its default shows the reset button, whatever its control:
 `differs_from_default(prefs, name)` says when (a `Keys` value is compared as key combinations, so "ctrl+print" is
-"Ctrl+Print"). A value the user set equal to the default shows none. While one line of the page shown has it, a
-**Restore defaults** button beside the page's title puts all of them back (each through `Page_Options.changed`, as its own
-reset button does).
+"Ctrl+Print"). A value the user set equal to the default shows none. The control keeps its position when the reset
+button appears or disappears. If the title, reset button and control cannot fit on one line, the control stays below.
+While one line of the page shown has a reset button, **Restore defaults** beside the page's title puts all of them
+back (each through `Page_Options.changed`, as its own reset button does).
 
 ## Global shortcuts
 

@@ -147,11 +147,18 @@ A folded rail still needs square targets.
 
 Use the width of the settings row, not the window. A resized sidebar,
 a translated label or a reset button changes the space left for a value.
-Reserve the label and its actions first. Give fields and sliders a common
-right-aligned column that grows up to a readable limit. Keep switches
-and short scalar inputs compact. Move the control below the label when
-its useful minimum no longer fits. A font's feature button shares its
-column. A program's own font must use the same picker and layout.
+Use the same reset width to decide where the value fits and to draw the button.
+An editable value needs room for its reset even at the default, so editing
+or reverting it does not switch between the inline and lower positions.
+Give the unused space to the title. Do not build an empty reset target.
+A locked value never needs reset space. A reset fits within the title line
+and the density-adjusted control height, so it cannot make either row taller.
+
+Give fields and sliders a common right-aligned column that grows up to a
+readable limit. Keep switches and short scalar inputs compact. Move the
+control below the label when its useful minimum no longer fits. A font's
+feature button shares its column. A program's own font must use the same
+picker and layout.
 A ratio alone wastes space beside short labels on small windows. Let
 the column borrow that space for a family name and its feature button.
 
