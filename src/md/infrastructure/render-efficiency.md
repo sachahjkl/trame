@@ -2,12 +2,13 @@
 
 ## Partial Vulkan rendering
 
-Scissors restrict fragment writes but do not restrict the depth attachment clear.
-A moving control can therefore clear a full window of depth on each redraw.
-Bound the main render area by the union of the damage rectangles once per submission.
-Keep each scissor to protect gaps. Keep the viewport and shader coordinates in window
-space. Layers have their own coordinates. A composition pass must also use its own
-area, even if the previous base submission drew only a few pixels.
+A scissor leaves vertex work intact. During partial redraws, the software Vulkan depth
+planner checks each immediate quad against the bounded list of damage rectangles
+as it copies instances. A bounding box alone includes the gaps between rectangles.
+Skip quads outside every rectangle, but consume each skipped opaque rank in both
+passes to keep painter order. Count only submitted opaque instances in statistics.
+Keep transformed and projected geometry and Slug outlines whose vertex shader
+dilates the glyph. Replays use their own coordinates and instance storage.
 
 A scissor also leaves vertex work intact. During a single-rectangle redraw, the software
 Vulkan depth planner can omit translucent instances outside that rectangle as it copies
