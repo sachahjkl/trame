@@ -5,6 +5,12 @@ opaque panel colour. A second outline or focus mark makes the preview look like 
 
 A flush Folder strip sits in a window caption. Use straight sides and short separators between inactive neighbours.
 The first flush tab starts at the content edge. It has no foot, so any leading space belongs to the caller.
+
+Only the selected folder tab joins the strip to the panel. Resolve its edge before building
+the strip so the inset, line, focus outline and face agree. A tab inherits its group's edge
+unless it has an explicit choice. Applying an edge to the group clears all per-tab choices.
+The application owns those values beside the tab and group identities, not their indices.
+A strip can keep its own corner radius when the controls of a window have sharper corners.
 Square a top corner only where it meets the window edge. A sidebar divider or a scroll clip is not a window edge.
 Use the same contour for keyboard focus.
 The selected tab opens onto the panel below. The same surface also paints a drag preview.

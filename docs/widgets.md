@@ -438,6 +438,16 @@ if m := res.moved; m.from >= 0 { ui.list_move(app.docs[:], m.from, m.to, 0) }   
 
 ## Your own tab strip
 
+For a Folder strip, store a `ui.Tab_Edge` on each tab and its group.
+Pass `ui.tab_edge_flush(tab.edge, group.edge, .Rounded)` as the surface's `flush` value for the active tab.
+Use `.Straight` as the last argument for a strip with straight sides by default.
+Set `Tab_Surface.radius_em` to give the strip a corner radius independent of the controls.
+
+Call `ui.tab_edge_menu(tab.edge, group.edge)` inside the tab's menu.
+It returns `choice, all, changed`. If `changed` is false, keep the current values.
+If `all` is true, set the group to `choice` and reset each tab to `.Inherit`.
+Otherwise, set only the clicked tab to `choice`.
+
 A program whose tabs are its own boxes (a fixed width, a drag that moves or tears off, a drop zone, its own icon, title
 and close) gives them the toolkit's look with a few calls; `ui.tabs`, a dock's stack and a stack of views use the same.
 With no `tabs_over` round it, a strip is a Folder on the page:
