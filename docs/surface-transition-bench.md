@@ -750,3 +750,40 @@ The 144 Hz late count stayed at 11. Between 40% and 48% it fell from eight to si
 One candidate interval ended before 24% and four between 30% and 32%.
 Seven selector captures and ten transition captures matched their references.
 Vulkan synchronization validation reported no errors.
+
+### Live linear Materialize from 30% to 48%
+
+Compare Trame `24b0a03a` with `ee266a80` in Plume `9171dc7` on a private Sway output
+at 1920 × 1080, scale 1, with 16 lavapipe workers. The prior campaign had ten of
+eleven late intervals in this range. Its last switch move took 0.820 ms to redraw,
+0.618 ms to copy and 4.591 ms to overlay. The new path uses the original filtered UV
+and fades toward transparent black without checking for channel separation.
+
+GPU timestamps and damage rectangles came from separate runs from presentation feedback.
+The table gives median overlay times in milliseconds at 144 Hz across two profile pairs.
+A switch redraw had one rectangle at (1680, 1), 98 or 99 pixels wide and 36 high.
+
+| Progress | Switch redraw | Samples | Overlay (ms) |
+| --- | --- | ---: | ---: |
+| 30% to below 40% | No | 33 → 33 | 4.639 → 4.685 |
+| 30% to below 40% | Yes | 7 → 6 | 4.345 → 4.320 |
+| 40% to below 48% | No | 18 → 23 | 4.837 → 4.716 |
+| 40% to below 48% | Yes | 7 → 7 | 4.585 → 4.514 |
+
+Wayland confirmed all 1,749 tracked frames. Each run had one cold and four warm openings.
+The second pair reversed the order. The counts below exclude the cold openings.
+
+| Hz | Pair | Late | Warm p95 (ms) |
+| ---: | ---: | ---: | ---: |
+| 120 | 1 | 0/152 → 0/152 | 8.056 → 8.052 |
+| 120 | 2 | 0/153 → 0/152 | 8.049 → 8.052 |
+| 144 | 1 | 3/199 → 4/199 | 6.787 → 6.762 |
+| 144 | 2 | 3/198 → 2/199 | 6.699 → 6.779 |
+
+At 144 Hz, five late intervals ended in the target range before the change and four after.
+The other two candidate misses ended at 7.3% and 8.1%. The maximum fell from 7.532 to
+7.118 ms. The total stayed at six. The previous eleven misses are not a paired baseline.
+The data show a smaller overlay cost near the last switch move, not a consistent cadence gain.
+
+All 96 Materialize image pairs and 320 pairs per blend space across five effects matched
+byte for byte. Ten Wayland captures matched. Vulkan synchronization validation was clean.
