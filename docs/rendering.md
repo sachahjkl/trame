@@ -74,6 +74,12 @@ offscreen renderer has no window:
 render.init_offscreen(&r, {w, h}, software = true, space = .Srgb)   // tests, image export; WARP on Direct3D, lavapipe on Vulkan
 ```
 
+For background preparation on software Vulkan, call
+`render.init_transient_vulkan_offscreen(&r, size, space, half_float)` on a worker with a fresh renderer.
+It leaves the preloaded device available to the window. It keeps its Vulkan pipeline cache in memory.
+If initialization succeeds, draw and call `render.destroy(&r)` on that worker. For transitions, use
+[`transition.prepare_overlay`](transition-surfaces.md) instead.
+
 **When init fails.** `init`, `init_window` and `init_offscreen` return false and keep why in the renderer; the rest of it
 is released. `render.init_failure(&r)` gives an `Init_Error` and the driver's words; `render.init_failure_text(&r, allocator)`
 gives the sentence for a person:

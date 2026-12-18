@@ -2,6 +2,7 @@
 
 #import "std:math"
 #import "../draw"
+#import "../font"
 #import "../render"
 
 Effect :: enum { Wave, Scanline, Materialize, Morph, Chromatic_Reveal }
@@ -38,23 +39,51 @@ prepare :: proc(renderer: ^render.Renderer, surface: ^Surface) -> render.Texture
 	return render.kept_texture(renderer, &surface.kept, surface.pixels, surface.width, surface.height, mips = false)
 }
 
-// Call once between frames, after the source has been presented. No capture is needed yet.
-prepare_overlay :: proc(c: ^draw.Context, shader: render.App_Shader, effect: Effect) -> bool {
-	r := c.renderer
-	if c.in_frame || !render.app_shader_ready(r, shader) || !render.can_prepare_overlay(r) do return false
-	// Match the unscaled capture path, including its whole-pixel image flags.
-	pixels: [8 * 8 * 4]u8
-	surface := Surface {pixels = pixels[:], width = 8, height = 8}
-	defer release(&surface)
-	draw.begin_frame(c, {f32(r.size.x), f32(r.size.y)})
-	draw.push_alpha(c, 0)
-	tile := draw.Rect {{}, {8, 8}}
-	_     = composite(c, shader, tile, &surface, nil, {}, 0, effect)
-	_     = composite(c, shader, tile, &surface, nil, {}, 0.5, effect)
-	draw.pop_alpha(c)
-	draw.end_frame(c)
-	render.flush_preparation(r)
-	return c.apps.count != 0
+// Run on a worker. Only the driver's compiled code cache can cross the device boundary.
+prepare_overlay :: proc(space: render.Blend_Space, half_float: bool, effect: Effect) -> bool {
+	#if !render.HAS_VULKAN { return false } else {
+		r: render.Renderer
+		if !render.init_transient_vulkan_offscreen(&r, { 32, 32 }, space, half_float) do return false
+		defer render.destroy(&r)
+		fonts: font.State
+		settings := font.DEFAULT_SETTINGS
+		settings.text_renderer = .Slug
+		settings.subpixel_text = .Off
+		font.init(&fonts, settings)
+		defer font.destroy(&fonts)
+		face, ok := font.load_embedded(&fonts, font.FALLBACK_UI_DATA)
+		if !ok do return false
+		c: draw.Context
+		draw.init(&c, &r, &fonts)
+		defer draw.destroy(&c)
+
+		// Overlapping opaque rectangles select the depth pass. A missing atlas entry uses curves.
+		render.set_depth_pass(&r, true)
+		draw.begin_frame(&c, {32, 32})
+		c.slug_atlas_budget = 0
+		render.frame_begin(&r, {})
+		draw.rect(&c, {{0, 0}, {16, 16}}, {1, 1, 1, 1})
+		draw.rect(&c, {{0, 0}, {32, 32}}, {1, 1, 1, 1})
+		draw.text(&c, face, 16, {4, 22}, {0, 0, 0, 1}, "A")
+		draw.end_frame(&c)
+		render.frame_end(&r)
+		if r.lost do return false
+
+		render.set_depth_pass(&r, false)
+		shader := create_shader(&r)
+		if shader == 0 do return false
+		pixels: [8 * 8 * 4]u8
+		surface := Surface {pixels = pixels[:], width = 8, height = 8}
+		defer release(&surface)
+		draw.begin_frame(&c, {32, 32})
+		render.frame_begin(&r, {})
+		tile := draw.Rect {{}, {8, 8}}
+		_     = composite(&c, shader, tile, &surface, nil, {}, 0, effect)
+		_     = composite(&c, shader, tile, &surface, nil, {}, 0.5, effect)
+		draw.end_frame(&c)
+		render.frame_end(&r)
+		return !r.lost && c.apps.count != 0 && render.app_shader_ready(&r, shader)
+	}
 }
 
 // Release the texture lease. Free the pixels separately.

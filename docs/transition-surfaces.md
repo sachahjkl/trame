@@ -62,10 +62,11 @@ Set `start_ns` to the timestamp of the first frame that can reveal the successor
 monotonic presentation clock. `progress` returns zero at the start and one at the end. It caps the duration at
 120 ms for `.Reduced`. It returns one for `.None` or a nonpositive duration.
 
-For a Vulkan overlay, call `transition.prepare_overlay` once after a source frame, outside the draw pass.
-It submits an invisible tile without presenting another frame. It returns false if the renderer lacks a free
-slot or still draws on the CPU. Skip this step when motion is disabled. A later draw can still wait behind
-this work on the same queue. Measure input latency as well as the first transition.
+If the window uses software Vulkan and motion is enabled, queue one worker task after the source appears.
+Copy the blend space, half-float flag and effect into the task. On the worker, call
+`transition.prepare_overlay(space, half_float, effect)`. It draws text and the effect on a separate device.
+The driver can reuse compiled code. A true result confirms submission, not a cache hit.
+Create the window shader on demand. Never wait for the worker before drawing the overlay.
 
 Draw the live incoming frame first when `incoming` is `nil`. The transition then draws the outgoing capture over it.
 If you have both captures, pass `&incoming` to composite them together. This lets effects also distort the incoming

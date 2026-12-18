@@ -1,8 +1,15 @@
 # Surface transition measurements
 
-A driver can defer compilation until a draw executes. To prepare a transition after a present, submit a
-transparent tile without presenting again. The window keeps the current picture. This must not clear the
-retained frame or use the initial CPU stage. Measure command latency and the preparation turn separately.
+A transparent draw on the window queue can still stall the next editor frame. Moving the submit
+after presentation only moves the wait. On software Vulkan, use a separate device on a worker.
+The worker owns its command pool, queue, textures and fonts. It cannot consume a preloaded device
+or replace the window's pipeline cache. The driver can reuse compiled code through its own cache.
+The window never depends on completion. If the driver does not reuse code, ordinary drawing still works.
+
+Small glyphs can use curves before their coverage atlas entries arrive. A cold draw of those curves
+in a translucent depth pass costs more than the capture itself on lavapipe. To exercise that path,
+draw a real glyph over two covering rectangles, with no atlas budget. An empty tile cannot do this.
+The transition shader runs in its own pass, without depth, as in a live window.
 
 Forcing the translucent depth pass on the preparation tile did not remove the cold window cost.
 Turning off depth for software windows reduced startup time, but made every subsequent preview frame slower.
