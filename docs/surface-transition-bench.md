@@ -685,3 +685,37 @@ No new warm interval exceeded 7.899 ms. The package reached 73 °C during warm i
 The package throttle counters did not increase. The largest sampled main-thread run queue
 wait delta per interval was 0.026 ms or less. These observations apply only to the new runs.
 The repeatable cost is concentrated in the first 55%, especially the switch animation.
+
+### Direct linear samples during Materialize
+
+Plume `9171dc7` used Trame `f72b7d28` and `7ca2f281` on lavapipe at 1920 × 1080.
+An opaque outgoing sample in linear light needs no colour conversion when both reveal and sheen are zero.
+Keep the filtered sample, including displacement. The sRGB path uses the normal mix and conversion.
+
+A separate probe joined damage rectangles to GPU segments by frame. The rows below include
+only frames with one damaged rectangle, the Markdown switch at (1680, 1), 96–99 by 36 pixels.
+Each cost is a median in milliseconds. These runs identify the work, not presentation deadlines.
+
+| Progress | Frames | Switch redraw | Base copy | Overlay |
+| --- | ---: | ---: | ---: | ---: |
+| Below 24% | 23 → 24 | 1.115 → 1.024 | 0.664 → 0.664 | 4.790 → 4.032 |
+| 24% to below 55% | 12 → 12 | 1.037 → 0.971 | 0.697 → 0.653 | 5.367 → 4.902 |
+
+Two independent 144 Hz timestamp pairs measured the application pass across all warm frames.
+Before 24%, it took 4.385 → 3.687 ms and 4.418 → 3.688 ms.
+Between 24% and 55%, it took 5.034 → 4.548 ms and 5.064 → 4.569 ms.
+
+Wayland returned all 1,723 tracked frames in the presentation runs. Each run had one cold and
+four warm openings. The second pair reversed the order. The table counts warm intervals.
+
+| Hz | Pair | Late | Late at 24–55% | p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 120 | 1 | 0/152 → 0/152 | 0/48 → 0/52 | 8.067 → 8.047 |
+| 120 | 2 | 0/152 → 0/152 | 0/50 → 0/50 | 8.049 → 8.046 |
+| 144 | 1 | 32/192 → 6/198 | 14/60 → 4/63 | 7.372 → 6.761 |
+| 144 | 2 | 32/188 → 11/196 | 14/57 → 6/62 | 7.569 → 6.956 |
+
+Of 17 remaining late intervals at 144 Hz, seven ended before 24%, two at 24–32% and eight at 40–48%.
+The maximum was 7.475 ms. The second p95 still exceeded 6.944 ms.
+All 96 Materialize pairs and 320 pairs per blend space across five effects matched byte for byte.
+Ten Wayland capture comparisons matched. Vulkan synchronization validation reported no errors.
