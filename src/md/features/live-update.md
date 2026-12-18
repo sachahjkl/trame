@@ -14,12 +14,13 @@ writes one bounded RGBA image into the private rendezvous. A missing image must 
 prevent recovery. The incoming worker validates dimensions and removes the file after
 reading. Treat it as sensitive session state. The image is not part of the durable store.
 
-A temporary host paint hook runs after the UI tree and before presentation. It disables
-partial redraw while the old image covers the new client. Keep drawing the actual
-incoming tree underneath so late tokens are visible through the reveal. A fixed
-screenshot of the incoming window would freeze the generation. Release the texture only
-after the last draw has been submitted. An unavailable capture or disabled motion
-uses the ordinary window directly.
+A temporary host paint hook runs after the UI tree and before presentation. The incoming
+tree stays live so new tokens appear through the reveal. A fixed image of the incoming
+window freezes the generation. With partial redraw on software Vulkan, keep the live base
+separate and apply the overlay to a fresh copy. Otherwise each frame can blend the old
+overlay into the next one. Other backends redraw the whole view during composition.
+Release the texture only after submitting the last draw. If capture fails or motion is
+disabled, show the ordinary window directly.
 
 Wayland can propose a temporary size before the incoming surface settles. A rejected
 draw at that size does not consume the capture. Only a committed frame can start the
