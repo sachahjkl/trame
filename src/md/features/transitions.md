@@ -200,6 +200,8 @@ Nova makes a change visible even if both windows show identical content. The out
 image contracts into a dark field. A bright refractive front then opens the live surface
 from the action point. The trailing light fades to transparent, not to a frozen copy of
 the new surface. Keep this opt-in: routine document transitions need no interruption.
+Only skip the transparent interior when the incoming content is already on screen.
+The refractive front must sample the same coordinates as a full-window draw.
 
 The active transition records one app draw with two texture slots. It holds no per-frame images or clock callbacks.
 If the shader is unavailable, image draws provide an opacity fade. If the aspect changes beyond pixel rounding, the

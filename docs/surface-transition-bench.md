@@ -796,6 +796,28 @@ With Trame `ee266a80`, the prior six 144 Hz misses ended at 7.3%, 8.1%, 30.7%,
 redraw at 40–48% cost 0.810 ms. The two early misses spent 0.873 and 0.907 ms
 before the presentation request and 6.227 and 6.079 ms from request to feedback.
 
+## Nova over a live frame
+
+Run the command above with `-only:nova_overlay -scale:1 -frames:32` and
+`LP_NUM_THREADS=16`. These runs used Tower captures, Mesa llvmpipe (LLVM 21.1.8)
+and the release benchmark. The live frame is a texture drawn before the outgoing
+overlay. The CPU times include waits. Vulkan timestamps measure the software
+renderer, not display intervals or hardware throughput.
+
+Compare eight bands against a full rectangle at revision `81fa9704` with the
+same benchmark driver. Run bands, full, full, bands. Each cell gives two
+medians in milliseconds. The last column counts GPU samples above 16.67 ms.
+
+| Pixels | CPU bands | GPU bands | GPU full | Over budget, bands / full (64 each) |
+| --- | --- | --- | --- | --- |
+| 1280 × 720 | 5.873, 7.283 | 5.384, 6.859 | 5.948, 6.030 | 0 / 0 |
+| 1920 × 1080 | 15.460, 13.690 | 15.054, 12.049 | 14.633, 14.889 | 16 / 24 |
+| 2560 × 1440 | 22.237, 23.082 | 21.424, 22.799 | 23.850, 23.897 | 47 / 64 |
+
+The 720p runs show no consistent gain. At 1440p both medians improve, but
+neither meets the 60 Hz budget. The surface tests compare the clipped and
+full frames byte for byte at five phases and three origins.
+
 The first candidate, `78abdc7a`, filtered opaque and translucent quads even with
 one scissor. In four pairs, early misses at 144 Hz fell from eight to zero but
 total misses rose from 18/791 to 24/792. Trame `4c8a9b09` now filters opaque
