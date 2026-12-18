@@ -531,3 +531,26 @@ The binary order was reversed at 144 Hz. GPU timestamps came from separate runs.
 
 The medians fit both budgets in this run. At 144 Hz all 48 warm intervals between 24% and 55%
 still exceeded 6.94 ms. The largest gain came later, once more pixels were fully revealed.
+
+### Rich text during Materialize
+
+With Plume `9171dc7` on lavapipe at 1920 × 1080, the cost before presentation included
+repeated shaping of 30 visible Markdown fragments. Between 24% and 55% of the input fraction,
+shaping took a median 0.500 ms per frame at 144 Hz. Drawing those glyphs took 0.100 ms.
+The comparison used Trame `94723f6c` and `cf4d215d`. Only the latter keeps ready glyphs across draws.
+
+| Hz | CPU draw at 24–55% (ms) | GPU app pass at 24–55% (ms) | Late at 24–55% | All warm late | Warm p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 120 | 0.873 → 0.365 | 5.089 → 5.069 | 14/45 → 4/48 | 25/144 → 10/151 | 9.215 → 8.361 |
+| 144 | 0.874 → 0.356 | 5.049 → 5.131 | 49/49 → 45/56 | 79/174 → 72/184 | 8.647 → 8.062 |
+
+Separate profiling runs measured the CPU and GPU medians. The gain came from CPU drawing.
+The presentation runs reversed binary order at 144 Hz. All 816 tracked frames received feedback.
+Each run had one cold and four warm openings. At 144 Hz the central median fell from 7.760 to
+7.240 ms, still above 6.944 ms. The full warm median fell from 6.645 to 6.122 ms.
+
+The 23 fixed-clock Plume captures at 1080 × 680 matched byte for byte. At 1920 × 1080 the first
+pair of runs differed on frame 0 near the top right. Both builds produced both versions of that
+frame on repeat. Frame 7 also varied there on the control repeat. The original control and the
+candidate repeat matched across all 23 frames. The left 1800 pixels of both affected frames
+matched across all four runs.
