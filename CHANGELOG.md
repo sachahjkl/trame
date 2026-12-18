@@ -5,6 +5,65 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.429.0] - 2026-12-18 12:10
+
+### Added
+- **Nova transition.** A bright wave reveals the new window from the point of interaction, even when the two layouts match.
+- **Custom licence screens** can use `prefs_page.licence_install_key` and `prefs_page.licence_remove`. If a task cannot start, the screen accepts another attempt.
+- **Tab corners.** Applications can offer straight or rounded tabs for a group and let individual tabs override that choice.
+- **Deferred native window titles.** Call `host.host_set_title` from a UI build. The host applies the latest request after the build.
+- **Reading grips that appear on interaction.** A reading column can hide its grip marks at rest while preserving pointer and keyboard resizing.
+- **Icon segmented controls.** Use a sliding selection highlight in a compact toolbar group and keep labels for tooltips and screen readers.
+- **Markdown heading sizes.** Each view can set the size of each heading level relative to its body text.
+- **Box border width.** Use `ui.next({border_width = ...})` to set the width of a full border or individual sides in logical pixels.
+- **Live transition preparation**: prepare the window shader with a transparent tile while the outgoing capture is still shown.
+- **Prepare transitions off the window queue.** Applications can prepare text and an overlay on a separate software Vulkan device while the window continues to draw.
+- **Reveal a live view from a captured frame.** Choose a wave, scanline, materialization, morph or chromatic reveal.
+Applications can shorten the transition or show the new view immediately. A resize with a different aspect ratio skips the effect.
+- **Live process handoff.** Applications can wait for a restored frame before transferring control to a replacement. A failed transfer keeps the current process active.
+- **Signed updates can wait for a live handoff.** The installed executable stays in place until the candidate is ready. After an interruption, the next start uses the recorded decision to keep the new executable or restore the previous one.
+- **Application looks.** Set an application's form, typography and materials independently of the selected palette.
+
+### Changed
+- **The standalone file picker fits small screens.** Compact controls leave more room for files. Open and Save
+start with a wider preview when space permits.
+- **Settings controls use the available width.** Font names, choices, text fields and sliders grow with their row. Values stay aligned beside units, and narrow rows put the control below its label.
+- **Settings layout.** Search aligns with navigation. The fold button sits beside the divider. Applications can group related controls, align their values and show a live preview. Fields, segmented choices and slider keys follow the same corner setting.
+- **Section headings and navigation selections.** Section titles use typography and colour. Selected navigation rows use a stronger fill without a leading bar.
+- **Faster partial redraws.** Software Vulkan skips shapes and text between separate changed areas, including during transitions.
+- **Faster live Materialize transitions.** In linear light, the overlay now samples only the outgoing surface at its original coordinates.
+- **Faster partial redraws.** Software Vulkan skips text and shapes outside a single changed area when an animated control moves.
+- **Faster transitions in linear light.** Transitions now reuse the outgoing colour directly where the effect leaves an opaque pixel unchanged.
+- **Materialize transitions.** The effect reuses noise coordinates and skips fine detail outside the moving edge to reduce drawing time.
+- **Smaller redraws for animated controls.** Vulkan clears depth only within the bounds of the changed regions during partial redraws.
+- **Fewer full-window copies during transitions.** Software Vulkan can draw an overlay directly on the presentation image when its size and format match the window.
+- **Faster surface transitions.** Effects skip colour mixing where only the opaque outgoing image remains or the live view is fully revealed.
+- **Faster effects with opaque tints.** Application shaders now apply opaque tints directly on linear targets. Regenerate application shaders with the updated shader tool.
+- **Faster full-window effects.** Application shaders skip edge calculations for sharp rectangles aligned to whole pixels. Regenerate application shaders with the updated shader tool.
+- **Materialize draws early frames faster on lavapipe.** The shader skips both noise calculations well ahead of the reveal. Nearer the reveal, it skips the second calculation when the first already determines the result.
+- **Keep the live interface during software Vulkan transitions.** With partial redraw on, the host redraws only the changed parts of the interface while the overlay moves.
+- **Less work at the end of Materialize.** When the new view draws behind the transition, Trame skips the transparent centre of the old view.
+- **Faster presentation on software Vulkan.** Windows can copy a complete frame directly to the display surface when the formats match.
+- **Rich text redraws**: visible text reuses positioned glyphs across frames, reducing repeated shaping while scrolling or animating.
+- **Prepare the transition before switching windows.** The incoming window uses the held frame to prepare the effect before the animation starts.
+- **Reduce the rendering cost of Wave transitions.** Trame skips transparent bands of the wave and avoids edge calculations for pixel-aligned images at their original size.
+
+### Fixed
+- **Private live-update directories on Windows.** The updater sets the user as owner at creation and logs why it rejects an unsafe directory.
+- **Text entry follows key order**: single-line and multiline fields apply shortcuts and typed text in the order they arrive, even within one frame.
+- **Vulkan presents the current frame after a missed presentation.** The next frame that can be presented updates the whole window, even when its content has not changed.
+- **Multiline caret placement**: the caret follows changes to the text immediately. Auto-height editors keep the same wrap width while they grow without a vertical scroll bar.
+- **Smoother transitions on software Vulkan.** A compositor that rounds a refresh period down to whole milliseconds no longer triggers a second timing limit during automatic frame pacing.
+- **Font names in small windows.** Settings use spare space beside short labels before shortening the font name.
+- **Settings scroll bar.** The bar follows the right edge of the page and stops above the resize grip.
+- **Scroll bars at resizable edges.** Visible scroll bars take the pointer where they overlap an edge resize grip in a dialog or internal window. The rest of the resize grip stays usable.
+- **Scroll bars clear resize grips**: a bar that reaches a resize grip ends before it. Its arrows and click targets stay clear of the grip.
+- **Even corner rounding**: resizable dialogs and floating panels use the same radius at all four corners.
+The resize dots sit inside the frame, and the resize targets keep their size.
+- **App Look gallery.** The recording name now has space on both sides inside the focus ring in all three looks.
+- **Grip on marked scroll bars**: the thumb shows three centred grip lines. Scroll marks stay visible around the grip.
+- **Surface transitions on software Vulkan.** Trame gives the CPU more time to draw each transition frame by skipping the extra delay before rendering.
+
 ## [0.428.1] - 2026-12-17 21:14
 
 ### Added
@@ -6421,6 +6480,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.429.0]: https://github.com/sachahjkl/trame/releases/tag/v0.429.0
 [0.428.1]: https://github.com/sachahjkl/trame/releases/tag/v0.428.1
 [0.428.0]: https://github.com/sachahjkl/trame/releases/tag/v0.428.0
 [0.427.2]: https://github.com/sachahjkl/trame/releases/tag/v0.427.2
