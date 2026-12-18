@@ -1,5 +1,12 @@
 # Surface transition measurements
 
+A driver can defer compilation until a draw executes. To prepare a transition after a present, submit a
+transparent tile without presenting again. The window keeps the current picture. This must not clear the
+retained frame or use the initial CPU stage. Measure command latency and the preparation turn separately.
+
+Forcing the translucent depth pass on the preparation tile did not remove the cold window cost.
+Turning off depth for software windows reduced startup time, but made every subsequent preview frame slower.
+
 The opt-in renderer benchmark draws real captures through the same transition entry points that applications use.
 It checks the recorded draw type so a missing shader cannot make an effect look faster.
 Reduced motion and the missing-shader fallback share the fade. Keep both cases to detect a change in either path.
