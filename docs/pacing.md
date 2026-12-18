@@ -131,6 +131,10 @@ not timed so; nor is a frame whose timing or cost is not known yet (8 frames mea
 (`Frame_Decision.just_in_time`); the wait is the slot's (`wait_until_ns`), which a key or a button ends. `render.pace_frame`
 feeds it from `render.vblank_grid` and the renderer's lead (Wayland's and X11's answers, DXGI's statistics). Design: [src/md/infrastructure/vblank.md](../src/md/infrastructure/vblank.md).
 
+On software Vulkan, pass `composing = true` to `render.pace_frame` while composing surfaces to skip the extra delay
+before drawing. The frame still waits for its slot and the swap chain. The host sets this flag while `Host.composite`
+is set. Other adapters keep their usual timing.
+
 - `cadence_inner_frame(c, resized, presented)`: a frame made inside another one's work or a loop of the system (an
   interface-only frame): no slot of its own, only a new size changes its state; returns whether it is shown at once.
 - `cadence_echo(c, step, events, tasks, wants)`: a frame of a resize's burst that would only show the step's picture again

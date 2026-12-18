@@ -27,6 +27,11 @@ input waited there a whole period minus the build.
 
 ## The start just in time
 
+On software Vulkan, composing surfaces can take longer than the preceding frames predict. A delayed start then
+risks missing the refresh. While a window has a composition callback, its pacer omits the vblank grid from that
+frame's decision on this adapter. The rate limit and swap chain still apply. The renderer keeps measuring vblanks,
+so the first frame without the callback can use the grid again. The renderer is shared; the choice belongs to the window.
+
 `frame_decision` (`platform/pacing.fm`, `jit_start`) times a frame of a continuous run (an animation, a scroll, a
 drag) to the deadline of the refresh after the previous picture's:
 

@@ -250,3 +250,22 @@ binary with Trame `57f44ce5`. Both ran on the same 60 Hz headless Sway output wi
 
 A separate run replaced the timer with `ui.keep_animating()`. Its medians were 20.78 and 18.02 ms.
 Keep the timer. Neither size met the 60 Hz budget consistently. This output cannot test 120 or 144 Hz.
+
+## Plume: waiting before the next draw
+
+A fresh comparison on the same headless output traced the host, the pacer, the Vulkan present call
+and Wayland feedback. Each run used Plume `41578f4`, one cold opening and four warm openings.
+The baseline used Trame `2aa858cf`. The prototype skipped the just-in-time delay during composition.
+It kept the frame rate cap, the swap chain wait and the Wayland frame callback.
+
+| Size | Delay | Warm intervals above 16.67 ms | Median (ms) | 95th percentile (ms) |
+| --- | --- | ---: | ---: | ---: |
+| 1920×1080 | Enabled | 26/64 | 16.05 | 29.77 |
+| 1920×1080 | Skipped | 1/80 | 16.02 | 16.06 |
+| 2560×1440 | Enabled | 34/59 | 17.79 | 31.25 |
+| 2560×1440 | Skipped | 10/73 | 16.04 | 17.07 |
+
+The table includes the first and last intervals. Between positive progress and 75%, the pacer
+took a median of 13.00 ms at 1080p and 6.16 ms at 1440p. It planned waits of 12.96 and 6.15 ms.
+Skipping the delay reduced both medians to less than 0.01 ms. At 1440p, the first animated frame
+still took a median of 22.64 ms after the snapshot. A faster start alone cannot cover that cost.
