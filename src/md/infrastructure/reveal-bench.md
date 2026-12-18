@@ -11,6 +11,11 @@ in a translucent depth pass costs more than the capture itself on lavapipe. To e
 draw a real glyph over two covering rectangles, with no atlas budget. An empty tile cannot do this.
 The transition shader runs in its own pass, without depth, as in a live window.
 
+The worker cannot build the window's pipeline. While the outgoing capture is still shown at
+fraction zero, submit a transparent tile through the same draw context as the active effect.
+Keep the full bounds and origin for shader coordinates. Limit fragment work with a clip at the
+capture's upper-left corner. This prepares the window pipeline during normal submission.
+
 Forcing the translucent depth pass on the preparation tile did not remove the cold window cost.
 Turning off depth for software windows reduced startup time, but made every subsequent preview frame slower.
 

@@ -68,6 +68,12 @@ Copy the blend space, half-float flag and effect into the task. On the worker, c
 The driver can reuse compiled code. A true result confirms submission, not a cache hit.
 Create the window shader on demand. Never wait for the worker before drawing the overlay.
 
+After drawing a live overlay at fraction zero, call `transition.prepare_live` with the same context,
+shader, bounds, outgoing capture, origin, effect and motion. It records a transparent 8 × 8 tile at the
+upper-left corner of the capture. The existing clip still applies, and the draw keeps the original
+shader coordinates. Remember a successful call while you reuse the window shader. Reduced motion,
+disabled motion, and a missing shader skip the tile.
+
 Draw the live incoming frame first when `incoming` is `nil`. The transition then draws the outgoing capture over it.
 If you have both captures, pass `&incoming` to composite them together. This lets effects also distort the incoming
 capture. Give `action_origin` in the same local space as `bounds`; the compositor clamps it to those bounds.
