@@ -19,6 +19,12 @@ It checks the recorded draw type so a missing shader cannot make an effect look 
 Reduced motion and the missing-shader fallback share the fade. Keep both cases to detect a change in either path.
 An overlay case uses a prepared image as the live frame's draw input so the outgoing-only path also runs.
 
+For Materialize, bound the two interpolated noise fields by one. The largest rank at the origin
+is 0.70. At radius d in units of the shorter side it grows by 0.192 d, up to 0.94.
+The outgoing image is transparent when smooth progress passes rank by 0.055. Use that bound
+to omit the centre with the same scissors as Wave. At 0.995 the entire overlay is transparent.
+Only omit pixels on a live incoming frame. Two captured images still need the incoming sample.
+
 For Wave, compare the overlay with the incoming draw alone. Use a fixed number of horizontal bands
 to approximate the transparent ellipse. The row farthest from the origin bounds each band's cut.
 Keep the original shader coordinates and shared clip boundaries so adjacent bands never overlap.

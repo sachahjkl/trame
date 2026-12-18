@@ -206,3 +206,26 @@ Texture payloads occupied the same amounts. The bands use a fixed stack array an
 The 36 PNG pairs matched at 20%, 50% and 80% for both origins and the incoming image alone,
 at 960×540 and 1280×720 with both scales. The fractional-scale test also compares 99% with the full shader.
 At 1440p and 2×, the eight bands covered 959,323 pixels at 50%, down from 1,500,342 with four strips.
+
+## Plume: warm Markdown preview
+
+The headless Sway run used Plume `41578f4`, Mesa 26.3.1 lavapipe, 16 threads and a 60 Hz output.
+Each case used a fresh profile, one cold opening and six warm openings. The preview lasted 320 ms.
+Vulkan timestamps separated the interface, Materialize and the swap chain pass. Sum all segments
+of each pass per frame before taking medians. Queries can change scheduling. Times below are in ms.
+
+| Size | Trame 57f44ce5 total | Without overlay | Direct copy total | Direct copy and bands total |
+| --- | ---: | ---: | ---: | ---: |
+| 1920×1080 | 16.52 | 10.30 | 15.83 | 15.37 |
+| 2560×1440 | 28.81 | 17.32 | 26.73 | 26.99 |
+
+The control omitted only the overlay between progress zero and one. No warm frame used the Slug
+curve pipeline. The interface alone took 8.28 and 13.83 ms on the reference run.
+Direct presentation on software Vulkan reduced the swap chain pass from 1.75 to 0.56 ms and
+from 3.12 to 0.81 ms. Five screenshots matched exactly before and after a window resize.
+
+At progress 0.75 or later, the median Materialize pass fell from 5.83 to 1.31 ms at 1080p
+and from 10.35 to 1.47 ms at 1440p. The bands do not reduce the cost of the early frames.
+The whole-animation median at 1440p did not improve over direct copy alone. With both changes,
+59 of 91 intervals at 1080p and all 67 at 1440p exceeded 16.67 ms. The compositor reported
+median intervals of 17.66 and 28.52 ms, including the first and last frames.
