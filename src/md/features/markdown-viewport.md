@@ -47,3 +47,10 @@ In a split narrower than the preference, start an inward drag at the visible wid
 only when there is no grip space or the column cannot shrink to a legal width.
 The grips are the only visible resize affordance. A border colour disappeared on Plume's light canvas.
 Use opaque ink at 3:1 contrast or better. Align both edges to physical pixels to avoid two half-covered columns.
+
+## Heading scale
+
+A reading page and a compact transcript can display the same Markdown at the same
+body size. Give each view its own heading scale, relative to its prose. Keep it
+out of the parsed document: changing the view must not parse the source again.
+Both the viewport and the full view measure and draw through the same block path.
