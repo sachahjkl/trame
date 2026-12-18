@@ -954,3 +954,36 @@ At 1920 × 1080 the candidate exceeded the budget on 0/80 warm intervals at 60 H
 0/152 at 120 Hz and 3/394 at 144 Hz. The first cold interval reached 11.33 ms at 144 Hz.
 All 1,774 presentation requests across the eight runs had exactly one positive reply.
 The result does not establish a hardware GPU or native Windows frame rate.
+
+### Fractional scale at 144 Hz
+
+Plume `4a54c20` with Trame `191b01b9` ran on the same headless Sway setup.
+The fractional runs used two passes in reverse order. Each run opened a new profile
+and measured four warm transitions after one cold transition. The 100% rows reuse
+the candidate runs above. The budget is 1000/144 ms per presentation interval.
+
+| Output | Scale | Logical size | Warm intervals over budget |
+| --- | ---: | --- | ---: |
+| 1280 × 720 | 100% | 1280 × 720 | 20/406 |
+| 1280 × 720 | 125% | 1024 × 576 | 26/406 |
+| 1280 × 720 | 187.5% | 682 × 384 | 1/422 |
+| 1920 × 1080 | 100% | 1920 × 1080 | 3/394 |
+| 1920 × 1080 | 125% | 1536 × 864 | 14/392 |
+| 1920 × 1080 | 187.5% | 1024 × 576 | 68/383 |
+
+All 1,989 fractional presentation requests had one positive reply each. Separate
+Wayland traces confirmed the scale, viewport destination and Vulkan buffer size.
+At 720p and 187.5%, rounding 682 × 1.875 gives a 1279-pixel buffer, not 1280.
+The other buffers matched the output. The first cold interval reached 12.84 ms at
+1080p and 125%. Do not infer dropped physical refreshes from these intervals.
+
+At 720p and 125%, all 26 late intervals ended in the middle half of the effect.
+The median time before the request was 4.61 ms on those intervals. At 1080p and
+187.5%, 63 of 68 ended in the first half. The median time after the request
+was 6.47 ms on late intervals. This includes rendering and compositor time.
+
+Separate Vulkan queries at 1080p put the first quarter's median base pass at
+1.13 ms at 125% and 1.53 ms at 187.5%. The overlay took 3.75 and 3.62 ms.
+A separate slot probe at 187.5% found 34/192 late intervals at 1080p without
+strict slots. At 720p it found 9/207, all on strict slots. The 1/422 result
+does not guarantee repeatable timing. Keep the probes separate from the timed runs.
