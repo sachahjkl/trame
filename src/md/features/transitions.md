@@ -71,6 +71,10 @@ rim. The person saw "the square thing": the new face drawn at its natural size a
 showed a square end, or a body wider than the shape. Its input box is that rect: it is the real widget. At rest the
 face has its natural rect again, the swap's.
 
+The glide test measures the incoming words after their font jobs settle, then uses that layout as its reference.
+DirectWrite can replace a provisional width during the glide. The test compares layout sizes because the rectangle
+edges are rounded separately for drawing.
+
 **The words roll, character by character**, as an odometer. A swap finds each face's main words: the box with the
 widest text in the face's subtree (an icon's glyph is narrower; the bar's label is the face itself, its words drawn by
 `progress_fill`). It keeps them, cloned on the heap when they change, with their ink and their place, for the face it
