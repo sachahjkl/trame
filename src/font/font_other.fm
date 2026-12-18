@@ -9,6 +9,8 @@ SYSTEM_RASTERIZER :: false
 #import "std:text/ascii"
 base :: #import "../base"
 #import "std:memory"
+#import "std:collections"
+#import "std:sync"
 #import "base:target"
 
 // The platform part of the package off Windows. Faces come from files and memory, opened by the text backend itself
@@ -35,12 +37,32 @@ Platform_Face :: struct {
 }
 
 @(private)
-Platform_State :: struct {}
+Platform_State :: struct {
+	fallback_cache_lock: sync.Mutex, // Every access tries once, so unlock never needs to wake a waiter.
+	fallback_cache:      [1024]Other_Fallback_Entry,
+}
+
+@(private = "file")
+Other_Fallback_Key :: struct {
+	face:      Font_Id,
+	character: rune,
+	emoji:     bool,
+}
+
+@(private = "file")
+Other_Fallback_Entry :: struct {
+	key:   Other_Fallback_Key,
+	face:  Font_Id,
+	known: bool,
+}
 
 @(private)
 other_system := System_Fonts {
 	name     = SYSTEM_FONT_SERVICE,
 	fallback = other_fallback,
+	fallback_ready = proc(s: ^State, first: Font_Id, w: []u16, a, b: int, faces: []Font_Id) -> bool {
+		return other_fallback_lookup(s, first, w, a, b, faces, true)
+	},
 	families = proc(s: ^State, allocator: Allocator) -> []Family { return sys_families(allocator) },
 }
 
@@ -117,11 +139,20 @@ has_system_family :: proc(_: ^State, family: string) -> bool { return family != 
 // family, weight and style (remembered per character and base family).
 @(private)
 other_fallback :: proc(s: ^State, first: Font_Id, w: []u16, a, b: int, faces: []Font_Id) {
-	bf     := face_ptr(s, first)
-	family := bf != nil ?from_wide(bf.family, context.temp_allocator): ""
-	weight := bf != nil && bf.weight > 0 ?bf.weight: FONT_WEIGHT_NORMAL
-	style  := bf != nil ?bf.style: Font_Style.Normal
-	i      := a
+	_ = other_fallback_lookup(s, first, w, a, b, faces, false)
+}
+
+@(private)
+other_fallback_lookup :: proc(s: ^State, first: Font_Id, w: []u16, a, b: int, faces: []Font_Id, $cached_only: bool) -> (resolved: bool) {
+	#if !cached_only {
+		bf     := face_ptr(s, first)
+		family := bf != nil ?from_wide(bf.family, context.temp_allocator): ""
+		folded := (ascii.lower(family, context.temp_allocator) or_else "")
+		weight := bf != nil && bf.weight > 0 ?bf.weight: FONT_WEIGHT_NORMAL
+		style  := bf != nil ?bf.style: Font_Style.Normal
+	}
+	i       := a
+	resolved = true
 
 	for i < b {
 		r, n := decode16(w, i)
@@ -129,24 +160,44 @@ other_fallback :: proc(s: ^State, first: Font_Id, w: []u16, a, b: int, faces: []
 			next: rune
 			if i + n < b { next, _ = decode16(w, i + n) }
 			emoji     := emoji_wanted(r, next)
-			key       := (strings.concatenate([]string {emoji ?"fbe:": "fb:", (ascii.lower(family, context.temp_allocator) or_else ""), "|", itoa(weight), "|", itoa(int(style)), "|", itoa(int(r))}, context.temp_allocator) or_else "")
-			id, known := find_key(s, key)
-			if !known {
-				try :: proc(s: ^State, family: string, weight: int, style: Font_Style, r: rune, emoji: bool) -> (id: Font_Id) {
-					if path, index, ok := sys_find_for_char(family, weight, style, r, emoji); ok {
-						id, _ = load_from_file(s, path, index)
-						if f := face_ptr(s, id); f == nil || !face_has(s, f, r) { id = 0 }
-					}
-					return
+			cache_key := Other_Fallback_Key {first, r, emoji}
+			bucket    := &s.fallback_cache[collections.hash_any_key(cache_key) % len(s.fallback_cache)]
+			id: Font_Id
+			#if cached_only {
+				entry: Other_Fallback_Entry
+				if sync.mutex_try_lock(&s.fallback_cache_lock) {
+					entry = bucket^
+					sync.mutex_unlock(&s.fallback_cache_lock)
 				}
-				id = emoji ?try(s, family, weight, style, r, true): 0
-				if id == 0 { id = try(s, family, weight, style, r, false) }
-				remember_key(s, key, id)
+				if entry.known && entry.key == cache_key && (entry.face == 0 || face_ptr(s, entry.face) != nil) { id = entry.face }
+				else { resolved = false }
+			} else {
+				key := (strings.concatenate([]string {emoji ?"fbe:": "fb:", folded, "|", itoa(weight), "|", itoa(int(style)), "|", itoa(int(r))}, context.temp_allocator) or_else "")
+				known: bool
+				id, known = find_key(s, key)
+				if !known {
+					try :: proc(s: ^State, family: string, weight: int, style: Font_Style, r: rune, emoji: bool) -> (id: Font_Id) {
+						if path, index, ok := sys_find_for_char(family, weight, style, r, emoji); ok {
+							id, _ = load_from_file(s, path, index)
+							if f := face_ptr(s, id); f == nil || !face_has(s, f, r) { id = 0 }
+						}
+						return
+					}
+					id = emoji ?try(s, family, weight, style, r, true): 0
+					if id == 0 { id = try(s, family, weight, style, r, false) }
+					remember_key(s, key, id)
+				}
+				if sync.mutex_try_lock(&s.fallback_cache_lock) {
+					bucket^ = {cache_key, id, true}
+					sync.mutex_unlock(&s.fallback_cache_lock)
+				}
 			}
 			if id != 0 { for k in 0..<n { faces[i + k] = id } }
 		}
 		i += n
 	}
+
+	return
 }
 
 // The same face with simulated bold and / or slant (the native backend draws and measures them).

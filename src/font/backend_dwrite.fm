@@ -3,6 +3,7 @@
 
 #import "std:collections"
 #import "std:memory"
+#import "std:sync"
 
 // The DirectWrite backend: IDWriteTextAnalyzer shapes (GetGlyphs / GetGlyphPlacements) and analyses (scripts, bidi,
 // line breaks with Windows' dictionaries), IDWriteFontFace answers coverage, metrics and outlines. And the system's
@@ -28,7 +29,8 @@ dwrite_backend := Text_Backend {
 dwrite_system := System_Fonts {
 	name     = "dwrite",
 	fallback = dwrite_fallback,
-	families = dwrite_families,
+	fallback_ready = dwrite_fallback_ready,
+	families       = dwrite_families,
 }
 
 #assert(size_of(Feature) == size_of(DWRITE_FONT_FEATURE))
@@ -157,6 +159,46 @@ dwrite_line_breaks :: proc(s: ^State, text: string, out: ^collections.Array(Brea
 	return true
 }
 
+@(private) DWRITE_SPAN_UNITS :: 16
+
+@(private)
+Dwrite_Span_Key :: struct {
+	first: Font_Id,
+	epoch: u32,
+	count: int,
+	units: [DWRITE_SPAN_UNITS]u16,
+}
+
+@(private)
+Dwrite_Span :: struct {
+	guard: sync.Mutex,
+	key:   Dwrite_Span_Key,
+	faces: [DWRITE_SPAN_UNITS]Font_Id,
+}
+
+@(private)
+dwrite_span :: proc(s: ^State, first: Font_Id, units: []u16, faces: []Font_Id, $store: bool) -> bool {
+	if len(units) == 0 || len(units) > DWRITE_SPAN_UNITS do return false
+	key := Dwrite_Span_Key {.first, epoch = word_source_epoch(s), count = len(units)}
+	copy(key.units[:], units)
+	slot := &s.fallback_spans[collections.hash_any_key(key) % len(s.fallback_spans)]
+	if !sync.mutex_try_lock(&slot.guard) do return false
+	defer sync.mutex_unlock(&slot.guard)
+	#if store {
+		slot.key = key
+		copy(slot.faces[:], faces)
+	} else {
+		if slot.key != key do return false
+		copy(faces, slot.faces[:len(units)])
+	}
+	return true
+}
+
+@(private)
+dwrite_fallback_ready :: proc(s: ^State, first: Font_Id, w: []u16, a, b: int, faces: []Font_Id) -> bool {
+	return dwrite_span(s, first, w[a:b], faces[a:b], false)
+}
+
 // Maps w[a:b] through IDWriteFontFallback::MapCharacters, based on the first face's family, weight and style.
 @(private)
 dwrite_fallback :: proc(s: ^State, first: Font_Id, w: []u16, a, b: int, faces: []Font_Id) {
@@ -188,6 +230,8 @@ dwrite_fallback :: proc(s: ^State, first: Font_Id, w: []u16, a, b: int, faces: [
 		}
 		pos += int(mapped)
 	}
+
+	if s.backend == .Native { _ = dwrite_span(s, first, w[a:b], faces[a:b], true) }
 }
 
 @(private)

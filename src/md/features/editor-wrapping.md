@@ -26,3 +26,10 @@ The buffer is public and some clients write to it directly. Compare exact bytes 
 This also covers committed IME text, paste, undo and accessibility edits.
 Discard the layout when the effective wrap width, font state, font generation, face or size changes.
 Keep the frame's draw data separate: an edit after the widget builds must not change that frame.
+
+An uncached native fallback can have a provisional advance until the font worker returns.
+Keep the last resolved lines and caret visible until the new wrap is exact.
+The edit buffer still changes immediately. Publish the new text, height and caret in the same frame.
+The native font service reuses a known face without a worker request, including in an edited paragraph.
+After 50 ms without a result, show the provisional wrap so input cannot stay hidden.
+Highlighted editors keep their current text because the classifier can use the current document state.

@@ -36,15 +36,17 @@ Edit_Line_Key :: struct {
 
 @(private)
 Edit_Line_Layout :: struct {
-	key:   Edit_Line_Key,
-	bytes: collections.Array(u8),
-	lines: collections.Array(Visual_Line),
+	key:      Edit_Line_Key,
+	bytes:    collections.Array(u8),
+	lines:    collections.Array(Visual_Line),
+	revision: u64,
+	pending_build:       u64, // A same-width reply does not change the font generation.
 	paragraphs_measured: Paragraph_Count,
 }
 
 // Keep complete paragraphs on both sides. A soft wrap can move when any byte in its paragraph changes.
 @(private)
-edit_line_layout :: proc(s: ^State, cache: ^Edit_Line_Layout, key: Edit_Line_Key, text: string) -> []Visual_Line {
+edit_line_layout :: proc(s: ^State, cache: ^Edit_Line_Layout, key: Edit_Line_Key, text: string, pending: ^bool = nil, paint: ^Edit_Line_Layout = nil) -> []Visual_Line {
 	old       := string(collections.to_slice(&cache.bytes))
 	lines     := collections.to_slice(&cache.lines)
 	old_count := len(lines)
@@ -53,8 +55,11 @@ edit_line_layout :: proc(s: ^State, cache: ^Edit_Line_Layout, key: Edit_Line_Key
 	after := len(text) + 1
 	paragraph, byte_shift, paragraph_shift := 0, 0, 0
 
-	if cache.key == key && len(lines) > 0 {
-		if old == text do return lines
+	if cache.key == key && len(lines) > 0 && (cache.pending_build == 0 || cache.pending_build == s.build_index) {
+		if old == text {
+			if pending != nil { pending^ = cache.pending_build != 0 }
+			return lines
+		}
 		common := 0
 
 		for common < min(len(old), len(text)) && old[common] == text[common] { common += 1 }
@@ -83,18 +88,29 @@ edit_line_layout :: proc(s: ^State, cache: ^Edit_Line_Layout, key: Edit_Line_Key
 			byte_shift = tail - old_tail
 			paragraph_shift = paragraph - lines[last].para
 		}
+		if pending != nil && (first > 0 || last < old_count) { pending^ = cache.pending_build != 0 }
 	}
 
 	middle: []Visual_Line
 	if start < after {
 		// The range excludes the newline before the suffix. Its final line still points past that newline.
-		middle = visual_lines(s, key.fonts, key.face, key.size, text[start:after - 1], key.width, context.temp_allocator, true)
+		middle = visual_lines(s, key.fonts, key.face, key.size, text[start:after - 1], key.width, context.temp_allocator, true, pending)
 		paragraph_shift += middle[len(middle) - 1].para + 1
 	}
 
 	suffix     := old_count - last
 	middle_end := first + len(middle)
 	count      := middle_end + suffix
+	held       := pending != nil && pending^
+	if held && paint != nil {
+		if collections.append_slice(&paint.bytes, collections.to_slice(&cache.bytes)) == .None &&
+		collections.append_slice(&paint.lines, lines) == .None {
+			paint.key, paint.revision = cache.key, cache.revision
+		} else {
+			collections.clear(&paint.bytes)
+			collections.clear(&paint.lines)
+		}
+	}
 	if collections.array_reserve(&cache.bytes, len(text)) != .None ||
 	collections.array_reserve(&cache.lines, count) != .None {
 		return visual_lines(s, key.fonts, key.face, key.size, text, key.width, context.temp_allocator, true)
@@ -122,6 +138,8 @@ edit_line_layout :: proc(s: ^State, cache: ^Edit_Line_Layout, key: Edit_Line_Key
 			line.para  += paragraph_shift
 		}
 	}
+	cache.pending_build = held ?s.build_index: 0
+	cache.revision     += 1
 	cache.lines.count, cache.bytes.count, cache.key = count, len(text), key
 	copy(collections.to_slice(&cache.bytes), transmute([]u8) text)
 	return stored[:count]
@@ -133,7 +151,7 @@ text_visual_lines :: proc(fonts: ^font.State, f: font.Font_Id, size: f32, text: 
 }
 
 @(private)
-visual_lines :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, text: string, width: f32, allocator: Allocator, $ready: bool) -> []Visual_Line {
+visual_lines :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, text: string, width: f32, allocator: Allocator, $ready: bool, pending: ^bool = nil) -> []Visual_Line {
 	lines := collections.array_make(Visual_Line, 8, allocator)
 	ps    := 0
 	para  := 0
@@ -145,10 +163,10 @@ visual_lines :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, 
 
 		last  := pe >= len(text)
 		after := last ?len(text) + 1: pe + 1
-		if width <= 0 || pe - ps == 0 || visual_line_width(s, fonts, f, size, text[ps:pe], ready) <= width {
+		if width <= 0 || pe - ps == 0 || visual_line_width(s, fonts, f, size, text[ps:pe], ready, pending) <= width {
 			_ = collections.append(&lines, Visual_Line {start = ps, end = pe, next = after, .para, first = true})
 		} else {
-			wrap_paragraph(s, fonts, f, size, text, ps, pe, width, para, &lines, ready)
+			wrap_paragraph(s, fonts, f, size, text, ps, pe, width, para, &lines, ready, pending)
 			lines.data[lines.count - 1].next = after
 		}
 		if last do break
@@ -160,7 +178,7 @@ visual_lines :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, 
 }
 
 @(private)
-wrap_paragraph :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, text: string, ps, pe: int, width: f32, para: int, lines: ^collections.Array(Visual_Line), $ready: bool) {
+wrap_paragraph :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, text: string, ps, pe: int, width: f32, para: int, lines: ^collections.Array(Visual_Line), $ready: bool, pending: ^bool) {
 	p := text[ps:pe]
 	breaks: []font.Break_Opportunity
 	#if ready { breaks, _ = overlay_text_breaks(s, p) }
@@ -179,18 +197,18 @@ wrap_paragraph :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32
 			at := bi < len(breaks) ?breaks[bi].at: len(p)
 			if split_end > ls {
 				// Retry the full candidate only when the grapheme scan reaches its end or hanging spaces.
-				grapheme := grapheme_cut(s, fonts, f, size, p, ls, at, width, ready)
-				if grapheme < split_end || visual_line_width(s, fonts, f, size, p[ls:split_end], ready) > width {
+				grapheme := grapheme_cut(s, fonts, f, size, p, ls, at, width, ready, pending)
+				if grapheme < split_end || visual_line_width(s, fonts, f, size, p[ls:split_end], ready, pending) > width {
 					cut = grapheme
 					break
 				}
 				split_end = 0
 			} else {
 				end := trim_end(p, ls, at)
-				if visual_line_width(s, fonts, f, size, p[ls:end], ready) > width {
+				if visual_line_width(s, fonts, f, size, p[ls:end], ready, pending) > width {
 					if cut == ls {
 						split_end = end
-						cut       = grapheme_cut(s, fonts, f, size, p, ls, at, width, ready)
+						cut       = grapheme_cut(s, fonts, f, size, p, ls, at, width, ready, pending)
 					}
 					break
 				}
@@ -207,14 +225,14 @@ wrap_paragraph :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32
 
 // The largest grapheme boundary b in (ls, limit] with p[ls:b] no wider than `width` (at least one grapheme).
 @(private)
-grapheme_cut :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, p: string, ls, limit: int, width: f32, $ready: bool) -> int {
+grapheme_cut :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, p: string, ls, limit: int, width: f32, $ready: bool, pending: ^bool) -> int {
 	best := -1
 	it   := utf8.decode_grapheme_iterator_make(p[ls:limit])
 
 	for {
 		cl, gr := utf8.decode_grapheme_iterate(&it) or_break
 		b      := ls + gr.byte_index + len(cl)
-		if best >= 0 && visual_line_width(s, fonts, f, size, p[ls:b], ready) > width do break
+		if best >= 0 && visual_line_width(s, fonts, f, size, p[ls:b], ready, pending) > width do break
 		best = b
 	}
 
@@ -222,8 +240,12 @@ grapheme_cut :: proc(s: ^State, fonts: ^font.State, f: font.Font_Id, size: f32, 
 }
 
 @(private)
-visual_line_width :: proc(s: ^State, fonts: ^font.State, face: font.Font_Id, size: f32, text: string, $ready: bool) -> f32 {
-	#if ready { return overlay_text_width(s, face, size, text) }
+visual_line_width :: proc(s: ^State, fonts: ^font.State, face: font.Font_Id, size: f32, text: string, $ready: bool, pending: ^bool) -> f32 {
+	#if ready {
+		width, unknown := overlay_text_width_status(s, face, size, text)
+		if pending != nil { pending^ ||= unknown }
+		return width
+	}
 	else { return font.measure(fonts, face, size, text) }
 }
 

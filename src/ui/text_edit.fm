@@ -22,6 +22,7 @@
 @(private = "file") Mods :: platform.Modifiers
 
 @(private = "file") TEXT_EDIT_LINE_HEIGHT :: 1.15 // of the font's line height
+@(private = "file") FALLBACK_HOLD_MS :: 50
 
 // A field's line in a face and size: its height, and its baseline from the line's top. One place for the build and the
 // draw, and for what lays a field over text it draws itself (the mark editor's text, at its letters).
@@ -65,16 +66,29 @@ Text_Edit :: struct {
 	ext_epoch:   u32,
 	ext:         Vec2,
 	line_layout: Edit_Line_Layout,
-	upstream:    bool, // the caret at the end of a wrapped line (not at the start of the next one, the same index)
-	caret_rect:  Rect, // window coordinates of the caret and of the selection's other end, when last drawn
-	mark_rect:   Rect, // (text_edit_caret_rect)
-	rects_ok:    bool,
-	built:       u64, // the build that last made it: the rects are of an editor still there
-	word:        Word_Drag, // the word a double click took, while its button is held
-	glide:       Caret_Glide, // the caret's motion to its place
-	gliding:     bool, // it moved at the last draw: the next build asks for a frame
-	glide_seen:  int, // the caret's index at the last build: a change starts a motion
-	text_hash:   u64, // includes edits made by the caller between builds
+	paint_layout: Edit_Line_Layout,
+	paint:        Edit_Paint,
+	wrap_pending: bool,
+	wrap_hold_until: f64,
+	upstream:        bool, // the caret at the end of a wrapped line (not at the start of the next one, the same index)
+	caret_rect:      Rect, // window coordinates of the caret and of the selection's other end, when last drawn
+	mark_rect:       Rect, // (text_edit_caret_rect)
+	rects_ok:        bool,
+	built:      u64, // the build that last made it: the rects are of an editor still there
+	word:       Word_Drag, // the word a double click took, while its button is held
+	glide:      Caret_Glide, // the caret's motion to its place
+	gliding:    bool, // it moved at the last draw: the next build asks for a frame
+	glide_seen: int, // the caret's index at the last build: a change starts a motion
+	text_hash:  u64, // includes edits made by the caller between builds
+}
+
+@(private = "file")
+Edit_Paint :: struct {
+	ready, upstream: bool,
+	cursor, mark:    int,
+	scroll, content, room: Vec2,
+	caret: Rect,
+	layout_revision: u64,
 }
 
 // The caret and the other end of the selection of a text_edit as last drawn, in window coordinates (a line-tall bar
@@ -192,6 +206,8 @@ text_edit_set :: proc(a: ^Text_Edit, text: string) {
 	collections.clear(&a.buf)
 	_ = collections.append_slice(&a.buf, transmute([]u8)(text))
 	a.cursor, a.mark, a.scroll, a.has_pref = a.buf.count, a.buf.count, {}, false
+	a.paint.ready, a.wrap_pending = false, false
+	a.wrap_hold_until = 0
 	text_edit_clear_history(a)
 }
 
@@ -206,6 +222,8 @@ text_edit_destroy :: proc(a: ^Text_Edit) {
 	collections.destroy(&a.buf)
 	collections.destroy(&a.line_layout.bytes)
 	collections.destroy(&a.line_layout.lines)
+	collections.destroy(&a.paint_layout.bytes)
+	collections.destroy(&a.paint_layout.lines)
 }
 
 text_edit_line_count :: proc(a: ^Text_Edit) -> int { return strings.count(text_edit_string(a), "\n") + 1 }
@@ -325,6 +343,7 @@ Text_Edit_Draw :: struct {
 	mono:        font.Font_Id,
 	content:     Vec2,
 	wrapped:     bool,
+	provisional: bool,
 	bars:        Editor_Bars,
 	room:        Vec2, // what the text keeps for its bars: nothing of it is drawn there
 	bar_looks:   [Text_Scrollbar]Scrollbar_Look, // the state each bar is drawn in
@@ -352,9 +371,10 @@ text_edit_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 	// where the caret and the selection's other end are, drawn or not (popovers, input methods)
 	caret_w := max(1, math.round(b.font_size / CARET_WIDTH_DIVISOR))
 	end_rect :: proc(d: ^Text_Edit_Draw, b: ^Box, index: int, upstream: bool, x0, top, lh, w: f32) -> Rect {
-		li := visual_line_of(d.lines, index, upstream)
-		x  := math.round(x0 + caret_x_on(d.text, d.lines[li], b, index, false))
-		y  := top + f32(li) * lh
+		li      := visual_line_of(d.lines, index, upstream)
+		advance := d.provisional ?caret_x_on(d.text, d.lines[li], b, index, true): caret_x_on(d.text, d.lines[li], b, index, false)
+		x       := math.round(x0 + advance)
+		y       := top + f32(li) * lh
 		return {{x, y}, {x + w, y + lh}}
 	}
 	caret_rect := end_rect(d, b, d.cursor, d.upstream, text_x0, top, lh, caret_w)
@@ -377,9 +397,11 @@ text_edit_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 		line_text := d.text[l.start:l.end]
 		// selection: what the line shows of it, and its break (a "\n" or a wrap) when the selection goes on
 		if d.focused && lo != hi && lo <= l.end && hi >= l.start {
-			a       := max(lo, l.start) - l.start
-			z       := min(hi, l.end) - l.start
-			spans   := font.x_spans_of_range(s.fonts, b.font, b.font_size, line_text, a, z)
+			a     := max(lo, l.start) - l.start
+			z     := min(hi, l.end) - l.start
+			spans := d.provisional ?
+			font.selection_spans(overlay_text_shape(s, b.font, b.font_size, line_text), line_text, a, z):
+			font.x_spans_of_range(s.fonts, b.font, b.font_size, line_text, a, z)
 			newline := !l.soft && hi > l.end // the "\n" itself is selected (a wrap has no character of its own)
 
 			for sp, k in spans {
@@ -394,6 +416,9 @@ text_edit_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 		}
 		if d.highlight != nil {
 			draw_highlighted_line(dc, d, b, s, l, line_text, text_x0, y, baseline_off, lh)
+		} else if d.provisional {
+			glyphs := overlay_text_paint_glyphs(s, b.font, b.font_size, line_text)
+			draw.glyph_run(dc, b.font_size, {math.round(text_x0), math.round(y + baseline_off)}, b.text_color, glyphs)
 		} else {
 			draw.text(dc, b.font, b.font_size, {math.round(text_x0), math.round(y + baseline_off)}, b.text_color, line_text)
 		}
@@ -547,8 +572,9 @@ text_edit :: proc(id: string, a: ^Text_Edit, o: Text_Edit_Options = Text_Edit_Op
 			e.gutter = math.round(overlay_text_width(s, mono, math.round(b.font_size * TEXT_EDIT_GUTTER_FONT_SCALE), "0") * f32(max(digits, 2)) + pad * 1.8)
 		}
 		// the room kept for its bars: the last build's (edit_bar_room decides it again below)
-		e.room = s.scrollbar_overlay ?Vec2 {}: a.bar_room
-		e.wrap = o.wrap
+		e.room      = s.scrollbar_overlay ?Vec2 {}: a.bar_room
+		e.wrap      = o.wrap
+		e.hold_wrap = o.highlight == nil && s.fonts != nil && font.backend(s.fonts) == .Native
 		// the width lines wrap at: the box's from the last layout (none yet in its first frame: one more frame)
 		edit_wrap_width(&e)
 		e.lines      = edit_lines(&e)
@@ -571,19 +597,40 @@ text_edit :: proc(id: string, a: ^Text_Edit, o: Text_Edit_Options = Text_Edit_Op
 		if cursor_moved && !e.vertical { a.has_pref = false } // (the column holds from one Up or Down to the next)
 		if cursor_moved && !res.changed { a.group = .None } // (what is typed after a move of the caret is another step)
 		if res.focused { caret_wake(s, e.now - a.edited_ms) }
-		e.lines = edit_lines(&e)
+		e.lines     = edit_lines(&e)
+		wrap_width := e.wrap_w
 		edit_bar_room(&e, o.auto_height, o.max_lines)
+		can_hold := e.wrap_pending && a.paint.ready &&
+		a.paint_layout.revision == a.paint.layout_revision &&
+		a.paint_layout.lines.count > 0 &&
+		a.paint_layout.key.fonts == s.fonts &&
+		a.paint_layout.key.face == b.font && a.paint_layout.key.size == b.font_size &&
+		a.paint_layout.key.width == wrap_width
+		if can_hold && a.wrap_hold_until == 0 { a.wrap_hold_until = e.now + FALLBACK_HOLD_MS }
+		held := can_hold && e.now < a.wrap_hold_until
+		if held { wake_within(s, max(1, int(math.ceiling(a.wrap_hold_until - e.now)))) }
+		line_count := held ?a.paint_layout.lines.count: len(e.lines)
+		if held { e.room, a.bar_room = a.paint.room, a.paint.room }
 
 		// height: as tall as the lines, within the limits (the next layout uses it)
 		if o.auto_height {
-			n := len(e.lines)
-			n  = max(n, max(o.min_lines, 1))
+			n := max(line_count, max(o.min_lines, 1))
 			if o.max_lines > 0 { n = min(n, o.max_lines) }
 			b.pref[.Y] = px(f32(n) * e.lh + 2 * pad + e.room.y) // (and the room of a horizontal bar: no line under it)
 		}
-		content := edit_follow_caret(&e, o.auto_height, cursor_moved)
-		edit_fill_draw(&e, content, o.placeholder, mono, o.highlight, text_hash != a.text_hash)
-		a.text_hash = text_hash
+		if held {
+			res.caret = a.paint.caret
+		} else {
+			a.wrap_hold_until = 0
+			collections.clear(&a.paint_layout.bytes)
+			collections.clear(&a.paint_layout.lines)
+			content := edit_follow_caret(&e, o.auto_height, cursor_moved || a.wrap_pending)
+			a.paint = {ready = !e.wrap_pending, upstream = a.upstream, cursor = a.cursor, mark = a.mark,
+				scroll = a.scroll, .content, room = e.room, caret = res.caret, layout_revision = a.line_layout.revision}
+		}
+		edit_fill_draw(&e, o.placeholder, mono, o.highlight, held, !held && text_hash != a.text_hash)
+		if !held { a.text_hash = text_hash }
+		a.wrap_pending = e.wrap_pending
 		if !o.own_menu { edit_context_menu(b, a, .Plain, e.paste, e.paste_decode) }
 	}
 	return
@@ -599,9 +646,11 @@ Edit_Build :: struct {
 	now: f64,
 	pad, lh, gutter: f32,
 	wrap:         bool, // its lines wrap (Text_Edit_Options.wrap)
+	hold_wrap:    bool,
 	wrap_w:       f32, // the width lines wrap at (0: they do not)
 	room:         Vec2, // what its text keeps for its bars (edit_bar_room)
 	lines:        []Visual_Line,
+	wrap_pending: bool,
 	moved:        bool, // the caret was placed, even where it was
 	vertical:     bool, // Up, Down or a page moved it: the column stays
 	paste:        Paste_Kinds, // what its paste asks for (Text_Edit_Options.paste, never empty)
@@ -648,7 +697,12 @@ edit_bar_room :: proc(e: ^Edit_Build, auto_height: bool, max_lines: int) {
 @(private = "file")
 edit_lines :: proc(e: ^Edit_Build) -> []Visual_Line {
 	key := Edit_Line_Key {e.s.fonts, font.word_epoch(e.s.fonts), e.b.font, e.b.font_size, e.wrap_w}
-	return edit_line_layout(e.s, &e.a.line_layout, key, text_edit_string(e.a))
+	e.wrap_pending = false
+	pending       := e.hold_wrap ? & e.wrap_pending: nil
+	a        := e.a
+	preserve := a.paint.ready && a.paint_layout.lines.count == 0 &&
+	a.paint.layout_revision == a.line_layout.revision ? & a.paint_layout: nil
+	return edit_line_layout(e.s, &a.line_layout, key, text_edit_string(a), pending, preserve)
 }
 
 // A screen reader sets the text, types over the selection, or moves the caret.
@@ -1002,25 +1056,28 @@ edit_follow_caret :: proc(e: ^Edit_Build, auto_height, cursor_moved: bool) -> Ve
 
 // What text_edit_draw reads, the paragraph under the pointer, what screen readers read.
 @(private = "file")
-edit_fill_draw :: proc(e: ^Edit_Build, content: Vec2, placeholder: string, mono: font.Font_Id, highlight: ^Text_Highlight, text_changed: bool) {
+edit_fill_draw :: proc(e: ^Edit_Build, placeholder: string, mono: font.Font_Id, highlight: ^Text_Highlight, waiting, text_changed: bool) {
 	s, a, b, res    := e.s, e.a, e.b, e.res
 	gutter, pad, lh := e.gutter, e.pad, e.lh
-	lines  := e.lines
+	paint  := a.paint
+	text   := waiting ?string(collections.to_slice(&a.paint_layout.bytes)): text_edit_string(a)
+	lines  := waiting ?collections.to_slice(&a.paint_layout.lines): e.lines
 	d      := frame_new(Text_Edit_Draw)
 	d.area  = a
-	d.text  = (strings.clone(text_edit_string(a), frame_allocator()) or_else "")
+	d.text  = (strings.clone(text, frame_allocator()) or_else "")
 	d.lines = (memory.make_slice(Visual_Line, len(lines), frame_allocator()) or_else nil)
 	copy(d.lines, lines)
 	d.placeholder = placeholder
-	d.cursor, d.mark, d.upstream, d.scroll = a.cursor, a.mark, a.upstream, a.scroll
+	d.provisional = !waiting && e.wrap_pending
+	d.cursor, d.mark, d.upstream, d.scroll = paint.cursor, paint.mark, paint.upstream, paint.scroll
 	d.focused = res.focused
 	since    := e.now - a.edited_ms
 	// (a draw cannot ask for frames: the build that moves the caret, and each build while it glides, asks)
 	if !res.focused || text_changed {
 		a.glide   = {}
 		a.gliding = false
-	} else if a.gliding || a.cursor != a.glide_seen { keep_animating() }
-	a.glide_seen = a.cursor
+	} else if a.gliding || d.cursor != a.glide_seen { keep_animating() }
+	a.glide_seen = d.cursor
 	d.caret_on   = !s.inactive && (since < CARET_SOLID_MS || (int(since) / CARET_BLINK_MS) % 2 == 0)
 	d.gutter, d.pad, d.line_h = gutter, pad, lh
 	d.selection = color("selection")
@@ -1034,11 +1091,11 @@ edit_fill_draw :: proc(e: ^Edit_Build, content: Vec2, placeholder: string, mono:
 	d.highlight    = highlight
 	d.error_color  = tuned(TEXT_EDIT_ERROR_COLOR)
 	if highlight != nil && res.hovering && a.sb_drag == .None {
-		li := int((res.mouse.y - pad + a.scroll.y) / lh)
+		li := int((res.mouse.y - pad + d.scroll.y) / lh)
 		if li >= 0 && li < len(lines) { res.hover_line = lines[li].para }
 	}
-	d.room, d.content, d.wrapped = e.room, content, e.wrap_w > 0
-	d.bars = editor_bars(b, gutter, pad, scrollbar_inset(s, b), border_inset(b), e.room, content, a.scroll, d.wrapped)
+	d.room, d.content, d.wrapped = paint.room, paint.content, e.wrap_w > 0
+	d.bars = editor_bars(b, gutter, pad, scrollbar_inset(s, b), border_inset(b), d.room, d.content, d.scroll, d.wrapped)
 	// each bar's state: lit under the pointer or held (also with the pointer gone off it), its part under the pointer
 	mpos  := b.rect.min + res.mouse
 	under := res.hovering ?editor_bar_under(d.bars, e.room, mpos): Text_Scrollbar.None
@@ -1056,8 +1113,9 @@ edit_fill_draw :: proc(e: ^Edit_Build, content: Vec2, placeholder: string, mono:
 	b.custom      = text_edit_draw
 	b.custom_user = d
 	if s.a11y.wanted {
-		t := frame_new(A11y_Text)
-		t^ = {text = d.text, cursor = a.cursor, mark = a.mark, lines = a11y_text_lines(d.text, d.lines, frame_allocator()),
+		t      := frame_new(A11y_Text)
+		actual := waiting ? (strings.clone(text_edit_string(a), frame_allocator()) or_else ""): d.text
+		t^ = {text = actual, cursor = a.cursor, mark = a.mark, lines = a11y_text_lines(actual, e.lines, frame_allocator()),
 			origin = {b.rect.min.x + gutter + pad, b.rect.min.y + pad}, line_height = lh, scroll = a.scroll, font = b.font, size = b.font_size}
 		a11y_default(b, {role = .Multiline_Text_Input, .placeholder, text = t})
 	} else {

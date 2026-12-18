@@ -40,12 +40,13 @@ wrap_fixture_close :: proc(f: ^Wrap_Fixture) {
 Wrap_Editor :: struct {
 	area:  Text_Edit,
 	width: f32,
+	face:  Maybe(font.Font_Id),
 	res:   Edit_Result,
 }
 
 @(private = "file")
 wrap_fixture_build :: proc(r: ^Wrap_Editor) {
-	next({width = px(r.width), height = px(40)})
+	next({width = px(r.width), height = px(40), font = r.face})
 	r.res = text_edit("###w", &r.area, {wrap = true, auto_height = true})
 }
 
@@ -189,6 +190,7 @@ editor_wrap_forces_an_oversize_final_grapheme :: proc(t: ^testing.T) {
 		testing.expect_value(t, r.area.cursor, len(PREFIX + "Some界面"))
 		testing.expect(t, r.res.changed, "committed text changes the buffer")
 
+		if !testing.expect(t, wrap_fixture_settle(&f, &r), "the inserted fallback resolves") do return
 		measured^ = 0
 		wrap_fixture_frame(&f, &r, {wrap_fixture_key(.Return)})
 		testing.expect_value(t, measured^, 2)
@@ -258,6 +260,7 @@ editor_wrap_forces_an_oversize_final_grapheme :: proc(t: ^testing.T) {
 Wrap_Fallback_Probe :: struct {
 	system: font.System_Fonts,
 	face:   font.Font_Id,
+	gate:   ^sync.Mutex,
 	build_calls, worker_calls: Atomic(int),
 }
 
@@ -270,12 +273,72 @@ wrap_fallback_probe_install :: proc(f: ^Wrap_Fixture, probe: ^Wrap_Fallback_Prob
 		if current_state() != nil {
 			_ = probe.build_calls.add(1, .Relaxed)
 		} else {
+			if probe.gate != nil {
+				sync.mutex_lock(probe.gate)
+				sync.mutex_unlock(probe.gate)
+			}
 			_ = probe.worker_calls.add(1, .Relaxed)
 		}
 
 		for i in first..<end { faces[i] = probe.face }
 	}
 	f.fonts.system_fonts = &probe.system
+}
+
+@(test)
+editor_holds_the_painted_wrap_and_caret_during_native_fallback :: proc(t: ^testing.T) {
+	f: Wrap_Fixture
+	if !testing.expect(t, wrap_fixture_open(&f), "fonts") do return
+	gate: sync.Mutex
+	probe := Wrap_Fallback_Probe {gate = &gate}
+	wrap_fallback_probe_install(&f, &probe)
+	defer wrap_fixture_close(&f)
+	if font.backend(&f.fonts) != .Native do return
+	clock: f64 = 10
+	set_clock(&f.s, &clock)
+	mono := font.load_embedded(&f.fonts, font.FALLBACK_MONO_DATA) or { testing.fail_now(t, "mono font"); return }
+	SIZE :: 15
+	BEFORE :: "One line.\nThe next line "
+	AFTER :: BEFORE + "W"
+	face := font.cascade(&f.fonts, {{font = mono, ranges = {{0, 'V'}, {'X', 0x10FFFF}}}})
+	estimate, pending := font.measure_ready(&f.fonts, face, SIZE, "W")
+	exact := font.measure(&f.fonts, probe.face, SIZE, "W")
+	if !testing.expect(t, pending && exact > estimate, "the fallback is wider than the primary font") do return
+	paragraph, _ := font.measure_ready(&f.fonts, face, SIZE, "The next line W")
+	r := Wrap_Editor {width = 12 + paragraph + (exact - estimate) * 0.5, .face}
+	defer text_edit_destroy(&r.area)
+	text_edit_set(&r.area, BEFORE)
+	wrap_fixture_frame(&f, &r)
+	set_focus(r.res.box.key)
+	if !testing.expect(t, wrap_fixture_settle(&f, &r), "the first two lines are ready") do return
+	caret, height := r.res.caret, r.res.box.size.y
+
+	sync.mutex_lock(&gate)
+	gate_held := true
+	defer { if gate_held { sync.mutex_unlock(&gate) } }
+	wrap_fixture_frame(&f, &r, {{kind = .Text, text = 'W'}})
+	input_draw := (^Text_Edit_Draw)(r.res.box.custom_user)
+	testing.expect_value(t, text_edit_string(&r.area), AFTER)
+	testing.expect_value(t, input_draw.text, BEFORE)
+	testing.expect_value(t, input_draw.cursor, len(BEFORE))
+	testing.expect_value(t, r.res.caret, caret)
+	testing.expect_value(t, r.res.box.size.y, height)
+
+	clock += 50
+	wrap_fixture_frame(&f, &r)
+	timed_draw := (^Text_Edit_Draw)(r.res.box.custom_user)
+	testing.expect_value(t, timed_draw.text, AFTER)
+	testing.expect(t, timed_draw.provisional, "a slow worker does not keep typing hidden")
+	sync.mutex_unlock(&gate)
+	gate_held = false
+
+	if !testing.expect(t, wrap_fixture_settle(&f, &r), "the final fallback wraps the new line") do return
+	final_draw := (^Text_Edit_Draw)(r.res.box.custom_user)
+	testing.expect_value(t, final_draw.text, AFTER)
+	testing.expect_value(t, final_draw.cursor, len(AFTER))
+	testing.expect_value(t, len(final_draw.lines), 3)
+	testing.expect(t, r.res.caret.min.y > caret.min.y && r.res.box.size.y > height, "the caret and the box follow the final wrap together")
+	testing.expect_value(t, probe.build_calls.load(.Relaxed), 0)
 }
 
 @(test)

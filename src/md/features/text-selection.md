@@ -23,6 +23,11 @@ when the font source changes, for example when a face in a cascade is unloaded.
 DirectWrite also runs shaping and line-break analysis on a worker. Until its result arrives, use estimated advances
 and preserve grapheme boundaries for carets. A line-break result invalidates provisional wrapping.
 
+With native shaping on Windows, only system font fallback needs DirectWrite for missing characters.
+Keep its answer for a short UTF-16 span, including missing faces. A following key can then reuse the
+same symbol without another provisional line break. Cache complete spans because variation selectors
+and joined sequences can change the face. A busy slot or a long span goes back to the worker.
+
 The frame pacing example samples its counters on input. A counter that changes on every build asks for another
 text measurement. The result requests another build, so the example can keep itself busy after input stops.
 

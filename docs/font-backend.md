@@ -34,6 +34,8 @@ default; `Settings.backend` still picks either one for a `State` (read by `init`
 `System_Fonts` is the platform's: `fallback` (faces for characters no cascade entry has) and `families` (installed
 families, `font.system_families`). On Windows it is DirectWrite whatever the backend (`IDWriteFontFallback`,
 the system collection); on Linux fontconfig, on macOS CoreText, elsewhere nothing (`system_other.fm`).
+The optional `fallback_ready` callback reads cached answers without waiting or querying the system.
+It returns false if any character still needs a worker lookup.
 
 Faces are always opened by the platform first: DirectWrite's face is what the atlas rasterizes (hinted coverage) and
 Direct2D draws in color. The native backend then opens the same bytes (`native_source_windows.fm`: the memory of a
