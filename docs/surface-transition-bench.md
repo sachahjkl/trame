@@ -657,3 +657,31 @@ In pair 2, one candidate opening accounted for all 13 warm intervals above 9 ms.
 Both the time before the request and the time to presentation increased. The cause is unknown.
 The two additional 144 Hz pairs retain that opening in the overall comparison.
 The central pass cost fell, but the overall late rate did not improve (149/755 → 149/744).
+
+### A burst of long intervals at 144 Hz
+
+Plume `9171dc7` with Trame `f72b7d28` on lavapipe exceeded 6.944 ms in 149 of 744
+warm intervals. All 13 intervals above 9 ms were consecutive in opening 4 of the second run.
+They covered 161.252 ms from 27.2% to 74.6% progress. They accounted for 70.974 of
+120.218 ms above budget (59%). The other 136 late intervals had a median of 7.237 ms.
+
+For each long interval, compare the other 15 warm openings within 0.013 of its fraction.
+The median ratio to these local medians was 1.96 before the presentation request and
+2.03 from request to feedback. The latter includes more than GPU execution.
+The original runs lack CPU frequency and scheduler traces. The cause remains unknown.
+
+Four more runs used the identical binary and private 1920 × 1080 Wayland output.
+An external process sampled the main thread's scheduler counters, CPU pressure, four
+core frequencies, package temperature and thermal throttle counters at roughly 2 ms intervals.
+Wayland returned all 942 tracked frames. Each run had one cold and four warm openings.
+
+| Progress | Original late | With observer late | With observer median (ms) |
+| ---: | ---: | ---: | ---: |
+| Below 24% | 78/128 | 76/128 | 6.998 |
+| 24% to below 55% | 63/228 | 64/235 | 6.748 |
+| From 55% | 8/388 | 0/393 | 6.022 |
+
+No new warm interval exceeded 7.899 ms. The package reached 73 °C during warm intervals.
+The package throttle counters did not increase. The largest sampled main-thread run queue
+wait delta per interval was 0.026 ms or less. These observations apply only to the new runs.
+The repeatable cost is concentrated in the first 55%, especially the switch animation.
