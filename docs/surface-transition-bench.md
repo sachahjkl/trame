@@ -420,3 +420,18 @@ Each started with an empty cache, one cold opening and four warm openings on the
 The two remaining late intervals ended at 33.8% and 37.4% progress.
 The offscreen gain also appeared in the warm p95 of this comparison.
 The first cold interval grew by 6.78 ms. Neither run establishes a steady 60 Hz on every opening.
+
+### Prepare the window pipeline on the snapshot
+
+Plume `d3e1fc4` uses Trame `808f915b` to draw a transparent 8 × 8 tile on the first snapshot.
+The driver can create the window pipeline before the next request. The worker still prepares the disk cache.
+The same headless Wayland test used one cold and four warm openings per size.
+All 200 tracked frames received presentation feedback.
+
+| Size | Command to cold snapshot | Command to first effect | First cold interval | Warm p95 | Warm maximum | Warm intervals above 16.67 ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1920 × 1080 | 98.12 ms | 114.16 ms | 16.04 ms | 16.06 ms | 16.06 ms | 0/80 |
+| 2560 × 1440 | 118.91 ms | 138.86 ms | 19.95 ms | 16.17 ms | 16.45 ms | 0/76 |
+
+At 1440p, the first cold interval still exceeded the budget by 3.28 ms.
+The warm maxima describe this run only. The output ran at 60 Hz and cannot verify 120 or 144 Hz.
