@@ -45,6 +45,11 @@ origin using the presentation clock. Do not copy the blank interval before the r
 the reference. Reduced motion can skip composition without skipping the handoff.
 Reuse tween, swap and the renderer where they already express the effect.
 
+Some drivers compile the application pipeline on its first draw, even when the shader already exists.
+Use the first valid held frame to exercise the same shader and texture on a small transparent tile.
+Do this once before commit, while the owner still accepts input. Do not start the clock, wait for
+the GPU or add a frame solely to prepare the shader. Skip this work for reduced or disabled motion.
+
 An application chooses geometry, typography, materials and movement. A theme supplies
 colours. Explicit user preferences take precedence, including motion and contrast.
 Resolve these choices when they change. Widgets must not branch on a product name.

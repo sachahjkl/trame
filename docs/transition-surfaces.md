@@ -17,6 +17,10 @@ Pass a paint callback that calls `reveal.paint` for the same view. The host draw
 interface first. The callback draws the outgoing frame over it. Call `reveal.commit` after the
 handoff succeeds. Call `reveal.release` before destroying the window.
 
+With full motion, the first held frame also draws a transparent 8 × 8 tile with the effect shader.
+This lets the driver prepare the pipeline before the animation starts. The old client still owns the session.
+If the application commits without a held frame, the first active draw pays that cost.
+
 For example, use the same callback for a linear wave or an eased materialization:
 
 ```formula
