@@ -79,6 +79,7 @@ If you have both captures, pass `&incoming` to composite them together. This let
 capture. Give `action_origin` in the same local space as `bounds`; the compositor clamps it to those bounds.
 
 - `Wave` draws a refractive ellipse with a narrow spectral rim, centred on the action.
+- `Nova` contracts and dims the outgoing window, then reveals live content behind a cyan and violet wave.
 - `Scanline` sweeps from the action's side with a short luminous trail.
 - `Materialize` dissolves through two scales of spatial noise fixed to the surface.
 - `Morph` stretches and shears the surfaces around the action during a dissolve.
@@ -148,7 +149,7 @@ build/transition-replay before.png after.png wave 43 462 |
     -c:v libx264 -pix_fmt yuv420p -movflags +faststart build/transition-wave.mp4
 ```
 
-Use `scanline`, `materialize`, `morph` or `chromatic-reveal` to replay the other effects. The program opens no window.
+Use `nova`, `scanline`, `materialize`, `morph` or `chromatic-reveal` to replay the other effects. The program opens no window.
 
 ## Shader maintenance
 

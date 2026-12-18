@@ -196,6 +196,11 @@ morph and chromatic reveal. The host applies the application's easing curve to e
 frame increments. Frame drops cannot extend the duration. Reduced motion uses a short opacity fade;
 no motion uses the live frame.
 
+Nova makes a change visible even if both windows show identical content. The outgoing
+image contracts into a dark field. A bright refractive front then opens the live surface
+from the action point. The trailing light fades to transparent, not to a frozen copy of
+the new surface. Keep this opt-in: routine document transitions need no interruption.
+
 The active transition records one app draw with two texture slots. It holds no per-frame images or clock callbacks.
 If the shader is unavailable, image draws provide an opacity fade. If the aspect changes beyond pixel rounding, the
 live frame takes over so text in the captures never stretches. Uniform scale changes preserve the layout.
