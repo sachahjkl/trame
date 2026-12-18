@@ -61,8 +61,10 @@ short of the vertical one, both inside the box's border. In a box with rounded c
 from each corner. `.Scrollbar_None`: a box that scrolls with no bar and no room for one (a table's titles, which follow
 its rows; a strip).
 
-If a bar or its click margin reaches a resize grip, the bar ends before the grip.
+If a bar or its click margin reaches the bottom-right resize grip, the bar ends before the grip.
 The bar keeps its width and the content keeps its usual room.
+In a dialog or internal window, the visible bar takes the pointer where it overlaps an edge resize grip.
+Outside the visible bar, the edge grip keeps its full hit area.
 
 **Nothing is drawn under a bar.** While a bar shows, the scroll box's layout keeps its room: the content is laid out in
 the box less the bar (a `fill()` row ends at the bar, a row's right-aligned words and buttons stay left of it), and a box
@@ -95,7 +97,7 @@ content (a table's titles) reads `ui.scrollbar_room(box, .X)`.
 | `ui.scrollbar_gutter()` | A bar's thickness, in pixels. |
 | `ui.scrollbar_rects(box, axis)` | The track and the thumb a scroll box shows (`ok` false: everything fits), window pixels. For tests and tools. |
 | `ui.scrollbar_arrow_rects(box, axis)` | Its arrow buttons, at the start and at the end (`ok` false: no bar, or a bar too short for them). |
-| `ui.scrollbar_under(box, point)` | Which bar of a box takes a press at a point: a program that hears the pointer before the interface (a terminal's grid) leaves that press to the bar. |
+| `ui.scrollbar_under(box, point)` | Which bar of a box takes a press at a point. Pass `visible_only = true` to exclude hidden bars and grab margins. |
 | `ui.scrollbar_paint(s, dc, box, parts, look)` | Draws a bar at any place, in a state (`Scrollbar_Parts`, `Scrollbar_Look`): for a widget that scrolls itself. `text_edit` uses it. |
 
 The former set_scrollbar_arrows and the setting `scrolling.scrollbar_arrows` are gone: the arrows are part of the bar. The

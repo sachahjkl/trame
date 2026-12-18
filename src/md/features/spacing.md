@@ -155,6 +155,6 @@ column. A program's own font must use the same picker and layout.
 A ratio alone wastes space beside short labels on small windows. Let
 the column borrow that space for a family name and its feature button.
 
-Keep the right resize target outside the settings scroll bar. Take its
-width from the trailing page margin so the value column does not move.
-Clearing the corner alone leaves a thin arrow under the side grip.
+Keep the scroll bar flush with the page edge. Shorten it only where it
+meets the corner grip. A side resize target must yield to the visible
+bar instead of taking space from the page.
