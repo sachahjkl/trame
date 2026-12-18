@@ -455,3 +455,23 @@ The shorter deadline reduced the late fraction in each run. At 1080p and 144 Hz,
 from request to presentation alone was 7.25 ms. This already exceeds the 6.94 ms budget.
 It includes compositor scheduling and is not a GPU timestamp.
 Headless modes use a software timer. These results do not measure scanout on a physical monitor.
+
+### Cached monitor mode in Plume
+
+Plume `9171dc7` selected its wake deadline from the cached monitor mode.
+The control was Plume `d3e1fc4`, with a fixed 8 ms deadline. Both used Trame `808f915b`.
+The private probe recorded 8 ms at 60 Hz, 4 ms at 120 and 144 Hz, and 1 ms on the last frame.
+The comparison alternated which binary ran first. Each mode used one cold and four warm openings per binary.
+Wayland reported a presentation for each of the 1,979 tracked frames across the 60 openings.
+
+| Size | Hz | Fixed late | Adaptive late | Adaptive warm p95 (ms) | Cold command to snapshot / first effect (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1280 × 720 | 60 | 0/84 | 0/84 | 16.06 | 100.14 / 116.19 |
+| 1280 × 720 | 120 | 12/156 | 0/160 | 8.05 | 75.72 / 84.89 |
+| 1280 × 720 | 144 | 66/180 | 33/193 | 7.49 | 72.13 / 81.49 |
+| 1920 × 1080 | 60 | 0/80 | 0/80 | 16.06 | 90.14 / 106.18 |
+| 1920 × 1080 | 120 | 93/134 | 79/136 | 10.37 | 87.74 / 101.03 |
+| 1920 × 1080 | 144 | 129/135 | 97/148 | 10.55 | 75.88 / 89.80 |
+
+The adaptive deadline kept the warm 60 Hz result and met the warm 120 Hz budget at 720p.
+Both resolutions exceeded the 144 Hz budget. At 1080p most warm intervals also exceeded the 120 Hz budget.
