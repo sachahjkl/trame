@@ -45,6 +45,12 @@ The sheen is zero in both cases. Elsewhere, keep the original grouping of the tw
 Adding the fine contribution to the lower bound instead can change the rounded rank.
 Compare complete frames because adjacent pixels in a SIMD group can take different branches.
 
+After sampling, a fully revealed live overlay has zero alpha. Return transparent black even if a
+sheen remains: the application shader wrapper multiplies the colour by that zero alpha.
+With two surfaces, the incoming sample still matters. At the other endpoint, skip mixing only
+for an opaque outgoing sample without sheen. Keep its filtered and displaced coordinates and
+convert to linear light as usual. These are exact endpoints, not thresholds on the animation clock.
+
 For Wave, compare the overlay with the incoming draw alone. Use a fixed number of horizontal bands
 to approximate the transparent ellipse. The row farthest from the origin bounds each band's cut.
 Keep the original shader coordinates and shared clip boundaries so adjacent bands never overlap.
