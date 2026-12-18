@@ -1,5 +1,10 @@
 # Views: one content, four presentations
 
+An internal window and a floating dock panel use the same radius at all four corners.
+The floating dock frame uses the dialog radius, as does its border over the dock content.
+The resize dots sit inside the frame. The rectangular resize targets keep their size.
+An internal window with the square option keeps all four corners square.
+
 An external window can use its header tools as a tab strip. Keep the system caption and window buttons.
 Use the same baseline as an attached strip. A dark dialog header separates a tab from its content.
 Only the visible title gives way. The window and its accessibility tree still identify the view.

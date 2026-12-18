@@ -46,7 +46,7 @@ DOCK_MIN_EM :: PANE_MIN_EM // the least a side of a split keeps (em)
 DOCK_GRIP_EM :: 1.1 // a floating panel's resize grip (em, square)
 DOCK_GRIP_DOTS :: 3 // the grip's rows of dots
 DOCK_GRIP_DOT_PITCH_PX :: 3 // between them (logical px)
-RESIZE_GRIP_BEVEL_PAST_PX :: 5 // the grip's bevel reaches this far past the corner's size, up and left: its box with it (logical px)
+RESIZE_GRIP_EXTENSION_PX :: 5 // extend the bottom-right hit target inward (logical px)
 DOCK_MENU_WIDTH_EM :: 15
 DOCK_INSERT_PX :: 2 // the line where a dragged tab goes in a strip (logical px)
 DOCK_PREVIEW_BORDER_PX :: 2 // the preview's outline (logical px)
@@ -510,7 +510,7 @@ dock_cycle :: proc(d: ^Dock, leaf: i32, forward: bool, on_tab: bool) {
 
 // A tree: its handles first (a drag moves the stacks of this frame), then its stacks.
 @(private)
-dock_build_tree :: proc(d: ^Dock, root: i32) {
+dock_build_tree :: proc(d: ^Dock, root: i32, resize_grip: Key = 0) {
 	Handle :: struct { split: i32, box: ^Box }
 	handles := collections.array_make(Handle, d.nodes.count, context.temp_allocator)
 	serial  := d.serial
@@ -531,7 +531,7 @@ dock_build_tree :: proc(d: ^Dock, root: i32) {
 		}
 	}
 
-	for l in dock_leaves(d, root) { if dock_node_visible(d, l) { dock_build_leaf(d, l) } }
+	for l in dock_leaves(d, root) { if dock_node_visible(d, l) { dock_build_leaf(d, l, resize_grip) } }
 }
 
 // A split's handle: pane_split's, the second side the pane.
@@ -576,7 +576,7 @@ dock_stack_label :: proc(d: ^Dock, leaf: i32) -> string {
 }
 
 @(private)
-dock_build_leaf :: proc(d: ^Dock, leaf: i32) {
+dock_build_leaf :: proc(d: ^Dock, leaf: i32, resize_grip: Key) {
 	tabs := dock_tabs(d, leaf)
 	if len(tabs) == 0 do return // (the empty main stack: nothing but its room, a drop target)
 	em       := d.metrics.em
@@ -656,6 +656,7 @@ dock_build_leaf :: proc(d: ^Dock, leaf: i32) {
 	br := dock_body_rect(d, leaf)
 	next({fixed_x = br.min.x, fixed_y = br.min.y, width = px(br.max.x - br.min.x), height = px(br.max.y - br.min.y), axis = .Y})
 	body := build_box({.Clip}, dock_body_id(a))
+	body.resize_grip = resize_grip
 	// (a panel with a surface of its own: its body painted with it, the program paints no ground of its own under it)
 	if shown_surface.ground.a > 0 {
 		body.flags += {.Draw_Background}
@@ -764,27 +765,29 @@ dock_do_pending :: proc(d: ^Dock) {
 dock_build_float :: proc(d: ^Dock, root: i32) {
 	r  := dock_float_rect(d, root, d.metrics)
 	em := d.metrics.em
-	next({fixed_x = r.min.x, fixed_y = r.min.y, width = px(r.max.x - r.min.x), height = px(r.max.y - r.min.y), cursor = platform.Cursor.Arrow})
+	style := Style_Mod {fixed_x = r.min.x, fixed_y = r.min.y, width = px(r.max.x - r.min.x), height = px(r.max.y - r.min.y),
+		radius = shape_of(.Dialog) * em}
+	next(style)
 	frame: ^Box
 	if tags("floating") { frame = build_box({ .Clickable, .Draw_Background, .Draw_Border, .Draw_Shadow, .Plate }, fmt.temp("###dock_float_{}", root)) } // (Clickable: what is under it gets no press)
-	frame.square_corners = {.Bottom_Right} // (the grip's corner, its bevel filling it: square by choice of the design, kept so)
+	frame.cursor = .Arrow
 	a11y_set(frame, {role = .Group, name = dock_stack_label(d, dock_leaves(d, root)[0]), role_description = i18n.tr("floating panel")})
 	// The panels are not its children, and are drawn after it, square: within its corners from here to the box that closes it, whose
 	// border goes over them.
 	frame.custom = dock_float_clip
-	dock_build_tree(d, root)
-	next({fixed_x = r.min.x, fixed_y = r.min.y, width = px(r.max.x - r.min.x), height = px(r.max.y - r.min.y)})
+	grip_id := dock_grip_id(root)
+	dock_build_tree(d, root, key_from_string(d.space_key, grip_id))
+	next(style)
 	if tags("floating") {
 		end := build_box({.Draw_Border}, fmt.temp("###dock_float_end_{}", root))
-		end.square_corners = frame.square_corners
-		end.custom         = dock_float_unclip
+		end.custom = dock_float_unclip
 	}
-	g := math.round(DOCK_GRIP_EM * em) + RESIZE_GRIP_BEVEL_PAST_PX * scale() // (the bevel's square: resize_grip_draw)
+	g := math.round(DOCK_GRIP_EM * em) + RESIZE_GRIP_EXTENSION_PX * scale()
 	// (the corner's own cursor, as a window's bottom right corner and a dialog's grip have it: se-resize is in every theme, and
 	// nwse-resize is not; a theme without it fell back to a name some themes draw the other way, bd_double_arrow)
 	next({fixed_x = r.max.x - g, fixed_y = r.max.y - g, width = px(g), height = px(g), cursor = platform.Cursor.Resize_SE})
-	gb := build_box({.Clickable}, dock_grip_id(root))
-	resize_grip_paint(gb, signal(gb))
+	gb := build_box({.Clickable}, grip_id)
+	resize_grip_paint(gb, frame, signal(gb))
 }
 
 @(private)
@@ -793,16 +796,14 @@ dock_float_clip :: proc(b: ^Box, _: rawptr, dc: ^draw.Context) { clip_inside_pus
 @(private)
 dock_float_unclip :: proc(_: ^Box, _: rawptr, dc: ^draw.Context) { draw.pop_clip(dc) }
 
-// A resize grip in the bottom right corner of a dialog or a floating panel (the corner is square): a darker bevel cut across
-// the corner, and dots on it. The bevel sets the dots off the surface whatever its colour.
 @(private)
-Resize_Grip_Draw :: struct { dots, shade: Color }
+Resize_Grip_Draw :: struct { frame: ^Box, dots: Color }
 
 @(private)
-resize_grip_paint :: proc(b: ^Box, sig: Signal) {
-	gd      := frame_new(Resize_Grip_Draw)
-	gd.dots  = sig.hovering || sig.dragging ?color("accent"): color("weak text")
-	gd.shade = color("resize_grip shade")
+resize_grip_paint :: proc(b, frame: ^Box, sig: Signal) {
+	frame.resize_grip = b.key
+	gd := frame_new(Resize_Grip_Draw)
+	gd^ = {frame, sig.hovering || sig.dragging ?color("accent"): color("weak text")}
 	b.custom, b.custom_user = resize_grip_draw, gd
 }
 
@@ -810,26 +811,17 @@ resize_grip_paint :: proc(b: ^Box, sig: Signal) {
 resize_grip_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 	gd := (^Resize_Grip_Draw)(user)
 	s  := max(math.round(scale()), 1)
-	// inside the surface's border (its parent draws it after this), as far up and left as the grip's box goes: the box is the
-	// bevel's square, so that all of what is drawn takes the press, with its cursor (a bevel past its box gave the edges'
-	// cursors on its upper part)
-	r := Rect {b.rect.min, b.rect.max - s}
-	g := r.max.x - r.min.x
-	// the bevel: a band as wide as the corner, one edge along the cut, clipped to the corner (an antialiased cut at 45°)
-	h   := g * math.SQRT_TWO * 0.5 // half the band's width
-	n   := Vec2 {1, 1} / math.SQRT_TWO // across the cut, toward the corner
-	d   := Vec2 {-1, 1} / math.SQRT_TWO // along the cut
-	mid := Vec2 {r.max.x - g * 0.5, r.max.y - g * 0.5} + n * h
-	draw.push_clip(dc, {r.max - g, r.max})
-	draw.line(dc, mid - d * 2 * g, mid + d * 2 * g, 2 * h, gd.shade)
-	draw.pop_clip(dc)
-	pitch := DOCK_GRIP_DOT_PITCH_PX * s
-
-	for i in 0..<DOCK_GRIP_DOTS {
-		for j in 0..=i {
-			x := r.max.x - 2 * s - f32(j) * pitch
-			y := r.max.y - 2 * s - f32(i - j) * pitch
-			draw.rect(dc, {{x - s, y - s}, {x, y}}, gd.dots)
+	frame_size := gd.frame.rect.max - gd.frame.rect.min
+	radius := min(box_drawn_radii(gs(), gd.frame)[int(Corner.Bottom_Right)], min(frame_size.x, frame_size.y) * 0.5)
+	// Fit the outermost dot inside the arc at 45 degrees. The other dots are farther from the corner.
+	margin := max(3 * s, math.ceiling(radius * (1 - 1 / math.SQRT_TWO) + border_inset(gd.frame) + s))
+	pitch  := DOCK_GRIP_DOT_PITCH_PX * s
+	size   := b.rect.max - b.rect.min
+	for row in 0..<DOCK_GRIP_DOTS {
+		if margin + f32(row) * pitch + s > min(size.x, size.y) do break
+		for column in 0..=row {
+			edge := b.rect.max - Vec2 {margin + f32(column) * pitch, margin + f32(row - column) * pitch}
+			draw.rect(dc, {edge - s, edge}, gd.dots)
 		}
 	}
 }

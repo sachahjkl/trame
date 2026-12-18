@@ -133,6 +133,7 @@ with its panel.
   shows where it goes (also how a tab moves along its own strip). Let go anywhere else, it floats there, as large as its
   stack was (at most `DOCK_FLOAT_DEFAULT_EM`). **Escape** cancels the drag: nothing moves when the button goes up.
 - **A floating panel** is an overlay of the dock space with a frame and a shadow, inside the application's window.
+  The bottom-right dots mark the resize grip inside the rounded frame.
 - **A window of its own** (`Dock_Options.windows`): the menu's *Open in a window* lets the panel go, as a close does, and
   `Dock_Result.windowed` names it in that frame. The app opens the window (another `host.Host` on the same `Shared`,
   with its `ui.State`) and builds the panel's content there; when that window closes, `dock_add` brings the panel back.

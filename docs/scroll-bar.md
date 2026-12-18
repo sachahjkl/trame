@@ -61,6 +61,9 @@ short of the vertical one, both inside the box's border. In a box with rounded c
 from each corner. `.Scrollbar_None`: a box that scrolls with no bar and no room for one (a table's titles, which follow
 its rows; a strip).
 
+If a bar or its click margin reaches a resize grip, the bar ends before the grip.
+The bar keeps its width and the content keeps its usual room.
+
 **Nothing is drawn under a bar.** While a bar shows, the scroll box's layout keeps its room: the content is laid out in
 the box less the bar (a `fill()` row ends at the bar, a row's right-aligned words and buttons stay left of it), and a box
 sized by its children grows by it. This holds for every scroll box (lists, tables, menus, the palette, markdown, the

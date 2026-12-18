@@ -7,6 +7,8 @@ children, while menus and popovers remain separate children of the window root.
 The panel uses the normal box clip: its own face and outside shadow are drawn separately from its contents.
 Tab overhang can widen a strip's clip within the panel. It cannot widen the panel's clip.
 Resize grips stay inside the panel and keep priority over its contents.
+The bottom-right corner uses the panel's normal radius. Move the dots inward as that radius grows.
+The visible curve and the dots do not change the rectangular resize targets.
 
 The window caps the panel size on both axes. If the usual margins leave no room, the margins give way.
 The configured minimum size applies up to the available size. A temporary window constraint does not

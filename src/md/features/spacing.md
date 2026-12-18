@@ -154,3 +154,7 @@ its useful minimum no longer fits. A font's feature button shares its
 column. A program's own font must use the same picker and layout.
 A ratio alone wastes space beside short labels on small windows. Let
 the column borrow that space for a family name and its feature button.
+
+Keep the right resize target outside the settings scroll bar. Take its
+width from the trailing page margin so the value column does not move.
+Clearing the corner alone leaves a thin arrow under the side grip.

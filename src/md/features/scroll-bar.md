@@ -4,6 +4,10 @@ A framed plate owns an inner rim as well as its border. Its frame is painted las
 line for that rim outside the bar so it cannot paint over the thumb. Keep the full track width
 and move the content boundary with the bar. Overlay bars move too but reserve no content space.
 
+A resize grip owns its full hit rectangle. If a bar or its grab margin enters that rectangle,
+end the bar before the grip. Compute the track, thumb, arrows and hit targets from that shorter
+rectangle. Keep the bar's width and content room. A bar clear of the grip keeps both endpoints.
+
 How a program uses it is in [docs/scroll-bar.md](../../../docs/scroll-bar.md). This file keeps the reasons. The code is
 `src/ui/scrollbar.fm`; a text area places its own bars (`src/ui/text_edit.fm`) and draws them with the same code.
 

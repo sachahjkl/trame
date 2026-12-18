@@ -173,6 +173,7 @@ ui.view_register(&app.views, "files", files_view, {
   Its grips never resize the rail.
 - `View_Floating_Options`: set `edge` for the first internal window without saved geometry (nil centres it).
   Use `square` for square corners and `dense` for a compact header.
+  The bottom-right dots sit inside the frame without changing the resize target.
 - For computed registrations, call `ui.view_options_valid(o)` before `view_register`. Invalid options fail an assertion
   at registration and cannot register a view. Choose one panel extent: `extent_em` for all edges,
   `extent_frac` for a share, or `size_em = {16, 10}` for 16 em on the sides and 10 em above or below.
@@ -266,8 +267,9 @@ browser, the key recorder. A box wholly transparent (`transparency` 1) is not dr
   The panel clips its contents on all four sides. Menus and popovers can extend outside the panel.
   The scrim takes clicks outside the panel and other overlays.
 - `resizable`: the user resizes it by its edges and corners; it stays centred. A double click on an edge goes back to
-  `width_em` × `height_em`. The size is remembered when the grip is let go. Its bottom right corner is square, with the
-  resize grip in it. With `top`, its bottom edge follows the pointer and its top has no grips.
+  `width_em` × `height_em`. Trame remembers the size when the user releases the grip.
+  The bottom-right dots mark the grip inside the rounded corner. With `top`, the bottom edge follows the pointer.
+  The top has no grips.
 - If `height_em` is 0, the dialog opens as tall as its content, up to the space available in the window.
 - Several dialogs can be open; the one opened last is on top. It has the keyboard: Tab goes round its own stops,
   Escape and Ctrl+W close it. A dialog that opens takes the focus, and gives it back when it closes, unless something
