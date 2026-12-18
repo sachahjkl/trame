@@ -5,11 +5,16 @@
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
+#import "std:slice"
 #import "std:strings"
 
 @(private) TEXT_WIDTH_REQUESTS_PER_BUILD :: 16
 @(private) TEXT_WIDTH_CACHE_TARGET :: 512
 @(private) TEXT_WIDTH_CACHE_RETAIN_BUILDS :: 2
+@(private) TEXT_PAINT_BUCKETS :: 64
+@(private) TEXT_PAINT_SLOTS :: 4
+@(private) TEXT_PAINT_MAX_BYTES :: 1024
+@(private) TEXT_PAINT_MAX_GLYPHS :: 512
 
 @(private)
 Overlay_Text_Kind :: enum { Width, Shape, Breaks }
@@ -31,9 +36,23 @@ Overlay_Text_Request :: struct {
 }
 
 @(private)
+Overlay_Text_Paint_Entry :: struct {
+	key:    Overlay_Text_Key,
+	epoch:  u32,
+	glyphs: []font.Glyph_Pos,
+}
+
+@(private)
+Overlay_Text_Paint_Bucket :: struct {
+	entries: [TEXT_PAINT_SLOTS]Overlay_Text_Paint_Entry,
+	next:    int,
+}
+
+@(private)
 Overlay_Text_Widths :: struct {
 	cache: collections.Map(Overlay_Text_Key, ^Overlay_Text_Job),
 	oldest, newest: ^Overlay_Text_Job,
+	paint:          [TEXT_PAINT_BUCKETS]Overlay_Text_Paint_Bucket,
 	requests:       [TEXT_WIDTH_REQUESTS_PER_BUILD]Overlay_Text_Request,
 	count:   int,
 	retry:   bool,
@@ -90,12 +109,49 @@ overlay_text_width_status :: proc(s: ^State, face: font.Font_Id, size: f32, text
 @(private)
 overlay_text_shape :: proc(s: ^State, face: font.Font_Id, size: f32, text: string) -> font.Shaped {
 	if s.fonts == nil || len(text) == 0 || size <= 0 do return {}
-	key := Overlay_Text_Key {.face, .size, .text, kind = .Shape}
-	job := overlay_text_job_find(s, key)
-	if job != nil && job.delivered do return job.shaped
-	shaped, pending := font.shape_ready(s.fonts, face, size, text, allocator = context.temp_allocator)
-	if pending && job == nil { overlay_text_request(s, key, 0) }
+	shaped, _ := overlay_text_shape_status(s, {.face, .size, .text, kind = .Shape})
 	return shaped
+}
+
+@(private = "file")
+overlay_text_shape_status :: proc(s: ^State, key: Overlay_Text_Key) -> (font.Shaped, bool) {
+	job := overlay_text_job_find(s, key)
+	if job != nil && job.delivered do return job.shaped, false
+	shaped, pending := font.shape_ready(s.fonts, key.face, key.size, key.text, allocator = context.temp_allocator)
+	if pending && job == nil { overlay_text_request(s, key, 0) }
+	return shaped, pending
+}
+
+// Paint consumes the slice before another lookup can replace it.
+@(private)
+overlay_text_paint_glyphs :: proc(s: ^State, face: font.Font_Id, size: f32, text: string) -> []font.Glyph_Pos {
+	if s.fonts == nil || len(text) == 0 || size <= 0 do return nil
+	if len(text) > TEXT_PAINT_MAX_BYTES do return overlay_text_shape(s, face, size, text).glyphs
+
+	key := Overlay_Text_Key {.face, .size, .text, kind = .Shape}
+	epoch := font.word_source_epoch(s.fonts)
+	bucket := &s.overlay_text_widths.paint[collections.hash_any_key(key) % TEXT_PAINT_BUCKETS]
+	for &entry in bucket.entries {
+		if entry.epoch == epoch && collections.equal_any_key(entry.key, key) do return entry.glyphs
+	}
+
+	shaped, pending := overlay_text_shape_status(s, key)
+	glyphs := shaped.glyphs
+	if pending || len(glyphs) > TEXT_PAINT_MAX_GLYPHS || epoch != font.word_source_epoch(s.fonts) do return glyphs
+
+	allocator := os.heap_allocator()
+	owned_text := strings.clone(text, allocator) or { return glyphs }
+	owned_glyphs := slice.clone(glyphs, allocator) or {
+		memory.free(owned_text, allocator)
+		return glyphs
+	}
+	entry := &bucket.entries[bucket.next]
+	memory.free(entry.key.text, allocator)
+	memory.free(entry.glyphs, allocator)
+	key.text = owned_text
+	entry^ = {.key, .epoch, glyphs = owned_glyphs}
+	bucket.next = (bucket.next + 1) % TEXT_PAINT_SLOTS
+	return owned_glyphs
 }
 
 @(private)
@@ -286,6 +342,14 @@ overlay_text_job_release :: proc(job: ^Overlay_Text_Job) {
 @(private)
 overlay_text_width_destroy :: proc(s: ^State) {
 	widths := &s.overlay_text_widths
+
+	for &bucket in widths.paint {
+		for &entry in bucket.entries {
+			memory.free(entry.key.text, os.heap_allocator())
+			memory.free(entry.glyphs, os.heap_allocator())
+		}
+		bucket = {}
+	}
 
 	for request in widths.requests[:widths.count] { memory.free(request.key.text, os.heap_allocator()) }
 

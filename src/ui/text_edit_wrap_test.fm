@@ -342,9 +342,12 @@ rich_paragraph_resolves_widths_and_clusters_off_the_build_thread :: proc(t: ^tes
 	draw_bytes: [4]u8
 	draw_length  := font.encode_utf8(draw_bytes, 0xD0001)
 	painted_text := strings.clone(string(draw_bytes[:draw_length]), context.temp_allocator) or_else ""
+	draw_key     := Overlay_Text_Key {face = f.ui_font, size = 15, text = painted_text, kind = .Shape}
+	bucket       := &f.s.overlay_text_widths.paint[collections.hash_any_key(draw_key) % TEXT_PAINT_BUCKETS]
 	f.s.overlay_text_widths.drawing = true
-	_ = overlay_text_shape(&f.s, f.ui_font, 15, string(draw_bytes[:draw_length]))
+	_ = overlay_text_paint_glyphs(&f.s, f.ui_font, 15, string(draw_bytes[:draw_length]))
 	f.s.overlay_text_widths.drawing = false
+	testing.expect_value(t, bucket.next, 0)
 	draw_bytes[0] = 0
 
 	build_frame(&f.s, parameters, runs[:], draw_text)
@@ -362,8 +365,81 @@ rich_paragraph_resolves_widths_and_clusters_off_the_build_thread :: proc(t: ^tes
 		job, found := collections.get(&f.s.overlay_text_widths.cache, key)
 		testing.expect(t, found && job.delivered, "the worker also prepares DirectWrite line breaks")
 	}
-	draw_key := Overlay_Text_Key {face = f.ui_font, size = 15, text = painted_text, kind = .Shape}
-	testing.expect(t, collections.has(&f.s.overlay_text_widths.cache, draw_key), "the queue owns text requested while drawing")
+	start = temporal.monotonic_now()
+	for sync.wait_group_count(&f.s.font_jobs) != 0 && temporal.monotonic_since(start) < 2 * temporal.Second {
+		_ = drain_posts(&f.s)
+		threads.yield()
+	}
+
+	widths := &f.s.overlay_text_widths
+	job, found := collections.get(&widths.cache, draw_key)
+	if !testing.expect(t, found && job.delivered, "the draw request owns its text and delivers its glyphs") do return
+	glyphs := overlay_text_paint_glyphs(&f.s, f.ui_font, 15, painted_text)
+	if !testing.expect(t, len(glyphs) > 0, "delivered glyphs can be painted") do return
+	testing.expect(t, raw_data(glyphs) != raw_data(job.shaped.glyphs), "the paint cache owns a copy")
+	glyph := glyphs[0]
+	collections.remove(&widths.cache, draw_key)
+	overlay_text_job_unlink(widths, job)
+	overlay_text_job_release(job)
+	reused := overlay_text_paint_glyphs(&f.s, f.ui_font, 15, painted_text)
+	testing.expect(t, raw_data(reused) == raw_data(glyphs) && reused[0] == glyph, "paint survives worker cache eviction")
+}
+
+@(test)
+rich_paint_glyphs_reuse_ready_text_until_the_source_changes :: proc(t: ^testing.T) {
+	f: Wrap_Fixture
+	if !testing.expect(t, wrap_fixture_open(&f), "fonts") do return
+	defer wrap_fixture_close(&f)
+	if font.backend(&f.fonts) == .Dwrite do return // The worker path is covered by the deferred shape test.
+	mono, loaded := font.load_embedded(&f.fonts, font.FALLBACK_MONO_DATA)
+	if !testing.expect(t, loaded, "second face") do return
+
+	bytes := [2]u8 {'A', 'B'}
+	glyphs := overlay_text_paint_glyphs(&f.s, f.ui_font, 15, string(bytes[:]))
+	if !testing.expect(t, len(glyphs) == 2, "ready glyphs") do return
+	bytes[0] = 'D'
+	changed := overlay_text_paint_glyphs(&f.s, f.ui_font, 15, string(bytes[:]))
+	if !testing.expect(t, len(changed) == 2, "changed glyphs") do return
+	testing.expect(t, changed[0].id != glyphs[0].id, "a same-length text change paints new glyphs")
+
+	resized := overlay_text_paint_glyphs(&f.s, f.ui_font, 21, "AB")
+	restyled := overlay_text_paint_glyphs(&f.s, mono, 15, "AB")
+	testing.expect(t, len(resized) == 2 && resized[0].advance > glyphs[0].advance, "size changes positions")
+	testing.expect(t, len(restyled) == 2 && restyled[0].face == mono, "face changes glyphs")
+
+	font.word_resolution_changed(&f.fonts)
+	reused := overlay_text_paint_glyphs(&f.s, f.ui_font, 15, "AB")
+	testing.expect(t, raw_data(reused) == raw_data(glyphs), "new input storage and unrelated resolutions keep the same glyphs")
+	font.clear_word_cache(&f.fonts)
+	new_epoch := overlay_text_paint_glyphs(&f.s, f.ui_font, 15, "AB")
+	testing.expect(t, len(new_epoch) == 2 && raw_data(new_epoch) != raw_data(reused), "a source epoch change reshapes the text")
+}
+
+@(test)
+rich_paint_glyphs_replace_only_a_bounded_set :: proc(t: ^testing.T) {
+	f: Wrap_Fixture
+	if !testing.expect(t, wrap_fixture_open(&f), "fonts") do return
+	defer wrap_fixture_close(&f)
+	if font.backend(&f.fonts) == .Dwrite do return
+
+	key := Overlay_Text_Key {face = f.ui_font, size = 15, text = "AA", kind = .Shape}
+	bucket_index := collections.hash_any_key(key) % TEXT_PAINT_BUCKETS
+	bucket := &f.s.overlay_text_widths.paint[bucket_index]
+	_ = overlay_text_paint_glyphs(&f.s, key.face, key.size, key.text)
+	painted := 1
+	for index in 1..<26 * 26 {
+		bytes := [2]u8 {u8('A' + index / 26), u8('A' + index % 26)}
+		key.text = string(bytes[:])
+		if collections.hash_any_key(key) % TEXT_PAINT_BUCKETS != bucket_index do continue
+		_ = overlay_text_paint_glyphs(&f.s, key.face, key.size, key.text)
+		painted += 1
+		if painted == TEXT_PAINT_SLOTS + 1 do break
+	}
+	testing.expect_value(t, painted, TEXT_PAINT_SLOTS + 1)
+	testing.expect_value(t, bucket.next, 1)
+	for entry in bucket.entries {
+		testing.expect(t, entry.key.text != "" && entry.key.text != "AA", "a full bucket replaces its oldest entry")
+	}
 }
 
 @(private = "file")

@@ -55,6 +55,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/rich-paint.md](features/rich-paint.md): bounded reuse of positioned glyphs for visible rich text.
+
 - [infrastructure/reveal-bench.md](infrastructure/reveal-bench.md): how to measure the cost of a reveal over a live view.
 
 - [features/live-update.md](features/live-update.md): application identity, update handoff and presentation

@@ -149,6 +149,9 @@ asks `ui.styled_face(face, bold, italic)` and gets the same (a toast's title, a 
 `rich_layout`, `rich_text` (the whole text), `rich_index_at` (hit test), `rich_caret`, `rich_range_rects`,
 `rich_link_at`. Example: `examples/markdown`.
 
+Rich paragraph painting reuses ready glyph positions across frames in a bounded window cache.
+Selection and hit testing still use shaped clusters. See [rich paint intent](../src/md/features/rich-paint.md).
+
 **Selecting text outside fields** (`src/ui/selection.fm`, the rule in `src/md/features/text-selection.md`). Every
 text a person reads as content is selectable; a control's label is not. `paragraph` and `rich_paragraph` are
 selectable by default (`selectable = false`: a control's part, as a list row's lit name); `label` is not (most labels
