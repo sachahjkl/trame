@@ -169,3 +169,40 @@ Those runs do not establish a caller-time improvement. In the first paired run, 
 The 36 before/after PNGs of the five effects and the Wave overlay matched byte for byte at 640×360 and 1280×720.
 The 12 pairs of overlay PNGs from the published command also matched at the four physical sizes in the table.
 The two shader binaries and their fingerprint are unchanged. The shader tool's check, `spirv-val`, `dxv` and the seven transition tests passed.
+
+## Eight bands and pixel-aligned images
+
+Compare the four-strip renderer at `f526ad07` with the eight-band renderer using the same updated benchmark.
+Build both in release mode. Use the same two Tower captures before and after the signed update.
+Run each binary separately with `LP_NUM_THREADS=4` and `16`, at `-size:1920x1080` and `-size:2560x1440`.
+Pass `-scale:1 -only:wave_overlay,wave_corner,live_only -frames:32` and the two PNG arguments above.
+The corner case starts at (94%, 97%), near a status bar action. The other overlay starts at (28%, 35%).
+The baseline ran first at 1080p and second at 1440p. These are separate runs, not paired samples.
+
+Vulkan timestamps on llvmpipe (LLVM 21.1.8, 256 bits) measure software rendering.
+All times are milliseconds. Counts are frames above the 60/120/144 Hz budgets after the change.
+
+| Threads | Size | Case | GPU median before → after | GPU p95 | Over budget | Caller median |
+|---:|---|---|---:|---:|---:|---:|
+| 4 | 1920x1080 | wave_overlay | 26.900 → 20.654 | 31.247 | 31/32/32 | 21.044 |
+| 4 | 1920x1080 | wave_corner | 28.386 → 21.756 | 31.250 | 29/32/32 | 22.221 |
+| 4 | 1920x1080 | live_only | 20.081 → 16.687 | 16.956 | 18/32/32 | 16.874 |
+| 4 | 2560x1440 | wave_overlay | 48.391 → 36.599 | 55.291 | 32/32/32 | 36.868 |
+| 4 | 2560x1440 | wave_corner | 49.938 → 38.139 | 55.279 | 32/32/32 | 39.107 |
+| 4 | 2560x1440 | live_only | 35.169 → 29.674 | 30.057 | 32/32/32 | 29.861 |
+| 16 | 1920x1080 | wave_overlay | 12.437 → 9.435 | 14.436 | 0/22/32 | 9.922 |
+| 16 | 1920x1080 | wave_corner | 12.566 → 10.146 | 14.142 | 0/23/32 | 10.338 |
+| 16 | 1920x1080 | live_only | 8.772 → 7.737 | 7.941 | 0/0/32 | 7.827 |
+| 16 | 2560x1440 | wave_overlay | 21.635 → 17.023 | 25.050 | 17/32/32 | 17.281 |
+| 16 | 2560x1440 | wave_corner | 22.364 → 17.827 | 25.202 | 19/32/32 | 18.152 |
+| 16 | 2560x1440 | live_only | 15.752 → 13.751 | 14.091 | 0/32/32 | 13.841 |
+
+Both origins met the 60 Hz budget at 1080p with 16 threads on both clocks.
+At 1440p the corner case exceeded 16.67 ms on 19 GPU samples and 21 caller samples.
+Neither overlay met the 120 or 144 Hz budget throughout a run. These figures exclude display presentation.
+
+The two RGBA captures occupied 16,588,800 bytes at 1080p and 29,491,200 bytes at 1440p.
+Texture payloads occupied the same amounts. The bands use a fixed stack array and no extra textures.
+The 36 PNG pairs matched at 20%, 50% and 80% for both origins and the incoming image alone,
+at 960×540 and 1280×720 with both scales. The fractional-scale test also compares 99% with the full shader.
+At 1440p and 2×, the eight bands covered 959,323 pixels at 50%, down from 1,500,342 with four strips.

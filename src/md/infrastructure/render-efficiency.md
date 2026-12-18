@@ -505,3 +505,15 @@ If any spans are volatile, collect their IDs in a set. Scan the cuts up to the c
 drew. Empty spans and drawing after the capture leave the cache eligible. Hash the background once if it is eligible.
 
 Keep the blur and its precision. Do not retain an unfiltered copy or freeze a changing background.
+
+## Pixel-aligned capture images
+
+A direct, square-corner image drawn one texel per physical pixel has full coverage within its integer bounds.
+Skip the rectangle distance calculation for whole textures drawn directly to the frame. Test alignment after applying
+the scale and translation, so a 2× logical scale can still draw one texel per physical pixel. Clips still apply their
+own coverage. A recorded picture can move off the pixel grid at replay, so keep its normal image path.
+
+On lavapipe (Mesa 26.1.8), two 120-frame runs of `render_bench -only:live_only` with the Tower captures gave GPU
+medians of 4.12–4.16 ms before and 3.55–3.56 ms after at 1280×720. At 2560×1440 they went from 16.25–16.32 ms to
+14.12–14.21 ms. All six PNGs matched byte for byte. Adding `FLAG_IMAGE_NEAREST` kept the PNGs identical but took
+3.77–4.05 ms and 15.27–15.56 ms, respectively. Keep the requested sampler.

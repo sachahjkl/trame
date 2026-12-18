@@ -5,6 +5,14 @@ It checks the recorded draw type so a missing shader cannot make an effect look 
 Reduced motion and the missing-shader fallback share the fade. Keep both cases to detect a change in either path.
 An overlay case uses a prepared image as the live frame's draw input so the outgoing-only path also runs.
 
+For Wave, compare the overlay with the incoming draw alone. Use a fixed number of horizontal bands
+to approximate the transparent ellipse. The row farthest from the origin bounds each band's cut.
+Keep the original shader coordinates and shared clip boundaries so adjacent bands never overlap.
+When the last band disappears, keep only the incoming draw. A full rectangle at that point wastes a frame.
+The benchmark distinguishes this case from an image fallback by the number of recorded instances.
+An early shader return outside the halo was slower on lavapipe: it still ran the fragment wrapper.
+Also measure an origin near the lower right. A status bar action leaves much of the ellipse outside the window.
+
 Preload the immutable pixels and warm the renderer before timing. Use the same spread of active phases in each case.
 Record caller elapsed time and query timestamps for each frame. Wait outside the caller interval so query coverage is explicit.
 Separate the counts by clock. They describe the benchmark's work, not presentation deadlines.
