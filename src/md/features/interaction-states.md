@@ -88,24 +88,25 @@ angle". A row now draws its face as a control does, inside its box (row_face.fm)
   Machined: a low plate, its top lit and its bottom shaded, faint under the pointer, stronger when selected. Edged: the
   same drawn crisp, a lit hairline on top and a shade line under it. Pressed, the light turns over (lit_face's sunk).
 - **Selected.** The selection's tint (`selected`, or `weak_selected` when the list does not have the keyboard or the
-  window is not the user's) is the face at rest; under the pointer it lifts one step (face_step), as before. A
-  navigation's row (a sidebar's page, a file browser's place: tag `nav`) adds a short rounded bar of the accent at the
-  face's leading edge (theme: `row_mark`), on a calmer tint (`nav selected background`): the bar says where the user
-  is, and a weak text on the face (the palette's keys) stays readable, which the palette's old well was made for. Lists
-  and tables have no bar: their content starts close to the face's edge,
-  a bar there met the icons, and the strong and weak tints already say whether the list has the keyboard.
+  window is not the user's) is the face at rest. Under the pointer it lifts one step (`face_step`). Navigation rows
+  use `nav selected background` at the same default strength as menu selections. The fill shows the current row
+  without a separate mark. The selection ink keeps details such as the palette's shortcut keys readable.
 - **A row's ground stays square.** A list's zebra stripe and a row's own tint (`list_row`'s `tint`) are not a state:
   they run from edge to edge, row under row, and the face is drawn over them.
 
 Hover and selection animate as every face: hot_t with the theme's ease, the background's colour cross-fade; with the
 animations off, they jump.
 
-The palette's rows, a dialog's choice rows (`choice_row`) and the font picker's drew their selection as a well with a bar
-of the accent, square and full width: they are rows of the same kind, and draw the same face now (with the bar: they
-are what the keyboard moves through, a navigation).
+The command palette, a dialog's choice rows (`choice_row`) and the font picker all use the navigation selection face.
+The focus ring continues to show which control has keyboard focus.
+The DevTools timeline report follows the same rule: the current step has a tinted fill, and keyboard focus has an outline.
 
 A sidebar's entry is a button of face `.Row` (`selected` says the page shown): it was a ghost button and a toggled one,
 a key pressed in, which read as a control that is on, not as the place where the user is.
+
+### Section headings
+
+The bold title and its hue carry the hierarchy in `section_header`. The title starts at the heading's leading edge.
 
 `state_fill(b, name, under)` is for a program's own custom draw: the opaque face of a state (`"hover_fill"`,
 `"press_fill"`) over `under`. A program's own box with `.Draw_Hot_Effects` needs nothing: draw_box draws its face by
@@ -139,6 +140,8 @@ A list's selected rows are `selected` while the list has the keyboard and the wi
   thing under the pointer.
 - **Selected rows as separate pills** (a pixel between them, as Windows' Explorer): a selection of ten files was a
   striped column. Joined, it is one block, and a row under the pointer next to it stays a face of its own.
+- **Decorative vertical bars.** A title's typography shows its role. A selected row's fill shows its state. A bar
+  repeats that information and competes with the content.
 - **A radius of the rows' own:** two roundings in one window, and a program's square look (rounding 0) left rounded rows.
 - **One colour per state in the theme (hover face, press face).** The steps are fractions toward the tint, so that every
   surface (a button, a soft intent button, a row on a card) gets its own lighter or deeper face.

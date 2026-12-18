@@ -164,7 +164,7 @@ Rules:
 - **One row shape for every source**: the icon, the title with the lit ranges, the detail (weak), the mark, the keys
   (weak). A path or an address in the detail is cut in its middle. A program gives an icon glyph; a source can draw
   its own icon in the icon's place (Wren's site icons).
-- The selected row is the toolkit's: a well with the accent's bar. The program's theme gives the colours.
+- The selected row uses the toolkit's navigation selection face. The program's theme sets the fill and text colours.
 - With nothing typed: **Recent** (the heaviest choices of the usage memory, among the items listed), then the
   commands under their groups. The settings and the moves are not listed then: `:` and `>` list them.
 - With something typed: one ranked list, each row with its group or its source's title after the title.

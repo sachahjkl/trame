@@ -144,3 +144,11 @@ under a page title. Keep search results flat. They must use the same controls,
 act names, locks and resets without an unrelated example above them.
 Keep the page margins, row padding, navigation height and title size in em.
 A folded rail still needs square targets.
+
+Use the width of the settings row, not the window. A resized sidebar,
+a translated label or a reset button changes the space left for a value.
+Reserve the label and its actions first. Give fields and sliders a common
+right-aligned column that grows up to a readable limit. Keep switches
+and short scalar inputs compact. Move the control below the label when
+its useful minimum no longer fits. A font's feature button shares its
+column. A program's own font must use the same picker and layout.

@@ -149,7 +149,7 @@ its form (`shape_rad`: a radio, a switch, a slider's knob) keeps its radius.
 | `Text` | `selection` (0.35) | `selection text` |
 | `List` | `selected background` (0.22) | `selected ink` |
 | `Menu` | `menu_item selected background` (0.30) | `menu_item selected ink` |
-| `Nav` | `nav selected background` (0.13) | `nav selected ink` |
+| `Nav` | `nav selected background` (0.30) | `nav selected ink` |
 | `Weak` | `weak_selected background` (0.09) | `weak_selected ink` |
 
 A `fill` of 0 keeps the accent's tint; an `ink` of 0 keeps the text as it is. A selected row (a box built with
@@ -406,8 +406,7 @@ under the pointer alone half as much.
 | `Machined` | a low plate: its top lit, its bottom shaded, a lit line along its top; selected, a faint dark edge |
 | `Edged` | the same, crisp: a lit hairline along its top, a shade line along its bottom |
 
-The theme's entries: `selected` and `weak_selected` (the selection's tint), `nav selected background` (a navigation's
-calmer tint), `row_mark` (the accent's bar of a navigation's selected row: `nav row_mark`; 0 elsewhere).
+The theme's entries include `selected` and `weak_selected` for list selections and `nav selected background` for navigation selections.
 
 ## Button variants
 

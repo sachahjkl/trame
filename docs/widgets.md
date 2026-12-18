@@ -105,9 +105,8 @@ field (the first box in that box).
   (bevelled by the machined finish). `.Ghost`: no face until the pointer is over it, a tool among many; an intent then
   colours its words. `.Toggled`: held down, the option chosen (the box flag `.Held`; a screen reader reads it pressed).
   `.Link`: no face at all, words that say what can be done and do it; an intent colours them, a little quieter away
-  from the pointer. `.Row`: a line of a navigation (a sidebar's page): a row's face, inset and rounded, under the
-  pointer, and with **`selected`** the selected row's, a bar of the accent at its leading edge (a screen reader reads
-  it as the current page).
+  from the pointer. `.Row`: a navigation row (for example, a sidebar's page). It draws an inset, rounded face on
+  hover or when **`selected`**. A screen reader reads the selected row as the current page.
 - **`width`** (`{}`: as wide as what is in it; `fill()` a share of the row; `px(...)` its least) and **`height`** (of one
   line, in pixels, its least; 0: the toolkit's). They win over what `next` says. A button's words are never cut: a width
   or a height in pixels (from `o` or `next`) is a least, the button growing to its words on one line; given less room
@@ -185,8 +184,7 @@ pointer. A press shows at once and eases out on release; a hover eases in and ou
   (the box's radius, the theme's `shape_of(.Row)` by default, scaled by the rounding setting; at most half the face's height),
   in the finish: a plain fill (flat), a soft gradient and a faint lit line (gradient), a low plate
   (machined, edged). The content does not move. Selected rows that touch (`.Chosen`)
-  are one rounded block. A navigation's selected row (tag `nav`: a sidebar's page, a place, the palette's row) has a
-  short bar of the accent at its leading edge (theme: `row_mark`). A zebra stripe or a row's `tint` stays square, from
+  are one rounded block. A selected navigation row uses the theme's `nav selected background`. A zebra stripe or a row's `tint` stays square, from
   edge to edge, under the face. Square rows: `rounding` 0, the edged finish, or `next({radius = 0})` before the row.
 - A sidebar's page is a button of face `.Row`, `selected` on the page shown: `ui.button(id, title, glyph, {face =
   .Row, selected = shown, width = ui.fill(), left = true})`. A `.Row` button stays on one line, truncates with `…` when
@@ -207,7 +205,7 @@ A custom draw paints its own states with the same parts:
 | `mark_colors(st, t, ring, accent, under, tint)` | a check box's or a radio's colours in a state |
 | `row_face_of(s, b)` | a row's face: its rect and radii, the block of selected rows it is part of, how it joins them |
 | `row_face_rect(r, inset, gap, joins)`, `row_face_radii(face, radius, joins)` | the same from a rect: inset, square where joined |
-| `row_face(s, b)`, `row_face_paint(dc, r, radii, color, k, sunk, edge)` | a row's face in its state, and its painting by the finish |
+| `row_face(s, b)`, `row_face_paint(dc, r, radii, color, k, sunk)` | a row's face in its state, and its painting by the finish |
 
 A custom draw reads the states when it draws (`face_state(b)` in the draw proc), not when its box is built: the states
 are stepped at the end of the build.

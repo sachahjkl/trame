@@ -89,7 +89,7 @@ alpha) and its `ink`, the text on it (0: the text as it is).
 | `Text` | `selection` (0.35) | `selection text` (default: the text) |
 | `List` | `selected background` (0.22) | `selected ink` |
 | `Menu` | `menu_item selected background` (0.30) | `menu_item selected ink` |
-| `Nav` | `nav selected background` (0.13) | `nav selected ink` |
+| `Nav` | `nav selected background` (0.30) | `nav selected ink` |
 | `Weak` | `weak_selected background` (0.09) | `weak_selected ink` |
 
 The finding's gap: `list_row` and `menu_row` pop the `selected` tag before the caller builds the row's label, so the

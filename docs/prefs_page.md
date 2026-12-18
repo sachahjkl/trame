@@ -158,7 +158,10 @@ What the program applies itself:
 
 Use `Page_Options` to fit the settings to the work:
 - Set `title_scale`, `page_margin`, `nav_height`, `row_pad` and `value_width` in em. Zero keeps each default.
-  The value column shrinks before it forces a control below the label.
+  Flexible controls use up to 62% of the row and 34 em by default. Set `value_width` to change the upper limit.
+  A translated title and its reset action keep their space. If the minimum width does not fit, the control moves below.
+- Set `font_options` to supply a family preference's default face and picker options.
+  The command palette uses the same default face.
 - Set `group_panels` to frame named registry groups. For a page organised by task, return a translated
   title from `task(category, name)` for each setting. Keep related names together in page order.
   Return an empty string for the first setting to use registry groups instead.

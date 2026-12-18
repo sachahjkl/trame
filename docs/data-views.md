@@ -387,7 +387,7 @@ if ui.title_strip("###boot", "Boot") { open = false }
 
 | Procedure | What it is |
 |---|---|
-| `section_header(id, title, color, note, value, inline)` | a stripe of the colour, the title in capitals and bold in it, a weak note, a large value at the right; full width, or as wide as its words (`inline`: in a row with other things) |
+| `section_header(id, title, color, note, value, inline)` | a bold title in capitals in the given colour, a weak note, and a large value at the right; full width, or as wide as its text when `inline` is true |
 | `tile(id, text, color)` | a tile of the colour over what is under it, its words light; as wide as they are |
 | `stacked_bar(id, parts)` | a well cut in `Bar_Part`s (share, colour, words), the words of each in it when they fit; full width, 1.9 lines |
 | `title_strip(id, title)` | a title, white and bold, on the accent fading to the bar's colour; a red block closes (true) |
