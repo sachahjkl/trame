@@ -512,3 +512,22 @@ The table reports warm intervals. A separate Vulkan run measured the median appl
 The shader keeps texture filtering. Direct texel reads changed 22 bytes in the first comparison.
 The opaque tint path matched all 700,416,000 bytes across 96 RGBA image pairs at scales 1 and 1.25.
 The 144 Hz median still exceeds 6.94 ms. Both rates still have late intervals.
+
+### Exact endpoints in the surface shader
+
+On lavapipe at 1920 × 1080, Plume `9171dc7` used Trame `9a514a51` and `94723f6c`.
+The previous run placed all 27 late intervals at 120 Hz before 55% of the input fraction.
+At 144 Hz, 74 of 93 late intervals fell there. The shader now skips mixing for fully revealed
+live pixels and unchanged opaque samples without sheen. The sampler still applies displacement and filtering.
+The 96 Materialize pairs and 320 pairs across all five effects matched byte for byte.
+
+Each run used a cold opening and four warm openings. All 807 tracked frames received Wayland feedback.
+The binary order was reversed at 144 Hz. GPU timestamps came from separate runs.
+
+| Hz | Warm median (ms) | Warm p95 (ms) | Late intervals | App pass at 24–55% (ms) | App pass at 55–80% (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 120 | 8.041 → 8.037 | 8.925 → 8.772 | 30/151 → 22/152 | 5.336 → 5.169 | 4.287 → 3.547 |
+| 144 | 7.270 → 6.569 | 8.851 → 8.705 | 90/168 → 81/173 | 5.198 → 5.067 | 4.325 → 3.494 |
+
+The medians fit both budgets in this run. At 144 Hz all 48 warm intervals between 24% and 55%
+still exceeded 6.94 ms. The largest gain came later, once more pixels were fully revealed.
