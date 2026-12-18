@@ -23,6 +23,40 @@ A full border also sets the inner radius for rounded content clips.
 The explicit edge replaces the finish's rim on that box. The focus indicator keeps its own width.
 Controls with their own drawing, such as a check box's mark or system window buttons, keep that geometry.
 
+## Form columns
+
+Use `ui.form_row("Name")` for a form that aligns its labels. To align both control edges, open a `Form_Column`.
+Pass the form's content width and its limits in frame pixels. Finish the column after building its rows.
+
+```formula
+column := ui.form_column_begin(content_width, {maximum = 360, preferred = 260})
+defer ui.form_column_end(&column)
+
+if ui.form_row("Name", &column, {minimum = 150}) {
+	ui.line_edit("###name", &name)
+}
+
+if ui.form_column_row(&column, "###format_row", {label_minimum = label_and_reset_width, control = {minimum = 175}}) {
+	if ui.form_column_label() {
+		ui.next({width = ui.fill()})
+		ui.label("Format")
+		ui.button("###reset", "Reset")
+	}
+	if ui.form_column_control() {
+		ui.next({width = ui.fill()})
+		ui.dropdown("###format", formats, &format_index)
+	}
+}
+```
+
+In a custom row, build one label slot and one control slot. Reserve room for any accessories that can appear later.
+Make the control fill its slot. Use `fixed = true` to take the row's minimum as a fixed width outside the shared column.
+If a control cannot fit inline, the row puts it below its label and keeps its key.
+
+Cards inside a column contribute their insets automatically. For other containers, set the row's start and end `insets`.
+Call `ui.form_column_room` with the same insets if a control needs to choose its narrow presentation.
+Open a separate column for each independent form.
+
 ## Custom drawing with late data
 
 Use `ui.custom_late(id, draw_fn, user, flags = {})` when data can arrive while other boxes draw.

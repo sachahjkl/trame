@@ -1,0 +1,177 @@
+#module ui
+
+#import "std:collections"
+#import "std:math"
+
+// Widths in frame pixels. Zero maximum leaves the column uncapped. Zero preferred takes the space available.
+Form_Column_Options :: struct {
+	minimum, maximum, preferred: f32,
+}
+
+// The useful inline width of a control, in frame pixels. Zero maximum leaves it uncapped.
+// A fixed control uses minimum as its width and does not take part in the shared column.
+Form_Control_Width :: struct {
+	minimum, maximum: f32,
+	fixed: bool,
+}
+
+// Widths in frame pixels. Label minimum includes any accessories in the label slot.
+// Insets are the start and end insets of custom containers inside the column. Cards supply their own.
+Form_Column_Row_Options :: struct {
+	label_minimum:  f32,
+	control:        Form_Control_Width,
+	insets:         Vec2,
+	gap, stack_gap: Maybe(f32),
+	cross: Maybe(Cross_Align),
+}
+
+// Build-local state. Pass it to rows between form_column_begin and form_column_end.
+Form_Column :: struct {
+	room, right: f32,
+	options:     Form_Column_Options,
+	card_depth:  int,
+	rows:        collections.Array(Form_Column_Row),
+}
+
+@(private)
+Form_Column_Row :: struct {
+	box, slot, tail:     ^Box,
+	minimum, maximum:    f32,
+	label_end, end, gap: f32,
+	cross: Cross_Align,
+}
+
+// Start an independent column. Room is the form's content width, in frame pixels, before insets of its rows.
+form_column_begin :: proc(room: f32, options: Form_Column_Options = {}) -> Form_Column {
+	return {room = max(0, math.floor(room)), right = max(0, math.floor(room)), .options, card_depth = gs().card_stack.count,
+		rows = collections.array_make(Form_Column_Row, allocator = frame_allocator())}
+}
+
+// The width of a row in the current container, including the space for its label. Insets exclude card padding.
+form_column_room :: proc(column: ^Form_Column, insets: Vec2 = {}) -> f32 {
+	padding := form_column_insets(column, insets)
+	return max(0, column.room - padding.x - padding.y)
+}
+
+@(private = "file")
+form_column_insets :: proc(column: ^Form_Column, custom: Vec2) -> Vec2 {
+	insets := custom
+
+	for card in collections.to_slice(&gs().card_stack)[column.card_depth:] {
+		start, end := border_axis_insets(card, .X)
+		// The horizontal pad already has the card's spacing and font size.
+		pad    := card.first.first.pref[.X].value
+		insets += {start + pad, end + pad}
+	}
+
+	return insets
+}
+
+// Build one label slot followed by one control slot. Both keep their keys if the row stacks.
+@(scoped)
+form_column_row :: proc(column: ^Form_Column, id: string, options: Form_Column_Row_Options = {}) -> bool #expand {
+	__deferred_row := form_column_row_begin(id, options)
+	defer form_column_row_end(column, __deferred_row, options)
+	return true
+}
+
+@(private)
+form_column_row_begin :: proc(id: string, options: Form_Column_Row_Options) -> ^Box {
+	next({width = fill(), height = children_sum(), axis = .Y, gap = {0, options.stack_gap.? or_else math.round(font_size() * LINE_GAP)}})
+	box := build_box({}, id)
+	push_parent(box)
+	return box
+}
+
+// Put a label, a label and reset button, or another composite label in this slot.
+@(scoped)
+form_column_label :: proc(id: string = "###label") -> bool #expand {
+	next({width = fill(), height = children_sum(), axis = .X, cross = .Center})
+	push_parent(build_box({}, id))
+	defer pop_parent()
+	return true
+}
+
+// Build a control that fills this slot. A caller can use the slot for a control and its notes.
+@(scoped)
+form_column_control :: proc(id: string = "###control") -> bool #expand {
+	form_column_control_begin(id)
+	defer pop_parent()
+	return true
+}
+
+@(private)
+form_column_control_begin :: proc(id: string) {
+	next({width = fill(), height = children_sum(), axis = .X, cross = .Center})
+	push_parent(build_box({}, id))
+}
+
+@(private)
+form_column_row_end :: proc(column: ^Form_Column, box: ^Box, options: Form_Column_Row_Options) {
+	pop_parent()
+	if box.child_count != 2 do return
+	padding := form_column_insets(column, options.insets)
+	gap     := options.gap.? or_else math.round(font_size() * CONTROL_GAP)
+	row := Form_Column_Row {
+		.box, slot = box.last, end = column.room - padding.y, .gap, cross = options.cross.? or_else .Center,
+		label_end = math.ceiling(padding.x + options.label_minimum + gap),
+		minimum   = math.ceiling(options.control.minimum),
+		maximum   = options.control.maximum > 0 ?math.floor(options.control.maximum): column.room,
+	}
+	room := row.end - padding.x
+	if options.control.fixed {
+		row.slot.pref[.X] = px(min(row.minimum, max(0, room)))
+		if row.label_end + row.minimum <= row.end { form_column_place(row, row.minimum, row.end) }
+		return
+	}
+	row.minimum = max(row.minimum, math.ceiling(column.options.minimum))
+	if column.options.maximum > 0 { row.maximum = min(row.maximum, math.floor(column.options.maximum)) }
+	if row.minimum > row.maximum || row.label_end + row.minimum > row.end do return
+	push_parent(row.slot)
+	spacer(px(0))
+	pop_parent()
+	row.tail     = row.slot.last
+	column.right = min(column.right, row.end)
+	_ = collections.append(&column.rows, row)
+}
+
+// Resolve a preferred column width within the content constraints and room.
+@(private)
+form_column_width :: proc(minimum, preferred, maximum: f32) -> f32 {
+	return min(maximum, max(minimum, preferred))
+}
+
+// Apply the column before layout. Only rows built since form_column_begin contribute constraints.
+form_column_end :: proc(column: ^Form_Column) {
+	rows := collections.to_slice(&column.rows)
+	minimum: f32
+	available := column.room
+	if column.options.maximum > 0 { available = min(available, math.floor(column.options.maximum)) }
+
+	for row in rows {
+		room := min(row.maximum, column.right - row.label_end)
+		if row.minimum > room do continue
+		minimum   = max(minimum, row.minimum)
+		available = min(available, room)
+	}
+
+	preferred := column.options.preferred > 0 ?math.floor(column.options.preferred): available
+	width     := form_column_width(minimum, preferred, available)
+
+	for row in rows {
+		if width < row.minimum || width > row.maximum || column.right - width < row.label_end do continue
+		form_column_place(row, width, column.right)
+	}
+
+	column^ = {}
+}
+
+@(private = "file")
+form_column_place :: proc(row: Form_Column_Row, width, right: f32) {
+	tail := row.end - right
+	row.box.layout_axis = .X
+	row.box.cross       = row.cross
+	row.box.gap         = {row.gap, 0}
+	row.slot.pref[.X]   = px(width + tail)
+	if row.tail != nil { row.tail.pref[.X] = px(tail) }
+}

@@ -4,6 +4,23 @@
 The rows of one form must read as two columns: the labels, then the fields. Every field starts at one x, with no void
 after the labels, and every label sits on its field's first line.
 
+## A shared control column
+
+The default form sizes its label column. Opt in to a control column when both edges of flexible controls must align.
+Open one `Form_Column` per form and close it after its rows. Pass it to `form_row` for text labels.
+Use `form_column_row` with separate label and control builders for composite rows.
+
+- Row constraints are widths in frame pixels. A control's minimum is its useful width. Its maximum can limit the column.
+  The column can also have its own minimum, maximum and preferred width.
+- A fixed control keeps its width and does not set the column's width. A row stacks if its label and control cannot
+  fit at the resolved width. A row that already needs to stack does not constrain the inline column.
+- Measure room from the form's content. Cards opened inside the form contribute their padding and edges.
+  A custom container can supply its own insets. The column ends at the innermost right edge of the eligible rows.
+- Build each control once. Resolve the sizes and axes of the built rows before layout, with no traversal of the
+  caller's data. An inline control and a stacked control use the same boxes and keys.
+- The default label column still wraps long labels and keeps each widget's original size and position.
+  Both modes resolve a column from its content constraints and room; only the placement rules differ.
+
 ## The label column
 
 - **A form is the rows of one parent box.** No scope to open and no state for the program to keep: two cards are two
