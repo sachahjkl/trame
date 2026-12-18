@@ -818,6 +818,27 @@ The 720p runs show no consistent gain. At 1440p both medians improve, but
 neither meets the 60 Hz budget. The surface tests compare the clipped and
 full frames byte for byte at five phases and three origins.
 
+## Rotating the shadow samples
+
+The two shadows on the Plume mode selector use 16 angular samples per corner.
+Advance the sample direction by a fixed angle instead of evaluating sine and
+cosine for each point. On llvmpipe with two workers the isolated median fell
+from 1.190 to 1.084 ms over 64 frames per build. The selector pixels match.
+One pixel in a matrix of 36 shadows changed by one level out of 255.
+
+For the whole application, use Trame `5003086c`, Plume `4a54c20`, 16 workers,
+1920 × 1080 at 187.5%, and a 144 Hz virtual Wayland output. Run rotation,
+baseline, baseline, rotation twice. Each run has four warm openings.
+
+| Variant | Median interval | 95th percentile | Intervals above 6.94 ms |
+| --- | --- | --- | --- |
+| Baseline | 6.036 ms | 7.579 ms | 146/763 |
+| Rotation | 6.040 ms | 7.577 ms | 141/760 |
+
+Separate GPU profiles put first-quarter base medians at 1.641 and 1.536 ms
+before rotation, 1.438 and 1.460 ms after. The isolated reduction does not
+establish an improvement in presentation cadence.
+
 The first candidate, `78abdc7a`, filtered opaque and translucent quads even with
 one scissor. In four pairs, early misses at 144 Hz fell from eight to zero but
 total misses rose from 18/791 to 24/792. Trame `4c8a9b09` now filters opaque

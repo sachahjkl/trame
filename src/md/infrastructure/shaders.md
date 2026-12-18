@@ -62,6 +62,8 @@ compiler runs in the build: no naga, no DXC, no FXC.
 - **No WGSL is left.** Direct3D 11, the last user of naga's HLSL and FXC's DXBC, is gone: both backends load Shokado's
   blobs, Vulkan the `.spv`, Direct3D 12 the `.dxil`.
 - **The canvas** (`canvas.bento`) is drawn by Direct3D 12 (`d12_canvas.fm`).
+- **Rounded shadows.** The corner integral keeps 16 angular midpoints. A rotation advances the sine and cosine from one
+  midpoint to the next. This keeps the sample positions and weights while avoiding trigonometric calls inside the loop.
 
 ## Parity with the WGSL build
 
