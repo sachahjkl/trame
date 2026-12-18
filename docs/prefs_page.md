@@ -28,6 +28,10 @@ prefs_page.build(&page, &prefs, {
 
 ![The Appearance page: the themes as cards with two of the user's own, light or dark, the finish, the glow (examples/showcase)](screenshots/showcase_settings.webp)
 
+Flexible inline controls on a generated page share a column, including controls in section cards.
+When the column cannot hold a control at its useful width, the page puts it below its label.
+Switches keep their own width.
+
 ## A program's files and its preferences' start
 
 `prefs_page.program_files(folder, memory = false)` gives the paths every program keeps
