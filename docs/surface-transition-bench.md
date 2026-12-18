@@ -829,3 +829,40 @@ at 30.1% and 43.0% (8.801 and 9.055 ms). Two more pairs at 120 Hz produced
 The three-rectangle test compared a partial frame against a full redraw byte for byte.
 Seven switch captures and ten transition captures matched the baseline. Vulkan
 synchronization validation reported no errors.
+
+### Earlier Materialize dispatch: rejected after presentation tests
+
+The previous four late 144 Hz intervals at 42–47% spent 0.607–0.945 ms longer
+from request to presentation than nearby intervals in the same opening. The two
+120 Hz misses at 30.1% and 43.0% added 0.715 and 0.866 ms in that segment.
+For each interval, compare with the median within seven percentage points on
+either side, excluding the interval itself. This segment includes presentation
+and does not measure GPU execution alone.
+
+Trame `0858d9a4` selected live linear Materialize before setting up other effects.
+Compared with `4c8a9b09`, the median overlay cost on the last switch move fell
+from 4.459 to 4.210 ms at 144 Hz and from 4.501 to 4.178 ms at 120 Hz.
+Each median covers eight warm redraws at 40–48% in separate timestamp runs.
+
+Four pairs per rate alternated order on private Sway with Plume `9171dc7`,
+1920 × 1080 at scale 1, using 16 lavapipe workers. Wayland returned all 3,494
+tracked frames. Counts exclude one cold opening per run and include four warm ones.
+
+| Hz | Late intervals by pair, reference → candidate | Total |
+| ---: | --- | ---: |
+| 120 | 0 → 0, 0 → 0, 0 → 0, 0 → 0 | 0/608 → 0/610 |
+| 144 | 2 → 25, 2 → 10, 3 → 5, 2 → 5 | 9/798 → 45/782 |
+
+At 144 Hz the candidate missed more intervals in every pair. At 40–48% alone,
+the late count rose from six to nine. The first candidate run also had 21
+consecutive misses in one opening. The prior 120 Hz misses did not recur.
+
+A separate 144 Hz probe recorded the frame slot state for each interval.
+After eight consecutive waits the loose grid switches to a full refresh period.
+The reference spent 2/198 intervals on this stricter grid and missed 1/198 overall.
+The candidate spent 43/195 there and missed 14/195 overall, 12 after escalation.
+The association does not establish the cause of the earlier long burst.
+Keep the cap: it limits frame production when the compositor accepts frames early.
+
+All 736 raw image pairs and ten Wayland comparisons matched. Revert `969623d4`
+restored the reference source and shader binaries because presentation regressed.
