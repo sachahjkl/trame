@@ -18,6 +18,8 @@ The line between the two is what the text is for, not how it is drawn.
 
 Rich paragraphs use prepared widths and clusters for wrapping, hit testing, selection and accessible link bounds.
 A worker resolves missing faces. A width result refreshes a layout only if the layout used a provisional width.
+Keep the exact widths and glyphs of painted boxes when unrelated results arrive. Invalidate their cache
+when the font source changes, for example when a face in a cascade is unloaded.
 DirectWrite also runs shaping and line-break analysis on a worker. Until its result arrives, use estimated advances
 and preserve grapheme boundaries for carets. A line-break result invalidates provisional wrapping.
 
