@@ -269,3 +269,22 @@ The table includes the first and last intervals. Between positive progress and 7
 took a median of 13.00 ms at 1080p and 6.16 ms at 1440p. It planned waits of 12.96 and 6.15 ms.
 Skipping the delay reduced both medians to less than 0.01 ms. At 1440p, the first animated frame
 still took a median of 22.64 ms after the snapshot. A faster start alone cannot cover that cost.
+
+## Integrated software Vulkan pacing
+
+Trame `14285a05` skips the delayed start only for composition on software Vulkan. Plume `41578f4`
+ran with Wayland presentation feedback and no extra per-pass queries. The first run overlapped
+the Tower test suite. After the suite exited, the same binary and Markdown file ran again.
+Each size had one cold opening and four warm openings per run. Only warm intervals appear below.
+
+| Size | Tower tests | Above 16.67 ms | Median (ms) | 95th percentile (ms) |
+| --- | --- | ---: | ---: | ---: |
+| 1920×1080 | Running | 3/80 | 16.02 | 16.06 |
+| 1920×1080 | Finished | 1/80 | 16.04 | 16.06 |
+| 2560×1440 | Running | 30/68 | 16.21 | 25.39 |
+| 2560×1440 | Finished | 15/72 | 16.04 | 22.59 |
+
+After the suite exited, all four first intervals at 1440p exceeded the budget. Their median was
+22.75 ms. The median time from the snapshot presentation to the next request was 1.48 ms.
+No interval ending at or above 75% progress exceeded the budget at either size.
+The first cold intervals were 44.16 and 54.08 ms. These measurements cover a 60 Hz headless output.
