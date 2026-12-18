@@ -326,6 +326,8 @@ disc on a lit run and the switch a rounded channel, where 1995 had a rectangular
   the same theme, drawn by the check box's own code (`mark_face`), a square of the switch's height centred in the
   switch's box, as a `Keys` caption button is a key centred in the system's box. The switch's box, its row, its hit area
   and its role for a screen reader stay: the form changes what is drawn, not what it is.
+  Keep the check glyph at its final size and position. Growing a font glyph rounds its origin at each size and
+  makes it jump by a pixel even when the box stays still. Fade it in once the growing fill covers the mark.
 
 Old Head: `knob = .Keys`, `toggle = .Check`.
 
