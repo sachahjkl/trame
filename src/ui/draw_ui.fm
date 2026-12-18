@@ -172,11 +172,11 @@ overlay_text_collect_draw :: proc(s: ^State) #expand {
 	defer s.overlay_text_widths.drawing = previous
 }
 
-// What a .Clip box cuts what is in it to: its rect, wider along X by its overhang while all its content shows along X
-// (scrolled, the content past an end is hidden there, and must not show beside it).
+// An explicit border limits the clip to its interior. An overhang still applies along X while the content fits.
 @(private)
 box_clip :: proc(b: ^Box) -> Rect {
 	r := b.rect
+	if box_edge_override(b) && (b.border_width.? or_else 0) > 0 do return border_content_rect(b)
 	if b.clip_overhang > 0 && b.view_off.x == 0 && b.view_bounds.x <= b.size.x + 0.5 {
 		r.min.x -= b.clip_overhang
 		r.max.x += b.clip_overhang
@@ -230,9 +230,10 @@ box_drawn_radii :: proc(s: ^State, b: ^Box) -> (radii: [4]f32) {
 			q := a.rect
 			x := left ?abs(r.min.x - q.min.x): abs(r.max.x - q.max.x)
 			y := top ?abs(r.min.y - q.min.y): abs(r.max.y - q.max.y)
-			// (its border's width: what is laid inside a bordered box starts there)
-			edge: f32 = .Draw_Border in a.flags ?max(1, math.round(s.scale)): 0
-			if x > edge + CORNER_MEET_PX || y > edge + CORNER_MEET_PX do break
+			west, east := border_axis_insets(a, .X)
+			north, south := border_axis_insets(a, .Y)
+			if x > (left ?west: east) + CORNER_MEET_PX || y > (top ?north: south) + CORNER_MEET_PX do break
+			if a.border_width != nil && abs(x - y) > CORNER_MEET_PX do continue
 			// (a row's corner is not drawn: its face is inset in it, a cell at its corner stays square)
 			if c in a.square_corners || .Row in a.flags do continue
 			ar := concentric_radius(box_drawn_radius(s, a), max(x, y))
@@ -291,6 +292,8 @@ draw_box :: proc(s: ^State, dc: ^draw.Context, b: ^Box, scale: f32, children: bo
 	r     := b.rect
 	radii := box_drawn_radii(s, b)
 	flags := b.flags
+	width := box_border_width(b, scale)
+	inside_edge := box_edge_override(b) && width > 0
 	if b.transparency != 0 { draw.push_alpha(dc, 1 - b.transparency) }
 	// disabled: the outermost disabled box fades itself and its subtree (nested disabled boxes do not compound)
 	fade := b.disabled_t > DISABLED_FADE_EPS && (b.parent == nil || b.parent.disabled_t <= DISABLED_FADE_EPS)
@@ -339,15 +342,21 @@ draw_box :: proc(s: ^State, dc: ^draw.Context, b: ^Box, scale: f32, children: bo
 		if s.find.needle != "" { find_draw(s, dc, b) }
 	}
 	if .Draw_Text in flags && b.text != "" {
+		if inside_edge { draw.push_clip_rounded(dc, border_content_rect(b), border_content_radii(b, radii)) }
 		paint := .Text_Wrap in flags ?draw_wrapped_text: draw_box_text
 		paint(s, dc, b)
 		if .Selectable in flags && b.custom != rich_draw { paint_selected(s, dc, b, paint) }
+		if inside_edge { draw.pop_clip(dc) }
 	}
 
 	clip_r: Rect
 	if .Clip in flags {
 		clip_r = box_clip(b)
-		draw.push_clip(dc, clip_r)
+		if inside_edge {
+			draw.push_clip_rounded(dc, clip_r, border_content_radii(b, radii))
+		} else {
+			draw.push_clip(dc, clip_r)
+		}
 	}
 	faded := .Clip in flags && (b.edge_fade != {} || b.edge_hold != {})
 	if faded { draw.push_mask(dc, r) } // (no cache_id: it always asks for the content)
@@ -383,20 +392,31 @@ draw_box :: proc(s: ^State, dc: ^draw.Context, b: ^Box, scale: f32, children: bo
 	if !bare { machined_plate_over(s, dc, b, r, radii) }
 
 	// (a row's border would frame its box, not its inset face: a row has none)
-	if .Draw_Border in flags && b.border.a > BORDER_ALPHA_EPS && !machined_whole && .Row not_in flags {
+	full_border := .Draw_Border in flags && .Row not_in flags
+	if full_border && width > 0 && b.border.a > BORDER_ALPHA_EPS && !machined_whole {
 		border := b.border
 		// (a box that reacts: a target, or a frame that holds one, .Draw_Hot_Effects with .Hot_Within: input_frame)
 		if hot := box_hot(b); hot > DRAW_INVISIBLE_EPS && b.focus_t < 0.5 && (.Clickable in flags || .Draw_Hot_Effects in flags) {
 			if k := color_from_tags(s, b.tags_key, "hover_border"); k.a > DRAW_INVISIBLE_EPS { border = srgb_step(border, k, k.a * hot) }
 		}
-		draw.rect_corners(dc, r, colors4(border), radii, max(1, math.round(scale)), backdrop = box_under(b))
+		draw.rect_corners(dc, r, colors4(border), radii, width, backdrop = box_under(b))
 	}
-	if flags & { .Draw_Side_Top, .Draw_Side_Bottom, .Draw_Side_Left, .Draw_Side_Right } != {} {
-		t := max(1, math.round(scale))
-		if .Draw_Side_Top in flags { draw.rect(dc, { r.min, { r.max.x, r.min.y + t } }, b.border) }
-		if .Draw_Side_Bottom in flags { draw.rect(dc, { { r.min.x, r.max.y - t }, r.max }, b.border) }
-		if .Draw_Side_Left in flags { draw.rect(dc, { r.min, { r.min.x + t, r.max.y } }, b.border) }
-		if .Draw_Side_Right in flags { draw.rect(dc, { { r.max.x - t, r.min.y }, r.max }, b.border) }
+	if width > 0 && flags & { .Draw_Side_Top, .Draw_Side_Bottom, .Draw_Side_Left, .Draw_Side_Right } != {} {
+		if b.border_width == nil {
+			if .Draw_Side_Top in flags { draw.rect(dc, { r.min, { r.max.x, r.min.y + width } }, b.border) }
+			if .Draw_Side_Bottom in flags { draw.rect(dc, { { r.min.x, r.max.y - width }, r.max }, b.border) }
+			if .Draw_Side_Left in flags { draw.rect(dc, { r.min, { r.min.x + width, r.max.y } }, b.border) }
+			if .Draw_Side_Right in flags { draw.rect(dc, { { r.max.x - width, r.min.y }, r.max }, b.border) }
+		} else if !full_border && b.border.a > BORDER_ALPHA_EPS {
+			// Give each corner to one side so a translucent border has the same alpha there.
+			inner := border_content_rect(b)
+			if radii != {} { draw.push_clip_rounded(dc, r, radii) }
+			if .Draw_Side_Top in flags { draw.rect(dc, {r.min, {r.max.x, inner.min.y}}, b.border) }
+			if .Draw_Side_Bottom in flags { draw.rect(dc, {{r.min.x, inner.max.y}, r.max}, b.border) }
+			if .Draw_Side_Left in flags { draw.rect(dc, {{r.min.x, inner.min.y}, {inner.min.x, inner.max.y}}, b.border) }
+			if .Draw_Side_Right in flags { draw.rect(dc, {{inner.max.x, inner.min.y}, {r.max.x, inner.max.y}}, b.border) }
+			if radii != {} { draw.pop_clip(dc) }
+		}
 	}
 	if .Window_Caption in flags && s.window != nil && r.min.y <= 0 && platform.needs_top_border(s.window) {
 		// Windows 10 draws no top edge over an integrated title bar
@@ -485,14 +505,20 @@ colors4 :: proc(c: Color) -> [4]Color { return { c, c, c, c } }
 // Baseline origin for a block of text of `dim` inside `r`.
 text_origin :: proc(s: ^State, b: ^Box, dim: Vec2) -> Vec2 {
 	m  := font.metrics(s.fonts, b.font, b.font_size)
-	cy := (b.rect.min.y + b.rect.max.y) * 0.5
+	r  := text_content_rect(b)
+	cy := (r.min.y + r.max.y) * 0.5
 	x: f32
 	switch b.text_align {
-	case .Left: x = b.rect.min.x + b.text_pad
-	case .Center: x = (b.rect.min.x + b.rect.max.x) * 0.5 - dim.x * 0.5
-	case .Right: x = b.rect.max.x - b.text_pad - dim.x
+	case .Left: x = r.min.x + b.text_pad
+	case .Center: x = (r.min.x + r.max.x) * 0.5 - dim.x * 0.5
+	case .Right: x = r.max.x - b.text_pad - dim.x
 	}
 	return {math.round(x), math.round(cy + (m.ascent - m.descent) * 0.5)}
+}
+
+@(private)
+text_content_rect :: proc(b: ^Box) -> Rect {
+	return b.border_width != nil ?border_content_rect(b): b.rect
 }
 
 // The colour under a box's text: its own background or the nearest opaque one of its ancestors, else the theme's.
@@ -561,7 +587,8 @@ box_shaped_glyphs :: proc(s: ^State, b: ^Box, text: string) -> []font.Glyph_Pos 
 draw_box_text :: proc(s: ^State, dc: ^draw.Context, b: ^Box) {
 	text  := b.text
 	width := b.text_dim.x
-	avail := (b.rect.max.x - b.rect.min.x) - 2 * b.text_pad
+	r     := text_content_rect(b)
+	avail := (r.max.x - r.min.x) - 2 * b.text_pad
 	cut   := false
 	if width > avail && .No_Text_Trunc not_in b.flags {
 		text, width, cut = truncate(s, b, avail)
@@ -697,7 +724,7 @@ box_rimmed :: proc(s: ^State, b: ^Box) -> bool {
 	for face != nil && face != s.root && !box_draws_face(face) { face = face.parent }
 
 	if face == nil || face == s.root do return true
-	q := draw.rect_pad(face.rect, -border_inset(face))
+	q := border_content_rect(face)
 	if abs(r.min.y - q.min.y) <= FLUSH_PX do return false
 	return abs(r.min.x - q.min.x) > FLUSH_PX || abs(r.max.x - q.max.x) > FLUSH_PX
 }
@@ -705,7 +732,8 @@ box_rimmed :: proc(s: ^State, b: ^Box) -> bool {
 // Whether a box draws a face of its own: a background, a border, or a draw of its own (a program's frame, a well).
 @(private = "file")
 box_draws_face :: proc(b: ^Box) -> bool {
-	return (.Draw_Background in b.flags && b.bg.a > DRAW_INVISIBLE_EPS) || .Draw_Border in b.flags || b.custom != nil
+	return (.Draw_Background in b.flags && b.bg.a > DRAW_INVISIBLE_EPS) ||
+		(.Draw_Border in b.flags && (b.border_width.? or_else 1) > 0) || b.custom != nil
 }
 
 // Sheen of the box's tags (0 when the theme is flat).

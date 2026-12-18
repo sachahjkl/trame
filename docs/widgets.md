@@ -4,6 +4,25 @@ The widgets a program asks for most, in `src/ui/widgets.fm` and `src/ui/widgets_
 sets, and small marks (a spinner, a dot, a label that shows what it cuts), and the stepper of a long work. Every widget takes a stable `id` (key.fm)
 and keeps its value in the caller's variables.
 
+## Box borders
+
+Use `ui.next({border_width = 2})` before building a box to set its border width in logical pixels.
+Trame applies display scale and interface zoom, then rounds the width to whole pixels. Omit it to keep the default.
+Set it to zero to remove the border. Use `border` separately to override the palette's colour.
+
+```formula
+ui.next({width = ui.px(160), height = ui.px(36), border_width = 2, border = ui.color("accent")})
+ui.build_box({.Draw_Side_Left, .Draw_Background}, "###active_session")
+```
+
+Use `.Draw_Border` for a full border or `.Draw_Side_Top`, `.Draw_Side_Bottom`,
+`.Draw_Side_Left` and `.Draw_Side_Right` for individual sides. An explicit width reserves
+room on each drawn edge. Fixed sizes still describe the outside of the box.
+A full border also sets the inner radius for rounded content clips.
+
+The explicit edge replaces the finish's rim on that box. The focus indicator keeps its own width.
+Controls with their own drawing, such as a check box's mark or system window buttons, keep that geometry.
+
 ## Custom drawing with late data
 
 Use `ui.custom_late(id, draw_fn, user, flags = {})` when data can arrive while other boxes draw.

@@ -198,6 +198,18 @@ rings. The flat finish is `Relief{}`: its plain face and thin edge are the primi
 A header band fills a region whose frame belongs to its container. Share the painter between
 Markdown and applications so both use the same plate tones. Paint only the square face.
 
+### A box can set its border width
+
+A component can use a border as a local visual cue. Its width belongs to the box, independent
+of the palette. Resolve an explicit width from logical pixels once per build. Keep the existing
+edge, layout and clip when the width is absent. Zero removes the box's edge.
+
+An explicit edge takes its room inside the box. A side takes room only on that side. Use the
+same width to place children, clip content and find a full border's concentric inner corners.
+Keep the outline and focus as separate layers. If the box has a finish-owned rim, an explicit
+edge replaces that rim while keeping the surface colour and interaction states. Specialised
+drawings such as check marks, grooves, and system window decorations own their geometry.
+
 The widgets' own machined touches (a radio's lit bead, a caption's face, the lamps) took the relief's rings in layer 10.
 
 ## Layer 7: Old Head as data (built)
