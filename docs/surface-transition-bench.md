@@ -787,3 +787,45 @@ The data show a smaller overlay cost near the last switch move, not a consistent
 
 All 96 Materialize image pairs and 320 pairs per blend space across five effects matched
 byte for byte. Ten Wayland captures matched. Vulkan synchronization validation was clean.
+
+### Disjoint damage during Materialize
+
+With Trame `ee266a80`, the prior six 144 Hz misses ended at 7.3%, 8.1%, 30.7%,
+40.8%, 42.4% and 45.5%. Separate GPU profiles showed three damage rectangles at
+7–9% in all eight warm openings. Redrawing them cost 1.606 ms. A switch-only
+redraw at 40–48% cost 0.810 ms. The two early misses spent 0.873 and 0.907 ms
+before the presentation request and 6.227 and 6.079 ms from request to feedback.
+
+The first candidate, `78abdc7a`, filtered opaque and translucent quads even with
+one scissor. In four pairs, early misses at 144 Hz fell from eight to zero but
+total misses rose from 18/791 to 24/792. Trame `4c8a9b09` now filters opaque
+quads only with multiple scissors. A quad between separate rectangles incurs
+no vertex work. The planner still consumes its original depth rank.
+
+Compare `ee266a80` directly with `4c8a9b09` using Plume `9171dc7`, 1920 × 1080,
+scale 1 on private Sway with 16 lavapipe workers. Two 144 Hz timestamp pairs
+gave the following median times in milliseconds, eight redraws per revision per row.
+
+| Progress | Rectangles | Base | Copy | Overlay | GPU total |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 7–9% | 3 | 1.661 → 1.013 | 0.641 → 0.645 | 3.775 → 3.753 | 6.148 → 5.490 |
+| 40–48% | 1 | 0.830 → 0.813 | 0.628 → 0.622 | 4.473 → 4.492 | 6.032 → 5.975 |
+
+Wayland confirmed 2,515 tracked frames in separate presentation runs. Each run
+included one cold and four warm openings. The second pair reversed the order.
+
+| Hz | Pair | Warm late | Warm p95 (ms) |
+| ---: | ---: | ---: | ---: |
+| 144 | 1 | 4/198 → 2/200 | 6.819 → 6.612 |
+| 144 | 2 | 4/198 → 2/198 | 6.730 → 6.710 |
+| 120 | 1 | 0/152 → 0/153 | 8.057 → 8.049 |
+| 120 | 2 | 0/153 → 2/153 | 8.050 → 8.113 |
+
+At 144 Hz both revisions missed four intervals at 40–48%. All other candidate
+intervals met budget. At 120 Hz both candidate misses came from the same opening,
+at 30.1% and 43.0% (8.801 and 9.055 ms). Two more pairs at 120 Hz produced
+0/305 → 0/306. Including the original runs gives 0/610 → 2/612.
+
+The three-rectangle test compared a partial frame against a full redraw byte for byte.
+Seven switch captures and ten transition captures matched the baseline. Vulkan
+synchronization validation reported no errors.
