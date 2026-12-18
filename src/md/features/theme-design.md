@@ -328,6 +328,8 @@ disc on a lit run and the switch a rounded channel, where 1995 had a rectangular
   and its role for a screen reader stay: the form changes what is drawn, not what it is.
   Keep the check glyph at its final size and position. Growing a font glyph rounds its origin at each size and
   makes it jump by a pixel even when the box stays still. Fade it in once the growing fill covers the mark.
+  Request the glyph as the fill starts. Centre it with the advance from that same shaped run.
+  A separate width query can return an estimate while DirectWrite prepares the icon.
 
 Old Head: `knob = .Keys`, `toggle = .Check`.
 
