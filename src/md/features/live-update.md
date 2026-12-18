@@ -22,6 +22,14 @@ overlay into the next one. Other backends redraw the whole view during compositi
 Release the texture only after submitting the last draw. If capture fails or motion is
 disabled, show the ordinary window directly.
 
+For software Vulkan, a single overlay submission without image operations can use the acquired
+swap image as its copy of the clean base. Only use matching formats and extents. Keep captures
+on the private image: a swap image need not support transfer reads. Reserve the upload ring and
+descriptors before touching the swap image. Either can flush a command buffer, but only the final
+submission waits on the acquire semaphore. Start with a transfer, make it visible to attachment
+reads and writes, then transition from the colour attachment to presentation. Never retain the
+swap image as the base for the next frame.
+
 Wayland can propose a temporary size before the incoming surface settles. A rejected
 draw at that size does not consume the capture. Only a committed frame can start the
 clock or end the reveal. Otherwise a successful transfer can lose its entire transition.
