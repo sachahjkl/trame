@@ -638,11 +638,22 @@ there, and in the window ([src/md/features/dropdown.md](../src/md/features/dropd
 When closed, the scroll wheel steps to the next or previous item (`wheel_steps`: on hover outside a scrolling view, once
 focused inside one); `segmented` and `font_picker` do the same.
 
-A `segmented` control with no width from `next` asks for its labels' width and gives way down to a dropdown's. In a row
+A pill `segmented` control with no width from `next` asks for its labels' width and gives way down to a dropdown's. In a row
 that cannot hold its labels it is a dropdown of the same choices, at the room the row has; when the row holds them
 again it is a segmented control again. The size it asks is the same in both forms, so it stays in one form from one
 frame to the next. Seven kinds of value in a narrow window, or the four finishes on a narrow themes page, need no choice
 of the program's.
+
+Use the `.Icons` look for a short group in a toolbar. Pass the accessible names in `labels` and one glyph per name in
+`icons`. Pass `icon_font` if the glyphs use a font other than the window's icon font. With no tooltip for a choice,
+the name is its tooltip. A quiet highlight slides between the icons, without a track. The keyboard and wheel work
+as in the pill control. Use `ui.next` to set the width or height.
+
+```formula
+ui.a11y({name = "Layout"})
+ui.segmented("###layout", {"List", "Grid"}, &layout, look = .Icons,
+    icons = {lucide.LIST, lucide.GRID_2_X_2}, icon_font = ui.lucide_icons())
+```
 
 The chosen label of a pill `segmented` always reads on its key (WCAG AA, 4.5): when the theme's `accent_text` does not,
 it takes the page's or the text's colour made readable there. `segmented_key_color()` gives the key's colour in the
@@ -651,7 +662,7 @@ style in effect (the accent; machined, the page's face a step toward it).
 `tabs(id, labels, icons, &selected)` is a row of tabs on a strip, a line along its bottom: the chosen tab rises out of
 it as one shape with what it shows, the others a faint outline, weak ([strip.md](strip.md), "The look of a row of tabs").
 
-A group of choices, `segmented` (pills or words), `tabs` and the `radio` buttons of one `selected`, is one Tab stop: the
+A group of choices, `segmented`, `tabs` and the `radio` buttons of one `selected`, is one Tab stop: the
 chosen one. While it has the
 keyboard, the arrows change the choice and the keyboard follows: Left and Right (and Up and Down in a segmented
 control), Home the first, End the last, with no wrap. Each change returns `changed`, as a click does.

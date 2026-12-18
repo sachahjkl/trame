@@ -42,6 +42,11 @@ hotkey_field.fm, split.fm). "gen." is the rule every box has: a tooltip is the p
   `selected` (the pointer), and the state keeps the radios of each group as the last build had them, in their order
   (`State.radios_last`): a radio knows its siblings from there. A group the last build did not have is each a Tab stop
   for one build. A box that is no Tab stop after its build leaves the Tab order too (`not_a_tab_stop`).
+  An icon group uses the pill group's selection motion and input rules. It omits the track and keeps the words as
+  accessible names. The glyph never becomes the name of the choice.
+
+  A reading column can hide its grip marks at rest. Both handles keep their hit areas and Tab stops. A hover,
+  keyboard focus or an active press reveals the grip without changing the layout.
 - **G2, a value's reset.** A `splitter` given its `default_size` comes back to it on a double click. `slider` and
   `number` take an optional `default`: a double click on a slider's track sets it (after the press that moved the knob:
   the default wins), and a number's field has a right-click menu, "Reset to 10" (its only way when it has no track; a
@@ -50,7 +55,7 @@ hotkey_field.fm, split.fm). "gen." is the rule every box has: a tooltip is the p
 
 ## Decisions
 
-- **D1, the wheel on every control with a previous and a next value.** `dropdown` (closed), `segmented` (both looks),
+- **D1, the wheel on every control with a previous and a next value.** `dropdown` (closed), `segmented` (all looks),
   `font_picker` (closed), and `prefs_page`'s numeric fields (`Size`, unbounded `Int` and `Float`, plus Up/Down keys) all
   step on the wheel through `wheel_steps(b, focused)`, just as `slider`, `range_slider`, `number` and `parts_field` do.
   An earlier decision refused the wheel on a closed drop-down because scrolling a page would change controls passed
