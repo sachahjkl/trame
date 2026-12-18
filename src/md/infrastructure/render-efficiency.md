@@ -9,12 +9,15 @@ Skip translucent quads outside every rectangle. Filter opaque quads only when
 multiple scissors can submit the same batch more than once. Filtering them for a
 single scissor did not improve presentation cadence. Consume each skipped opaque
 rank in both passes to keep painter order. Count only submitted opaque instances in statistics.
-Keep transformed and projected geometry. Replays use their own coordinates and instance storage.
-For an immediate, untransformed Slug glyph, the clip matrix scales each axis by two
-divided by the viewport extent. In SlugDilate this gives s = 1, t = 0 and uv = 4.
-Each corner moves half a pixel per axis. The existing one-pixel damage margin covers
-that expansion, including a glyph whose original box just misses the scissor.
-Rebuild glyph runs at the surviving indices so the next batch uses the right pipeline.
+Keep transformed and projected geometry and Slug outlines whose vertex shader
+dilates the glyph. Replays use their own coordinates and instance storage.
+
+A scissor also leaves vertex work intact. During a single-rectangle redraw, the software
+Vulkan depth planner can omit translucent instances outside that rectangle as it copies
+them. No extra walk is needed. Keep opaque instances and their ranks: the translucent
+pass counts them to recover painter order. Keep transformed and projected geometry,
+and Slug outlines whose vertex shader dilates the glyph. The test only applies to
+immediate frame draws. A replay has its own coordinates and instance storage.
 
 ## Temporary glyph outlines
 
