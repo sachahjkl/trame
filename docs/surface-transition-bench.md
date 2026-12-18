@@ -579,3 +579,25 @@ External captures from a private Sway output matched at 0%, 40%, 80%, after exit
 At 40% the effect changed 199,452 pixels relative to the no-overlay control.
 Vulkan synchronization validation reported no errors. An X11 test also checked capture on the private
 image, live input and a second window.
+
+### Markdown layout switch during Materialize
+
+With Trame `75759404` and Plume `9171dc7`, all 52 late warm intervals at 144 Hz
+ended before 48% progress. The first 24% accounted for 31/32 late intervals,
+the next 24% for 21/43 and the remainder for 0/113. These are elapsed times
+between Wayland feedback timestamps on a virtual output, not physical refresh counts.
+
+In a separate GPU profile, 26 of 28 early frames drew the base UI. Its median
+cost was 1.232 ms. The Materialize pass took 4.472 ms. Between 32% and 40%,
+only 1 of 12 frames drew the base, but Materialize took 5.371 ms.
+
+A damage probe located the moving Markdown layout switch at (1680, 1).
+Its first damage rectangle was 96–99 pixels wide and 36 pixels high.
+A diagnostic build set the segmented control directly to its target.
+Two pairs of runs reversed the order, with four warm openings per binary per run.
+Before 24%, base redraws fell from 53/57 to 8/57. Late intervals fell from
+53/57 to 14/57 and the pooled median from 7.452 to 6.644 ms.
+Between 24% and 48%, late intervals rose from 57/84 to 72/85.
+The diagnostic changes the animation and does not isolate a saving in that second phase.
+Keep the slide in the product. Measure the cost of replaying the base in a small
+damage region separately from the cost of the transition shader.
