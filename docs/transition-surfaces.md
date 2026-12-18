@@ -90,6 +90,17 @@ Request a final frame if the window's loop does not already schedule one.
 With partial redraw on, software Vulkan redraws only the changed parts of the live UI during the overlay.
 The host still processes input and builds the UI on each frame. A window capture includes the overlay.
 
+## Platform checks
+
+Vulkan uses the SPIR-V shader. Direct3D 12 uses DXIL. Both come from the same Bento source.
+The retained UI and direct presentation copy are software Vulkan optimizations.
+On hardware Vulkan, presentation still draws a triangle. This avoids a driver hang observed during resize.
+
+Wayland presentation feedback measures when the compositor shows each frame.
+A successful shader validation or a Windows build does not measure presentation.
+On native Windows, check the held frame, live changes, resize and final frame with Direct3D 12.
+Record display intervals separately from GPU timestamps.
+
 To check the window path on a virtual X11 desktop, run this from the Trame development shell:
 
 ```sh

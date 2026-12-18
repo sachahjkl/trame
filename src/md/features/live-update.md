@@ -59,3 +59,8 @@ starts the candidate and checks its exit status against a deadline. The candidat
 ready frame, then waits for permission to claim authority. The old process ends its instance
 service only after readiness. It can reclaim it if the candidate fails before the final
 authorization. A candidate cannot write shared state before this authorization.
+
+An immutable snapshot can become stale while the candidate starts. Discarding input during that interval
+loses edits. Replaying input in the candidate can send a command twice. Instead, the current owner handles
+the action once and cancels the transfer. Serialize the final decision with input dispatch across all windows.
+After that decision, only the outcome of the transfer can enable input in either process.
