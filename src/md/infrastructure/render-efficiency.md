@@ -5,8 +5,10 @@
 A scissor leaves vertex work intact. During partial redraws, the software Vulkan depth
 planner checks each immediate quad against the bounded list of damage rectangles
 as it copies instances. A bounding box alone includes the gaps between rectangles.
-Skip quads outside every rectangle, but consume each skipped opaque rank in both
-passes to keep painter order. Count only submitted opaque instances in statistics.
+Skip translucent quads outside every rectangle. Filter opaque quads only when
+multiple scissors can submit the same batch more than once. Filtering them for a
+single scissor did not improve presentation cadence. Consume each skipped opaque
+rank in both passes to keep painter order. Count only submitted opaque instances in statistics.
 Keep transformed and projected geometry and Slug outlines whose vertex shader
 dilates the glyph. Replays use their own coordinates and instance storage.
 
