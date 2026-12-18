@@ -421,6 +421,8 @@ prefs_page.licence_init(&app.licence, &app.main.state, {
 })                                                         // at the start: the store, its first read (a task)
 opts.licence = &app.licence                                // the settings: the Licence page
 prefs_page.licence_install_file(&app.licence, path)        // a licence file dropped, or given on the command line
+prefs_page.licence_install_key(&app.licence, key)          // a key pasted into a custom form
+prefs_page.licence_remove(&app.licence)                    // after the user confirms removal
 prefs_page.licence_end(&app.licence)                       // at the end, the window's State closed
 ```
 
