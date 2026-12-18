@@ -229,3 +229,24 @@ and from 10.35 to 1.47 ms at 1440p. The bands do not reduce the cost of the earl
 The whole-animation median at 1440p did not improve over direct copy alone. With both changes,
 59 of 91 intervals at 1080p and all 67 at 1440p exceeded 16.67 ms. The compositor reported
 median intervals of 17.66 and 28.52 ms, including the first and last frames.
+
+## Plume: compositor feedback with a retained interface
+
+The prototype reused the live interface when only the overlay changed. The median Vulkan time was
+7.49 ms at 1080p and 13.03 ms at 1440p. These figures include both copies and the overlay.
+
+For the integrated version, measure the interval between consecutive Wayland presentation timestamps.
+Match each timestamp to its frame by feedback ID. Include both ends of each transition.
+Use one cold opening and four warm openings per size and binary. The table covers the warm openings.
+The candidate used no extra per-pass Vulkan queries. The reference was the earlier instrumented Plume
+binary with Trame `57f44ce5`. Both ran on the same 60 Hz headless Sway output with software Vulkan.
+
+| Size | Trame | Median (ms) | 95th percentile (ms) | Intervals above 16.67 ms |
+| --- | --- | ---: | ---: | ---: |
+| 1920×1080 | 57f44ce5 | 19.85 | 34.77 | 54/58 |
+| 1920×1080 | 2aa858cf | 17.77 | 26.74 | 36/65 |
+| 2560×1440 | 57f44ce5 | 30.31 | 51.16 | 40/40 |
+| 2560×1440 | 2aa858cf | 16.05 | 30.26 | 27/60 |
+
+A separate run replaced the timer with `ui.keep_animating()`. Its medians were 20.78 and 18.02 ms.
+Keep the timer. Neither size met the 60 Hz budget consistently. This output cannot test 120 or 144 Hz.
