@@ -85,6 +85,30 @@ compositor returns `false` so the live frame can resize normally. Uniform zoom c
 At the end, with motion disabled, or when the captures cannot be used, `composite` returns `false` without drawing.
 Leave the live frame in place and stop requesting transition frames.
 
+When you use `Host.composite`, draw through the passed context. Clear `Host.composite` when the overlay ends.
+Request a final frame if the window's loop does not already schedule one.
+With partial redraw on, software Vulkan redraws only the changed parts of the live UI during the overlay.
+The host still processes input and builds the UI on each frame. A window capture includes the overlay.
+
+To check the window path on a virtual X11 desktop, run this from the Trame development shell:
+
+```sh
+VK_LAYER_VALIDATE_SYNC=1 LP_NUM_THREADS=2 ./build/trame desktop_tests x11
+```
+
+The test checks the captured pixels before, during and after a change to the live UI. The desktop tool enables Vulkan
+validation and selects lavapipe.
+
+To check a running application, build it with this Trame revision. In the Trame development shell, run it on a test desktop:
+
+```sh
+TOOLKIT_VULKAN_VALIDATION=1 VK_LAYER_VALIDATE_SYNC=1 \
+VK_DRIVER_FILES="$TRAME_TEST_LAVAPIPE" LP_NUM_THREADS=2 /path/to/application
+```
+
+Start a transition, change a visible part of the incoming view, and check that the change appears as the overlay moves.
+When the overlay ends, check that only the updated view remains. Check the log for Vulkan validation errors.
+
 ## Replay two PNG captures
 
 The offscreen replay program uses the same rendering API. It writes 90 RGBA frames at 60 frames per second to standard

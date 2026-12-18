@@ -119,6 +119,7 @@ vk_frame_end :: proc(r: ^Renderer, vsync: bool = true) {
 	trace.trace_zone(r.tracer, "vk.frame_end", "render")
 	defer vk_validation_flush()
 	v := &r.vk
+	defer v.composition_ready = false
 	if v.device != nil { vk_cache_tick(v) }
 	if r.lost || v.frame.image == 0 { // (no frame: a capture asked of it ends here)
 		if r.capture.requested { r.capture.requested, r.capture.failed = false, true }
@@ -155,6 +156,7 @@ vk_frame_end :: proc(r: ^Renderer, vsync: bool = true) {
 		v.acquired = false
 		r.present.presented_full = false
 		vk_advance(r)
+		vk_garbage_texture(r, &v.composition)
 		vk_garbage_collect(v)
 		v.frame_ready = false
 		return
@@ -241,7 +243,7 @@ vk_arena_write :: proc(r: ^Renderer, s: ^Vk_Submit, data: rawptr, size: int) -> 
 vk_frame_submit :: proc(r: ^Renderer, f: Frame_Data) {
 	trace.trace_zone(r.tracer, "vk.frame_submit", "render")
 	defer vk_validation_flush()
-	defer recycle_targets(r)
+	defer if !r.vk.composition_prepared { recycle_targets(r) }
 	r.stats = {insts = len(f.insts), clip_points = len(f.points)}
 	v      := &r.vk
 	region := damage_resolve(r, f)
@@ -252,6 +254,11 @@ vk_frame_submit :: proc(r: ^Renderer, f: Frame_Data) {
 	partial := region && v.frame_ready && !damage_frame_reads_itself(f)
 	r.damage.have_region  = partial
 	r.damage.skip_present = damage_skips_present(r, partial)
+	// A stable base with no operations has nothing to execute. The overlay still presents.
+	if v.composition_prepared && partial && r.damage.count == 0 && len(f.ops) == 0 {
+		v.clear_pending = false
+		return
+	}
 	// (a window's depth pass: once its pipelines are made, by the device made early's thread or vk_prewarm; a frame never waits for them)
 	window_depth := v.surface != 0
 	if window_depth {
@@ -522,6 +529,9 @@ vk_image_write :: proc(binding: u32, info: ^vk.DescriptorImageInfo) -> vk.WriteD
 // The mip levels of the textures written since the frame before.
 @(private)
 vk_generate_mips :: proc(r: ^Renderer, s: ^Vk_Submit) {
+	if !r.vk.mips_pending do return
+	r.vk.mips_pending = false
+
 	for &td in collections.to_slice(&r.textures) {
 		if !td.mips_dirty || td.vk.image == 0 do continue
 		td.mips_dirty = false
@@ -750,7 +760,7 @@ vk_capture_copy :: proc(r: ^Renderer) {
 	if r.lost || x1 <= x0 || y1 <= y0 || bpp == 0 { c.failed = true; return }
 	c.got = {x0, y0, x1 - x0, y1 - y0}
 	vk_garbage_buffer(r, &r.vk.capture_vbuf)
-	buf := vk_copy_to_host(r, r.vk.frame.image, { i32(x0), i32(y0), i32(x1), i32(y1) }, bpp) or { c.failed = true; return }
+	buf := vk_copy_to_host(r, vk_frame_output(&r.vk).image, { i32(x0), i32(y0), i32(x1), i32(y1) }, bpp) or { c.failed = true; return }
 	r.vk.capture_vbuf = buf
 	c.vserial, c.vformat, c.vrow = r.vk.serial, r.vk.view_format, c.got[2] * bpp
 	c.pending = true

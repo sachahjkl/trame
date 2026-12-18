@@ -1,0 +1,137 @@
+#+build linux
+#module linux_desktop_test
+
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+#import "trame:draw"
+#import "trame:host"
+#import "trame:platform"
+#import "trame:render"
+#import "trame:ui"
+time :: #import "std:temporal"
+
+@(private = "file")
+Composition_Scene :: struct {
+	base:         draw.Color,
+	overlay:      draw.Color,
+	overlay_text: bool,
+}
+
+@(private = "file")
+composition_scene_build :: proc(h: ^host.Host, _: host.Vec2) {
+	ui.next({width = ui.fill(), height = ui.fill()})
+	box := ui.build_box({}, "###scene")
+	box.custom_user = h.user
+	box.custom = proc(b: ^ui.Box, user: rawptr, dc: ^draw.Context) {
+		draw.rect(dc, {b.rect.min, b.rect.min + {64, 64}}, (^Composition_Scene)(user).base)
+	}
+}
+
+@(private = "file")
+composition_scene_overlay :: proc(h: ^host.Host, dc: ^draw.Context, _: host.Vec2) {
+	scene := (^Composition_Scene)(h.user)
+	draw.rect(dc, {{0, 0}, {24, 24}}, scene.overlay)
+	if scene.overlay_text { _ = draw.text(dc, h.shared.font, 14, { 8, 36 }, draw.WHITE, "Overlay") }
+}
+
+@(private = "file")
+expect_composition_frame :: proc(t: ^testing.T, h: ^host.Host, overlay, base: [3]u8, overlay_text: bool = false) {
+	renderer := &h.shared.r
+	width :: 48
+	height := overlay_text ?40: 1
+	{
+		render.surface_scope(renderer, &h.surface)
+		testing.expect(t, render.capture_request(renderer, {8, 8, width, height}))
+	}
+	started    := time.monotonic_now()
+	draw_frame := true
+
+	for time.monotonic_since(started) < 2 * time.Second {
+		if draw_frame { host.host_frame(h) }
+		render.surface_scope(renderer, &h.surface)
+		draw_frame         = renderer.capture.requested
+		pixels, _, status := render.capture_poll(renderer)
+		if status == .Pending do continue
+		defer memory.free_slice(pixels)
+		testing.expect_value(t, status, render.Capture_Status.Ready)
+		if !testing.expect(t, len(pixels) == width * height * 4) do return
+		testing.expect_value(t, [3]u8 {pixels[0], pixels[1], pixels[2]}, overlay)
+		testing.expect_value(t, [3]u8 {pixels[124], pixels[125], pixels[126]}, base)
+		if overlay_text {
+			visible := false
+
+			for index := 16 * width * 4; index < len(pixels); index += 4 {
+				if pixels[index] > 160 && pixels[index + 1] > 160 && pixels[index + 2] > 160 { visible = true; break }
+			}
+
+			testing.expect(t, visible, "the second window's overlay text reached the capture")
+		}
+		return
+	}
+
+	testing.expect(t, false, "window capture did not complete")
+}
+
+@(private = "file")
+open_composition_window :: proc(h: ^host.Host, shared: ^host.Shared, title: string, scene: ^Composition_Scene) -> bool {
+	if !host.host_open(h, shared, { .title, size = { 96, 96 } }, composition_scene_build, scene) do return false
+	h.paced = false
+	h.partial_redraw = true
+	h.params         = proc(_: ^host.Host, p: ^ui.Build_Params) { p.animations = false }
+	host.host_show(h)
+	return true
+}
+
+@(test)
+composition_keeps_input_and_captures_live :: proc(t: ^testing.T) {
+	if os.get_env("GUI_TEST_DESKTOP", context.temp_allocator) != "x11" do return
+	shared, _ := memory.new(host.Shared)
+	defer memory.free(shared)
+	window, _ := memory.new(host.Host)
+	defer memory.free(window)
+	scene := Composition_Scene {base = {1, 0, 0, 1}, overlay = {0, 1, 0, 1}}
+	if !testing.expect(t, open_composition_window(window, shared, "Composition test", &scene)) do return
+	defer host.host_close(window)
+	window.input = proc(h: ^host.Host, events: []platform.Event) -> []platform.Event {
+		for event in events {
+			if event.kind == .Key_Press && event.key == .B { (^Composition_Scene)(h.user).base = { 0, 0, 1, 1 } }
+		}
+
+		return events
+	}
+	render.set_damage_verify(&shared.r, true)
+	red   := [3]u8 {255, 0, 0}
+	green := [3]u8 {0, 255, 0}
+	blue  := [3]u8 {0, 0, 255}
+	full  := window.win.size.x * window.win.size.y
+	expect_composition_frame(t, window, red, red)
+	window.composite = composition_scene_overlay
+	expect_composition_frame(t, window, green, red)
+	testing.expect_value(t, ui.damage_stats(&window.state).px_drawn, full)
+	expect_composition_frame(t, window, green, red)
+	testing.expect_value(t, ui.damage_stats(&window.state).px_drawn, 0)
+	platform.inject_event(window.win, {kind = .Key_Press, key = .B})
+	expect_composition_frame(t, window, green, blue)
+
+	{
+		second, _ := memory.new(host.Host)
+		defer memory.free(second)
+		other := Composition_Scene {base = {0, 1, 0, 1}, overlay = {1, 0, 0, 1}, overlay_text = true}
+		if !testing.expect(t, open_composition_window(second, shared, "Second composition", &other)) do return
+		defer host.host_close(second)
+		second.composite = composition_scene_overlay
+		expect_composition_frame(t, second, red, green, overlay_text = true)
+	}
+
+	scene.overlay = {}
+	expect_composition_frame(t, window, blue, blue)
+	scene.overlay = {0, 1, 0, 1}
+	expect_composition_frame(t, window, green, blue)
+	window.composite = nil
+	window.still     = proc(_: ^host.Host, _: []platform.Event) -> bool { return true }
+	expect_composition_frame(t, window, blue, blue)
+	testing.expect_value(t, ui.damage_stats(&window.state).px_drawn, full)
+	testing.expect(t, window.composition_draw == nil, "the last frame released the overlay's draw context")
+	testing.expect_value(t, render.damage_verify_differences(&shared.r), 0)
+}

@@ -140,6 +140,7 @@ Host :: struct {
 	builds:      proc(h: ^Host, size: Vec2, events: []platform.Event, dt: f32), // the frame's builds. nil: one host_build
 	after_build: proc(h: ^Host), // the interface is built, nothing is drawn
 	composite:   proc(h: ^Host, dc: ^draw.Context, size: Vec2), // temporary full-frame composition over the live tree
+	composition_draw: ^draw.Context, // this window's overlay, separate from the shared UI context
 	hold:        proc(h: ^Host, size: Vec2) -> (ms: int), // > 0: no picture this frame, and a wake within that
 	rest_frame:  proc(h: ^Host), // from the system's loop, no step of a resize to show: the program's whole frame. nil: this window's
 	after_frame: proc(h: ^Host), // the picture is out (or held): what the program does between two frames. Not after a frame that found its window closed
@@ -332,6 +333,7 @@ open_failed :: proc(h: ^Host, failure: Open_Failure, title: string, box: bool) {
 // window that has a surface, which becomes the first (first-window.md); with none, it ends what is shared.
 host_close :: proc(h: ^Host) {
 	assert(!ui.file_tree_drag_running(&h.state), "host: destroy a file drag's window only after the native drag returns")
+	host_composition_release(h)
 	sh    := h.shared
 	first := sh.main == h
 	assert(!first || !ui.building(), "host: host_close inside a build")
@@ -552,6 +554,7 @@ host_present_free :: proc(h: ^Host) -> bool {
 // destroys its surface: platform.hide_window). Make no frame of it until host_show. Not from inside its frame.
 host_hide :: proc(h: ^Host) {
 	ui.file_tree_drag_cancel(&h.state)
+	host_composition_release(h)
 	// (the windows of its views go with it: made after its frames, they would stay frozen on the screen)
 	ui.views_windows_follow(&h.state, false)
 	platform.set_native_input_shield(h.win, nil)
@@ -666,7 +669,8 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	defer r.capture.blocked = blocked
 	events := read
 	if len(events) > 0 { host_settle(h) }
-	if h.still != nil && h.still(h, events) do return
+	ending_composition := h.composition_draw != nil && h.composite == nil
+	if !ending_composition && h.still != nil && h.still(h, events) do return
 	if first := host_input_stamp(read); first != 0 {
 		// Preserve the earliest stamp if a prior frame was held waiting for the compositor's word.
 		if r.present.input == 0 || first < r.present.input { render.set_frame_input(r, first) }
@@ -725,10 +729,30 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	draw.begin_frame(&sh.dc, size)
 	// (an overlay shows the windows below wherever the build draws nothing, whatever `background` says)
 	render.frame_begin(r, platform.is_overlay(h.win) ?draw.Color {}: h.background)
-	ui.set_partial_redraw(&h.state, h.partial_redraw && h.composite == nil)
+	separate_composition := render.composition_prepare(r, h.partial_redraw && h.composite != nil && !split_overlay)
+	if separate_composition && h.composition_draw == nil {
+		h.composition_draw, _ = memory.new(draw.Context, os.heap_allocator())
+		if h.composition_draw != nil {
+			draw.init(h.composition_draw, r, &sh.fonts, composition = true)
+		} else {
+			separate_composition = render.composition_prepare(r, false)
+		}
+	}
+	if !separate_composition { host_composition_release(h) }
+	ui.set_partial_redraw(&h.state, h.partial_redraw && (h.composite == nil || separate_composition))
 	if split_overlay { ui.draw_tree_base(&h.state, &sh.dc) } else { ui.draw_tree(&h.state, &sh.dc) }
-	if h.composite != nil { h.composite(h, &sh.dc, size) }
+	if h.composite != nil && !separate_composition { h.composite(h, &sh.dc, size) }
 	draw.end_frame(&sh.dc)
+	if separate_composition {
+		render.composition_draw(r, proc(user: rawptr) {
+				window := (^Host)(user)
+				dc     := window.composition_draw
+				size   := Vec2 {f32(window.win.size.x), f32(window.win.size.y)}
+				draw.begin_frame(dc, size)
+				window.composite(window, dc, size)
+				draw.end_frame(dc)
+			}, h)
+	}
 	_ = base.trace_end(h.tracer, "host.draw_frame", "host")
 	t_present      := time.monotonic_now()
 	presents, _, _ := render.present_totals(r)
@@ -750,6 +774,14 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	h.times = {draw = time.monotonic_diff(t_draw, t_present), present = time.monotonic_since(t_present)}
 	h.shown = h.win.size
 	frame_record(&h.frames, h)
+}
+
+@(private = "file")
+host_composition_release :: proc(h: ^Host) {
+	if h.composition_draw == nil do return
+	draw.destroy(h.composition_draw)
+	memory.free(h.composition_draw, os.heap_allocator())
+	h.composition_draw = nil
 }
 
 @(private = "file")

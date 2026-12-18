@@ -88,7 +88,7 @@ vk_stage_upload :: proc(r: ^Renderer) {
 				if i < r.cpu.texels.count && r.cpu.texels.data[i] != nil {
 					bpp := cpu_texel_bytes(td)
 					vk_write_texels(r, td, 0, 0, td.w, td.h, raw_data(r.cpu.texels.data[i]), td.w * bpp, bpp)
-					if td.mips { td.mips_dirty = true }
+					if td.mips { td.mips_dirty, r.vk.mips_pending = true, true }
 				}
 			case .None, .Failed:
 			case:
@@ -675,7 +675,7 @@ vk_draw_to_swap :: proc(r: ^Renderer) {
 	if transfer {
 		layer  := vk.ImageSubresourceLayers {aspectMask = {.COLOR}, layerCount = 1}
 		region := vk.ImageCopy {srcSubresource = layer, dstSubresource = layer, extent = {u32(r.size.x), u32(r.size.y), 1}}
-		vk.CmdCopyImage(cmd, v.frame.image, .GENERAL, image, .TRANSFER_DST_OPTIMAL, 1, &region)
+		vk.CmdCopyImage(cmd, vk_frame_output(v).image, .GENERAL, image, .TRANSFER_DST_OPTIMAL, 1, &region)
 	} else {
 		vk_draw_swap_triangle(r, cmd)
 	}
@@ -692,10 +692,11 @@ vk_draw_to_swap :: proc(r: ^Renderer) {
 
 @(private)
 vk_draw_swap_triangle :: proc(r: ^Renderer, cmd: vk.CommandBuffer) {
-	v    := &r.vk
-	pipe := vk_copy_pipeline(r, v.swapchain_format)
-	view := v.views[v.image]
-	if pipe != 0 && view != 0 && v.frame.view != 0 {
+	v      := &r.vk
+	pipe   := vk_copy_pipeline(r, v.swapchain_format)
+	view   := v.views[v.image]
+	output := vk_frame_output(v)
+	if pipe != 0 && view != 0 && output.view != 0 {
 		extent := vk.Extent2D {u32(v.swap_extent.x), u32(v.swap_extent.y)}
 		// Clear the full swapchain image and clamp the copy draw to the valid frame region so shrinking never
 		// fetches stale pixels or out-of-bounds texels.
@@ -707,7 +708,7 @@ vk_draw_swap_triangle :: proc(r: ^Renderer, cmd: vk.CommandBuffer) {
 		copy_h := min(r.size.y, v.swap_extent.y, v.frame_size.y)
 		if copy_w > 0 && copy_h > 0 {
 			vk.CmdBindPipeline(cmd, .GRAPHICS, pipe)
-			src   := vk.DescriptorImageInfo {imageView = v.frame.view, imageLayout = .GENERAL}
+			src   := vk.DescriptorImageInfo {imageView = output.view, imageLayout = .GENERAL}
 			write := vk_image_write(0, &src)
 			vk.CmdPushDescriptorSetKHR(cmd, .GRAPHICS, v.pl_mip, 1, 1, &write) // (ps_copy loads its texels: no sampler)
 			viewport := vk_viewport(copy_w, copy_h)
@@ -800,6 +801,7 @@ vk_window_resize :: proc(r: ^Renderer, size: [2]int) {
 	if v.frame.image == 0 || vk_frame_allocation(r, v.frame_size, size) != v.frame_size {
 		vk_garbage_sized(r, &v.frame)
 		vk_garbage_sized(r, &v.side)
+		vk_garbage_texture(r, &v.composition)
 		vk_create_offscreen(r)
 	}
 	// (what the frame image held is of the old size: the next frame is drawn whole)
@@ -815,6 +817,7 @@ vk_retarget :: proc(r: ^Renderer) {
 	if v.device == nil do return
 	vk_garbage_sized(r, &v.frame)
 	vk_garbage_sized(r, &v.side)
+	vk_garbage_texture(r, &v.composition)
 	v.frame_size = {}
 	v.frame_ready, v.side_ready = false, false
 	if v.surface != 0 {
@@ -839,6 +842,8 @@ vk_window_release_device_objects :: proc(v: ^Vk_State, w: ^Vk_Window) {
 	vk_swapchain_release(v, w)
 	vk_texture_free(v, &w.frame)
 	vk_texture_free(v, &w.side)
+	vk_texture_free(v, &w.composition)
+	w.composition_ready = false
 	vk_buffer_free(&w.capture_vbuf)
 	w.frame_size = {}
 	w.frame_ready, w.side_ready = false, false
@@ -856,6 +861,8 @@ vk_window_close :: proc(r: ^Renderer) {
 		if v.surface != 0 { vk_retired_collect(v, surface = v.surface) }
 		vk_texture_free(v, &v.frame)
 		vk_texture_free(v, &v.side)
+		vk_texture_free(v, &v.composition)
+		v.composition_ready = false
 		vk_buffer_free(&v.capture_vbuf)
 		v.frame_size = {}
 		v.frame_ready, v.side_ready = false, false
@@ -955,6 +962,10 @@ vk_surface_drop :: proc(r: ^Renderer) {
 		vk_flush(r, wait = true)
 		vk.DeviceWaitIdle(v.device)
 		vk_swapchain_release(v, &v.window)
+		if v.composition.image != 0 {
+			vk_texture_free(v, &v.composition)
+			v.frame_ready, v.composition_ready = false, false
+		}
 		// Retired swap chains referencing this surface must be destroyed before vkDestroySurfaceKHR.
 		if v.surface != 0 { vk_retired_collect(v, surface = v.surface) }
 	}

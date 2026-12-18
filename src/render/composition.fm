@@ -1,0 +1,71 @@
+#module render
+
+#import "../base"
+vk :: #import "vendor:vulkan"
+
+// Keep a clean frame on software Vulkan while the host draws an overlay. A false result selects the ordinary draw.
+composition_prepare :: proc(r: ^Renderer, enabled: bool) -> bool {
+	#if HAS_VULKAN && !DAMAGE_CHECK {
+		if !is_vulkan(r) do return false
+		v := &r.vk
+		v.composition_prepared = false
+		if !enabled || r.lost || cpu_stage_active(r) || !v.cpu_adapter || v.surface == 0 || v.frame.image == 0 {
+			if v.composition.image != 0 {
+				vk_garbage_texture(r, &v.composition)
+				v.frame_ready = false
+			}
+			return false
+		}
+		if v.composition.image == 0 {
+			v.composition = vk_image_make(r, v.frame_size, 1, v.view_format,
+				{ .COLOR_ATTACHMENT, .SAMPLED, .TRANSFER_SRC, .TRANSFER_DST }, true) or { return false }
+			v.frame_ready = false
+		}
+		v.composition_prepared = true
+		return true
+	} else {
+		return false
+	}
+}
+
+// After the UI submit, finish the overlay on a copy. The kept frame stays the UI's damage target.
+composition_draw :: proc(r: ^Renderer, submit: proc(rawptr), user: rawptr) {
+	#if HAS_VULKAN {
+		v := &r.vk
+		v.composition_prepared = false
+		if !r.lost && v.composition.image != 0 {
+			if v.clear_pending { vk_clear_frame(r) }
+			vk_composition_copy(r)
+			v.frame, v.composition = v.composition, v.frame
+			mode         := r.damage.mode
+			r.damage.mode = .Off
+			submit(user)
+			r.damage.mode = mode
+			v.frame, v.composition = v.composition, v.frame
+			v.composition_ready    = !r.lost
+		} else {
+			// The base can lose the device. Leave recovery to the next frame.
+			recycle_targets(r)
+			v.frame_ready = false
+		}
+		r.damage.have_region, r.damage.skip_present = false, false
+	}
+}
+
+#if HAS_VULKAN {
+	@(private = "file")
+	vk_composition_copy :: proc(r: ^Renderer) {
+		base.trace_zone(r.tracer, "vk.composition_copy", "render")
+		v := &r.vk
+		vk_barrier(r)
+		layer  := vk.ImageSubresourceLayers {aspectMask = {.COLOR}, layerCount = 1}
+		region := vk.ImageCopy {srcSubresource = layer, dstSubresource = layer, extent = {u32(r.size.x), u32(r.size.y), 1}}
+		vk.CmdCopyImage(vk_cmd(r), v.frame.image, .GENERAL, v.composition.image, .GENERAL, 1, &region)
+		v.dirty = true
+	}
+
+	@(private)
+	vk_frame_output :: proc(v: ^Vk_State) -> ^Vk_Texture {
+		return v.composition_ready ? & v.composition: &v.frame
+	}
+}

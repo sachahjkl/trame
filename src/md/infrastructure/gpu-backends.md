@@ -95,6 +95,16 @@ leave open:
 
 `vk_window.fm` and `vk_surface_linux.fm`: Linux's windows, Wayland and X11 (XCB).
 
+- **A live overlay on software Vulkan keeps the window's UI image clean.** With partial redraw on, the host builds
+  and records the UI as usual. Automatic damage decides what to redraw, including changes from input and tasks.
+  The first and last composition frames redraw the UI whole. While the overlay is active, a transfer copies the
+  clean frame to a second image. A separate draw context records the overlay on the copy, without a queue
+  submission between the draws in the normal path. Only capture and presentation read the result.
+  Presentation sends full damage.
+  Damage verification compares the clean UI before the overlay. Each window owns its context and image.
+  If the temporary image cannot be made, the host draws both parts together as usual. The image retires by queue
+  serial when the overlay ends or the frame allocation changes. Closing or hiding the window releases both.
+
 - **A window draws into a frame image of its own, kept from frame to frame**, as an offscreen renderer does; `frame_end` draws
   it into the image the swap chain gives and presents that. Partial redraw, capture and read-back are then one path for both,
   and a frame of a region rasterizes the region alone. The pass costs the GPU a read of the frame each present; buffer age
