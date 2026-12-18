@@ -88,6 +88,8 @@ right. The views float it, dock it, send it to a window of its own, resize it an
   accessible name. Docked, the stack's own bar names it and the tabs are the body's first row; in a window of its own
   the system's or the program's caption stays.
 - Its body scrolls inside the view.
+- The floating view builds its rows while its frame is transparent for measurement. The layout test waits for
+  the view and its font jobs to settle before it checks the row positions and pixels.
 - The key is Ctrl+Alt+Shift+D, as the wireframe's W and the exploded view's E, in every build (`TRAME_DEBUG_WINDOW`,
   "In every build" below). It opens the window and closes it; Escape closes it too while the focus is in it, where the
   key puts it. `ui` reads it at the end of the build, after every reader of keys: a program's own shortcut on the same
