@@ -307,3 +307,33 @@ The control drew the outgoing image instead of Materialize on the first animated
 Each column gives its own median. The shader took 12.23 and 12.26 ms on the first two animated frames.
 The extra work on the first frame came from the live UI. The control changed the first presentation
 interval from 24.10 to 24.32 ms. These traces include Vulkan query barriers.
+
+## Materialize: skip noise before the reveal
+
+The two noise fields are nonnegative. Let `d` be the distance from the origin divided by the shorter side.
+The rank is at least `0.06 + min(0.192 * d, 0.24)`. The reveal and sheen have half-widths of 0.055 and 0.047.
+If the lower bound exceeds smooth progress by more than 0.05501, both are zero.
+The margin of 0.00001 covers rounding. The shader skips both noise evaluations and keeps the same sampling and colour conversion.
+
+The comparison used Trame `2aa858cf` and Shokado 0.1.1-alpha. Both shaders drew the full rectangle without an incoming texture.
+The reference and candidate matched in all 461,260,800 RGBA8 bytes across 65 frame pairs.
+The input fractions were 1%, 4%, 5%, 10%, 15%, 20%, 25%, 30%, 32%, 33%, 50%, 75% and 95%.
+The alpha ramp covered 0 through 255 at 960×540 (1×) and 1920×1080 (1.25×).
+Each size used a live image with origin (0.94, 0.97) and transparent black with origin (0.28, 0.35).
+The fifth case used an opaque 2560×1440 capture over the live image at 1×.
+
+The table gives offscreen Vulkan timestamps in milliseconds for the fifth case on Mesa 26.3.1 lavapipe with 16 workers.
+Each fraction had 32 pairs after warm-up. The shaders alternated drawing first. The fraction precedes smoothstep.
+
+| Fraction | Reference median | Radial median | Reference p95 | Radial p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1% | 26.569 | 24.916 | 27.264 | 25.602 |
+| 5% | 27.581 | 25.517 | 44.834 | 43.435 |
+| 10% | 27.006 | 25.282 | 38.849 | 27.277 |
+| 20% | 27.375 | 25.772 | 29.000 | 27.849 |
+| 30% | 27.111 | 26.520 | 27.522 | 27.148 |
+| 50% | 26.636 | 26.759 | 27.464 | 27.422 |
+
+The median fell by 1.603 to 2.064 ms at the first four fractions. At 50% it rose by 0.123 ms.
+The timestamps include the live image draw. They exclude snapshot transfer, `QueuePresent` and the compositor.
+They do not measure the interval from the snapshot to the first presented effect.

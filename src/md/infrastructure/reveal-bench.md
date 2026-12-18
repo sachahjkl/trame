@@ -25,6 +25,13 @@ The outgoing image is transparent when smooth progress passes rank by 0.055. Use
 to omit the centre with the same scissors as Wave. At 0.995 the entire overlay is transparent.
 Only omit pixels on a live incoming frame. Two captured images still need the incoming sample.
 
+At the start of Materialize, use the lower bound instead. Both noise fields are nonnegative.
+At distance d in shorter sides, the rank is at least 0.06 + min(0.192 d, 0.24).
+If this exceeds smooth progress by more than 0.05501, both the reveal and the narrower sheen are zero.
+The extra 0.00001 protects the threshold against rounding. Skip only the two noise evaluations.
+Keep sampling and colour conversion in the same shader. Drawing the outgoing image in separate bands
+changed RGBA8 values with translucent pixels, even at 1×.
+
 For Wave, compare the overlay with the incoming draw alone. Use a fixed number of horizontal bands
 to approximate the transparent ellipse. The row farthest from the origin bounds each band's cut.
 Keep the original shader coordinates and shared clip boundaries so adjacent bands never overlap.
