@@ -1,5 +1,14 @@
 # Render efficiency
 
+## Partial Vulkan rendering
+
+Scissors restrict fragment writes but do not restrict the depth attachment clear.
+A moving control can therefore clear a full window of depth on each redraw.
+Bound the main render area by the union of the damage rectangles once per submission.
+Keep each scissor to protect gaps. Keep the viewport and shader coordinates in window
+space. Layers have their own coordinates. A composition pass must also use its own
+area, even if the previous base submission drew only a few pixels.
+
 ## Temporary glyph outlines
 
 An atlas miss can draw a temporary outline. With LCD text, its edge colours differ from the final coverage texture.
