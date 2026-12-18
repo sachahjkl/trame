@@ -42,7 +42,7 @@ hotkey_field.fm, split.fm). "gen." is the rule every box has: a tooltip is the p
   `selected` (the pointer), and the state keeps the radios of each group as the last build had them, in their order
   (`State.radios_last`): a radio knows its siblings from there. A group the last build did not have is each a Tab stop
   for one build. A box that is no Tab stop after its build leaves the Tab order too (`not_a_tab_stop`).
-  An icon group uses the pill group's selection motion and input rules. It omits the track and keeps the words as
+  An icon group uses the pill group's motion and input. Only the machined finish keeps its track. Use the words as
   accessible names. The glyph never becomes the name of the choice.
 
   A reading column can hide its grip marks at rest. Both handles keep their hit areas and Tab stops. A hover,

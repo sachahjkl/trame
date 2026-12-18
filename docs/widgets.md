@@ -646,8 +646,8 @@ of the program's.
 
 Use the `.Icons` look for a short group in a toolbar. Pass the accessible names in `labels` and one glyph per name in
 `icons`. Pass `icon_font` if the glyphs use a font other than the window's icon font. With no tooltip for a choice,
-the name is its tooltip. A quiet highlight slides between the icons, without a track. The keyboard and wheel work
-as in the pill control. Use `ui.next` to set the width or height.
+the name is its tooltip. The machined finish slides a key along a track. Other finishes slide a highlight behind
+the icons. The keyboard and wheel work as in the pill control. Use `ui.next` to set the width or height.
 
 ```formula
 ui.a11y({name = "Layout"})

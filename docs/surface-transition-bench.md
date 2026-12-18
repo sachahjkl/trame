@@ -900,3 +900,29 @@ Each frame had one presentation report. The direction of the difference reversed
 in the second pair. The reference itself varied from 7 to 33 late intervals.
 Revert `f8b1029b` keeps the conservative glyph bounds. These results do not
 establish a sustained 144 Hz rate or predict hardware GPU performance.
+
+### Markdown mode switch during Materialize
+
+With Plume `4a54c20` and Trame `0b50744d`, the trackless icon switch increased late
+intervals at 1920 × 1080 and 144 Hz on software Vulkan. The reference pair from
+Plume `511fa5f` and Trame `36d1937c` missed 8/397. The new pair missed 57/377.
+Each run used a fresh profile and four warm transitions after one cold transition.
+
+On the new pair, 189 warm samples with Vulkan timing had complete segments.
+The median and p95 were 0.408 and 0.626 ms for the UI, 0.366 and 0.567 ms for
+CPU drawing, and 4.810 and 5.462 ms for the sum of GPU segments per sample.
+Presentation runs had no GPU timing queries.
+
+The following trials changed one part of the new pair at a time. Each order was
+candidate, reference, reference, candidate. The reference kept the trackless switch.
+
+| Candidate | Candidate late / warm | Reference late / warm |
+| --- | ---: | ---: |
+| Snap the final half pixel | 54/376 | 56/378 |
+| Round the moving highlight | 57/378 | 57/377 |
+| Restore the old Plume switch | 7/392 | 64/376 |
+| Keep the machined key in the shared icon control | 4/392 | 61/373 |
+
+Keep the shared control with the machined key. It retains the slide, accessible names,
+tooltips and keyboard handling. The other finishes keep the trackless highlight.
+The first two trials do not support attributing the regression to the subpixel tail alone.
