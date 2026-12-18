@@ -9,6 +9,13 @@ Keep each scissor to protect gaps. Keep the viewport and shader coordinates in w
 space. Layers have their own coordinates. A composition pass must also use its own
 area, even if the previous base submission drew only a few pixels.
 
+A scissor also leaves vertex work intact. During a single-rectangle redraw, the software
+Vulkan depth planner can omit translucent instances outside that rectangle as it copies
+them. No extra walk is needed. Keep opaque instances and their ranks: the translucent
+pass counts them to recover painter order. Keep transformed and projected geometry,
+and Slug outlines whose vertex shader dilates the glyph. The test only applies to
+immediate frame draws. A replay has its own coordinates and instance storage.
+
 ## Temporary glyph outlines
 
 An atlas miss can draw a temporary outline. With LCD text, its edge colours differ from the final coverage texture.
