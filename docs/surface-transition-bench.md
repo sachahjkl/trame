@@ -475,3 +475,24 @@ Wayland reported a presentation for each of the 1,979 tracked frames across the 
 
 The adaptive deadline kept the warm 60 Hz result and met the warm 120 Hz budget at 720p.
 Both resolutions exceeded the 144 Hz budget. At 1080p most warm intervals also exceeded the 120 Hz budget.
+
+### Whole-pixel coverage for application shaders
+
+Plume `9171dc7` ran on Trame `808f915b` and `537ca9bb` at 1920 × 1080 on lavapipe.
+The latter skips the rectangle distance for sharp whole-pixel draws on the main target.
+The comparison with the flag cleared matched all 700,416,000 RGBA bytes across 96 Materialize pairs.
+The separate vector noise experiment saved only 0.102 ms on average and was excluded.
+
+The presentation runs reversed the binary order at 144 Hz. All 745 tracked frames received Wayland feedback.
+Each row counts intervals from four warm openings. Cold openings are excluded from the interval statistics.
+
+| Hz | Median before → after (ms) | p95 before → after (ms) | Late before → after |
+| ---: | ---: | ---: | ---: |
+| 120 | 8.94 → 8.05 | 10.38 → 9.36 | 81/137 → 50/146 |
+| 144 | 8.46 → 7.65 | 10.30 → 9.39 | 98/148 → 103/160 |
+
+Separate Vulkan timestamp runs summed each frame's segments before taking medians.
+The application pass fell from 5.964 to 5.060 ms at 120 Hz and from 5.899 to 4.963 ms at 144 Hz.
+Between 24% and 55% progress it still took 5.795 and 5.754 ms respectively.
+The 120 Hz median now fits the budget. Neither rate meets the budget throughout the effect.
+At 144 Hz the late fraction changed only from 66.2% to 64.4%. These runs do not establish a repeatable reduction at 144 Hz.
