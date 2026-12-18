@@ -152,3 +152,5 @@ right-aligned column that grows up to a readable limit. Keep switches
 and short scalar inputs compact. Move the control below the label when
 its useful minimum no longer fits. A font's feature button shares its
 column. A program's own font must use the same picker and layout.
+A ratio alone wastes space beside short labels on small windows. Let
+the column borrow that space for a family name and its feature button.

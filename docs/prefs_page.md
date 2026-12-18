@@ -158,7 +158,8 @@ What the program applies itself:
 
 Use `Page_Options` to fit the settings to the work:
 - Set `title_scale`, `page_margin`, `nav_height`, `row_pad` and `value_width` in em. Zero keeps each default.
-  Flexible controls use up to 62% of the row and 34 em by default. Set `value_width` to change the upper limit.
+  Flexible controls request 62% of the row or 27 em, whichever is larger. They yield space to the label.
+  The default limit is 34 em. Set `value_width` to change it.
   A translated title and its reset action keep their space. If the minimum width does not fit, the control moves below.
 - Set `font_options` to supply a family preference's default face and picker options.
   The command palette uses the same default face.
