@@ -337,3 +337,40 @@ Each fraction had 32 pairs after warm-up. The shaders alternated drawing first. 
 The median fell by 1.603 to 2.064 ms at the first four fractions. At 50% it rose by 0.123 ms.
 The timestamps include the live image draw. They exclude snapshot transfer, `QueuePresent` and the compositor.
 They do not measure the interval from the snapshot to the first presented effect.
+
+## Plume: the Markdown column on the first frame
+
+A separate run used Plume `41578f4`, Trame `14285a05` and the same shader in both variants.
+Each variant opened the preview once cold and six times warm at 2560×1440.
+The scroll box had no measured width on three warm reference openings.
+Its parent already measured 2560×1376. On the next frame, the column margin grew from 0 to 840 pixels.
+The table and code blocks invalidated both their old and new positions.
+
+| Warm opening | Count | Median rectangles | Median pixels drawn for the UI | Median UI time (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Reference, no measured width | 3 | 13 | 1,193,897 | 7.81 |
+| Reference, measured width | 3 | 1 | 3,456 | 1.76 |
+| Use the matching parent width until layout | 6 | 3 | 3,696 | 2.11 |
+
+With the parent width, the margin started at 840 pixels. The longest first presentation interval
+fell from 25.42 to 20.43 ms across the six warm openings. These runs include Vulkan timestamp queries.
+After scrolling a settled preview and reopening it, both variants showed block 8 at the same offset of 11 pixels.
+The content matched at the top, after scrolling and after reopening. The 9-pixel scrollbar strip differed.
+The corrected preview matched its own pre-close image, including the scrollbar.
+
+## Plume: centred column and radial bound together
+
+Plume `b8247ab` and Trame `e42c2e36` ran on the same headless Sway output at 60 Hz with 16 lavapipe workers.
+Each size had one cold opening and four warm openings. All ten openings returned presentation feedback
+for every sampled frame. The measurement used Wayland presentation timestamps without Vulkan queries.
+
+| Size | Warm intervals | Median (ms) | p95 (ms) | Above 16.67 ms | Previous run | First cold interval (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1920×1080 | 80 | 16.05 | 16.06 | 0/80 | 1/80 | 42.07 |
+| 2560×1440 | 75 | 16.04 | 17.03 | 6/75 | 15/72 | 48.61 |
+
+At 2560×1440 the four first warm intervals took 16.03, 16.51, 16.04 and 16.03 ms.
+The previous median of 22.75 ms fell to 16.04 ms. The six remaining overruns ended between
+24.7% and 37.8% progress. The longest interval took 17.45 ms.
+The first Vulkan presentation followed the initial CPU text by 4.86 and 4.82 seconds respectively.
+This run does not measure native Windows, hardware GPUs or high refresh rates.
