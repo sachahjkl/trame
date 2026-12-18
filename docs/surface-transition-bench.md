@@ -628,3 +628,32 @@ Separate GPU profiles measured median early UI time of 1.220 → 0.909 ms at 120
 and 1.472 → 0.942 ms at 144 Hz. At 120 Hz the shader stayed near 4.41 ms.
 At 144 Hz it also varied (5.019 → 4.417 ms). The whole gain cannot be attributed
 to the depth clear.
+
+### Share Materialize noise coordinates
+
+Trame `796fb431` and `f72b7d28` ran Plume `9171dc7` at 1920 × 1080 on lavapipe.
+Of the previous 76 late intervals at 144 Hz, 40 ended before 24% progress and 36 between 24% and 55%.
+The shader now shares scaled corner coordinates and tests one interval for fine noise.
+All 96 raw frame pairs matched (700,416,000 bytes per set), including fractional scale and translucent input.
+Ten external capture comparisons also matched. Vulkan synchronization validation reported no errors.
+
+Separate timestamp runs measured the median application pass between 24% and 55%.
+At 144 Hz the two pairs took 5.146 → 5.052 ms and 5.117 → 5.026 ms.
+At 120 Hz they took 5.087 → 5.092 ms and 5.121 → 5.125 ms.
+
+Each presentation run had one cold and four warm openings. Binary order alternated.
+All 2,639 tracked frames received feedback. The table counts warm intervals over budget.
+
+| Hz | Pair | Before | After | Before p95 (ms) | After p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 120 | 1 | 0/153 | 0/152 | 8.048 | 8.056 |
+| 120 | 2 | 0/152 | 0/152 | 8.062 | 8.052 |
+| 144 | 1 | 42/189 | 33/190 | 7.501 | 7.463 |
+| 144 | 2 | 35/189 | 51/176 | 7.400 | 11.147 |
+| 144 | 3 | 37/189 | 35/189 | 7.393 | 7.605 |
+| 144 | 4 | 35/188 | 30/189 | 7.527 | 7.328 |
+
+In pair 2, one candidate opening accounted for all 13 warm intervals above 9 ms.
+Both the time before the request and the time to presentation increased. The cause is unknown.
+The two additional 144 Hz pairs retain that opening in the overall comparison.
+The central pass cost fell, but the overall late rate did not improve (149/755 → 149/744).
