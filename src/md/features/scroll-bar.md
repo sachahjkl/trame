@@ -198,8 +198,10 @@ Midnight's indigo, Graphite's sky blue, Amber's amber.
 - **The bar is in its box**, not a box beside it as in the standard: the scroll box's layout keeps its room (below,
   "The bar's room"). It lies inside the box's border, and a rounded box keeps its corners: the bar starts and ends the
   box's drawn radius away from them.
-- **A bar with marks is wider** (`scroll_marks`): its marks need a lane. It keeps every part of the bar; its thumb has
-  no grip, which would cross the marks drawn over it.
+- **A bar with marks is wider** (`scroll_marks`): its marks need room. The standard thumb keeps a centred grip of
+  three lines. It uses the same line lengths, pixel units, colours and minimum thumb length as the plain thumb.
+  Draw the grip over the marks within the thumb so a mark cannot erase a grip line. The marks still show around
+  the grip, with their original widths and colours. Find ticks stay on top.
 - **Every finish draws the same bar.** The flat finish drew a tint of the text before. A scroll bar is a control, and
   the standard's form is the toolkit's form of it. A theme can give another form of the same parts
   (`Theme_Scroll_Bar.form = .Keys`, Old Head's: [theme-design.md](theme-design.md), layer 8); a finish cannot.

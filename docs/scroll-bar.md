@@ -27,6 +27,9 @@ moves a view); it fades otherwise, and the pointer that comes over the box bring
 The colours come from the theme: its surfaces for the trough and the thumb at rest, its accent for what the pointer
 lights. A dark theme gives the desktop's dark bar, a light theme its light bar.
 
+On the standard bar, the thumb has four grip lines, or three if the bar carries marks. Thumbs shorter than 20 logical
+pixels have no grip.
+
 ## What it does
 
 | The pointer | The view |
@@ -101,5 +104,7 @@ setting `scrolling.autohide_scrollbars` is now `scrolling.scrollbar_autohide`.
 pointer away for seconds); with auto-hide it is hidden at rest and shows while its view moves or the pointer is over it, the two sizes, an arrow steps a line, a held arrow repeats by the standard's times on the session's clock
 (`session.advance`, no wait), a press on the track pages, a press on the thumb with no move moves nothing, the states by
 their pixels, a row's right-aligned button left of the bar, no oscillation at the threshold, the overlay option.
+`tests/scenarios/scroll_marks_test.fm` checks the three grip lines and the marks around them offscreen, at rest and
+under the pointer, in both sizes at 100 % and 150 % zoom.
 `tests/ui_robust` holds the geometry at 100 % and 200 %; `tests/keyboard/text_edit_keys_test.fm` a text
 area's bars.
