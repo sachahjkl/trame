@@ -554,3 +554,28 @@ pair of runs differed on frame 0 near the top right. Both builds produced both v
 frame on repeat. Frame 7 also varied there on the control repeat. The original control and the
 candidate repeat matched across all 23 frames. The left 1800 pixels of both affected frames
 matched across all four runs.
+
+### Compose directly on the acquired software swap image
+
+Plume `9171dc7` used Trame `cf4d215d` and `75759404` at 1920 × 1080 on lavapipe.
+The earlier 144 Hz profile spent 0.623 ms copying the base and 0.532 ms copying the result to the window.
+The new path copies the base to the acquired image and draws the overlay there.
+The final stage still transitions the image to the presentation layout.
+
+Wayland returned feedback for all 839 tracked frames. Each binary ran one cold and four warm openings per mode.
+The presentation runs reversed binary order at 144 Hz. The central phase covers input fractions [0.24, 0.55).
+
+| Hz | Central median (ms) | Central late | All warm late | Warm p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 120 | 8.037 → 8.018 | 7/48 → 2/49 | 8/152 → 6/151 | 8.363 → 8.154 |
+| 144 | 7.269 → 6.839 | 50/54 → 21/56 | 76/180 → 52/188 | 8.228 → 7.741 |
+
+Two separate timestamp runs used opposite binary orders. At 144 Hz, the median final stage fell
+from 0.524 to 0.065 ms and from 0.535 to 0.053 ms. Total GPU medians varied: 6.374 → 6.847 ms
+and 6.380 → 6.074 ms. The second probe marked the actual destination. All 55 central draws at
+144 Hz and all 48 at 120 Hz used the swap image. The final stage saving is not a guaranteed total saving.
+
+External captures from a private Sway output matched at 0%, 40%, 80%, after exit and without the overlay.
+At 40% the effect changed 199,452 pixels relative to the no-overlay control.
+Vulkan synchronization validation reported no errors. An X11 test also checked capture on the private
+image, live input and a second window.
