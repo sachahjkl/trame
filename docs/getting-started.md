@@ -144,6 +144,9 @@ You can customize frame behavior through hooks on `Host` (`src/host/host.fm`): `
 
 To support multiple windows, call `host_open` again with the same `Shared`, then drive all windows with `hosts_wait` and `hosts_frame`. For detachable views ([views.md](views.md)), register `ui.views_set_windows(&app.views, host.view_windows(&app.shared))` once and call `ui.views_destroy` before closing the final host.
 
+Use `host.host_set_title(&app.main, title)` to change the native title from a build or between frames.
+The host copies the title and sends the latest request after the build, before `after_frame`. Use `ui.view_title` for a detachable view.
+
 After input arrives, a window renders `Host.after_input` settling frames (`host.AFTER_INPUT` defaults to 3). When state changes without user input (such as a completed background task or file read), call `host.host_settle(&app.main)` to request the same settling frames.
 
 ### Startup logging and crash recovery

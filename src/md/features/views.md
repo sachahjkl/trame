@@ -471,6 +471,10 @@ views_dock :: proc(vs: ^Views, name: string, o: View_Dock_Options) -> bool
 View_Dock_Options :: struct { content: bool }
 ```
 
+The view records its title during the build. The owner's native window step applies it between builds.
+An application-owned window follows the same rule through `host.host_set_title`: its Host owns the latest
+request and applies it after the build. Native title setters can enter the compositor or call the window procedure.
+
 `dialog_body` and `dialog_buttons` stay public. A build procedure uses them for its body and its row of buttons.
 
 The typed procedures are parametric over `$T`. They store `data` as `rawptr` and `typeid_of(T)`. `view_open` asserts
