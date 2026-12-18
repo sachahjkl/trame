@@ -435,3 +435,23 @@ All 200 tracked frames received presentation feedback.
 
 At 1440p, the first cold interval still exceeded the budget by 3.28 ms.
 The warm maxima describe this run only. The output ran at 60 Hz and cannot verify 120 or 144 Hz.
+
+### Higher virtual refresh rates
+
+Sway reported 120,000 and 144,000 mHz for the two additional headless modes.
+Each run used a new private profile, one cold opening and four warm openings.
+The baseline is the prepared build above. The comparison changed only the wake deadline during the overlay
+from 8 to 4 ms. The final cleanup still requested a wake within 1 ms. The runs used opposite rate orders.
+Each row reports warm presentation intervals from Wayland feedback. Late means above 1000 / Hz in milliseconds.
+
+| Size | Hz | 8 ms median / p95 | Late | 4 ms median / p95 | Late |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1280 × 720 | 120 | 8.03 / 8.80 | 10/156 | 8.02 / 8.05 | 0/160 |
+| 1280 × 720 | 144 | 6.83 / 8.54 | 67/180 | 6.24 / 7.58 | 39/194 |
+| 1920 × 1080 | 120 | 9.09 / 10.37 | 96/135 | 8.86 / 10.51 | 81/136 |
+| 1920 × 1080 | 144 | 8.92 / 10.38 | 132/136 | 8.57 / 10.37 | 100/148 |
+
+The shorter deadline reduced the late fraction in each run. At 1080p and 144 Hz, the median time
+from request to presentation alone was 7.25 ms. This already exceeds the 6.94 ms budget.
+It includes compositor scheduling and is not a GPU timestamp.
+Headless modes use a software timer. These results do not measure scanout on a physical monitor.
