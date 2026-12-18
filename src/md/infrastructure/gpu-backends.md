@@ -99,9 +99,12 @@ leave open:
   it into the image the swap chain gives and presents that. Partial redraw, capture and read-back are then one path for both,
   and a frame of a region rasterizes the region alone. The pass costs the GPU a read of the frame each present; buffer age
   (drawing the union of the regions an image missed) would spare it, at the price of a region per image of the swap chain.
-- **The frame goes into the swap chain image by a draw, never by a transfer**: a full-screen triangle that loads each texel
-  (`mip.bento`'s `ps_copy`, which wgpu used for the same reason), into a render target view of the image. The swap chain has the
-  frame's own format, so the texel loaded is the texel stored, and its images are render targets only.
+- **Only software devices can copy directly into a swap chain image.** A transfer avoids decoding and encoding
+  every texel on the CPU. Require equal formats, a complete source rectangle and transfer support on that chain.
+  Use the same pipeline stage for the acquire wait and the first image barrier. During a resize, the draw path
+  clears any area outside the frame. Hardware swap chains stay render targets only: a transfer during a shrink
+  caused device loss on NVIDIA 595 on Wayland (see commit d62f2bb5). The draw uses a full-screen triangle
+  and `mip.bento`'s `ps_copy`.
 - **A resize never releases a window's size-dependent image**: the frame image, its side image (damage verify) and the depth
   image are allocated larger than the window (`vk_frame_allocation`, one rule for all three) and drawn in their top-left part,
   the window's size: render area, viewport and scissor are the window's, `ps_copy` loads that part. A shrink keeps the

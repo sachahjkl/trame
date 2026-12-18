@@ -10,9 +10,8 @@ base :: #import "../base"
 // Vulkan windows (step 2 of src/md/infrastructure/gpu-backends.md): a surface from the window's neutral handles
 // (vk_surface_from_handles, Wayland or XCB), a swap chain on it, and a frame image of the window's own.
 //
-//   * Every frame is drawn into the frame image, as an offscreen renderer's is; frame_end draws it whole into the image the
-//     swap chain gave (UNDEFINED -> COLOR_ATTACHMENT -> PRESENT_SRC), a full-screen triangle that loads each texel, and presents
-//     it. The swap chain has the frame's format, so the texel loaded is the texel stored.
+//   * Every frame is drawn into a retained image with the swap chain's format. Hardware presents it through a
+//     full-screen triangle. Software can copy it directly when the whole destination fits.
 //   * The frame image is the window's size or larger, drawn in its top-left part: a resize never releases it, only a growth
 //     past it makes a new one, and the outgrown one goes as a retired swap chain does (vk_frame_allocation, vk_garbage_sized).
 //     On NVIDIA's Wayland driver a frame image released at its fence during resizes was still read: an MMU fault (Xid 13) that
@@ -319,8 +318,7 @@ vk_window_formats :: proc(r: ^Renderer) -> string {
 		v.swap_format, v.swap_color = half.format, half.colorSpace
 		return ""
 	}
-	// (the frame's own format: vk_draw_to_swap loads a texel and stores it, decoded and encoded the same way, so the bytes the
-	// compositor gets are the frame's)
+	// Match the frame format so both the triangle and the transfer preserve its encoding.
 	if sf, ok := has(formats, v.view_format); ok { v.swap_format, v.swap_color = sf.format, sf.colorSpace; return "" }
 	return fmt.temp("the surface offers no {}", int(v.view_format))
 }
@@ -373,6 +371,8 @@ vk_swapchain_make :: proc(r: ^Renderer) -> bool {
 		imageUsage = {.COLOR_ATTACHMENT}, imageSharingMode = .EXCLUSIVE,
 		preTransform = caps.currentTransform, compositeAlpha = alpha, presentMode = mode, clipped = true, oldSwapchain = old,
 	}
+	// Hardware swap chains stay render targets only (NVIDIA resize fault, d62f2bb5).
+	if vk_swap_transfer_supported(v.cpu_adapter, caps) { info.imageUsage += { .TRANSFER_DST } }
 	swapchain: vk.SwapchainKHR
 	res := vk.CreateSwapchainKHR(v.device, &info, nil, &swapchain)
 	// (no wait for the device: the old swap chain, its semaphores and its present fences go once nothing uses them, vk_retired_collect)
@@ -384,6 +384,7 @@ vk_swapchain_make :: proc(r: ^Renderer) -> bool {
 	}
 	v.swapchain        = swapchain
 	v.swapchain_format = v.swap_format
+	v.swap_transfer    = .TRANSFER_DST in info.imageUsage
 	n: u32
 	if vk.GetSwapchainImagesKHR(v.device, swapchain, &n, nil) != .SUCCESS || n == 0 || n > VK_MAX_SWAP_IMAGES {
 		fmt.eprint("render: vulkan: swapchain image count {} out of range (max {})\n", n, VK_MAX_SWAP_IMAGES)
@@ -459,6 +460,7 @@ vk_swapchain_retire :: proc(v: ^Vk_State, w: ^Vk_Window) {
 	}
 	w.swapchain        = 0
 	w.swapchain_format = .UNDEFINED
+	w.swap_transfer    = false
 	w.present_sems, w.acquire_sems, w.acquire_fences, w.acquire_fence_used = {}, {}, {}, {}
 	w.present_fences, w.fence_used, w.views = {}, {}, {}
 	w.image_count, w.acquired = 0, false
@@ -539,7 +541,8 @@ vk_swapchain_release :: proc(v: ^Vk_State, w: ^Vk_Window) {
 	for &view in w.views { if view != 0 { vk.DestroyImageView(v.device, view, nil); view = 0 } }
 
 	if w.swapchain != 0 { vk.DestroySwapchainKHR(v.device, w.swapchain, nil); w.swapchain = 0 }
-	w.swapchain_format        = .UNDEFINED
+	w.swapchain_format = .UNDEFINED
+	w.swap_transfer    = false
 	w.image_count, w.acquired = 0, false
 	w.stale = true
 }
@@ -635,24 +638,61 @@ vk_present_wait_before_submit :: proc(r: ^Renderer) -> bool {
 	return true
 }
 
-// Records the drawing of the frame into the acquired image, which then goes to the presentation engine: a full-screen triangle
-// that loads each texel of the frame (mip.bento's ps_copy). Pixels outside min(r.size, v.swap_extent) are cleared.
+@(private)
+vk_swap_transfer_supported :: proc(software: bool, caps: vk.SurfaceCapabilitiesKHR) -> bool {
+	return software && .TRANSFER_DST in caps.supportedUsageFlags
+}
+
+// A transfer must cover the entire destination, including during a resize.
+@(private)
+vk_transfer_to_swap :: proc(r: ^Renderer) -> bool {
+	v := &r.vk
+	return v.swap_transfer && v.swapchain_format == v.view_format && r.size == v.swap_extent &&
+	v.frame_size.x >= r.size.x && v.frame_size.y >= r.size.y
+}
+
 @(private)
 vk_draw_to_swap :: proc(r: ^Renderer) {
 	v := &r.vk
 	vk_barrier(r)
-	cmd   := vk_cmd(r)
-	image := v.images[v.image]
-	range := vk.ImageSubresourceRange {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1}
-	// (from the stage the acquire's semaphore is waited at: the transition comes after the presentation engine let the image go)
+	cmd      := vk_cmd(r)
+	image    := v.images[v.image]
+	range    := vk.ImageSubresourceRange {aspectMask = {.COLOR}, levelCount = 1, layerCount = 1}
+	transfer := vk_transfer_to_swap(r)
+	// Start at the stage where vk_submit waits for acquisition.
 	to_target := vk.ImageMemoryBarrier2 {
 		sType = .IMAGE_MEMORY_BARRIER_2,
 		srcStageMask = {.COLOR_ATTACHMENT_OUTPUT}, dstStageMask = {.COLOR_ATTACHMENT_OUTPUT}, dstAccessMask = {.COLOR_ATTACHMENT_WRITE},
 		oldLayout = .UNDEFINED, newLayout = .COLOR_ATTACHMENT_OPTIMAL,
 		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED, .image, subresourceRange = range,
 	}
+	if transfer {
+		to_target.srcStageMask, to_target.dstStageMask = {.COPY}, {.COPY}
+		to_target.dstAccessMask, to_target.newLayout   = {.TRANSFER_WRITE}, .TRANSFER_DST_OPTIMAL
+	}
 	dep := vk.DependencyInfo {sType = .DEPENDENCY_INFO, imageMemoryBarrierCount = 1, pImageMemoryBarriers = &to_target}
 	vk.CmdPipelineBarrier2(cmd, &dep)
+	if transfer {
+		layer  := vk.ImageSubresourceLayers {aspectMask = {.COLOR}, layerCount = 1}
+		region := vk.ImageCopy {srcSubresource = layer, dstSubresource = layer, extent = {u32(r.size.x), u32(r.size.y), 1}}
+		vk.CmdCopyImage(cmd, v.frame.image, .GENERAL, image, .TRANSFER_DST_OPTIMAL, 1, &region)
+	} else {
+		vk_draw_swap_triangle(r, cmd)
+	}
+	to_present := vk.ImageMemoryBarrier2 {
+		sType = .IMAGE_MEMORY_BARRIER_2,
+		srcStageMask = to_target.dstStageMask, srcAccessMask = to_target.dstAccessMask, dstStageMask = {.ALL_COMMANDS},
+		oldLayout = to_target.newLayout, newLayout = .PRESENT_SRC_KHR,
+		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED, .image, subresourceRange = range,
+	}
+	dep.pImageMemoryBarriers = &to_present
+	vk.CmdPipelineBarrier2(cmd, &dep)
+	v.dirty = true
+}
+
+@(private)
+vk_draw_swap_triangle :: proc(r: ^Renderer, cmd: vk.CommandBuffer) {
+	v    := &r.vk
 	pipe := vk_copy_pipeline(r, v.swapchain_format)
 	view := v.views[v.image]
 	if pipe != 0 && view != 0 && v.frame.view != 0 {
@@ -678,15 +718,6 @@ vk_draw_to_swap :: proc(r: ^Renderer) {
 		}
 		vk.CmdEndRendering(cmd)
 	}
-	to_present := vk.ImageMemoryBarrier2 {
-		sType = .IMAGE_MEMORY_BARRIER_2,
-		srcStageMask = {.COLOR_ATTACHMENT_OUTPUT}, srcAccessMask = {.COLOR_ATTACHMENT_WRITE}, dstStageMask = {.ALL_COMMANDS},
-		oldLayout = .COLOR_ATTACHMENT_OPTIMAL, newLayout = .PRESENT_SRC_KHR,
-		srcQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED, dstQueueFamilyIndex = vk.QUEUE_FAMILY_IGNORED, .image, subresourceRange = range,
-	}
-	dep.pImageMemoryBarriers = &to_present
-	vk.CmdPipelineBarrier2(cmd, &dep)
-	v.dirty = true
 }
 
 // Ensures an unsignalled fence exists for `image` (swapchain maintenance 1). The previous use of this fence was already

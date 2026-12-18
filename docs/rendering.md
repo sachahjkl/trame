@@ -344,7 +344,8 @@ region covers and the pixels of the whole frame, and whether a region is in effe
   When the alpha mode changes, the window keeps the previous chain until `Present1` returns `S_OK` and DirectComposition
   accepts the visual update. A rejected present keeps any frame-latency slot already taken for the retry.
 * **Vulkan** (`src/render/vk_window.fm`): a window draws into a frame image of its own, kept across frames; a partial frame
-  draws only its rectangles there. `frame_end` draws the frame image into the swap chain's image and presents it with the
+  draws only its rectangles there. With software Vulkan, a matching frame can go directly into the swap chain
+  if the surface accepts transfers. Hardware devices use a full-screen draw. The window presents the damaged
   region (`VkPresentRegionsKHR`, where the device offers `VK_KHR_incremental_present`): the compositor composes only it
   (`render.present_regions_supported`, `render.present_rects_sent`). A frame with no damage presents nothing. Why:
   [src/md/infrastructure/gpu-backends.md](../src/md/infrastructure/gpu-backends.md), "Step 2 as built".
