@@ -374,3 +374,33 @@ The previous median of 22.75 ms fell to 16.04 ms. The six remaining overruns end
 24.7% and 37.8% progress. The longest interval took 17.45 ms.
 The first Vulkan presentation followed the initial CPU text by 4.86 and 4.82 seconds respectively.
 This run does not measure native Windows, hardware GPUs or high refresh rates.
+
+## Materialize: bound the second noise field
+
+The six late intervals prompted an offscreen comparison against the radial shader in Trame `e42c2e36`.
+After the coarse noise sample, the lower rank bound is `0.64 * (0.72 * coarseNoise) + radial + 0.06`.
+The fine noise lies in [0, 1], so the upper bound is the lower bound plus `0.64 * 0.28 = 0.1792`.
+If smooth progress lies more than 0.05501 outside this interval, the reveal is fully off or on.
+The glow is zero on both sides. The shader skips the fine sample and keeps the original arithmetic elsewhere.
+
+The same five RGBA8 cases as the radial comparison matched in all 567,705,600 bytes across 80 frame pairs.
+The input fractions were 1%, 10%, 20%, 24%, 24.7%, 28%, 32%, 33%, 35%, 37.8%, 38%, 40%, 50%, 60%, 75% and 95%.
+The alpha ramp ran at 1× and 1.25× over both the live image and transparent black.
+
+The timing run used the opaque 2560×1440 case with origin (0.94, 0.97) and no incoming texture.
+Mesa 26.3.1 lavapipe used 16 workers. Each input fraction had 32 pairs with alternating draw order after warm-up.
+The table gives offscreen Vulkan timestamps in milliseconds, including the live image draw.
+
+| Fraction | Radial median | Both bounds median | Radial p95 | Both bounds p95 |
+| ---: | ---: | ---: | ---: | ---: |
+| 24% | 25.279 | 24.929 | 25.989 | 25.390 |
+| 28% | 25.902 | 25.330 | 26.492 | 25.822 |
+| 32% | 26.311 | 25.996 | 26.929 | 26.778 |
+| 35% | 27.622 | 27.130 | 29.391 | 28.645 |
+| 38% | 27.107 | 26.487 | 27.948 | 27.287 |
+| 40% | 26.999 | 26.553 | 27.832 | 27.092 |
+| 50% | 26.650 | 26.490 | 27.264 | 27.168 |
+
+From 24% through 38%, the median fell by 0.315 to 0.620 ms.
+Neighbouring SIMD lanes can take different branches. These frame times include that cost on this driver.
+The benchmark excludes presentation and cannot show whether the six late intervals now meet the deadline.

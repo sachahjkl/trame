@@ -32,6 +32,14 @@ The extra 0.00001 protects the threshold against rounding. Skip only the two noi
 Keep sampling and colour conversion in the same shader. Drawing the outgoing image in separate bands
 changed RGBA8 values with translucent pixels, even at 1×.
 
+Inside that radial bound, the coarse noise gives a tighter interval. Each noise field interpolates
+four fractional values with smooth weights in [0, 1]. The fine field therefore adds between zero
+and 0.64 × 0.28 = 0.1792 to the rank. Skip it only when the whole interval lies more than 0.05501
+from smooth progress. If progress is below the interval, set reveal to zero. If above, set it to one.
+The sheen is zero in both cases. Elsewhere, keep the original grouping of the two noise terms.
+Adding the fine contribution to the lower bound instead can change the rounded rank.
+Compare complete frames because adjacent pixels in a SIMD group can take different branches.
+
 For Wave, compare the overlay with the incoming draw alone. Use a fixed number of horizontal bands
 to approximate the transparent ellipse. The row farthest from the origin bounds each band's cut.
 Keep the original shader coordinates and shared clip boundaries so adjacent bands never overlap.
