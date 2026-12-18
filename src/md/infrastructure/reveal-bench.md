@@ -56,7 +56,10 @@ After sampling, a fully revealed live overlay has zero alpha. Return transparent
 sheen remains: the application shader wrapper multiplies the colour by that zero alpha.
 With two surfaces, the incoming sample still matters. At the other endpoint, skip mixing only
 for an opaque outgoing sample without sheen. Keep its filtered and displaced coordinates and
-convert to linear light as usual. These are exact endpoints, not thresholds on the animation clock.
+return the sample directly only in linear light. In sRGB, use the normal mix and conversion.
+At zero reveal the mix keeps the outgoing texel and its unit alpha. This keeps the colour
+conversion out of the linear endpoint on software Vulkan. These are exact endpoints,
+not thresholds on the animation clock.
 
 For Wave, compare the overlay with the incoming draw alone. Use a fixed number of horizontal bands
 to approximate the transparent ellipse. The row farthest from the origin bounds each band's cut.
