@@ -9,7 +9,7 @@ What a programmer calls is in [docs/file-browser.md](../../../docs/file-browser.
 
 A program asks for a file in three ways. It shows a dialog and waits for one answer. It shows a picker in its own
 layout: a side panel, an "Open" page, a docked view. Or it is another program, maybe not built on the toolkit, that
-asks the person to choose a file. One picker serves the three, with the same look, keys and sources.
+asks the person to choose a file. One picker serves the three, with the same keys and sources.
 
 ## The layers
 
@@ -92,7 +92,15 @@ asks the person to choose a file. One picker serves the three, with the same loo
   one picker ends one request, not the service; the server is the same code path as the command line. `Close` on the
   request's object ends its process and answers "cancelled". Refused: windows in the server's process (a second loop
   beside the bus's, and a crash takes every request with it).
-- **Its look: Ember, light or dark as the desktop is.** A picker that other programs call has no settings of its own:
+- **The standalone window owns the form.** Short controls leave more height for rows. Small corner radii keep
+  selected names aligned with their columns. A solid focus ring distinguishes keyboard focus from selection.
+  Give file requests a wider initial preview for inspecting content. Folder requests keep the space for names.
+  A remembered split takes precedence. Windows fits the window to its work area at creation. On Linux,
+  fit in logical units: Wayland already reports the scaled extent, but X11 reports physical pixels.
+  Fit after the first Wayland configure, which can restore the original size. Respect a smaller size from the compositor.
+  Keep the place and file selections rounded and use the palette's accent. Let the picker collapse
+  the preview and places as space runs out. Embedded pickers inherit their host's form.
+- **Its palette: Ember, light or dark as the desktop is.** A picker that other programs call has no settings of its own:
   it shows the toolkit's Ember theme, in the version the desktop asks (the appearance portal on Linux, the system's
   setting on Windows), and follows a change while it is open. `--theme NAME[:light|dark|system]` lets a caller keep
   its own look. Refused: a settings file of the picker (a person would set it in one more place), the caller's theme
