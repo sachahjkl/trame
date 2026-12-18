@@ -496,3 +496,19 @@ The application pass fell from 5.964 to 5.060 ms at 120 Hz and from 5.899 to 4.9
 Between 24% and 55% progress it still took 5.795 and 5.754 ms respectively.
 The 120 Hz median now fits the budget. Neither rate meets the budget throughout the effect.
 At 144 Hz the late fraction changed only from 66.2% to 64.4%. These runs do not establish a repeatable reduction at 144 Hz.
+
+### Opaque tints on linear targets
+
+Plume `9171dc7` ran with Trame `537ca9bb` and `9a514a51` on lavapipe at 1920 × 1080.
+Both builds used the same adaptive wake deadline. The runs reversed the binary order at 144 Hz.
+One cold opening preceded four warm openings per binary and mode. All 774 tracked frames received Wayland feedback.
+The table reports warm intervals. A separate Vulkan run measured the median application pass between 24% and 55% of the input fraction.
+
+| Hz | Application pass (ms) | Presentation median (ms) | Presentation p95 (ms) | Late intervals |
+| ---: | ---: | ---: | ---: | ---: |
+| 120 | 5.820 → 5.316 | 8.056 → 8.037 | 9.455 → 8.865 | 58/146 → 27/151 |
+| 144 | 5.763 → 5.274 | 7.703 → 7.367 | 9.351 → 8.906 | 105/160 → 93/166 |
+
+The shader keeps texture filtering. Direct texel reads changed 22 bytes in the first comparison.
+The opaque tint path matched all 700,416,000 bytes across 96 RGBA image pairs at scales 1 and 1.25.
+The 144 Hz median still exceeds 6.94 ms. Both rates still have late intervals.
