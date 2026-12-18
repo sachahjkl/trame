@@ -1,0 +1,61 @@
+#+build windows
+#module update
+
+win :: #import "std:sys/windows"
+base :: #import "../base"
+fsx :: #import "../fsx"
+#import "std:os"
+#import "std:testing"
+security :: #import "security"
+
+advapi32_update_test :: #foreign "system:Advapi32.lib"
+
+@(private = "file", default_calling_convention = "system")
+#foreign advapi32_update_test {
+	ConvertStringSecurityDescriptorToSecurityDescriptorW :: proc(text: win.LPCWSTR, revision: u32, descriptor: ^rawptr, size: ^u32) -> win.BOOL ---
+	SetFileSecurityW :: proc(path: win.LPCWSTR, information: u32, descriptor: rawptr) -> win.BOOL ---
+}
+
+@(private = "file")
+set_fixture_dacl :: proc(t: ^testing.T, path, text: string) -> bool {
+	descriptor: rawptr
+	wide := base.utf8_to_wstring(text, context.temp_allocator)
+	if !ConvertStringSecurityDescriptorToSecurityDescriptorW(wide, 1, &descriptor, nil) {
+		return testing.expectf(t, false, "convert the test DACL: Win32 {}", win.GetLastError())
+	}
+	defer _ = win.LocalFree(descriptor)
+	// Change only the DACL of the user-owned fixture.
+	if !SetFileSecurityW(base.utf8_to_wstring(path, context.temp_allocator), 0x80000004, descriptor) {
+		return testing.expectf(t, false, "set the test DACL at {}: Win32 {}", path, win.GetLastError())
+	}
+	return true
+}
+
+@(test)
+private_update_directory_rejects_untrusted_writers_on_windows :: proc(t: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder(t, "untrusted_directory") or { return }
+	defer fsx.remove_tree(directory)
+	state := recovery_directory(exe)
+	if !testing.expect(t, security.ensure_private_directory(state), "create the recovery directory") do return
+	if !set_fixture_dacl(t, state, "D:P(A;OICI;FA;;;WD)") do return
+	testing.expect(t, !security.controlled_directory(state, false), "Everyone has write access")
+	testing.expect(t, !security.ensure_private_directory(state), "leave the untrusted DACL unchanged")
+	testing.expect(t, !security.controlled_directory(state, false), "the directory is still untrusted")
+	child := fsx.path_join(state, "child")
+	testing.expect(t, !security.ensure_private_directory(child), "reject the untrusted parent")
+	testing.expect(t, !os.exists(child), "created no directory under the untrusted parent")
+	installed      := fsx.path_join(state, "app")
+	updater        := Updater {options = {exe = installed, stage_for_handoff = true}}
+	_, stage_error := updater_stage(&updater, nil, {})
+	if !testing.expect_value(t, stage_error, Error.Untrusted_Install_Folder) do return
+	testing.expect(t, !os.exists(staged_path(installed)), "created no candidate under the untrusted parent")
+
+	if !set_fixture_dacl(t, state, "D:P(A;OICI;FR;;;WD)") do return
+	testing.expect(t, security.controlled_directory(state, false), "read access does not give Everyone control")
+	testing.expect(t, !security.controlled_directory(state, true), "the parent is still not private")
+	testing.expect(t, security.ensure_private_directory(state), "tighten the controlled parent's DACL")
+	testing.expect(t, security.controlled_directory(state, true), "verify the tightened DACL")
+	testing.expect(t, security.ensure_private_directory(child), "create a private child under the tightened parent")
+	testing.expect(t, security.controlled_directory(child, true), "verify the private child's DACL")
+}

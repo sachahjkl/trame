@@ -70,8 +70,10 @@ restoring the old executable. If a replacement or restore fails, keep the backup
 Before placement, the updater writes a bounded recovery record in a verified private directory. It records both
 executable hashes and the location of the application's durable decision. The decision file is the only commit
 authority. The application keeps its private ticket until the updater has resolved the record.
-On Windows, the ticket and recovery directories need a verified private ACL before any payload is written. A user
-profile can inherit access for other users. Restrict an owner-controlled directory if its inherited ACL is too broad.
+On Windows, a new ticket or recovery directory is created with the token user's SID as owner and a protected DACL.
+The token's default owner can be an administrators group. That group does not satisfy the owner check.
+Only tighten an existing directory if the user owns it and no untrusted account can write to it.
+Verify the directory before writing any payload. A failed check logs the operation and the reason for refusal.
 
 The operating system releases the file lock if the owner exits. The next start acquires it before reading the
 recovery record. An absent decision in an intact ticket means rollback. A valid commit decision keeps the new

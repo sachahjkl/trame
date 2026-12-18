@@ -137,6 +137,9 @@ If recovery restored the previous executable, restart to run it. A launcher with
 The recovery directory and the handoff ticket must be private. The recovery record is limited to 8 KiB. Recovery
 hashes each executable in chunks and rejects files larger than 1 GiB. Live placement on Windows requires a volume
 that supports hard links and POSIX replacement of the running executable.
+On Windows, new private directories belong to the current user and start with a protected access list.
+If the updater cannot verify control of the installation folder, staging fails with `Untrusted_Install_Folder`.
+On a worker with a logger, a Windows directory refusal also logs the path and the access check that failed.
 If you run the Windows tests under Wine, keep the prefix private on the host. Wine also uses Unix permissions.
 
 The release publishes the files with `toolbox.update_command` (`docs/toolbox.md`): a manifest and its `.sig` for each
