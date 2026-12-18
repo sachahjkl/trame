@@ -719,3 +719,34 @@ Of 17 remaining late intervals at 144 Hz, seven ended before 24%, two at 24–32
 The maximum was 7.475 ms. The second p95 still exceeded 6.944 ms.
 All 96 Materialize pairs and 320 pairs per blend space across five effects matched byte for byte.
 Ten Wayland capture comparisons matched. Vulkan synchronization validation reported no errors.
+
+### Skip translucent instances outside a single damage rectangle
+
+In the previous 144 Hz runs, eight of the 17 late intervals ended between 40% and 48%
+progress, one per warm opening. The timestamp probe found one last move of the Markdown
+switch in that range. The probe and the presentation runs used separate openings.
+An instance trace showed two batches with 468 glyphs and three shapes below the damaged title bar.
+A scissor stops fragment writes but still submits the glyphs.
+
+Trame `24b0a03a` filters immediate translucent instances while building the software Vulkan
+depth plan. Compare with `7ca2f281` using Plume `9171dc7` at 1920 × 1080 on lavapipe.
+In both profile pairs, the final move damaged (1680, 1) to (1779, 37) once per opening.
+Across eight such frames per revision, median CPU draw time fell from 0.403 to 0.369 ms
+and the GPU base pass from 0.965 to 0.820 ms. The overlay took 4.624 and 4.591 ms.
+Other single-rectangle switch redraws also cost less: before 24%, the median base pass
+fell from 0.947 to 0.788 ms. The animation kept its positions and timing rule.
+
+The presentation runs reversed order in the second pair. All 1,751 tracked frames
+received feedback. Each run had one cold and four warm openings.
+
+| Hz | Pair | Warm late | Warm p95 (ms) |
+| ---: | ---: | ---: | ---: |
+| 120 | 1 | 0/152 → 0/152 | 8.056 → 8.049 |
+| 120 | 2 | 0/152 → 0/152 | 8.060 → 8.051 |
+| 144 | 1 | 5/199 → 5/200 | 6.758 → 6.666 |
+| 144 | 2 | 6/198 → 6/199 | 6.871 → 6.743 |
+
+The 144 Hz late count stayed at 11. Between 40% and 48% it fell from eight to six.
+One candidate interval ended before 24% and four between 30% and 32%.
+Seven selector captures and ten transition captures matched their references.
+Vulkan synchronization validation reported no errors.
