@@ -135,3 +135,12 @@ the same layout. Read the box width from the tree because session lookups skip z
   no role and stay a bare step: the page's top (`SPACE_4`, under the window's bar), the sidebar's insets, the gap
   between two theme cards and between a key and its value. The sidebar's heading lead aligns with its rows' words; it
   is not a gap.
+
+## Settings pages
+
+The program knows which settings belong together and what a change looks like.
+Let it name a section at the first setting of a task and put a live example
+under a page title. Keep search results flat. They must use the same controls,
+act names, locks and resets without an unrelated example above them.
+Keep the page margins, row padding, navigation height and title size in em.
+A folded rail still needs square targets.

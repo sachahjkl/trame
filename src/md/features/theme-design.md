@@ -317,7 +317,7 @@ disc on a lit run and the switch a rounded channel, where 1995 had a rectangular
 `Theme_Look`, each with its zero value the form of before:
 
 - `knob: Knob_Form`. `Standard`: the round knob of [the slider](../../ui/widgets_ext.fm) as it was. `Keys`: a key of
-  the relief (`machined_bevel`, radius 0), 0.6 em wide and 1.1 em tall on whole pixels (`slider_key_rect`), on a well
+  the relief (`machined_bevel`, control corners limited by the key width), 0.6 em wide and 1.1 em tall on whole pixels (`slider_key_rect`), on a well
   of the relief 4 logical pixels tall (`slider_key_track`) with no lit run: the value is the key's place. The key does
   not grow under the pointer nor sink while it is dragged (Windows' thumb did neither; the scroll bar's `Keys` thumb is
   the same). The range slider draws its two knobs by the same code. The value's text, the hit area and the thumbs'

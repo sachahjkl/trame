@@ -15,7 +15,7 @@ preview, Wren's devtools) use one mechanism, in `src/ui/side_panel.fm`:
 - `side_handle`: the handle between the panel and the content. Open, it resizes the panel. Folded, it is the rail's
   edge line, and a pull opens the panel. A push of an open panel down to its rail folds it.
 - `side_fold_button`: the fold button (`PANEL_LEFT_CLOSE` / `PANEL_LEFT_OPEN`, `RIGHT` for a panel at the right).
-  The program places it in a row it already has, at the same pixel in both states.
+  The program places it in an existing row. A search row keeps its leading edge for search.
 - `Side_Panel`, `side_panel_begin`, `side_panel_handle`: the three above for a program's own split, with the width it
   keeps.
 
@@ -130,10 +130,9 @@ The settings' sidebar (`prefs_page.build`) is a `Side_Panel` at the left. Its wi
 fold state is `prefs_page.sidebar_fold`, a hidden String preference (`side_fold_format`: `"folded narrow"`, `""`). Its
 content minimum is `BODY_MIN_EM` (26 em: what the old 40 em breakpoint left beside the 14 em sidebar).
 
-- **Open**: the fold button at the start of the search row, then the search well, the pages, the version, the file,
-  Export and Import, as before.
-- **The rail** (`RAIL_EM`, 3.5 em, as opencode native's): the fold button at the top, at the same pixel as when open
-  (its centre on the rail's centre, the same row height). Under it:
+- **Open**: align the magnifier and query with the icons and page names. Put the fold button next to
+  the divider. Keeping it at the rail's centre displaced every search relative to the list below.
+- **The rail** (`RAIL_EM`, 3.5 em): centre the open button at the top. Under it:
   - a magnifier;
   - the pages' icons, each with its title as the tooltip, the page shown lit (`selected`, the row face's look). With
     the focus on one, Up and Down show the previous and the next page, and the focus follows;

@@ -156,6 +156,14 @@ What the program applies itself:
 |---|---|
 | ![The Scrolling page: the middle button's group, then Advanced unfolded](screenshots/showcase_settings_advanced.webp) | ![The settings searched for "scroll": what matches in every page](screenshots/showcase_settings_search.webp) |
 
+Use `Page_Options` to fit the settings to the work:
+- Set `title_scale`, `page_margin`, `nav_height`, `row_pad` and `value_width` in em. Zero keeps each default.
+  The value column shrinks before it forces a control below the label.
+- Set `group_panels` to frame named registry groups. For a page organised by task, return a translated
+  title from `task(category, name)` for each setting. Keep related names together in page order.
+  Return an empty string for the first setting to use registry groups instead.
+- Use `page_lead(user, category, em)` for a live preview below the title. Search shows only matching rows.
+
 - On the left, the sidebar: the search in a well, then the pages, each a button with its icon and its title; the page
   shown is pressed in. A page is a top group of the registry (the first segment of the name). `Page_Options.pages` gives
   their order, titles and icons (a page with no preference in the registry is not shown); without it, each top group
@@ -170,10 +178,10 @@ What the program applies itself:
   kept in the hidden preference `prefs_page.sidebar_width` (`SIDEBAR_PREF`, in ems; the page registers it at its first
   build), written when the handle is let go. It stays between 9 ems and half of the page. It is never narrower than its
   longest page title or heading on one line, nor than the search's placeholder whole, in the language in use
-  (`ui.button_width`): the handle does not go under that; at half of the page, a longer title wraps onto two lines.
+  (`ui.button_width`). At half the page width, a longer title ends with an ellipsis. Hover to read the full title.
 - **The sidebar folds to a rail** (`ui.Side_Panel`, [panes.md](panes.md#a-side-panel-that-folds)): when, open, it leaves
-  the page less than `BODY_MIN_EM` (26 ems), in a window or in a dialog, and again by its fold button (at the start of
-  the search's row, and at the top of the rail at the same pixel). It opens again when the page has `BODY_MIN_EM` plus
+  the page less than `BODY_MIN_EM` (26 ems), in a window or in a dialog. The fold button follows the search
+  field. In the rail, the open button is centred at the top. The sidebar opens again when the page has `BODY_MIN_EM` plus
   1 em. A fold or an opening by hand holds until the width next crosses that threshold. The rail (`RAIL_EM`, 3.5 ems)
   holds a magnifier (it opens the sidebar with the search field focused), the pages' icons (the title as the tooltip,
   the page shown lit, Up and Down for the page before and after; a page without an icon shows the first letter of its
