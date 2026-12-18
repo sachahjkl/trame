@@ -5,6 +5,14 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.430.0] - 2026-12-18 20:46
+
+### Added
+- **Shared form control columns.** Forms can align both edges of flexible controls and stack controls that do not fit inline.
+
+### Fixed
+- **Align settings controls.** Flexible controls share one column and move below their labels when they need more room.
+
 ## [0.429.2] - 2026-12-18 19:39
 
 ### Added
@@ -6496,6 +6504,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.430.0]: https://github.com/sachahjkl/trame/releases/tag/v0.430.0
 [0.429.2]: https://github.com/sachahjkl/trame/releases/tag/v0.429.2
 [0.429.1]: https://github.com/sachahjkl/trame/releases/tag/v0.429.1
 [0.429.0]: https://github.com/sachahjkl/trame/releases/tag/v0.429.0
