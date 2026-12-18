@@ -45,6 +45,13 @@ The sheen is zero in both cases. Elsewhere, keep the original grouping of the tw
 Adding the fine contribution to the lower bound instead can change the rounded rank.
 Compare complete frames because adjacent pixels in a SIMD group can take different branches.
 
+Test the interval once around its midpoint. Half the fine contribution is 0.0896.
+Only a midpoint within 0.0896 + 0.05501 of progress needs the fine field.
+Outside this range the sign of the lower bound minus progress selects the endpoint.
+For each noise grid, scale and wrap the two opposite corners once. Each other corner
+uses the x and z components of one and the y component of the other. Keep the hash
+fold and interpolation order intact.
+
 After sampling, a fully revealed live overlay has zero alpha. Return transparent black even if a
 sheen remains: the application shader wrapper multiplies the colour by that zero alpha.
 With two surfaces, the incoming sample still matters. At the other endpoint, skip mixing only
