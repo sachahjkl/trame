@@ -61,6 +61,11 @@ At zero reveal the mix keeps the outgoing texel and its unit alpha. This keeps t
 conversion out of the linear endpoint on software Vulkan. These are exact endpoints,
 not thresholds on the animation clock.
 
+For a live Materialize overlay in linear light, the second sample is transparent black.
+This effect never splits colour channels. Sample the filtered outgoing surface once at
+the original UV. Keep the premultiplied fade before division, including the alpha floor.
+Moving the division ahead of the fade can change rounding near the transparent edge.
+
 For Wave, compare the overlay with the incoming draw alone. Use a fixed number of horizontal bands
 to approximate the transparent ellipse. The row farthest from the origin bounds each band's cut.
 Keep the original shader coordinates and shared clip boundaries so adjacent bands never overlap.
