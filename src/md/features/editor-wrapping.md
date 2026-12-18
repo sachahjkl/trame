@@ -18,6 +18,10 @@ measuring the rest of the unbreakable span again. When a grapheme scan reaches t
 or its end, check the trimmed width and resume the regular search if it fits.
 Keep hanging spaces in the line's byte range for drawing, hit testing and caret movement.
 
+For an auto-height editor, decide if the vertical bar needs room from the line limit. The previous box height can be
+too small for a line that the same build will add. Reserving room for that line changes the wrap for one frame.
+Draw the bars in the final box so they follow the new height.
+
 The buffer is public and some clients write to it directly. Compare exact bytes instead of relying on an edit notification.
 This also covers committed IME text, paste, undo and accessibility edits.
 Discard the layout when the effective wrap width, font state, font generation, face or size changes.

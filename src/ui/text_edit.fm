@@ -74,6 +74,7 @@ Text_Edit :: struct {
 	glide:       Caret_Glide, // the caret's motion to its place
 	gliding:     bool, // it moved at the last draw: the next build asks for a frame
 	glide_seen:  int, // the caret's index at the last build: a change starts a motion
+	text_hash:   u64, // includes edits made by the caller between builds
 }
 
 // The caret and the other end of the selection of a text_edit as last drawn, in window coordinates (a line-tall bar
@@ -318,6 +319,8 @@ Text_Edit_Draw :: struct {
 	line_h: f32,
 	selection, caret, weak, gutter_bg, gutter_line: Color,
 	mono:        font.Font_Id,
+	content:     Vec2,
+	wrapped:     bool,
 	bars:        Editor_Bars,
 	room:        Vec2, // what the text keeps for its bars: nothing of it is drawn there
 	bar_looks:   [Text_Scrollbar]Scrollbar_Look, // the state each bar is drawn in
@@ -406,6 +409,7 @@ text_edit_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 	draw.pop_clip(dc)
 
 	// scrollbars: the toolkit's (scrollbar_paint), at the editor's place: it scrolls itself
+	d.bars = editor_bars(b, d.gutter, d.pad, scrollbar_inset(s, b), border_inset(b), d.room, d.content, d.scroll, d.wrapped)
 	if d.bars.has_v { scrollbar_paint(s, dc, b, d.bars.v, d.bar_looks[.Vertical]) }
 	if d.bars.has_h { scrollbar_paint(s, dc, b, d.bars.h, d.bar_looks[.Horizontal]) }
 
@@ -562,14 +566,15 @@ text_edit :: proc(id: string, a: ^Text_Edit, o: Text_Edit_Options = Text_Edit_Op
 			a.cursor = clamp(a.cursor, 0, a.buf.count)
 			a.mark   = clamp(a.mark, 0, a.buf.count)
 		}
-		res.changed   = hash_bytes(collections.to_slice(&a.buf)) != before_hash
+		text_hash    := hash_bytes(collections.to_slice(&a.buf))
+		res.changed   = text_hash != before_hash
 		cursor_moved := e.moved || res.changed || a.cursor != c0 || a.mark != m0
 		if cursor_moved { a.edited_ms = e.now }
 		if cursor_moved && !e.vertical { a.has_pref = false } // (the column holds from one Up or Down to the next)
 		if cursor_moved && !res.changed { a.group = .None } // (what is typed after a move of the caret is another step)
 		if res.focused { caret_wake(s, e.now - a.edited_ms) }
 		e.lines = edit_lines(&e)
-		edit_bar_room(&e)
+		edit_bar_room(&e, o.auto_height, o.max_lines)
 
 		// height: as tall as the lines, within the limits (the next layout uses it)
 		if o.auto_height {
@@ -579,7 +584,8 @@ text_edit :: proc(id: string, a: ^Text_Edit, o: Text_Edit_Options = Text_Edit_Op
 			b.pref[.Y] = px(f32(n) * e.lh + 2 * pad + e.room.y) // (and the room of a horizontal bar: no line under it)
 		}
 		content := edit_follow_caret(&e, o.auto_height, cursor_moved)
-		edit_fill_draw(&e, content, o.placeholder, mono, o.highlight)
+		edit_fill_draw(&e, content, o.placeholder, mono, o.highlight, text_hash != a.text_hash)
+		a.text_hash = text_hash
 		if !o.own_menu { edit_context_menu(b, a, .Plain, e.paste, e.paste_decode) }
 	}
 	return
@@ -618,12 +624,14 @@ edit_wrap_width :: proc(e: ^Edit_Build) {
 // fits beside the bar. When the vertical room changes, wrapped lines are wrapped again at once: no line is drawn under
 // the bar, not even for a frame.
 @(private = "file")
-edit_bar_room :: proc(e: ^Edit_Build) {
+edit_bar_room :: proc(e: ^Edit_Build, auto_height: bool, max_lines: int) {
 	s, a, b := e.s, e.a, e.b
 	room: Vec2
 	if !s.scrollbar_overlay && b.size.x > 0 {
 		content := content_extent(a, text_edit_string(a), b, e.lh, e.lines, e.wrap_w)
 		view    := editor_view(b.rect, e.gutter, e.pad, e.room)
+		// The editor can grow in this build. Its old height cannot decide whether to narrow this frame's wrap.
+		if auto_height { view.y = max_lines > 0 ?f32(max_lines) * e.lh: content.y }
 		w       := scrollbar_thickness(s)
 		reserve := .Scrollbar_Reserve in b.flags // (the room kept while it fits: text that grows past the view does not rewrap then)
 		if reserve || content.y > view.y + SCROLLBAR_FIT_SLACK_PX { room.x = w }
@@ -973,7 +981,7 @@ edit_follow_caret :: proc(e: ^Edit_Build, auto_height, cursor_moved: bool) -> Ve
 
 // What text_edit_draw reads, the paragraph under the pointer, what screen readers read.
 @(private = "file")
-edit_fill_draw :: proc(e: ^Edit_Build, content: Vec2, placeholder: string, mono: font.Font_Id, highlight: ^Text_Highlight) {
+edit_fill_draw :: proc(e: ^Edit_Build, content: Vec2, placeholder: string, mono: font.Font_Id, highlight: ^Text_Highlight, text_changed: bool) {
 	s, a, b, res    := e.s, e.a, e.b, e.res
 	gutter, pad, lh := e.gutter, e.pad, e.lh
 	lines  := e.lines
@@ -987,7 +995,7 @@ edit_fill_draw :: proc(e: ^Edit_Build, content: Vec2, placeholder: string, mono:
 	d.focused = res.focused
 	since    := e.now - a.edited_ms
 	// (a draw cannot ask for frames: the build that moves the caret, and each build while it glides, asks)
-	if !res.focused {
+	if !res.focused || text_changed {
 		a.glide   = {}
 		a.gliding = false
 	} else if a.gliding || a.cursor != a.glide_seen { keep_animating() }
@@ -1008,8 +1016,8 @@ edit_fill_draw :: proc(e: ^Edit_Build, content: Vec2, placeholder: string, mono:
 		li := int((res.mouse.y - pad + a.scroll.y) / lh)
 		if li >= 0 && li < len(lines) { res.hover_line = lines[li].para }
 	}
-	d.bars = editor_bars(b, gutter, pad, scrollbar_inset(s, b), border_inset(b), e.room, content, a.scroll, e.wrap_w > 0)
-	d.room = e.room
+	d.room, d.content, d.wrapped = e.room, content, e.wrap_w > 0
+	d.bars = editor_bars(b, gutter, pad, scrollbar_inset(s, b), border_inset(b), e.room, content, a.scroll, d.wrapped)
 	// each bar's state: lit under the pointer or held (also with the pointer gone off it), its part under the pointer
 	mpos  := b.rect.min + res.mouse
 	under := res.hovering ?editor_bar_under(d.bars, e.room, mpos): Text_Scrollbar.None

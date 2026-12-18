@@ -15,6 +15,9 @@ program that draws its own caret (plume's editor, a terminal's cursor) uses the 
   draws the shape at the content's origin.
 - **A new target turns from what is drawn.** A key held down moves the caret faster than its motion: each run sets off
   from where the last one was drawn, so it never jumps back.
+- **Multiline edits place the caret with the new text.** Reset its motion when the text changes, including changes
+  from the caller. A glide lags behind the inserted text and can cross the whole field after a wrap. Navigation within
+  unchanged text still uses the selected motion.
 - **Four motions.** None (a jump); Glide (ease out); Spring (ease out with a small overshoot, smaller than CSS's
   `easeOutBack`, which on a bar two pixels wide looked like a mistake); Trail (the front reaches the place in 45 % of the
   time, the back in all of it: the caret stretches along its way, a quadrilateral when it moves both ways).
