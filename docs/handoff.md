@@ -29,3 +29,34 @@ Pass the canonical executable to `setup.Setup_Options.executable` if the candida
 
 `store.writes_suspend` prevents store workers from publishing profile files. Call `store.writes_quiesce` on a worker
 before transferring write authority. Call `store.writes_resume` in the process that owns the profile.
+
+## Candidate worker example
+
+Call this worker procedure after the first usable frame. Pass the lease returned by `handoff.open`.
+Use the same allocator for both calls. Here, both use the default allocator.
+The `claim` callback takes the instance name without enabling writes. If it fails, it must leave the name free.
+If `accept` returns false, exit the candidate without saving its profile.
+If it returns true, enable input and profile writes.
+
+```formula
+#module example
+
+#import "trame:handoff"
+
+// The worker calls this after restoration and presentation. The lease came from handoff.open.
+accept :: proc(lease: ^handoff.Incoming, claim: proc() -> bool, release_claim: proc()) -> bool {
+	committed := false
+	defer { handoff.close(lease, committed) }
+	if !handoff.ready(lease) || !handoff.wait(lease, .Grant) do return false
+	if !claim() {
+		handoff.refuse(lease)
+		return false
+	}
+	committed = handoff.claimed(lease) && handoff.wait(lease, .Commit)
+	if !committed { release_claim() }
+	return committed
+}
+```
+
+The caller owns the snapshot and metadata. Free them after restoring the application state.
+For executable replacement and recovery, see [signed updates](update.md#live-handoff).
