@@ -601,3 +601,30 @@ Between 24% and 48%, late intervals rose from 57/84 to 72/85.
 The diagnostic changes the animation and does not isolate a saving in that second phase.
 Keep the slide in the product. Measure the cost of replaying the base in a small
 damage region separately from the cost of the transition shader.
+
+### Bound the depth clear during partial redraw
+
+Plume `9171dc7` used Trame `75759404` and `796fb431` on lavapipe at 1920 × 1080.
+The new Vulkan render area bounds the depth clear by the damaged region.
+The Markdown layout switch still slides. Each of five moves damaged one rectangle
+of 3,456 to 3,564 pixels. External captures of the source and six switch positions
+matched exactly, as did ten comparisons of Materialize and its controls.
+Vulkan synchronization validation reported no errors.
+
+Each Wayland run used one cold and four warm openings. The second series reversed
+the order of the binaries. All 1,687 tracked frames received presentation feedback.
+The table counts warm intervals above the nominal budget on a virtual output.
+
+| Series | Hz | Late before 24% | Late overall | Overall p95 (ms) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 120 | 2/28 → 0/28 | 4/152 → 1/153 | 8.052 → 8.054 |
+| 2 | 120 | 0/28 → 0/28 | 0/152 → 0/152 | 8.053 → 8.048 |
+| 1 | 144 | 28/32 → 17/32 | 41/188 → 36/189 | 7.613 → 7.578 |
+| 2 | 144 | 27/27 → 23/32 | 80/170 → 40/188 | 9.628 → 7.403 |
+
+The early 144 Hz median fell from 7.207 to 6.977 ms and from 7.482 to 7.046 ms.
+Both exceed 6.944 ms. Central intervals varied: 13/56 → 19/57 and 42/48 → 17/56.
+Separate GPU profiles measured median early UI time of 1.220 → 0.909 ms at 120 Hz
+and 1.472 → 0.942 ms at 144 Hz. At 120 Hz the shader stayed near 4.41 ms.
+At 144 Hz it also varied (5.019 → 4.417 ms). The whole gain cannot be attributed
+to the depth clear.
