@@ -88,6 +88,7 @@ trame-crash-report: 1
 program: fidget
 version: 0.51.0
 commit: 1a2b3c4
+formula: 0.23.0+f7f5bb6
 build: 9f86d081884c7d65
 system: linux amd64
 date: 2026-11-13T17:03:00Z
@@ -120,6 +121,8 @@ thread: 4242
 - The first line names the format and its version (`FORMAT_VERSION`). A reader of an older version reads the keys it knows.
 - A header line is `key: value`. `kind` is `signal` (Linux), `exception` (Windows), `exit` or `unclean`. `build` is the GNU
   build id of the executable (Linux) or its PE time stamp and image size, `%08X%X` (Windows).
+- `formula` records the compiler version and commit from the executable's build. An `unclean` report takes this value
+  from the previous session file. If an older session did not record the compiler, the report omits the field.
 - A section starts with `[name]` at the start of a line. Every line in it is indented by two spaces, so no line of the log
   can start a section.
 - A frame is `#<n>`, its address, its module, its offset in the module and its symbol (`?`: not known), separated by tabs. The

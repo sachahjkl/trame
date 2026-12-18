@@ -31,6 +31,8 @@ ends: the session file.
 
 ## Subtle points
 
+- The session file records the compiler that built the process. An `unclean` report takes that value from the file,
+  even after an update. A session file without compiler information leaves the field absent.
 - Only `fsx` stamps are compared, never a clock read in the program and a file's time: the rename keeps the stamp the
   file system gave when the session began.
 - The test of the design runs real child processes: one holds its session while another crashes, then ends cleanly;

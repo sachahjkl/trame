@@ -511,11 +511,13 @@ the installation: what a person on a slow machine copies and sends. A program on
 `prefs_page.diagnostics_of(&app.main)`; a program with a loop of its own fills the source itself: its renderer, its
 window, a `host.Frame_Ring` it feeds with `host.frame_add`, and whether partial redraw is on. No renderer: no page.
 `diagnostics_rows(source, version, system)` gives the lines the page shows. One line each: the program (`Page_Options.version`), the
-toolkit (`ui.VERSION`), the system (read once on a task), the graphics adapter and API
+toolkit (`ui.VERSION`), the Formula version and commit, the system (read once on a task), the graphics adapter and API
 (`render.adapter_info`, with a warning above the lines when it is a software rasterizer), the window's size in pixels and
 its scale, the last frames' total, build and draw times (median and 95th percentile: `host.frame_stats`, kept in every
 build), and partial redraw with the share of the pixels it drew. The lines are made again once a second while the page is
 shown (`DIAGNOSTICS_REFRESH_MS`); **Copy** puts them on the clipboard as `key: value` lines (`diagnostics_text`).
+The compiler supplies its identity at build time as `base.FORMULA_BUILD_VERSION`. If it provides no identity, the line
+shows `unknown`.
 
 ## The toolkit's pages in the palette
 

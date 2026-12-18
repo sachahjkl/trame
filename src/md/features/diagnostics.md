@@ -16,6 +16,9 @@ of its App, not of a `host.Shared`. The page now reads a `Diagnostics_Source`: f
 - **No renderer, no page.** The source replaces the pointer whose nil hid the page; a zero source hides it the same way.
 - **`diagnostics_rows`** is public: the rows a source gives, in the temporary allocator. The page keeps a copy, and a
   test reads them without a window.
+- **Compiler identity belongs to the executable.** Formula supplies its own release and commit as
+  `FORMULA_BUILD_VERSION` at compile time. The page, its copied text and crash reports use the same constant.
+  A compiler without this configuration reports `unknown`.
 
 ## Refused
 
@@ -24,3 +27,5 @@ of its App, not of a `host.Shared`. The page now reads a `Diagnostics_Source`: f
   nothing outside its loop.
 - **A procedure per line** (the program says each value): every program would write the same lines, and the page's words
   would leave the toolkit.
+- **A lock file or a runtime compiler lookup.** A lock file names the requested compiler. A compiler found after build
+  can differ from the one that built the executable. Neither is evidence of the compiler that ran.
