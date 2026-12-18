@@ -50,6 +50,16 @@ Fidget listed Ctrl+J beside Always off, but the key toggles animations. A menu c
 not choose another shortcut. A command has one stable text ID such as `session.stats` or `view.zoom.reset`.
 Dots group names only. They imply neither a menu hierarchy nor permission to run a command.
 An application can index a fixed table with an enum. A plugin host can replace its table at runtime.
+
+## Order inside an edit
+
+Key presses and committed text share one queue in platform delivery order. Both text fields walk that queue.
+Ctrl+A followed by text replaces the selection. Text followed by Ctrl+A leaves the new text selected.
+An earlier reader marks the event it takes. The typed-text view only lists text that remains available.
+
+An overlay or a view that is still opening takes the same queue, without separating keys from text.
+Replay held events before the new window's input. Apply an outstanding paste answer before current input,
+as a separate undo step. Keep shortcut dispatch and the input method's composition outside the editor.
 Controls, preferences, aliases and deferred choices address commands by ID, never by ordinal.
 The application type is a parameter. No application must extend a toolkit enum to add an action.
 

@@ -225,12 +225,14 @@ begin_edit :: proc(a: ^Text_Edit, kind: Edit_Kind, now: f64) {
 text_edit_undo :: proc(a: ^Text_Edit) -> bool {
 	if !edit_history_step(&a.history, true, &a.buf, &a.cursor, &a.mark) { return false }
 	a.group = .None
+	a.has_pref = false
 	return true
 }
 
 text_edit_redo :: proc(a: ^Text_Edit) -> bool {
 	if !edit_history_step(&a.history, false, &a.buf, &a.cursor, &a.mark) { return false }
 	a.group = .None
+	a.has_pref = false
 	return true
 }
 
@@ -273,6 +275,7 @@ delete_range :: proc(a: ^Text_Edit, lo, hi: int) {
 	if hi <= lo do return
 	collections.remove_range(&a.buf, lo, hi)
 	a.cursor, a.mark = lo, lo
+	a.has_pref = false
 }
 
 @(private = "file")
@@ -282,6 +285,7 @@ insert :: proc(a: ^Text_Edit, text: string) {
 	(proc(_arr: ^collections.Array(u8), _idx: int, _src: []u8) { for _item, _k in _src { _ = collections.insert(_arr, _idx + _k, _item) } })(&a.buf, a.cursor, transmute([]u8) text)
 	a.cursor += len(text)
 	a.mark    = a.cursor
+	a.has_pref = false
 }
 
 @(private = "file")
@@ -556,13 +560,7 @@ text_edit :: proc(id: string, a: ^Text_Edit, o: Text_Edit_Options = Text_Edit_Op
 		edit_pointer(&e)
 		if res.focused {
 			edit_paste_answer(&e, o.paste_policy)
-			edit_keys_typing(&e, o.tab_indents, o.enter_commits)
-			edit_keys_moves(&e)
-			edit_keys_deleting(&e)
-			edit_keys_clipboard(&e)
-			if key_press(.Z, { .Ctrl }) { text_edit_undo(a); a.upstream = false }
-			if key_press(.Y, { .Ctrl }) || key_press(.Z, { .Ctrl, .Shift }) { text_edit_redo(a); a.upstream = false }
-			if key_press(.Escape) { res.cancelled = true; s.focus_key = 0 }
+			edit_input(&e, o.tab_indents, o.enter_commits)
 			a.cursor = clamp(a.cursor, 0, a.buf.count)
 			a.mark   = clamp(a.mark, 0, a.buf.count)
 		}
@@ -772,42 +770,42 @@ edit_pointer :: proc(e: ^Edit_Build) {
 	}
 }
 
-// Typing, Enter (the indentation stays), Ctrl+Enter, Tab. `enter_commits`: Enter commits and Shift+Enter breaks the line.
 @(private = "file")
-edit_keys_typing :: proc(e: ^Edit_Build, tab_indents, enter_commits: bool) {
+edit_input :: proc(e: ^Edit_Build, tab_indents, enter_commits: bool) {
 	s, a := e.s, e.a
-	if s.typed.count > 0 {
-		begin_edit(a, .Insert, e.now)
-
-		for r in collections.to_slice(&s.typed) { insert(a, utf8.runes_to_string({ r }, context.temp_allocator)) }
-
-		a.upstream = false
+	if keys_held_by_dialog(s) || keys_held_from_view(s) do return
+	took_text := false
+	for event, i in collections.to_slice(&s.events.list) {
+		if s.events.consumed.data[i] do continue
+		if event.kind == .Text {
+			begin_edit(a, .Insert, e.now)
+			insert(a, utf8.runes_to_string({event.text}, context.temp_allocator))
+			a.upstream = false
+			took_text = true
+		} else if !edit_key(e, event.key, event.mods, tab_indents, enter_commits) {
+			continue
+		}
+		s.events.consumed.data[i] = true
+		if e.res.cancelled do break
 	}
-	breaks := false
-	if enter_commits {
-		if key_press(.Return) { e.res.committed = true }
-		breaks = key_press(.Return, {.Shift})
-	} else {
-		breaks = key_press(.Return)
-	}
-	if breaks {
-		begin_edit(a, .Other, e.now)
-		// keep the indentation of the current line
-		ls, _  := line_bounds(text_edit_string(a), a.cursor)
-		indent := 0
+	if took_text { typed_refresh(s) }
+}
 
-		for ls + indent < a.buf.count && a.buf.data[ls + indent] == ' ' && ls + indent < a.cursor { indent += 1 }
-
-		insert(a, "\n")
-		if indent > 0 { insert(a, (strings.repeat(" ", indent, context.temp_allocator) or_else "")) }
-		a.upstream = false
-	}
-	if key_press(.Return, { .Ctrl }) { e.res.committed = true }
-	if tab_indents && key_press(.Tab) { begin_edit(a, .Insert, e.now); insert(a, "    ") }
+@(private = "file")
+edit_insert_break :: proc(e: ^Edit_Build) {
+	a := e.a
+	begin_edit(a, .Other, e.now)
+	start, _ := line_bounds(text_edit_string(a), a.cursor)
+	indent := 0
+	for start + indent < a.cursor && a.buf.data[start + indent] == ' ' { indent += 1 }
+	insert(a, "\n")
+	if indent > 0 { insert(a, (strings.repeat(" ", indent, context.temp_allocator) or_else "")) }
+	a.upstream = false
 }
 
 @(private = "file")
 edit_move :: proc(a: ^Text_Edit, to: int, extend: bool, upstream: bool = false) {
+	if to != a.cursor || (!extend && to != a.mark) || upstream != a.upstream { a.group = .None }
 	a.cursor   = to
 	a.upstream = upstream
 	a.has_pref = false // (edit_vertical sets it again)
@@ -841,92 +839,111 @@ edit_vertical :: proc(e: ^Edit_Build, lines: int, extend: bool) {
 	e.vertical = true
 }
 
-// The moves: arrows, pages, the line's ends (with Shift they select), words and the document's ends (Ctrl).
+// Resolve a move against the text and selection left by the preceding event.
 @(private = "file")
-edit_keys_moves :: proc(e: ^Edit_Build) {
-	a, b  := e.a, e.b
-	page  := max(1, int((b.rect.max.y - b.rect.min.y - 2 * e.pad) / e.lh) - 1)
-	shift := Mods {.Shift}
-
-	for mods in ([2]Mods { {}, shift }) {
-		ext    := mods == shift
-		t      := text_edit_string(a)
-		lo, hi := sel(a)
-		if key_press(.Left, mods) { edit_move(a, (lo != hi && !ext) ?lo: prev_index(t, a.cursor), ext) }
-		if key_press(.Right, mods) { edit_move(a, (lo != hi && !ext) ?hi: next_index(t, a.cursor), ext) }
-		if key_press(.Up, mods) { edit_vertical(e, -1, ext) }
-		if key_press(.Down, mods) { edit_vertical(e, 1, ext) }
-		if key_press(.Page_Up, mods) { edit_vertical(e, -page, ext) }
-		if key_press(.Page_Down, mods) { edit_vertical(e, page, ext) }
-		home, end := key_press(.Home, mods), key_press(.End, mods) // (a key_press takes its event)
-		if home || end {
-			// the visual line's ends; Home on a paragraph's first line: its first non-blank character, then its start
-			vl := edit_lines(e)
-			l  := vl[visual_line_of(vl, a.cursor, a.upstream)]
-			if home {
-				nb := l.start
-				if l.first { for nb < l.end && t[nb] == ' ' { nb += 1 } }
-				edit_move(a, a.cursor == nb ?l.start: nb, ext)
+edit_key_move :: proc(e: ^Edit_Build, key: platform.Key, mods: Mods) -> bool {
+	if mods - {.Ctrl, .Shift} != {} do return false
+	a, b := e.a, e.b
+	text := text_edit_string(a)
+	extend := .Shift in mods
+	ctrl  := .Ctrl in mods
+	lo, hi := sel(a)
+	switch key {
+	case .Left:
+		to := ctrl ?word_left(text, a.cursor): (lo != hi && !extend ?lo: prev_index(text, a.cursor))
+		edit_move(a, to, extend)
+	case .Right:
+		to := ctrl ?word_right(text, a.cursor): (lo != hi && !extend ?hi: next_index(text, a.cursor))
+		edit_move(a, to, extend)
+	case .Up, .Down, .Page_Up, .Page_Down:
+		if ctrl do return false
+		lines := 1
+		if key == .Page_Up || key == .Page_Down { lines = max(1, int((b.rect.max.y - b.rect.min.y - 2 * e.pad) / e.lh) - 1) }
+		if key == .Up || key == .Page_Up { lines = -lines }
+		edit_vertical(e, lines, extend)
+	case .Home, .End:
+		if ctrl {
+			edit_move(a, key == .Home ?0: a.buf.count, extend)
+		} else {
+			// Home toggles between the first non-blank character and the start of the paragraph's first line.
+			lines := edit_lines(e)
+			line  := lines[visual_line_of(lines, a.cursor, a.upstream)]
+			if key == .Home {
+				at := line.start
+				if line.first { for at < line.end && text[at] == ' ' { at += 1 } }
+				edit_move(a, a.cursor == at ?line.start: at, extend)
 			} else {
-				edit_move(a, l.end, ext, l.soft)
+				edit_move(a, line.end, extend, line.soft)
 			}
 		}
+	case:
+		return false
 	}
-
-	cs := Mods {.Ctrl, .Shift}
-
-	for mods in ([2]Mods { { .Ctrl }, cs }) {
-		ext := mods == cs
-		t   := text_edit_string(a)
-		if key_press(.Left, mods) { edit_move(a, word_left(t, a.cursor), ext) }
-		if key_press(.Right, mods) { edit_move(a, word_right(t, a.cursor), ext) }
-		if key_press(.Home, mods) { edit_move(a, 0, ext) }
-		if key_press(.End, mods) { edit_move(a, a.buf.count, ext) }
-	}
+	return true
 }
 
-// Backspace and Delete: the selection, else a cluster, or a word with Ctrl. Nothing to delete is no edit.
 @(private = "file")
-edit_keys_deleting :: proc(e: ^Edit_Build) {
+edit_key :: proc(e: ^Edit_Build, key: platform.Key, mods: Mods, tab_indents, enter_commits: bool) -> bool {
 	a := e.a
-	if (key_press(.Backspace) || key_press(.Backspace, { .Shift })) && (a.cursor != a.mark || a.cursor > 0) {
-		lo, hi := sel(a)
-		begin_edit(a, .Delete, e.now)
-		if lo != hi { delete_range(a, lo, hi) } else { p := prev_index(text_edit_string(a), a.cursor); delete_range(a, p, a.cursor) }
+	ctrl, shift := Mods {.Ctrl}, Mods {.Shift}
+	#partial switch key {
+	case .Left, .Right, .Up, .Down, .Page_Up, .Page_Down, .Home, .End:
+		return edit_key_move(e, key, mods)
+	case .Return:
+		if mods == ctrl || (enter_commits && mods == {}) {
+			e.res.committed = true
+		} else if mods == (enter_commits ?shift: Mods {}) {
+			edit_insert_break(e)
+		} else {
+			return false
+		}
+	case .Tab:
+		if !tab_indents || mods != {} do return false
+		begin_edit(a, .Insert, e.now)
+		insert(a, "    ")
 		a.upstream = false
-	}
-	if key_press(.Delete) && (a.cursor != a.mark || a.cursor < a.buf.count) {
+	case .Backspace, .Delete:
+		back := key == .Backspace
+		if !back && mods == shift { _ = text_edit_cut(a); return true }
+		if mods != {} && mods != ctrl && !(back && mods == shift) do return false
 		lo, hi := sel(a)
-		begin_edit(a, .Delete, e.now)
-		if lo != hi { delete_range(a, lo, hi) } else { n := next_index(text_edit_string(a), a.cursor); delete_range(a, a.cursor, n) }
+		if lo == hi {
+			text := text_edit_string(a)
+			if back { lo = mods == ctrl ?word_left(text, lo): prev_index(text, lo) }
+			else { hi = mods == ctrl ?word_right(text, hi): next_index(text, hi) }
+		}
+		if lo != hi {
+			begin_edit(a, mods == ctrl ?Edit_Kind.Other: Edit_Kind.Delete, e.now)
+			delete_range(a, lo, hi)
+			a.upstream = false
+		}
+	case .A:
+		if mods != ctrl do return false
+		if a.mark != 0 || a.cursor != a.buf.count { a.group = .None }
+		text_edit_select_all(a)
+		a.has_pref = false
+	case .C, .X, .V, .Insert:
+		switch {
+		case (key == .C || key == .Insert) && mods == ctrl: _ = text_edit_copy(a)
+		case key == .X && mods == ctrl: _ = text_edit_cut(a)
+		case (key == .V && mods == ctrl) || (key == .Insert && mods == shift): paste_request(e.b.key, e.paste, e.paste_decode)
+		case: return false
+		}
+	case .Z, .Y:
+		switch {
+		case key == .Z && mods == ctrl: _ = text_edit_undo(a)
+		case (key == .Y && mods == ctrl) || (key == .Z && mods == (ctrl | shift)): _ = text_edit_redo(a)
+		case: return false
+		}
 		a.upstream = false
+	case .Escape:
+		if mods != {} do return false
+		e.res.cancelled = true
+		e.s.focus_key = 0
+	case:
+		return false
 	}
-	if key_press(.Backspace, { .Ctrl }) && (a.cursor != a.mark || a.cursor > 0) {
-		lo, hi := sel(a)
-		begin_edit(a, .Other, e.now)
-		if lo != hi { delete_range(a, lo, hi) } else { delete_range(a, word_left(text_edit_string(a), a.cursor), a.cursor) }
-		a.upstream = false
-	}
-	if key_press(.Delete, { .Ctrl }) && (a.cursor != a.mark || a.cursor < a.buf.count) {
-		lo, hi := sel(a)
-		begin_edit(a, .Other, e.now)
-		if lo != hi { delete_range(a, lo, hi) } else { delete_range(a, a.cursor, word_right(text_edit_string(a), a.cursor)) }
-		a.upstream = false
-	}
-}
-
-// Select all, copy, cut, paste (line ends and tabs made the editor's). Copy, cut and paste have their IBM chords too
-// (Ctrl+Insert, Shift+Delete, Shift+Insert), as a line edit and a terminal have: one set of keys wherever text is typed.
-@(private = "file")
-edit_keys_clipboard :: proc(e: ^Edit_Build) {
-	a     := e.a
-	ctrl  := Mods {.Ctrl}
-	shift := Mods {.Shift}
-	if key_press(.A, ctrl) { text_edit_select_all(a) }
-	if key_press(.C, ctrl) || key_press(.Insert, ctrl) { _ = text_edit_copy(a) }
-	if key_press(.X, ctrl) || key_press(.Delete, shift) { _ = text_edit_cut(a) }
-	// (the text comes in a later build: edit_paste_answer)
-	if key_press(.V, ctrl) || key_press(.Insert, { .Shift }) { paste_request(e.b.key, e.paste, e.paste_decode) }
+	return true
 }
 
 @(private = "file")
