@@ -53,7 +53,9 @@ Some widgets draw their face in a custom draw. Each takes the states of its clic
   Machined: the well's face lifts and its rim catches more light (`machined_well`'s `hot`); a checked box's accent key
   takes `machined_bevel`'s hover and press. The row draws nothing.
 - **Switch** (`toggle_draw`): the track lifts a step; the knob grows a little (it did) and its key takes the hover and the
-  press. The row draws nothing.
+  press. The row draws nothing. The settings switch uses the standard control height or the track height, whichever
+  is larger. Density reduces the standard height, but the track follows the font size. Round the minimum hit height
+  up to a whole pixel because layout snaps the row and track edges separately.
 - **Slider**: the knob grows under the pointer and while held (it did); machined, its key lifts and sinks.
 - **Fields** (`line_edit`, `text_edit`, a number's field, `input_frame`): the border lifts (`input hover_border`), the
   face lifts a small step (`input hover_fill`); a press does not sink a field (it is no key: its press puts the caret).
