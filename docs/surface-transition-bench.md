@@ -404,3 +404,19 @@ The table gives offscreen Vulkan timestamps in milliseconds, including the live 
 From 24% through 38%, the median fell by 0.315 to 0.620 ms.
 Neighbouring SIMD lanes can take different branches. These frame times include that cost on this driver.
 The benchmark excludes presentation and cannot show whether the six late intervals now meet the deadline.
+
+### Presentation with the second bound
+
+The first run with Plume `b8247ab` and Trame `ec52d7cc` had no late warm intervals at 1080p (0/80).
+At 1440p, 9/71 intervals exceeded 16.67 ms. Five occurred in the last opening, including a 28.33 ms interval.
+The cause of that spike is unknown. A second comparison ran both binaries consecutively at 1440p.
+Each started with an empty cache, one cold opening and four warm openings on the same headless 60 Hz output.
+
+| Trame | First cold interval (ms) | Warm median (ms) | Warm p95 (ms) | Warm maximum (ms) | Above 16.67 ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Radial bound, `e42c2e36` | 48.12 | 16.04 | 16.80 | 17.18 | 4/76 |
+| Both bounds, `ec52d7cc` | 54.91 | 16.04 | 16.50 | 16.83 | 2/76 |
+
+The two remaining late intervals ended at 33.8% and 37.4% progress.
+The offscreen gain also appeared in the warm p95 of this comparison.
+The first cold interval grew by 6.78 ms. Neither run establishes a steady 60 Hz on every opening.
