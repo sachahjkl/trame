@@ -288,3 +288,22 @@ After the suite exited, all four first intervals at 1440p exceeded the budget. T
 22.75 ms. The median time from the snapshot presentation to the next request was 1.48 ms.
 No interval ending at or above 75% progress exceeded the budget at either size.
 The first cold intervals were 44.16 and 54.08 ms. These measurements cover a 60 Hz headless output.
+
+## Plume: the first animated frame at 2560×1440
+
+The first two animated frames reached the compositor 22.75 and 16.76 ms after their predecessors
+in the isolated run. Plume asked for presentation after 1.48 and 1.44 ms, respectively.
+To separate the remaining work, a new run timed all four Vulkan stages of each frame.
+Both runs below used Plume `41578f4`, Trame `14285a05` and six warm openings after one cold opening.
+The control drew the outgoing image instead of Materialize on the first animated frame only.
+
+| Frame | Live UI (ms) | Overlay (ms) | Base copy (ms) | Swap copy (ms) | Total (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Snapshot | 14.48 | 13.03 | 0.86 | 0.86 | 29.20 |
+| First animated frame | 8.07 | 12.31 | 0.89 | 0.85 | 22.12 |
+| Second animated frame | 1.68 | 12.35 | 0.98 | 0.87 | 16.04 |
+| Control, first frame | 7.71 | 12.94 | 0.87 | 0.82 | 22.39 |
+
+Each column gives its own median. The shader took 12.23 and 12.26 ms on the first two animated frames.
+The extra work on the first frame came from the live UI. The control changed the first presentation
+interval from 24.10 to 24.32 ms. These traces include Vulkan query barriers.
