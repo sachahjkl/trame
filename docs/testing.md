@@ -33,7 +33,7 @@ It rejects `RPATH`, `RUNPATH`, and missing or incomplete ELF metadata.
 This mode does not start the staged executables.
 
 Run `./build/trame qualify-linux <directory>` in the target Linux environment with glibc 2.28.
-Provide `xvfb-run`, `Xvfb`, `xauth`, and the target graphics stack. The process tree requires a kernel with `pidfd_open`.
+Provide `xvfb-run`, `Xvfb`, `xauth`, and the target graphics stack.
 The command checks each executable before it starts any smoke test. It then runs:
 
 - `trame --frames=3` under `xvfb-run -a`.

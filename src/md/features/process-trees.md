@@ -33,18 +33,23 @@ program --(life pipe)--> keeper (the program's executable again, --trame-process
   it and ends the process before the program's `main` (as `trame:plugins` hosts a plugin). No second binary to ship.
   It holds no copy of the program's memory: a forked copy that does not exec keeps, page by page, every page that the
   program writes after the fork.
-- The program holds the write end of the *life pipe*; the keeper polls its read end and the child's pidfd. The pipe
+- The program holds the write end of the *life pipe*; the keeper polls its read end and a descriptor for blocked
+  SIGCHLD (`signalfd4`). The keeper blocks SIGCHLD before the fork so a fast exit still wakes it. The life pipe
   closes when the program ends by any cause (the kernel closes its descriptors), or when it calls `tree_kill`: the
   keeper then kills the child's group and ends. A byte on the pipe is a signal to send to the group. The keeper sends
   it before it reaps the child, so the group's id cannot name another group yet.
 - The child sets `PR_SET_PDEATHSIG(SIGKILL)` between its fork and its exec. Its parent is the keeper, a process of one
   thread: the thread caveat does not apply, and a keeper killed by anyone takes the child with it.
+- SIGCHLD can also report a stop or a continue. The keeper checks for an exit with `waitid(WEXITED | WNOHANG | WNOWAIT)`.
+  It keeps the child's PID reserved until it kills the group, then reaps the child.
 - When the child ends, the keeper kills its group (what it left running), then ends with the child's status: the same
   exit code, or the same signal (the keeper sends it to itself, with no core file). The program waits on the keeper
   and reads the child's end.
 - The child's pid comes back on a report pipe, and so does an exec's error: a command that cannot start fails
   `tree_start` with its errno, as `start` does. The keeper reports the pid after the child's exec (a close-on-exec
   pipe of its own), so the child's session exists by then: a `tree_signal` just after `tree_start` reaches it.
+  The keeper holds the report pipe open until exit. The program reads one report at startup, then polls for closure
+  before reaping the keeper. The child closes its copy before exec so its descendants cannot delay that wake-up.
 - A session, not only a group (`setpgid`): in a group of the program's terminal session that is not in the
   foreground, the child stops (SIGTTIN, SIGTTOU) at its first read of `/dev/tty`, as a git or ssh prompt does, and the
   agent hangs. With a session of its own it has no terminal: that open fails at once.
@@ -137,6 +142,8 @@ the keeper's: the terminal is only another way to give the ends.
   the keeper covers the agents in view.
 - **One keeper for every tree.** It saves a process per tree at the cost of a protocol between keeper and program; a
   program has a few trees (agents, servers).
+- **Process descriptors on Linux.** Linux 4.18 lacks `pidfd_open`. The two descriptors already needed by the protocol
+  and `signalfd4` give one blocking wait design on all supported Linux kernels.
 - **`PROC_THREAD_ATTRIBUTE_JOB_LIST`.** Windows 10 only, and the suspended start gives the same: nothing runs outside
   the job.
 - **Searching the current folder, the program's folder or the system folders before `PATH`.** The first runs a
@@ -146,5 +153,6 @@ the keeper's: the terminal is only another way to give the ends.
 ## The test that breaks it
 
 `tests/process_tree`: the test program starts itself as a parent that starts a tree whose child starts a grandchild;
-the test kills the parent with SIGKILL, and the child and the grandchild must be gone within a bound. A pure table
-checks the command lines of Rust's inputs on every system; Windows' code is compile-checked from Linux.
+the test kills the parent with SIGKILL, and the child and the grandchild must be gone within a bound.
+The Linux tests also check that a fast exit wakes the wait and a stopped child leaves the tree running.
+A pure table checks the command lines of Rust's inputs on every system; Windows' code is compile-checked from Linux.

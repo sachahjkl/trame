@@ -11,6 +11,7 @@ fmt :: #import "std:format"
 #import "std:sync"
 #import "std:sys/linux"
 time :: #import "std:temporal"
+target :: #import "base:target"
 base :: #import "../base"
 #import "std:collections"
 #import "std:memory"
@@ -28,8 +29,14 @@ base :: #import "../base"
 @(private = "file") ENV_INHERIT :: max(u32)
 @(private = "file") PR_SET_PDEATHSIG :: 1
 @(private = "file") FD_CLOEXEC :: 1
-// Tree.process.handle once the keeper's pidfd is closed (the keeper reaped).
-@(private = "file") NO_PIDFD :: ~uintptr(0)
+// Tree.process.handle once the keeper's report pipe is closed.
+@(private = "file") NO_REPORT :: ~uintptr(0)
+// signalfd4 uses the kernel signal set and is available on Linux 4.18.
+#if target.ARCH == .arm64 {
+	@(private = "file") SYS_SIGNALFD4 :: 74
+} else {
+	@(private = "file") SYS_SIGNALFD4 :: 289
+}
 // The spec's flags. TERMINAL: the child's standard input is a pseudo-terminal's secondary end, which becomes its
 // controlling terminal.
 @(private = "file") SPEC_TERMINAL :: u32(1)
@@ -92,42 +99,28 @@ tree_start_ends :: proc(desc: os.Process_Desc, ends: [3]i32, flags: u32, what: s
 	broken_pipe_ignore()
 	write_all(spec_pipe[1], spec)
 	linux.close(spec_pipe[1])
-	child: linux.Pid
-	child_err: linux.Errno
 	msg: [REPORT_BYTES]u8
 	n := 0
 
-	for {
+	for n < REPORT_BYTES {
 		r, e := linux.read(report[0], msg[n:])
 		if e == .EINTR do continue
 		if e != .NONE || r <= 0 do break
 		n += r
-		if n < REPORT_BYTES do continue
-		value := (^i32)(&msg[1])^
-		if msg[0] == REPORT_PID { child = linux.Pid(value) } else { child_err = linux.Errno(value) }
-		n = 0
 	}
 
-	linux.close(report[0])
-	if child == 0 || child_err != .NONE {
-		linux.close(life[1])
-		info: linux.Sig_Info
-
-		for linux.waitid(.PID, linux.Id(keeper), &info, { .WEXITED }, nil) == .EINTR {}
-
-		return {}, errno_to_os_error(child_err != .NONE ?child_err: linux.Errno.ECHILD)
+	value := (^i32)(&msg[1])^
+	if n == REPORT_BYTES && msg[0] == REPORT_PID && value > 0 {
+		return Tree {process = {pid = keeper, handle = rawptr(uintptr(report[0]))}, pid = int(value), keep = uintptr(life[1])}
 	}
-	pidfd, perr := linux.pidfd_open(keeper, {})
-	if perr != .NONE {
-		// (the keeper ends with the life pipe; it is this process's child, reaped here)
-		linux.close(life[1])
-		info: linux.Sig_Info
 
-		for linux.waitid(.PID, linux.Id(keeper), &info, { .WEXITED }, nil) == .EINTR {}
+	close_all({life[1], report[0]})
+	info: linux.Sig_Info
 
-		return {}, errno_to_os_error(perr)
-	}
-	return Tree {process = {pid = i32(int(keeper)), handle = rawptr(uintptr(uintptr(pidfd)))}, pid = int(child), keep = uintptr(life[1])}
+	for linux.waitid(.PID, linux.Id(keeper), &info, { .WEXITED }, nil) == .EINTR {}
+
+	child_err := n == REPORT_BYTES && msg[0] == REPORT_ERROR ?linux.Errno(value): linux.Errno.ECHILD
+	return {}, errno_to_os_error(child_err)
 }
 
 tree_signal :: proc(t: ^Tree, sig: Signal) -> bool {
@@ -145,10 +138,10 @@ tree_kill :: proc(t: ^Tree) {
 
 tree_wait :: proc(t: ^Tree, timeout: time.Duration) -> (end: Tree_End, ended: bool) {
 	if t.ended do return t.end, true
-	if uintptr(t.process.handle) == NO_PIDFD || int(t.process.pid) <= 0 do return
+	if uintptr(t.process.handle) == NO_REPORT || int(t.process.pid) <= 0 do return
 	limit := i32(-1)
 	if timeout >= 0 { limit = i32(min(time.duration_milliseconds(timeout), f64(max(i32)))) }
-	fds   := [1]linux.Poll_Fd {{fd = i32(uintptr(t.process.handle)), events = {.IN}}}
+	fds   := [1]linux.Poll_Fd {{fd = i32(uintptr(t.process.handle))}}
 	start := time.monotonic_now()
 	ms    := limit
 
@@ -159,7 +152,7 @@ tree_wait :: proc(t: ^Tree, timeout: time.Duration) -> (end: Tree_End, ended: bo
 			if limit > 0 { ms = max(0, limit - i32(time.duration_milliseconds(time.monotonic_since(start)))) }
 			continue
 		}
-		if e != .NONE || n == 0 do return
+		if e != .NONE || n == 0 || .HUP not_in fds[0].revents do return
 		break
 	}
 
@@ -173,16 +166,16 @@ tree_wait :: proc(t: ^Tree, timeout: time.Duration) -> (end: Tree_End, ended: bo
 	}
 	t.ended = true
 	linux.close(i32(uintptr(t.process.handle)))
-	t.process.handle = rawptr(NO_PIDFD)
+	t.process.handle = rawptr(NO_REPORT)
 	return t.end, true
 }
 
 tree_close :: proc(t: ^Tree) {
 	tree_kill(t)
 	if !t.ended { _, _ = tree_wait(t, TREE_CLOSE_BOUND) }
-	if uintptr(t.process.handle) != NO_PIDFD {
+	if uintptr(t.process.handle) != NO_REPORT {
 		linux.close(i32(uintptr(t.process.handle)))
-		t.process.handle = rawptr(NO_PIDFD)
+		t.process.handle = rawptr(NO_REPORT)
 	}
 }
 
@@ -190,7 +183,7 @@ tree_close :: proc(t: ^Tree) {
 close_all :: proc(fds: []i32) { for fd in fds { linux.close(fd) } }
 
 @(private = "file")
-write_all :: proc(fd: i32, data: []u8) {
+write_all :: proc "contextless" (fd: i32, data: []u8) {
 	rest := data
 
 	for len(rest) > 0 {
@@ -315,6 +308,18 @@ keeper_main :: proc() -> i32 {
 		return 127
 	}
 	_ = linux.fcntl(KEEP_REPORT, linux.F_SETFD, i32(FD_CLOEXEC))
+	// An ignored SIGCHLD survives exec and lets Linux reap the child before we can kill its group.
+	disposition(.SIGCHLD, .SIG_DFL)
+	child_mask := linux.Sig_Set(u64(1) << (uint(linux.Signal.SIGCHLD) - 1))
+	if err := linux.rt_sigprocmask(.SIG_BLOCK, &child_mask, nil); err != .NONE {
+		report(KEEP_REPORT, REPORT_ERROR, i32(err))
+		return 127
+	}
+	signal_fd := linux.syscall4(SYS_SIGNALFD4, -1, &child_mask, size_of(linux.Sig_Set), linux.O_CLOEXEC)
+	if signal_fd < 0 {
+		report(KEEP_REPORT, REPORT_ERROR, i32(-signal_fd))
+		return 127
+	}
 	// (the child's exec: an errno, or the end of the pipe at the exec. The pid is reported after it, so its session
 	// and its group exist by then, and a tree_signal right after tree_start reaches them)
 	exec_pipe: [2]i32
@@ -359,29 +364,39 @@ keeper_main :: proc() -> i32 {
 		return 127
 	}
 	report(KEEP_REPORT, REPORT_PID, child)
-	linux.close(KEEP_REPORT)
+	fds := [2]linux.Poll_Fd {{fd = KEEP_LIFE, events = {.IN}}, {fd = i32(signal_fd), events = {.IN}}}
 
-	pidfd, perr := linux.pidfd_open(child, {})
-	if perr != .NONE {
-		_ = linux.kill(-child, .SIGKILL)
-	} else {
-		fds := [2]linux.Poll_Fd {{fd = KEEP_LIFE, events = {.IN}}, {fd = pidfd, events = {.IN}}}
+	for {
+		_, e := linux.poll(fds, -1)
+		if e == .EINTR do continue
+		if e != .NONE do break
+		if fds[1].revents != {} {
+			notification: [128]u8 // One signalfd_siginfo record; waitid supplies the exit status.
+			n, read_error := linux.read(i32(signal_fd), notification)
+			if read_error == .EINTR do continue
+			if read_error != .NONE || n != len(notification) do break
 
-		watch: for {
-			_, e := linux.poll(fds, -1)
-			if e == .EINTR do continue
-			if e != .NONE || fds[1].revents != {} do break
-			if fds[0].revents == {} do continue
-			signals: [64]u8
-			n, re := linux.read(KEEP_LIFE, signals)
-			if re == .EINTR || re == .EAGAIN do continue
-			// (the life pipe's end: the program is gone, or it killed the tree)
-			if re != .NONE || n <= 0 do break
+			// A stop, continue or unrelated SIGCHLD must not end the tree. Keep the PID reserved until the group kill.
+			info: linux.Sig_Info
+			wait_error := linux.waitid(.PID, linux.Id(child), &info, {.WEXITED, .WNOHANG, .WNOWAIT}, nil)
 
-			// (the child is not reaped yet: its pid is still the group's id)
-			for s in signals[:n] { _ = linux.kill(-child, linux.Signal(s)) }
+			for wait_error == .EINTR {
+				wait_error = linux.waitid(.PID, linux.Id(child), &info, {.WEXITED, .WNOHANG, .WNOWAIT}, nil)
+			}
+
+			if wait_error != .NONE do return 127
+			if info.pid == child do break
 		}
+		if fds[0].revents == {} do continue
+		signals: [64]u8
+		n, read_error := linux.read(KEEP_LIFE, signals)
+		if read_error == .EINTR || read_error == .EAGAIN do continue
+		// The life pipe closes when the program exits or calls tree_kill.
+		if read_error != .NONE || n <= 0 do break
+
+		for s in signals[:n] { _ = linux.kill(-child, linux.Signal(s)) }
 	}
+
 	// (what the child left running, or the whole tree: the group's id is still the unreaped child's)
 	_ = linux.kill(-child, .SIGKILL)
 	info: linux.Sig_Info
@@ -433,6 +448,8 @@ tree_child :: proc "contextless" (spec: Spec, keeper: linux.Pid, exec_report: i3
 	if spec.dir != nil {
 		if e := linux.chdir(spec.dir); e != .NONE { fail(exec_report, e) }
 	}
+	empty: linux.Sig_Set
+	if e := linux.rt_sigprocmask(.SIG_SETMASK, &empty, nil); e != .NONE { fail(exec_report, e) }
 	e := linux.execve(spec.path, spec.argv, spec.envp)
 	fail(exec_report, e)
 }
@@ -442,7 +459,7 @@ report :: proc "contextless" (fd: i32, tag: u8, value: i32) {
 	msg: [REPORT_BYTES]u8
 	msg[0] = tag
 	(^i32)(&msg[1])^ = value
-	_, _ = linux.write(fd, msg)
+	write_all(fd, msg)
 }
 
 @(private = "file")
