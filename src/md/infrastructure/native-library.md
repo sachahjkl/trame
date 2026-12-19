@@ -32,7 +32,7 @@ Because `trame_native` is a static archive, an archive compiled with all OS defa
 ## Release archives and glibc floor
 
 - **Windows**: `release.yml` builds `trame-native-windows-x64.zip` (`trame_native.lib` + `STAMP`) and `.sha256` with `TRAME_NATIVE_BUILD_LOCAL=1` and full release fat LTO.
-- **Linux**: `release.yml` compiles `libtrame_native.a` inside `debian:bookworm` (glibc 2.36) so the static archive links on Ubuntu 22.04+, Debian 12+, NixOS, Arch, and Fedora without newer glibc symbol dependencies, then packages `trame-native-linux-x64.tar.gz` (`libtrame_native.a` + `STAMP`) and `.sha256`.
+- **Linux**: `release.yml` takes `libtrame_native.a` from `.#portable-native` to use the glibc 2.28 headers even on a newer host. It packages the library and its source stamp together.
 - **Nix**: `ci.yml` builds and pushes `.#formula`, `.#shokado`, `.#native`, `.#test-fonts`, and `devShells.default` to `https://cache.froment.software` so Nix flakes reuse exact store paths without building Rust.
 
 ## The part vt: libghostty-vt
@@ -96,7 +96,7 @@ Because `trame_native` is a static archive, an archive compiled with all OS defa
 - **Nix:** `.#vt` builds it from the same commit with Zig 0.17.0 pinned by its release's SHA-256 (nixpkgs 26.05 has no
   Zig 0.17); Ghostty's Zig packages are one fixed-output derivation. `.#native` joins `.#native-rust` and `.#vt`: one
   `TRAME_NATIVE_PREBUILT` serves both, and a change of one rebuilds only that one.
-- **Linux release:** built on the runner, not in debian:bookworm: Zig targets `x86_64-linux-gnu` with its own glibc
+- **Linux release:** Zig targets `x86_64-linux-gnu` with its own glibc
   headers, so the archive does not depend on the build machine's glibc.
 
 ## Refused
