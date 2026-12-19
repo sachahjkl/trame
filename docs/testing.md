@@ -27,7 +27,9 @@ Keep the distribution files separate from the Nix packages. Nix can change the i
 Stage executable files named `trame`, `wren`, `plume`, `classeur`, and `ivoire` in one directory.
 Use the Trame hello example for `trame`. Symbolic links to staged files are accepted.
 
-Run `./build/trame qualify-linux <directory> --elf-only` on the build host with GNU `readelf` on `PATH`.
+Keep `wren-vault` beside the actual Wren executable. The check follows the symbolic link to Wren.
+For distribution archives, add `--distribution` to reject a missing helper. The check never starts the helper.
+Run `./build/trame qualify-linux <directory> --distribution --elf-only` on the build host with GNU `readelf` on `PATH`.
 The command checks the ELF architecture, system interpreter, and imported glibc versions through 2.28.
 It rejects `RPATH`, `RUNPATH`, and missing or incomplete ELF metadata.
 This mode does not start the staged executables.

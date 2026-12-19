@@ -9,6 +9,11 @@ It reads imported versions rather than exported version definitions. Compare the
 precedes `2.28`. A private or unrecognized glibc version gives no evidence that the file runs on glibc 2.28.
 The gate checks all five files before it starts any of them.
 
+Wren starts its vault helper only on demand. A version check cannot detect a
+newer libc requirement in that executable. Check the helper beside the resolved
+browser, even when the staging directory contains a symbolic link. Require it
+for distribution checks. A development build can run without the helper.
+
 The smoke gate starts with an explicit environment and a private working directory. This prevents a caller's loader
 overrides, desktop session and application state from making a smoke test pass or interfering with a running instance.
 Only the Trame hello example receives an X11 display, from Xvfb. The process group bounds the smoke test and includes
