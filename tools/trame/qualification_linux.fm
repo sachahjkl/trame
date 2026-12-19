@@ -1,0 +1,179 @@
+#+build linux
+#module trame
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+time :: #import "std:temporal"
+#import "std:text/strconv"
+process :: #import "../../src/process"
+toolbox :: #import "../../src/toolbox"
+
+run_qualify_linux :: proc(args: []string) -> string {
+	folder := os.absolute_path(toolbox.plain_args(args)[0], context.temp_allocator) or {
+		return "cannot resolve the executable directory"
+	}
+	info := os.stat(folder, context.temp_allocator) or { return fmt.temp("{}: directory not found", folder) }
+	if !info.is_dir do return fmt.temp("{}: expected a directory", folder)
+
+	search_path := os.get_env("PATH", context.temp_allocator)
+	if search_path == "" { search_path = "/usr/bin:/bin" }
+	path_entry := fmt.temp("PATH={}", search_path)
+	elf_env    := []string {path_entry, "LC_ALL=C"}
+	programs := [5]struct { name, argument: string; display: bool } {
+		{"trame", "--frames=3", true},
+		{"wren", "--version", false},
+		{"plume", "--version", false},
+		{"classeur", "--version", false},
+		{"ivoire", "--test", false},
+	}
+
+	for program in programs {
+		binary := join({folder, program.name})
+		if why := qualify_linux_file(binary, elf_env); why != "" { return fmt.temp("{}: {}", binary, why) }
+		_ = os.write_standard_output(fmt.temp("{}: ELF OK\n", program.name))
+	}
+
+	if toolbox.has_flag(args, "-elf-only") do return ""
+
+	for program in programs {
+		binary := join({folder, program.name})
+		scratch := os.make_directory_temp("", "trame-qualify-*", context.temp_allocator) or {
+			return fmt.temp("{}: cannot create an isolated working directory", program.name)
+		}
+		command := []string {binary, program.argument}
+		if program.display {
+			command = {"xvfb-run", "-a", "-s", "-screen 0 1280x720x24 -nolisten tcp", binary, program.argument}
+		}
+		why     := qualify_linux_smoke(command, scratch, path_entry, 60 * time.Second)
+		cleanup := os.remove_all(scratch)
+		if why != "" do return fmt.temp("{} {}: {}", program.name, program.argument, why)
+		if cleanup != .None do return fmt.temp("{}: cannot remove {}", program.name, scratch)
+		_ = os.write_standard_output(fmt.temp("{} {}: OK\n", program.name, program.argument))
+	}
+
+	return ""
+}
+
+@(private = "file")
+qualify_linux_file :: proc(binary: string, env: []string) -> string {
+	info    := os.stat(binary, context.temp_allocator) or { return "executable not found" }
+	execute := os.Permissions {.Execute_User, .Execute_Group, .Execute_Other}
+	if info.type != .Regular || (info.mode & execute) == {} do return "expected an executable regular file"
+
+	output := process.run({"readelf", "-Wh", "-Wl", "-Wd", "-WV", "--", binary}, {.env}, context.temp_allocator)
+	if !output.ok || output.stderr != "" {
+		return fmt.temp("readelf failed (exit {}): {}", output.code, strings.trim_space(output.stderr))
+	}
+	return qualify_linux_elf(output.stdout)
+}
+
+@(private)
+qualify_linux_elf :: proc(report: string) -> string {
+	is_64, is_little_endian, is_amd64, is_executable: bool
+	interpreters := 0
+	dynamic, libc_needed, version_needs, glibc_needed: bool
+	expected_files, version_files, remaining_versions: uint
+	libc_versions := false
+	rest := report
+
+	for raw_line in strings.lines_iterator(&rest) {
+		line := strings.trim_space(raw_line)
+		if strings.has_prefix(line, "Class:") {
+			is_64 = strings.trim_space(line[len("Class:"):]) == "ELF64"
+		} else if strings.has_prefix(line, "Data:") {
+			is_little_endian = strings.trim_space(line[len("Data:"):]) == "2's complement, little endian"
+		} else if strings.has_prefix(line, "Machine:") {
+			is_amd64 = strings.trim_space(line[len("Machine:"):]) == "Advanced Micro Devices X86-64"
+		} else if strings.has_prefix(line, "Type:") {
+			kind         := strings.trim_space(line[len("Type:"):])
+			is_executable = strings.has_prefix(kind, "EXEC ") || strings.has_prefix(kind, "DYN ")
+		} else if strings.has_prefix(line, "[Requesting program interpreter:") {
+			if line != "[Requesting program interpreter: /lib64/ld-linux-x86-64.so.2]" do return fmt.temp("unexpected ELF interpreter: {}", line)
+			interpreters += 1
+		} else if strings.has_prefix(line, "Dynamic section at offset ") {
+			dynamic = true
+		} else if strings.has_prefix(line, "Version needs section ") {
+			version_needs = true
+		} else if dynamic && !version_needs && strings.has_prefix(line, "0x") {
+			_, entry      := strings.cut(line, " (") or_continue
+			tag, value, _ := strings.cut_byte(entry, ')')
+			switch tag {
+			case "RPATH", "RUNPATH": return fmt.temp("ELF {} is not allowed", tag)
+			case "NEEDED":
+				libc_needed ||= strings.trim_space(value) == "Shared library: [libc.so.6]"
+			case "VERNEEDNUM":
+				expected_files = strconv.parse_uint(strings.trim_space(value), 10) or_else 0
+			}
+		} else if version_needs {
+			_, file, is_file := strings.cut(line, "  File: ")
+			if is_file {
+				if remaining_versions != 0 do return "incomplete ELF version requirements"
+				library, count, _ := strings.cut(file, "  Cnt:")
+				remaining_versions = strconv.parse_uint(strings.trim_space(count), 10) or_else 0
+				if remaining_versions == 0 do return "missing ELF version count"
+				version_files += 1
+				libc_versions  = library == "libc.so.6"
+			} else if _, requirement, found := strings.cut(line, "Name: "); found {
+				if remaining_versions == 0 do return "unexpected ELF version requirement"
+				remaining_versions   -= 1
+				version, _, complete := strings.cut(requirement, "  Flags:")
+				if !complete || version == "" do return "invalid ELF version requirement"
+				if strings.has_prefix(version, "GLIBC_") {
+					if !qualify_glibc_version(version[len("GLIBC_"):]) do return fmt.temp("{} is not supported on glibc 2.28", version)
+					glibc_needed ||= libc_versions
+				}
+			}
+		}
+	}
+
+	if !is_64 || !is_little_endian || !is_amd64 || !is_executable do return "expected an amd64 ELF executable"
+	if interpreters != 1 do return "expected exactly one ELF interpreter"
+	if !dynamic || !libc_needed do return "missing ELF dynamic dependency on libc.so.6"
+	if !version_needs || expected_files == 0 || version_files != expected_files || remaining_versions != 0 || !glibc_needed {
+		return "missing or incomplete ELF glibc version requirements"
+	}
+	return ""
+}
+
+@(private = "file")
+qualify_glibc_version :: proc(text: string) -> bool {
+	parts: [3]uint
+	count     := 0
+	remaining := text
+
+	for {
+		component, rest, more := strings.cut_byte(remaining, '.')
+		if component == "" || count == len(parts) do return false
+
+		for byte in transmute([]u8)(component) {
+			if byte < '0' || byte > '9' do return false
+		}
+
+		parts[count] = strconv.parse_uint(component, 10) or { return false }
+		count       += 1
+		if !more do break
+		remaining = rest
+	}
+
+	if count < 2 do return false
+	if parts[0] != 2 do return parts[0] < 2
+	return parts[1] < 28 || (parts[1] == 28 && parts[2] == 0)
+}
+
+@(private)
+qualify_linux_smoke :: proc(command: []string, scratch, path_entry: string, limit: time.Duration) -> string {
+	// Paths derived from HOME use the distribution's XDG defaults for system files.
+	env := []string {path_entry, "LC_ALL=C", "LD_BIND_NOW=1", fmt.temp("HOME={}", scratch),
+		fmt.temp("XDG_RUNTIME_DIR={}", scratch), fmt.temp("TMPDIR={}", scratch)}
+	child := process.tree_start({.command, working_dir = scratch, .env,
+			stdout = os.stdout, stderr = os.stderr }) or err {
+		return fmt.temp("cannot start {}: {}", command[0], err)
+	}
+	defer process.tree_close(&child)
+	end, exited := process.tree_wait(&child, limit)
+	if !exited do return fmt.temp("timed out after {} seconds", time.duration_seconds(limit))
+	if end.signaled do return fmt.temp("ended on signal {}", end.code)
+	if end.code != 0 do return fmt.temp("exit status {}", end.code)
+	return ""
+}

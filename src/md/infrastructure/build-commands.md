@@ -1,5 +1,19 @@
 # A program's build, test and check commands
 
+## Linux amd64 release builds
+
+Build the host tools with the host compiler. Select the target C compiler with
+`TRAME_LINUX_CC` for the application link and the C parts of its native archives.
+A compiler that selects the current host headers can introduce ISO C23 symbols
+in LMDB even when the final link uses the correct libraries. Use the same
+glibc 2.28 sysroot for both steps. Include libc_nonshared through the libc linker
+script. On this ABI, shared memory functions used by the terminal require librt.
+
+Keep distribution binaries separate from Nix applications. A Nix interpreter or
+runpath makes a release depend on the build host. Check the ELF after the final
+link, then run it with the target loader at the standard path. Calling the loader
+directly changes /proc/self/exe and breaks terminal subprocesses.
+
 Trame's Linux test jobs use prebuilt native archives. Their shell needs Formula, the C linker and
 the runtime libraries. Downloading the Rust and LLVM toolchains on each runner can cost more than
 the entire test run. Keep those tools and the commit hooks in the developer shell. Run the three

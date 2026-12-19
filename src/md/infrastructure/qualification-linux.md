@@ -1,0 +1,15 @@
+# Linux amd64 release qualification
+
+The same five staged files go through two gates. The ELF gate runs during construction, even when the build host cannot
+execute the files. The smoke gate runs in the target Linux environment and checks what ELF metadata cannot prove:
+whether the loader, shared libraries and the selected application paths work together.
+
+The ELF gate reads GNU readelf output in the C locale. It requires the system interpreter and version requirements.
+It reads imported versions rather than exported version definitions. Compare the numeric components, since `2.9`
+precedes `2.28`. A private or unrecognized glibc version gives no evidence that the file runs on glibc 2.28.
+The gate checks all five files before it starts any of them.
+
+The smoke gate starts with an explicit environment and a private working directory. This prevents a caller's loader
+overrides, desktop session and application state from making a smoke test pass or interfering with a running instance.
+Only the Trame hello example receives an X11 display, from Xvfb. The process group bounds the smoke test and includes
+the virtual display server. The command uses the loader and graphics stack of the environment that runs it.

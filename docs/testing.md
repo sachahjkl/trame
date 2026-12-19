@@ -12,6 +12,38 @@ Run `./build/run_tests buttons_optimized` to check rounded button layout with Fo
 This step builds only `tests/scenarios/rounded_ends_test.fm` and runs it offscreen on Linux and Windows.
 The debug `scenarios` step also runs this file as part of the full package.
 
+## Qualify Linux amd64 release executables
+
+Use `nix develop .#portable` in Trame for Linux amd64 distribution builds.
+The shell sets `TRAME_LINUX_CC` to Clang with Debian 10 headers, startup objects and libraries.
+It sets `TRAME_NATIVE_PREBUILT` to the matching native archive and terminal library.
+It also sets `TRAME` and `WREN_TOOLKIT` to the source used for this build.
+Keep the application's own build dependencies available. Use a clean build directory for each target.
+
+Build the hello example with `./build/trame build hello -debug`.
+Build each application with its project tool in the same shell.
+Keep the distribution files separate from the Nix packages. Nix can change the interpreter and search paths during installation.
+
+Stage executable files named `trame`, `wren`, `plume`, `classeur`, and `ivoire` in one directory.
+Use the Trame hello example for `trame`. Symbolic links to staged files are accepted.
+
+Run `./build/trame qualify-linux <directory> --elf-only` on the build host with GNU `readelf` on `PATH`.
+The command checks the ELF architecture, system interpreter, and imported glibc versions through 2.28.
+It rejects `RPATH`, `RUNPATH`, and missing or incomplete ELF metadata.
+This mode does not start the staged executables.
+
+Run `./build/trame qualify-linux <directory>` in the target Linux environment with glibc 2.28.
+Provide `xvfb-run`, `Xvfb`, `xauth`, and the target graphics stack. The process tree requires a kernel with `pidfd_open`.
+The command checks each executable before it starts any smoke test. It then runs:
+
+- `trame --frames=3` under `xvfb-run -a`.
+- `wren --version`, `plume --version`, and `classeur --version` without a display.
+- `ivoire --test` without a display.
+
+Each smoke test gets a 60-second limit, eager linking (`LD_BIND_NOW=1`), and a temporary home and working directory.
+`PATH` locates system tools. The tests do not inherit the caller's loader overrides, display, or session bus.
+The smoke tests use the current Linux environment. The command does not create a glibc 2.28 environment or check all features.
+
 ## Find copied procedures
 
 Run `./build/trame hygiene` before committing a change to the toolkit or its tools.

@@ -24,6 +24,7 @@
   };
 
   outputs = {
+    self,
     nixpkgs,
     formula,
     git-hooks,
@@ -35,6 +36,14 @@
 
     # The pinned self-hosted Formula compiler and its standard library (`share/formula/library`).
     formulaPkg = formula.packages.${system}.default;
+    portableCC = import ./nix/glibc.nix {inherit pkgs;};
+    portableRust = nativeRust.overrideAttrs {
+      CC_x86_64_unknown_linux_gnu = "${portableCC}/bin/froment-cc";
+    };
+    portableNative = pkgs.symlinkJoin {
+      name = "trame-native-glibc-2.28";
+      paths = [portableRust vt];
+    };
 
     # Shokado, the shader compiler (src/md/infrastructure/shaders.md): bto-c, skd-link and skd-llc on PATH, and the standard
     # library's bytecode in share/shokado (the shell's SHOKADO_STD). One C library with no dependencies, built from its source
@@ -253,14 +262,27 @@
       formula = formulaPkg;
       inherit shokado native zig vt;
       native-rust = nativeRust;
+      portable-cc = portableCC;
+      portable-native = portableNative;
       # the fonts the tests find, whatever the machine has (CI: FONTCONFIG_FILE=$(nix build .#test-fonts ...)): the text and
       # the color glyphs' tests look for these
       test-fonts = pkgs.makeFontsConf {fontDirectories = with pkgs; [dejavu_fonts noto-fonts-color-emoji];};
     };
-    checks.${system}.pre-commit = preCommitCheck;
+    checks.${system} = {
+      pre-commit = preCommitCheck;
+      portable-native = portableNative;
+    };
     formatter.${system} = pkgs.alejandra;
 
     devShells.${system} = rec {
+      portable = pkgs.mkShell {
+        packages = [formulaPkg pkgs.clang pkgs.binutils pkgs.xvfb-run];
+        TRAME_LINUX_CC = "${portableCC}/bin/froment-cc";
+        TRAME_NATIVE_PREBUILT = portableNative;
+        TRAME = "${self}";
+        WREN_TOOLKIT = "${self}";
+      };
+
       default = pkgs.mkShell {
         inputsFrom = [ci];
         packages = (with pkgs; [clang lld cargo rustc]) ++ preCommitCheck.enabledPackages;
