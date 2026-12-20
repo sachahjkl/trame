@@ -35,14 +35,16 @@
       ln -s libfontconfig.so.1 libfontconfig.so
       ln -s libopus.so.0 libopus.so
       ln -s libasound.so.2 libasound.so
-      # Absolute development links otherwise resolve against the build host.
-      for link in *.so; do
-        if test -L "$link"; then
-          target=$(readlink "$link")
-          case "$target" in
-            /lib/*) ln -sfn "../../..$target" "$link" ;;
-          esac
-        fi
+      while IFS= read -r -d "" link; do
+        target=$(readlink "$link")
+        ln -sfnr "$out$target" "$link"
+      done < <(find "$out" -type l -lname '/*' -print0)
+      for link in "$out"/usr/lib/gcc/*/*/libgcc_s.so.1 "$out"/lib64/ld-linux-x86-64.so.2; do
+        resolved=$(realpath -e "$link")
+        case "$resolved" in
+          "$out"/*) ;;
+          *) echo "Target library resolves outside the sysroot: $link" >&2; exit 1 ;;
+        esac
       done
     '';
   cc =

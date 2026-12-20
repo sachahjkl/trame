@@ -4,6 +4,15 @@ The same five staged files go through two gates. The ELF gate runs during constr
 execute the files. The smoke gate runs in the target Linux environment and checks what ELF metadata cannot prove:
 whether the loader, shared libraries and the selected application paths work together.
 
+Each distribution job extracts one archive before upload. The package check
+requires exactly one known application and checks its shipped helpers. This
+keeps individual jobs independent of the other applications and catches
+stale files introduced during packaging.
+
+Debian's absolute symlinks must resolve inside the target tree. In particular,
+GCC can otherwise link a host libgcc_s.so.1 on Ubuntu even when the same
+build passes on NixOS.
+
 The ELF gate reads GNU readelf output in the C locale. It requires the system interpreter and version requirements.
 It reads imported versions rather than exported version definitions. Compare the numeric components, since `2.9`
 precedes `2.28`. A private or unrecognized glibc version gives no evidence that the file runs on glibc 2.28.

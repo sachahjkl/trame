@@ -14,7 +14,7 @@
   inputs = {
     nixpkgs.url = "https://flakehub.com/f/NixOS/nixpkgs/0.2605";
     formula = {
-      url = "github:sachahjkl/formula/669d361f02dd382c14311890f6d2018350c29152";
+      url = "github:sachahjkl/formula/fd8038b49884dc7e6cef988719df78b2e842c610";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     git-hooks = {
@@ -242,6 +242,22 @@
     };
   in {
     packages.${system} = {
+      trame-tool = pkgs.stdenv.mkDerivation {
+        name = "trame-tool";
+        src = lib.fileset.toSource {
+          root = ./.;
+          fileset = lib.fileset.unions [./tools/trame ./src ./vendor ./examples/catalogue];
+        };
+        nativeBuildInputs = [formulaPkg];
+        buildPhase = ''
+          formula build --emit obj --collection trame=src --collection vendor=vendor tools/trame -o trame.o
+          cc -no-pie trame.o -lm -ldl -lpthread -o trame
+        '';
+        installPhase = ''
+          install -Dm755 trame "$out/bin/trame"
+        '';
+      };
+
       testproof = pkgs.stdenv.mkDerivation {
         name = "testproof";
         src = lib.fileset.toSource {
@@ -276,7 +292,7 @@
 
     devShells.${system} = rec {
       portable = pkgs.mkShell {
-        packages = [formulaPkg pkgs.clang pkgs.binutils pkgs.xvfb-run];
+        packages = [formulaPkg pkgs.clang pkgs.binutils pkgs.xvfb-run self.packages.${system}.trame-tool];
         TRAME_LINUX_CC = "${portableCC}/bin/froment-cc";
         TRAME_NATIVE_PREBUILT = portableNative;
         TRAME = "${self}";

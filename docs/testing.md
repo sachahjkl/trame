@@ -15,6 +15,8 @@ The debug `scenarios` step also runs this file as part of the full package.
 ## Qualify Linux amd64 release executables
 
 Use `nix develop .#portable` in Trame for Linux amd64 distribution builds.
+After extraction, run `trame qualify-linux <directory> --package` on the directory that holds the executable.
+The directory must contain one known application. Wren must include its vault helper.
 The shell sets `TRAME_LINUX_CC` to Clang with Debian 10 headers, startup objects and libraries.
 It sets `TRAME_NATIVE_PREBUILT` to the matching native archive and terminal library.
 It also sets `TRAME` and `WREN_TOOLKIT` to the source used for this build.
