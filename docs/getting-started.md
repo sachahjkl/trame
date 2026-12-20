@@ -7,7 +7,7 @@ This guide walks through adding Trame to a Formula project, opening a window wit
 | Requirement | Version | Purpose |
 |---|---|---|
 | Windows 10/11 x64 or Linux x64 | Current drivers | Windows uses Win32 and Direct3D 12 (Shader Model 6.9) by default. Linux uses X11 or Wayland with Vulkan 1.3 (a GPU driver or Mesa lavapipe for headless software rendering). No macOS renderer exists. |
-| [Formula](https://github.com/sachahjkl/formula) | 0.21.0, pinned in `flake.nix` | Provides `std:render` for CPU frames. Use `nix develop` on Linux or `.github/actions/setup-formula` on Windows CI. |
+| [Formula](https://github.com/sachahjkl/formula) | Revision pinned in `flake.nix` | Provides `std:render` for CPU frames. Use `nix develop` on Linux or `.github/actions/setup-formula` on Windows CI. |
 | MSVC + `lld-link` (Windows) or `cc`/`clang` (Linux) | System default | Links object files emitted by `formula build --emit obj`. Formula embeds Windows icons, version info, and manifests directly via `pe.Program_Identity`. |
 | Rust toolchain ([rustup](https://rustup.rs)) | Stable | Required only when building optional native libraries locally (native text shaping on Linux, accessibility, Mermaid, PDF, or WebP). |
 
@@ -22,13 +22,12 @@ the project's `flake.lock`, then `ext/trame/flake.lock`, then the action reposit
 
 The [Formula starter](../templates/formula/main.fm) uses only the standard library and
 `trame:platform`. It presents pixels without a GPU renderer, a font engine or a Rust build.
-On Linux, install a system C linker driver (`cc`) and use a running Wayland or X11 display.
-With Formula 0.21.0, run:
+On Linux amd64, use a running Wayland or X11 display. With the pinned compiler, run:
 
 ```sh
 formula init mon_app --template trame
 cd mon_app
-formula run src
+formula run src -D THREADS_PTHREAD=true
 ```
 
 Edit `main.fm` in the `src` directory to change the window. Formula records the Trame revision in
@@ -39,8 +38,7 @@ Formula copies the committed revision.
 To build the window starter directly from a Trame checkout on Linux, run:
 
 ```sh
-formula build --emit obj --collection trame=src --collection vendor=vendor templates/formula -o window.o
-cc -no-pie window.o -lm -ldl -lpthread -o window
+formula build -D THREADS_PTHREAD=true --collection trame=src --collection vendor=vendor templates/formula -o window
 ./window
 ```
 

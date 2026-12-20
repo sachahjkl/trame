@@ -1,5 +1,10 @@
 # Linux amd64 release qualification
 
+The Formula project template links directly with the compiler on Linux amd64.
+The platform and D-Bus modules name libc by its ELF SONAME, `libc.so.6`.
+The external linker accepts unresolved object symbols, so an object-only build
+cannot check these library names. Test the generated project as an executable too.
+
 The same five staged files go through two gates. The ELF gate runs during construction, even when the build host cannot
 execute the files. The smoke gate runs in the target Linux environment and checks what ELF metadata cannot prove:
 whether the loader, shared libraries and the selected application paths work together.
