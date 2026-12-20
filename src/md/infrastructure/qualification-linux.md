@@ -8,6 +8,8 @@ Each distribution job extracts one archive before upload. The package check
 requires exactly one known application and checks its shipped helpers. This
 keeps individual jobs independent of the other applications and catches
 stale files introduced during packaging.
+The same ELF check covers the extracted file picker and the standalone designer.
+These two programs ship independently of the five application smoke tests.
 
 Debian's absolute symlinks must resolve inside the target tree. In particular,
 GCC can otherwise link a host libgcc_s.so.1 on Ubuntu even when the same
