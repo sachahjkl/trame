@@ -17,7 +17,7 @@ focus and selection from the document. Use only its height index. Prepare the in
 on the parsing worker. The UI owns the resulting document after transfer.
 
 Use the original block number for keys and the original fence ordinal for diagrams. Keep one renderer.
-A list can start above the viewport. Cache the number of digits per indentation level across its whole run.
+A list can start above the viewport. Cache the number of digits and the presence of tasks per level across its whole run.
 Reserve the widest digit at display size. Changing the zoom must not measure every list item again.
 
 Keep heights in text-size units. After a resize, old measurements are estimates until those rows appear.
@@ -27,6 +27,16 @@ An unmeasured document needs only an estimated extent, not a hidden first layout
 
 Declare selection rows on the document's parent. Retain at most the two selected endpoints outside the
 normal range. Copy reads intervening text on demand, without building boxes or exposing Markdown syntax.
+
+Match a link's own balanced label and target, as for images. When a candidate fails, resume after its
+opener so an unmatched bracket cannot hide a valid later link.
+
+Recognize task markers only at the start of a list item. Keep the written marker in the block's text and
+runs. Paint its square and check in the list marker column through a rich object, without relying on a
+font glyph or adding a control. Reserve one prose em across the full marker column. Align the square
+to the right edge so only the body's text padding separates it from the letters.
+Use the first line's baseline and the prose cap height to center the square beside the letters.
+Join the marker and body for selection and find. Wrapped lines stay in the body column.
 
 An inline image contributes one link run in both preview modes. Use the alt text or a file name as its label.
 Keep the original target for activation and the context menu. Store the image metadata next to the cached runs.

@@ -55,12 +55,12 @@ once read does not move: the program keeps it where it made it (a `new` one in a
 | `view(doc, id, src, o, size = 0)` | shows `src` in the current column; `id` keys its boxes; `size` the text's (0: the current one) |
 | `read(doc, src)` | the blocks of `src`, read only when it changed |
 | `block_lines(doc, n)`, `block_text(doc, n)` | a block's lines as written, its text as shown |
-| `block_runs(doc, n, base, inline)` | its inline runs (`inline_runs` of its text), kept |
+| `block_runs(doc, n, base, inline)` | its cached inline runs, including the written task marker as the first run for a task item |
 | `code_runs(doc, n, base)` | a code block's runs, its language (`syntax.language` of its fence's word) in the theme's colours (`ui.code_runs`), kept |
 | `table_of(doc, n, header, body, inline)` | a table block's `Table`: its rows of runs, its columns' alignment, kept |
 | `table_measure(t, rich_context, em, pad)` | the widths of its columns, measured only when the faces or sizes changed |
 | `table_cell(t, row, col)`, `table_html(t)` | a cell's runs; the table as HTML for the clipboard (a plain grid that takes the style of where it is pasted) |
-| `marker_widths(doc, measure, face, size, least, gap)`, `list_marker_widths(blocks, ...)` | the width of each list item's marker column: a list's numbers all as wide as its widest ("10.") |
+| `marker_widths(doc, measure, face, size, least, gap, task_min)`, `list_marker_widths(blocks, ...)` | the marker column width, with room for the widest number and the minimum width of a task marker |
 | `inline_runs(text, base, &runs, inline)` | the inline Markdown of one text as `ui.Rich_Run`s (no copy of the text) |
 | `doc_destroy(doc)` | frees what the doc holds |
 
@@ -159,7 +159,10 @@ column reach the frame's inner edge. If the columns are wider than the frame, th
 ## Lists and code
 
 A list item's marker sits in a column as wide as the widest of its list and level, so the items' text stays in one
-column. A code block that is still being written (no closing fence yet) is shown as it grows; `Code.closed` says when it
+column. A list item that starts with `[ ]`, `[x]` or `[X]` shows an empty or checked square instead of its bullet
+or number. The square is read-only. Copy and find use the marker as written. Wrapped lines start at the item's text column.
+
+A code block that is still being written (no closing fence yet) is shown as it grows; `Code.closed` says when it
 is done (a program draws a diagram only then).
 
 ## LaTeX equations

@@ -107,8 +107,9 @@ view_range :: proc(d: ^Doc, id: string, o: View_Options, size: f32, first, last:
 	// (a marker's column holds its text, the gap and the padding on both sides of a box: LIST_MARKER_EM in all at least)
 	pad        := ui.parent_box().text_pad
 	least, gap := math.round(em * LIST_MARKER_EM) - 2 * pad, math.round(em * LIST_MARKER_GAP_EM)
+	task_min   := prose_fs - 2 * pad
 	marker_w: []f32
-	if vp == nil { marker_w = marker_widths(d, measure, prose, prose_fs, least, gap) }
+	if vp == nil { marker_w = marker_widths(d, measure, prose, prose_fs, least, gap, task_min) }
 	fence := vp != nil && first < last ?vp.rows.data[first].fence: 0
 
 	for n in first..<last {
@@ -168,17 +169,31 @@ view_range :: proc(d: ^Doc, id: string, o: View_Options, size: f32, first, last:
 			ui.next({width = ui.fill(), height = ui.children_sum(), axis = .X})
 			if ui.row(id = fmt.temp("{}_li", bid)) {
 				ui.spacer(ui.px(em * (0.3 + 1.2 * f32(bl.level))))
-				mk := bl.marker
-				if bl.kind == .Bullet { mk = bl.level == 0 ?"•": "◦" }
-				// (a paragraph of the item's face, size, line height and padding: its baseline is the text's; the column is
-				// as wide as the widest marker of the list, its padding on both sides with it)
-				mark  := [1]ui.Rich_Run {{text = mk, style = {color = c.marker}}}
-				width := vp == nil ?marker_w[n]: viewport_marker(vp, n, prose, prose_fs, least, gap)
-				ui.next({width = ui.px(width + 2 * pad), font = prose, font_size = prose_fs})
-				// (not selectable: a copy of the items has their text, not a "•" on a line of its own)
-				ui.rich_paragraph(fmt.temp("{}_mk", bid), mark, line_height = line_h, selectable = false)
-				runs := prose_runs(d, n, {color = c.text}, {code_size = fs, code_color = c.inline_code}, o.diagrams, prose_fs)
-				image_paragraph(&o, bid, runs, bl.images, lines_version, {width = ui.fill(), font = prose, font_size = prose_fs, flags = sel}, line_h)
+				runs       := prose_runs(d, n, {color = c.text}, {code_size = fs, code_color = c.inline_code}, o.diagrams, prose_fs)
+				width      := vp == nil ?marker_w[n]: viewport_marker(vp, n, prose, prose_fs, least, gap, task_min)
+				mark_style := ui.Style_Mod {width = ui.px(width + 2 * pad), font = prose, font_size = prose_fs}
+				mark_id    := fmt.temp("{}_mk", bid)
+				first_run  := 0
+				mark_box: ^ui.Box
+				if bl.task {
+					mark_style.flags      = sel
+					mark_style.text_pad   = 0
+					mark_style.text_align = .Right
+					ui.next(mark_style)
+					mark_box  = task_marker(mark_id, runs[0].text, c.marker, prose, prose_fs, line_h, ui.top_style().text_pad)
+					first_run = 1
+					sel      -= {.Selection_Block}
+					sel      += {.Selection_Continue}
+				} else {
+					mk := bl.marker
+					if bl.kind == .Bullet { mk = bl.level == 0 ?"•": "◦" }
+					ui.next(mark_style)
+					ui.rich_paragraph(mark_id, []ui.Rich_Run {{text = mk, style = {color = c.marker}}}, line_height = line_h, selectable = false)
+				}
+				if !bl.task || first_run < len(runs) {
+					style := ui.Style_Mod {width = ui.fill(), font = prose, font_size = prose_fs, flags = sel}
+					image_paragraph(&o, bid, runs[first_run:], bl.images, lines_version, style, line_h, first_run, mark_box)
+				}
 			}
 		}
 	}
@@ -236,17 +251,18 @@ frame_open :: proc(id: string, o: ^View_Options, kind: Frame_Kind, bg: ui.Color)
 }
 
 @(private)
-image_paragraph :: proc(o: ^View_Options, id: string, runs: []ui.Rich_Run, images: []Image_Run, version: u64, style: ui.Style_Mod, line_height: f32 = 0, first_run: int = 0) {
+image_paragraph :: proc(o: ^View_Options, id: string, runs: []ui.Rich_Run, images: []Image_Run, version: u64, style: ui.Style_Mod, line_height: f32 = 0, first_run: int = 0, preceding: ^ui.Box = nil) {
 	if o.image == nil || len(images) == 0 {
 		ui.next(style)
-		link_paragraph(o, id, runs, version, line_height)
+		box := link_paragraph(o, id, runs, version, line_height)
+		if preceding != nil { ui.rich_find_join(preceding, box) }
 		return
 	}
 
 	ui.next({width = style.width, height = ui.children_sum(), axis = .Y})
 	if ui.column(id = id) {
 		part_style := style
-		previous: ^ui.Box
+		previous   := preceding
 		part :: proc(o: ^View_Options, id: string, runs: []ui.Rich_Run, version: u64, style: ^ui.Style_Mod, line_height: f32, previous: ^^ui.Box) {
 			ui.next(style^)
 			box := link_paragraph(o, id, runs, version, line_height)
@@ -268,6 +284,45 @@ image_paragraph :: proc(o: ^View_Options, id: string, runs: []ui.Rich_Run, image
 		}
 
 		if start < len(runs) { part(o, fmt.temp("{}_text_{}", id, len(images)), runs[start:], version, &part_style, line_height, &previous) }
+	}
+}
+
+@(private = "file")
+Task_Marker_Paint :: struct {
+	top_ratio: f32,
+	checked:   bool,
+}
+
+// Keep the marker's copy range in the same position as its ink, without a font glyph or a control.
+@(private = "file")
+task_marker :: proc(id, text: string, color: ui.Color, face: font.Font_Id, size, line_height, body_pad: f32) -> ^ui.Box {
+	metrics  := font.metrics(ui.current_state().fonts, face, size)
+	height   := math.ceiling(metrics.ascent + metrics.descent + metrics.line_gap)
+	baseline := math.round(metrics.ascent + metrics.line_gap * 0.5)
+	if line_height > 0 {
+		height   = line_height
+		baseline = math.round(metrics.ascent + (height - metrics.ascent - metrics.descent) * 0.5)
+	}
+	// Match the body's first baseline even though the marker has no horizontal text padding.
+	height   += 2 * body_pad
+	baseline += body_pad
+	paint    := ui.frame_new(Task_Marker_Paint)
+	paint^    = {top_ratio = (baseline - (metrics.cap_height + size) * 0.5) / max(1, height), checked = text[1] != ' '}
+	object   := ui.frame_new(ui.Rich_Object)
+	object^   = {size = {size, height}, ascent = baseline, user = paint, paint = paint_task_marker}
+	return ui.rich_paragraph(id, []ui.Rich_Run {{.text, style = {.color, .object}}}).box
+}
+
+@(private = "file")
+paint_task_marker :: proc(dc: ^draw.Context, user: rawptr, pos, size: ui.Vec2, color: ui.Color) {
+	paint  := (^Task_Marker_Paint)(user)
+	side   := size.x
+	at     := ui.Vec2 {math.round(pos.x), math.round(pos.y + size.y * paint.top_ratio)}
+	stroke := max(1.5, side * 0.11)
+	draw.rect(dc, {at, at + side}, color, radius = side * 0.16, border = stroke)
+	if paint.checked {
+		points := [3]ui.Vec2 {at + side * ui.Vec2 {0.25, 0.51}, at + side * ui.Vec2 {0.43, 0.69}, at + side * ui.Vec2 {0.75, 0.32}}
+		draw.polyline(dc, points, max(1.8, side * 0.15), color)
 	}
 }
 
