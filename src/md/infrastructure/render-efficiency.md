@@ -527,6 +527,9 @@ drew. Empty spans and drawing after the capture leave the cache eligible. Hash t
 
 Keep the blur and its precision. Do not retain an unfiltered copy or freeze a changing background.
 
+Slug glyphs use the instance flags word for band counts. Keep those bits in the digest so it can compare glyphs.
+Apply the effect and projection checks only to other instance kinds. A Slug glyph uses its own bounds for damage.
+
 ## Pixel-aligned capture images
 
 A direct, square-corner image drawn one texel per physical pixel has full coverage within its integer bounds.

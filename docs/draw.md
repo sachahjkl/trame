@@ -280,6 +280,7 @@ With automatic damage enabled, `backdrop` can reuse the first filtered backdrop 
 It compares the drawing before the backdrop, including texture updates made before submission.
 Drawing after the backdrop, such as a dialog field, does not invalidate it.
 The result uses the layer-cache budget and allows partial redraw on a hit.
+Slug text stays eligible for backdrop reuse. A change to the text behind the backdrop invalidates the cached result.
 An earlier target operation or a source with untracked changes keeps the normal capture path.
 Call `damage_volatile` for a source whose pixels change without a renderer texture update.
 
