@@ -12,18 +12,18 @@ finds one as it is typed. Every program has it, through the settings page; a pro
 
 ## Decisions
 
-- **Paper Mono is the default embedded monospace face.** `font.FALLBACK_MONO_DATA` embeds Paper Mono (variable weight
-  100–800, SIL OFL 1.1) in place of Inconsolata. When a program gives no monospace face of its own, `text_own_face`
-  loads Paper Mono lazily into `State.paper_mono`. `font.default_features` enables `PAPER_MONO_DEFAULT_FEATURES`
-  (single-story a, slashed zero, duospace glyphs, narrow space, small arrows) with coding ligatures (`ss01`) off by
-  default; `PAPER_MONO_GRID_FEATURES` leaves duospace and narrow space off for fixed-cell terminals.
+- **Rysana Mono is the embedded monospace default.** Use the unmodified upright variable TTF from
+  [Rysana Type v1.0.0](https://github.com/rysana-os/type/releases/tag/v1.0.0) (100–900, SIL OFL 1.1).
+  One file gives tools the same regular and bold faces without a system install. Keep explicit family choices.
+  Use the font's own defaults. Paper Mono's stylistic sets only apply when someone selects that family.
 - **A default is a family, named.** "" in the settings file means "the program's", but the field shows the family the
-  program draws in, marked: "Paper Mono (default)". The name comes from trame:font (`font.family_of`), from the program's
+  program draws in, marked: "Rysana Mono (default)". Omit the build suffix "Variable" from this label to leave room
+  for the feature button. Keep the full family name for lookup. The name comes from trame:font (`font.family_of`), from the program's
   own face (`ui.program_text_face`), which the State keeps beside the chosen one: a family chosen does not rename the
   default.
 - **The family of a face is read from its `name` table when nothing else says it.** A face loaded by family
   (`load_system`) has that family. A face loaded from a file or from memory (the hosts' Segoe UI file, the embedded
-  Roboto and Paper Mono) has none: its typographic family (name 16), else its family (name 1), in the Windows records
+  Roboto and Rysana Mono) has none: its typographic family (name 16), else its family (name 1), in the Windows records
   first. Read once, when the face is published, into its own field: `Font.family` stays empty for such a face, because
   it is the base of the system fallback and an embedded family the system lacks would change what the fallback picks.
 - **The families come with a monospace flag and weight count** (`font.Family`). fontconfig's `spacing` (mono, dual,
@@ -86,7 +86,7 @@ native's fork); each had its own bugs and none followed a change without a resta
   a view's window reads its owner's, so every window follows with nothing to copy.
 - **The face is loaded on a chore**, by the program's `Font_Source` (the system's: `font.load_system`), with its bold
   and italic faces: `font.styled_face` reads the disk for a system face, instantiates `wght=700` on variable faces
-  (such as Paper Mono), preserves feature cascades, and caches its result by key. Until the answer the program's face
+  (such as Rysana Mono), preserves feature cascades, and caches its result by key. Until the answer the program's face
   stays; the swap is one build.
 - **OpenType features apply on top of the active face** (`ui.use_text_features`, `Text_Features`). `state_text_face`
   strips any prior single-face feature wrapper via `font.features_base` and applies either the user's parsed list

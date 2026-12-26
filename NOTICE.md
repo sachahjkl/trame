@@ -52,14 +52,14 @@ may be used freely for any purpose provided credit is given, as here. License (M
 
 ## Embedded fallback fonts
 
-Compiled into the exes: Roboto when the Windows fonts (Segoe UI) are missing, e.g. under Wine; Paper Mono as the
+Compiled into the exes: Roboto when the Windows fonts (Segoe UI) are missing, e.g. under Wine; Rysana Mono as the
 monospace face of a program that gives none:
 
 - `src/lucide/lucide.ttf`: Lucide, copyright (c) Lucide Icons and Contributors, ISC License (`src/lucide/LICENSE.txt`).
 - `src/font/data/Roboto-Regular.ttf`: Roboto, font data copyright Google 2011, Apache License 2.0
   (`src/font/data/Roboto-LICENSE.txt`).
-- `src/font/data/PaperMono.ttf`: Paper Mono, copyright 2025 The Paper-Mono.Git Project Authors, SIL Open Font License
-  1.1 (`src/font/data/PaperMono-OFL.txt`).
+- `src/font/data/RysanaMono.ttf`: Rysana Mono, copyright 2026 Rysana, Inc., SIL Open Font License
+  1.1 (`src/font/data/RysanaMono-LICENSE.txt`).
 
 ## Emoji (optional, `font.set_emoji_source`)
 

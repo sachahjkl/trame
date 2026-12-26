@@ -125,7 +125,7 @@ The family settings (`appearance.text.ui_font`, `mono_font`, `prose_font`) and `
 applies the monospace face's OpenType features ([font-picker.md](font-picker.md), "The text faces"). `MONO_FEATURES_PREF`
 shares `MONO_FONT_PREF`'s row as its `Features (N)` button (`line_of`), rather than taking a row of its own.
 `Standard_Targets.faces` gives the program's own faces, which "Default" draws in (each 0: `Build_Params.base.font`,
-`State.mono_font` else the embedded Paper Mono, the interface's for prose); keep giving the program's own face as
+`State.mono_font` else the embedded Rysana Mono, the interface's for prose); keep giving the program's own face as
 `Build_Params.base.font`: the toolkit puts the chosen one in its place. `Standard_Targets.font_source` gives the
 families another way (a test's; zero: the system's).
 

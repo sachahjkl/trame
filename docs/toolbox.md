@@ -703,7 +703,7 @@ it on its own sources in the toolbox's tests.
 own code at `out` (`NOTICES_FILE`, `THIRD-PARTY-NOTICES`), or with `check_only` says whether `out` is up to date. It returns
 "" when all is well, else why not:
 
-- Trame (MIT) and its attributions (`NOTICE.md`), Roboto, Paper Mono and Lucide's icons, from the toolkit's checkout;
+- Trame (MIT) and its attributions (`NOTICE.md`), Roboto, Rysana Mono and Lucide's icons, from the toolkit's checkout;
 - Formula's standard library licence;
 - the toolkit's works of the project's features that are not crates (`FEATURE_NOTICES`): libghostty-vt (MIT) with `Vt`;
 - the program's works (`p.works`), in their order;

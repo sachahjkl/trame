@@ -11,7 +11,7 @@ This guide walks through adding Trame to a Formula project, opening a window wit
 | MSVC + `lld-link` (Windows) or `cc`/`clang` (Linux) | System default | Links object files emitted by `formula build --emit obj`. Formula embeds Windows icons, version info, and manifests directly via `pe.Program_Identity`. |
 | Rust toolchain ([rustup](https://rustup.rs)) | Stable | Required only when building optional native libraries locally (native text shaping on Linux, accessibility, Mermaid, PDF, or WebP). |
 
-The default Windows build (Direct3D 12, DirectWrite, no AccessKit) uses only Formula's standard library, vendored bindings, and OS libraries. Fallback fonts (Roboto, Paper Mono, and widget icons) are embedded directly in the executable unless disabled.
+The default Windows build (Direct3D 12, DirectWrite, no AccessKit) uses only Formula's standard library, vendored bindings, and OS libraries. Fallback fonts (Roboto, Rysana Mono, and widget icons) are embedded directly in the executable unless disabled.
 
 In CI, `setup-formula` and `setup-formula-linux` read the first available lock file:
 the project's `flake.lock`, then `ext/trame/flake.lock`, then the action repository's `flake.lock`.

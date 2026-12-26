@@ -1,7 +1,7 @@
 # The font picker (`src/ui/font_picker.fm`)
 
 A button that shows the family in use, drawn in that family, and opens a wide list of the system's families under a
-search field. "Default" heads the list: the family the program draws in when none is chosen, named ("Paper Mono
+search field. "Default" heads the list: the family the program draws in when none is chosen, named ("Rysana Mono
 (default)"). Each family's name wraps instead of eliding and draws in its own face; monospace families are marked.
 Selecting or hovering a row shows a live detail card beside the list with the full family name, origin (System or
 Embedded) and weight count or variable range, a two-line specimen, and the count of available OpenType features. A
@@ -111,7 +111,7 @@ if n := ui.text_faces_serial(&h.state); n != app.faces_seen { app.faces_seen = n
 ```
 
 - `set_text_faces(s, own, source)`: the program's own faces (each 0: the interface's is `Build_Params.base.font`, the
-  monospace one `State.mono_font` else the embedded Paper Mono loaded lazily, the reading one the interface's) and where
+  monospace one `State.mono_font` else the embedded Rysana Mono loaded lazily, the reading one the interface's) and where
   the families come from (zero: the system's). `Build_Params.base.font` stays the program's own face: `begin_build`
   puts the chosen one in its place.
 - `use_text_family(s, which, family)`: the family for one face; "" puts the program's back at once. A family the source
