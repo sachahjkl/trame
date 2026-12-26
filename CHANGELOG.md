@@ -5,6 +5,14 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.431.0] - 2026-12-26 13:48
+
+### Changed
+- **Rysana Mono is the default monospace font.** Code, terminal text and other fixed-width labels use the embedded variable font. Your chosen font still takes precedence.
+
+### Fixed
+- **Backdrop caching with Slug text.** Trame reuses blurred dialog backgrounds that contain unchanged Slug glyphs.
+
 ## [0.430.1] - 2026-12-23 17:09
 
 ### Fixed
@@ -6509,6 +6517,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.431.0]: https://github.com/sachahjkl/trame/releases/tag/v0.431.0
 [0.430.1]: https://github.com/sachahjkl/trame/releases/tag/v0.430.1
 [0.430.0]: https://github.com/sachahjkl/trame/releases/tag/v0.430.0
 [0.429.2]: https://github.com/sachahjkl/trame/releases/tag/v0.429.2
