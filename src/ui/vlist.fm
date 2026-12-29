@@ -246,14 +246,6 @@ fixed_rows_prepare :: proc(ids: []u64, selectable: []bool = nil, allocator: Allo
 	if len(selectable) != 0 && len(selectable) != len(ids) do return
 	defer { if !ok { fixed_rows_destroy(&data) } }
 	data.allocator = allocator
-	if virtual_selection {
-		index, ready := item_row_index_prepare(selectable, len(ids), allocator)
-		if !ready do return
-		data.selection_index   = index
-		data.virtual_selection = true
-	}
-	if len(ids) == 0 do return data, true
-	data.ids = slice.clone(ids, allocator) or { return }
 	if len(groups) > 0 {
 		data.prefix = memory.make_slice([2]int, len(ids) + 1, allocator) or { return }
 		for kind, i in groups {
@@ -262,7 +254,23 @@ fixed_rows_prepare :: proc(ids: []u64, selectable: []bool = nil, allocator: Allo
 			if kind != .Item { data.prefix[i + 1][1] += 1 }
 		}
 	}
-	if len(selectable) > 0 { data.selectable = slice.clone(selectable, allocator) or { return } }
+	if len(selectable) > 0 {
+		data.selectable = slice.clone(selectable, allocator) or { return }
+	} else if len(groups) > 0 && data.prefix[len(ids)][0] != len(ids) {
+		data.selectable = memory.make_slice(bool, len(ids), allocator) or { return }
+		for kind, i in groups { data.selectable[i] = kind != .Header }
+	}
+	if data.selectable != nil {
+		for kind, i in groups { if kind == .Header { data.selectable[i] = false } }
+	}
+	if virtual_selection {
+		index, ready := item_row_index_prepare(data.selectable, len(ids), allocator)
+		if !ready do return
+		data.selection_index   = index
+		data.virtual_selection = true
+	}
+	if len(ids) == 0 do return data, true
+	data.ids       = slice.clone(ids, allocator) or { return }
 	data.positions = collections.map_make(u64, int, len(ids), allocator)
 	for id, i in ids {
 		if collections.has(&data.positions, id) || collections.set(&data.positions, id, i) != nil do return
@@ -271,32 +279,46 @@ fixed_rows_prepare :: proc(ids: []u64, selectable: []bool = nil, allocator: Allo
 	return
 }
 
+// Borrow the item's IDs and selectability from the prepared generation.
+fixed_rows_items :: proc(data: ^Fixed_Rows) -> Item_Rows {
+	index := data.virtual_selection ? & data.selection_index: nil
+	return {count = len(data.ids), ids = data.ids, selectable = data.selectable, .index}
+}
+
 // Keep the visible anchor copies. No borrowed row may still point into the returned generation.
 vlist_replace_fixed :: proc(st: ^Virtual_List, next: ^Fixed_Rows) -> Fixed_Rows {
 	assert(!st.prepared_open && next != &st.prepared)
-	old        := st.prepared
 	old_cursor := st.sel
-	if old.virtual_selection || next.virtual_selection {
-		before := Item_Rows {count = len(old.ids), ids = old.ids, selectable = old.selectable}
-		after  := Item_Rows {count = len(next.ids), ids = next.ids, selectable = next.selectable}
-		if old.virtual_selection { before.index = &old.selection_index }
-		if next.virtual_selection { after.index = &next.selection_index }
-		item_selection_replace_rows(&st.selection, before, after)
-	}
-	st.prepared, next^ = next^, {}
-	if st.prepared.prefix == nil { st.header_height = 0 }
-	st.prepared_revision += 1
+	item_selection_replace_rows(&st.selection, fixed_rows_items(&st.prepared), fixed_rows_items(next))
+	old := vlist_install_fixed(st, next)
 	if st.grid_columns == 0 && old_cursor >= 0 && old_cursor < len(old.ids) {
 		st.sel = collections.get(&st.prepared.positions, old.ids[old_cursor]) or_else -1
 	}
+	if !old.virtual_selection && !st.prepared.virtual_selection {
+		item_selection_keep(&st.selection, list_rows(st), &st.prepared.positions)
+	}
+	return old
+}
+
+// Publish a prepared list or grouped list and its projected selection together.
+vlist_replace_fixed_projected :: proc(st: ^Virtual_List, next: ^Fixed_Rows, projection: ^Item_Selection_Projection) -> (Fixed_Rows, bool) {
+	assert(!st.prepared_open && next != &st.prepared)
+	if st.grid_columns != 0 do return {}, false
+	if !item_selection_publish_projection(&st.selection, fixed_rows_items(&st.prepared), fixed_rows_items(next), projection) do return {}, false
+	return vlist_install_fixed(st, next), true
+}
+
+@(private = "file")
+vlist_install_fixed :: proc(st: ^Virtual_List, next: ^Fixed_Rows) -> Fixed_Rows {
+	old := st.prepared
+	st.prepared, next^ = next^, {}
+	if st.prepared.prefix == nil { st.header_height = 0 }
+	st.prepared_revision += 1
 	st.row_index = st.prepared.virtual_selection ? & st.prepared.selection_index: nil
 	st.row_ids   = st.prepared.ids
 	st.prepared_selectable = st.prepared.selectable
 	st.count = len(st.row_ids)
 	collections.clear(&st.selectable)
-	if !old.virtual_selection && !st.prepared.virtual_selection {
-		item_selection_keep(&st.selection, list_rows(st), &st.prepared.positions)
-	}
 	return old
 }
 

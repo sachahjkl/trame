@@ -37,10 +37,19 @@ the spans on the path to one rank. A range uses at most two partial spans at eac
 and membership follows one path of bounded depth. The Shift base holds an immutable root, so a shorter range restores
 the parts of the base outside it. Ctrl+A selects one uniform span, with no row pass or per-row allocation.
 
-Replacing a generation drops its virtual selection and Shift anchor. The caller can restore the cursor by row
-identity. Never apply the old selection to the new order, even if the row count is identical. In Inspecteur, a new
-process can occupy the same position as one that exited. In normal selection mode, `item_selection_keep` still
-preserves identities through reordering.
+By default, replacing a generation drops its virtual selection and Shift anchor. The caller can restore the cursor by
+identity. Inspecteur uses this rule because a new process can occupy the position of one that exited.
+
+Classeur opts into projection by exact ID. A worker intersects the selected IDs and the Shift base with the selectable
+IDs of the new generation. Even after Ctrl+A, a new ID starts unselected. The cursor and anchor follow surviving,
+selectable IDs independently of membership. If the anchor disappears, the next Shift gesture starts a new range.
+This keeps a range meaningful after filtering or sorting without treating the old ranks as new ranks.
+
+The UI captures immutable roots and publishes the prepared roots together with the generation. Publication checks
+the source selection version and both row generations, so an earlier worker cannot undo a later gesture or apply
+ranks to the wrong order. The caller also rejects superseded requests before publication. Publication does not walk
+either row generation or reclaim span trees. A prepared list can publish the rows and selection in one call. A grid
+uses the same model on item IDs because the virtual list lays out visual rows that can contain several items.
 
 Use the count and membership procedures in both modes. A virtual selection does not use the explicit identity map.
 To enumerate a virtual selection, take an immutable snapshot before submitting the work. Keep the generation alive

@@ -162,7 +162,8 @@ Use `rows, ok := ui.vlist_fixed(id, &vl, row_height)` like `ui.vlist`. Supply a 
 
 For grouped rows, pass `groups = groups` to `ui.fixed_rows_prepare`. Supply one `ui.Group_Row` per ID.
 Use `.Item` for an item, `.Header_Item` for a heading above an item and `.Header` for a folded heading alone.
-Mark folded headings as nonselectable in the selection mask. Use `ui.vlist_grouped(id, &vl, row_height, header_height)`.
+The preparation marks `.Header` rows as nonselectable even without a selection mask.
+Use `ui.vlist_grouped(id, &vl, row_height, header_height)`.
 Draw each row at the height returned by `ui.vlist_row_extent`. Changing either height does not require new data.
 The grid and the ungrouped list ignore the heading counts.
 
@@ -181,9 +182,34 @@ Retain the generation's IDs and index storage until the worker calls `item_selec
 Call `item_selection_snapshot_ids` on the worker. Compare the result's length with `snapshot.count`.
 If the lengths differ, discard the result. If the selection or row generation changed, discard the result.
 
+#### Preserve virtual selection by ID
+
+Use projection when the selection must follow items through sorting, filtering or deletion.
+The source and target need prepared row indices and one unique, explicit `u64` ID per row.
+The target retains only selected IDs that still exist and are selectable. It keeps the cursor and Shift anchor by
+the same rule, and it projects the Ctrl+Shift base if the anchor survives. New IDs start unselected, even after Ctrl+A.
+
+1. On the UI, take `item_selection_snapshot(&selection, source)` after any pending `list_select` takes effect.
+   Keep both generations' ID and rank storage alive until the worker finishes.
+   Use `fixed_rows_items(&data)` to borrow rows from a `Fixed_Rows`.
+2. On the worker, call `item_selection_project(snapshot, target)`. Then destroy the snapshot with
+   `item_selection_snapshot_destroy(&snapshot)`. A failed preparation leaves no projection to publish.
+3. On the UI, check that the target request is still current. For a fixed or grouped list, call
+   `vlist_replace_fixed_projected(&vl, &next, &projection)` outside the list block. For a custom view, call
+   `item_selection_publish_projection(&selection, source, target, &projection)` before swapping the rows.
+4. If publication succeeds, it consumes the projection. The list call also consumes `next` and returns the old rows.
+   Release retired row storage after its last worker finishes. If publication fails, the rows and selection stay as they
+   were. Call `item_selection_projection_destroy(&projection)` to discard an unused projection.
+
+Publication checks the source selection version and both row generations without scanning rows.
+If a gesture changes the source selection during preparation, take a new snapshot before retrying.
+Keep the `Item_Selection` at the same address from capture to publication.
+
 Build only `[rows.first, rows.last)`. Use `ui.list_row` for each visible row. Keep its selectability consistent with the flags.
 For a grid, use `ui.vlist_grid(id, &vl, columns, row_height)` with the same generation. Include the gap in the height.
 Keep card selection in the application. The first card in row `r` has index `r * columns`.
+For projection, pass the item rows from `fixed_rows_items` to the application's selection.
+The grid's internal list state uses visual row indices.
 Read `vl.count` for the number of rows. Changing the column count needs no new index.
 
 A `vlist` builds the rows in view only. The rows' heights are in a Fenwick tree, so a build does no pass over the rows
@@ -342,9 +368,13 @@ pass `item_band_row_press(row, sig, selected, empty)` to `item_band_update`, and
 `band.active || band.pending` (and, in the build of the press, with the row's own `Item_Band_Press.active`). `item_band_update` selects the row when the press ends with no drag.
 
 The band leaves the rows that cannot be selected (`Item_Rows.selectable`) as they are, and never puts the cursor on one.
-A program that keeps a sum over the selection (bytes, a count by kind) sets `Item_Band.changed` and `Item_Band.user`
-once: `changed(user, row, now_selected)` is called for each row the band puts in or takes out of the selection, as it
-does, at the press (the selection there was cleared, without Ctrl), during the drag, on a deferred click, and at Escape.
+With an indexed `Item_Rows`, `item_band_update` applies a list rectangle to selectable ranks.
+The title above a grouped item does not count as part of the item.
+Ctrl preserves the original selection outside the rectangle. `item_band_cancel` restores the selection, anchor and cursor.
+For virtual selections, watch `Item_Selection.version` and compute totals on a worker.
+
+Only explicit selections emit `Item_Band.changed`. Set `Item_Band.user` to the data for your running total.
+Trame calls `changed(user, row, now_selected)` for each row that changes during a press, drag, deferred click or cancellation.
 A table's band is `Table.band`.
 
 ## Type to filter (`src/ui/type_to_field.fm`)

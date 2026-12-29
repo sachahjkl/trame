@@ -11,7 +11,7 @@
 // Any view of items uses it: a Table in each of its views, or a program's own list or grid. It reads item geometry
 // from Item_Band_Layout and updates Item_Selection over Item_Rows; each frame tests only the items the rectangle
 // touches and those it touched on the previous frame. It leaves unselectable rows (Item_Rows.selectable) unchanged and
-// notifies `changed` once per row that enters or leaves the selection.
+// notifies `changed` once per changed row for explicit selections. Virtual selections publish a version instead.
 
 #import "std:math"
 #import "../draw"
@@ -57,6 +57,7 @@ Item_Band :: struct {
 	start:     Vec2, // where the band started, in `box`'s content coordinates
 	press_pos: Vec2, // window coordinates at the press (for drag threshold checks)
 	base:      collections.Map(u64, struct {}), // the selection at the press, by identity (Ctrl adds/removes; Escape restores)
+	saved:     Item_Selection, // owns only the two immutable roots, never the source row storage
 	removing:  bool, // touched items leave the selection (Ctrl+drag from a selected item)
 	keeping:   bool, // base selection stays (Ctrl); else only touched items stay selected
 	from_item: bool, // started by item_band_begin (Ctrl+press on an item): keeps anchor on click without drag
@@ -72,6 +73,7 @@ Item_Band :: struct {
 }
 
 item_band_destroy :: proc(b: ^Item_Band) {
+	fixed_item_selection_destroy(&b.saved.fixed)
 	collections.destroy(&b.base)
 	b^ = {}
 }
@@ -188,7 +190,7 @@ item_band_release_clean :: proc(s: ^State, key: Key) -> bool {
 item_band_set :: proc(b: ^Item_Band, sel: ^Item_Selection, rows: Item_Rows, i: int, on: bool) {
 	if item_selection_has(sel, rows, i) == on do return
 	item_selection_set(sel, rows, i, on)
-	if b.changed != nil { b.changed(b.user, i, on) }
+	if b.changed != nil && item_rows_index(rows) == nil { b.changed(b.user, i, on) }
 }
 
 // Clears `sel` before a fresh band, notifying `b.changed` per row when set.
@@ -205,7 +207,7 @@ item_band_clear :: proc(b: ^Item_Band, sel: ^Item_Selection, rows: Item_Rows) {
 @(private = "file")
 item_band_click_apply :: proc(b: ^Item_Band, sel: ^Item_Selection, rows: Item_Rows, i: int, mods: platform.Modifiers) {
 	if !item_rows_selectable(rows, i) do return
-	if b.changed == nil {
+	if b.changed == nil || item_rows_index(rows) != nil {
 		item_selection_click(sel, rows, i, mods)
 		return
 	}
@@ -239,6 +241,13 @@ item_band_begin :: proc(b: ^Item_Band, box: ^Box, sel: ^Item_Selection, removing
 
 @(private = "file")
 item_band_keep_base :: proc(b: ^Item_Band, sel: ^Item_Selection) {
+	fixed_item_selection_destroy(&b.saved.fixed)
+	b.saved = {sel = sel.sel, anchor = sel.anchor, anchored = sel.anchored, multi = true, fixed = sel.fixed}
+	if sel.fixed.generation != 0 {
+		b.saved.fixed.selected = item_span_retain(sel.fixed.selected)
+		b.saved.fixed.base     = item_span_retain(sel.fixed.base)
+		return
+	}
 	collections.clear(&b.base)
 
 	for _me0 in sel.selected.entries { if _me0.state != .Occupied do continue; id := _me0.key; _ = collections.set(&b.base, id, {}) }
@@ -259,7 +268,9 @@ item_band_update :: proc(
 	id: string = "###item_band",
 	row_press: Item_Band_Press = Item_Band_Press {},
 ) -> (running: bool) {
-	if box == nil || !sel.multi {
+	index := item_rows_index(rows)
+	if box == nil || !sel.multi || (b.active && b.saved.fixed.generation != 0 && (index == nil || index.generation != b.saved.fixed.generation)) {
+		fixed_item_selection_destroy(&b.saved.fixed)
 		b.pending, b.active = false, false
 		return
 	}
@@ -333,7 +344,11 @@ item_band_update :: proc(
 	// when its own was let go)
 	if active_key() != box.key {
 		b.active = false
-		if !b.from_item || b.dragged { sel.anchored = false }
+		fixed_item_selection_destroy(&b.saved.fixed)
+		if (!b.from_item || b.dragged) && sel.anchored {
+			sel.anchored = false
+			sel.version += 1
+		}
 		b.from_item, b.dragged = false, false
 		return
 	}
@@ -348,13 +363,24 @@ item_band_update :: proc(
 	lo, hi   := item_band_items(layout, rows.count, x0, x1, y0, y1)
 	from, to := min(lo, b.lo), max(hi, b.hi)
 	if b.lo == b.hi { from, to = lo, hi }
+	if index != nil {
+		if b.saved.fixed.generation == 0 { b.saved.fixed.generation = index.generation }
+		if sel.fixed.generation == 0 { sel.fixed.generation = index.generation }
+		if layout.kind == .Rows {
+			if lo != b.lo || hi != b.hi || sel.version != b.saved.version {
+				item_band_range(b, sel, index, lo, hi)
+				b.saved.version = sel.version
+			}
+			from, to = 0, 0
+		}
+	}
 	b.lo, b.hi = lo, hi
 
 	for i in from..<to {
 		// Unselectable rows (for example, folded group headers) are not items: leave them unchanged.
 		if !item_rows_selectable(rows, i) do continue
 		touched := item_band_touches(layout, i, x0, x1, y0, y1)
-		was     := b.keeping && collections.has(&b.base, item_rows_id(rows, i))
+		was     := b.keeping && (index != nil ?fixed_item_has(&b.saved, index, i): collections.has(&b.base, item_rows_id(rows, i)))
 		on      := b.removing ?was && !touched: was || touched
 		item_band_set(b, sel, rows, i, on)
 		if touched && sel.sel != i {
@@ -383,7 +409,23 @@ item_band_update :: proc(
 	return true
 }
 
-// Escape during a band or pending row press: restores the prior selection (one pass over items, once per gesture).
+// Recompute from the press so shrinking the rectangle also restores exceptions to Select All.
+@(private = "file")
+item_band_range :: proc(b: ^Item_Band, sel: ^Item_Selection, index: ^Item_Row_Index, lo, hi: int) {
+	first := item_row_rank_before(index, lo)
+	end   := item_row_rank_before(index, hi)
+	root  := b.keeping ?b.saved.fixed.selected: Item_Span(0)
+	dead: Retired_Item_Spans
+	defer item_spans_retire(dead)
+	span, ok := item_span_write(root, 0, index.selectable_count, first, end, b.removing ?Item_Span(0): ITEM_SPAN_ALL, &dead)
+	if !ok do return
+	cursor := end > first ?item_row_at_rank(index, end - 1): sel.sel
+	if sel.fixed.selected != span || sel.sel != cursor { sel.version += 1 }
+	sel.sel = cursor
+	item_span_replace(&sel.fixed.selected, span, &dead)
+}
+
+// Escape during a band or pending row press restores the prior selection.
 // Returns false when no band is active or pending so Escape stays available to other handlers.
 item_band_cancel :: proc(b: ^Item_Band, sel: ^Item_Selection, rows: Item_Rows) -> bool {
 	if b.pending {
@@ -392,6 +434,18 @@ item_band_cancel :: proc(b: ^Item_Band, sel: ^Item_Selection, rows: Item_Rows) -
 	}
 	if !b.active do return false
 	b.active, b.from_item, b.dragged = false, false, false
+	if b.saved.fixed.generation != 0 || item_rows_index(rows) != nil {
+		index := item_rows_index(rows)
+		if index != nil && index.generation == b.saved.fixed.generation && sel.fixed.generation == index.generation {
+			fixed_item_selection_destroy(&sel.fixed)
+			sel.fixed, b.saved.fixed = b.saved.fixed, {}
+			sel.sel, sel.anchor, sel.anchored = b.saved.sel, b.saved.anchor, b.saved.anchored
+			sel.version   += 1
+			gs().anim_busy = true
+		}
+		fixed_item_selection_destroy(&b.saved.fixed)
+		return true
+	}
 	ver := sel.version
 
 	// Restore by identity so items touched on any frame return to their pre-band membership.
@@ -407,14 +461,16 @@ item_band_touches :: proc(g: Item_Band_Layout, i: int, x0, x1, y0, y1: f32) -> b
 	switch g.kind {
 	case .Rows:
 		if g.vl == nil || i >= g.vl.count do return false
-		return vlist_row_top(g.vl, i + 1) > y0 && vlist_row_top(g.vl, i) < y1
+		top, bottom := item_band_row_top(g.vl, i), vlist_row_top(g.vl, i + 1)
+		return top < bottom && bottom > y0 && top < y1
 	case .Grid:
 		// A card spans its column and its row minus the surrounding gap.
 		per  := max(g.count, 1)
 		r, c := i / per, i % per
 		if g.vl == nil || r >= g.vl.count do return false
 		ix0      := g.gap + f32(c) * (g.item_w + g.gap)
-		iy0, iy1 := vlist_row_top(g.vl, r) + g.gap * 0.5, vlist_row_top(g.vl, r + 1) - g.gap * 0.5
+		iy0, iy1 := item_band_row_top(g.vl, r) + g.gap * 0.5, vlist_row_top(g.vl, r + 1) - g.gap * 0.5
+		if iy0 >= iy1 do return false
 		return ix0 + g.item_w > x0 && ix0 < x1 && iy1 > y0 && iy0 < y1
 	case .Columns:
 		per      := max(g.count, 1)
@@ -423,6 +479,16 @@ item_band_touches :: proc(g: Item_Band_Layout, i: int, x0, x1, y0, y1: f32) -> b
 		return ix0 + g.item_w > x0 && ix0 < x1 && iy0 + g.row_h > y0 && iy0 < y1
 	}
 	return false
+}
+
+@(private = "file")
+item_band_row_top :: proc(vl: ^Virtual_List, row: int) -> f32 {
+	top := vlist_row_top(vl, row)
+	if vl.fixed_rows && vl.header_height > 0 && vl.prepared.prefix[row + 1][1] != vl.prepared.prefix[row][1] {
+		if vl.prepared.prefix[row + 1][0] == vl.prepared.prefix[row][0] do return vlist_row_top(vl, row + 1)
+		top += vl.header_height
+	}
+	return top
 }
 
 // The items [lo, hi) a rectangle can touch: rows found by binary search in the list's tops (O(log n)), or columns by
@@ -435,7 +501,7 @@ item_band_items :: proc(g: Item_Band_Layout, n: int, x0, x1, y0, y1: f32) -> (lo
 
 		for a < z {
 			m := (a + z) / 2
-			v := vlist_row_top(vl, top ?m: m + 1)
+			v := top ?item_band_row_top(vl, m): vlist_row_top(vl, m + 1)
 			if (top && v < y) || (!top && v <= y) { a = m + 1 } else { z = m }
 		}
 

@@ -1,0 +1,166 @@
+#module data_views_test
+
+#import "std:testing"
+thread :: #import "std:threads"
+#import "trame:testkit/session"
+#import "trame:ui"
+
+@(private = "file")
+prepare_projection :: proc(t: ^testing.T, sel: ^ui.Item_Selection, source, target: ui.Item_Rows) -> (ui.Item_Selection_Projection, bool) {
+	snapshot, held := ui.item_selection_snapshot(sel, source)
+	if !testing.expect(t, held) do return {}, false
+	defer ui.item_selection_snapshot_destroy(&snapshot)
+	Work :: struct {
+		snapshot:   ui.Item_Selection_Snapshot,
+		target:     ui.Item_Rows,
+		projection: ui.Item_Selection_Projection,
+		ok:         bool,
+	}
+	work := Work {.snapshot, .target}
+	worker := thread.create_and_start_with_poly_data(&work, proc(job: ^Work) {
+			job.projection, job.ok = ui.item_selection_project(job.snapshot, job.target)
+		}, context)
+	if !testing.expect(t, worker != nil) do return {}, false
+	thread.join(worker)
+	thread.destroy(worker)
+	return work.projection, testing.expect(t, work.ok)
+}
+
+@(test)
+virtual_projection_keeps_exact_ids_cursor_anchor_and_shift_base :: proc(t: ^testing.T) {
+	source_ids        := [u64(42), 0, 43, 100, max(u64), 99, 101]
+	target_ids        := [max(u64), u64(1), 0, 43, 42, 101]
+	source_mask       := [true, true, true, false, true, true, true]
+	target_mask       := [true, true, true, false, true, true]
+	before, before_ok := ui.fixed_rows_prepare(source_ids, source_mask, virtual_selection = true)
+	if !testing.expect(t, before_ok) do return
+	defer ui.fixed_rows_destroy(&before)
+	after, after_ok := ui.fixed_rows_prepare(target_ids, target_mask, virtual_selection = true)
+	if !testing.expect(t, after_ok) do return
+	defer ui.fixed_rows_destroy(&after)
+	source, target := ui.fixed_rows_items(&before), ui.fixed_rows_items(&after)
+	sel := ui.Item_Selection {multi = true, sel = -1}
+	defer ui.item_selection_destroy(&sel)
+	ui.item_selection_one(&sel, source, 0)
+	ui.item_selection_toggle(&sel, source, 1)
+	ui.item_selection_range(&sel, source, 5, false)
+	ui.item_selection_move(&sel, source, 6, {.Ctrl})
+
+	projected, ok := prepare_projection(t, &sel, source, target)
+	if !ok do return
+	defer ui.item_selection_projection_destroy(&projected)
+	if !testing.expect(t, ui.item_selection_publish_projection(&sel, source, target, &projected)) do return
+	testing.expect_value(t, sel.sel, 5)
+	testing.expect(t, sel.anchored)
+	testing.expect_value(t, sel.anchor, u64(0))
+	testing.expect_value(t, ui.item_selection_count(&sel, target), 2)
+	testing.expect(t, ui.item_selection_has(&sel, target, 0))
+	testing.expect(t, ui.item_selection_has(&sel, target, 2))
+	testing.expect(t, !ui.item_selection_has(&sel, target, 1))
+	testing.expect(t, !ui.item_selection_has(&sel, target, 3))
+
+	ui.item_selection_range(&sel, target, 2, true)
+	testing.expect_value(t, ui.item_selection_count(&sel, target), 2)
+	testing.expect(t, ui.item_selection_has(&sel, target, 2))
+	testing.expect(t, ui.item_selection_has(&sel, target, 4))
+	testing.expect(t, !ui.item_selection_has(&sel, target, 0))
+}
+
+@(test)
+virtual_projection_rejects_stale_generations_and_selection :: proc(t: ^testing.T) {
+	ids     := [u64(1), 2, 3]
+	a, a_ok := ui.fixed_rows_prepare(ids, virtual_selection = true)
+	if !testing.expect(t, a_ok) do return
+	defer ui.fixed_rows_destroy(&a)
+	b, b_ok := ui.fixed_rows_prepare(ids, virtual_selection = true)
+	if !testing.expect(t, b_ok) do return
+	defer ui.fixed_rows_destroy(&b)
+	c, c_ok := ui.fixed_rows_prepare(ids, virtual_selection = true)
+	if !testing.expect(t, c_ok) do return
+	defer ui.fixed_rows_destroy(&c)
+	first, second, third := ui.fixed_rows_items(&a), ui.fixed_rows_items(&b), ui.fixed_rows_items(&c)
+	sel := ui.Item_Selection {multi = true, sel = -1}
+	defer ui.item_selection_destroy(&sel)
+	ui.item_selection_one(&sel, first, 0)
+	ui.item_selection_range(&sel, first, 2, false)
+	projected, ok := prepare_projection(t, &sel, first, second)
+	if !ok do return
+	defer ui.item_selection_projection_destroy(&projected)
+	testing.expect(t, !ui.item_selection_publish_projection(&sel, first, third, &projected))
+	testing.expect(t, !ui.item_selection_publish_projection(&sel, third, second, &projected))
+	before := sel.version
+	// Ctrl+A changes only the Shift base after a plain range covers every row.
+	ui.item_selection_all(&sel, first)
+	testing.expect(t, sel.version > before)
+	testing.expect_value(t, ui.item_selection_count(&sel, first), 3)
+	testing.expect(t, !ui.item_selection_publish_projection(&sel, first, second, &projected))
+	testing.expect_value(t, ui.item_selection_count(&sel, first), 3)
+}
+
+@(test)
+virtual_projection_publishes_grouped_rows_offscreen :: proc(t: ^testing.T) {
+	source_ids := [u64(10), 20, 30]
+	target_ids := [u64(30), 40, 10, 20]
+	groups     := [4]ui.Group_Row {.Header_Item, .Item, .Header, .Item}
+	list: ui.Virtual_List
+	list.multi = true
+	defer ui.vlist_destroy(&list)
+	first, first_ok := ui.fixed_rows_prepare(source_ids, virtual_selection = true)
+	if !testing.expect(t, first_ok) do return
+	old := ui.vlist_replace_fixed(&list, &first)
+	ui.fixed_rows_destroy(&old)
+	next, next_ok := ui.fixed_rows_prepare(target_ids, groups = groups, virtual_selection = true)
+	if !testing.expect(t, next_ok) do return
+	defer ui.fixed_rows_destroy(&next)
+	build :: proc(s: ^session.Session) {
+		list := (^ui.Virtual_List)(s.user)
+		ui.next({width = ui.px(240), height = ui.px(120)})
+		if rows, ok := ui.vlist_grouped("###projected_rows", list, 16, 12); ok {
+			items := ui.list_rows(&list.list)
+
+			for i in rows.first..<rows.last {
+				_, height := ui.vlist_row_extent(list, i)
+				ui.next({height = ui.px(height)})
+				ui.list_row(list, i, "", selectable = ui.item_rows_selectable(items, i))
+			}
+		}
+	}
+	s := session.start(t, {.build, user = &list, no_renderer = true})
+	session.wait_idle(s)
+	source, target := ui.list_rows(&list.list), ui.fixed_rows_items(&next)
+	ui.item_selection_one(&list.selection, source, 0)
+	ui.item_selection_all(&list.selection, source)
+	projected, ok := prepare_projection(t, &list.selection, source, target)
+	if !ok do return
+	defer ui.item_selection_projection_destroy(&projected)
+	retired, published := ui.vlist_replace_fixed_projected(&list, &next, &projected)
+	if !testing.expect(t, published) do return
+	defer ui.fixed_rows_destroy(&retired)
+	session.wait_idle(s)
+	rows := ui.list_rows(&list.list)
+	testing.expect_value(t, rows.count, 4)
+	testing.expect_value(t, list.sel, -1)
+	testing.expect(t, !list.anchored)
+	testing.expect_value(t, ui.list_selected_count(&list.list), 2)
+	testing.expect(t, ui.item_selection_has(&list.selection, rows, 0))
+	testing.expect(t, ui.item_selection_has(&list.selection, rows, 3))
+	testing.expect(t, !ui.item_selection_has(&list.selection, rows, 1))
+	testing.expect(t, !ui.item_rows_selectable(rows, 2))
+}
+
+@(test)
+fixed_header_excludes_the_row_even_without_virtual_selection :: proc(t: ^testing.T) {
+	ids    := [u64(1), 2]
+	groups := [2]ui.Group_Row {.Header, .Header_Item}
+	mask   := [true, true]
+	masks  := [2][]bool {nil, mask[:]}
+
+	for selectable in masks {
+		data, ok := ui.fixed_rows_prepare(ids, selectable, groups = groups)
+		if !testing.expect(t, ok) do return
+		defer ui.fixed_rows_destroy(&data)
+		rows := ui.fixed_rows_items(&data)
+		testing.expect(t, !ui.item_rows_selectable(rows, 0))
+		testing.expect(t, ui.item_rows_selectable(rows, 1))
+	}
+}

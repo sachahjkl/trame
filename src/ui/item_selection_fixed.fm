@@ -9,7 +9,7 @@ base :: #import "../base"
 // Two immediate spans avoid allocating nodes for uniform runs. Each branch divides the rank interval into
 // sixteen equal parts, rounded up. On a 64-bit target the path has at most sixteen branches.
 @(private = "file") ITEM_SPAN_FANOUT :: 16
-@(private = "file") ITEM_SPAN_ALL :: Item_Span(1)
+@(private) ITEM_SPAN_ALL :: Item_Span(1)
 
 @(private) Item_Span :: distinct uintptr
 
@@ -20,7 +20,7 @@ Item_Span_Node :: struct {
 	next:        ^Item_Span_Node,
 }
 
-@(private = "file")
+@(private)
 Retired_Item_Spans :: struct { first, last: ^Item_Span_Node }
 
 @(private = "file") retired_item_spans: ^Item_Span_Node
@@ -38,7 +38,7 @@ item_span_node :: proc(span: Item_Span) -> ^Item_Span_Node {
 	return span > ITEM_SPAN_ALL ? (^Item_Span_Node)(uintptr(span)): nil
 }
 
-@(private = "file")
+@(private)
 item_span_retain :: proc(span: Item_Span) -> Item_Span {
 	if node := item_span_node(span); node != nil { intrinsics.atomic_add(&node.refs, 1) }
 	return span
@@ -69,7 +69,7 @@ item_span_collect :: proc(dead: Retired_Item_Spans) {
 }
 
 // A refused submission leaves the roots owned by the queue. The next gesture or chores shutdown retries the drain.
-@(private = "file")
+@(private)
 item_spans_retire :: proc(dead: Retired_Item_Spans) {
 	if !base.on_interface_thread() {
 		item_span_collect(dead)
@@ -130,7 +130,7 @@ item_span_has :: proc(span: Item_Span, width, rank: int) -> bool {
 }
 
 // The result owns a reference. An allocation failure leaves the old tree intact.
-@(private = "file")
+@(private)
 item_span_write :: proc(span: Item_Span, lo, hi, first, end: int, want: Item_Span, dead: ^Retired_Item_Spans) -> (Item_Span, bool) {
 	if hi <= first || lo >= end || span == want do return item_span_retain(span), true
 	if first <= lo && hi <= end do return want, true
@@ -174,7 +174,7 @@ item_span_write :: proc(span: Item_Span, lo, hi, first, end: int, want: Item_Spa
 	return sum == 0 ?Item_Span(0): ITEM_SPAN_ALL, true
 }
 
-@(private = "file")
+@(private)
 item_span_replace :: proc(slot: ^Item_Span, next: Item_Span, dead: ^Retired_Item_Spans) {
 	item_span_release(slot^, dead)
 	slot^ = next
@@ -200,7 +200,7 @@ item_selection_replace_rows :: proc(sel: ^Item_Selection, old, next: Item_Rows) 
 
 @(private = "file")
 fixed_item_reset :: proc(sel: ^Item_Selection, index: ^Item_Row_Index) {
-	if sel.sel >= 0 || sel.selected.count > 0 || sel.fixed.selected != 0 do sel.version += 1
+	sel.version += 1
 	collections.destroy(&sel.selected)
 	collections.destroy(&sel.base)
 	sel.selected, sel.base = {}, {}
@@ -235,7 +235,7 @@ fixed_item_count :: proc(sel: ^Item_Selection, index: ^Item_Row_Index) -> int {
 @(private)
 fixed_item_clear :: proc(sel: ^Item_Selection) {
 	dead: Retired_Item_Spans
-	if sel.fixed.selected != 0 do sel.version += 1
+	if sel.fixed.selected != 0 || sel.fixed.base != 0 do sel.version += 1
 	item_span_replace(&sel.fixed.selected, 0, &dead)
 	item_span_replace(&sel.fixed.base, 0, &dead)
 	item_spans_retire(dead)
@@ -245,8 +245,8 @@ fixed_item_clear :: proc(sel: ^Item_Selection) {
 fixed_item_all :: proc(sel: ^Item_Selection, index: ^Item_Row_Index) {
 	fixed_item_begin(sel, index)
 	dead: Retired_Item_Spans
-	if fixed_item_count(sel, index) != index.selectable_count do sel.version += 1
 	span := index.selectable_count > 0 ?ITEM_SPAN_ALL: Item_Span(0)
+	if sel.fixed.selected != span || sel.fixed.base != span do sel.version += 1
 	item_span_replace(&sel.fixed.selected, span, &dead)
 	item_span_replace(&sel.fixed.base, span, &dead)
 	item_spans_retire(dead)
@@ -265,7 +265,8 @@ fixed_item_one :: proc(sel: ^Item_Selection, rows: Item_Rows, index: ^Item_Row_I
 	fixed_item_begin(sel, index)
 	dead: Retired_Item_Spans
 	defer item_spans_retire(dead)
-	same := sel.sel == i && fixed_item_count(sel, index) == (i >= 0 ?1: 0)
+	same := sel.sel == i && fixed_item_count(sel, index) == (i >= 0 ?1: 0) && sel.fixed.base == sel.fixed.selected && !sel.select_pending
+	same  = same && (i >= 0 ?sel.anchored && sel.fixed.anchor_row == i: !sel.anchored)
 	span := Item_Span(0)
 	if i >= 0 {
 		rank        := item_row_rank_before(index, i)
@@ -333,18 +334,34 @@ Item_Selection_Snapshot :: struct {
 	ids:     []u64,
 	index:   Item_Row_Index,
 	span:    Item_Span,
+	@(private) owner: ^Item_Selection,
+	@(private) shift_base: Item_Span,
+	@(private) cursor_row, anchor_row: int,
+	@(private) pending: bool,
 }
 
 item_selection_snapshot :: proc(sel: ^Item_Selection, rows: Item_Rows) -> (Item_Selection_Snapshot, bool) {
 	index := item_rows_index(rows)
 	if index == nil || !sel.multi do return {}, false
-	span := sel.fixed.generation == index.generation ?sel.fixed.selected: Item_Span(0)
-	return {version = sel.version, count = item_span_count(span, index.selectable_count), ids = rows.ids, index = index^, span = item_span_retain(span)}, true
+	snapshot := Item_Selection_Snapshot {
+		version = sel.version, ids = rows.ids, index = index^, owner = sel, cursor_row = -1, anchor_row = -1, pending = sel.select_pending,
+	}
+	if item_rows_selectable(rows, sel.sel) { snapshot.cursor_row = sel.sel }
+	if sel.fixed.generation == index.generation {
+		snapshot.span  = item_span_retain(sel.fixed.selected)
+		snapshot.count = item_span_count(snapshot.span, index.selectable_count)
+		if sel.anchored && item_rows_selectable(rows, sel.fixed.anchor_row) {
+			snapshot.anchor_row = sel.fixed.anchor_row
+			snapshot.shift_base = item_span_retain(sel.fixed.base)
+		}
+	}
+	return snapshot, true
 }
 
 item_selection_snapshot_destroy :: proc(snapshot: ^Item_Selection_Snapshot) {
 	dead: Retired_Item_Spans
 	item_span_release(snapshot.span, &dead)
+	item_span_release(snapshot.shift_base, &dead)
 	snapshot^ = {}
 	item_spans_retire(dead)
 }
@@ -378,4 +395,140 @@ item_selection_snapshot_ids :: proc(snapshot: Item_Selection_Snapshot, allocator
 	used := 0
 	item_span_ids(snapshot.span, 0, snapshot.index.selectable_count, &snapshot, out, &used)
 	return out
+}
+
+// Owns the prepared roots until publication or destruction.
+Item_Selection_Projection :: struct {
+	@(private) owner: ^Item_Selection,
+	@(private) source_generation, source_version: u64,
+	@(private) fixed: Fixed_Item_Selection,
+	@(private) cursor_row: int,
+	@(private) anchor_id: u64,
+}
+
+@(private = "file")
+item_span_mark_ids :: proc(span: Item_Span, lo, hi: int, snapshot: ^Item_Selection_Snapshot, marks: ^collections.Map(u64, u8), flag: u8) -> bool {
+	if span == 0 do return true
+	if span == ITEM_SPAN_ALL {
+		for rank in lo..<hi {
+			id    := snapshot.ids[item_row_at_rank(&snapshot.index, rank)]
+			flags := collections.get(marks, id) or_else 0
+			if collections.set(marks, id, flags | flag) != nil do return false
+		}
+
+		return true
+	}
+	node   := item_span_node(span)
+	stride := item_span_stride(hi - lo)
+	slots  := 1 + (hi - lo - 1) / stride
+
+	for i in 0..<slots {
+		start := lo + i * stride
+		if !item_span_mark_ids(node.children[i], start, start + min(stride, hi - start), snapshot, marks, flag) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+item_span_project :: proc(index: ^Item_Row_Index, ids: []u64, marks: ^collections.Map(u64, u8), flag: u8, lo, hi: int, dead: ^Retired_Item_Spans) -> (Item_Span, bool) {
+	width := hi - lo
+	if width == 0 do return 0, true
+	if width == 1 {
+		flags := collections.get(marks, ids[item_row_at_rank(index, lo)]) or_else 0
+		return flags & flag != 0 ?ITEM_SPAN_ALL: Item_Span(0), true
+	}
+	stride := item_span_stride(width)
+	slots  := 1 + (width - 1) / stride
+	children: [ITEM_SPAN_FANOUT]Item_Span
+	count := 0
+
+	for i in 0..<slots {
+		start     := lo + i * stride
+		stop      := start + min(stride, hi - start)
+		child, ok := item_span_project(index, ids, marks, flag, start, stop, dead)
+		if !ok {
+			for previous in children { item_span_release(previous, dead) }
+
+			return 0, false
+		}
+		children[i] = child
+		count      += item_span_count(child, stop - start)
+	}
+
+	if count == 0 do return 0, true
+	if count == width do return ITEM_SPAN_ALL, true
+	node := memory.new(Item_Span_Node, os.heap_allocator()) or {
+		for child in children { item_span_release(child, dead) }
+
+		return 0, false
+	}
+	node^ = {.children, .count, refs = 1}
+	return Item_Span(uintptr(node)), true
+}
+
+// Project a snapshot on a worker. Both generations must have one unique, explicit ID per row.
+item_selection_project :: proc(snapshot: Item_Selection_Snapshot, target: Item_Rows) -> (projection: Item_Selection_Projection, ok: bool) {
+	index := item_rows_index(target)
+	if base.on_interface_thread() || snapshot.owner == nil || snapshot.pending || index == nil do return
+	if snapshot.index.generation == index.generation || len(snapshot.ids) != snapshot.index.count || len(target.ids) != index.count do return
+	projection = {
+		owner = snapshot.owner, source_generation = snapshot.index.generation, source_version = snapshot.version,
+		fixed = {generation = index.generation, anchor_row = -1}, cursor_row = -1,
+	}
+	defer if !ok do item_selection_projection_destroy(&projection)
+	if snapshot.cursor_row >= 0 {
+		row := item_rows_find(target, snapshot.ids[snapshot.cursor_row])
+		if item_rows_selectable(target, row) { projection.cursor_row = row }
+	}
+	shift_base := Item_Span(0)
+	if snapshot.anchor_row >= 0 {
+		id  := snapshot.ids[snapshot.anchor_row]
+		row := item_rows_find(target, id)
+		if item_rows_selectable(target, row) {
+			projection.fixed.anchor_row, projection.anchor_id = row, id
+			shift_base = snapshot.shift_base
+		}
+	}
+	if index.selectable_count == 0 || (snapshot.span == 0 && shift_base == 0) do return projection, true
+	SELECTED :: u8(1)
+	SHIFT_BASE :: u8(2)
+	marks := collections.map_make(u64, u8, snapshot.count, os.heap_allocator())
+	defer collections.destroy(&marks)
+	if !item_span_mark_ids(snapshot.span, 0, snapshot.index.selectable_count, &snapshot, &marks, SELECTED) do return
+	if shift_base != snapshot.span && !item_span_mark_ids(shift_base, 0, snapshot.index.selectable_count, &snapshot, &marks, SHIFT_BASE) do return
+	dead: Retired_Item_Spans
+	defer item_spans_retire(dead)
+	if snapshot.span != 0 {
+		prepared, ready := item_span_project(index, target.ids, &marks, SELECTED, 0, index.selectable_count, &dead)
+		if !ready do return
+		projection.fixed.selected = prepared
+	}
+	if shift_base == snapshot.span {
+		projection.fixed.base = item_span_retain(projection.fixed.selected)
+	} else if shift_base != 0 {
+		prepared, ready := item_span_project(index, target.ids, &marks, SHIFT_BASE, 0, index.selectable_count, &dead)
+		if !ready do return
+		projection.fixed.base = prepared
+	}
+	return projection, true
+}
+
+// Consume the projection only if the caller still owns the same source selection and prepared target.
+item_selection_publish_projection :: proc(sel: ^Item_Selection, source, target: Item_Rows, projection: ^Item_Selection_Projection) -> bool {
+	before, after := item_rows_index(source), item_rows_index(target)
+	if before == nil || after == nil || projection.owner != sel || !sel.multi || sel.select_pending do return false
+	if sel.version != projection.source_version || before.generation != projection.source_generation || after.generation != projection.fixed.generation do return false
+	if sel.fixed.generation != 0 && sel.fixed.generation != before.generation do return false
+	fixed_item_selection_destroy(&sel.fixed)
+	sel.fixed = projection.fixed
+	sel.sel, sel.anchor, sel.anchored = projection.cursor_row, projection.anchor_id, projection.fixed.anchor_row >= 0
+	sel.version += 1
+	projection^  = {}
+	return true
+}
+
+item_selection_projection_destroy :: proc(projection: ^Item_Selection_Projection) {
+	fixed_item_selection_destroy(&projection.fixed)
+	projection^ = {}
 }

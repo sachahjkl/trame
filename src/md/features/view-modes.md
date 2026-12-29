@@ -120,7 +120,12 @@ shape with one gesture (Ctrl+wheel, Ctrl+= and Ctrl+-, a control of the program)
   unselects them, and the cursor never lands on one. A row that cannot be selected is not an item (a folded group's
   title): taking it acts on what is not shown. Escape restores every row from the base, those too: they were in
   the base only if they were selected before.
-- **The band says each row it changes** (`Item_Band.changed`, with `Item_Band.user`): called once per row that goes in
+- **A virtual band keeps the two immutable selection roots at the press.** Escape restores membership, cursor,
+  anchor and the base of Shift ranges together. A generation change ends the gesture. A list drag writes one
+  interval of selectable ranks against the original root. A group title occupies space above its first item.
+  Touching only that space selects nothing. Per-row callbacks cannot describe a bulk change in bounded time.
+  Use the selection version to refresh totals on a worker.
+- **The explicit band says each row it changes** (`Item_Band.changed`, with `Item_Band.user`): called once per row that goes in
   or out of the selection, at the moment it does, by the update, the press that clears the selection, a deferred click,
   and Escape. A program that keeps a sum of the selection follows it row by row, without the band's internals.
   Refused: a list of the rows changed returned by `item_band_update` (it needs an owner and a lifetime, and Escape and
