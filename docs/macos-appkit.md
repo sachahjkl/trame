@@ -4,6 +4,15 @@ Open native windows from the main thread. Each poll runs the application event q
 Call `platform.show_window` after the renderer is ready. `platform.open_window` leaves the window hidden.
 Read the returned events for the window passed to `platform.poll_events`.
 
+For Finder requests, set `Host.open_batch` to receive one owned `platform.Open_Batch` per frame.
+Pass the batch to a worker. Call `platform.open_batch_destroy(&batch)` once, even if the worker refuses it.
+The batch remains valid after the window closes. `Host.open_documents` borrows paths only during the callback.
+If both callbacks are set, `open_batch` takes priority.
+
+Trame delivers an assigned request before it checks whether the window is minimized. Call `platform.raise_window`
+to restore it. New requests wait for a key window. If another batch remains, Trame wakes the next frame.
+To close from the callback, request closure and let the event loop finish the frame before `host_close`.
+
 Use `platform.native_surface_handles` to get the window's Metal surface. The `surface` field
 borrows the window's `CAMetalLayer`. Destroy the renderer surface before destroying the window.
 The drawable size and input positions use backing pixels. Window positions use AppKit desktop

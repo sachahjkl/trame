@@ -5,8 +5,16 @@
 Declare the document types in the application's `Info.plist` so Finder can offer the app for those files.
 The AppKit delegate copies the paths from each open request. If no window is key, it keeps the batches until a Trame window becomes key.
 
-After polling a window, call `platform.take_open_documents(w, allocator)` until it returns an empty slice.
-Each call returns one batch in Finder order. The caller owns the paths and the slice.
+Use `platform.open_batch_pending(w)` to check whether the window has a Finder batch.
+After polling, call `platform.take_open_batch(w)` to move the oldest `Open_Batch` to the caller.
+An empty `paths` slice means no batch is ready. Both calls report no batch on other systems.
+
+The batch owns its paths. Moving the batch does not copy or allocate storage.
+Call `platform.open_batch_destroy(&batch)` to release its storage and clear the batch.
+A worker can destroy the batch after the window closes. Do not free its individual path views.
+Destroying a window releases the batches still queued on that window.
+
+Use `platform.take_open_documents(w, allocator)` if you need separate allocations for each path.
 Free each path with `memory.free(path, allocator)`. Then free the slice with the same allocator.
 Finder opens do not enter the drag event queue.
 
@@ -36,7 +44,8 @@ clang -arch arm64 build/platform-tests.o -framework AppKit -framework QuartzCore
 ./build/platform-tests
 ```
 
-The tests cover Finder batch order, drag effects and refusal, files and text on a unique pasteboard, and deferred clipboard commands.
+The tests cover Finder batch order, allocation counts, path addresses, window close and worker cleanup.
+They also cover drag effects and refusal, files and text on a unique pasteboard, and deferred clipboard commands.
 The unique pasteboard test does not write to the general clipboard.
 
 ### Native drag between two windows

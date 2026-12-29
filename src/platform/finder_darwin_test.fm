@@ -2,9 +2,11 @@
 #module platform
 
 #import "std:collections"
+fmt :: #import "std:format"
 #import "std:memory"
 #import "std:os"
 #import "std:testing"
+#import "std:threads"
 
 // Compare the whole path, including punctuation, while allowing Foundation's Unicode spelling.
 @(private)
@@ -19,15 +21,18 @@ darwin_test_expect_path :: proc(t: ^testing.T, actual, expected: string, loc := 
 
 @(test)
 darwin_finder_keeps_distinct_batches_and_drops_other_urls :: proc(t: ^testing.T) {
-	heap  := os.heap_allocator()
-	paths := []string {"/tmp/Été #1%.txt", "/tmp/資料 2.txt"}
-	pending: collections.Array([]string)
-	w, other: Window
+	heap    := os.heap_allocator()
+	paths   := []string {"/tmp/Été #1%.txt", "/tmp/資料 2.txt"}
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	owner := memory.tracking_allocator(&tracker)
+	w, pending_window, other: Window
 	defer darwin_destroy_file_view(&w)
-	defer darwin_destroy_file_view(&other)
-	pool := darwin_pool_push()
-	urls := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
-	web  := darwin_with_object(darwin_class("NSURL"), darwin_sel("URLWithString:"), darwin_string("https://example.com/"))
+	defer darwin_destroy_file_view(&pending_window)
+	pending := &pending_window.open_documents
+	pool    := darwin_pool_push()
+	urls    := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
+	web     := darwin_with_object(darwin_class("NSURL"), darwin_sel("URLWithString:"), darwin_string("https://example.com/"))
 
 	for path in paths { darwin_set_object(urls, darwin_sel("addObject:"), darwin_file_url(path)) }
 
@@ -35,37 +40,131 @@ darwin_finder_keeps_distinct_batches_and_drops_other_urls :: proc(t: ^testing.T)
 	native_path := clone_string(darwin_utf8(darwin_object(first_url, darwin_sel("path"))), heap)
 	defer memory.free(native_path, heap)
 	darwin_set_object(urls, darwin_sel("addObject:"), web)
-	filename := "/tmp/third e\xCC\x81.txt"
-	names    := darwin_with_object(darwin_class("NSArray"), darwin_sel("arrayWithObject:"), darwin_string(filename))
-	first    := darwin_copy_paths(urls, true, heap)
-	second   := darwin_copy_paths(names, false, heap)
+	filename   := "/tmp/third e\xCC\x81.txt"
+	names      := darwin_with_object(darwin_class("NSArray"), darwin_sel("arrayWithObject:"), darwin_string(filename))
+	last_name  := "/tmp/fourth.txt"
+	last_names := darwin_with_object(darwin_class("NSArray"), darwin_sel("arrayWithObject:"), darwin_string(last_name))
+	first      := darwin_collect_open_batch(urls, true, owner)
+	second     := darwin_collect_open_batch(names, false, owner)
+	last       := darwin_collect_open_batch(last_names, false, owner)
+	if first != nil { darwin_enqueue_documents(&w.open_documents, first) }
+	if second != nil { darwin_enqueue_documents(pending, second) }
+	if last != nil { darwin_enqueue_documents(pending, last) }
 	darwin_pool_pop(pool)
 
-	first_ok  := darwin_enqueue_documents(&pending, darwin_take_paths(&first))
-	second_ok := darwin_enqueue_documents(&pending, darwin_take_paths(&second))
-	defer {
-		for batch in collections.to_slice(&pending) { darwin_free_paths(batch, heap) }
+	if !testing.expect(t, first != nil && second != nil && last != nil, "three Finder requests") do return
+	testing.expect_value(t, tracker.allocation_count, 9)
+	allocations, frees := tracker.allocation_count, tracker.free_count
+	if !testing.expect(t, darwin_move_documents(&w, pending), "append the pending requests to the window") do return
+	testing.expect(t, pending.head == nil && pending.tail == nil)
+	testing.expect(t, !darwin_move_documents(&w, pending))
+	testing.expect(t, open_batch_pending(&w) && !open_batch_pending(&other))
+	first_paths, first_name := raw_data(first.slots), raw_data(first.slots[0])
+	batch := take_open_batch(&w)
+	defer open_batch_destroy(&batch)
+	testing.expect_value(t, tracker.allocation_count, allocations)
+	testing.expect_value(t, tracker.free_count, frees)
+	if testing.expect_value(t, len(batch.paths), 2) {
+		testing.expect(t, raw_data(batch.paths) == first_paths && raw_data(batch.paths[0]) == first_name)
+		darwin_test_expect_path(t, batch.paths[0], paths[0])
+		testing.expect_value(t, batch.paths[0], native_path)
+		testing.expect_value(t, batch.paths[1], paths[1])
+	}
 
-		collections.destroy(&pending)
-	}
-	if !testing.expect(t, first_ok && second_ok, "two pending requests") do return
-	testing.expect_value(t, len(take_open_documents(&w, heap)), 0)
-	if !testing.expect(t, darwin_move_documents(&w, &pending), "first document window receives the pending requests") do return
-	testing.expect_value(t, pending.count, 0)
-	received := take_open_documents(&w, heap)
-	defer darwin_free_paths(received, heap)
-	if testing.expect_value(t, len(received), 2) {
-		darwin_test_expect_path(t, received[0], paths[0])
-		testing.expect_value(t, received[0], native_path)
-		testing.expect_value(t, received[1], paths[1])
-	}
+	fixed: [32]u8
+	arena := memory.arena_make(fixed)
+	testing.expect_value(t, len(take_open_documents(&w, memory.fixed_arena_allocator(&arena))), 0)
+	testing.expect(t, w.open_documents.head == second && open_batch_pending(&w))
+	second_name   := raw_data(second.slots[0])
 	received_next := take_open_documents(&w, heap)
 	defer darwin_free_paths(received_next, heap)
 	if testing.expect_value(t, len(received_next), 1) {
 		testing.expect_value(t, received_next[0], filename)
+		testing.expect(t, raw_data(received_next[0]) != second_name)
 	}
+	last_batch := take_open_batch(&w)
+	defer open_batch_destroy(&last_batch)
+	if testing.expect_value(t, len(last_batch.paths), 1) { testing.expect_value(t, last_batch.paths[0], last_name) }
+	testing.expect(t, !open_batch_pending(&w) && w.open_documents.tail == nil)
+	testing.expect_value(t, len(take_open_batch(&w).paths), 0)
 	testing.expect_value(t, len(take_open_documents(&w, heap)), 0)
-	testing.expect_value(t, len(take_open_documents(&other, heap)), 0)
+}
+
+@(test)
+darwin_finder_batch_survives_minimized_window_close :: proc(t: ^testing.T) {
+	heap := os.heap_allocator()
+
+	for count in [1, 1200] {
+		tracker := memory.tracking_allocator_make(heap, heap)
+		defer memory.tracking_allocator_destroy(&tracker)
+		allocator := memory.tracking_allocator(&tracker)
+		w         := open_window_offscreen("Finder batches", {320, 200}, 1)
+		if !testing.expect(t, w != nil) do return
+		defer { if w != nil { destroy_window(w) } }
+		pool  := darwin_pool_push()
+		names := darwin_at_index(darwin_class("NSMutableArray"), darwin_sel("arrayWithCapacity:"), uint(count))
+
+		for i in 0..<count {
+			path := fmt.temp("/tmp/Finder {} e\xCC\x81 # %.txt", i)
+			darwin_set_object(names, darwin_sel("addObject:"), darwin_string(path))
+		}
+
+		claimed   := darwin_collect_open_batch(names, false, allocator)
+		unclaimed := darwin_collect_open_batch(names, false, allocator)
+		darwin_pool_pop(pool)
+		if claimed != nil { darwin_enqueue_documents(&w.open_documents, claimed) }
+		if unclaimed != nil { darwin_enqueue_documents(&w.open_documents, unclaimed) }
+		if !testing.expect(t, claimed != nil && unclaimed != nil) do return
+		testing.expect_value(t, tracker.allocation_count, 6)
+		paths        := raw_data(claimed.slots)
+		worker_batch := take_open_batch(w)
+		defer open_batch_destroy(&worker_batch)
+		testing.expect(t, raw_data(worker_batch.paths) == paths)
+		testing.expect_value(t, tracker.free_count, 0)
+		minimize(w)
+		testing.expect(t, is_minimized(w) && open_batch_pending(w))
+		destroy_window(w)
+		w = nil
+		testing.expect_value(t, tracker.free_count, 3)
+		if !testing.expect_value(t, len(worker_batch.paths), count) do return
+
+		for path, i in worker_batch.paths {
+			testing.expect_value(t, path, fmt.temp("/tmp/Finder {} e\xCC\x81 # %.txt", i))
+		}
+
+		worker := threads.create_and_start_with_data(&worker_batch, proc(p: rawptr) {
+				batch := (^Open_Batch)(p)
+				open_batch_destroy(batch)
+				open_batch_destroy(batch)
+			})
+		if !testing.expect(t, worker != nil) do return
+		threads.join(worker)
+		_ = threads.destroy(worker)
+		testing.expect(t, worker_batch.paths == nil && worker_batch.storage == nil)
+		testing.expect_value(t, tracker.free_count, 6)
+		testing.expect_value(t, tracker.live_count, 0)
+		testing.expect_value(t, tracker.bad_free_count, 0)
+	}
+}
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(test)
+	darwin_finder_injects_only_offscreen_batches :: proc(t: ^testing.T) {
+		native: Window
+		testing.expect(t, !inject_open_batch(&native, {"/tmp/file"}))
+		w := open_window_offscreen("Finder injection", {320, 200}, 1)
+		if !testing.expect(t, w != nil) do return
+		defer destroy_window(w)
+		testing.expect(t, !inject_open_batch(w, nil))
+		path := [4]u8 {'/', 't', 'm', 'p'}
+		testing.expect(t, inject_open_batch(w, {string(path[:])}))
+		path[1] = 'x'
+		testing.expect(t, open_batch_pending(w))
+		batch := take_open_batch(w)
+		defer open_batch_destroy(&batch)
+		if testing.expect_value(t, len(batch.paths), 1) { testing.expect_value(t, batch.paths[0], "/tmp") }
+		testing.expect(t, !open_batch_pending(w))
+	}
 }
 
 @(test)

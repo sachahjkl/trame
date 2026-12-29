@@ -111,6 +111,11 @@ Keep the path spelling that Foundation supplies. Its Unicode encoding can differ
 Rewriting a path to a fixed normalization can change its meaning on a mounted volume.
 
 Keep Finder document requests separate from drag events. Deliver each Finder batch to the key window.
+Move the pending FIFO to that window by linking its endpoints. A frame consumes at most one batch before
+the occlusion check. Wake the next frame only when a handler and another batch remain after the close decision.
+An assigned batch follows its window when minimized. Unassigned requests wait for the next key window.
+Give the owning handler priority. The borrowed handler uses the same storage until it returns.
+Closing the window releases only the batches still queued there. A worker can finish a transferred batch later.
 Test Launch Services with two documents and one CDP connection. A fresh connection can hide a restart.
 Use a private copy of the signed bundle. Refuse an existing instance with the same bundle identifier.
 Keep the running application object for that exact copy, even if its DevTools server never answers.

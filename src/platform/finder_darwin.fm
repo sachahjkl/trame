@@ -8,7 +8,12 @@
 #import "std:text/ascii"
 
 // Launch Services can call the delegate before AppKit has a key window.
-@(private) darwin_pending_documents: collections.Array([]string)
+@(private) darwin_pending_documents: Darwin_Open_Queue
+
+@(private)
+Darwin_Open_Queue :: struct {
+	head, tail: ^Open_Batch_Storage,
+}
 
 @(private = "file") DARWIN_OPEN_SUCCESS :: 0 // NSApplicationDelegateReplySuccess.
 @(private = "file") DARWIN_OPEN_FAILURE :: 2 // NSApplicationDelegateReplyFailure.
@@ -88,20 +93,92 @@ darwin_take_paths :: proc(paths: ^collections.Array(string)) -> []string {
 	return out
 }
 
+@(private = "file")
+darwin_open_storage :: proc(count: int, allocator: Allocator) -> ^Open_Batch_Storage {
+	if count <= 0 do return nil
+	storage := memory.new(Open_Batch_Storage, allocator) or { return nil }
+	storage.allocator = allocator
+	storage.slots = memory.make_slice(string, count, allocator) or {
+		memory.free(storage, allocator)
+		return nil
+	}
+	return storage
+}
+
+// Collect views from Foundation, then copy their bytes before the autorelease pool drains.
 @(private)
-darwin_enqueue_documents :: proc(queue: ^collections.Array([]string), paths: []string) -> bool {
-	if len(paths) == 0 do return false
-	heap := os.heap_allocator()
-	if queue.allocator.procedure == nil { queue.allocator = heap }
-	if collections.append(queue, paths) == nil do return true
-	darwin_free_paths(paths, heap)
-	return false
+darwin_collect_open_batch :: proc(array: rawptr, urls: bool, allocator: Allocator) -> ^Open_Batch_Storage {
+	count   := int(darwin_unsigned(array, darwin_sel("count")))
+	storage := darwin_open_storage(count, allocator)
+	if storage == nil do return nil
+
+	for i in 0..<count {
+		item := darwin_at_index(array, darwin_sel("objectAtIndex:"), uint(i))
+		path := urls ?darwin_file_path(item): darwin_path_text(item)
+		if path == "" do continue
+		storage.slots[storage.count] = path
+		storage.count += 1
+	}
+
+	return darwin_pack_open_batch(storage)
+}
+
+@(private = "file")
+darwin_pack_open_batch :: proc(storage: ^Open_Batch_Storage) -> (result: ^Open_Batch_Storage) {
+	defer {
+		if result == nil {
+			batch := Open_Batch {.storage}
+			open_batch_destroy(&batch)
+		}
+	}
+
+	if storage.count == 0 do return nil
+	paths := storage.slots[:storage.count]
+	size  := 0
+
+	for path in paths {
+		if len(path) > int(0x7FFF_FFFF_FFFF_FFFF) - size do return nil
+		size += len(path)
+	}
+
+	storage.bytes = memory.make_slice(u8, size, storage.allocator) or { return nil }
+	at := 0
+
+	for &path in paths {
+		part := storage.bytes[at:][:len(path)]
+		at   += copy(part, path)
+		path  = string(part)
+	}
+
+	return storage
+}
+
+@(private)
+darwin_enqueue_documents :: proc(queue: ^Darwin_Open_Queue, storage: ^Open_Batch_Storage) {
+	if queue.tail != nil { queue.tail.next = storage } else { queue.head = storage }
+	queue.tail = storage
+}
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	// Supplies one Finder batch to an offscreen test window.
+	inject_open_batch :: proc(w: ^Window, paths: []string) -> bool {
+		if w == nil || !w.offscreen || w.closed || len(paths) == 0 do return false
+		storage := darwin_open_storage(len(paths), os.heap_allocator())
+		if storage == nil do return false
+		storage.count = copy(storage.slots, paths)
+		storage       = darwin_pack_open_batch(storage)
+		if storage == nil do return false
+		darwin_enqueue_documents(&w.open_documents, storage)
+		wake(w)
+		return true
+	}
 }
 
 @(private = "file")
 darwin_queue_documents :: proc(items: rawptr, urls: bool) -> bool {
-	paths := darwin_copy_paths(items, urls, os.heap_allocator())
-	if !darwin_enqueue_documents(&darwin_pending_documents, darwin_take_paths(&paths)) do return false
+	storage := darwin_collect_open_batch(items, urls, os.heap_allocator())
+	if storage == nil do return false
+	darwin_enqueue_documents(&darwin_pending_documents, storage)
 	darwin_deliver_open_files(darwin_window_from_object(darwin_object(darwin_app.object, darwin_sel("keyWindow"))))
 	return true
 }
@@ -128,39 +205,54 @@ darwin_register_file_methods :: proc(view_class, app_delegate_class: rawptr) -> 
 
 @(private)
 darwin_deliver_open_files :: proc(w: ^Window) {
-	if w == nil || w.closed || w.native.window == nil || darwin_pending_documents.count == 0 do return
+	if w == nil || w.closed || w.native.window == nil || darwin_pending_documents.head == nil do return
 	if darwin_object(darwin_app.object, darwin_sel("keyWindow")) != w.native.window do return
 	if darwin_move_documents(w, &darwin_pending_documents) { wake(w) }
 }
 
 @(private)
-darwin_move_documents :: proc(w: ^Window, pending: ^collections.Array([]string)) -> bool {
+darwin_move_documents :: proc(w: ^Window, pending: ^Darwin_Open_Queue) -> bool {
+	if pending.head == nil do return false
 	queue := &w.open_documents
-	if queue.allocator.procedure == nil { queue.allocator = os.heap_allocator() }
-	if collections.append_slice(queue, collections.to_slice(pending)) != nil do return false
-	collections.destroy(pending)
-	pending^ = {}
+	if queue.tail != nil { queue.tail.next = pending.head } else { queue.head = pending.head }
+	queue.tail = pending.tail
+	pending^   = {}
 	return true
+}
+
+// Checks whether the window has a Finder batch ready.
+@(nonblocking)
+open_batch_pending :: proc(w: ^Window) -> bool {
+	return w != nil && w.open_documents.head != nil
+}
+
+// Moves the oldest batch to the caller without allocating or copying paths.
+take_open_batch :: proc(w: ^Window) -> Open_Batch {
+	if !open_batch_pending(w) do return {}
+	queue     := &w.open_documents
+	storage   := queue.head
+	queue.head = storage.next
+	if queue.head == nil { queue.tail = nil }
+	storage.next = nil
+	return {paths = storage.slots[:storage.count], .storage}
 }
 
 // Returns the oldest Finder request for this window. Free each string and the slice with `allocator`.
 take_open_documents :: proc(w: ^Window, allocator: Allocator = context.allocator) -> []string {
-	if w == nil || w.open_documents.count == 0 do return nil
-	heap  := os.heap_allocator()
-	paths := w.open_documents.data[0]
-	out   := memory.make_slice(string, len(paths), allocator) or { return nil }
+	if !open_batch_pending(w) do return nil
+	storage := w.open_documents.head
+	paths   := storage.slots[:storage.count]
+	out     := memory.make_slice(string, len(paths), allocator) or { return nil }
 
 	for path, i in paths {
 		out[i] = strings.clone(path, allocator) or {
-			for previous in out[:i] { memory.free(previous, allocator) }
-
-			memory.free(out, allocator)
+			darwin_free_paths(out, allocator)
 			return nil
 		}
 	}
 
-	collections.ordered_remove(&w.open_documents, 0)
-	darwin_free_paths(paths, heap)
+	batch := take_open_batch(w)
+	open_batch_destroy(&batch)
 	return out
 }
 
@@ -170,7 +262,8 @@ darwin_destroy_file_view :: proc(w: ^Window) {
 	darwin_mouse_drag_event(w, nil)
 	darwin_destroy_drag(w)
 
-	for paths in collections.to_slice(&w.open_documents) { darwin_free_paths(paths, os.heap_allocator()) }
-
-	collections.destroy(&w.open_documents)
+	for open_batch_pending(w) {
+		batch := take_open_batch(w)
+		open_batch_destroy(&batch)
+	}
 }
