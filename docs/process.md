@@ -126,9 +126,13 @@ process.tree_close(&tree)                     // kills what is left, waits TREE_
 ## Other processes
 
 A process is named by its pid and its start time: the system gives a pid again once its process ends, so a pid alone can
-name a new process by the time a program acts on it. Linux has every call. Windows has `process_start_time` (the
-creation time, a FILETIME), `signal_process` with `Terminate` and `Kill` (both `TerminateProcess`: Windows has no
-signals) and `processes_of`; its other calls answer `.Unsupported`, as every call does elsewhere.
+name a new process by the time a program acts on it. The start-time unit depends on the system.
+
+- Linux supports all the calls in this section. Its start time is in clock ticks after boot.
+- Windows uses a FILETIME for its start time. It supports `processes_of` and two signals: `Terminate` and `Kill`.
+  Both call `TerminateProcess`. The other actions return `.Unsupported`.
+- macOS supports `process_start_time`, `signal_process` and `set_priority`. The start time is in Unix microseconds.
+  Both affinity calls return `.Unsupported`. `processes_of` returns an empty list.
 
 ### The processes that run a file
 
@@ -149,7 +153,7 @@ the slashes do not count there. `same_executable(found, exe)` is that comparison
 ```formula
 start, ok := process.process_start_time(pid)          // Linux: clock ticks after the boot (field 22 of /proc/<pid>/stat)
 r, errno := process.signal_process(pid, start, .Terminate)
-r, errno = process.set_priority(pid, start, 5)       // the nice value, for every thread
+r, errno = process.set_priority(pid, start, 5)       // the nice value
 cpus, r, errno := process.affinity(pid, start)       // the logical processors it may run on (a Cpu_Set)
 process.cpu_set_put(&cpus, 3, false)                 // not on processor 3
 r, errno = process.set_affinity(pid, start, cpus)    // for every thread; an empty set is refused (Failed, EINVAL)
@@ -158,8 +162,8 @@ r, errno = process.set_affinity(pid, start, cpus)    // for every thread; an emp
 | `Act_Result` | What it means |
 |---|---|
 | `Done` | sent or set |
-| `Gone` | the process ended, or its pid names another process now: nothing was done |
-| `Denied` | the process is another user's, or a higher priority needs privileges (`EPERM`, `EACCES`) |
+| `Gone` | the process ended or its identity does not match |
+| `Denied` | the system refused access to the query or action (`EPERM`, `EACCES` on POSIX) |
 | `Failed` | another error: `errno` says which |
 | `Unsupported` | not on this system |
 
@@ -174,3 +178,11 @@ pin the process the same way, list its threads through the same folder (`task`) 
 thread's. A thread that ends while the list is read is skipped. Then the pidfd says whether the process still runs: when
 it ended in between, its thread ids may name another process's threads, and the answer is `Gone`. `Cpu_Set` holds up to
 `CPU_SET_MAX` (1024) processors: `cpu_set_has`, `cpu_set_put`, `cpu_set_count`. `parse_start_time(stat)` reads the start time of a `stat` line (pure, any target).
+
+On macOS, pass a positive PID and the nonzero start time returned by `process_start_time`.
+The start time is `proc_bsdinfo`'s Unix seconds times 1,000,000 plus its microseconds.
+Trame checks the identity immediately before calling `kill` or `setpriority(PRIO_PROCESS, ...)`.
+macOS checks permission for each call. The start time does not indicate whether an action is permitted.
+
+The identity check and the action are separate. If the process exits and macOS reuses its PID between the two calls,
+the action can affect the replacement. These calls do not accept a handle that pins the checked process.

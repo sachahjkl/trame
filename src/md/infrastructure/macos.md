@@ -84,6 +84,11 @@ Check the file and face selected by CoreText separately. The native text library
 read the same PostScript name, including when several faces share a collection.
 
 AppKit owns the application event queue. A window owns its view and its CAMetalLayer.
+
+`Display_Info.serial` identifies a window's cached display information. A move or a display configuration
+notification invalidates the cache even when both screens run at the same rate. Inspecteur also needs the
+pixel dimensions. A renderer can refresh the cache first, so applications compare serials instead of reading
+a transient dirty flag. On Wayland, output membership changes replace global position notifications.
 Opening a window prepares its layer without ordering it on screen. Applications can initialize
 the renderer before showing the window. A hidden startup must never take focus.
 The renderer borrows the layer through `Surface_Handles.surface` with backend `.Metal`.

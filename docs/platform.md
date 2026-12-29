@@ -94,6 +94,11 @@ immediately when uncovered. AltGr on European Windows keyboard layouts is filter
 ("DP-2", "\\\\.\\DISPLAY1"). Wayland says it with `wl_surface.enter`, after the window's first picture; two monitors of the
 same size are told apart by it, where a window's size cannot. "" before then, and on X11.
 
+After polling, compare `display_info(w).serial` with the last value for that window. When it changes, read
+`monitor_size(w)` again. A move or display reconfiguration can change the serial without changing the rate.
+Wayland reports output changes instead of global moves. Several events can share one cache update.
+`display_invalidate(w)` forces a refresh for a native window. Repeated reads alone leave the serial unchanged.
+
 **An offscreen window's machine** (`virtual.fm`) — `virtual_screen_set`, `virtual_screen`: the screen `monitor_size` and `display_info` answer for it; its input comes through `inject_event`, its cursor is `w.cursor`, its clipboard the process's store: nothing of the machine it runs on is read or written.
 
 **Loop** — `poll_events` (re-entrancy safe; drops what the last call returned, keeps what came since), `wait_event`,

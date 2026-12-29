@@ -1,0 +1,100 @@
+#+build darwin
+#module process
+
+#import "std:os"
+#import "std:sys/darwin"
+#import "std:testing"
+time :: #import "std:temporal"
+
+test_process_system :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign test_process_system {
+	@(private = "file")
+	getpriority :: proc "c" (which: i32, who: u32) -> i32 ---
+}
+
+@(test)
+darwin_process_rejects_non_process_targets :: proc(t: ^testing.T) {
+	ids := [3]i32 {0, -1, -2}
+
+	for pid in ids {
+		stamp, found := process_start_time(pid)
+		testing.expect(t, !found)
+		testing.expect_value(t, stamp, u64(0))
+		result, reason := darwin_check_identity(pid, 1)
+		testing.expect_value(t, result, Act_Result.Gone)
+		testing.expect_value(t, reason, 0)
+	}
+}
+
+@(private = "file")
+read_test_priority :: proc(t: ^testing.T, pid: i32) -> (nice: i32, ok: bool) {
+	darwin.__error()^ = 0
+	nice = getpriority(PRIO_PROCESS, u32(pid))
+	return nice, testing.expect_value(t, darwin.__error()^, i32(0))
+}
+
+@(test)
+darwin_process_actions_match_a_test_child :: proc(t: ^testing.T) {
+	before     := time.instant_to_unix_nanoseconds(time.instant_now()) / 1000
+	child, err := start({command = {"/bin/sleep", "10"}})
+	if !testing.expect_value(t, err, os.Error.None) do return
+	reaped := false
+	defer {
+		if !reaped {
+			_    = os.process_kill(&child)
+			_, _ = os.process_wait(&child, 2 * time.Second)
+		}
+		_ = os.process_close(&child)
+	}
+	pid := i32(child.pid)
+	if !testing.expect(t, pid > 0) do return
+	identity, found := process_start_time(pid)
+	if !testing.expect(t, found && identity > 0) do return
+	after := time.instant_to_unix_nanoseconds(time.instant_now()) / 1000
+	testing.expect(t, identity >= u64(before) && identity <= u64(after), "the child started within the measured Unix microseconds")
+	again, found_again := process_start_time(pid)
+	testing.expect(t, found_again)
+	testing.expect_value(t, again, identity)
+
+	initial, read := read_test_priority(t, pid)
+	if !read do return
+	darwin_nice_max :: 20
+	lower := min(initial + 1, darwin_nice_max)
+	invalid_stamps := [2]u64 {0, identity + 1}
+
+	for invalid in invalid_stamps {
+		signaled, signal_error := signal_process(pid, invalid, .Terminate)
+		testing.expect_value(t, signaled, Act_Result.Gone)
+		testing.expect_value(t, signal_error, 0)
+		changed, priority_error := set_priority(pid, invalid, int(lower))
+		testing.expect_value(t, changed, Act_Result.Gone)
+		testing.expect_value(t, priority_error, 0)
+	}
+
+	if unchanged, ok := read_test_priority(t, pid); ok do testing.expect_value(t, unchanged, initial)
+
+	changed, change_error := set_priority(pid, identity, int(lower))
+	testing.expect_value(t, changed, Act_Result.Done)
+	testing.expect_value(t, change_error, 0)
+	if current, ok := read_test_priority(t, pid); ok do testing.expect_value(t, current, lower)
+	if darwin.geteuid() != 0 {
+		denied, priority_error := set_priority(pid, identity, int(lower - 1))
+		testing.expect_value(t, denied, Act_Result.Denied)
+		testing.expect(t, priority_error == int(darwin.EPERM) || priority_error == int(darwin.EACCES))
+		if unchanged, ok := read_test_priority(t, pid); ok do testing.expect_value(t, unchanged, lower)
+	}
+
+	_, queried, _ := affinity(pid, identity)
+	set, _        := set_affinity(pid, identity, {})
+	testing.expect_value(t, queried, Act_Result.Unsupported)
+	testing.expect_value(t, set, Act_Result.Unsupported)
+
+	signaled, signal_error := signal_process(pid, identity, .User1)
+	testing.expect_value(t, signaled, Act_Result.Done)
+	testing.expect_value(t, signal_error, 0)
+	state, wait_error := os.process_wait(&child, 2 * time.Second)
+	if !testing.expect_value(t, wait_error, os.Error.None) do return
+	reaped = state.exited
+	testing.expect(t, state.exited)
+	testing.expect_value(t, state.exit_code, 128 + 30)
+}

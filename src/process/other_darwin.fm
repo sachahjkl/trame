@@ -1,0 +1,123 @@
+#+build darwin
+#module process
+
+#import "std:sys/darwin"
+
+// sys/proc_info.h: only the PID and the start time identify the process.
+@(private = "file")
+Process_Bsd_Info :: struct {
+	prefix: [12]u8,
+	pid:    u32,
+	remaining_fields:   [104]u8,
+	start_seconds:      u64,
+	start_microseconds: u64,
+}
+#assert(offset_of(Process_Bsd_Info, pid) == 12)
+#assert(offset_of(Process_Bsd_Info, start_seconds) == 120)
+#assert(offset_of(Process_Bsd_Info, start_microseconds) == 128)
+#assert(size_of(Process_Bsd_Info) == 136)
+
+@(private = "file") PROC_PIDTBSDINFO :: 3
+@(private) PRIO_PROCESS :: 0
+@(private = "file") MICROSECONDS_PER_SECOND :: 1_000_000
+
+process_system :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign process_system {
+	@(private = "file")
+	setpriority :: proc "c" (which: i32, who: u32, nice: i32) -> i32 ---
+}
+
+process_start_time :: proc(pid: i32) -> (start: u64, ok: bool) {
+	stamp, result, _ := darwin_start_time(pid)
+	return stamp, result == .Done
+}
+
+signal_process :: proc(pid: i32, start_time: u64, sig: Signal) -> (r: Act_Result, errno: int) {
+	number := darwin_signal(sig)
+	if number == 0 do return .Failed, int(darwin.EINVAL)
+	result, reason := darwin_check_identity(pid, start_time)
+	if result != .Done do return result, reason
+	return darwin_action_result(darwin.kill(pid, number))
+}
+
+set_priority :: proc(pid: i32, start_time: u64, nice: int) -> (r: Act_Result, errno: int) {
+	if nice < int(min(i32)) || nice > int(max(i32)) do return .Failed, int(darwin.EINVAL)
+	result, reason := darwin_check_identity(pid, start_time)
+	if result != .Done do return result, reason
+	return darwin_action_result(setpriority(PRIO_PROCESS, u32(pid), i32(nice)))
+}
+
+affinity :: proc(pid: i32, start_time: u64) -> (cpus: Cpu_Set, r: Act_Result, errno: int) {
+	_ = pid
+	_ = start_time
+	return {}, .Unsupported, 0
+}
+
+set_affinity :: proc(pid: i32, start_time: u64, cpus: Cpu_Set) -> (r: Act_Result, errno: int) {
+	_ = pid
+	_ = start_time
+	_ = cpus
+	return .Unsupported, 0
+}
+
+@(private)
+darwin_check_identity :: proc(pid: i32, expected: u64) -> (Act_Result, int) {
+	if expected == 0 do return .Gone, 0
+	stamp, result, reason := darwin_start_time(pid)
+	if result != .Done do return result, reason
+	if stamp != expected do return .Gone, 0
+	return .Done, 0
+}
+
+@(private = "file")
+darwin_start_time :: proc(pid: i32) -> (u64, Act_Result, int) {
+	if pid <= 0 do return 0, .Gone, 0
+	info: Process_Bsd_Info
+	count := darwin.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size_of(Process_Bsd_Info))
+	if count <= 0 {
+		reason := darwin.__error()^
+		return 0, darwin_process_error(reason), int(reason)
+	}
+	if count != size_of(Process_Bsd_Info) do return 0, .Failed, int(darwin.EINVAL)
+	if info.pid != u32(pid) do return 0, .Gone, 0
+	fraction := info.start_microseconds
+	if fraction >= MICROSECONDS_PER_SECOND || info.start_seconds > (max(u64) - fraction) / MICROSECONDS_PER_SECOND {
+		return 0, .Failed, int(darwin.EINVAL)
+	}
+	stamp := info.start_seconds * MICROSECONDS_PER_SECOND + fraction
+	if stamp == 0 do return 0, .Gone, 0
+	return stamp, .Done, 0
+}
+
+@(private = "file")
+darwin_action_result :: proc(result: i32) -> (Act_Result, int) {
+	if result == 0 do return .Done, 0
+	reason := darwin.__error()^
+	return darwin_process_error(reason), int(reason)
+}
+
+@(private = "file")
+darwin_process_error :: proc(reason: i32) -> Act_Result {
+	switch reason {
+	case darwin.ESRCH: return .Gone
+	case darwin.EPERM, darwin.EACCES: return .Denied
+	}
+	return .Failed
+}
+
+// sys/signal.h: Darwin uses different numbers for several POSIX signals.
+@(private = "file")
+darwin_signal :: proc(sig: Signal) -> i32 {
+	switch sig {
+	case .Terminate: return 15
+	case .Kill: return darwin.SIGKILL
+	case .Stop: return 17
+	case .Continue: return 19
+	case .Hangup: return 1
+	case .Interrupt: return 2
+	case .Quit: return 3
+	case .User1: return 30
+	case .User2: return 31
+	}
+	return 0
+}
