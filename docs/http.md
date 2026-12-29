@@ -195,10 +195,15 @@ The Updater (`docs/update.md`) downloads with it.
 
 The HTTP suite uses loopback sockets. It tests a real upgrade and frame exchange on a DevTools path.
 It also tests subprotocol selection with fictitious offers. Use a Formula build with Darwin support in `std:net/socket`.
-Build and run the test executable on an Apple Silicon Mac:
+The WSS fixture on macOS 26 checks a TLS connection, a 101 upgrade with a subprotocol, and a text frame.
+It also checks that TLS rejects an untrusted certificate and a wrong host name before sending HTTP.
+The fixture uses `/usr/bin/openssl` to generate temporary certificates and imports its identity in memory.
+Its private anchor applies only to the test connection.
+
+Build and run the HTTP suite with the WSS fixture on an Apple Silicon Mac with macOS 26:
 
 ```sh
-formula build --test --target darwin --os-minimum 13.0 --emit obj --collection trame=src --collection vendor=vendor src/http -o build/http-tests.o
-clang -arch arm64 -framework Network build/http-tests.o -o build/http-tests
+formula build --test --define TRAME_DARWIN_WSS_TEST=true --target darwin --os-minimum 13.0 --emit obj --collection trame=src --collection vendor=vendor src/http -o build/http-tests.o
+clang -arch arm64 -mmacosx-version-min=13.0 -framework CoreFoundation -framework Network -framework Security build/http-tests.o -o build/http-tests
 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost ./build/http-tests
 ```

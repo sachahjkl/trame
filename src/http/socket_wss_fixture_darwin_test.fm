@@ -1,0 +1,507 @@
+#+build darwin
+#module http
+
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+#import "std:testing"
+time :: #import "std:temporal"
+
+#if #config(TEST, false) && #config(TRAME_DARWIN_WSS_TEST, false) {
+
+	@(private = "file") security :: #foreign "/System/Library/Frameworks/Security.framework/Versions/A/Security"
+	@(private = "file") core_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+	@(private = "file") fixture_network :: #foreign "/System/Library/Frameworks/Network.framework/Versions/A/Network"
+	@(private = "file") fixture_system :: #foreign "/usr/lib/libSystem.B.dylib"
+
+	@(private = "file", default_calling_convention = "c")
+	#foreign security {
+		sec_trust_copy_ref :: proc(trust: rawptr) -> rawptr ---
+		sec_protocol_options_set_verify_block :: proc(options, block, queue: rawptr) ---
+		sec_protocol_options_set_local_identity :: proc(options, identity: rawptr) ---
+		sec_identity_create :: proc(identity: rawptr) -> rawptr ---
+		SecTrustSetAnchorCertificates :: proc(trust, anchors: rawptr) -> i32 ---
+		SecTrustSetAnchorCertificatesOnly :: proc(trust: rawptr, only: bool) -> i32 ---
+		SecTrustSetNetworkFetchAllowed :: proc(trust: rawptr, allowed: bool) -> i32 ---
+		SecTrustEvaluateWithError :: proc(trust: rawptr, error: ^rawptr) -> bool ---
+		SecCertificateCreateWithData :: proc(allocator, data: rawptr) -> rawptr ---
+		SecPKCS12Import :: proc(data, options: rawptr, items: ^rawptr) -> i32 ---
+		kSecImportExportPassphrase: rawptr
+		kSecImportItemIdentity: rawptr
+	}
+
+	@(private = "file", default_calling_convention = "c")
+	#foreign core_foundation {
+		CFArrayCreate :: proc(allocator: rawptr, values: ^rawptr, count: int, callbacks: rawptr) -> rawptr ---
+		CFArrayGetCount :: proc(array: rawptr) -> int ---
+		CFArrayGetValueAtIndex :: proc(array: rawptr, index: int) -> rawptr ---
+		CFDataCreate :: proc(allocator: rawptr, bytes: ^u8, count: int) -> rawptr ---
+		CFDictionaryCreate :: proc(allocator: rawptr, keys, values: ^rawptr, count: int, key_callbacks, value_callbacks: rawptr) -> rawptr ---
+		CFDictionaryGetValue :: proc(dictionary, key: rawptr) -> rawptr ---
+		CFStringCreateWithCString :: proc(allocator: rawptr, text: cstring, encoding: u32) -> rawptr ---
+		CFErrorGetCode :: proc(error: rawptr) -> int ---
+		CFRetain :: proc(value: rawptr) -> rawptr ---
+		CFRelease :: proc(value: rawptr) ---
+		kCFBooleanTrue: rawptr
+		kCFTypeArrayCallBacks: u8
+		kCFTypeDictionaryKeyCallBacks: u8
+		kCFTypeDictionaryValueCallBacks: u8
+	}
+
+	@(private = "file", default_calling_convention = "c")
+	#foreign fixture_network {
+		nw_tls_copy_sec_protocol_options :: proc(tls: rawptr) -> rawptr ---
+		nw_endpoint_create_address :: proc(address: rawptr) -> rawptr ---
+		nw_parameters_set_local_endpoint :: proc(parameters, endpoint: rawptr) ---
+		nw_parameters_set_required_interface_type :: proc(parameters: rawptr, interface_type: i32) ---
+		nw_listener_create :: proc(parameters: rawptr) -> rawptr ---
+		nw_listener_set_queue :: proc(listener, queue: rawptr) ---
+		nw_listener_set_state_changed_handler :: proc(listener, callback: rawptr) ---
+		nw_listener_set_new_connection_handler :: proc(listener, callback: rawptr) ---
+		nw_listener_get_port :: proc(listener: rawptr) -> u16 ---
+		nw_listener_start :: proc(listener: rawptr) ---
+		nw_listener_cancel :: proc(listener: rawptr) ---
+		nw_retain :: proc(object: rawptr) ---
+	}
+
+	@(private = "file", default_calling_convention = "c")
+	#foreign fixture_system {
+		os_release :: proc(object: rawptr) ---
+		@(link_name = "dlsym") wss_fixture_dlsym :: proc(handle: rawptr, name: cstring) -> rawptr ---
+		dispatch_sync_f :: proc(queue, data: rawptr, invoke: proc "c" (rawptr)) ---
+		dispatch_semaphore_create :: proc(value: int) -> rawptr ---
+		dispatch_semaphore_signal :: proc(semaphore: rawptr) -> int ---
+		dispatch_semaphore_wait :: proc(semaphore: rawptr, timeout: u64) -> int ---
+		dispatch_time :: proc(when: u64, delta: i64) -> u64 ---
+	}
+
+	@(private = "file") WSS_TEST_LIMIT :: 5 * time.Second
+	@(private = "file") WSS_TEST_PENDING :: 1
+	@(private = "file") NW_INTERFACE_LOOPBACK :: 4
+	@(private = "file") ERR_SEC_CREATE_CHAIN_FAILED :: -25318
+	@(private = "file") ERR_SEC_NOT_TRUSTED :: -67843
+	@(private = "file") ERR_SEC_HOST_NAME_MISMATCH :: -67602
+
+	@(private)
+	Wss_Fixture :: struct {
+		refs:         Atomic(u32),
+		trust_code:   Atomic(int),
+		saw_http:     Atomic(bool),
+		queue, ready: rawptr,
+		identity, anchor: rawptr,
+		port: int,
+		listener, connection: rawptr, // Only callbacks on queue use these after the listener starts.
+		request:      [4096]u8,
+		request_size: int,
+	}
+
+	@(private, thread_local) wss_test_fixture: ^Wss_Fixture
+
+	@(private)
+	wss_test_applies :: proc(host: string, port: int) -> bool {
+		return wss_test_fixture != nil && port == wss_test_fixture.port && (host == "localhost" || host == "127.0.0.1")
+	}
+
+	@(private)
+	wss_test_parameters :: proc() -> rawptr {
+		fixture         := wss_test_fixture
+		wss_test_fixture = nil
+		block := wss_fixture_block(fixture, rawptr(wss_fixture_client_tls))
+		if block == nil do return nil
+		defer wss_block_release(block)
+		parameters := nw_parameters_create_secure_tcp(block, _nw_parameters_configure_protocol_default_configuration)
+		if parameters != nil { nw_parameters_set_required_interface_type(parameters, NW_INTERFACE_LOOPBACK) }
+		return parameters
+	}
+
+	@(private = "file")
+	wss_fixture_client_tls :: proc "c" (block: ^Wss_Fixture_Block, tls: rawptr) {
+		context  = {}
+		fixture := block.fixture
+		options := nw_tls_copy_sec_protocol_options(tls)
+		if options == nil do return
+		defer os_release(options)
+		verify := wss_fixture_block(fixture, rawptr(wss_fixture_verify))
+		if verify == nil do return
+		defer wss_block_release(verify)
+		sec_protocol_options_set_verify_block(options, verify, fixture.queue)
+	}
+
+	@(private = "file")
+	wss_fixture_verify :: proc "c" (block: ^Wss_Fixture_Block, _: rawptr, peer, complete: rawptr) {
+		context   = {}
+		fixture  := block.fixture
+		ok, code := wss_fixture_evaluate(peer, fixture.anchor)
+		fixture.trust_code.store(code, .Release)
+		finish := (^Wss_Fixture_Verify_Completion)(complete)
+		finish.invoke(complete, ok)
+	}
+
+	@(private = "file")
+	Wss_Fixture_Verify_Completion :: struct {
+		isa: rawptr,
+		flags, reserved: i32,
+		invoke: proc "c" (rawptr, bool),
+	}
+
+	@(private = "file")
+	wss_fixture_evaluate :: proc(peer, anchor: rawptr) -> (bool, int) {
+		trust := sec_trust_copy_ref(peer)
+		if trust == nil do return false, WSS_TEST_PENDING
+		defer CFRelease(trust)
+		count   := 1 if anchor != nil else 0
+		anchors := CFArrayCreate(nil, &anchor, count, &kCFTypeArrayCallBacks)
+		if anchors == nil do return false, WSS_TEST_PENDING
+		defer CFRelease(anchors)
+		// The TLS policy already contains the peer name. Only the anchors change for this connection.
+		if code := SecTrustSetAnchorCertificates(trust, anchors); code != 0 do return false, int(code)
+		if code := SecTrustSetAnchorCertificatesOnly(trust, true); code != 0 do return false, int(code)
+		if code := SecTrustSetNetworkFetchAllowed(trust, false); code != 0 do return false, int(code)
+		error: rawptr
+		ok := SecTrustEvaluateWithError(trust, &error)
+		if error == nil do return ok, 0 if ok else WSS_TEST_PENDING
+		defer CFRelease(error)
+		return ok, CFErrorGetCode(error)
+	}
+
+	@(private)
+	wss_fixture_listen :: proc(identity, anchor: rawptr) -> ^Wss_Fixture {
+		f := memory.new(Wss_Fixture, os.heap_allocator()) or { return nil }
+		f.refs.store(1, .Relaxed)
+		f.trust_code.store(WSS_TEST_PENDING, .Relaxed)
+		f.identity = CFRetain(identity)
+		if anchor != nil { f.anchor = CFRetain(anchor) }
+		listening := false
+		defer if !listening { wss_fixture_stop(f) }
+		f.ready = dispatch_semaphore_create(0)
+		f.queue = dispatch_queue_create("software.froment.trame.wss.fixture", nil)
+		if f.ready == nil || f.queue == nil do return nil
+		addr := darwin.Sockaddr_In {
+			sin_len    = size_of(darwin.Sockaddr_In),
+			sin_family = u8(darwin.AF_INET),
+			sin_addr   = {127, 0, 0, 1},
+		}
+		endpoint := nw_endpoint_create_address(&addr)
+		if endpoint == nil do return nil
+		defer nw_release(endpoint)
+		configure := wss_fixture_block(f, rawptr(wss_fixture_server_tls))
+		if configure == nil do return nil
+		defer wss_block_release(configure)
+		parameters := nw_parameters_create_secure_tcp(configure, _nw_parameters_configure_protocol_default_configuration)
+		if parameters == nil do return nil
+		defer nw_release(parameters)
+		nw_parameters_set_local_endpoint(parameters, endpoint)
+		nw_parameters_set_required_interface_type(parameters, NW_INTERFACE_LOOPBACK)
+		state := wss_fixture_block(f, rawptr(wss_fixture_listener_state))
+		if state == nil do return nil
+		defer wss_block_release(state)
+		accept := wss_fixture_block(f, rawptr(wss_fixture_accept))
+		if accept == nil do return nil
+		defer wss_block_release(accept)
+		f.listener = nw_listener_create(parameters)
+		if f.listener == nil do return nil
+		nw_listener_set_queue(f.listener, f.queue)
+		nw_listener_set_state_changed_handler(f.listener, state)
+		nw_listener_set_new_connection_handler(f.listener, accept)
+		nw_listener_start(f.listener)
+		if dispatch_semaphore_wait(f.ready, dispatch_time(0, i64(WSS_TEST_LIMIT))) != 0 do return nil
+		f.port    = int(nw_listener_get_port(f.listener))
+		listening = f.port != 0
+		return f if listening else nil
+	}
+
+	@(private)
+	wss_fixture_stop :: proc(f: ^Wss_Fixture) {
+		if f.queue != nil { dispatch_sync_f(f.queue, f, wss_fixture_cancel) }
+		wss_fixture_release(f)
+	}
+
+	@(private = "file")
+	wss_fixture_cancel :: proc "c" (data: rawptr) {
+		f := (^Wss_Fixture)(data)
+		if f.listener != nil {
+			nw_listener_cancel(f.listener)
+			nw_release(f.listener)
+			f.listener = nil
+		}
+		if f.connection != nil {
+			nw_connection_cancel(f.connection)
+			nw_release(f.connection)
+			f.connection = nil
+		}
+	}
+
+	@(private = "file")
+	wss_fixture_server_tls :: proc "c" (block: ^Wss_Fixture_Block, tls: rawptr) {
+		options := nw_tls_copy_sec_protocol_options(tls)
+		if options == nil do return
+		defer os_release(options)
+		identity := sec_identity_create(block.fixture.identity)
+		if identity == nil do return
+		defer os_release(identity)
+		sec_protocol_options_set_local_identity(options, identity)
+	}
+
+	@(private = "file")
+	wss_fixture_listener_state :: proc "c" (block: ^Wss_Fixture_Block, state: i32, _: rawptr) {
+		if state == 2 || state == 3 { _ = dispatch_semaphore_signal(block.fixture.ready) }
+	}
+
+	@(private = "file")
+	wss_fixture_accept :: proc "c" (block: ^Wss_Fixture_Block, connection: rawptr) {
+		context = {}
+		f      := block.fixture
+		if f.listener == nil || f.connection != nil {
+			nw_connection_cancel(connection)
+			return
+		}
+		nw_retain(connection)
+		f.connection = connection
+		nw_connection_set_queue(connection, f.queue)
+		nw_connection_start(connection)
+		wss_fixture_read(f)
+	}
+
+	@(private = "file")
+	wss_fixture_read :: proc(f: ^Wss_Fixture) {
+		room := len(f.request) - f.request_size
+		if room == 0 do return
+		read := wss_fixture_block(f, rawptr(wss_fixture_request))
+		if read == nil do return
+		defer wss_block_release(read)
+		nw_connection_receive(f.connection, 1, u32(room), read)
+	}
+
+	@(private = "file")
+	wss_fixture_request :: proc "c" (block: ^Wss_Fixture_Block, data, _: rawptr, complete: bool, error: rawptr) {
+		context = {}
+		f      := block.fixture
+		if f.connection == nil || data == nil || error != nil do return
+		f.saw_http.store(true, .Release)
+		bytes: ^u8
+		size: uint
+		mapped := dispatch_data_create_map(data, &bytes, &size)
+		if mapped == nil do return
+		defer dispatch_release(mapped)
+		if bytes == nil || size > uint(len(f.request) - f.request_size) do return
+		copy(f.request[f.request_size:], ([^]u8)(bytes)[:int(size)])
+		f.request_size += int(size)
+		head := string(f.request[:f.request_size])
+		end  := strings.index_string(head, "\r\n\r\n")
+		if end < 0 {
+			if !complete { wss_fixture_read(f) }
+			return
+		}
+		if !strings.has_prefix(head, "GET /fixture HTTP/1.1\r\n") do return
+		headers      := headers_parse(head[:end], context.temp_allocator)
+		key, has_key := header_value(headers, "Sec-WebSocket-Key")
+		protocol, offered := header_value(headers, "Sec-WebSocket-Protocol")
+		if !has_key || !offered || protocol != "fixture.wss" do return
+		answer   := fmt.temp("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\nSec-WebSocket-Protocol: fixture.wss\r\n\r\n\x81\x05hello", http_test_accept_value(key))
+		response := dispatch_data_create(raw_data(answer), uint(len(answer)), nil, nil)
+		if response == nil do return
+		defer dispatch_release(response)
+		sent := wss_fixture_block(f, rawptr(wss_fixture_sent))
+		if sent == nil do return
+		defer wss_block_release(sent)
+		nw_connection_send(f.connection, response, _nw_content_context_default_message, true, sent)
+	}
+
+	@(private = "file")
+	wss_fixture_sent :: proc "c" (_: ^Wss_Fixture_Block, _: rawptr) {}
+
+	@(private = "file")
+	Wss_Fixture_Block :: struct {
+		isa: rawptr,
+		flags, reserved: i32,
+		invoke:     rawptr,
+		descriptor: ^Wss_Fixture_Block_Descriptor,
+		fixture:    ^Wss_Fixture,
+	}
+
+	@(private = "file")
+	Wss_Fixture_Block_Descriptor :: struct {
+		reserved, size: uint,
+		copy:    proc "c" (destination, source: ^Wss_Fixture_Block),
+		dispose: proc "c" (block: ^Wss_Fixture_Block),
+	}
+
+	@(private = "file")
+	wss_fixture_block :: proc(f: ^Wss_Fixture, invoke: rawptr) -> rawptr {
+		DESCRIPTOR :: Wss_Fixture_Block_Descriptor {
+			size = size_of(Wss_Fixture_Block), copy = wss_fixture_capture, dispose = wss_fixture_dispose,
+		}
+		block := Wss_Fixture_Block {isa = &wss_stack_block, flags = 1 << 25, .invoke, descriptor = &DESCRIPTOR, fixture = f}
+		return wss_block_copy(&block)
+	}
+
+	@(private = "file")
+	wss_fixture_capture :: proc "c" (_: ^Wss_Fixture_Block, source: ^Wss_Fixture_Block) {
+		_ = source.fixture.refs.add(1, .Relaxed)
+	}
+
+	@(private = "file")
+	wss_fixture_dispose :: proc "c" (block: ^Wss_Fixture_Block) {
+		context = {}
+		wss_fixture_release(block.fixture)
+	}
+
+	@(private = "file")
+	wss_fixture_release :: proc(f: ^Wss_Fixture) {
+		if f.refs.sub(1, .Acq_Rel) != 1 do return
+		if f.ready != nil { dispatch_release(f.ready) }
+		if f.queue != nil { dispatch_release(f.queue) }
+		if f.anchor != nil { CFRelease(f.anchor) }
+		CFRelease(f.identity)
+		memory.free(f, os.heap_allocator())
+	}
+
+	@(test)
+	darwin_wss_fixture_checks_upgrade_and_trust :: proc(t: ^testing.T) {
+		identity, anchor := wss_fixture_certificates(t)
+		if identity == nil do return
+		defer CFRelease(identity)
+		defer CFRelease(anchor)
+
+		// A refused TLS connection must carry a Security.framework error, even though the public API reports .Unreachable.
+		CASES :: [3]struct { name, host: string, trusted: bool } {
+			{"trusted", "127.0.0.1", true},
+			{"untrusted", "127.0.0.1", false},
+			{"wrong name", "localhost", true},
+		}
+
+		for example in CASES {
+			f := wss_fixture_listen(identity, anchor if example.trusted else nil)
+			if !testing.expectf(t, f != nil, "{}: start the loopback TLS listener", example.name) do return
+			defer wss_fixture_stop(f)
+			wss_test_fixture = f
+			s, err := ws_connect(fmt.temp("wss://{}:{}/fixture", example.host, f.port), {
+					headers = {{"Sec-WebSocket-Protocol", "fixture.wss"}},
+					timeout = WSS_TEST_LIMIT,
+				})
+			wss_test_fixture = nil
+			defer ws_close(s)
+
+			trust_code := f.trust_code.load(.Acquire)
+			switch example.name {
+			case "trusted":
+				testing.expect_value(t, trust_code, 0)
+				if testing.expect_value(t, err, Error.None) && testing.expect(t, s != nil) {
+					message, received := ws_recv(s, WSS_TEST_LIMIT)
+					testing.expect_value(t, received, Error.None)
+					testing.expect_value(t, message.kind, Message_Kind.Text)
+					testing.expect_value(t, string(message.data), "hello")
+				}
+				testing.expect(t, f.saw_http.load(.Acquire), "the fixture received the upgrade request over TLS")
+			case "untrusted", "wrong name":
+				rejected := trust_code == ERR_SEC_CREATE_CHAIN_FAILED || trust_code == ERR_SEC_NOT_TRUSTED
+				if example.trusted { rejected = trust_code == ERR_SEC_HOST_NAME_MISMATCH }
+				testing.expectf(t, rejected, "{}: Security.framework returned {}", example.name, trust_code)
+				testing.expectf(t, s == nil && err == .Unreachable, "{}: WebSocket connect returned {}", example.name, err)
+				testing.expectf(t, !f.saw_http.load(.Acquire), "{}: the fixture saw HTTP after TLS refusal", example.name)
+			}
+		}
+	}
+
+	@(private = "file")
+	wss_fixture_certificates :: proc(t: ^testing.T) -> (identity, anchor: rawptr) {
+		dir, err := os.make_directory_temp("", "trame-wss-*", context.temp_allocator)
+		if !testing.expect_value(t, err, os.Error.None) do return nil, nil
+		defer testing.expect_value(t, os.remove_all(dir), os.Error.None)
+
+		CONFIG :: `[req]
+prompt = no
+distinguished_name = root_name
+[root_name]
+CN = Trame WSS Fixture CA
+[ca]
+basicConstraints = critical,CA:true
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+[server]
+basicConstraints = critical,CA:false
+keyUsage = critical,digitalSignature,keyEncipherment
+extendedKeyUsage = serverAuth
+subjectAltName = IP:127.0.0.1
+authorityKeyIdentifier = keyid
+`
+		config_error := os.write_entire_file(fmt.temp("{}/openssl.cnf", dir), transmute([]u8)(CONFIG))
+		if !testing.expect_value(t, config_error, os.Error.None) do return nil, nil
+
+		// Use a private, short-lived chain and an export format that the system importer supports.
+		PASSWORD :: "trame-fixture"
+		commands := [][]string {
+			{"/usr/bin/openssl", "req", "-new", "-x509", "-newkey", "rsa:2048", "-nodes", "-sha256", "-days", "2", "-keyout", "ca.key", "-out", "ca.pem", "-config", "openssl.cnf", "-extensions", "ca"},
+			{"/usr/bin/openssl", "req", "-new", "-newkey", "rsa:2048", "-nodes", "-sha256", "-keyout", "server.key", "-out", "server.csr", "-subj", "/CN=127.0.0.1", "-config", "openssl.cnf"},
+			{"/usr/bin/openssl", "x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "1", "-out", "server.pem", "-days", "2", "-sha256", "-extfile", "openssl.cnf", "-extensions", "server"},
+			{"/usr/bin/openssl", "x509", "-in", "ca.pem", "-out", "ca.der", "-outform", "DER"},
+			{"/usr/bin/openssl", "pkcs12", "-export", "-in", "server.pem", "-inkey", "server.key", "-out", "server.p12", "-passout", "pass:" + PASSWORD, "-keypbe", "PBE-SHA1-3DES", "-certpbe", "PBE-SHA1-3DES", "-macalg", "sha1"},
+		}
+
+		for command in commands {
+			if !wss_fixture_openssl(t, dir, command) do return nil, nil
+		}
+
+		root := wss_fixture_cf_data(t, dir, "ca.der")
+		if root == nil do return nil, nil
+		defer CFRelease(root)
+		source := wss_fixture_cf_data(t, dir, "server.p12")
+		if source == nil do return nil, nil
+		defer CFRelease(source)
+		identity = wss_fixture_import(t, source, PASSWORD)
+		if identity == nil do return nil, nil
+		anchor = SecCertificateCreateWithData(nil, root)
+		if !testing.expect(t, anchor != nil, "read the fixture root certificate") {
+			CFRelease(identity)
+			return nil, nil
+		}
+		return identity, anchor
+	}
+
+	@(private = "file")
+	wss_fixture_openssl :: proc(t: ^testing.T, dir: string, command: []string) -> bool {
+		child, err := os.process_start({.command, working_dir = dir})
+		if !testing.expect_value(t, err, os.Error.None) do return false
+		defer testing.expect_value(t, os.process_close(&child), os.Error.None)
+		state, wait := os.process_wait(&child, WSS_TEST_LIMIT)
+		if wait == .Timeout {
+			_    = os.process_kill(&child)
+			_, _ = os.process_wait(&child, WSS_TEST_LIMIT)
+		}
+		return testing.expectf(t, wait == .None && state.exit_code == 0, "openssl {}: wait {}, exit {}", command[1], wait, state.exit_code)
+	}
+
+	@(private = "file")
+	wss_fixture_cf_data :: proc(t: ^testing.T, dir, name: string) -> rawptr {
+		bytes, err := os.read_entire_file(fmt.temp("{}/{}", dir, name), context.temp_allocator)
+		if !testing.expect_value(t, err, os.Error.None) do return nil
+		data := CFDataCreate(nil, raw_data(bytes), len(bytes))
+		if !testing.expectf(t, data != nil, "read fixture data from {}", name) do return nil
+		return data
+	}
+
+	@(private = "file")
+	wss_fixture_import :: proc(t: ^testing.T, source: rawptr, password: cstring) -> rawptr {
+		// Resolve the macOS 15 option at runtime because the test executable still links for macOS 13.
+		in_memory := (^rawptr)(wss_fixture_dlsym(transmute(rawptr) int(-2), "kSecImportToMemoryOnly")) // RTLD_DEFAULT
+		if !testing.expect(t, in_memory != nil && in_memory^ != nil, "Security.framework supports in-memory PKCS#12 import") do return nil
+		passphrase := CFStringCreateWithCString(nil, password, 0x08000100) // UTF-8
+		if !testing.expect(t, passphrase != nil, "create the PKCS#12 passphrase") do return nil
+		defer CFRelease(passphrase)
+		keys    := [kSecImportExportPassphrase, in_memory^]
+		values  := [passphrase, kCFBooleanTrue]
+		options := CFDictionaryCreate(nil, raw_data(keys[:]), raw_data(values[:]), len(keys), &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+		if !testing.expect(t, options != nil, "create the in-memory import options") do return nil
+		defer CFRelease(options)
+		items: rawptr
+		status := SecPKCS12Import(source, options, &items)
+		defer if items != nil { CFRelease(items) }
+		if !testing.expect_value(t, status, i32(0)) do return nil
+		if !testing.expect(t, items != nil && CFArrayGetCount(items) == 1, "import one fixture identity") do return nil
+		identity := CFDictionaryGetValue(CFArrayGetValueAtIndex(items, 0), kSecImportItemIdentity)
+		if !testing.expect(t, identity != nil, "read the fixture identity") do return nil
+		return CFRetain(identity)
+	}
+}

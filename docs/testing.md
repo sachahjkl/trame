@@ -16,6 +16,9 @@ The debug `scenarios` step also runs this file as part of the full package.
 
 On an isolated `macos-26` GitHub runner, run `./build/trame desktop_tests appkit`.
 The command checks AppKit, Metal pixels, package metadata and HTTP over loopback.
+The WSS tests use a local server. Only the test connection trusts the temporary authority.
+Check the negotiated subprotocol and received frame. Check that the client rejects an untrusted chain and a mismatched host before sending HTTP.
+The clipboard test uses a private pasteboard. It changes the generation before and after queue admission.
 It checks task replies with a full queue, file picker writes after window destruction and selection across prepared table updates.
 The process tests start isolated children without a terminal. They check independent sessions and group signals after the leader exits.
 The RPC tests check both framing formats, deadlines and cancellation when another process holds a pipe open.
