@@ -20,6 +20,9 @@ The SDK version can differ from the deployment target.
 On the isolated macOS 26 runner, add `-finder-test:build/galerietool` to package a debug build of Galerie.
 The command signs a temporary `.app` and runs `build/galerietool finder-test` with that bundle.
 If the test passes, it runs `build/galerietool build release` and checks the new executable's signature and version.
+The first line of `--version` must contain the executable or bundle name and the exact package version.
+Build details can follow in parentheses, as in `My App 1.2.3 (abc123)`. Trame ignores later lines.
+The release build must replace the development executable with a different binary.
 An unchanged executable fails the check. Only the release bundle enters the disk image.
 Use `-launch-test` to check the installed release after the disk image is detached.
 

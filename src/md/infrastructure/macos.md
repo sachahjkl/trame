@@ -167,6 +167,8 @@ The WindowServer test remains independent: the renderer can capture a frame with
 Package one signed application. Test a copy from the mounted disk image after detaching it.
 Keep the Finder debug bundle in its own temporary directory. Give that path only to the fixture command.
 Require a new release executable before staging the disk image. The default development build can include DevTools.
+Compare the release version to the package metadata. A program can print its display name or its executable name.
+Match the complete version before optional parenthesized build details. Later lines cannot replace the first line.
 Compare the Mach-O deployment target with the plist so testing on a newer runner cannot hide a mismatch.
 Use the same check for packaged binaries and standalone test executables. Reject additional architectures,
 non-system dependencies and signatures other than valid ad hoc signatures. The SDK version can differ from the minimum.
