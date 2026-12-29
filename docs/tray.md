@@ -2,7 +2,8 @@
 
 An icon in the notification area (the "system tray") with a tooltip, a menu and notifications. The API is the
 toolkit's (`src/platform/tray.fm`); Windows implements it with `Shell_NotifyIconW` version 4 (`tray_win32.fm`), Linux with StatusNotifierItem and
-`org.freedesktop.Notifications` over D-Bus (`tray_linux.fm`); other systems answer "not supported" (`tray_stub.fm`: `tray_create` returns nil, the other calls do nothing).
+`org.freedesktop.Notifications` over D-Bus (`tray_linux.fm`). macOS uses AppKit's `NSStatusItem` (`tray_darwin.fm`).
+Other systems answer "not supported": `tray_create` returns nil and the other calls do nothing.
 
 ```formula
 tray := platform.tray_create(app.win, #load("chat.png"), "Chat")
@@ -29,9 +30,9 @@ platform.tray_notify(tray, {title = "Ada", body = "Lunch?", icon = .App})
 |---|---|
 | `tray_create(w, icon_png = nil, tooltip = "") -> ^Tray` | adds the icon; `w` (which may stay hidden) receives its notifications; nil icon: the exe's |
 | `tray_set_icon(t, png)`, `tray_set_icon_rgba(t, rgba, size)` | another icon (a PNG file's bytes; straight RGBA pixels) |
-| `tray_set_tooltip(t, text)` | 127 UTF-16 units at most (cut at a character's boundary) |
+| `tray_set_tooltip(t, text)` | changes the tooltip; Windows limits it to 127 UTF-16 units |
 | `tray_set_menu(t, items)` | the menu a right click or the menu key opens (`Tray.auto_menu`, on by default); items, separators, check and radio marks, disabled, default (bold) items, submenus; a deep copy |
-| `tray_show_menu(t) -> (id, ok)` | opens the menu at the pointer from the app (after a left click, say); blocks in the system's menu loop |
+| `tray_show_menu(t) -> (id, ok)` | opens the native menu where the backend supports it; call between frames |
 | `tray_poll(t) -> []Tray_Event` | what happened since the previous call |
 | `tray_notify(t, Tray_Notify)` | a notification from the icon: title, body, icon (none, info, warning, error, the app's), silent, quiet time. Linux: shown by `notify`'s code, info is a low urgency and error a critical one. A notification with no icon and with buttons: [notifications.md](notifications.md) |
 | `tray_destroy(t)` | removes the icon; `destroy_window` removes the icons of the window |
@@ -43,6 +44,26 @@ The menu only shows them: the program binds the keys itself (`hotkey_register`, 
 - Linux: dbusmenu's `shortcut` property (`aas`): the modifiers by dbusmenu's names (`Control`, `Alt`, `Shift`,
   `Super`), then the key's XKB keysym name (`Print`, `q`, `F5`). `dbusmenu_shortcut(text)` makes that list. A text
   that `hotkey_parse` refuses is not sent. The panel decides whether it shows the shortcut.
+- macOS: shows the shortcut text next to the title. It does not install an AppKit key equivalent.
+
+## macOS menu bar
+
+Use the tray API on the AppKit thread. Give `tray_create` a native window. It can stay hidden.
+A primary click queues `Click`. If `auto_menu` is true, a secondary click or Control-click opens the menu at the button.
+An automatic menu choice queues one `Menu_Item` event and wakes the owner. Poll the tray even when its window is hidden.
+If you call `tray_show_menu`, the selection returns directly and does not also queue a `Menu_Item`.
+The call returns `ok = false` if there is no menu or the user cancels it.
+
+An empty PNG selects the application icon. AppKit draws PNG and RGBA icons at a menu-bar size and keeps their colors.
+If creation fails, `tray_create` returns nil. If an icon or tooltip update fails, its setter returns false.
+A failed icon update keeps the previous image. Destroying the owner removes its status items and disconnects their actions.
+The status item does not send notifications: `tray_notify` returns false.
+Positions in tray events use the top-down AppKit desktop coordinates used by the platform window API.
+
+The `darwin_status_` tests run on the isolated macOS runner with `TRAME_DARWIN_DESKTOP_TEST=true`.
+They exercise the native status button and menus without sending mouse events. Do not run them on a personal desktop.
+
+## Linux and Windows
 
 On Linux, `GetLayout` and `GetGroupProperties` use the same menu IDs for a revision. The root has ID `0`.
 An empty property list selects all non-default properties. `GetGroupProperties` skips unknown IDs. An empty ID list

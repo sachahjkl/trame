@@ -97,6 +97,8 @@ same size are told apart by it, where a window's size cannot. "" before then, an
 After polling, compare `display_info(w).serial` with the last value for that window. When it changes, read
 `monitor_size(w)` again. A move or display reconfiguration can change the serial without changing the rate.
 Wayland reports output changes instead of global moves. Several events can share one cache update.
+On X11, `display_info` caches the size of the monitor under the window center. On Wayland, it uses the
+logical size of the fastest entered output. Without output information, `monitor_size` uses the default screen.
 `display_invalidate(w)` forces a refresh for a native window. Repeated reads alone leave the serial unchanged.
 
 **An offscreen window's machine** (`virtual.fm`) — `virtual_screen_set`, `virtual_screen`: the screen `monitor_size` and `display_info` answer for it; its input comes through `inject_event`, its cursor is `w.cursor`, its clipboard the process's store: nothing of the machine it runs on is read or written.
@@ -200,8 +202,9 @@ That text is English, for a file. `key_english(key)` gives a key's name in Engli
 `Key`, a `Hotkey` or keys written in English ("Maj+Impr. écran" in French): [commands.md](commands.md#a-keys-text).
 `ui.hotkey_field` records one from the keys pressed (a click, then the keys): a key Key does not name comes as a
 `Key_Press` with its character (`Event.char`).
-Windows: `RegisterHotKey` (false when another program holds the combination). Linux: none (false): the compositor binds
-shortcuts to commands. `send_hotkey(w, hk)` is the other way: it presses `hk` for whatever window has the keyboard (another
+Windows and macOS deliver registered combinations even to hidden windows. On macOS, reserved or conflicting combinations
+return false. See [shortcuts.md](shortcuts.md#macos). On Linux this API returns false. Use the shortcut service or bind
+commands in the compositor. `send_hotkey(w, hk)` is the other way: it presses `hk` for whatever window has the keyboard (another
 program's: a clipboard history pastes with Ctrl+V into the program it was called from). Windows: `SendInput`. Wayland: a
 virtual keyboard of the seat (`zwp_virtual_keyboard_v1`, with a keymap that has the key alone; false when the compositor
 has none); the window's thread calls it. X11: false.
@@ -238,6 +241,15 @@ installed := platform.set_menu_commands(w, {
 ```
 
 If `installed` is true, omit the in-window menu button. The active window supplies the commands in the macOS menu bar.
+
+On macOS, call `platform.set_resident_window(w)` on the main thread to register one native window.
+If another owner exists, registration fails. To unregister, pass `nil` or destroy the owner.
+When no window is key, the menu uses the owner's commands after the next event poll.
+After each poll, read `platform.take_resident_reopen(w)` and `platform.take_resident_quit(w)` even when hidden.
+Each call consumes one pending flag. Repeated requests coalesce. A Dock reopen first restores a minimized document.
+If no document is available, the owner receives the reopen request. Quit cancels immediate termination.
+The application must confirm changes, save and exit, or continue if the user cancels.
+
 `platform.Menu_Group` selects `.Application`, `.File`, `.Edit`, `.View`, `.Go`, `.Window` or `.Help`.
 Use `platform.Menu_Command` fields `checked`, `disabled` and `separator` for item state.
 AppKit already supplies About, Hide, Quit, standard editing actions and window management.

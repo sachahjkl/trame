@@ -1,0 +1,133 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:strings"
+
+@(private = "file") darwin_status_menu_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+#foreign darwin_status_menu_runtime {
+	@(link_name = "objc_msgSend", private = "file")
+	darwin_status_popup :: proc "c" (menu, selector, item: rawptr, at: Darwin_Point, view: rawptr) -> bool ---
+	@(link_name = "objc_msgSend", private = "file")
+	darwin_status_objects :: proc "c" (receiver, selector, first, second: rawptr) -> rawptr ---
+}
+
+@(private)
+tray_menu_changed :: proc(_: ^Tray) {} // Take a fresh model when the menu opens.
+
+@(private = "file")
+darwin_status_bold :: proc(item, title: rawptr) {
+	font := darwin_object_double(darwin_class("NSFont"), darwin_sel("boldSystemFontOfSize:"), 0)
+	if font == nil do return
+	style := darwin_status_objects(darwin_class("NSDictionary"), darwin_sel("dictionaryWithObject:forKey:"),
+		font, darwin_string("NSFont"))
+	allocated := darwin_object(darwin_class("NSAttributedString"), darwin_sel("alloc"))
+	label     := darwin_status_objects(allocated, darwin_sel("initWithString:attributes:"), title, style)
+	darwin_set_object(item, darwin_sel("setAttributedTitle:"), label)
+	darwin_release(label)
+}
+
+@(private)
+darwin_status_make_menu :: proc(target: rawptr, items: []Tray_Menu_Item) -> rawptr {
+	menu := darwin_with_object(darwin_object(darwin_class("NSMenu"), darwin_sel("alloc")),
+		darwin_sel("initWithTitle:"), darwin_string(""))
+	if menu == nil do return nil
+	ready := false
+	defer if !ready do darwin_release(menu)
+	darwin_set_bool(menu, darwin_sel("setAutoenablesItems:"), false)
+
+	for entry in items {
+		if entry.kind == .Separator {
+			separator := darwin_object(darwin_class("NSMenuItem"), darwin_sel("separatorItem"))
+			darwin_set_object(menu, darwin_sel("addItem:"), separator)
+			continue
+		}
+		label := entry.text
+		if entry.shortcut != "" {
+			label = strings.concatenate([]string {label, "   ", entry.shortcut}, context.temp_allocator) or_else label
+		}
+		title := darwin_string(label)
+		if title == nil do return nil
+		action := len(entry.children) == 0 ?darwin_sel(DARWIN_STATUS_COMMAND): nil
+		item := darwin_menu_item_init(darwin_object(darwin_class("NSMenuItem"), darwin_sel("alloc")),
+			darwin_sel("initWithTitle:action:keyEquivalent:"), title, action, darwin_string(""))
+		if item == nil do return nil
+		darwin_set_object(menu, darwin_sel("addItem:"), item)
+		darwin_release(item)
+		if entry.default { darwin_status_bold(item, title) }
+		if entry.kind == .Check || entry.kind == .Radio {
+			darwin_set_unsigned(item, darwin_sel("setState:"), uint(entry.checked ?1: 0))
+		}
+		if entry.kind == .Radio {
+			dot := darwin_status_objects(darwin_class("NSImage"),
+				darwin_sel("imageWithSystemSymbolName:accessibilityDescription:"), darwin_string("circle.fill"), nil)
+			dot = darwin_object(dot, darwin_sel("copy"))
+			if dot != nil {
+				darwin_set_size(dot, darwin_sel("setSize:"), {8, 8})
+				darwin_set_object(item, darwin_sel("setOnStateImage:"), dot)
+				darwin_release(dot)
+			}
+		}
+		if action == nil {
+			submenu := darwin_status_make_menu(target, entry.children)
+			if submenu == nil do return nil
+			darwin_set_object(item, darwin_sel("setSubmenu:"), submenu)
+			darwin_release(submenu)
+		} else {
+			darwin_set_unsigned(item, darwin_sel("setTag:"), uint(entry.id))
+			darwin_set_object(item, darwin_sel("setTarget:"), target)
+		}
+		darwin_set_bool(item, darwin_sel("setEnabled:"), !entry.disabled)
+	}
+
+	ready = true
+	return menu
+}
+
+@(private)
+darwin_status_selected :: proc "c" (target, _: rawptr, item: rawptr) {
+	context = {}
+	t      := darwin_status_owner(target)^
+	if t == nil || t.popup == nil || t.selection != nil || !darwin_bool(item, darwin_sel("isEnabled")) do return
+	menu := darwin_object(item, darwin_sel("menu"))
+
+	for menu != nil && menu != t.popup { menu = darwin_object(menu, darwin_sel("supermenu")) }
+
+	if menu != t.popup do return
+	id         := int(darwin_unsigned(item, darwin_sel("tag")))
+	t.selection = id
+	if pos, queued := t.popup_event.?; queued { darwin_status_push(t, { kind = .Menu_Item, item = id, .pos }) }
+}
+
+tray_show_menu :: proc(t: ^Tray) -> (id: int, ok: bool) {
+	return darwin_status_show_menu(t, nil)
+}
+
+@(private)
+darwin_status_show_menu :: proc(t: ^Tray, popup_event: Maybe([2]i32)) -> (id: int, ok: bool) {
+	if t == nil || !t.added || t.popup != nil || t.menu.count == 0 do return 0, false
+	if darwin_object(t.button, darwin_sel("window")) == nil do return 0, false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	// AppKit can close the owner during menu tracking.
+	target := darwin_retain(t.action_target)
+	button := darwin_retain(t.button)
+	defer darwin_release(target)
+	defer darwin_release(button)
+	menu := darwin_status_make_menu(target, collections.to_slice(&t.menu))
+	if menu == nil do return 0, false
+	defer darwin_release(menu)
+	t.popup, t.selection, t.popup_event = menu, nil, popup_event
+	bounds := darwin_rect(button, darwin_sel("bounds"))
+	at     := bounds.origin
+	if darwin_bool(button, darwin_sel("isFlipped")) { at.y += bounds.size.height }
+	darwin_set_bool(button, darwin_sel("highlight:"), true)
+	defer darwin_set_bool(button, darwin_sel("highlight:"), false)
+	_     = darwin_status_popup(menu, darwin_sel("popUpMenuPositioningItem:atLocation:inView:"), nil, at, button)
+	live := darwin_status_owner(target)^
+	if live == nil do return 0, false
+	choice := live.selection
+	live.popup, live.selection, live.popup_event = nil, nil, nil
+	id, ok = choice.?
+	return
+}

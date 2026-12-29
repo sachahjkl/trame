@@ -89,6 +89,8 @@ AppKit owns the application event queue. A window owns its view and its CAMetalL
 notification invalidates the cache even when both screens run at the same rate. Inspecteur also needs the
 pixel dimensions. A renderer can refresh the cache first, so applications compare serials instead of reading
 a transient dirty flag. On Wayland, output membership changes replace global position notifications.
+On Linux, cache the dimensions of the same output that supplies the refresh rate. Reuse the RandR reply
+or the compositor's output geometry. A separate query can disagree with the mode used for pacing.
 Opening a window prepares its layer without ordering it on screen. Applications can initialize
 the renderer before showing the window. A hidden startup must never take focus.
 The renderer borrows the layer through `Surface_Handles.surface` with backend `.Metal`.
@@ -102,6 +104,10 @@ so the compositor receives layer changes even when the application has no more i
 A worker posts one application-defined wake event per pending window wake.
 Closing a native window and quitting from the application menu request closure from the host.
 On a Dock reopen, unhide the application first. If no window is visible, restore one minimized document.
+Resident applications can name one hidden owner. If no document can reopen, the owner decides what to show.
+With no key window the owner supplies menu commands. A native panel keeps control while it is key.
+Quit wakes the owner and leaves every editor intact until the application confirms and saves its work.
+Coalesce repeated requests until the owner reads them. Never run application logic inside an AppKit delegate.
 Never reveal an overlay, a window the application ordered out or a window awaiting closure.
 An explicit raise, such as launch forwarding from a second instance, restores its target before bringing it to the front.
 AppKit keeps each window open until the host decides to destroy it.

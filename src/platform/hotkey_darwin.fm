@@ -1,0 +1,117 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:os"
+
+darwin_hotkey_carbon :: #foreign "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"
+
+Darwin_Hotkey_Result :: enum { Bound, Taken, Refused, Unavailable }
+
+Darwin_Hotkey_Binding :: struct {
+	window:  ^Window,
+	id:      int,
+	ref:     rawptr,
+	combo:   Darwin_Hotkey_Combo,
+	pressed: bool,
+}
+
+Darwin_Hotkey_ID :: struct { signature, serial: u32 }
+Darwin_Hotkey_Event_Type :: struct { class, kind: u32 }
+
+DARWIN_HOTKEY_SIGNATURE :: 0x5452484b // 'TRHK'
+DARWIN_HOTKEY_CLASS :: 0x6b657962 // 'keyb'
+DARWIN_HOTKEY_PARAMETER :: 0x2d2d2d2d // '----'
+DARWIN_HOTKEY_PARAMETER_TYPE :: 0x686b6964 // 'hkid'
+DARWIN_HOTKEY_PRESS :: 5
+DARWIN_HOTKEY_RELEASE :: 6
+DARWIN_HOTKEY_NOT_HANDLED :: -9874
+DARWIN_HOTKEY_EXISTS :: -9878
+DARWIN_HOTKEY_EXCLUSIVE :: 1
+
+#foreign darwin_hotkey_carbon {
+	GetEventDispatcherTarget :: proc "c" () -> rawptr ---
+	InstallEventHandler :: proc "c" (target: rawptr, handler: proc "c" (rawptr, rawptr, rawptr) -> i32, count: u32, types: ^Darwin_Hotkey_Event_Type, user: rawptr, result: ^rawptr) -> i32 ---
+	RegisterEventHotKey :: proc "c" (key, modifiers: u32, identifier: Darwin_Hotkey_ID, target: rawptr, options: u32, result: ^rawptr) -> i32 ---
+	UnregisterEventHotKey :: proc "c" (hotkey: rawptr) -> i32 ---
+	GetEventKind :: proc "c" (event: rawptr) -> u32 ---
+	GetEventParameter :: proc "c" (event: rawptr, name, kind: u32, actual_kind: ^u32, size: uint, actual_size: ^uint, out: rawptr) -> i32 ---
+}
+
+hotkey_register :: proc(w: ^Window, id: int, hk: Hotkey) -> bool {
+	return darwin_hotkey_register(w, id, hk) == .Bound
+}
+
+// Keep the refusal separate from a competing registration for the shortcut service.
+darwin_hotkey_register :: proc(w: ^Window, id: int, hk: Hotkey) -> Darwin_Hotkey_Result {
+	if w == nil || w.offscreen || w.window == nil do return .Unavailable
+	combo, ok := darwin_hotkey_combo(hk)
+	if !ok || darwin_hotkey_reserved(combo) do return .Refused
+
+	for entry in darwin_app.hotkeys.entries {
+		if entry.state == .Occupied && (entry.value.combo == combo || (entry.value.window == w && entry.value.id == id)) {
+			return .Taken
+		}
+	}
+
+	target := GetEventDispatcherTarget()
+	if target == nil || darwin_app.hotkey_serial == max(u32) do return .Unavailable
+	if darwin_app.hotkey_handler == nil {
+		events := [2]Darwin_Hotkey_Event_Type {{DARWIN_HOTKEY_CLASS, DARWIN_HOTKEY_PRESS}, {DARWIN_HOTKEY_CLASS, DARWIN_HOTKEY_RELEASE}}
+		if InstallEventHandler(target, darwin_hotkey_event, len(events), &events[0], nil, &darwin_app.hotkey_handler) != 0 do return .Unavailable
+		darwin_app.hotkeys.allocator = os.heap_allocator()
+	}
+
+	darwin_app.hotkey_serial += 1
+	serial := darwin_app.hotkey_serial
+	ref: rawptr
+	result := RegisterEventHotKey(combo.key, combo.mods, {DARWIN_HOTKEY_SIGNATURE, serial}, target, DARWIN_HOTKEY_EXCLUSIVE, &ref)
+	if result == DARWIN_HOTKEY_EXISTS do return .Taken
+	if result != 0 || ref == nil do return .Refused
+	if collections.set(&darwin_app.hotkeys, serial, Darwin_Hotkey_Binding { window = w, .id, .ref, .combo }) != nil {
+		_ = UnregisterEventHotKey(ref)
+		return .Unavailable
+	}
+	return .Bound
+}
+
+hotkey_unregister :: proc(w: ^Window, id: int) {
+	if w == nil do return
+
+	for entry in darwin_app.hotkeys.entries {
+		if entry.state != .Occupied || entry.value.window != w || entry.value.id != id do continue
+		darwin_hotkey_remove(entry.key, entry.value.ref)
+		return
+	}
+}
+
+darwin_hotkeys_destroy :: proc(w: ^Window) {
+	for entry in darwin_app.hotkeys.entries {
+		if entry.state == .Occupied && entry.value.window == w do darwin_hotkey_remove(entry.key, entry.value.ref)
+	}
+}
+
+@(private = "file")
+darwin_hotkey_remove :: proc(serial: u32, ref: rawptr) {
+	_ = collections.remove(&darwin_app.hotkeys, serial)
+	_ = UnregisterEventHotKey(ref)
+}
+
+@(private = "file")
+darwin_hotkey_event :: proc "c" (_: rawptr, event: rawptr, _: rawptr) -> i32 {
+	context = {}
+	id: Darwin_Hotkey_ID
+	if GetEventParameter(event, DARWIN_HOTKEY_PARAMETER, DARWIN_HOTKEY_PARAMETER_TYPE, nil, size_of(id), nil, &id) != 0 ||
+	id.signature != DARWIN_HOTKEY_SIGNATURE do return DARWIN_HOTKEY_NOT_HANDLED
+	binding := collections.get_ptr(&darwin_app.hotkeys, id.serial)
+	if binding == nil do return DARWIN_HOTKEY_NOT_HANDLED
+	if GetEventKind(event) == DARWIN_HOTKEY_RELEASE {
+		binding.pressed = false
+	} else if !binding.pressed {
+		binding.pressed = true
+		darwin_push(binding.window, Event {kind = .Hotkey, hotkey = binding.id})
+		// AppKit can run the Carbon handler during nextEvent without returning an NSEvent.
+		wake(binding.window)
+	}
+	return 0
+}

@@ -1,0 +1,140 @@
+#+build darwin
+#module platform
+
+Darwin_Hotkey_Combo :: struct { key, mods: u32 }
+
+// HIToolbox's modifier bits differ from NSEvent's flags.
+DARWIN_HOTKEY_COMMAND :: 1 << 8
+DARWIN_HOTKEY_SHIFT :: 1 << 9
+DARWIN_HOTKEY_OPTION :: 1 << 11
+DARWIN_HOTKEY_CONTROL :: 1 << 12
+DARWIN_HOTKEY_MODIFIERS :: DARWIN_HOTKEY_COMMAND | DARWIN_HOTKEY_SHIFT | DARWIN_HOTKEY_OPTION | DARWIN_HOTKEY_CONTROL
+
+darwin_hotkey_cf :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+darwin_hotkey_layout_carbon :: #foreign "/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon"
+#foreign darwin_hotkey_cf {
+	@(link_name = "CFRelease") hotkey_cf_release :: proc "c" (object: rawptr) ---
+	CFArrayGetCount :: proc "c" (array: rawptr) -> int ---
+	CFArrayGetValueAtIndex :: proc "c" (array: rawptr, index: int) -> rawptr ---
+	CFBooleanGetValue :: proc "c" (object: rawptr) -> bool ---
+	CFDataGetBytePtr :: proc "c" (data: rawptr) -> rawptr ---
+	CFDictionaryGetValue :: proc "c" (dictionary, key: rawptr) -> rawptr ---
+	CFNumberGetValue :: proc "c" (number: rawptr, kind: int, value: rawptr) -> bool ---
+}
+
+#foreign darwin_hotkey_layout_carbon {
+	CopySymbolicHotKeys :: proc "c" (out: ^rawptr) -> i32 ---
+	TISCopyCurrentKeyboardLayoutInputSource :: proc "c" () -> rawptr ---
+	TISGetInputSourceProperty :: proc "c" (source, key: rawptr) -> rawptr ---
+	kTISPropertyUnicodeKeyLayoutData: rawptr
+	LMGetKbdType :: proc "c" () -> u8 ---
+	UCKeyTranslate :: proc "c" (layout: rawptr, key, action: u16, mods, keyboard, options: u32, dead: ^u32, capacity: uint, length: ^uint, output: ^u16) -> i32 ---
+}
+
+darwin_hotkey_combo :: proc(hk: Hotkey) -> (Darwin_Hotkey_Combo, bool) {
+	// Cliché temporarily registers Escape while scrolling capture is active.
+	if !hotkey_complete(hk) && hk.key != .Escape do return {}, false
+	mods: u32
+	if .Ctrl in hk.mods do mods |= DARWIN_HOTKEY_CONTROL
+	if .Shift in hk.mods do mods |= DARWIN_HOTKEY_SHIFT
+	if .Alt in hk.mods do mods |= DARWIN_HOTKEY_OPTION
+	if hk.super do mods |= DARWIN_HOTKEY_COMMAND
+	if hk.key != .None {
+		for code in 0..<DARWIN_KEY_RECORDS {
+			if darwin_special_key(u16(code)) == hk.key do return { u32(code), mods }, true
+		}
+	}
+	character: rune
+	#partial switch hk.key {
+	case .None: character = hk.char
+	case .A..=.Z: character = 'a' + rune(int(hk.key) - int(Key.A))
+	case .N0..=.N9: character = '0' + rune(int(hk.key) - int(Key.N0))
+	case .Comma: character = ','
+	case .Period: character = '.'
+	case .Slash: character = '/'
+	case .Minus: character = '-'
+	case .Equal: character = '='
+	case .Grave: character = '`'
+	}
+	if character == 0 do return {}, false
+	return darwin_hotkey_layout_combo(character, mods)
+}
+
+@(private = "file")
+darwin_hotkey_layout_combo :: proc(character: rune, mods: u32) -> (Darwin_Hotkey_Combo, bool) {
+	source := TISCopyCurrentKeyboardLayoutInputSource()
+	if source == nil do return {}, false
+	defer hotkey_cf_release(source)
+	data := TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData)
+	if data == nil do return {}, false
+	layout := CFDataGetBytePtr(data)
+	if layout == nil do return {}, false
+	keyboard := u32(LMGetKbdType())
+	shifts   := [2]u32 {0, DARWIN_HOTKEY_SHIFT}
+
+	for shift in shifts {
+		for code in 0..<DARWIN_KEY_RECORDS {
+			if darwin_hotkey_layout_character(layout, u16(code), shift, keyboard) == character {
+				return {u32(code), mods | shift}, true
+			}
+		}
+	}
+
+	return {}, false
+}
+
+@(private = "file")
+darwin_hotkey_layout_character :: proc(layout: rawptr, code: u16, shift, keyboard: u32) -> rune {
+	// Use a single keystroke. A dead key or a multi-character result does not name one character.
+	key_down :: 0
+	no_dead_keys :: 1
+	dead: u32
+	length: uint
+	units: [4]u16
+	if UCKeyTranslate(layout, code, key_down, shift >> 8, keyboard, no_dead_keys, &dead, len(units), &length, &units[0]) != 0 || dead != 0 do return 0
+	if length == 1 do return rune(units[0])
+	if length == 2 && units[0] >= 0xd800 && units[0] <= 0xdbff && units[1] >= 0xdc00 && units[1] <= 0xdfff {
+		return 0x10000 + (rune(units[0] - 0xd800) << 10) + rune(units[1] - 0xdc00)
+	}
+	return 0
+}
+
+darwin_hotkey_reserved :: proc(combo: Darwin_Hotkey_Combo) -> bool {
+	if combo.key == 48 && (combo.mods &~ DARWIN_HOTKEY_SHIFT) == DARWIN_HOTKEY_COMMAND do return true
+	if combo.key == 53 && combo.mods == (DARWIN_HOTKEY_COMMAND | DARWIN_HOTKEY_OPTION) do return true
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	entries: rawptr
+	if CopySymbolicHotKeys(&entries) != 0 || entries == nil do return true
+	defer hotkey_cf_release(entries)
+	code_key    := darwin_string("kHISymbolicHotKeyCode")
+	mods_key    := darwin_string("kHISymbolicHotKeyModifiers")
+	enabled_key := darwin_string("kHISymbolicHotKeyEnabled")
+	cf_signed_32 :: 3
+
+	for index in 0..<CFArrayGetCount(entries) {
+		entry   := CFArrayGetValueAtIndex(entries, index)
+		enabled := CFDictionaryGetValue(entry, enabled_key)
+		if enabled == nil || !CFBooleanGetValue(enabled) do continue
+		code := CFDictionaryGetValue(entry, code_key)
+		mods := CFDictionaryGetValue(entry, mods_key)
+		key_code, flags: u32
+		if code == nil || mods == nil || !CFNumberGetValue(code, cf_signed_32, &key_code) ||
+		!CFNumberGetValue(mods, cf_signed_32, &flags) do continue
+		if combo.key == key_code && combo.mods == darwin_symbolic_hotkey_mods(flags) do return true
+	}
+
+	return false
+}
+
+@(private = "file")
+darwin_symbolic_hotkey_mods :: proc(flags: u32) -> u32 {
+	// System settings also use the window-server modifier bits in symbolic hotkey data.
+	if flags & (DARWIN_COMMAND | DARWIN_SHIFT | DARWIN_OPTION | DARWIN_CONTROL) == 0 do return flags & DARWIN_HOTKEY_MODIFIERS
+	mods: u32
+	if flags & DARWIN_COMMAND != 0 do mods |= DARWIN_HOTKEY_COMMAND
+	if flags & DARWIN_SHIFT != 0 do mods |= DARWIN_HOTKEY_SHIFT
+	if flags & DARWIN_OPTION != 0 do mods |= DARWIN_HOTKEY_OPTION
+	if flags & DARWIN_CONTROL != 0 do mods |= DARWIN_HOTKEY_CONTROL
+	return mods
+}

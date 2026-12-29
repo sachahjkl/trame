@@ -1,0 +1,146 @@
+#+build darwin
+#module shortcuts
+
+#import "../platform"
+#import "std:collections"
+#import "std:memory"
+#import "std:strings"
+
+@(private = "file")
+Darwin_Shortcut :: struct {
+	id:      string,
+	trigger: platform.Hotkey,
+}
+
+@(private = "file")
+Darwin :: struct {
+	list:   collections.Array(Darwin_Shortcut),
+	active: collections.Map(int, string),
+	held, requested: bool,
+}
+
+@(private)
+system_start :: proc(s: ^Service) {
+	window := s.options.window
+	if window == nil || window.offscreen {
+		set_backend(s, .None, false)
+		return
+	}
+	d := memory.new(Darwin, s.allocator) or {
+		set_backend(s, .None, false)
+		return
+	}
+	d.list.allocator, d.active.allocator = s.allocator, s.allocator
+	s.impl = d
+	set_backend(s, .Darwin, false)
+}
+
+@(private)
+system_stop :: proc(s: ^Service) {
+	d := (^Darwin)(s.impl)
+	if d == nil do return
+	window := s.options.window
+	if window.hotkeys_user == rawptr(s) do window.hotkeys_apply, window.hotkeys_user = nil, nil
+	darwin_release_shortcuts(s, d)
+	darwin_forget_shortcuts(s, d)
+	collections.destroy(&d.active)
+	collections.destroy(&d.list)
+	memory.free(d, s.allocator)
+}
+
+@(private)
+system_bind :: proc(s: ^Service, list: []Shortcut) {
+	d := (^Darwin)(s.impl)
+	if d == nil {
+		set_all(s, .Unavailable)
+		return
+	}
+	darwin_release_shortcuts(s, d)
+	darwin_forget_shortcuts(s, d)
+
+	for sc in list {
+		id := strings.clone(sc.id, s.allocator) or {
+			set_status(s, sc.id, .Unavailable, "")
+			continue
+		}
+		if collections.append(&d.list, Darwin_Shortcut { .id, trigger = sc.trigger }) != nil {
+			memory.free(id, s.allocator)
+			set_status(s, sc.id, .Unavailable, "")
+		}
+	}
+
+	if !d.held do darwin_register_shortcuts(s, d)
+}
+
+@(private)
+system_configure :: proc(_: ^Service) -> bool { return false }
+
+@(private)
+system_feed :: proc(s: ^Service, e: platform.Event) -> bool {
+	d := (^Darwin)(s.impl)
+	if d == nil || e.kind != .Hotkey do return false
+	id := collections.get(&d.active, e.hotkey) or { return false }
+	if !d.requested do push_activated(s, id)
+	return true
+}
+
+@(private)
+system_hold :: proc(s: ^Service, held: bool) {
+	d := (^Darwin)(s.impl)
+	if d == nil || d.requested == held do return
+	d.requested = held
+	s.options.window.hotkeys_user, s.options.window.hotkeys_apply = s, darwin_apply_hold
+}
+
+@(private = "file")
+darwin_apply_hold :: proc(user: rawptr) {
+	s := (^Service)(user)
+	d := (^Darwin)(s.impl)
+	if d.held == d.requested do return
+	d.held = d.requested
+	if d.held { darwin_release_shortcuts(s, d) } else { darwin_register_shortcuts(s, d) }
+}
+
+@(private = "file")
+darwin_register_shortcuts :: proc(s: ^Service, d: ^Darwin) {
+	window := s.options.window
+
+	for sc in collections.to_slice(&d.list) {
+		if sc.trigger.key == .None && sc.trigger.char == 0 {
+			set_status(s, sc.id, .No_Keys, "")
+			continue
+		}
+		// New window IDs keep an event already returned by poll from matching a rebind.
+		window.hotkeys_service_id -= 1
+		id   := window.hotkeys_service_id
+		keys := platform.hotkey_text(sc.trigger)
+		switch platform.darwin_hotkey_register(window, id, sc.trigger) {
+		case .Bound:
+			if collections.set(&d.active, id, sc.id) != nil {
+				platform.hotkey_unregister(window, id)
+				set_status(s, sc.id, .Unavailable, "")
+			} else {
+				set_status(s, sc.id, .Bound, keys)
+			}
+		case .Taken: set_status(s, sc.id, .Taken, keys)
+		case .Refused: set_status(s, sc.id, .Refused, "")
+		case .Unavailable: set_status(s, sc.id, .Unavailable, "")
+		}
+	}
+}
+
+@(private = "file")
+darwin_release_shortcuts :: proc(s: ^Service, d: ^Darwin) {
+	for entry in d.active.entries {
+		if entry.state == .Occupied do platform.hotkey_unregister(s.options.window, entry.key)
+	}
+
+	collections.clear(&d.active)
+}
+
+@(private = "file")
+darwin_forget_shortcuts :: proc(s: ^Service, d: ^Darwin) {
+	for sc in collections.to_slice(&d.list) do memory.free(sc.id, s.allocator)
+
+	collections.clear(&d.list)
+}

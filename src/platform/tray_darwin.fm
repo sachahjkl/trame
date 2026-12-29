@@ -1,0 +1,251 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+Native_Tray :: struct {
+	bar, status_item, button, action_target: rawptr,
+	popup:       rawptr,
+	popup_event: Maybe([2]i32),
+	selection:   Maybe(int),
+}
+
+@(private = "file") DARWIN_STATUS_CLASS :: cstring("TrameStatusItemTarget")
+@(private = "file") DARWIN_STATUS_OWNER :: cstring("_trameTray")
+@(private) DARWIN_STATUS_BUTTON :: cstring("trameStatusClick:")
+@(private) DARWIN_STATUS_COMMAND :: cstring("trameStatusCommand:")
+@(private = "file") DARWIN_STATUS_VARIABLE_LENGTH :: -1.0 // NSVariableStatusItemLength.
+@(private = "file") DARWIN_STATUS_IMAGE_POINTS :: 16.0
+@(private = "file") DARWIN_STATUS_LEFT_UP :: 2 // NSEventTypeLeftMouseUp.
+@(private = "file") DARWIN_STATUS_RIGHT_UP :: 4 // NSEventTypeRightMouseUp.
+@(private = "file") DARWIN_STATUS_OTHER_UP :: 26 // NSEventTypeOtherMouseUp.
+@(private = "file") DARWIN_BITMAP_STRAIGHT_ALPHA :: 1 << 1 // NSBitmapFormatAlphaNonpremultiplied.
+
+@(private = "file") darwin_status_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+#foreign darwin_status_runtime {
+	@(link_name = "objc_msgSend", private = "file")
+	darwin_status_bitmap_init :: proc "c" (receiver, selector, planes: rawptr, width, height, bits, samples: int,
+		alpha, planar: bool, space: rawptr, flags: uint, stride, pixel_bits: int) -> rawptr ---
+	@(link_name = "objc_msgSend", private = "file")
+	darwin_status_image_init :: proc "c" (receiver, selector: rawptr, size: Darwin_Size) -> rawptr ---
+}
+
+@(private = "file")
+darwin_status_target_class :: proc() -> rawptr {
+	if class := darwin_class(DARWIN_STATUS_CLASS); class != nil do return class
+	class := objc_allocateClassPair(darwin_class("NSObject"), DARWIN_STATUS_CLASS, 0)
+	if class == nil do return nil
+	if !class_addIvar(class, DARWIN_STATUS_OWNER, size_of(rawptr), DARWIN_POINTER_ALIGNMENT_LOG2, "^v") ||
+	!darwin_method(class, DARWIN_STATUS_BUTTON, rawptr(darwin_status_clicked), "v@:@") ||
+	!darwin_method(class, DARWIN_STATUS_COMMAND, rawptr(darwin_status_selected), "v@:@") {
+		objc_disposeClassPair(class)
+		return nil
+	}
+	objc_registerClassPair(class)
+	return class
+}
+
+@(private)
+darwin_status_owner :: proc(target: rawptr) -> ^^Tray {
+	offset := ivar_getOffset(class_getInstanceVariable(darwin_class(DARWIN_STATUS_CLASS), DARWIN_STATUS_OWNER))
+	return (^^Tray)(uintptr(target) + uintptr(offset))
+}
+
+tray_create :: proc(w: ^Window, icon_png: []u8 = nil, tooltip: string = "") -> ^Tray {
+	if w == nil || w.closed || w.offscreen || w.native.window == nil do return nil
+	if !darwin_bool(darwin_class("NSThread"), darwin_sel("isMainThread")) do return nil
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	image := darwin_status_png(icon_png)
+	if image == nil do return nil
+	defer darwin_release(image)
+	label := darwin_string(tooltip)
+	if label == nil do return nil
+	class := darwin_status_target_class()
+	if class == nil do return nil
+	heap := os.heap_allocator()
+	t    := memory.new(Tray, heap) or { return nil }
+	t.window, t.auto_menu = w, true
+	t.events.allocator, t.menu.allocator = heap, heap
+	t.bar    = darwin_object(darwin_class("NSStatusBar"), darwin_sel("systemStatusBar"))
+	created := false
+	defer if !created do tray_destroy(t)
+	t.tooltip       = strings.clone(tooltip, heap) or { return nil }
+	t.status_item   = darwin_retain(darwin_object_double(t.bar, darwin_sel("statusItemWithLength:"), DARWIN_STATUS_VARIABLE_LENGTH))
+	t.button        = darwin_object(t.status_item, darwin_sel("button"))
+	t.action_target = darwin_object(darwin_object(class, darwin_sel("alloc")), darwin_sel("init"))
+	if t.button == nil || t.action_target == nil do return nil
+	if w.trays.allocator.procedure == nil { w.trays.allocator = heap }
+	collections.append(&w.trays, t) or { return nil }
+	darwin_status_owner(t.action_target)^ = t
+	darwin_set_object(t.button, darwin_sel("setTarget:"), t.action_target)
+	darwin_set_object(t.button, darwin_sel("setAction:"), darwin_sel(DARWIN_STATUS_BUTTON))
+	_ = darwin_at_index(t.button, darwin_sel("sendActionOn:"),
+		(1 << DARWIN_STATUS_LEFT_UP) | (1 << DARWIN_STATUS_RIGHT_UP) | (1 << DARWIN_STATUS_OTHER_UP))
+	darwin_set_unsigned(t.button, darwin_sel("setImagePosition:"), 1) // NSImageOnly.
+	darwin_set_object(t.button, darwin_sel("setImage:"), image)
+	darwin_set_object(t.button, darwin_sel("setToolTip:"), label)
+	darwin_set_object(t.button, darwin_sel("setAccessibilityLabel:"), label)
+	t.added, created = true, true
+	return t
+}
+
+tray_destroy :: proc(t: ^Tray) {
+	if t == nil do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	if t.action_target != nil { darwin_status_owner(t.action_target)^ = nil }
+	if w := t.window; w != nil {
+		for icon, i in collections.to_slice(&w.trays) {
+			if icon == t { collections.unordered_remove(&w.trays, i); break }
+		}
+	}
+	darwin_set_object(t.button, darwin_sel("setTarget:"), nil)
+	darwin_set_object(t.button, darwin_sel("setAction:"), nil)
+	darwin_send(t.popup, darwin_sel("cancelTracking"))
+	if t.status_item != nil { darwin_set_object(t.bar, darwin_sel("removeStatusItem:"), t.status_item) }
+	darwin_release(t.status_item)
+	darwin_release(t.action_target)
+	_ctx := context; _ctx.allocator = os.heap_allocator(); context = _ctx
+	tray_free(t)
+}
+
+@(private = "file")
+darwin_status_png :: proc(png: []u8) -> rawptr {
+	image: rawptr
+	if len(png) == 0 {
+		icon := darwin_object(darwin_app.object, darwin_sel("applicationIconImage"))
+		if icon == nil {
+			icon = darwin_with_object(darwin_class("NSImage"), darwin_sel("imageNamed:"), darwin_string("NSApplicationIcon"))
+		}
+		image = darwin_object(icon, darwin_sel("copy"))
+	} else {
+		signature := [8]u8 {137, 80, 78, 71, 13, 10, 26, 10}
+		if len(png) < len(signature) || string(png[:len(signature)]) != string(signature[:]) do return nil
+		data := darwin_clip_data(darwin_class("NSData"), darwin_sel("dataWithBytes:length:"), raw_data(png), uint(len(png)))
+		image = darwin_with_object(darwin_object(darwin_class("NSImage"), darwin_sel("alloc")), darwin_sel("initWithData:"), data)
+	}
+	if image == nil do return nil
+	size := darwin_size(image, darwin_sel("size"))
+	if !darwin_bool(image, darwin_sel("isValid")) || size.width <= 0 || size.height <= 0 { darwin_release(image); return nil }
+	scale := DARWIN_STATUS_IMAGE_POINTS / max(size.width, size.height)
+	darwin_set_size(image, darwin_sel("setSize:"), {size.width * scale, size.height * scale})
+	return image
+}
+
+tray_set_icon :: proc(t: ^Tray, icon_png: []u8) -> bool {
+	if t == nil || !t.added do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	image := darwin_status_png(icon_png)
+	if image == nil do return false
+	darwin_set_object(t.button, darwin_sel("setImage:"), image)
+	darwin_release(image)
+	return true
+}
+
+tray_set_icon_rgba :: proc(t: ^Tray, rgba: []u8, size: [2]int) -> bool {
+	if t == nil || !t.added || size.x <= 0 || size.y <= 0 || len(rgba) / 4 / size.y < size.x do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	bitmap := darwin_status_bitmap_init(darwin_object(darwin_class("NSBitmapImageRep"), darwin_sel("alloc")),
+		darwin_sel("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bitmapFormat:bytesPerRow:bitsPerPixel:"),
+		nil, size.x, size.y, 8, 4, true, false, darwin_string("NSDeviceRGBColorSpace"), DARWIN_BITMAP_STRAIGHT_ALPHA, size.x * 4, 32)
+	if bitmap == nil do return false
+	defer darwin_release(bitmap)
+	pixels := ([^]u8)(darwin_object(bitmap, darwin_sel("bitmapData")))
+	if pixels == nil do return false
+	copy(pixels[:size.x * size.y * 4], rgba)
+	scale  := DARWIN_STATUS_IMAGE_POINTS / f64(max(size.x, size.y))
+	extent := Darwin_Size {f64(size.x) * scale, f64(size.y) * scale}
+	image  := darwin_status_image_init(darwin_object(darwin_class("NSImage"), darwin_sel("alloc")), darwin_sel("initWithSize:"), extent)
+	if image == nil do return false
+	defer darwin_release(image)
+	darwin_set_size(bitmap, darwin_sel("setSize:"), extent)
+	darwin_set_object(image, darwin_sel("addRepresentation:"), bitmap)
+	darwin_set_object(t.button, darwin_sel("setImage:"), image)
+	return true
+}
+
+tray_set_tooltip :: proc(t: ^Tray, text: string) -> bool {
+	if t == nil || !t.added do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	label := darwin_string(text)
+	if label == nil do return false
+	heap  := os.heap_allocator()
+	owned := strings.clone(text, heap) or { return false }
+	darwin_set_object(t.button, darwin_sel("setToolTip:"), label)
+	darwin_set_object(t.button, darwin_sel("setAccessibilityLabel:"), label)
+	memory.free(t.tooltip, heap)
+	t.tooltip = owned
+	return true
+}
+
+// NSStatusItem does not provide application notifications.
+tray_notify :: proc(_: ^Tray, _: Tray_Notify) -> bool { return false }
+
+@(private)
+darwin_status_event :: proc(kind, flags, clicks, button: uint) -> Tray_Event {
+	switch kind {
+	case DARWIN_STATUS_LEFT_UP:
+		if flags & DARWIN_CONTROL != 0 do return { kind = .Right_Click }
+		return {kind = clicks > 1 ? .Double_Click: .Click}
+	case DARWIN_STATUS_RIGHT_UP: return {kind = .Right_Click}
+	case DARWIN_STATUS_OTHER_UP: return {kind = button == 2 ? .Middle_Click: .None}
+	}
+	return {kind = .Click, keyboard = true}
+}
+
+@(private)
+darwin_status_push :: proc(t: ^Tray, event: Tray_Event) {
+	if event.kind == .None do return
+	tray_push(t, event)
+	wake(t.window)
+}
+
+@(private = "file")
+darwin_status_position :: proc(button: rawptr, keyboard: bool) -> [2]i32 {
+	point: Darwin_Point
+	if keyboard {
+		bounds := darwin_rect(button, darwin_sel("bounds"))
+		local  := darwin_rect_object(button, darwin_sel("convertRect:toView:"), bounds, nil)
+		window := darwin_object(button, darwin_sel("window"))
+		if window != nil {
+			frame := darwin_rect_rect(window, darwin_sel("convertRectToScreen:"), local)
+			point  = {frame.origin.x + frame.size.width * 0.5, frame.origin.y}
+		}
+	} else {
+		point = darwin_point(darwin_class("NSEvent"), darwin_sel("mouseLocation"))
+	}
+	rect := darwin_screen_rect({origin = point}, darwin_desktop_top(), 1)
+	return {i32(rect[0]), i32(rect[1])}
+}
+
+@(private = "file")
+darwin_status_clicked :: proc "c" (target, _: rawptr, _: rawptr) {
+	context = {}
+	t      := darwin_status_owner(target)^
+	if t == nil do return
+	current := darwin_object(darwin_app.object, darwin_sel("currentEvent"))
+	kind    := darwin_unsigned(current, darwin_sel("type"))
+	clicks, button: uint
+	if kind == DARWIN_STATUS_LEFT_UP { clicks = darwin_unsigned(current, darwin_sel("clickCount")) }
+	if kind == DARWIN_STATUS_OTHER_UP { button = darwin_unsigned(current, darwin_sel("buttonNumber")) }
+	event    := darwin_status_event(kind, darwin_unsigned(current, darwin_sel("modifierFlags")), clicks, button)
+	event.pos = darwin_status_position(t.button, event.keyboard)
+	darwin_status_push(t, event)
+	if event.kind == .Right_Click && t.auto_menu { _, _ = darwin_status_show_menu(t, event.pos) }
+}
+
+tray_inject :: proc(t: ^Tray, code: u32, pos: [2]i32 = {}) {
+	if t == nil || code < 1 || code > 4 do return
+	kinds := [4]Tray_Event_Kind {.Click, .Double_Click, .Right_Click, .Middle_Click}
+	darwin_status_push(t, {kind = kinds[code - 1], .pos})
+}
+
+// The status bar manages its own visibility. It does not expose a restart event.
+tray_inject_shell_restart :: proc(_: ^Window) {}
