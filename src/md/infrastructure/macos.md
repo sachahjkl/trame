@@ -143,6 +143,10 @@ Keep Bento as the shader source. Check actual output pixels as well as command c
 
 An offscreen export needs straight RGBA with alpha, independent of the visible window and its opaque screenshot.
 Keep each tile separate until `readback_poll` consumes it. Reject incomplete tiles to prevent missing annotations in an export.
+An offscreen read identifies the most recent `frame_end` on that surface. Retire the previous command before
+validation so a skipped submission cannot expose stale pixels. A capture already encoded retains its own command
+and buffer. A partial CPU frame still has useful pixels when the Metal submission succeeds.
+
 Reserve targets for readback separately. Advertising general layer support also enables visible effects that the CPU rasterizer cannot draw.
 
 An annotation can cast a shadow. Rasterize the group once, blur its alpha, then place the tinted shadow behind the original group.

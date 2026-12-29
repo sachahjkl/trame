@@ -13,6 +13,9 @@ Destroy the rendering surface before the AppKit window.
 
 Use `render.init_offscreen` for a BGRA8 framebuffer. Keep the `software` and `half_float` options off.
 Use `render.read_pixels` to read RGBA8 bytes from the Metal texture after the copy completes.
+Each `frame_end` replaces the previous offscreen result. If submission fails, `read_pixels` returns `nil`.
+If `render.cpu_frame_exact` is false, a successful submission still exposes the pixels that the CPU drew.
+The same rule applies to captures. A skipped frame fails its requested capture. An earlier submitted capture remains available.
 Run readback on the renderer's worker thread. Readback waits up to five seconds for the command.
 
 ## Export an annotated image
