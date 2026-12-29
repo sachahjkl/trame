@@ -7,6 +7,14 @@ Use a nonpersistent WebKit data store for each view. Install no script message h
 Accept web URLs and `about:blank`. For a local file, grant WebKit read access only to that file.
 Use WebKit's navigation and file policy for actions inside the page. A snapshot belongs to that WKWebView's viewport.
 
+The host can claim Command shortcuts while its WebKit view has focus. Check the native menu first.
+Send only key presses to the host. A declined shortcut follows normal AppKit dispatch.
+Leave text input, physical Control bindings and standard editing shortcuts to WebKit.
+Keep the key release with the recipient of the press where AppKit exposes it.
+
+Forward a new-window request through the UI delegate. The host gets the requested URL and decides how to open it.
+Do not create a child WKWebView or load the request in the source view. A popup does not inherit local file access.
+
 Each navigation gets an ID. Observe URL and title changes separately because an in-page change can occur without a new navigation.
 Report native errors to the caller. Serialize valid script results as JSON and encode a view snapshot as PNG.
 

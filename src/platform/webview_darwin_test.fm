@@ -61,12 +61,40 @@ darwin_webview_frame_converts_client_pixels_to_parent_points :: proc(t: ^testing
 	testing.expect_value(t, unflipped, Darwin_Rect {origin = {15, 145}, size = {100, 75}})
 }
 
+@(test)
+darwin_webview_shortcuts_leave_text_keys_to_webkit :: proc(t: ^testing.T) {
+	candidates := []Event {
+		{key = .K, mods = {.Ctrl}, super = true},
+		{key = .F2, mods = {.Ctrl, .Shift}, super = true, repeat = true},
+		{char = '[', mods = {.Ctrl}, super = true},
+	}
+
+	for press in candidates do testing.expect(t, darwin_webview_shortcut_candidate(press))
+
+	text_keys := []Event {
+		{key = .A}, {char = 'é', mods = {.Alt}}, {key = .K, mods = {.Ctrl}, physical_ctrl = true},
+		{key = .K, mods = {.Ctrl}, super = true, physical_ctrl = true},
+		{key = .A, mods = {.Ctrl}, super = true}, {key = .C, mods = {.Ctrl}, super = true},
+		{key = .V, mods = {.Ctrl, .Shift}, super = true}, {key = .X, mods = {.Ctrl}, super = true},
+		{key = .Z, mods = {.Ctrl, .Shift}, super = true}, {key = .Period, mods = {.Ctrl}, super = true},
+		{key = .Left, mods = {.Ctrl, .Shift}, super = true}, {key = .Backspace, mods = {.Ctrl}, super = true},
+	}
+
+	for press in text_keys do testing.expect(t, !darwin_webview_shortcut_candidate(press))
+}
+
 #if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private = "file")
+	WEBVIEW_TEST_POPUP :: "about:blank#popup"
+
 	@(private = "file")
 	Webview_Test_Page :: struct {
 		created, loaded, title, script, snapshot: bool,
 		failed: bool,
 		navigation, finished: u64,
+		shortcut: Event,
+		shortcuts, popups: int,
+		popup, input:      bool,
 	}
 
 	@(private = "file")
@@ -77,12 +105,37 @@ darwin_webview_frame_converts_client_pixels_to_parent_points :: proc(t: ^testing
 		case .Failed: page.failed = true
 		case .Nav_Start: page.navigation = event.id
 		case .Loaded: page.loaded, page.finished = event.ok, event.id
-		case .Title: page.title = string(event.data) == "Trame WebKit fixture"
+		case .Title:
+			page.title = string(event.data) == "Trame WebKit fixture"
+			page.input = string(event.data) == "WebKit input preserved"
 		case .Script: page.script = event.ok && event.id == 300 && string(event.data) == `"Controlled fixture"`
 		case .Capture:
 			page.snapshot = event.ok && event.id == 400 && len(event.data) > 8 &&
 			event.data[0] == 137 && string(event.data[1:4]) == "PNG"
+		case .New_Window:
+			page.popups += 1
+			page.popup   = event.ok && string(event.data) == WEBVIEW_TEST_POPUP
 		}
+	}
+
+	@(private = "file")
+	darwin_test_webview_shortcut :: proc(user: rawptr, event: Event) -> bool {
+		page         := (^Webview_Test_Page)(user)
+		page.shortcut = event
+		page.shortcuts += 1
+		return event.key != .F3
+	}
+
+	@(private = "file")
+	darwin_post_webview_test_key :: proc(w: ^Window, kind: uint, key: u16, chars: string, flags: uint = 0, repeat: bool = false) -> bool {
+		number := int(darwin_unsigned(w.native.window, darwin_sel("windowNumber")))
+		text   := darwin_string(chars)
+		event := darwin_test_key_event(darwin_class("NSEvent"),
+			darwin_sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+			kind, {}, flags, 0, number, nil, text, text, repeat, key)
+		if event == nil do return false
+		darwin_post_event(darwin_app.object, darwin_sel("postEvent:atStart:"), event, false)
+		return true
 	}
 
 	@(private = "file")
@@ -121,7 +174,17 @@ darwin_webview_frame_converts_client_pixels_to_parent_points :: proc(t: ^testing
 		pool := darwin_pool_push()
 		defer darwin_pool_pop(pool)
 		page.loaded = false
-		html :: "<!doctype html><meta charset=utf-8><title>Trame WebKit fixture</title><h1>Controlled fixture</h1>"
+		html :: `<!doctype html><meta charset=utf-8><title>Trame WebKit fixture</title><h1>Controlled fixture</h1>
+<input value="replace me" autofocus><a href="about:blank#popup" target="_blank">Open fixture</a>
+<script>
+window.seen = '';
+document.addEventListener('keydown', e => {
+  if (e.key === 'F2' || e.key === 'F3' || (e.metaKey && e.key === 'o')) window.seen += e.key;
+});
+document.querySelector('input').addEventListener('input', e => {
+  if (e.target.value === 'b' && window.seen === 'F3') document.title = 'WebKit input preserved';
+});
+</script>`
 		if !testing.expect(t, darwin_clip_object_pair(view.native, darwin_sel("loadHTMLString:baseURL:"), darwin_string(html), nil) != nil) do return
 		if !testing.expect(t, darwin_test_webview_wait(second, &page.loaded, &page.failed), "load the controlled fixture") do return
 		testing.expect(t, page.navigation != 0 && page.finished == page.navigation)
@@ -131,5 +194,43 @@ darwin_webview_frame_converts_client_pixels_to_parent_points :: proc(t: ^testing
 		testing.expect(t, darwin_test_webview_wait(second, &page.script, &page.failed), "receive the identified JSON result")
 		if !testing.expect(t, webview_capture(view, 400)) do return
 		testing.expect(t, darwin_test_webview_wait(second, &page.snapshot, &page.failed), "receive PNG from the view")
+
+		if !testing.expect(t, webview_act(view, .Focus)) do return
+		if !testing.expect(t, webview_set_shortcut(view, darwin_test_webview_shortcut)) do return
+		if !testing.expect(t, set_menu_commands(second, { { menu = .File, title = "Open", command = "open", key = "o", mods = { .Ctrl } } })) do return
+		if !testing.expect(t, darwin_post_webview_test_key(second, DARWIN_KEY_DOWN_EVENT, 31, "o", DARWIN_COMMAND)) do return
+		_ = poll_events(second, false)
+		testing.expect_value(t, take_menu_command(second, context.temp_allocator), "open")
+		testing.expect_value(t, take_menu_command(second, context.temp_allocator), "")
+		testing.expect_value(t, page.shortcuts, 0)
+
+		if !testing.expect(t, darwin_post_webview_test_key(second, DARWIN_KEY_DOWN_EVENT, 120, "\uF705", DARWIN_COMMAND, true)) do return
+		_ = poll_events(second, false)
+		testing.expect_value(t, page.shortcuts, 1)
+		testing.expect(t, page.shortcut.key == .F2 && page.shortcut.super && page.shortcut.repeat)
+		testing.expect(t, second.native.webview_keys[120])
+		if !testing.expect(t, darwin_post_webview_test_key(second, DARWIN_KEY_UP_EVENT, 120, "\uF705")) do return
+		_ = poll_events(second, false)
+		testing.expect(t, !second.native.webview_keys[120])
+
+		// WebKit must receive a declined shortcut, native Select All, and a plain character.
+		page.script = false
+		if !testing.expect(t, webview_script(view, "document.querySelector('input').focus(); document.querySelector('h1').textContent", 300)) do return
+		if !testing.expect(t, darwin_test_webview_wait(second, &page.script, &page.failed), "focus the text input") do return
+		if !testing.expect(t, darwin_post_webview_test_key(second, DARWIN_KEY_DOWN_EVENT, 99, "\uF706", DARWIN_COMMAND)) do return
+		if !testing.expect(t, darwin_post_webview_test_key(second, DARWIN_KEY_DOWN_EVENT, 0, "a", DARWIN_COMMAND)) do return
+		if !testing.expect(t, darwin_post_webview_test_key(second, DARWIN_KEY_DOWN_EVENT, 11, "b")) do return
+		testing.expect(t, darwin_test_webview_wait(second, &page.input, &page.failed), "preserve editing keys and declined shortcuts")
+		testing.expect_value(t, page.shortcuts, 2)
+
+		page.script = false
+		if !testing.expect(t, webview_script(view, "document.querySelector('a').focus(); document.querySelector('h1').textContent", 300)) do return
+		if !testing.expect(t, darwin_test_webview_wait(second, &page.script, &page.failed), "focus the popup link") do return
+		if !testing.expect(t, darwin_post_webview_test_key(second, DARWIN_KEY_DOWN_EVENT, 36, "\r")) do return
+		if !testing.expect(t, darwin_test_webview_wait(second, &page.popup, &page.failed), "receive the new-window URL") do return
+		testing.expect_value(t, page.popups, 1)
+		page.script = false
+		if !testing.expect(t, webview_script(view, "document.querySelector('h1').textContent", 300)) do return
+		testing.expect(t, darwin_test_webview_wait(second, &page.script, &page.failed), "keep the original document")
 	}
 }

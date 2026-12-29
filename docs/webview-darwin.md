@@ -11,6 +11,7 @@ Check `webview_available()` before offering the feature. Run all view calls on t
 | `webview_place(view, x, y, w, h, visible)` | Sets the frame from top-left client pixels. A hidden view retains the supplied size. |
 | `webview_navigate(view, url)` | Submits an HTTP, HTTPS, `about:blank` or local file URL. |
 | `webview_can(view, action)`, `webview_act(view, action)` | Checks or requests `Back`, `Forward`, `Reload`, `Stop` or `Focus`. |
+| `webview_set_shortcut(view, callback)` | Sets the shortcut callback. Pass nil to remove it. |
 | `webview_script(view, code, id)` | Submits JavaScript in this view's page. The reply contains JSON in UTF-8. |
 | `webview_capture(view, id)` | Requests a PNG snapshot of this view's viewport. |
 | `webview_close(view)` | Detaches the view, stops the load and consumes the handle. |
@@ -26,9 +27,24 @@ Keep callback work short. Queue updates for the next application step.
 - `Source` and `Title` carry the URL and title as UTF-8 bytes.
 - `Nav_Start` and `Loaded` carry the same navigation ID. Check `Loaded.ok` for success.
 - `Script` and `Capture` carry the caller's request ID. A script without a value returns JSON `null`.
+- `New_Window` carries the requested URL as UTF-8 bytes. If there is no URL, the data is empty.
+  The host decides whether to open it. WebKit creates no child view and keeps the source page.
 - If an operation fails, check `error`, `error_domain` and `error_code`. If WebKit gave no error, only `error` is set.
 - A new navigation can invalidate an outstanding request. Its reply keeps the original ID and reports an error.
 - `Failed` reports loss of the WebKit content process. Close the view or replace it. Closing or losing the view discards pending replies.
+
+## Shortcuts
+
+A `Webview_Shortcut` callback receives the `user` from `webview_open` and a platform `Key_Press` event.
+The view must have keyboard focus. The native menu has the first chance to handle the shortcut.
+Command sets `event.super` and adds `.Ctrl` to `event.mods`. The callback receives the repeat flag.
+Return true to consume the press. Return false to let AppKit and WebKit handle it.
+Queue any application changes for the next application step.
+
+Ordinary typing, Option input and physical Control bindings stay with WebKit.
+Command with arrows, Backspace or Delete also stays with WebKit.
+The callback does not receive Command+A/C/V/X/Z, Command+Shift+Z, or Command+period.
+Variants of Command+V also stay with WebKit.
 
 ## Isolation
 
