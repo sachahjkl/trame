@@ -206,6 +206,31 @@ lets a client drive the seat's pointer, only the RemoteDesktop portal (libei), w
 **Drag and drop** (`dragdrop.fm`), **tray** (`tray.fm`), **accessibility** (`a11y.fm`): optional; a backend that
 has none keeps the shared stubs (neither Windows nor Linux), which answer "not supported".
 
+## Native Mac menus and title bar
+
+Open the window with `integrated_title = true`. Put the first row in `ui.title_bar` and end it with `ui.window_buttons()`.
+AppKit supplies the three controls on the left. Trame reserves their space and omits the buttons on the right.
+Offscreen windows keep the toolkit buttons.
+When the user clicks the Dock icon, AppKit unhides the application. If no document is visible, Trame restores one minimized window.
+
+On Darwin, install menu commands once on the interface thread. Update them when the labels, shortcuts or state change.
+
+```formula
+installed := platform.set_menu_commands(w, {
+    {menu = .Application, title = "Settings…", command = "app.settings", key = ",", mods = {.Ctrl}},
+    {menu = .File, title = "New Session", command = "session.new", key = "n", mods = {.Ctrl}},
+})
+```
+
+If `installed` is true, omit the in-window menu button. The active window supplies the commands in the macOS menu bar.
+`platform.Menu_Group` selects `.Application`, `.File`, `.Edit`, `.View`, `.Go`, `.Window` or `.Help`.
+Use `platform.Menu_Command` fields `checked`, `disabled` and `separator` for item state.
+AppKit already supplies About, Hide, Quit, standard editing actions and window management.
+Use `.Ctrl` for Command. `platform.key_text` shows ⌘, ⇧ and ⌥. Saved bindings keep their portable names.
+
+After `platform.poll_events`, call `platform.take_menu_command(w, context.temp_allocator)` until it returns an empty string.
+Dispatch each identifier once through the same handler as the corresponding toolbar action.
+
 ## Launch another application
 
 Call `platform.request_activation_token(window, done, user)` on the window thread when a key or button starts a launch.

@@ -1,0 +1,194 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+@(private = "file")
+darwin_test_menu_title :: proc(menu: rawptr, index: uint) -> string {
+	item := darwin_at_index(menu, darwin_sel("itemAtIndex:"), index)
+	return darwin_utf8(darwin_object(item, darwin_sel("title")))
+}
+
+@(test)
+darwin_menu_projects_owned_commands_between_native_items :: proc(t: ^testing.T) {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	bar := darwin_menu_build("Trame Menu Test")
+	defer darwin_release(bar.main)
+	defer collections.destroy(&bar.items)
+	defer darwin_menu_select(&bar, nil, nil)
+	w: Window
+	w.window = bar.main
+	defer darwin_menu_destroy(&w)
+
+	offscreen: Window
+	offscreen.offscreen = true
+	titles := [len("Settings…")]u8 {}
+	copy(titles[:], transmute([]u8)("Settings…"))
+	command := [len("settings")]u8 {'s', 'e', 't', 't', 'i', 'n', 'g', 's'}
+	key     := [1]u8 {','}
+	source := []Menu_Command {
+		{menu = .Application, title = string(titles[:]), command = string(command[:]), key = string(key[:]), mods = {.Ctrl}},
+		{menu = .View, title = "Show sidebar", command = "sidebar", key = "b", mods = {.Ctrl, .Shift, .Alt}, checked = true},
+		{menu = .View, separator = true},
+		{menu = .View, title = "Show panel", command = "panel", disabled = true},
+	}
+	testing.expect(t, !set_menu_commands(nil, source))
+	testing.expect(t, !set_menu_commands(&offscreen, source))
+	if !testing.expect(t, set_menu_commands(&w, source)) do return
+	titles[0], command[0], key[0] = 'X', 'X', 'x'
+	target := darwin_object(darwin_class("NSObject"), darwin_sel("new"))
+	defer darwin_release(target)
+	darwin_menu_select(&bar, target, &w)
+
+	app := bar.groups[.Application]
+	testing.expect_value(t, darwin_test_menu_title(app, 0), "About Trame Menu Test")
+	testing.expect_value(t, darwin_test_menu_title(app, 2), "Settings…")
+	testing.expect_value(t, darwin_test_menu_title(app, 4), "Services")
+	testing.expect_value(t, darwin_test_menu_title(app, 6), "Hide Trame Menu Test")
+	testing.expect_value(t, darwin_test_menu_title(app, 10), "Quit Trame Menu Test")
+	testing.expect_value(t, darwin_test_menu_title(bar.groups[.File], 0), "Close Window")
+	settings := darwin_at_index(app, darwin_sel("itemAtIndex:"), 2)
+	testing.expect_value(t, darwin_utf8(darwin_object(settings, darwin_sel("keyEquivalent"))), ",")
+	testing.expect_value(t, darwin_unsigned(settings, darwin_sel("keyEquivalentModifierMask")), uint(DARWIN_COMMAND))
+	testing.expect_value(t, darwin_object(settings, darwin_sel("action")), darwin_sel("trameMenuCommand:"))
+
+	view      := bar.groups[.View]
+	checked   := darwin_at_index(view, darwin_sel("itemAtIndex:"), 0)
+	separator := darwin_at_index(view, darwin_sel("itemAtIndex:"), 1)
+	disabled  := darwin_at_index(view, darwin_sel("itemAtIndex:"), 2)
+	testing.expect(t, !darwin_bool(bar.roots[.View], darwin_sel("isHidden")))
+	testing.expect(t, darwin_bool(bar.roots[.Go], darwin_sel("isHidden")))
+	testing.expect_value(t, darwin_unsigned(checked, darwin_sel("state")), uint(1))
+	testing.expect_value(t, darwin_unsigned(checked, darwin_sel("keyEquivalentModifierMask")), uint(DARWIN_COMMAND | DARWIN_SHIFT | DARWIN_OPTION))
+	testing.expect(t, darwin_bool(separator, darwin_sel("isSeparatorItem")))
+	testing.expect(t, !darwin_bool(disabled, darwin_sel("isEnabled")))
+
+	darwin_menu_dispatch(&bar, &w, settings)
+	darwin_menu_dispatch(&bar, &w, disabled)
+	darwin_menu_dispatch(&bar, &w, checked)
+	testing.expect_value(t, w.wake_pending.load(), 1)
+	testing.expect_value(t, take_menu_command(&w, context.temp_allocator), "settings")
+	testing.expect_value(t, take_menu_command(&w, context.temp_allocator), "sidebar")
+	testing.expect_value(t, take_menu_command(&w, context.temp_allocator), "")
+}
+
+@(test)
+darwin_menu_switch_rejects_stale_items_and_preserves_queued_owner :: proc(t: ^testing.T) {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	bar := darwin_menu_build("Trame Menu Test")
+	defer darwin_release(bar.main)
+	defer collections.destroy(&bar.items)
+	defer darwin_menu_select(&bar, nil, nil)
+	first, second: Window
+	first.window, second.window = bar.main, bar.main
+	defer darwin_menu_destroy(&first)
+	defer darwin_menu_destroy(&second)
+
+	if !testing.expect(t, set_menu_commands(&first, { { menu = .Go, title = "First", command = "first" } })) do return
+	if !testing.expect(t, set_menu_commands(&second, { { menu = .Go, title = "Second", command = "second" } })) do return
+	darwin_menu_select(&bar, nil, &first)
+	go    := bar.groups[.Go]
+	stale := darwin_retain(darwin_at_index(go, darwin_sel("itemAtIndex:"), 0))
+	if !testing.expect(t, stale != nil) do return
+	defer darwin_release(stale)
+	darwin_menu_dispatch(&bar, &first, stale)
+
+	darwin_menu_select(&bar, nil, &second)
+	testing.expect_value(t, darwin_test_menu_title(go, 0), "Second")
+	current := darwin_at_index(go, darwin_sel("itemAtIndex:"), 0)
+	darwin_menu_dispatch(&bar, &first, stale)
+	darwin_menu_dispatch(&bar, &second, stale)
+	darwin_menu_dispatch(&bar, &first, current)
+	testing.expect_value(t, take_menu_command(&first, context.temp_allocator), "first")
+	testing.expect_value(t, take_menu_command(&first, context.temp_allocator), "")
+	testing.expect_value(t, take_menu_command(&second, context.temp_allocator), "")
+
+	darwin_menu_dispatch(&bar, &second, current)
+	second.closed = true
+	darwin_menu_close(&second)
+	darwin_menu_dispatch(&bar, &second, current)
+	testing.expect_value(t, second.menu.pending.count, 0)
+	second.closed = false
+	darwin_menu_dispatch(&bar, &second, current)
+	command := take_menu_command(&second, os.heap_allocator())
+	defer memory.free(command, os.heap_allocator())
+	testing.expect_value(t, command, "second")
+
+	darwin_menu_select(&bar, nil, nil)
+	testing.expect(t, darwin_bool(bar.roots[.Go], darwin_sel("isHidden")))
+}
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private = "file")
+	darwin_menu_test_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+	#foreign darwin_menu_test_runtime {
+		@(link_name = "objc_msgSend")
+		darwin_menu_test_key_event :: proc "c" (receiver, selector: rawptr, kind: uint, point: Darwin_Point, flags: uint, timestamp: f64,
+			window_number: int, graphics, characters, unmodified: rawptr, repeat: bool, key_code: u16) -> rawptr ---
+	}
+
+	@(private = "file")
+	Darwin_Menu_Test_Target :: struct { bar: ^Darwin_Menu_Bar, owner: ^Window }
+
+	@(private = "file")
+	darwin_menu_test_target_slot :: proc(target, class: rawptr) -> ^^Darwin_Menu_Test_Target {
+		offset := ivar_getOffset(class_getInstanceVariable(class, DARWIN_OWNER_IVAR))
+		return (^^Darwin_Menu_Test_Target)(uintptr(target) + uintptr(offset))
+	}
+
+	@(private = "file")
+	darwin_menu_test_action :: proc "c" (target: rawptr, _: rawptr, item: rawptr) {
+		context  = {}
+		fixture := darwin_menu_test_target_slot(target, darwin_class("TrameMenuTestTarget"))^
+		darwin_menu_dispatch(fixture.bar, fixture.owner, item)
+	}
+
+	@(test)
+	darwin_menu_appkit_action_and_key_equivalent_each_queue_once :: proc(t: ^testing.T) {
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		_      = darwin_object(darwin_class("NSApplication"), darwin_sel("sharedApplication"))
+		class := objc_allocateClassPair(darwin_class("NSObject"), "TrameMenuTestTarget", 0)
+		if !testing.expect(t, class != nil) do return
+		if !class_addIvar(class, DARWIN_OWNER_IVAR, size_of(rawptr), DARWIN_POINTER_ALIGNMENT_LOG2, "^v") ||
+		!darwin_method(class, "trameMenuCommand:", rawptr(darwin_menu_test_action), "v@:@") {
+			objc_disposeClassPair(class)
+			testing.expect(t, false, "register a detached menu target")
+			return
+		}
+		objc_registerClassPair(class)
+		target := darwin_object(class, darwin_sel("new"))
+		defer darwin_release(target)
+
+		bar := darwin_menu_build("Trame Menu Test")
+		defer darwin_release(bar.main)
+		defer collections.destroy(&bar.items)
+		defer darwin_menu_select(&bar, nil, nil)
+		owner: Window
+		owner.window = bar.main
+		defer darwin_menu_destroy(&owner)
+		fixture := Darwin_Menu_Test_Target {bar = &bar, owner = &owner}
+		darwin_menu_test_target_slot(target, class)^ = &fixture
+		if !testing.expect(t, set_menu_commands(&owner, { { menu = .File, title = "Open", command = "open", key = "o", mods = { .Ctrl } } })) do return
+		darwin_menu_select(&bar, target, &owner)
+
+		menu := bar.groups[.File]
+		darwin_set_unsigned(menu, darwin_sel("performActionForItemAtIndex:"), 0)
+		testing.expect_value(t, take_menu_command(&owner, context.temp_allocator), "open")
+		testing.expect_value(t, take_menu_command(&owner, context.temp_allocator), "")
+
+		DARWIN_KEY_DOWN_EVENT :: 10
+		letter := darwin_string("o")
+		event := darwin_menu_test_key_event(darwin_class("NSEvent"),
+			darwin_sel("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:"),
+			DARWIN_KEY_DOWN_EVENT, {}, DARWIN_COMMAND, 0, 0, nil, letter, letter, false, 31)
+		testing.expect(t, darwin_bool_object(menu, darwin_sel("performKeyEquivalent:"), event))
+		testing.expect_value(t, take_menu_command(&owner, context.temp_allocator), "open")
+		testing.expect_value(t, take_menu_command(&owner, context.temp_allocator), "")
+	}
+}

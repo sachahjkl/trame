@@ -17,6 +17,15 @@ Check the pasteboard generation again before returning content. Mark restored it
 Copy application resources into the staged bundle before signing. Keep the application icon and other generated files intact.
 Reject ambiguous paths and links that can point outside the bundle.
 
+## Native menus
+
+AppKit owns one menu bar for the process. The key window supplies the current command set.
+Keep standard editing, services, hiding, window management and quitting on AppKit's responder chain.
+An application supplies localized labels, command identifiers, shortcuts and state when its commands change.
+Menu actions queue the identifier on the originating window and wake its event loop. Never run application code inside menu tracking.
+Switch menus on focus changes. Closing the window must invalidate the targets and release undelivered commands.
+Show Command, Option and Shift symbols in shortcut labels. Keep the portable spelling in saved bindings.
+
 ## Selected display capture
 
 Opening a capture session must never prompt for permission. Require the macOS 14 screenshot API and preflight access on a worker.
@@ -77,6 +86,8 @@ Trame drives the event loop itself. Flush implicit Core Animation transactions b
 so the compositor receives layer changes even when the application has no more input.
 A worker posts one application-defined wake event per pending window wake.
 Closing a native window and quitting from the application menu request closure from the host.
+On a Dock reopen, unhide the application first. If no window is visible, restore one minimized document.
+Never reveal an overlay, a window the application ordered out or a window awaiting closure.
 AppKit keeps each window open until the host decides to destroy it.
 
 Keep application shortcuts separate from committed text. AppKit interprets key events for the input method.

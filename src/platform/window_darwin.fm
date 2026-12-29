@@ -13,6 +13,7 @@ Native_Window :: struct {
 	events_mode:  rawptr, // Borrowed NSApplication for wake posts; nil for offscreen windows.
 	panel_id:     u64,
 	panel_owner_next: ^Window,
+	menu:     Darwin_Window_Menu,
 	display:  Display_Info,
 	injected: collections.Array(Event),
 	returned: int,
@@ -22,7 +23,8 @@ Native_Window :: struct {
 	offscreen:    bool,
 	off_place:    [4]int,
 	overlay, transparent, integrated, dark_title: bool,
-	takes_focus: bool,
+	native_caption: Darwin_Caption,
+	takes_focus:    bool,
 	visible, occluded, minimized, maximized, fullscreen: bool,
 	fullscreen_target:        Maybe(bool),
 	fullscreen_transition:    bool,
@@ -143,6 +145,7 @@ open_window_offscreen :: proc(title: string, size: [2]int, dpi_scale: f32 = 1, u
 
 destroy_window :: proc(w: ^Window) {
 	if w == nil do return
+	darwin_menu_destroy(w)
 	darwin_panel_close_owner(w)
 	if w.destroy_hook != nil do w.destroy_hook(w, w.destroy_hook_user)
 	clip_commands_drop(w)
@@ -218,6 +221,7 @@ darwin_refresh_window :: proc(w: ^Window) {
 	w.minimized  = darwin_bool(w.window, darwin_sel("isMiniaturized"))
 	w.maximized  = !w.overlay && darwin_bool(w.window, darwin_sel("isZoomed"))
 	w.fullscreen = darwin_unsigned(w.window, darwin_sel("styleMask")) & DARWIN_FULLSCREEN != 0
+	darwin_caption_refresh(w)
 	if !w.minimized && !w.maximized && !w.fullscreen && !w.fullscreen_transition do w.restore_rect = w.frame_rect
 	if w.visible && (!was_visible || (was_occluded && !w.occluded)) do w.paint_requested = true
 }
@@ -238,11 +242,12 @@ darwin_window_changed :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
 	}
 }
 
-darwin_window_focus :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
+darwin_window_focus :: proc "c" (_: rawptr, selector: rawptr, note: rawptr) {
 	context = {}
 	w      := darwin_notification_window(note)
 	if w == nil do return
-	on := darwin_bool(w.window, darwin_sel("isKeyWindow"))
+	on := selector == darwin_sel("windowDidBecomeKey:")
+	darwin_menu_focus(w, on)
 	if w.focused == on do return
 	w.focused, w.active = on, on
 	if on {
@@ -287,7 +292,11 @@ darwin_end_fullscreen :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
 
 darwin_begin_fullscreen :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
 	context = {}
-	if w := darwin_notification_window(note); w != nil do w.fullscreen_transition = true
+	if w := darwin_notification_window(note); w != nil {
+		darwin_caption_restore(w)
+		w.fullscreen_transition = true
+		darwin_caption_refresh(w)
+	}
 }
 
 darwin_fail_fullscreen :: proc "c" (_: rawptr, _: rawptr, window: rawptr) {
@@ -324,6 +333,7 @@ darwin_register_window_methods :: proc(window, app: rawptr) -> bool {
 	if !class_addProtocol(app, objc_getProtocol("NSApplicationDelegate")) do return false
 	if !darwin_method(window, "windowShouldClose:", rawptr(darwin_should_close), "B@:@") do return false
 	if !darwin_method(app, "applicationShouldTerminate:", rawptr(darwin_should_quit), "Q@:@") do return false
+	if !darwin_method(app, "applicationShouldHandleReopen:hasVisibleWindows:", rawptr(darwin_reopen), "B@:@B") do return false
 	if !darwin_method(app, "tramePanelFilterChanged:", rawptr(darwin_panel_filter_changed), "v@:@") do return false
 	changes := []cstring {
 		"windowDidResize:", "windowDidMove:", "windowDidChangeScreen:", "windowDidChangeBackingProperties:",
@@ -438,6 +448,7 @@ request_close :: proc(w: ^Window) { _ = window_command_queue(w, .Close) }
 darwin_request_close :: proc(w: ^Window) {
 	if w.closed do return
 	w.closed = true
+	darwin_menu_close(w)
 	darwin_panel_close_owner(w)
 	darwin_push(w, {kind = .Close})
 }
@@ -468,9 +479,11 @@ darwin_window_commands :: proc(w: ^Window) {
 			darwin_set_object(w.window, darwin_sel("toggleFullScreen:"), nil)
 		}
 	}
+	if !w.offscreen do darwin_menu_pump()
 }
 
 darwin_title_pump :: proc(w: ^Window, on: bool) {
+	darwin_caption_restore(w)
 	w.integrated = on
 	chrome_regions_clear(&w.chrome)
 	style := darwin_unsigned(w.window, darwin_sel("styleMask"))
@@ -478,13 +491,6 @@ darwin_title_pump :: proc(w: ^Window, on: bool) {
 	darwin_set_unsigned(w.window, darwin_sel("setStyleMask:"), style)
 	darwin_set_unsigned(w.window, darwin_sel("setTitleVisibility:"), on ?DARWIN_TITLE_HIDDEN: DARWIN_TITLE_VISIBLE)
 	darwin_set_bool(w.window, darwin_sel("setTitlebarAppearsTransparent:"), on)
-	// NSWindowButton: Close, Miniaturize and Zoom. Integrated chrome draws their replacements.
-	DARWIN_ZOOM_BUTTON :: 2
-
-	for index in uint(0)..=DARWIN_ZOOM_BUTTON {
-		button := darwin_at_index(w.window, darwin_sel("standardWindowButton:"), index)
-		darwin_set_bool(button, darwin_sel("setHidden:"), on)
-	}
 
 	darwin_refresh_window(w)
 }

@@ -1,57 +1,188 @@
 #module platform
 
-darwin_menu_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
-#foreign darwin_menu_runtime {
-	@(link_name = "objc_msgSend") darwin_menu_item_init :: proc "c" (receiver, selector, title, action, equivalent: rawptr) -> rawptr ---
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+Menu_Group :: enum {
+	Application,
+	File,
+	Edit,
+	View,
+	Go,
+	Window,
+	Help,
 }
 
+Menu_Command :: struct {
+	menu: Menu_Group,
+	title, command, key: string,
+	mods: Modifiers,
+	checked, disabled, separator: bool,
+}
+
+@(private)
+Darwin_Window_Menu :: struct {
+	model:   collections.Array(Menu_Command),
+	pending: collections.Array(string),
+	read:    int,
+	dirty:   bool,
+}
+
+@(private)
+Darwin_Menu_Bar :: struct {
+	main, services: rawptr,
+	roots, groups:  [Menu_Group]rawptr,
+	insert_at:      [Menu_Group]int,
+	items: collections.Array(rawptr),
+	owner: ^Window,
+}
+
+@(private = "file")
+DARWIN_MENU_ACTION :: cstring("trameMenuCommand:")
+
+@(private = "file")
+darwin_menu_free_model :: proc(model: ^collections.Array(Menu_Command)) {
+	heap := os.heap_allocator()
+
+	for item in collections.to_slice(model) {
+		memory.free(item.title, heap)
+		memory.free(item.command, heap)
+		memory.free(item.key, heap)
+	}
+
+	collections.destroy(model)
+}
+
+set_menu_commands :: proc(w: ^Window, items: []Menu_Command) -> bool {
+	if w == nil || w.closed || w.window == nil do return false
+	current := collections.to_slice(&w.menu.model)
+	same    := len(current) == len(items)
+	if same {
+		for item, index in items {
+			if item != current[index] { same = false; break }
+		}
+	}
+	if same do return true
+
+	heap      := os.heap_allocator()
+	next      := collections.Array(Menu_Command) {allocator = heap}
+	installed := false
+	defer if !installed do darwin_menu_free_model(&next)
+	collections.reserve(&next, len(items)) or { return false }
+
+	for item in items {
+		_     = collections.append(&next, {menu = item.menu, mods = item.mods, checked = item.checked, disabled = item.disabled, separator = item.separator})
+		copy := &next.data[next.count - 1]
+		copy.title   = strings.clone(item.title, heap) or { return false }
+		copy.command = strings.clone(item.command, heap) or { return false }
+		copy.key     = strings.clone(item.key, heap) or { return false }
+	}
+
+	darwin_menu_free_model(&w.menu.model)
+	w.menu.model = next
+	w.menu.dirty = true
+	installed    = true
+	// The next poll installs the model outside the frame build.
+	if w.focused do wake(w)
+	return true
+}
+
+take_menu_command :: proc(w: ^Window, allocator: Allocator = context.allocator) -> string {
+	if w == nil || w.closed || w.menu.read >= w.menu.pending.count do return ""
+	menu    := &w.menu
+	command := menu.pending.data[menu.read]
+	copy    := strings.clone(command, allocator) or { return "" }
+	memory.free(command, os.heap_allocator())
+	menu.read += 1
+	if menu.read == menu.pending.count {
+		collections.clear(&menu.pending)
+		menu.read = 0
+	}
+	return copy
+}
+
+@(private = "file")
 darwin_menu :: proc(title: string) -> rawptr {
 	return darwin_with_object(darwin_object(darwin_class("NSMenu"), darwin_sel("alloc")), darwin_sel("initWithTitle:"), darwin_string(title))
 }
 
-darwin_menu_item :: proc(menu: rawptr, title: string, action: cstring, key: string, flags: uint = DARWIN_COMMAND) -> rawptr {
+@(private = "file")
+darwin_new_menu_item :: proc(title: string, action: cstring, key: string, flags: uint) -> rawptr {
 	selector := action != nil ?darwin_sel(action): nil
 	item := darwin_menu_item_init(darwin_object(darwin_class("NSMenuItem"), darwin_sel("alloc")),
 		darwin_sel("initWithTitle:action:keyEquivalent:"), darwin_string(title), selector, darwin_string(key))
 	if key != "" do darwin_set_unsigned(item, darwin_sel("setKeyEquivalentModifierMask:"), flags)
+	return item
+}
+
+@(private = "file")
+darwin_menu_item :: proc(menu: rawptr, title: string, action: cstring, key: string, flags: uint = DARWIN_COMMAND) -> rawptr {
+	item := darwin_new_menu_item(title, action, key, flags)
 	darwin_set_object(menu, darwin_sel("addItem:"), item)
 	darwin_release(item)
 	return item
 }
 
-darwin_menu_separator :: proc(menu: rawptr) {
-	darwin_set_object(menu, darwin_sel("addItem:"), darwin_object(darwin_class("NSMenuItem"), darwin_sel("separatorItem")))
+@(private = "file")
+darwin_separator_item :: proc() -> rawptr {
+	return darwin_object(darwin_class("NSMenuItem"), darwin_sel("separatorItem"))
 }
 
-darwin_add_submenu :: proc(main: rawptr, title: string) -> rawptr {
+@(private = "file")
+darwin_menu_separator :: proc(menu: rawptr) {
+	darwin_set_object(menu, darwin_sel("addItem:"), darwin_separator_item())
+}
+
+@(private = "file")
+darwin_menu_set_submenu :: proc(item: rawptr, title: string) -> rawptr {
 	menu := darwin_menu(title)
-	item := darwin_menu_item(main, title, nil, "")
 	darwin_set_object(item, darwin_sel("setSubmenu:"), menu)
 	darwin_release(menu)
 	return menu
 }
 
-darwin_make_menu :: proc() {
-	main := darwin_menu("")
-	defer darwin_release(main)
+@(private = "file")
+darwin_menu_app_name :: proc() -> string {
+	bundle := darwin_object(darwin_class("NSBundle"), darwin_sel("mainBundle"))
+	name   := darwin_utf8(darwin_with_object(bundle, darwin_sel("objectForInfoDictionaryKey:"), darwin_string("CFBundleName")))
+	if name != "" do return name
 	process := darwin_object(darwin_class("NSProcessInfo"), darwin_sel("processInfo"))
-	name    := darwin_utf8(darwin_object(process, darwin_sel("processName")))
-	app     := darwin_add_submenu(main, name)
-	darwin_menu_item(app, "About", "orderFrontStandardAboutPanel:", "")
+	return darwin_utf8(darwin_object(process, darwin_sel("processName")))
+}
+
+@(private)
+darwin_menu_build :: proc(name: string) -> Darwin_Menu_Bar {
+	bar    := Darwin_Menu_Bar {main = darwin_menu(""), items = {allocator = os.heap_allocator()}}
+	titles := [Menu_Group]string {.Application = name, .File = "File", .Edit = "Edit", .View = "View", .Go = "Go", .Window = "Window", .Help = "Help"}
+
+	for group in Menu_Group {
+		root := darwin_menu_item(bar.main, titles[group], nil, "")
+		bar.roots[group], bar.groups[group] = root, darwin_menu_set_submenu(root, titles[group])
+		darwin_set_bool(root, darwin_sel("setHidden:"), group == .View || group == .Go || group == .Help)
+	}
+
+	named := proc(prefix, name: string) -> string {
+		return strings.concatenate([]string {prefix, name}, context.temp_allocator) or_else prefix
+	}
+	app := bar.groups[.Application]
+	darwin_menu_item(app, named("About ", name), "orderFrontStandardAboutPanel:", "")
 	darwin_menu_separator(app)
-	services := darwin_add_submenu(app, "Services")
-	darwin_set_object(darwin_app.object, darwin_sel("setServicesMenu:"), services)
+	bar.insert_at[.Application] = 2
+	services    := darwin_menu_item(app, "Services", nil, "")
+	bar.services = darwin_menu_set_submenu(services, "Services")
 	darwin_menu_separator(app)
-	darwin_menu_item(app, "Hide", "hide:", "h")
+	darwin_menu_item(app, named("Hide ", name), "hide:", "h")
 	darwin_menu_item(app, "Hide Others", "hideOtherApplications:", "h", DARWIN_COMMAND | DARWIN_OPTION)
 	darwin_menu_item(app, "Show All", "unhideAllApplications:", "")
 	darwin_menu_separator(app)
-	darwin_menu_item(app, "Quit", "terminate:", "q")
+	darwin_menu_item(app, named("Quit ", name), "terminate:", "q")
 
-	file := darwin_add_submenu(main, "File")
+	file := bar.groups[.File]
 	darwin_menu_item(file, "Close Window", "performClose:", "w")
 
-	edit := darwin_add_submenu(main, "Edit")
+	edit := bar.groups[.Edit]
 	darwin_menu_item(edit, "Undo", "undo:", "z")
 	darwin_menu_item(edit, "Redo", "redo:", "z", DARWIN_COMMAND | DARWIN_SHIFT)
 	darwin_menu_separator(edit)
@@ -60,19 +191,189 @@ darwin_make_menu :: proc() {
 	darwin_menu_item(edit, "Paste", "paste:", "v")
 	darwin_menu_item(edit, "Select All", "selectAll:", "a")
 
-	window := darwin_add_submenu(main, "Window")
+	window := bar.groups[.Window]
 	darwin_menu_item(window, "Minimize", "performMiniaturize:", "m")
 	darwin_menu_item(window, "Zoom", "performZoom:", "")
 	darwin_menu_separator(window)
 	darwin_menu_item(window, "Bring All to Front", "arrangeInFront:", "")
-	darwin_set_object(darwin_app.object, darwin_sel("setWindowsMenu:"), window)
-	darwin_set_object(darwin_app.object, darwin_sel("setMainMenu:"), main)
+	return bar
 }
 
+@(private)
+darwin_make_menu :: proc() {
+	darwin_app.menu = darwin_menu_build(darwin_menu_app_name())
+	bar := &darwin_app.menu
+	darwin_set_object(darwin_app.object, darwin_sel("setServicesMenu:"), bar.services)
+	darwin_set_object(darwin_app.object, darwin_sel("setWindowsMenu:"), bar.groups[.Window])
+	darwin_set_object(darwin_app.object, darwin_sel("setMainMenu:"), bar.main)
+}
+
+@(private = "file")
+darwin_menu_flags :: proc(mods: Modifiers) -> uint {
+	flags: uint
+	if .Ctrl in mods do flags |= DARWIN_COMMAND
+	if .Alt in mods do flags |= DARWIN_OPTION
+	if .Shift in mods do flags |= DARWIN_SHIFT
+	return flags
+}
+
+@(private = "file")
+darwin_menu_key :: proc(item: Menu_Command) -> string {
+	if len(item.key) != 1 do return ""
+	key := item.key[0]
+	if key == ',' || (key >= 'a' && key <= 'z') do return item.key
+	return ""
+}
+
+@(private = "file")
+darwin_menu_clear :: proc(bar: ^Darwin_Menu_Bar) {
+	bar.owner = nil
+
+	for item in collections.to_slice(&bar.items) {
+		// AppKit can retain an item after it leaves the menu. It must lose its target.
+		darwin_set_object(item, darwin_sel("setTarget:"), nil)
+		darwin_set_object(darwin_object(item, darwin_sel("menu")), darwin_sel("removeItem:"), item)
+		darwin_release(item)
+	}
+
+	collections.clear(&bar.items)
+}
+
+@(private = "file")
+darwin_menu_insert :: proc(bar: ^Darwin_Menu_Bar, group: Menu_Group, index: int, item: rawptr) {
+	_ = collections.append(&bar.items, darwin_retain(item))
+	darwin_set_object_index(bar.groups[group], darwin_sel("insertItem:atIndex:"), item, index)
+}
+
+@(private)
+darwin_menu_select :: proc(bar: ^Darwin_Menu_Bar, target: rawptr, w: ^Window) {
+	if bar.owner == w && (w == nil || !w.menu.dirty) do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_menu_clear(bar)
+
+	insert_at := bar.insert_at
+	if w != nil {
+		model := collections.to_slice(&w.menu.model)
+		// Reserve space before adding items so each installed item can be invalidated.
+		if collections.reserve(&bar.items, len(model) + 4) == nil {
+			for entry in model {
+				if !entry.separator && (entry.title == "" || entry.command == "") do continue
+				item := darwin_separator_item()
+				if !entry.separator {
+					item   = darwin_new_menu_item(entry.title, DARWIN_MENU_ACTION, darwin_menu_key(entry), darwin_menu_flags(entry.mods))
+					bytes := darwin_clip_data(darwin_class("NSData"), darwin_sel("dataWithBytes:length:"), raw_data(entry.command), uint(len(entry.command)))
+					darwin_set_object(item, darwin_sel("setRepresentedObject:"), bytes)
+					darwin_set_object(item, darwin_sel("setTarget:"), target)
+					darwin_set_unsigned(item, darwin_sel("setTag:"), uint(entry.disabled))
+					darwin_set_unsigned(item, darwin_sel("setState:"), uint(entry.checked))
+					darwin_set_bool(item, darwin_sel("setEnabled:"), !entry.disabled)
+				}
+				darwin_menu_insert(bar, entry.menu, insert_at[entry.menu], item)
+				insert_at[entry.menu] += 1
+				if !entry.separator do darwin_release(item)
+			}
+
+			// Keep the supplied commands apart from each adjacent native group.
+			for group in [Menu_Group.Application, .File, .Edit, .Window] {
+				if insert_at[group] == bar.insert_at[group] do continue
+				last := darwin_at_index(bar.groups[group], darwin_sel("itemAtIndex:"), uint(insert_at[group] - 1))
+				if !darwin_bool(last, darwin_sel("isSeparatorItem")) do darwin_menu_insert(bar, group, insert_at[group], darwin_separator_item())
+			}
+
+			bar.owner    = w
+			w.menu.dirty = false
+		}
+	}
+
+	for group in [Menu_Group.View, .Go, .Help] {
+		darwin_set_bool(bar.roots[group], darwin_sel("setHidden:"), insert_at[group] == 0)
+	}
+}
+
+@(private = "file")
+darwin_menu_key_window :: proc() -> ^Window {
+	return darwin_window_from_object(darwin_object(darwin_app.object, darwin_sel("keyWindow")))
+}
+
+@(private)
+darwin_menu_pump :: proc() {
+	darwin_menu_select(&darwin_app.menu, darwin_app.delegate, darwin_menu_key_window())
+}
+
+@(private)
+darwin_menu_focus :: proc(w: ^Window, gained: bool) {
+	if gained {
+		darwin_menu_select(&darwin_app.menu, darwin_app.delegate, w)
+	} else if darwin_app.menu.owner == w {
+		darwin_menu_select(&darwin_app.menu, darwin_app.delegate, nil)
+	}
+}
+
+@(private)
+darwin_menu_close :: proc(w: ^Window) {
+	menu := &w.menu
+	heap := os.heap_allocator()
+
+	for index in menu.read..<menu.pending.count {
+		memory.free(menu.pending.data[index], heap)
+	}
+
+	collections.destroy(&menu.pending)
+	menu.pending = {}
+	menu.read    = 0
+}
+
+@(private)
+darwin_menu_destroy :: proc(w: ^Window) {
+	darwin_menu_focus(w, false)
+	darwin_menu_close(w)
+	darwin_menu_free_model(&w.menu.model)
+}
+
+@(private = "file")
+darwin_menu_item_available :: proc(bar: ^Darwin_Menu_Bar, w: ^Window, item: rawptr) -> bool {
+	if w == nil || w != bar.owner || w.closed do return false
+
+	for installed in collections.to_slice(&bar.items) {
+		if installed == item do return darwin_unsigned(item, darwin_sel("tag")) == 0
+	}
+
+	return false
+}
+
+@(private)
+darwin_menu_dispatch :: proc(bar: ^Darwin_Menu_Bar, w: ^Window, item: rawptr) {
+	if !darwin_menu_item_available(bar, w, item) do return
+	command := darwin_data_bytes(darwin_object(item, darwin_sel("representedObject")))
+	if len(command) == 0 do return
+	heap := os.heap_allocator()
+	copy := strings.clone(string(command), heap) or { return }
+	w.menu.pending.allocator = heap
+	if collections.append(&w.menu.pending, copy) != nil {
+		memory.free(copy, heap)
+		return
+	}
+	wake(w)
+}
+
+@(private = "file")
+darwin_menu_command :: proc "c" (_: rawptr, _: rawptr, item: rawptr) {
+	context = {}
+	darwin_menu_dispatch(&darwin_app.menu, darwin_menu_key_window(), item)
+}
+
+@(private = "file")
+darwin_menu_validate :: proc "c" (_: rawptr, _: rawptr, item: rawptr) -> bool {
+	context = {}
+	return darwin_menu_item_available(&darwin_app.menu, darwin_menu_key_window(), item)
+}
+
+@(private = "file")
 darwin_menu_edit :: proc "c" (view: rawptr, selector: rawptr, _: rawptr) {
 	context = {}
 	w      := darwin_window_from_view(view)
-	if w == nil do return
+	if w == nil || w.closed do return
 	key  := Key.None
 	mods := Modifiers {.Ctrl}
 	switch selector {
@@ -86,14 +387,17 @@ darwin_menu_edit :: proc "c" (view: rawptr, selector: rawptr, _: rawptr) {
 	if key == .None do return
 	darwin_push(w, {kind = .Key_Press, .key, .mods, super = true})
 	darwin_push(w, {kind = .Key_Release, .key, .mods, super = true})
+	wake(w)
 }
 
-darwin_register_menu_methods :: proc(view: rawptr) -> bool {
+@(private)
+darwin_register_menu_methods :: proc(view, app: rawptr) -> bool {
 	edit := []cstring {"undo:", "redo:", "cut:", "copy:", "paste:", "selectAll:"}
 
 	for name in edit {
 		if !darwin_method(view, name, rawptr(darwin_menu_edit), "v@:@") do return false
 	}
 
-	return true
+	return darwin_method(app, DARWIN_MENU_ACTION, rawptr(darwin_menu_command), "v@:@") &&
+	darwin_method(app, "validateMenuItem:", rawptr(darwin_menu_validate), "B@:@")
 }

@@ -1,0 +1,146 @@
+#module platform
+
+#import "std:math"
+
+@(private)
+Darwin_Caption :: struct {
+	center_px:       Maybe(f32),
+	left_width_px:   f32,
+	container:       rawptr,
+	original_height: f64,
+	original_center: f64,
+}
+
+darwin_chrome_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+
+#foreign darwin_chrome_runtime {
+	@(link_name = "objc_msgSend") darwin_set_view_frame :: proc "c" (receiver, selector: rawptr, value: Darwin_Rect) ---
+	@(link_name = "objc_msgSend") darwin_hit_view :: proc "c" (receiver, selector: rawptr, value: Darwin_Point) -> rawptr ---
+}
+
+// An AppKit document window has its own caption buttons even while in full screen.
+darwin_has_native_caption :: proc(w: ^Window) -> bool {
+	return w != nil && !w.offscreen && !w.overlay
+}
+
+// Return the left inset in backing pixels. The interface zoom does not scale AppKit controls.
+darwin_caption_left_width :: proc(w: ^Window) -> f32 {
+	if !darwin_has_native_caption(w) || !is_integrated_title(w) do return 0
+	return w.native_caption.left_width_px
+}
+
+// Queue the center of the title row in backing pixels. The AppKit event pump places its controls.
+@(nonblocking)
+darwin_caption_set_center :: proc(w: ^Window, center_px: Maybe(f32)) {
+	if !darwin_has_native_caption(w) || w.native_caption.center_px == center_px do return
+	w.native_caption.center_px = center_px
+	w.paint_requested = true
+}
+
+@(private)
+darwin_caption_buttons :: proc(w: ^Window) -> [3]rawptr {
+	buttons: [3]rawptr
+
+	// NSWindowButton: Close, Miniaturize, Zoom.
+	for &button, index in buttons {
+		button = darwin_at_index(w.window, darwin_sel("standardWindowButton:"), uint(index))
+	}
+
+	return buttons
+}
+
+@(private)
+darwin_caption_frame :: proc(view, button: rawptr) -> Darwin_Rect {
+	return darwin_rect_object(view, darwin_sel("convertRect:fromView:"), darwin_rect(button, darwin_sel("bounds")), button)
+}
+
+@(private = "file")
+darwin_caption_container :: proc(w: ^Window, close: rawptr) -> rawptr {
+	titlebar  := darwin_object(close, darwin_sel("superview"))
+	container := darwin_object(titlebar, darwin_sel("superview"))
+	frame     := darwin_object(w.view, darwin_sel("superview"))
+	// The title bar container and the content view are siblings. Never resize the frame view.
+	if container == nil || darwin_object(container, darwin_sel("superview")) != frame do return nil
+	return container
+}
+
+@(private = "file")
+darwin_caption_top :: proc(container, view: rawptr) -> f64 {
+	r := darwin_caption_frame(view, container)
+	return r.origin.y
+}
+
+@(private = "file")
+darwin_place_caption :: proc(w: ^Window, buttons: [3]rawptr, container: rawptr, height, center: f64) {
+	frame := darwin_rect(container, darwin_sel("frame"))
+	if frame.size.height != height {
+		parent := darwin_object(container, darwin_sel("superview"))
+		if !darwin_bool(parent, darwin_sel("isFlipped")) do frame.origin.y += frame.size.height - height
+		frame.size.height = height
+		darwin_set_view_frame(container, darwin_sel("setFrame:"), frame)
+	}
+
+	for button in buttons {
+		if button == nil do continue
+		parent := darwin_object(button, darwin_sel("superview"))
+		center_in_parent := darwin_point_object(parent, darwin_sel("convertPoint:fromView:"), {0, center}, w.view)
+		button_frame     := darwin_rect(button, darwin_sel("frame"))
+		y := center_in_parent.y - button_frame.size.height * 0.5
+		if button_frame.origin.y != y do darwin_set_point(button, darwin_sel("setFrameOrigin:"), { button_frame.origin.x, y })
+	}
+}
+
+@(private)
+darwin_caption_restore :: proc(w: ^Window) {
+	caption := &w.native_caption
+	if caption.container == nil do return
+	buttons   := darwin_caption_buttons(w)
+	container := darwin_caption_container(w, buttons[0])
+	if container == caption.container {
+		center := darwin_caption_top(container, w.view) + caption.original_center
+		darwin_place_caption(w, buttons, container, caption.original_height, center)
+	}
+	caption.container = nil
+}
+
+@(private)
+darwin_caption_refresh :: proc(w: ^Window) {
+	if !darwin_has_native_caption(w) do return
+	caption := &w.native_caption
+	if w.fullscreen || w.fullscreen_transition {
+		if caption.left_width_px != 0 do w.paint_requested = true
+		caption.left_width_px = 0
+		return
+	}
+	buttons := darwin_caption_buttons(w)
+	if center_px, has_row := caption.center_px.?; w.integrated && has_row && buttons[0] != nil {
+		container := darwin_caption_container(w, buttons[0])
+		if container != nil {
+			top   := darwin_caption_top(container, w.view)
+			close := darwin_caption_frame(w.view, buttons[0])
+			if caption.container != container {
+				caption.container       = container
+				caption.original_height = darwin_rect(container, darwin_sel("frame")).size.height
+				caption.original_center = close.origin.y + close.size.height * 0.5 - top
+			}
+			center := f64(center_px) / f64(w.dpi_scale)
+			// A deeper row must extend the native container as well as move the buttons,
+			// so AppKit can draw them and hit-test them below its standard title bar.
+			height := max(caption.original_height, center - top + close.size.height * 0.5)
+			darwin_place_caption(w, buttons, container, height, center)
+		}
+	} else {
+		darwin_caption_restore(w)
+	}
+
+	width: f32
+
+	for button in buttons {
+		if button == nil do continue
+		frame := darwin_rect_rect(w.view, darwin_sel("convertRectToBacking:"), darwin_caption_frame(w.view, button))
+		width  = max(width, f32(math.ceiling_f64(frame.origin.x + frame.size.width)))
+	}
+
+	if caption.left_width_px != width do w.paint_requested = true
+	caption.left_width_px = width
+}

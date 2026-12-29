@@ -1,5 +1,12 @@
 # Caption buttons
 
+## One title row on macOS
+
+Keep the standard AppKit buttons in the transparent title bar above full-size content.
+The first control in the application's title row starts after the native buttons. Their hit areas belong to AppKit.
+Use the native frames in points and convert them to backing pixels. Interface zoom changes the row, not the native button size.
+Reserve no space for a second set of controls on the right. Headless windows have no native buttons and keep the toolkit controls.
+
 The window's minimize, maximize or restore and close (`window_buttons`; a panel stack's own through `caption_row`) are
 the toolkit's boxes in the program's title bar, drawn with the system's look. Their boxes are the window's hit regions:
 `chrome_collect` gives each drawn box to `platform.set_chrome_regions`, so Windows' `HTMAXBUTTON` (Snap Layouts) and
