@@ -1,0 +1,117 @@
+#+build darwin
+#module h264
+
+#import "std:collections"
+#import "std:log"
+time :: #import "std:temporal"
+
+@(private)
+vt_packet :: proc(e: ^Encoder, sample: rawptr, timestamp: time.Duration, force_idr: bool) -> bool {
+	if CMSampleBufferDataIsReady(sample) == 0 || CMSampleBufferGetNumSamples(sample) != 1 {
+		log.error("VideoToolbox: expected one complete compressed sample")
+		return false
+	}
+	format := CMSampleBufferGetFormatDescription(sample)
+	block  := CMSampleBufferGetDataBuffer(sample)
+	if format == nil || block == nil {
+		log.error("VideoToolbox: missing format description or compressed data")
+		return false
+	}
+	prefix_width: i32
+	parameter_count: uint
+	status := CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, 0, nil, nil, &parameter_count, &prefix_width)
+	if !vt_ok(status, "read H.264 format description") do return false
+	if prefix_width != 1 && prefix_width != 2 && prefix_width != 4 {
+		log.errorf("VideoToolbox: invalid H.264 length prefix size {}", prefix_width)
+		return false
+	}
+	length := CMSampleBufferGetSampleSize(sample, 0)
+	if length == 0 || length > VT_BYTE_LIMIT || length > CMBlockBufferGetDataLength(block) ||
+	collections.resize(&e.system.avcc, int(length)) != .None {
+		log.errorf("VideoToolbox: cannot stage a compressed sample of {} bytes", length)
+		return false
+	}
+	bytes := collections.to_slice(&e.system.avcc)
+	if !vt_ok(CMBlockBufferCopyDataBytes(block, 0, length, raw_data(bytes)), "copy compressed data") do return false
+
+	keyframe, ok := vt_picture(bytes, int(prefix_width))
+	if !ok || (force_idr && !keyframe) {
+		log.error("VideoToolbox: malformed H.264 access unit or missing required IDR")
+		return false
+	}
+	if keyframe && !vt_parameter_sets(&e.packet_bytes, format, parameter_count) do return false
+	offset := 0
+
+	for offset < len(bytes) {
+		nal := vt_avcc_nal(bytes, int(prefix_width), &offset)
+		if !vt_append_nal(&e.packet_bytes, nal) {
+			log.error("VideoToolbox: cannot append an H.264 NAL unit")
+			return false
+		}
+	}
+
+	return collections.append(&e.packet_marks, {start = 0, end = e.packet_bytes.count, .timestamp, .keyframe}) == .None
+}
+
+@(private = "file")
+vt_picture :: proc(bytes: []u8, prefix_width: int) -> (keyframe, ok: bool) {
+	offset := 0
+
+	for offset < len(bytes) {
+		nal := vt_avcc_nal(bytes, prefix_width, &offset)
+		if nal == nil do return false, false
+		unit := nal_type(nal)
+		if unit == NAL_IDR { keyframe = true }
+		if unit == NAL_IDR || unit == NAL_SLICE { ok = true }
+	}
+
+	return
+}
+
+// VideoToolbox stores the NAL size in big endian, before the NAL header.
+@(private)
+vt_avcc_nal :: proc(bytes: []u8, prefix_width: int, offset: ^int) -> []u8 {
+	if prefix_width != 1 && prefix_width != 2 && prefix_width != 4 do return nil
+	if offset^ < 0 || offset^ > len(bytes) - prefix_width do return nil
+	start := offset^ + prefix_width
+	length: uint
+
+	for value in bytes[offset^:start] { length = length << 8 | uint(value) }
+
+	if length == 0 || length > uint(len(bytes) - start) || bytes[start] & 0x80 != 0 do return nil
+	offset^ = start + int(length)
+	return bytes[start:offset^]
+}
+
+@(private = "file")
+vt_parameter_sets :: proc(out: ^collections.Array(u8), format: rawptr, count: uint) -> bool {
+	if count < 2 || count > 288 { // H.264 has at most 32 SPS IDs and 256 PPS IDs.
+		log.error("VideoToolbox: invalid H.264 parameter set count")
+		return false
+	}
+	sps, pps := false, false
+
+	for index in 0..<count {
+		data: [^]u8
+		length: uint
+		status := CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format, index, &data, &length, nil, nil)
+		if !vt_ok(status, "read H.264 parameter set") do return false
+		if data == nil || length == 0 || length > 65535 || !vt_append_nal(out, data[:int(length)]) {
+			log.error("VideoToolbox: cannot append H.264 parameter set")
+			return false
+		}
+		unit := nal_type(data[:int(length)])
+		if unit == NAL_SPS { sps = true }
+		if unit == NAL_PPS { pps = true }
+	}
+
+	if !sps || !pps { log.error("VideoToolbox: keyframe format has no SPS or PPS") }
+	return sps && pps
+}
+
+@(private = "file")
+vt_append_nal :: proc(out: ^collections.Array(u8), nal: []u8) -> bool {
+	if len(nal) == 0 || len(nal) > VT_BYTE_LIMIT - out.count - 4 do return false
+	prefix := [4]u8 {0, 0, 0, 1}
+	return collections.append_slice(out, prefix) == .None && collections.append_slice(out, nal) == .None
+}

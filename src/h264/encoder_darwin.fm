@@ -1,0 +1,293 @@
+#+build darwin
+#module h264
+
+#import "std:collections"
+#import "std:log"
+time :: #import "std:temporal"
+#import "../gpu_frame"
+
+@(private = "file") VT_H264 :: u32(0x61766331) // 'avc1'
+@(private = "file") VT_NV12 :: u32(0x34323076) // '420v', limited range
+@(private = "file") VT_FRAME_DROPPED :: u32(1 << 1)
+@(private) VT_BYTE_LIMIT :: 128 * 1024 * 1024
+@(private = "file") VT_SINT32 :: 3 // kCFNumberSInt32Type
+@(private = "file") VT_PROPERTY_NOT_SUPPORTED :: -12900
+@(private = "file") VT_PROPERTY_READ_ONLY :: -12901
+@(private = "file") VT_ENCODER_NOT_FOUND :: -12908
+@(private = "file") VT_ENCODER_BUSY :: -12915
+
+@(private)
+System_Encoder :: struct {
+	session:  rawptr,
+	pool:     rawptr, // borrowed from session
+	keyframe: rawptr,
+	avcc:     collections.Array(u8),
+	sample:   Atomic(rawptr),
+	status:   Atomic(i32),
+}
+
+@(private)
+system_available :: proc() -> Backends {
+	found: Backends
+	preferences := [2]Preference {.Hardware, .Software}
+
+	for preference in preferences {
+		probe, err := open(128, 96, 30, {backend = preference})
+		if err == .None {
+			found += {backend_of(probe)}
+			close(probe)
+		}
+	}
+
+	return found
+}
+
+@(private)
+system_open :: proc(e: ^Encoder) -> Error {
+	if e.options.bitrate > int(max(i32)) {
+		log.error("VideoToolbox: bitrate exceeds 2147483647 bits per second")
+		return .Failed
+	}
+	if e.options.backend == .Software do return vt_open(e, false)
+	hardware := vt_open(e, true)
+	if hardware == .None || e.options.backend == .Hardware do return hardware
+	software := vt_open(e, false)
+	if software == .Unavailable do return hardware
+	return software
+}
+
+@(private = "file")
+vt_open :: proc(e: ^Encoder, hardware: bool) -> Error {
+	opened := false
+	defer if !opened { system_close(e) }
+	encoder := &e.system
+
+	specification   := vt_dictionary()
+	attributes      := vt_dictionary()
+	encoder.keyframe = vt_dictionary()
+	defer vt_release(specification)
+	defer vt_release(attributes)
+	if specification == nil || attributes == nil || encoder.keyframe == nil {
+		log.error("VideoToolbox: cannot allocate session dictionaries")
+		return .Failed
+	}
+
+	if hardware {
+		CFDictionarySetValue(specification, kVTVideoEncoderSpecification_RequireHardwareAcceleratedVideoEncoder, kCFBooleanTrue)
+	} else {
+		CFDictionarySetValue(specification, kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder, kCFBooleanFalse)
+	}
+	CFDictionarySetValue(encoder.keyframe, kVTEncodeFrameOptionKey_ForceKeyFrame, kCFBooleanTrue)
+	if !vt_set_attribute(attributes, kCVPixelBufferPixelFormatTypeKey, i32(VT_NV12)) ||
+	!vt_set_attribute(attributes, kCVPixelBufferWidthKey, i32(e.stream_width)) ||
+	!vt_set_attribute(attributes, kCVPixelBufferHeightKey, i32(e.stream_height)) {
+		log.error("VideoToolbox: cannot allocate pixel buffer attributes")
+		return .Failed
+	}
+
+	status := VTCompressionSessionCreate(nil, i32(e.stream_width), i32(e.stream_height), VT_H264, specification, attributes, nil,
+		vt_output, encoder, &encoder.session)
+	if status == VT_ENCODER_NOT_FOUND || status == VT_ENCODER_BUSY do return .Unavailable
+	if !vt_ok(status, "create compression session") do return .Failed
+	if encoder.session == nil {
+		log.error("VideoToolbox: no compression session returned")
+		return .Failed
+	}
+	if !vt_configure(e) do return .Failed
+	status = VTCompressionSessionPrepareToEncodeFrames(encoder.session)
+	if status == VT_ENCODER_NOT_FOUND || status == VT_ENCODER_BUSY do return .Unavailable
+	if !vt_ok(status, "prepare compression session") do return .Failed
+	encoder.pool = VTCompressionSessionGetPixelBufferPool(encoder.session)
+	if encoder.pool == nil {
+		log.error("VideoToolbox: no pixel buffer pool")
+		return .Failed
+	}
+	if collections.reserve(&e.packets, 1) != .None || collections.reserve(&e.packet_marks, 1) != .None {
+		log.error("VideoToolbox: cannot allocate packet state")
+		return .Failed
+	}
+	encoder.avcc = collections.array_make(u8, 0, e.allocator)
+	e.backend    = hardware ? .Video_Toolbox_Hardware: .Video_Toolbox_Software
+	opened       = true
+	return .None
+}
+
+@(private = "file")
+vt_dictionary :: proc() -> rawptr {
+	return CFDictionaryCreateMutable(nil, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks)
+}
+
+@(private = "file")
+vt_set_attribute :: proc(dictionary, key: rawptr, value: i32) -> bool {
+	number := CFNumberCreate(nil, VT_SINT32, &value)
+	if number == nil do return false
+	defer CFRelease(number)
+	CFDictionarySetValue(dictionary, key, number)
+	return true
+}
+
+@(private = "file")
+vt_configure :: proc(e: ^Encoder) -> bool {
+	session := e.system.session
+	if !vt_ok(VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowFrameReordering, kCFBooleanFalse), "disable frame reordering") do return false
+	if !vt_optional(VTSessionSetProperty(session, kVTCompressionPropertyKey_AllowOpenGOP, kCFBooleanFalse), "disable open GOP") do return false
+	bitrate := e.options.bitrate
+	if bitrate <= 0 { bitrate = max(e.stream_width * e.stream_height * e.fps / 10, 100_000) }
+	if !vt_number_property(session, kVTCompressionPropertyKey_ExpectedFrameRate, i32(e.fps), "set expected frame rate") ||
+	!vt_number_property(session, kVTCompressionPropertyKey_AverageBitRate, i32(bitrate), "set average bitrate") do return false
+
+	for color in vt_color_properties() {
+		if !vt_optional(VTSessionSetProperty(session, color.session_key, color.value), "set BT.709 color information") do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+VT_Color_Property :: struct { session_key, buffer_key, value: rawptr }
+
+@(private = "file")
+vt_color_properties :: proc() -> [3]VT_Color_Property {
+	return {
+		{kVTCompressionPropertyKey_ColorPrimaries, kCVImageBufferColorPrimariesKey, kCVImageBufferColorPrimaries_ITU_R_709_2},
+		{kVTCompressionPropertyKey_TransferFunction, kCVImageBufferTransferFunctionKey, kCVImageBufferTransferFunction_ITU_R_709_2},
+		{kVTCompressionPropertyKey_YCbCrMatrix, kCVImageBufferYCbCrMatrixKey, kCVImageBufferYCbCrMatrix_ITU_R_709_2},
+	}
+}
+
+@(private = "file")
+vt_number_property :: proc(session, key: rawptr, value: i32, action: string) -> bool {
+	number := CFNumberCreate(nil, VT_SINT32, &value)
+	if number == nil {
+		log.errorf("VideoToolbox: cannot allocate number to {}", action)
+		return false
+	}
+	defer CFRelease(number)
+	return vt_ok(VTSessionSetProperty(session, key, number), action)
+}
+
+@(private = "file")
+vt_optional :: proc(status: i32, action: string) -> bool {
+	return status == VT_PROPERTY_NOT_SUPPORTED || status == VT_PROPERTY_READ_ONLY || vt_ok(status, action)
+}
+
+@(private)
+vt_ok :: proc(status: i32, action: string) -> bool {
+	if status == 0 do return true
+	log.errorf("VideoToolbox: cannot {} (status {})", action, status)
+	return false
+}
+
+@(private = "file")
+vt_release :: proc(value: rawptr) {
+	if value != nil { CFRelease(value) }
+}
+
+// VideoToolbox calls this from its own thread. The worker takes the sample after CompleteFrames returns.
+@(private = "file")
+vt_output :: proc "c" (user, _: rawptr, status: i32, flags: u32, sample: rawptr) {
+	encoder := (^System_Encoder)(user)
+	encoder.status.store(status)
+	if status == 0 && flags & VT_FRAME_DROPPED == 0 && sample != nil {
+		previous := encoder.sample.exchange(CFRetain(sample))
+		if previous != nil { CFRelease(previous) }
+	}
+}
+
+@(private)
+system_encode :: proc(e: ^Encoder, frame: Frame, timestamp: time.Duration, keyframe: bool) -> Error {
+	if e.system.session == nil do return .Failed
+	if !vt_encode(e, frame, timestamp, keyframe) {
+		system_close(e)
+		return .Failed
+	}
+	return .None
+}
+
+@(private = "file")
+vt_encode :: proc(e: ^Encoder, frame: Frame, timestamp: time.Duration, keyframe: bool) -> bool {
+	encoder := &e.system
+	pixel: rawptr
+	status := CVPixelBufferPoolCreatePixelBuffer(nil, encoder.pool, &pixel)
+	defer vt_release(pixel)
+	if !vt_ok(status, "get a pixel buffer") do return false
+	if pixel == nil {
+		log.error("VideoToolbox: no pixel buffer returned")
+		return false
+	}
+	if !vt_convert(e, frame, pixel) do return false
+
+	for color in vt_color_properties() { CVBufferSetAttachment(pixel, color.buffer_key, color.value, 1) }
+
+	encoder.status.store(0)
+	pts      := CM_Time {value = i64(e.frames - 1), timescale = i32(e.fps), flags = 1}
+	duration := CM_Time {value = 1, timescale = i32(e.fps), flags = 1}
+	flags: u32
+	properties := keyframe ?encoder.keyframe: nil
+	if !vt_ok(VTCompressionSessionEncodeFrame(encoder.session, pixel, pts, duration, properties, nil, &flags), "submit frame") do return false
+	if !vt_ok(VTCompressionSessionCompleteFrames(encoder.session, pts), "complete frame") do return false
+	sample := encoder.sample.exchange(nil)
+	defer vt_release(sample)
+	if !vt_ok(encoder.status.load(), "encode frame") do return false
+	if flags & VT_FRAME_DROPPED != 0 || sample == nil {
+		log.error("VideoToolbox: the frame produced no compressed sample")
+		return false
+	}
+	return vt_packet(e, sample, timestamp, keyframe)
+}
+
+@(private = "file")
+vt_convert :: proc(e: ^Encoder, frame: Frame, pixel: rawptr) -> bool {
+	width, height := uint(e.stream_width), uint(e.stream_height)
+	if CVPixelBufferGetPixelFormatType(pixel) != VT_NV12 || CVPixelBufferGetPlaneCount(pixel) != 2 ||
+	CVPixelBufferGetWidth(pixel) != width || CVPixelBufferGetHeight(pixel) != height {
+		log.error("VideoToolbox: unexpected pixel buffer format or size")
+		return false
+	}
+	if !vt_ok(CVPixelBufferLockBaseAddress(pixel, 0), "lock pixel buffer") do return false
+	luma, luma_stride     := vt_plane(pixel, 0, width, height)
+	chroma, chroma_stride := vt_plane(pixel, 1, width, height / 2)
+	valid := luma != nil && chroma != nil
+	if valid {
+		to_nv12(frame, luma, luma_stride, chroma, chroma_stride)
+	} else {
+		log.error("VideoToolbox: invalid NV12 plane bounds")
+	}
+	unlocked := vt_ok(CVPixelBufferUnlockBaseAddress(pixel, 0), "unlock pixel buffer")
+	return valid && unlocked
+}
+
+@(private = "file")
+vt_plane :: proc(pixel: rawptr, plane, row_bytes, rows: uint) -> ([]u8, int) {
+	stride := CVPixelBufferGetBytesPerRowOfPlane(pixel, plane)
+	if stride < row_bytes || stride > VT_BYTE_LIMIT / rows || CVPixelBufferGetHeightOfPlane(pixel, plane) < rows do return nil, 0
+	base := CVPixelBufferGetBaseAddressOfPlane(pixel, plane)
+	if base == nil do return nil, 0
+	return base[:int(stride * rows)], int(stride)
+}
+
+@(private)
+system_encode_gpu :: proc(_: ^Encoder, _: gpu_frame.View, _: time.Duration, _: bool) -> gpu_frame.Status { return .Failed }
+
+@(private)
+system_flush :: proc(e: ^Encoder) -> Error {
+	if e.system.session == nil do return .Failed
+	if !vt_ok(VTCompressionSessionCompleteFrames(e.system.session, {}), "flush compression session") {
+		system_close(e)
+		return .Failed
+	}
+	return .None
+}
+
+@(private)
+system_close :: proc(e: ^Encoder) {
+	encoder := &e.system
+	if encoder.session != nil {
+		VTCompressionSessionInvalidate(encoder.session)
+		CFRelease(encoder.session)
+	}
+	vt_release(encoder.sample.exchange(nil))
+	vt_release(encoder.keyframe)
+	collections.destroy(&encoder.avcc)
+	encoder^ = {}
+}

@@ -1,0 +1,174 @@
+#+build darwin
+#module capture
+
+#import "std:testing"
+
+@(private = "file") stream_test_cv :: #foreign "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo"
+@(private = "file") stream_test_cm :: #foreign "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia"
+@(private = "file") stream_test_cf :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") stream_test_sck :: #foreign "/System/Library/Frameworks/ScreenCaptureKit.framework/Versions/A/ScreenCaptureKit"
+
+@(private = "file")
+Darwin_Stream_Test_Timing :: struct { duration, presentation, decode: Darwin_Stream_Time }
+
+#foreign stream_test_cv {
+	@(private = "file", link_name = "CVPixelBufferCreateWithBytes")
+	stream_test_image :: proc "c" (allocator: rawptr, w, h: uint, format: u32, bytes: rawptr, stride: uint,
+		release: proc "c" (refcon, bytes: rawptr), refcon, attributes: rawptr, image: ^rawptr) -> i32 ---
+}
+
+#foreign stream_test_cm {
+	@(private = "file") CMVideoFormatDescriptionCreateForImageBuffer :: proc "c" (allocator, image: rawptr, description: ^rawptr) -> i32 ---
+	@(private = "file") CMSampleBufferCreateReadyWithImageBuffer :: proc "c" (allocator, image, description: rawptr, timing: ^Darwin_Stream_Test_Timing, sample: ^rawptr) -> i32 ---
+	@(private = "file", link_name = "CMSampleBufferGetSampleAttachmentsArray") stream_test_attachments :: proc "c" (sample: rawptr, create: bool) -> rawptr ---
+}
+
+#foreign stream_test_cf {
+	@(private = "file") CFNumberCreate :: proc "c" (allocator: rawptr, kind: int, value: ^i64) -> rawptr ---
+	@(private = "file") CFDictionarySetValue :: proc "c" (dictionary, key, value: rawptr) ---
+}
+
+#foreign stream_test_sck {
+	@(private = "file", link_name = "SCStreamFrameInfoStatus") stream_test_status_key: rawptr
+}
+
+@(private = "file")
+stream_test_released :: proc "c" (refcon, _: rawptr) { (^int)(refcon)^ += 1 }
+
+@(test)
+darwin_capture_stream_uses_only_complete_screen_samples :: proc(t: ^testing.T) {
+	bytes: [4]u8
+	image, description, sample: rawptr
+	if !testing.expect_value(t, stream_test_image(nil, 1, 1, DARWIN_CAPTURE_BGRA, &bytes, 4, nil, nil, nil, &image), 0) do return
+	defer capture_cf_release(image)
+	if !testing.expect_value(t, CMVideoFormatDescriptionCreateForImageBuffer(nil, image, &description), 0) do return
+	defer capture_cf_release(description)
+	timing := Darwin_Stream_Test_Timing {presentation = {value = 9, scale = 2, flags = 1}}
+	if !testing.expect_value(t, CMSampleBufferCreateReadyWithImageBuffer(nil, image, description, &timing, &sample), 0) do return
+	defer capture_cf_release(sample)
+	_, unmarked := darwin_stream_sample_time(sample, DARWIN_STREAM_SCREEN_OUTPUT)
+	testing.expect(t, !unmarked, "Ignore a sample without ScreenCaptureKit status.")
+	attachments := stream_test_attachments(sample, true)
+	dictionary  := CFArrayGetValueAtIndex(attachments, 0)
+	if !testing.expect(t, dictionary != nil) do return
+
+	statuses := [i64(1), 0] // idle, complete
+
+	for &value in statuses {
+		status := CFNumberCreate(nil, 4, &value)
+		if !testing.expect(t, status != nil) do return
+		CFDictionarySetValue(dictionary, stream_test_status_key, status)
+		capture_cf_release(status)
+		at, complete := darwin_stream_sample_time(sample, DARWIN_STREAM_SCREEN_OUTPUT)
+		testing.expect_value(t, complete, value == 0)
+		if complete do testing.expect_value(t, at, i64(4_500_000_000))
+	}
+
+	_, audio := darwin_stream_sample_time(sample, 1)
+	testing.expect(t, !audio, "Ignore a sample from another output type.")
+}
+
+@(test)
+darwin_capture_stream_mailbox_releases_replaced_and_denied_images :: proc(t: ^testing.T) {
+	pool := capture_pool_push()
+	defer capture_pool_pop(pool)
+	output, mailbox := darwin_stream_output_new()
+	if !testing.expect(t, output != nil) do return
+	defer capture_object_release(output)
+	counters: [2]int
+	bytes: [2][4]u8
+
+	for i in 0..<len(counters) {
+		image: rawptr
+		result := stream_test_image(nil, 1, 1, DARWIN_CAPTURE_BGRA, &bytes[i], 4, stream_test_released, &counters[i], nil, &image)
+		if !testing.expect_value(t, result, 0) do return
+		darwin_stream_publish(mailbox, {image, i64(i)})
+		capture_cf_release(image)
+	}
+
+	testing.expect_value(t, counters, [2]int {1, 0})
+
+	// First preflight passes. Revocation after take must discard the retained image.
+	revoke :: proc() -> bool {
+		@(static) calls: int
+		calls += 1
+		return calls == 1
+	}
+	sample, err := darwin_stream_next_sample(mailbox, capture_deadline(0, 1_000_000), revoke)
+	testing.expect_value(t, err, Error.Denied)
+	testing.expect(t, sample.image == nil)
+	if sample.image != nil do capture_cf_release(sample.image)
+	testing.expect_value(t, counters, [2]int {1, 1})
+	absent, status := darwin_stream_take(mailbox, capture_deadline(0, 1_000_000))
+	testing.expect_value(t, status, Error.None)
+	testing.expect(t, absent.image == nil, "A bounded wait reports no frame.")
+}
+
+@(test)
+darwin_capture_stream_pending_start_and_late_samples_outlive_the_worker :: proc(t: ^testing.T) {
+	pool := capture_pool_push()
+	defer capture_pool_pop(pool)
+	output, mailbox := darwin_stream_output_new()
+	if !testing.expect(t, output != nil) do return
+	// Messaging a nil stream cannot open a real capture. The block still retains the output.
+	block := darwin_stream_start_block(nil, output)
+	if !testing.expect(t, block != nil) { capture_object_release(output); return }
+	defer capture_block_release(block)
+	testing.expect(t, !darwin_stream_abandon(mailbox), "A pending start must be stopped by its completion.")
+	capture_object_release(output)
+	testing.expect(t, darwin_stream_complete_start(mailbox, .None), "A late successful start requires a stop.")
+	block.invoke(block, nil)
+
+	released: int
+	bytes: [4]u8
+	image: rawptr
+	result := stream_test_image(nil, 1, 1, DARWIN_CAPTURE_BGRA, &bytes, 4, stream_test_released, &released, nil, &image)
+	if !testing.expect_value(t, result, 0) do return
+	darwin_stream_publish(mailbox, {image, 10})
+	capture_cf_release(image)
+	testing.expect_value(t, released, 1)
+	sample, err := darwin_stream_take(mailbox, 0)
+	testing.expect_value(t, err, Error.Failed)
+	testing.expect(t, sample.image == nil)
+}
+
+@(test)
+darwin_capture_stream_copies_padded_bgra_into_the_two_frame_ring :: proc(t: ^testing.T) {
+	bytes: [24]u8 = {1, 2, 3, 0, 4, 5, 6, 0, 99, 99, 99, 99, 7, 8, 9, 0, 10, 11, 12, 0, 99, 99, 99, 99}
+	image: rawptr
+	if !testing.expect_value(t, stream_test_image(nil, 2, 2, DARWIN_CAPTURE_BGRA, &bytes, 12, nil, nil, nil, &image), 0) do return
+	defer capture_cf_release(image)
+	st: Stream
+	defer frame_ring_destroy(&st.ring)
+	selection  := Darwin_Capture_Selection {rect = {-8, 15, 1, 1}, scale = 2, size = {2, 2}}
+	first, err := darwin_stream_copy(&st, selection, image)
+	if !testing.expect_value(t, err, Error.None) do return
+	a, ok := stream_frame_finish(&st, first, 20)
+	if !testing.expect(t, ok) do return
+	bytes[0]        = 100
+	second, status := darwin_stream_copy(&st, selection, image)
+	if !testing.expect_value(t, status, Error.None) do return
+	b, accepted := stream_frame_finish(&st, second, 30)
+	if !testing.expect(t, accepted) do return
+	testing.expect_value(t, a.origin, [2]i32 {-8, 15})
+	testing.expect_value(t, a.scale, f32(2))
+	testing.expect_value(t, a.stride, 8)
+	testing.expect_value(t, a.pixels[0], u8(1))
+	testing.expect_value(t, a.pixels[3], u8(255))
+	testing.expect_value(t, a.pixels[8], u8(7))
+	testing.expect_value(t, b.pixels[0], u8(100))
+	testing.expect_value(t, a.timestamp, i64(0))
+	testing.expect_value(t, b.timestamp, i64(10))
+	testing.expect_value(t, b.index, 1)
+}
+
+@(test)
+darwin_capture_stream_region_never_expands_beyond_the_selected_display :: proc(t: ^testing.T) {
+	display := Rect {-1920, -180, 1920, 1080}
+	region, local, ok := darwin_stream_region({-2000, -160, 101, 81}, display)
+	testing.expect(t, ok)
+	testing.expect_value(t, region, Rect {-1920, -160, 21, 81})
+	testing.expect_value(t, local, Darwin_Capture_Bounds {0, 20, 21, 81})
+	_, _, outside := darwin_stream_region({0, 0, 40, 40}, display)
+	testing.expect(t, !outside, "Touching the display's edge does not overlap it.")
+}

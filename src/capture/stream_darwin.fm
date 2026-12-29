@@ -1,0 +1,241 @@
+#+build darwin
+#module capture
+
+#import "std:memory"
+time :: #import "std:temporal"
+
+@(private = "file") stream_worker_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+@(private = "file") stream_worker_system :: #foreign "/usr/lib/libSystem.B.dylib"
+@(private = "file") stream_worker_cv :: #foreign "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo"
+
+#foreign stream_worker_objc {
+	@(private = "file", link_name = "objc_msgSend") stream_init :: proc "c" (receiver, selector, filter, config, delegate: rawptr) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") stream_set_interval :: proc "c" (receiver, selector: rawptr, interval: Darwin_Stream_Time) ---
+	@(private = "file", link_name = "objc_msgSend") stream_set_region :: proc "c" (receiver, selector: rawptr, rect: Darwin_Capture_Bounds) ---
+	@(private = "file", link_name = "objc_msgSend") stream_add_output :: proc "c" (receiver, selector, output: rawptr, kind: int, queue: rawptr, error: ^rawptr) -> bool ---
+	@(private = "file", link_name = "objc_msgSend") stream_remove_output :: proc "c" (receiver, selector, output: rawptr, kind: int, error: ^rawptr) -> bool ---
+}
+
+#foreign stream_worker_system {
+	@(private = "file", link_name = "dispatch_queue_create") stream_queue :: proc "c" (label: cstring, attributes: rawptr) -> rawptr ---
+}
+
+#foreign stream_worker_cv {
+	@(private = "file", link_name = "CVPixelBufferGetPixelFormatType") stream_pixel_format :: proc "c" (image: rawptr) -> u32 ---
+	@(private = "file", link_name = "CVPixelBufferGetWidth") stream_pixel_width :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file", link_name = "CVPixelBufferGetHeight") stream_pixel_height :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file", link_name = "CVPixelBufferGetBytesPerRow") stream_pixel_stride :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file", link_name = "CVPixelBufferGetBaseAddress") stream_pixel_base :: proc "c" (image: rawptr) -> [^]u8 ---
+	@(private = "file", link_name = "CVPixelBufferLockBaseAddress") stream_pixel_lock :: proc "c" (image: rawptr, flags: u64) -> i32 ---
+	@(private = "file", link_name = "CVPixelBufferUnlockBaseAddress") stream_pixel_unlock :: proc "c" (image: rawptr, flags: u64) -> i32 ---
+}
+
+@(private = "file") DARWIN_STREAM_QUEUE_DEPTH :: 3
+@(private = "file") DARWIN_STREAM_PIXEL_READ_ONLY :: u64(1)
+
+@(private)
+Darwin_Stream :: struct {
+	stream, output, queue: rawptr,
+	mailbox:   ^Darwin_Stream_Mailbox,
+	added:     bool,
+	selection: Darwin_Capture_Selection,
+	source:    u64,
+	error:     Error,
+}
+
+@(private)
+darwin_stream_region :: proc(rect, display: Rect) -> (clipped: Rect, source: Darwin_Capture_Bounds, ok: bool) {
+	left, top := max(i64(rect.x), i64(display.x)), max(i64(rect.y), i64(display.y))
+	right     := min(i64(rect.x) + i64(rect.w), i64(display.x) + i64(display.w))
+	bottom    := min(i64(rect.y) + i64(rect.h), i64(display.y) + i64(display.h))
+	if right <= left || bottom <= top do return
+	return {i32(left), i32(top), i32(right - left), i32(bottom - top)},
+	{f64(left - i64(display.x)), f64(top - i64(display.y)), f64(right - left), f64(bottom - top)}, true
+}
+
+@(private = "file")
+darwin_stream_open_native :: proc(native: ^Darwin_Stream, selection: Darwin_Capture_Selection,
+	fps: int, cursor: bool, source_rect: Darwin_Capture_Bounds, deadline: u64) -> (err: Error) {
+	if !darwin_capture_preflight() do return .Denied
+	if selection.filter == nil do return .Gone
+	pool := capture_pool_push()
+	defer capture_pool_pop(pool)
+	defer if err != .None { darwin_stream_close_native(native) }
+
+	config := darwin_capture_configuration(selection, cursor)
+	if config == nil do return .Failed
+	defer capture_object_release(config)
+	stream_set_interval(config, capture_sel("setMinimumFrameInterval:"), {value = 1, scale = i32(fps), flags = 1})
+	capture_set_uint(config, capture_sel("setQueueDepth:"), DARWIN_STREAM_QUEUE_DEPTH)
+	if source_rect.width > 0 { stream_set_region(config, capture_sel("setSourceRect:"), source_rect) }
+
+	native.output, native.mailbox = darwin_stream_output_new()
+	if native.output == nil do return .Failed
+	native.queue = stream_queue("software.froment.trame.capture", nil)
+	if native.queue == nil do return .Failed
+	native.stream = stream_init(capture_object(capture_class("SCStream"), capture_sel("alloc")),
+		capture_sel("initWithFilter:configuration:delegate:"), selection.filter, config, native.output)
+	if native.stream == nil do return .Failed
+	if !darwin_capture_preflight() do return .Denied
+	native_error: rawptr
+	native.added = stream_add_output(native.stream, capture_sel("addStreamOutput:type:sampleHandlerQueue:error:"),
+		native.output, DARWIN_STREAM_SCREEN_OUTPUT, native.queue, &native_error)
+	if !native.added {
+		error := darwin_stream_error(native_error)
+		return error != .None ?error: .Failed
+	}
+	if !darwin_capture_preflight() do return .Denied
+	err = darwin_stream_begin(native.stream, native.output, native.mailbox, deadline)
+	if !darwin_capture_preflight() do return .Denied
+	return
+}
+
+@(private = "file")
+darwin_stream_close_native :: proc(native: ^Darwin_Stream) {
+	pool := capture_pool_push()
+	defer capture_pool_pop(pool)
+	stop := native.mailbox != nil && darwin_stream_abandon(native.mailbox)
+	if native.added {
+		_ = stream_remove_output(native.stream, capture_sel("removeStreamOutput:type:error:"), native.output, DARWIN_STREAM_SCREEN_OUTPUT, nil)
+	}
+	if stop { darwin_stream_stop_native(native.stream) }
+	if native.stream != nil { capture_object_release(native.stream) }
+	if native.output != nil { capture_object_release(native.output) }
+	if native.queue != nil { stream_dispatch_release(native.queue) }
+	native.stream, native.output, native.queue, native.mailbox, native.added = nil, nil, nil, nil, false
+}
+
+@(private)
+darwin_stream_next_sample :: proc(box: ^Darwin_Stream_Mailbox, deadline: u64, access: proc() -> bool) -> (Darwin_Stream_Sample, Error) {
+	if !access() do return {}, .Denied
+	sample, err := darwin_stream_take(box, deadline)
+	if !access() {
+		if sample.image != nil do capture_cf_release(sample.image)
+		return {}, .Denied
+	}
+	return sample, err
+}
+
+// Still capture on macOS 13 borrows the same exact selection used on macOS 14.
+@(private)
+darwin_capture_stream_still :: proc(selection: Darwin_Capture_Selection, cursor: bool, deadline: u64, allocator: Allocator) -> (Frame, Error) {
+	native: Darwin_Stream
+	err := darwin_stream_open_native(&native, selection, STREAM_DEFAULT_FPS, cursor, {}, deadline)
+	if err != .None do return {}, err
+	defer darwin_stream_close_native(&native)
+	sample, status := darwin_stream_next_sample(native.mailbox, deadline, darwin_capture_preflight)
+	if status != .None do return {}, status
+	if sample.image == nil do return {}, .Failed
+	defer capture_cf_release(sample.image)
+	frame, copy_error := darwin_capture_copy_frame(sample.image, selection.rect, selection.scale, allocator, opaque = !selection.window)
+	if !darwin_capture_preflight() {
+		frame_destroy(&frame)
+		return {}, .Denied
+	}
+	return frame, copy_error
+}
+
+@(private)
+platform_stream_open :: proc(s: ^Session, st: ^Stream) -> (err: Error) {
+	if s.backend != .ScreenCaptureKit do return .Unsupported
+	if !darwin_capture_preflight() do return .Denied
+	deadline := capture_deadline(0, DARWIN_CAPTURE_TIMEOUT_NS)
+	id: u64
+	window := false
+	switch source in st.source {
+	case Stream_Output:
+		id = source.id
+	case Stream_Window:
+		if len(st.options.exclude_windows) != 0 do return .Unsupported
+		id, window = source.id, true
+	case Stream_Region:
+		displays := outputs(s)
+		if !darwin_capture_preflight() do return .Denied
+		index := output_most_of(displays, source.rect)
+		if index < 0 do return .Gone
+		id = displays[index].id
+	case:
+		return .Unsupported
+	}
+
+	selection := darwin_capture_selection(id, window, deadline, st.options.exclude_windows) or_return
+	defer capture_object_release(selection.filter)
+	source_rect: Darwin_Capture_Bounds
+	if st.cropping {
+		clipped, local, overlaps := darwin_stream_region(st.region, selection.rect)
+		if !overlaps do return .Gone
+		size, valid := darwin_capture_size(clipped, selection.scale)
+		if !valid do return .Failed
+		selection.rect, selection.size, source_rect = clipped, size, local
+	}
+	native := memory.new(Darwin_Stream, st.allocator) or_else nil
+	if native == nil do return .Failed
+	defer if err != .None { memory.free(native, st.allocator) }
+	err = darwin_stream_open_native(native, selection, st.options.fps, st.options.cursor, source_rect, deadline)
+	if err == .Failed {
+		darwin_capture_source_status(id, window) or_return
+	}
+	if err != .None do return
+
+	native.selection, native.source = selection, id
+	native.selection.filter         = nil
+	st.impl, st.cursor, st.cropping = native, st.options.cursor, false
+	return
+}
+
+@(private)
+darwin_stream_copy :: proc(st: ^Stream, selection: Darwin_Capture_Selection, image: rawptr) -> (Frame, Error) {
+	if stream_pixel_format(image) != DARWIN_CAPTURE_BGRA do return {}, .Failed
+	width, height := stream_pixel_width(image), stream_pixel_height(image)
+	if width == 0 || height == 0 || width != uint(selection.size.x) || height != uint(selection.size.y) ||
+	width > uint(max(i32) / 4) || height > uint(max(i32)) do return {}, .Failed
+	stride := stream_pixel_stride(image)
+	if stride < width * 4 || stride > uint(max(i32)) / height do return {}, .Failed
+	if stream_pixel_lock(image, DARWIN_STREAM_PIXEL_READ_ONLY) != 0 do return {}, .Failed
+	defer _ = stream_pixel_unlock(image, DARWIN_STREAM_PIXEL_READ_ONLY)
+	source := stream_pixel_base(image)
+	if source == nil do return {}, .Failed
+
+	pixels := stream_frame_target(st, i32(width), i32(height))
+	if len(pixels) < int(width * height * 4) { frame_ring_return(&st.ring); return {}, .Failed }
+	frame := frame_from_buffer_into(pixels, source[:int(stride * height)], i32(width), i32(height), i32(stride),
+		.BGRA, .Normal, false, !selection.window)
+	frame.scale, frame.origin = selection.scale, {selection.rect.x, selection.rect.y}
+	return frame
+}
+
+@(private)
+platform_stream_next :: proc(st: ^Stream, timeout: time.Duration) -> (Stream_Frame, bool, Error) {
+	native := (^Darwin_Stream)(st.impl)
+	if native == nil do return {}, false, .Failed
+	if native.error != .None do return {}, false, native.error
+	deadline    := capture_deadline(0, clamp(i64(timeout), 0, DARWIN_CAPTURE_TIMEOUT_NS))
+	sample, err := darwin_stream_next_sample(native.mailbox, deadline, darwin_capture_preflight)
+	frame: Frame
+	if err == .None && sample.image != nil {
+		frame, err = darwin_stream_copy(st, native.selection, sample.image)
+		capture_cf_release(sample.image)
+		if !darwin_capture_preflight() do err = .Denied
+	}
+	if err == .Failed {
+		status := darwin_capture_source_status(native.source, native.selection.window)
+		if status != .None do err = status
+	}
+	if err != .None {
+		native.error = err
+		darwin_stream_close_native(native)
+		return {}, false, err
+	}
+	if sample.image == nil do return {}, false
+	out, ok := stream_frame_finish(st, frame, sample.time_ns)
+	return out, ok
+}
+
+@(private)
+platform_stream_close :: proc(st: ^Stream) {
+	native := (^Darwin_Stream)(st.impl)
+	if native == nil do return
+	darwin_stream_close_native(native)
+	memory.free(native, st.allocator)
+	st.impl = nil
+}

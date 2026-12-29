@@ -1,0 +1,157 @@
+#+build darwin
+#module h264
+
+#import "std:memory"
+time :: #import "std:temporal"
+#import "std:testing"
+#import "../mux"
+
+@(test)
+darwin_h264_fragmented_mp4 :: proc(t: ^testing.T) {
+	WIDTH :: 129
+	HEIGHT :: 97
+	STRIDE :: WIDTH * 4 + 16
+	FPS :: 24
+	FRAME_COUNT :: 12
+	FRAME_INTERVAL :: time.Second / FPS
+	encoder, open_error := open(WIDTH, HEIGHT, FPS, {keyframe_interval = time.Second / 8})
+	if !testing.expect_value(t, open_error, Error.None) do return
+	defer close(encoder)
+	testing.expect_value(t, encoder.stream_width, WIDTH + 1)
+	testing.expect_value(t, encoder.stream_height, HEIGHT + 1)
+
+	output, mux_error := mux.mp4_open_memory({fast_start = .Fragmented, minimum_fragment_duration = 0.1})
+	if !testing.expect_value(t, mux_error, mux.Error.None) do return
+	defer if output != nil { mux.destroy(output) }
+	track, track_error := mux.add_video_track(output, {codec = .AVC, width = WIDTH, height = HEIGHT, frame_rate = FPS})
+	if !testing.expect_value(t, track_error, mux.Error.None) do return
+
+	pixels: [STRIDE * HEIGHT]u8
+
+	for index in 0..<FRAME_COUNT {
+		format := index % 2 == 0 ?Pixel_Format.BGRA: .RGBA
+
+		for y in 0..<HEIGHT {
+			for x in 0..<WIDTH {
+				at := y * STRIDE + x * 4
+				pixels[at + 0] = u8(x + index * 9)
+				pixels[at + 1] = u8(y * 2)
+				pixels[at + 2] = u8(x + y + index)
+				pixels[at + 3] = 255
+			}
+		}
+
+		timestamp    := time.Duration(index) * FRAME_INTERVAL
+		packets, err := encode(encoder, {pixels = pixels[:], width = WIDTH, height = HEIGHT, stride = STRIDE, .format}, timestamp)
+		if !testing.expect_value(t, err, Error.None) || !testing.expect_value(t, len(packets), 1) do return
+		packet := packets[0]
+		testing.expect_value(t, packet.timestamp, timestamp)
+		testing.expect_value(t, packet.keyframe, has_nal_type(packet.data, NAL_IDR))
+		if index % 3 == 0 { testing.expect(t, packet.keyframe) }
+		if packet.keyframe {
+			sps, pps := parameter_sets(packet.data)
+			testing.expect(t, len(sps) != 0 && len(pps) != 0)
+		}
+		result := mux.add_packet(output, track, packet.data, f64(packet.timestamp) / f64(time.Second), 1.0 / FPS, packet.keyframe)
+		if !testing.expect_value(t, result, mux.Error.None) do return
+	}
+
+	rest, flush_error := flush(encoder)
+	if !testing.expect_value(t, flush_error, Error.None) do return
+	testing.expect_value(t, len(rest), 0)
+	data, finalize_error := mux.finalize(output)
+	output = nil
+	if !testing.expect_value(t, finalize_error, mux.Error.None) do return
+	defer memory.free(data)
+	fragment_count      := 0
+	sample_count, valid := darwin_h264_mp4_samples(data, &fragment_count)
+	testing.expect(t, valid)
+	testing.expect(t, fragment_count > 1)
+	testing.expect_value(t, sample_count, FRAME_COUNT)
+}
+
+// Walk the same fragmented MP4 boxes a reader uses to count samples, including the final fragment.
+@(private = "file")
+darwin_h264_mp4_samples :: proc(data: []u8, fragments: ^int, depth: int = 0) -> (samples: int, ok: bool) {
+	box_names := ["moof", "traf", "trun"]
+	remaining := data
+
+	for len(remaining) >= 8 {
+		size := int(darwin_h264_u32(remaining))
+		if size < 8 || size > len(remaining) do return
+		if string(remaining[4:8]) == box_names[depth] {
+			if depth == 2 {
+				if size < 16 do return
+				samples += int(darwin_h264_u32(remaining[12:16]))
+			} else {
+				count, valid := darwin_h264_mp4_samples(remaining[8:size], fragments, depth + 1)
+				if !valid || count == 0 do return
+				if depth == 0 { fragments^ += 1 }
+				samples += count
+			}
+		}
+		remaining = remaining[size:]
+	}
+
+	return samples, len(remaining) == 0
+}
+
+@(private = "file")
+darwin_h264_u32 :: proc(data: []u8) -> u32 {
+	return u32(data[0]) << 24 | u32(data[1]) << 16 | u32(data[2]) << 8 | u32(data[3])
+}
+
+@(test)
+darwin_h264_backend_preferences :: proc(t: ^testing.T) {
+	found := available()
+	testing.expect(t, .Video_Toolbox_Hardware in found || .Video_Toolbox_Software in found)
+
+	backends := [2]Backend {.Video_Toolbox_Hardware, .Video_Toolbox_Software}
+
+	for backend in backends {
+		preference   := backend in HARDWARE_BACKENDS ?Preference.Hardware: .Software
+		encoder, err := open(128, 96, 30, {bitrate = 1_000_000, backend = preference})
+		if backend in found {
+			if !testing.expect_value(t, err, Error.None) do return
+			defer close(encoder)
+			testing.expect_value(t, backend_of(encoder), backend)
+			packets, flush_error := flush(encoder)
+			testing.expect_value(t, flush_error, Error.None)
+			testing.expect_value(t, len(packets), 0)
+		} else {
+			defer close(encoder)
+			testing.expect(t, encoder == nil && err != .None)
+		}
+	}
+}
+
+@(test)
+darwin_h264_rejects_bad_input :: proc(t: ^testing.T) {
+	_, size_error := open(MAX_SIDE + 1, 96, 30)
+	testing.expect_value(t, size_error, Error.Bad_Size)
+	_, bitrate_error := open(128, 96, 30, {bitrate = int(max(i32)) + 1})
+	testing.expect_value(t, bitrate_error, Error.Failed)
+	encoder, err := open(128, 96, 30)
+	if !testing.expect_value(t, err, Error.None) do return
+	defer close(encoder)
+	pixels: [512]u8
+	packets, frame_error := encode(encoder, {pixels = pixels[:], width = 128, height = 96, stride = max(int)}, 0)
+	testing.expect_value(t, frame_error, Error.Bad_Frame)
+	testing.expect_value(t, len(packets), 0)
+}
+
+@(test)
+darwin_h264_avcc_nal_bounds :: proc(t: ^testing.T) {
+	valid: [5]u8 = {0, 2, 0x65, 0x80, 0}
+	offset      := 0
+	nal         := vt_avcc_nal(valid, 2, &offset)
+	testing.expect_value(t, nal_type(nal), u8(NAL_IDR))
+	testing.expect_value(t, offset, 4)
+	testing.expect(t, vt_avcc_nal(valid, 2, &offset) == nil)
+	offset = 0
+	oversized: [5]u8 = {0xff, 0xff, 0xff, 0xff, 0x65}
+	testing.expect(t, vt_avcc_nal(oversized, 4, &offset) == nil)
+	zero: [2]u8 = {0, 0x65}
+	testing.expect(t, vt_avcc_nal(zero, 1, &offset) == nil)
+	testing.expect_value(t, offset, 0)
+}

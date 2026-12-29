@@ -38,12 +38,13 @@ Show Command, Option and Shift symbols in shortcut labels. Keep the portable spe
 
 ## Selected display capture
 
-Opening a capture session must never prompt for permission. Require the macOS 14 screenshot API and preflight access on a worker.
+Opening a capture session must never prompt for permission. Check existing access on a worker.
 List active displays using CoreGraphics metadata only. Never start a stream or enumerate window contents on startup.
 Only a caller acting on an explicit selection can ask for one display by ID. Recheck access before using ScreenCaptureKit.
 Refuse a missing display. Never substitute the main display or the desktop.
 Copy the result into the caller's allocator on the worker. A late completion cannot refer to a closed session or the caller's stack.
-Keep the macOS 13 deployment target. Unsupported systems and capture modes return `Unsupported`.
+Keep the macOS 13 deployment target. Share the exact display filter between the screenshot API and the one-frame stream on macOS 13.
+See [Selected window capture on macOS](../features/capture-windows-darwin.md) for shared selection and geometry.
 Automated checks use synthetic images and callbacks. They never request permission or capture a display.
 
 ## Rendering and packaging

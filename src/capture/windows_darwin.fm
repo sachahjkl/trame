@@ -1,0 +1,153 @@
+#+build darwin
+#module capture
+
+#import "std:collections"
+#import "std:math"
+#import "std:memory"
+#import "std:strings"
+
+@(private = "file") capture_window_cg :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+@(private = "file") capture_window_cf :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") capture_window_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+
+#foreign capture_window_cg {
+	@(private = "file") CGWindowListCopyWindowInfo :: proc "c" (options, relative_to: u32) -> rawptr ---
+	@(private = "file") CGWindowListCreateDescriptionFromArray :: proc "c" (ids: rawptr) -> rawptr ---
+	@(private = "file") CGRectMakeWithDictionaryRepresentation :: proc "c" (dictionary: rawptr, bounds: ^Darwin_Capture_Bounds) -> bool ---
+	@(private = "file") kCGWindowNumber: rawptr
+	@(private = "file") kCGWindowLayer: rawptr
+	@(private = "file") kCGWindowAlpha: rawptr
+	@(private = "file") kCGWindowBounds: rawptr
+	@(private = "file") kCGWindowName: rawptr
+	@(private = "file") kCGWindowOwnerName: rawptr
+	@(private = "file") kCGWindowIsOnscreen: rawptr
+}
+
+#foreign capture_window_cf {
+	@(private = "file") CFArrayCreate :: proc "c" (allocator: rawptr, values: ^rawptr, count: int, callbacks: rawptr) -> rawptr ---
+	@(private = "file") CFDictionaryGetValue :: proc "c" (dictionary, key: rawptr) -> rawptr ---
+	@(private = "file") CFNumberGetValue :: proc "c" (number: rawptr, kind: int, value: rawptr) -> bool ---
+	@(private = "file") CFBooleanGetValue :: proc "c" (value: rawptr) -> bool ---
+}
+
+#foreign capture_window_objc {
+	@(private = "file", link_name = "objc_msgSend") capture_window_bounds :: proc "c" (receiver, selector: rawptr) -> Darwin_Capture_Bounds ---
+	@(private = "file", link_name = "objc_msgSend") capture_window_utf8 :: proc "c" (receiver, selector: rawptr) -> cstring ---
+}
+
+@(private = "file") DARWIN_CAPTURE_ONSCREEN :: u32(1)
+@(private = "file") DARWIN_CAPTURE_EXCLUDE_DESKTOP :: u32(1 << 4)
+@(private = "file") DARWIN_CAPTURE_NUMBER_I32 :: 3
+@(private = "file") DARWIN_CAPTURE_NUMBER_I64 :: 4
+@(private = "file") DARWIN_CAPTURE_NUMBER_F64 :: 6
+
+@(private)
+platform_windows :: proc(s: ^Session) {
+	if !darwin_capture_preflight() do return
+	list := CGWindowListCopyWindowInfo(DARWIN_CAPTURE_ONSCREEN | DARWIN_CAPTURE_EXCLUDE_DESKTOP, 0)
+	if list == nil do return
+	defer capture_cf_release(list)
+	pool := capture_pool_push()
+	defer capture_pool_pop(pool)
+
+	for index in 0..<CFArrayGetCount(list) {
+		entry        := CFArrayGetValueAtIndex(list, index)
+		number       := CFDictionaryGetValue(entry, kCGWindowNumber)
+		layer_value  := CFDictionaryGetValue(entry, kCGWindowLayer)
+		alpha_value  := CFDictionaryGetValue(entry, kCGWindowAlpha)
+		bounds_value := CFDictionaryGetValue(entry, kCGWindowBounds)
+		if number == nil || layer_value == nil || alpha_value == nil || bounds_value == nil do continue
+		id: i64
+		layer: i32
+		alpha: f64
+		bounds: Darwin_Capture_Bounds
+		if !CFNumberGetValue(number, DARWIN_CAPTURE_NUMBER_I64, &id) ||
+		!CFNumberGetValue(layer_value, DARWIN_CAPTURE_NUMBER_I32, &layer) ||
+		!CFNumberGetValue(alpha_value, DARWIN_CAPTURE_NUMBER_F64, &alpha) ||
+		!CGRectMakeWithDictionaryRepresentation(bounds_value, &bounds) do continue
+
+		window       := darwin_capture_window_metadata(id, layer, alpha, bounds) or_continue
+		window.title  = darwin_capture_window_name(entry, kCGWindowName, s.allocator)
+		window.app_id = darwin_capture_window_name(entry, kCGWindowOwnerName, s.allocator)
+		if collections.append(&s.windows, window) != .None {
+			memory.free(window.title, s.allocator)
+			memory.free(window.app_id, s.allocator)
+			return
+		}
+	}
+}
+
+@(private)
+platform_windows_have_rects :: proc(_: ^Session) -> bool { return darwin_capture_preflight() }
+
+@(private = "file")
+darwin_capture_window_name :: proc(entry, key: rawptr, allocator: Allocator) -> string {
+	value := CFDictionaryGetValue(entry, key)
+	if value == nil do return ""
+	name := capture_window_utf8(value, capture_sel("UTF8String"))
+	if name == nil do return ""
+	return strings.clone(string(name), allocator) or_else ""
+}
+
+@(private)
+darwin_capture_window_metadata :: proc(id: i64, layer: i32, alpha: f64, bounds: Darwin_Capture_Bounds) -> (Window, bool) {
+	if id <= 0 || id > i64(max(u32)) || layer != 0 || !(alpha > 0) do return {}, false
+	rect := darwin_capture_logical_rect(bounds)
+	if rect.w <= 0 || rect.h <= 0 do return {}, false
+	return {id = u64(id), .rect, has_rect = true}, true
+}
+
+@(private)
+darwin_capture_window_rect :: proc(window: rawptr) -> Rect {
+	return darwin_capture_logical_rect(capture_window_bounds(window, capture_sel("frame")))
+}
+
+// The array stores window IDs as pointer-sized values without retaining them as objects.
+@(private)
+darwin_capture_window_exists :: proc(id: u32) -> bool {
+	value := rawptr(uintptr(id))
+	ids   := CFArrayCreate(nil, &value, 1, nil)
+	if ids == nil do return false
+	defer capture_cf_release(ids)
+	entries := CGWindowListCreateDescriptionFromArray(ids)
+	if entries == nil do return false
+	defer capture_cf_release(entries)
+	if CFArrayGetCount(entries) != 1 do return false
+	entry    := CFArrayGetValueAtIndex(entries, 0)
+	onscreen := CFDictionaryGetValue(entry, kCGWindowIsOnscreen)
+	return onscreen != nil && CFBooleanGetValue(onscreen)
+}
+
+@(private)
+darwin_capture_window_scale :: proc(rect: Rect) -> f32 {
+	ids, count := darwin_capture_display_ids(context.temp_allocator)
+	defer memory.free(ids, context.temp_allocator)
+	chosen: u32
+	best: i64
+
+	for id in ids[:count] {
+		overlap := darwin_capture_overlap(rect, darwin_capture_rect(id))
+		if overlap > best { chosen, best = id, overlap }
+	}
+
+	if chosen == 0 do return 1
+	scale := darwin_capture_display_scale(chosen)
+	return scale if scale > 0 else 1
+}
+
+@(private)
+darwin_capture_overlap :: proc(a, b: Rect) -> i64 {
+	w := min(i64(a.x) + i64(a.w), i64(b.x) + i64(b.w)) - i64(max(a.x, b.x))
+	h := min(i64(a.y) + i64(a.h), i64(b.y) + i64(b.h)) - i64(max(a.y, b.y))
+	return max(w, 0) * max(h, 0)
+}
+
+@(private)
+darwin_capture_logical_rect :: proc(bounds: Darwin_Capture_Bounds) -> Rect {
+	if !(bounds.width > 0 && bounds.height > 0) do return {}
+	x, y := math.floor(bounds.x), math.floor(bounds.y)
+	w, h := math.ceiling(bounds.x + bounds.width) - x, math.ceiling(bounds.y + bounds.height) - y
+	if !(x >= f64(min(i32)) && x + w <= f64(max(i32)) && y >= f64(min(i32)) && y + h <= f64(max(i32)) &&
+		w <= f64(max(i32)) && h <= f64(max(i32))) do return {}
+	return {i32(x), i32(y), i32(w), i32(h)}
+}

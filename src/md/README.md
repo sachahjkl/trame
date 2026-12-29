@@ -188,6 +188,10 @@ and its memory, the views, the texts in the user's language.
 - [features/second-start.md](features/second-start.md): launch messages, delivery to hidden windows and server shutdown without a join on the interface thread.
 - [features/process-darwin.md](features/process-darwin.md): process identity and permitted process operations on macOS.
 - [features/status-item.md](features/status-item.md): Mac status items and application menus.
+- [features/capture-windows-darwin.md](features/capture-windows-darwin.md): exact window selection and geometry on macOS.
+- [features/capture-stream-darwin.md](features/capture-stream-darwin.md): selected ScreenCaptureKit streams and callback lifetime.
+- [features/ocr-darwin.md](features/ocr-darwin.md): text recognition with Vision.
+- [features/h264-darwin.md](features/h264-darwin.md): H.264 encoding with VideoToolbox.
 - [features/global-shortcuts-darwin.md](features/global-shortcuts-darwin.md): native registration of global shortcuts on macOS.
 - [features/program-logo.md](features/program-logo.md): the program's logo (`ui.set_logo`, `ui.logo`): its icon pictures given once, decoded on a chore, the size that covers the box drawn, a texture per size at its first draw; the About modal's default
 - [features/svg-icons.md](features/svg-icons.md): SVG bytes rendered by the desktop icon engine on a worker, with the same pixel format as file icons

@@ -1,0 +1,191 @@
+#+build darwin
+#module ocr
+
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:sync"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+#import "std:testing"
+#import "std:text/ascii"
+#import "std:threads"
+
+@(private = "file") fixture_cf :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") fixture_cg :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+@(private = "file") fixture_ct :: #foreign "/System/Library/Frameworks/CoreText.framework/Versions/A/CoreText"
+
+#foreign fixture_cf {
+	@(private = "file", link_name = "CFRelease") fixture_release :: proc "c" (object: rawptr) ---
+	@(private = "file") CFStringCreateWithCString :: proc "c" (allocator: rawptr, value: cstring, encoding: u32) -> rawptr ---
+	@(private = "file") CFDictionaryCreate :: proc "c" (allocator: rawptr, keys, values: ^rawptr, count: int, key_callbacks, value_callbacks: rawptr) -> rawptr ---
+	@(private = "file") CFAttributedStringCreate :: proc "c" (allocator, text, attributes: rawptr) -> rawptr ---
+}
+
+#foreign fixture_cg {
+	@(private = "file") CGColorSpaceCreateDeviceRGB :: proc "c" () -> rawptr ---
+	@(private = "file") CGBitmapContextCreate :: proc "c" (bytes: [^]u8, width, height, bits, stride: uint, space: rawptr, bitmap_info: u32) -> rawptr ---
+	@(private = "file") CGContextSetTextPosition :: proc "c" (bitmap: rawptr, x, y: f64) ---
+}
+
+#foreign fixture_ct {
+	@(private = "file") kCTFontAttributeName: rawptr
+	@(private = "file") CTFontCreateWithName :: proc "c" (name: rawptr, size: f64, transform: rawptr) -> rawptr ---
+	@(private = "file") CTLineCreateWithAttributedString :: proc "c" (text: rawptr) -> rawptr ---
+	@(private = "file") CTLineDraw :: proc "c" (line, bitmap: rawptr) ---
+}
+
+@(private = "file") FIXTURE_UTF8 :: u32(0x08000100)
+@(private = "file") FIXTURE_RGBX :: u32(5) // kCGImageAlphaNoneSkipLast.
+
+@(private = "file")
+darwin_ocr_draw_fixture :: proc(pixels: []u8, width, height, stride: int) -> bool {
+	for &byte in pixels { byte = 255 }
+
+	space := CGColorSpaceCreateDeviceRGB()
+	if space == nil do return false
+	defer fixture_release(space)
+	bitmap := CGBitmapContextCreate(raw_data(pixels), uint(width), uint(height), 8, uint(stride), space, FIXTURE_RGBX)
+	if bitmap == nil do return false
+	defer fixture_release(bitmap)
+	name := CFStringCreateWithCString(nil, "Helvetica", FIXTURE_UTF8)
+	if name == nil do return false
+	defer fixture_release(name)
+	font := CTFontCreateWithName(name, 37, nil)
+	if font == nil do return false
+	defer fixture_release(font)
+	key        := kCTFontAttributeName
+	attributes := CFDictionaryCreate(nil, &key, &font, 1, nil, nil)
+	if attributes == nil do return false
+	defer fixture_release(attributes)
+
+	phrases := [2]cstring {"Hello World", "Quick Test"}
+
+	for phrase, index in phrases {
+		text := CFStringCreateWithCString(nil, phrase, FIXTURE_UTF8)
+		if text == nil do return false
+		defer fixture_release(text)
+		attributed := CFAttributedStringCreate(nil, text, attributes)
+		if attributed == nil do return false
+		defer fixture_release(attributed)
+		line := CTLineCreateWithAttributedString(attributed)
+		if line == nil do return false
+		defer fixture_release(line)
+		CGContextSetTextPosition(bitmap, f64(28 + index * 90), f64(174 - index * 110))
+		CTLineDraw(line, bitmap)
+	}
+
+	return true
+}
+
+@(private = "file")
+Vision_Probe :: struct {
+	pixels: []u8,
+	width, height, stride: int,
+	format:    Format,
+	asked:     []string,
+	engine:    Engine,
+	available: bool,
+	installed: []string,
+	result:    Result,
+	error:     Error,
+	done:      sync.Futex,
+}
+
+@(private = "file")
+darwin_ocr_probe :: proc(data: rawptr) {
+	probe := (^Vision_Probe)(data)
+	heap  := os.heap_allocator()
+	probe.engine, probe.available = available()
+	probe.installed = languages(heap)
+	probe.result, probe.error = recognize(probe.pixels, probe.width, probe.height, probe.stride, probe.format, {languages = probe.asked}, heap)
+	probe.done.store(1, .Release)
+	sync.futex_signal(&probe.done)
+}
+
+@(private = "file")
+darwin_ocr_run :: proc(t: ^testing.T, probe: ^Vision_Probe) -> bool {
+	worker := threads.create_and_start_with_data(probe, darwin_ocr_probe)
+	if !testing.expect(t, worker != nil, "start the OCR worker") do return false
+	start := time.monotonic_now()
+
+	for probe.done.load(.Acquire) == 0 {
+		left := 30 * time.Second - time.monotonic_since(start)
+		if left <= 0 do break
+		_ = sync.futex_wait_with_timeout(&probe.done, 0, left)
+	}
+
+	if probe.done.load(.Acquire) == 0 || !threads.destroy(worker) {
+		// The worker borrows the fixture. Do not return while it can still write to the probe.
+		_ = os.write_standard_error("darwin_ocr: the worker did not join within the test deadline\n")
+		darwin._exit(1)
+	}
+	probe.done.store(0, .Release)
+	return true
+}
+
+@(private = "file")
+darwin_ocr_probe_destroy :: proc(probe: ^Vision_Probe) {
+	heap := os.heap_allocator()
+
+	for tag in probe.installed { memory.free(tag, heap) }
+
+	memory.free(probe.installed, heap)
+	result_destroy(&probe.result, heap)
+}
+
+@(test)
+darwin_ocr_reads_synthetic_text :: proc(t: ^testing.T) {
+	WIDTH, HEIGHT, STRIDE :: 460, 240, 460 * 4 + 32
+	pixels := memory.make_slice(u8, HEIGHT * STRIDE, context.temp_allocator) or_else nil
+	if !testing.expect(t, pixels != nil && darwin_ocr_draw_fixture(pixels, WIDTH, HEIGHT, STRIDE), "draw two synthetic lines") do return
+	probe := Vision_Probe {.pixels, width = WIDTH, height = HEIGHT, stride = STRIDE, asked = {"zz-ZZ", "en-US", "EN-us"}}
+	if !darwin_ocr_run(t, &probe) do return
+	defer darwin_ocr_probe_destroy(&probe)
+	testing.expect(t, probe.available && probe.engine == .Vision, "Vision is available")
+	testing.expect(t, slice.contains(probe.installed, "en-US"), "report the supported English language")
+	if !testing.expect_value(t, probe.error, Error.None) do return
+	result := &probe.result
+	testing.expect_value(t, result.engine, Engine.Vision)
+	testing.expect_value(t, result.language, "en-US")
+	testing.expect(t, ascii.equal_fold(result.text, "Hello World\nQuick Test"), "read both lines in top-to-bottom order")
+	if !testing.expect_value(t, len(result.lines), 2) do return
+
+	for line, index in result.lines {
+		rect := line.rect
+		x, y := 28 + index * 90, 66 + index * 110
+		testing.expect(t, abs(rect.x - x) < 20 && rect.y < y && rect.y + rect.height > y - 25, "place the line in original image pixels")
+		testing.expect(t, rect.width > 0 && rect.x >= 0 && rect.x + rect.width <= WIDTH && rect.y >= 0 && rect.y + rect.height <= HEIGHT)
+		if !testing.expect_value(t, len(line.words), 2) do continue
+		first, second := line.words[0], line.words[1]
+		expected      := [2][2]string {{"Hello", "World"}, {"Quick", "Test"}}
+		testing.expect(t, ascii.equal_fold(first.text, expected[index][0]) && ascii.equal_fold(second.text, expected[index][1]))
+		testing.expect(t, first.rect.width > 0 && second.rect.width > 0 && first.rect.x < second.rect.x, "return separate word boxes")
+	}
+}
+
+@(test)
+darwin_ocr_reports_empty_and_invalid_input :: proc(t: ^testing.T) {
+	WIDTH, HEIGHT :: 160, 80
+	pixels := memory.make_slice(u8, WIDTH * HEIGHT * 4, context.temp_allocator) or_else nil
+	if !testing.expect(t, pixels != nil) do return
+
+	for &byte in pixels { byte = 255 }
+
+	probe := Vision_Probe {.pixels, width = WIDTH, height = HEIGHT, stride = WIDTH * 4, format = .BGRA}
+	if !darwin_ocr_run(t, &probe) do return
+	testing.expect_value(t, probe.error, Error.None)
+	testing.expect_value(t, len(probe.result.lines), 0)
+	testing.expect_value(t, probe.result.text, "")
+	testing.expect(t, probe.result.language != "", "select a default language for the empty image")
+	darwin_ocr_probe_destroy(&probe)
+
+	probe.asked = {"zz-ZZ"}
+	if !darwin_ocr_run(t, &probe) do return
+	testing.expect_value(t, probe.error, Error.No_Language)
+	darwin_ocr_probe_destroy(&probe)
+	probe.stride = max(int)
+	if !darwin_ocr_run(t, &probe) do return
+	defer darwin_ocr_probe_destroy(&probe)
+	testing.expect_value(t, probe.error, Error.Bad_Picture)
+}

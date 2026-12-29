@@ -28,20 +28,24 @@ Every procedure may block: a round trip to the compositor, a portal's dialog, a 
 never on the interface's thread, and post the result back (`ui.post`). On Windows, a session belongs to the thread that
 opened it.
 
-## Capture one Mac display
+## Capture one Mac display or window
 
-On macOS 14 or later, `capture.open()` checks Screen Recording access without requesting it.
-If access is absent, the call returns `.Denied`. If the screenshot API is unavailable, the call returns `.Unsupported`.
+On macOS 13 or later, `capture.open()` checks Screen Recording access without requesting it.
+If access is absent, the call returns `.Denied`.
 
-1. On a worker, open the session. Call `capture.outputs(s)` to get the display list.
-2. Copy the display IDs and names before refreshing the list. Let the user choose a display.
-3. After the user requests a screenshot, send the chosen ID to the worker.
+1. After a user action, open the session on a worker. Get the display list with `capture.outputs(s)` or the window list with `capture.windows(s)`.
+2. Copy the IDs and labels before refreshing the list. Let the user choose a source.
+3. If the user requests a screenshot, send the chosen ID to the worker.
 4. For RGBA pixels, call `capture.set_pixel_order(s, .RGBA)`. To include the cursor, call `capture.set_cursor(s, true)`.
-5. Call `frame, err := capture.output(s, id)`. If the display disappeared, `.Gone` requires a new selection.
+5. Call `capture.output(s, id)` for a display or `capture.window(s, id)` for a window. If either call returns `.Gone`, ask for a new selection.
 6. After use, call `capture.frame_destroy(&frame)`. Close the session with `capture.close(s)`.
 
-The `.ScreenCaptureKit` backend supports still images of one display. Window, desktop and stream capture return `.Unsupported`.
-The automated tests use synthetic pixels. They never request access or take a screenshot of a display.
+The window list gives visible application windows from front to back with their logical rectangles.
+If the system withholds a title, use the owner name in `Window.app_id`. A window screenshot includes only the selected window.
+If Screen Recording access is revoked, the list becomes empty, `pointer` returns `ok = false`, and capture returns `.Denied`.
+Desktop capture returns `.Unsupported`.
+For recordings, see [Capture streams on macOS](capture-stream-macos.md).
+The automated tests use synthetic metadata, coordinates and pixels.
 
 ## Coordinates
 
@@ -69,6 +73,7 @@ if ok { o := output_by_id(outs, output) }
 - **X11.** `QueryPointer` on the root window. The output is the RandR monitor that holds the point.
 - **Windows.** `GetCursorPos`, physical pixels to the session's thread, turned logical through the output that holds
   the point, as a window's rect is.
+- **macOS.** CoreGraphics reports the pointer in logical desktop coordinates. The output is the active display at that point.
 - **Elsewhere and with the portal alone** (no Wayland connection), `ok` is false.
 
 `pointer_from_buffer(pos, size, turn, place)` is the pure part: a point of a buffer of `size` physical pixels, shown
@@ -91,7 +96,7 @@ d, _ := capture.desktop(s)           // the pointer is in it where cursor_suppor
 | `ext_image_copy_capture_v1` (Wayland) | yes: the compositor draws it (`create_session`'s `paint_cursors`) |
 | `zwlr_screencopy_v1` (Wayland) | yes: the compositor draws it (`capture_output`'s `overlay_cursor`) |
 | Portal `org.freedesktop.portal.Screenshot` | no: the portal has no option for it (`cursor_mode` is the ScreenCast portal's, for a stream) |
-| macOS, one display | yes: ScreenCaptureKit uses the session's cursor setting |
+| macOS, one display or window | yes: ScreenCaptureKit uses the session's cursor setting |
 | X11 | no: the root window's picture has no pointer, and XFixes' cursor image is not read |
 | Windows, an output or the desktop | yes: drawn over the picture (`GetCursorInfo`, then `DrawIconEx` on a copy of the pixels under it, so a cursor that inverts what is under it shows as on the screen) |
 | Windows, a window | yes: Windows.Graphics.Capture's `IsCursorCaptureEnabled` (Windows 10 2004 and later; before, the system always draws it) |
@@ -127,6 +132,8 @@ packets, encode_err := h264.encode(e, {
 - **Sources.** `Stream_Output{id}` is a whole output. `Stream_Window{id}` is one window. `Stream_Region{rect}` is a
   rectangle of the desktop, logical: the frames of the output that holds most of it, cut to it (a region across two
   outputs gives the part on one of them).
+  To preview that part, call `capture.output_most_of(outs, rect)`. It returns the index with the largest
+  intersection, the first index on a tie, or `-1` for no overlap. Use the same output order as the recorder.
 - **When a frame comes.** `stream_next` returns when the source changed (the backend's damage), and never sooner than
   `1 / fps` after the frame before. If nothing changes before `timeout`, it returns `ok = false` with no error: ask
   again. An error ends the stream.

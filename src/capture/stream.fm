@@ -1,8 +1,7 @@
 #module capture
 
 // A stream: the frames of an output, a window or a region of the desktop, one each time it changed, for a screen
-// recorder. The backend keeps its capture of the source open between frames (a Wayland session, a Windows frame pool,
-// a duplication), so a frame costs a copy, not a new capture.
+// recorder. The backend keeps its capture of the source open between frames, so a frame costs a copy, not a new capture.
 //
 //   st, err := capture.stream_open(s, capture.Stream_Output{id}, {fps = 30, cursor = true})
 //   for recording {
@@ -23,7 +22,7 @@ time :: #import "std:temporal"
 
 // A whole output.
 Stream_Output :: struct { id: u64 }
-// One window (its own content on Wayland and Windows; the desktop at its frame on X11). .Unsupported elsewhere.
+// One window (its own content on Wayland, Windows and macOS; the desktop at its frame on X11).
 Stream_Window :: struct { id: u64 }
 // A rectangle of the desktop, logical: the frames of the output that holds most of it, cut to it.
 Stream_Region :: struct { rect: Rect }
@@ -36,6 +35,7 @@ STREAM_MAX_FPS :: 240
 Stream_Options :: struct {
 	fps:    int, // the most frames a second (0: STREAM_DEFAULT_FPS); fewer come when the screen changes less
 	cursor: bool, // the pointer drawn in the frames, where the backend can (Stream.cursor says whether it is)
+	exclude_windows: []u64, // borrowed during stream_open, for macOS display and region streams
 	// The frames go to an encoder (trame:h264) and are not looked at: what costs a copy for a program that reads pixels is
 	// left out. A frame is then a picture on the graphics card where the system can (Stream_Frame.gpu), else pixels in
 	// the system's own buffer: rows `stride` bytes apart, the alpha byte meaningless.
@@ -70,15 +70,17 @@ Stream :: struct {
 }
 
 // Opens a stream of `source`. It blocks (a round trip to the compositor; on Windows the capture's start): call it on the
-// session's thread. .Unsupported: the backend cannot stream this source (a window with wlr-screencopy, the portal
-// backend: the ScreenCast portal is not written); .Gone: the output or the window is no more.
+// session's worker after an explicit user action. .Unsupported: the backend cannot stream this source.
+// .Denied: access is absent. .Gone: the output or window is gone.
 stream_open :: proc(s: ^Session, source: Stream_Source, o: Stream_Options = Stream_Options {}, allocator: Allocator = context.allocator) -> (st: ^Stream, err: Error) {
 	if s == nil do return nil, .Unsupported
-	st         = (memory.new(Stream, allocator) or_else nil)
-	st.session = s
-	st.source  = source
-	st.options = o
-	st.allocator         = allocator
+	if len(o.exclude_windows) > 0 && s.backend != .ScreenCaptureKit do return nil, .Unsupported
+	st = (memory.new(Stream, allocator) or_else nil)
+	if st == nil do return nil, .Failed
+	st.session   = s
+	st.source    = source
+	st.options   = o
+	st.allocator = allocator
 	st.scratch.allocator = allocator
 	st.ring.allocator    = allocator
 	fps := o.fps > 0 ?min(o.fps, STREAM_MAX_FPS): STREAM_DEFAULT_FPS
@@ -99,13 +101,14 @@ stream_open :: proc(s: ^Session, source: Stream_Source, o: Stream_Options = Stre
 		stream_free(st)
 		return nil, err
 	}
+	st.options.exclude_windows = nil
 	s.streams += 1
 	return st
 }
 
 // The next frame, once the source changed and the pace allows (no more than `fps` a second). It blocks up to `timeout`;
 // ok false with no error: nothing changed meanwhile (ask again). An error ends the stream: .Gone, the source went away;
-// .Failed, the compositor or the system stopped it.
+// .Denied, access is absent; .Failed, the compositor or the system stopped it.
 stream_next :: proc(st: ^Stream, timeout: time.Duration) -> (f: Stream_Frame, ok: bool, err: Error) {
 	if st == nil do return {}, false, .Failed
 	return platform_stream_next(st, timeout)
@@ -125,7 +128,7 @@ stream_free :: proc(st: ^Stream) {
 	memory.free(st, st.allocator)
 }
 
-#if target.OS == .Linux || target.OS == .Windows {
+#if target.OS == .Linux || target.OS == .Windows || target.OS == .Darwin {
 	// Where a backend writes the next frame of `w` x `h` physical pixels (packed rows, w * 4 bytes): the ring's next
 	// buffer, or for a region the scratch buffer, cut afterwards by stream_frame_finish.
 	@(private)
@@ -153,15 +156,14 @@ stream_free :: proc(st: ^Stream) {
 	}
 
 	// The output whose rect holds most of `r` (-1: none meets it).
-	@(private)
 	output_most_of :: proc(outs: []Output, r: Rect) -> int {
 		best, area := -1, i64(0)
 
 		for o, i in outs {
-			x0, y0 := max(r.x, o.rect.x), max(r.y, o.rect.y)
-			x1, y1 := min(r.x + r.w, o.rect.x + o.rect.w), min(r.y + r.h, o.rect.y + o.rect.h)
+			x0, y0 := max(i64(r.x), i64(o.rect.x)), max(i64(r.y), i64(o.rect.y))
+			x1, y1 := min(i64(r.x) + i64(r.w), i64(o.rect.x) + i64(o.rect.w)), min(i64(r.y) + i64(r.h), i64(o.rect.y) + i64(o.rect.h))
 			if x1 <= x0 || y1 <= y0 do continue
-			a := i64(x1 - x0) * i64(y1 - y0)
+			a := (x1 - x0) * (y1 - y0)
 			if a > area { best, area = i, a }
 		}
 

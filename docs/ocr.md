@@ -1,7 +1,7 @@
 # ocr: the text in a picture
 
 `#import "trame:ocr"`. It reads the text in a picture with the engine the system has:
-Windows.Media.Ocr on Windows, Tesseract on Linux. A program starts without either: `available` then answers false, and
+Windows.Media.Ocr on Windows, Tesseract on Linux, and [Vision on macOS](ocr-darwin.md). A program starts without an engine: `available` then answers false, and
 `recognize` answers `.No_Engine`.
 
 Every call blocks: a program calls them on a thread of its own, never on the interface's thread.
@@ -16,18 +16,20 @@ clipboard_set(r.text)
 
 | Procedure | |
 |---|---|
-| `available() -> (Engine, bool)` | the system's engine (`.Tesseract`, `.Windows`, `.None`), and whether it can read: its library is there and a language is installed |
-| `languages(allocator) -> []string` | the languages installed, in the engine's codes: Tesseract's (`eng`, `fra`, `chi_sim`), Windows' BCP-47 tags (`en-US`) |
+| `available() -> (Engine, bool)` | the system's engine (`.Tesseract`, `.Windows`, `.Vision`, `.None`) and whether it supports any language |
+| `languages(allocator) -> []string` | the supported languages in the engine's codes: Tesseract codes (`eng`, `fra`, `chi_sim`) or Windows and Vision tags (`en-US`) |
 | `recognize(pixels, width, height, stride, format, o, allocator) -> (Result, Error)` | the text of a picture of 4 bytes a pixel (alpha not read) |
 | `result_destroy(&r, allocator)` | frees a Result |
 | `error_text(err) -> string` | an Error in words, for a notification |
 
 `Recognize_Options.languages`: the languages to read, in the codes `languages` gives. Tesseract reads all of them at once (`eng+fra`).
-Windows reads one: the first one installed. If the list is empty, the package uses the user's languages:
+Windows reads one: the first one installed. Vision uses all supported choices in the order given.
+If the list is empty, the package uses the user's languages:
 
 - On Windows, it takes the languages of the user's profile (`TryCreateFromUserProfileLanguages`).
 - On Linux, it takes the language of `LC_ALL`, `LC_MESSAGES` or `LANG`, and English, if they are installed. If neither is
   installed, it takes the first language installed (`default_languages`).
+- On macOS, it matches the preferred languages against Vision's list. If none match, it uses English or the first supported language.
 
 `Result`:
 
@@ -78,7 +80,7 @@ Language options → "Optical character recognition". In PowerShell, as an admin
 ## What the engine sees
 
 Engines are trained on print: black text on white, with letters 20 to 30 pixels tall. A screen gives text of 10 to 16
-pixels, often light on a dark theme. `prepare` (pure, used by `recognize` for both engines) changes the picture in this
+pixels, often light on a dark theme. `prepare` (pure, used by `recognize` for all engines) changes the picture in this
 order:
 
 1. **Grey.** It computes the luminance of each pixel with the BT.601 weights.
@@ -107,6 +109,7 @@ Then the engine reads the picture:
 - **Windows** reads it as a `SoftwareBitmap` in Bgra8. The package makes it with `SoftwareBitmap.CreateCopyFromBuffer`
   from a `Windows.Storage.Streams.Buffer` that it fills through `IBufferByteAccess`. The other route is `LockBuffer` and
   `IMemoryBufferByteAccess`. It needs four more objects for the same copy.
+- **Vision** reads one byte per pixel through Core Graphics. It returns line and word rectangles in the original image's pixels.
 
 ## Reading order
 

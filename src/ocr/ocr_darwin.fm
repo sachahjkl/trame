@@ -1,0 +1,276 @@
+#+build darwin
+#module ocr
+
+#import "std:collections"
+#import "std:math"
+#import "std:memory"
+#import "std:strings"
+#import "std:text/ascii"
+
+@(private = "file") ocr_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+@(private = "file") ocr_cf :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") ocr_cg :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+
+@(private = "file") Vision_Range :: struct { location, length: int }
+@(private = "file") Vision_Rect :: struct { x, y, width, height: f64 }
+
+#foreign ocr_objc {
+	@(private = "file", link_name = "objc_getClass") vision_class :: proc "c" (name: cstring) -> rawptr ---
+	@(private = "file", link_name = "sel_registerName") vision_sel :: proc "c" (name: cstring) -> rawptr ---
+	@(private = "file", link_name = "objc_autoreleasePoolPush") vision_pool_push :: proc "c" () -> rawptr ---
+	@(private = "file", link_name = "objc_autoreleasePoolPop") vision_pool_pop :: proc "c" (pool: rawptr) ---
+	@(private = "file", link_name = "objc_release") vision_release :: proc "c" (object: rawptr) ---
+	@(private = "file", link_name = "objc_msgSend") vision_get :: proc "c" (receiver, selector: rawptr) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") vision_get_object :: proc "c" (receiver, selector, value: rawptr) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") vision_set :: proc "c" (receiver, selector, value: rawptr) ---
+	@(private = "file", link_name = "objc_msgSend") vision_cstring_arg :: proc "c" (receiver, selector: rawptr, value: cstring) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") vision_cstring :: proc "c" (receiver, selector: rawptr) -> cstring ---
+	@(private = "file", link_name = "objc_msgSend") vision_get_index :: proc "c" (receiver, selector: rawptr, index: uint) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") vision_count :: proc "c" (receiver, selector: rawptr) -> uint ---
+	@(private = "file", link_name = "objc_msgSend") vision_bool :: proc "c" (receiver, selector: rawptr) -> bool ---
+	@(private = "file", link_name = "objc_msgSend") vision_bool_object :: proc "c" (receiver, selector, object: rawptr) -> bool ---
+	@(private = "file", link_name = "objc_msgSend") vision_supported :: proc "c" (receiver, selector: rawptr, error: ^rawptr) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") vision_init_handler :: proc "c" (receiver, selector, image, options: rawptr) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") vision_perform :: proc "c" (receiver, selector, requests: rawptr, error: ^rawptr) -> bool ---
+	@(private = "file", link_name = "objc_msgSend") vision_bounds :: proc "c" (receiver, selector: rawptr) -> Vision_Rect ---
+	@(private = "file", link_name = "objc_msgSend") vision_substring :: proc "c" (receiver, selector: rawptr, range: Vision_Range) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") vision_word_box :: proc "c" (receiver, selector: rawptr, range: Vision_Range, error: ^rawptr) -> rawptr ---
+}
+
+#foreign ocr_cf {
+	@(private = "file") CFRelease :: proc "c" (object: rawptr) ---
+	@(private = "file") kCFAllocatorNull: rawptr
+	@(private = "file") CFDataCreateWithBytesNoCopy :: proc "c" (allocator: rawptr, bytes: [^]u8, length: int, deallocator: rawptr) -> rawptr ---
+	@(private = "file") CFStringGetLength :: proc "c" (text: rawptr) -> int ---
+	@(private = "file") CFStringTokenizerCreate :: proc "c" (allocator, text: rawptr, range: Vision_Range, options: uint, locale: rawptr) -> rawptr ---
+	@(private = "file") CFStringTokenizerAdvanceToNextToken :: proc "c" (tokenizer: rawptr) -> uint ---
+	@(private = "file") CFStringTokenizerGetCurrentTokenRange :: proc "c" (tokenizer: rawptr) -> Vision_Range ---
+}
+
+#foreign ocr_cg {
+	@(private = "file") CGColorSpaceCreateDeviceGray :: proc "c" () -> rawptr ---
+	@(private = "file") CGDataProviderCreateWithCFData :: proc "c" (data: rawptr) -> rawptr ---
+	@(private = "file") CGImageCreate :: proc "c" (width, height, bits_per_component, bits_per_pixel, stride: uint,
+		space: rawptr, bitmap_info: u32, provider: rawptr, decode: ^f64, interpolate: bool, intent: u32) -> rawptr ---
+}
+
+// Let Foundation manage the system framework's lifetime across calls on different workers.
+@(private = "file")
+vision_request :: proc() -> (request: rawptr, err: Error) {
+	request_class := vision_class("VNRecognizeTextRequest")
+	if request_class == nil {
+		path   := vision_cstring_arg(vision_class("NSString"), vision_sel("stringWithUTF8String:"), "/System/Library/Frameworks/Vision.framework")
+		bundle := vision_get_object(vision_class("NSBundle"), vision_sel("bundleWithPath:"), path)
+		if !vision_bool(bundle, vision_sel("load")) do return nil, .No_Engine
+		request_class = vision_class("VNRecognizeTextRequest")
+	}
+	if request_class == nil || vision_class("VNImageRequestHandler") == nil do return nil, .No_Engine
+	request = vision_get(vision_get(request_class, vision_sel("alloc")), vision_sel("init"))
+	if request == nil do return nil, .Failed
+	return request, .None
+}
+
+@(private)
+system_available :: proc() -> (engine: Engine, ok: bool) {
+	pool := vision_pool_push()
+	defer vision_pool_pop(pool)
+	request, err := vision_request()
+	if err == .No_Engine do return .None, false
+	if err != .None do return .Vision, false
+	defer vision_release(request)
+	installed := vision_supported(request, vision_sel("supportedRecognitionLanguagesAndReturnError:"), nil)
+	return .Vision, vision_count(installed, vision_sel("count")) > 0
+}
+
+// The shared preparation limits upscaling. Vision publishes no maximum side for this request.
+@(private) system_max_side :: proc() -> int { return 0 }
+
+@(private)
+system_languages :: proc(allocator: Allocator = context.allocator) -> []string {
+	pool := vision_pool_push()
+	defer vision_pool_pop(pool)
+	request, err := vision_request()
+	if err != .None do return nil
+	defer vision_release(request)
+	installed := vision_supported(request, vision_sel("supportedRecognitionLanguagesAndReturnError:"), nil)
+	count     := int(vision_count(installed, vision_sel("count")))
+	if count == 0 do return nil
+	tags := memory.make_slice(string, count, allocator) or_else nil
+	if tags == nil do return nil
+
+	for &tag, index in tags {
+		native := vision_get_index(installed, vision_sel("objectAtIndex:"), uint(index))
+		copy, copy_error := strings.clone(vision_text(native), allocator)
+		if copy_error != .None {
+			for written in tags[:index] { memory.free(written, allocator) }
+
+			memory.free(tags, allocator)
+			return nil
+		}
+		tag = copy
+	}
+
+	return tags
+}
+
+@(private = "file")
+vision_text :: proc(value: rawptr) -> string {
+	text := vision_cstring(value, vision_sel("UTF8String"))
+	return text == nil ?"": string(text)
+}
+
+// Match the exact tag first. For a system preference, shorten it one subtag at a time.
+@(private = "file")
+vision_language :: proc(installed: rawptr, tag: string, preferred: bool) -> rawptr {
+	count  := vision_count(installed, vision_sel("count"))
+	wanted := tag
+
+	for wanted != "" {
+		prefix_match: rawptr
+
+		for i in 0..<count {
+			entry := vision_get_index(installed, vision_sel("objectAtIndex:"), i)
+			code  := vision_text(entry)
+			if ascii.equal_fold(code, wanted) do return entry
+			if preferred && prefix_match == nil && len(code) > len(wanted) && code[len(wanted)] == '-' && ascii.equal_fold(code[:len(wanted)], wanted) {
+				prefix_match = entry
+			}
+		}
+
+		if prefix_match != nil do return prefix_match
+		if !preferred do break
+		separator := strings.last_index(wanted, "-")
+		if separator < 0 do break
+		wanted = wanted[:separator]
+	}
+
+	return nil
+}
+
+@(private = "file")
+vision_select_languages :: proc(installed, selected: rawptr, asked: []string) {
+	if len(asked) == 0 {
+		preferred := vision_get(vision_class("NSLocale"), vision_sel("preferredLanguages"))
+
+		for index in 0..<vision_count(preferred, vision_sel("count")) {
+			tag := vision_get_index(preferred, vision_sel("objectAtIndex:"), index)
+			vision_add_language(selected, vision_language(installed, vision_text(tag), true))
+		}
+
+		if vision_count(selected, vision_sel("count")) == 0 {
+			fallback := vision_language(installed, "en-US", true)
+			if fallback == nil { fallback = vision_get(installed, vision_sel("firstObject")) }
+			vision_add_language(selected, fallback)
+		}
+		return
+	}
+
+	for tag in asked { vision_add_language(selected, vision_language(installed, tag, false)) }
+}
+
+@(private = "file")
+vision_add_language :: proc(selected, language: rawptr) {
+	if language != nil && !vision_bool_object(selected, vision_sel("containsObject:"), language) {
+		vision_set(selected, vision_sel("addObject:"), language)
+	}
+}
+
+// The request and its autorelease pool end before recognize frees p.gray.
+@(private = "file")
+vision_image :: proc(p: Prepared) -> rawptr {
+	data := CFDataCreateWithBytesNoCopy(nil, raw_data(p.gray), len(p.gray), kCFAllocatorNull)
+	if data == nil do return nil
+	defer CFRelease(data)
+	provider := CGDataProviderCreateWithCFData(data)
+	if provider == nil do return nil
+	defer CFRelease(provider)
+	space := CGColorSpaceCreateDeviceGray()
+	if space == nil do return nil
+	defer CFRelease(space)
+	return CGImageCreate(uint(p.width), uint(p.height), 8, 8, uint(p.width), space, 0, provider, nil, false, 0)
+}
+
+@(private)
+system_recognize :: proc(p: Prepared, o: Recognize_Options, lines: ^collections.Array(Line), allocator: Allocator = context.allocator) -> (engine: Engine, language: string, err: Error) {
+	pool := vision_pool_push()
+	defer vision_pool_pop(pool)
+	request, request_error := vision_request()
+	if request_error != .None do return .Vision, "", request_error
+	defer vision_release(request)
+	installed := vision_supported(request, vision_sel("supportedRecognitionLanguagesAndReturnError:"), nil)
+	if installed == nil do return .Vision, "", .Failed
+	selected := vision_get(vision_class("NSMutableArray"), vision_sel("array"))
+	if selected == nil do return .Vision, "", .Failed
+	vision_select_languages(installed, selected, o.languages)
+	if vision_count(selected, vision_sel("count")) == 0 do return .Vision, "", .No_Language
+	vision_set(request, vision_sel("setRecognitionLanguages:"), selected)
+	image := vision_image(p)
+	if image == nil do return .Vision, "", .Failed
+	defer CFRelease(image)
+	options := vision_get(vision_class("NSDictionary"), vision_sel("dictionary"))
+	if options == nil do return .Vision, "", .Failed
+	handler := vision_init_handler(vision_get(vision_class("VNImageRequestHandler"), vision_sel("alloc")), vision_sel("initWithCGImage:options:"), image, options)
+	if handler == nil do return .Vision, "", .Failed
+	defer vision_release(handler)
+	requests := vision_get_object(vision_class("NSArray"), vision_sel("arrayWithObject:"), request)
+	if requests == nil || !vision_perform(handler, vision_sel("performRequests:error:"), requests, nil) do return .Vision, "", .Failed
+	observations := vision_get(request, vision_sel("results"))
+
+	for index in 0..<vision_count(observations, vision_sel("count")) {
+		observation := vision_get_index(observations, vision_sel("objectAtIndex:"), index)
+		if read_error := vision_append_line(observation, p, lines, allocator); read_error != .None do return .Vision, "", read_error
+	}
+
+	separator := vision_cstring_arg(vision_class("NSString"), vision_sel("stringWithUTF8String:"), "+")
+	tags      := vision_text(vision_get_object(selected, vision_sel("componentsJoinedByString:"), separator))
+	if tags == "" do return .Vision, "", .Failed
+	language = strings.clone(tags, allocator) or { return .Vision, "", .Failed }
+	return .Vision, language, .None
+}
+
+// Vision locates the text in normalized coordinates with the origin at the bottom left.
+@(private = "file")
+vision_pixels :: proc(bounds: Vision_Rect, p: Prepared) -> Rect {
+	x0 := int(math.floor(clamp(bounds.x, 0, 1) * f64(p.width)))
+	x1 := int(math.ceiling(clamp(bounds.x + bounds.width, 0, 1) * f64(p.width)))
+	y0 := int(math.floor(clamp(1 - bounds.y - bounds.height, 0, 1) * f64(p.height)))
+	y1 := int(math.ceiling(clamp(1 - bounds.y, 0, 1) * f64(p.height)))
+	return {x0, y0, max(0, x1 - x0), max(0, y1 - y0)}
+}
+
+@(private = "file")
+vision_append_line :: proc(observation: rawptr, p: Prepared, lines: ^collections.Array(Line), allocator: Allocator) -> (err: Error) {
+	candidates := vision_get_index(observation, vision_sel("topCandidates:"), 1)
+	candidate  := vision_get(candidates, vision_sel("firstObject"))
+	native     := vision_get(candidate, vision_sel("string"))
+	text       := vision_text(native)
+	if text == "" do return .None
+	line     := Line {rect = vision_pixels(vision_bounds(observation, vision_sel("boundingBox")), p)}
+	line.text = strings.clone(text, allocator) or { return .Failed }
+	words    := collections.Array(Word) {.allocator}
+	defer if err != .None {
+		line.words = collections.to_slice(&words)
+		lines_destroy({line}, allocator)
+	}
+
+	// Foundation and Vision use the same UTF-16 offsets, even for text without spaces.
+	tokenizer := CFStringTokenizerCreate(nil, native, {0, CFStringGetLength(native)}, 0, nil)
+	if tokenizer == nil do return .Failed
+	defer CFRelease(tokenizer)
+
+	for CFStringTokenizerAdvanceToNextToken(tokenizer) != 0 {
+		range := CFStringTokenizerGetCurrentTokenRange(tokenizer)
+		box   := vision_word_box(candidate, vision_sel("boundingBoxForRange:error:"), range, nil)
+		if box == nil do continue
+		word := vision_text(vision_substring(native, vision_sel("substringWithRange:"), range))
+		copy := strings.clone(word, allocator) or { return .Failed }
+		if collections.append(&words, { text = copy, rect = vision_pixels(vision_bounds(box, vision_sel("boundingBox")), p) }) != .None {
+			memory.free(copy, allocator)
+			return .Failed
+		}
+	}
+
+	line.words = collections.to_slice(&words)
+	if collections.append(lines, line) != .None do return .Failed
+	return .None
+}
