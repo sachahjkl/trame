@@ -21,7 +21,8 @@ so Finder sees the whole batch. If one path cannot become a file URL, discard th
 Retain the native array across the worker's autorelease pool. The array owns the items, which own the writers.
 
 On the main thread, position one generic drag image on the first item. The other items carry file URLs without
-images. Trame does not build, copy or traverse the source batch at start. AppKit still processes the items when it
+images. Give every item a nonempty frame on the worker. AppKit converts even invisible items to window coordinates
+and raises an exception for an empty frame. Trame does not traverse the source batch at start. AppKit still processes the items when it
 creates its native session. A Trame destination still reads the drop through AppKit.
 
 Start the session with the source view's live left-button event. Refuse a released button even if its release
