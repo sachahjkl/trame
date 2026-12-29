@@ -3,10 +3,182 @@
 
 #import "base:target"
 #import "std:collections"
+fmt :: #import "std:format"
 #import "std:memory"
 #import "std:os"
+#import "std:strings"
 #import "std:testing"
 #import "std:threads"
+
+@(private = "file")
+drop_test_paths :: proc(prefix: string, count: int, allocator: Allocator) -> (data: Drag_Data) {
+	data.files = collections.array_make(string, count, allocator)
+
+	for i in 0..<count {
+		path := fmt.temp("{}file {} % é 😀.txt", prefix, i)
+		_     = collections.append(&data.files, clone_string(path, allocator))
+	}
+
+	return
+}
+
+@(test)
+drop_batch_file_release_count :: proc(t: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	w         := open_window_offscreen("Packed drop files", {320, 200}, 1)
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	// Give the synthetic destination a tracked allocator on every platform.
+	w.dnd = memory.new(Dnd_State, allocator) or { testing.expect(t, false); return }
+	w.dnd.allocator = allocator
+	testing.expect(t, drop_target_enable(w, true))
+
+	for count in [1, 1200] {
+		source := drop_test_paths("/source/", count, heap)
+		defer drop_destroy_data(&source, heap)
+		allocations := tracker.allocation_count
+		testing.expect(t, drop_inject(w, .Drop_Enter, {}, &source))
+		testing.expect_value(t, tracker.allocation_count - allocations, 2)
+		testing.expect(t, drop_inject(w, .Drop_Leave, {}))
+		testing.expect(t, drop_inject(w, .Drop_Enter, {}, &source))
+		testing.expect(t, drop_inject(w, .Drop, {}))
+		events := poll_events(w, false)
+		if !testing.expect_value(t, len(events), 4) do return
+		leave, drop := events[1].drop_offer, events[3].drop_offer
+		batch       := drop_data_take(w, drop)
+		defer drop_batch_destroy(&batch)
+		if !testing.expect_value(t, batch.data.files.count, count) do return
+
+		for path, i in collections.to_slice(&batch.data.files) {
+			testing.expect_value(t, path, source.files.data[i])
+		}
+
+		// If submission fails, the caller can dispose of the batch immediately.
+		frees := tracker.free_count
+		drop_batch_destroy(&batch)
+		drop_batch_destroy(&batch)
+		testing.expect_value(t, tracker.free_count - frees, 2)
+
+		frees = tracker.free_count
+		_     = poll_events(w, false)
+		testing.expect(t, drop_data(w, leave) == nil)
+		testing.expect_value(t, tracker.free_count - frees, 2)
+
+		testing.expect(t, drop_inject(w, .Drop_Enter, {}, &source))
+		testing.expect(t, drop_inject(w, .Drop_Leave, {}))
+		offer := drop_data(w).offer
+		left  := drop_data_take(w, offer, include_leave = true)
+		frees  = tracker.free_count
+		drop_batch_destroy(&left)
+		testing.expect_value(t, tracker.free_count - frees, 2)
+		_ = poll_events(w, false)
+		_ = poll_events(w, false)
+
+		testing.expect(t, drop_inject(w, .Drop_Enter, {}, &source))
+		testing.expect(t, drop_inject(w, .Drop, {}))
+		frees = tracker.free_count
+		drop_data_release(w, drop_data(w).offer)
+		testing.expect_value(t, tracker.free_count - frees, 2)
+		_ = poll_events(w, false)
+		_ = poll_events(w, false)
+	}
+
+	testing.expect_value(t, tracker.bad_free_count, 0)
+}
+
+#if target.OS == .Linux {
+	@(test)
+	drop_uri_files_packed_paths :: proc(t: ^testing.T) {
+		heap    := os.heap_allocator()
+		tracker := memory.tracking_allocator_make(heap, heap)
+		defer memory.tracking_allocator_destroy(&tracker)
+		allocator := memory.tracking_allocator(&tracker)
+		list      := strings.builder_make(0, heap)
+		defer strings.destroy(&list)
+		_, _ = strings.builder_write_string(&list, "# comment\r\nhttps://example.test/skip\nfile://no-path\n/raw%20path\n")
+
+		for i in 0..<1200 {
+			line := fmt.temp("file://localhost/source/{}/%C3%A9%20%25%QZ\r\n", i)
+			_, _  = strings.builder_write_string(&list, line)
+		}
+
+		data: Drag_Data
+		drop_uri_files(&data, strings.to_string(&list), allocator)
+		defer drop_destroy_data(&data, allocator)
+		if !testing.expect_value(t, data.files.count, 1201) do return
+		testing.expect_value(t, data.files.data[0], "/raw%20path")
+
+		for i in 0..<1200 {
+			testing.expect_value(t, data.files.data[i + 1], fmt.temp("/source/{}/é %%QZ", i))
+		}
+
+		testing.expect_value(t, tracker.allocation_count, 2)
+		drop_destroy_data(&data, allocator)
+		testing.expect_value(t, tracker.free_count, 2)
+		testing.expect_value(t, tracker.bad_free_count, 0)
+	}
+} else #if target.OS == .Windows {
+	@(test)
+	drop_win32_files_packed_paths :: proc(t: ^testing.T) {
+		if !testing.expect(t, dragdrop_thread_init()) do return
+		heap   := os.heap_allocator()
+		source := drop_test_paths(`C:\drop\`, 1200, heap)
+		defer drop_destroy_data(&source, heap)
+		object := make_data_object(source)
+		if !testing.expect(t, object != nil) do return
+		defer _ = object.vt.Release(object)
+		tracker := memory.tracking_allocator_make(heap, heap)
+		defer memory.tracking_allocator_destroy(&tracker)
+		allocator := memory.tracking_allocator(&tracker)
+		data: Drag_Data
+		{
+			_ctx := context; _ctx.allocator = allocator; context = _ctx
+			read_files(object, &data)
+		}
+		defer drop_destroy_data(&data, allocator)
+		if !testing.expect_value(t, data.files.count, source.files.count) do return
+
+		for path, i in collections.to_slice(&data.files) { testing.expect_value(t, path, source.files.data[i]) }
+
+		testing.expect_value(t, tracker.allocation_count, 2)
+		drop_destroy_data(&data, allocator)
+		testing.expect_value(t, tracker.free_count, 2)
+		testing.expect_value(t, tracker.bad_free_count, 0)
+	}
+} else #if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(test)
+	drop_darwin_files_packed_paths :: proc(t: ^testing.T) {
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		board := darwin_object(darwin_class("NSPasteboard"), darwin_sel("pasteboardWithUniqueName"))
+		if !testing.expect(t, board != nil) do return
+		defer darwin_send(board, darwin_sel("releaseGlobally"))
+		heap   := os.heap_allocator()
+		source := drop_test_paths("/drop/", 1200, heap)
+		defer drop_destroy_data(&source, heap)
+		urls := darwin_at_index(darwin_class("NSMutableArray"), darwin_sel("arrayWithCapacity:"), uint(source.files.count))
+
+		for path in collections.to_slice(&source.files) { darwin_set_object(urls, darwin_sel("addObject:"), darwin_file_url(path)) }
+
+		if !testing.expect(t, darwin_bool_object(board, darwin_sel("writeObjects:"), urls)) do return
+		tracker := memory.tracking_allocator_make(heap, heap)
+		defer memory.tracking_allocator_destroy(&tracker)
+		allocator := memory.tracking_allocator(&tracker)
+		data      := darwin_drop_files(board, allocator)
+		defer drop_destroy_data(&data, allocator)
+		if !testing.expect_value(t, data.files.count, source.files.count) do return
+
+		for path, i in collections.to_slice(&data.files) { testing.expect_value(t, path, source.files.data[i]) }
+
+		testing.expect_value(t, tracker.allocation_count, 2)
+		drop_destroy_data(&data, allocator)
+		testing.expect_value(t, tracker.free_count, 2)
+		testing.expect_value(t, tracker.bad_free_count, 0)
+	}
+}
 
 @(test)
 drop_batch_disabled_target_ends_one_offer :: proc(t: ^testing.T) {

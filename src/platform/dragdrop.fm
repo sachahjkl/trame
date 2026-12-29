@@ -35,18 +35,19 @@ Drag_Entry :: struct {
 	data: string,
 }
 
-// What a drag carries. Every string is owned (drag_data_destroy). `url` with `url_title`: a link (the address, its
+// What a drag carries. The data owns its strings (drag_data_destroy). `url` with `url_title`: a link (the address, its
 // text); `text`: plain text (UTF-8); `html`: an HTML fragment (the markup itself, not the system's clipboard header);
 // `files`: absolute paths; `image`: an image file's bytes (PNG) when the source gives pixels and no file.
 Drag_Data :: struct {
-	files:     collections.Array(string),
-	text:      string,
-	html:      string,
-	url:       string,
-	url_title: string,
-	image:     []u8,
-	custom:    collections.Array(Drag_Entry),
-	offer:     u64, // Destination window's offer identifier. Zero for data without an offer.
+	files:      collections.Array(string),
+	text:       string,
+	html:       string,
+	url:        string,
+	url_title:  string,
+	image:      []u8,
+	custom:     collections.Array(Drag_Entry),
+	offer:      u64, // Destination window's offer identifier. Zero for data without an offer.
+	file_bytes: []u8, // Received file paths are views into this allocation.
 }
 
 // Owns received data independently of the destination window. Move the batch to one owner.
@@ -64,8 +65,11 @@ drop_batch_destroy :: proc(batch: ^Drop_Batch) {
 }
 
 drag_data_destroy :: proc(d: ^Drag_Data) {
-	for f in collections.to_slice(&d.files) { memory.free(f, context.allocator) }
-
+	if d.file_bytes != nil {
+		memory.free(d.file_bytes, context.allocator)
+	} else {
+		for f in collections.to_slice(&d.files) { memory.free(f, context.allocator) }
+	}
 	collections.destroy(&d.files)
 	memory.free(d.text, context.allocator)
 	memory.free(d.html, context.allocator)
@@ -80,10 +84,23 @@ drag_data_destroy :: proc(d: ^Drag_Data) {
 }
 
 drag_data_clone :: proc(d: Drag_Data, allocator: Allocator = context.allocator) -> Drag_Data {
+	return drag_data_copy(d, allocator, false)
+}
+
+@(private)
+drag_data_copy :: proc(d: Drag_Data, allocator: Allocator, pack_files: bool) -> Drag_Data {
 	_ctx_0 := context; _ctx_0.allocator = allocator; context = _ctx_0
 	out := Drag_Data {offer = d.offer}
 
-	for f in collections.to_slice(&d.files) { _ = collections.append(&out.files, clone_string(f)) }
+	if pack_files {
+		out.files = collections.array_make(string, d.files.count, allocator)
+		if out.files.capacity >= d.files.count {
+			_ = collections.append_slice(&out.files, collections.to_slice(&d.files))
+			drag_pack_paths(&out, allocator)
+		}
+	} else {
+		for f in collections.to_slice(&d.files) { _ = collections.append(&out.files, clone_string(f)) }
+	}
 
 	out.text, out.html     = clone_string(d.text), clone_string(d.html)
 	out.url, out.url_title = clone_string(d.url), clone_string(d.url_title)
@@ -92,6 +109,38 @@ drag_data_clone :: proc(d: Drag_Data, allocator: Allocator = context.allocator) 
 	for e in collections.to_slice(&d.custom) { _ = collections.append(&out.custom, Drag_Entry { clone_string(e.mime), clone_string(e.data) }) }
 
 	return out
+}
+
+// Make the borrowed paths in the owned array point to one byte allocation.
+@(private)
+drag_pack_paths :: proc(d: ^Drag_Data, allocator: Allocator) {
+	paths := collections.to_slice(&d.files)
+	if len(paths) == 0 do return
+	size := 0
+
+	for path in paths {
+		if len(path) > int(0x7FFF_FFFF_FFFF_FFFF) - size { collections.destroy(&d.files); return }
+		size += len(path)
+	}
+
+	bytes, err := drag_file_bytes(max(size, 1), allocator)
+	if err != .None { collections.destroy(&d.files); return }
+	at := 0
+
+	for &path in paths {
+		part := bytes[at:][:len(path)]
+		at   += copy(part, path)
+		path  = string(part)
+	}
+
+	d.file_bytes = bytes
+}
+
+@(private)
+drag_file_bytes :: proc(size: int, allocator: Allocator) -> ([]u8, memory.Allocator_Error) {
+	bytes, err := memory.make_slice_non_zeroed(u8, size, allocator)
+	if err == .Mode_Not_Implemented do return memory.make_slice(u8, size, allocator)
+	return bytes, err
 }
 
 drag_data_empty :: proc(d: Drag_Data) -> bool {

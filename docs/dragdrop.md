@@ -38,10 +38,14 @@ for e in platform.poll_events(win, false) {
   If a worker takes the batch, the allocator must support concurrent use and free operations from that worker.
   On Linux and Windows, Trame uses `context.allocator` from the first initialization of drag and drop on the window.
   Use a thread-safe allocator at initialization if a worker will own batches. On macOS, Trame uses the system heap.
+- Received file paths are views into one byte allocation. The offer owns the byte allocation and the array of views.
+  Releasing an offer or destroying a batch frees at most two file allocations, regardless of the path count.
+  If a worker rejects the batch, the caller still owns it and can destroy it immediately.
+  Do not free or modify individual paths in received data.
 - `drop_data_release(win, offer)` frees unclaimed terminal data on the calling thread. The window retires unclaimed
   data from older offers when it retires their events, and releases the latest data at the next entry or on close.
 - Events come at the pointer's position (client pixels), with the modifiers held and `drop_allowed` (what the source
-  allows). On Windows the data is read when the drag enters (and again at the drop, for sources that render late); on
+  allows). Windows reads the data on entry and checks for late formats at the drop. It retains paths already received. On
   Linux (X11 and Wayland) only at the drop, the source serving each type over a pipe or a selection: before it,
   `drop_types(win)` says the MIME types the drag offers (a program's own, `text/uri-list`...), which a target judges a
   drop by.

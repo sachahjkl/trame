@@ -15,5 +15,12 @@ application can explicitly transfer its unused data for disposal on a worker.
 The worker owns the moved data independently of the window. It frees the batch with its original allocator.
 The transfer requires an allocator that can free on the worker and outlive the window.
 
+Received file names are views into one byte allocation. The offer owns that allocation and its array of views from
+collection onward. Each destination writes or decodes names directly into the allocation. It can count lengths first,
+but it does not allocate individual names and then copy them into the final allocation.
+
+Releasing an unclaimed offer, a leave or a batch after a worker refuses it frees at most two file allocations.
+The release does not walk file names. Ordinary drag data still owns its file names individually.
+
 The window cleans up unclaimed data when it retires the terminal event. It can keep the latest terminal data until the
 next entry for callers that read outside event dispatch. Synchronous dispatch keeps the same latest data without a queue.

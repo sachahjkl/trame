@@ -16,6 +16,7 @@ base :: #import "../base"
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
+#import "std:text/utf16"
 
 @(private) POINTL :: struct { x, y: i32 }
 
@@ -228,9 +229,18 @@ shell32_dnd :: #foreign "system:Shell32.lib"
 		context = dnd_context(this)
 		w      := this.w
 		d      := w.dnd
-		// the data again: a source may render some formats only now
-		fresh := read_data_object(data)
-		if !drag_data_empty(fresh) { drop_replace_data(d, fresh) } else { drag_data_destroy(&fresh) }
+		// A source can render formats at Drop. Keep the file data it already provided.
+		have_files := d.data.files.count > 0
+		fresh      := read_data_object(data, have_files)
+		if !drag_data_empty(fresh) {
+			if have_files {
+				fresh.files, fresh.file_bytes   = d.data.files, d.data.file_bytes
+				d.data.files, d.data.file_bytes = {}, nil
+			}
+			drop_replace_data(d, fresh)
+		} else {
+			drag_data_destroy(&fresh)
+		}
 		d.allowed       = effects_from_win(effect^)
 		answer, synced := deliver(w, .Drop, client_point(w, pt), keys)
 		effect^         = answer
@@ -394,23 +404,40 @@ read_files :: proc(obj: ^IDataObject, out: ^Drag_Data) {
 	if obj.vt.GetData(obj, &f, &m) < 0 do return
 	defer ReleaseStgMedium(&m)
 	if m.tymed != TYMED_HGLOBAL || m.hGlobal == nil do return
-	hdrop := win.HDROP(m.hGlobal)
-	count := win.DragQueryFileW(hdrop, DRAG_QUERY_FILE_COUNT, nil, 0)
+	hdrop         := win.HDROP(m.hGlobal)
+	count         := win.DragQueryFileW(hdrop, DRAG_QUERY_FILE_COUNT, nil, 0)
+	size, longest := 0, 0
 
 	for i in 0..<count {
-		n := win.DragQueryFileW(hdrop, i, nil, 0)
-		if n == 0 do continue
-		buf, _ := memory.make_slice(u16, int(n + 1), context.temp_allocator)
-		got    := win.DragQueryFileW(hdrop, i, win.wstring(raw_data(buf)), n + 1)
-		if s, err := base.utf16_to_utf8(buf[:got], context.allocator); err == nil { _ = collections.append(&out.files, s) }
+		n := int(win.DragQueryFileW(hdrop, i, nil, 0))
+		// A UTF-16 code unit produces at most three UTF-8 bytes.
+		if n > (int(0x7FFF_FFFF_FFFF_FFFF) - size) / 3 do return
+		size   += 3 * n
+		longest = max(longest, n)
+	}
+
+	if longest == 0 || longest >= 0xFFFF_FFFF do return
+	buf := memory.make_slice(u16, longest + 1, context.temp_allocator) or { return }
+	defer memory.free(buf, context.temp_allocator)
+	out.files = collections.array_make(string, int(count), context.allocator)
+	if out.files.capacity < int(count) do return
+	out.file_bytes = drag_file_bytes(size, context.allocator) or { collections.destroy(&out.files); return }
+	used := 0
+
+	for i in 0..<count {
+		got := int(win.DragQueryFileW(hdrop, i, win.wstring(raw_data(buf)), u32(len(buf))))
+		if got == 0 || got >= len(buf) do continue
+		n    := utf16.decode(out.file_bytes[used:], buf[:got], .Replace) or_continue
+		_     = collections.append(&out.files, string(out.file_bytes[used:][:n]))
+		used += n
 	}
 }
 
 // Everything a data object offers that the API knows. Heap (owned by the result).
 @(private)
-read_data_object :: proc(obj: ^IDataObject) -> (out: Drag_Data) {
+read_data_object :: proc(obj: ^IDataObject, have_files: bool = false) -> (out: Drag_Data) {
 	if obj == nil do return
-	read_files(obj, &out)
+	if !have_files { read_files(obj, &out) }
 	if b := get_bytes(obj, CF_UNICODETEXT, context.temp_allocator); b != nil { out.text = wide_bytes_string(b) }
 	if b := get_bytes(obj, registered_format("HTML Format"), context.temp_allocator); b != nil {
 		end := 0
@@ -425,7 +452,7 @@ read_data_object :: proc(obj: ^IDataObject) -> (out: Drag_Data) {
 		out.url = ansi_bytes_string(a)
 	}
 	if out.url != "" && out.text != "" && out.text != out.url { out.url_title = clone_string(out.text) }
-	if out.files.count == 0 {
+	if !have_files && out.files.count == 0 {
 		if b := get_bytes(obj, registered_format("PNG")); b != nil { out.image = b }
 	}
 	if b := get_bytes(obj, registered_format(CUSTOM_FORMAT_NAME), context.temp_allocator); b != nil {
