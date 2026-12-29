@@ -89,13 +89,8 @@
 - **Wren's devtools fold by the toolkit's rule.** Wren's Network split becomes a `ui.Side_Panel`: it folds to a rail
   when the content would get less than its least, as papier's list, the settings and the views do. Intent:
   [src/md/features/side-panels.md](src/md/features/side-panels.md).
-- **Platforms that plug in and out, toward macOS.** The toolkit's packages compile for macOS in its CI (`tk ci`,
-  `-check:darwin_arm64`), and every portable file names the system's facts, not the system (`SYSTEM_DIRECT3D`,
-  `font.SYSTEM_RASTERIZER`); papier, classeur, inspecteur and cliche check theirs for macOS. What is left: opencode
-  native and Wren check theirs. (The native library's links stay beside their `foreign` blocks, in
-  `font/backend_native.fm` and `mermaid.fm`: a `foreign import` is its file's.) A window there draws with the
-  Vulkan backend over MoltenVK, once it has a Metal surface (`VK_EXT_metal_surface`); until then macOS compiles and
-  draws nothing.
+- **Run Trame applications on Apple Silicon.** Verify [AppKit and Metal](src/md/infrastructure/macos.md)
+  with the Hello example. Check document opening, file drops and installation from a disk image in each application.
 - **No test that crashes by chance on Linux.** Two CI runs stopped on an illegal instruction (an assertion or a bounds
   check) that no local run made again: once in `plugins`, twice in `process` (`each_signal_is_its_own`, each time
   while another test of the package started a child). Every start of the toolkit now goes through `process.start`'s

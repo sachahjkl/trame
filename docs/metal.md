@@ -1,0 +1,71 @@
+# Metal on Apple Silicon
+
+Trame selects Metal on macOS. The first implementation reuses Trame's CPU rasterizer for quads, glyphs and images.
+Metal copies each BGRA8 frame from a shared upload texture into an offscreen texture or an AppKit drawable.
+The experimental Bento path renders the upload into the target instead. Both paths use the same drawing commands and color conversion.
+
+## Window and offscreen rendering
+
+AppKit owns the `CAMetalLayer` and sets its size in backing pixels.
+Trame sets the layer's Metal device and pixel format, and enables blit access to the drawable.
+If the layer returns no drawable or returns one at a different size, the renderer skips that presentation.
+Destroy the rendering surface before the AppKit window.
+
+Use `render.init_offscreen` for a BGRA8 framebuffer. Keep the `software` and `half_float` options off.
+Use `render.read_pixels` to read RGBA8 bytes from the Metal texture after the copy completes.
+Run readback on the renderer's worker thread. Readback waits up to five seconds for the command.
+
+Metal currently redraws the whole frame. It draws atlas and Slug text with grayscale antialiasing.
+It does not support GPU layers, filters, retained pictures, custom shaders or window capture yet.
+When the CPU rasterizer skips an unsupported command, Metal still presents the clear and the commands that ran.
+`render.cpu_frame_exact` reports that the frame is incomplete.
+
+## Verify the renderer
+
+Run this test on a Mac with Metal:
+
+```sh
+formula --threads 2 build --test --collection trame=src --collection vendor=vendor src/render -o build/render-metal-test
+FORMULA_TEST_FILTER=metal_offscreen_quad_and_glyph ./build/render-metal-test
+```
+
+The test checks the clear color, quad clipping, glyph coverage, row orientation and resize in Metal readback.
+It also checks an alpha value and the visible parts of an incomplete CPU frame.
+It does not open a window.
+The expected result is `PASS 1 FAIL 0 TOTAL 1`.
+
+On an isolated macOS desktop, use `render.present_totals` on the window's renderer to check presentation.
+Its first result counts submitted presentations.
+Its second result counts observed drawables with a nonzero Metal presentation time.
+Trame retains up to three in-flight drawables, including frames older than the latest submission.
+Trame releases each drawable after display, command failure or one second without display after submission and with the command complete.
+No new drawable is requested while all three slots remain in use.
+
+## Verify the Bento path
+
+Keep the blit as the default until the native pixel and window tests pass for the Bento path.
+In the pixel test command above, add `-D TOOLKIT_METAL_COMPOSE=true` and use a distinct name for the executable.
+
+On the isolated desktop, prepare the native library with `./build/trame build hello -debug`.
+Then build and run the variant without replacing the default Hello executable:
+
+```sh
+formula --threads 2 build --emit obj --target darwin \
+  --collection trame=src --collection vendor=vendor \
+  -D TOOLKIT_METAL_COMPOSE=true examples/hello -o build/hello-metal.o
+clang -arch arm64 -mmacosx-version-min=13.0 build/hello-metal.o \
+  build/native/darwin-arm64/libtrame_native.a -lobjc \
+  -framework AppKit -framework CoreFoundation -framework CoreGraphics \
+  -framework CoreText -framework Foundation -framework Metal -framework QuartzCore \
+  -o build/hello-metal
+./build/hello-metal --check-display
+```
+
+The pipeline uses `vs_mip` and `ps_copy` from `src/render/mip.bento`. The fragment shader reads one texel at each pixel.
+It writes directly to the BGRA8 attachment with blending off. It needs no sampler, intermediate target or second upload.
+In this mode, `CAMetalLayer.framebufferOnly` is true.
+
+Generate or compare the checked-in `.metallib` files with `./build/shaders metal` or `./build/shaders metal -check`.
+Shokado 0.1.1-alpha emits `.metallib` containers with `--target=air --env=macos13`.
+Use the existing pinned tools on Linux or Windows. Trame does not fetch a pinned native macOS build of Shokado.
+Metal loads the libraries at runtime without a shader compiler.

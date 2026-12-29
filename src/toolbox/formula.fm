@@ -15,6 +15,11 @@ FORMULA_BIN_ENV :: "FORMULA_BIN"
 FORMULA_LINKER_ENV :: "FORMULA_LINKER"
 // Default stack reserve on Windows --test builds (8 MiB, matching Linux's default so large test packages do not overflow the 1 MiB Windows default).
 WINDOWS_TEST_STACK :: "/STACK:8388608"
+// Cargo and Clang must agree on Apple Silicon. Keep its Mach-O archive away from the ELF archive.
+DARWIN_ARM64_ARCH :: "arm64"
+DARWIN_MINIMUM_VERSION :: "13.0" // The minimum deployment target of Formula's arm64 objects and Metal shaders.
+DARWIN_NATIVE_DIR :: "build/native/darwin-" + DARWIN_ARM64_ARCH
+DARWIN_NATIVE_LIB :: "libtrame_native.a"
 
 // The Formula compiler binary: $FORMULA_BIN if set and non-empty, else "formula".
 formula_bin :: proc(allocator: Allocator = context.temp_allocator) -> string {
@@ -22,12 +27,13 @@ formula_bin :: proc(allocator: Allocator = context.temp_allocator) -> string {
 	return "formula"
 }
 
-// Normalizes a target string to Formula's --target values ("linux", "windows", "modus", or "").
+// Normalizes a target string to Formula's --target values.
 formula_target :: proc(target: string) -> string {
 	switch target {
 	case "": return ""
 	case "windows", "windows_amd64": return "windows"
 	case "linux", "linux_amd64": return "linux"
+	case "darwin", "darwin_arm64": return "darwin"
 	case "modus": return "modus"
 	}
 	if strings.has_prefix(target, "windows") do return "windows"
@@ -53,7 +59,7 @@ strip_define_prefix :: proc(d: string) -> string {
 // Options for `formula check`.
 Formula_Check_Options :: struct {
 	pkg:         string,
-	target:      string, // "", "linux", "windows" (also accepts "windows_amd64", "linux_amd64")
+	target:      string, // "" for the host, or a target accepted by formula_target
 	collections: [][2]string, // {name, path} pairs passed as --collection name=path
 	defines:     []string, // "K=V" (legacy "-define:K=V" accepted)
 }
@@ -89,7 +95,7 @@ Formula_Build_Options :: struct {
 	pkg:         string,
 	out:         string,
 	root:        string, // toolkit source root when collections are not supplied
-	target:      string, // "", "linux", "windows"
+	target:      string, // "" for the host, "linux", "windows" or "darwin"
 	collections: [][2]string,
 	defines:     []string, // "K=V" (legacy "-define:K=V" accepted)
 	release:     bool, // --release
@@ -124,15 +130,22 @@ WINDOWS_SYSTEM_LIBS :: [
 	"rpcrt4.lib", "secur32.lib", "synchronization.lib", "uiautomationcore.lib",
 ]
 
+// Window events, backing pixels, text discovery, and the Metal presentation layer use these SDK frameworks.
+@(private = "file")
+DARWIN_FRAMEWORKS :: ["AppKit", "CoreFoundation", "CoreGraphics", "CoreText", "Foundation", "Metal", "QuartzCore"]
+
 // Computes the compile and link commands for building an executable with Formula.
 // On Linux, `formula build --emit obj` emits an ELF64 .o linked with `cc -no-pie`.
 // On Windows, `formula build --emit obj --target windows` emits a COFF .obj (including `.rsrc$01`/`.rsrc$02` when
 // `windows_identity` or `@(identity)` is set) linked with `lld-link`/`link.exe`.
+// On Darwin, Formula emits an arm64 Mach-O object and Apple Clang links it against the SDK.
 formula_build_plan :: proc(o: Formula_Build_Options, allocator: Allocator = context.temp_allocator) -> Formula_Build_Plan {
 	eff_target := formula_target(o.target)
 	if eff_target == "" {
 		#if fm_target.OS == .Windows {
 			eff_target = "windows"
+		} else #if fm_target.OS == .Darwin {
+			eff_target = "darwin"
 		} else {
 			eff_target = "linux"
 		}
@@ -235,10 +248,13 @@ formula_build_plan :: proc(o: Formula_Build_Options, allocator: Allocator = cont
 		}
 	}
 
-	// Linux: `formula build --emit obj` + `cc -no-pie`.
+	// Linux and Darwin use the same object suffix and compiler options.
 	obj_path := fmt.to_string("{}.o", o.out, allocator = allocator)
 	compile  := collections.array_make(string, 16, allocator)
 	_         = collections.append_slice(&compile, []string {formula_bin(allocator), "build", "--emit", "obj", (strings.clone(o.pkg, allocator) or_else ""), "-o", obj_path})
+	if eff_target == "darwin" || (eff_target == "linux" && fm_target.OS != .Linux) {
+		_ = collections.append_slice(&compile, []string {"--target", eff_target})
+	}
 	if o.release { _ = collections.append(&compile, "--release") }
 	if o.test { _ = collections.append(&compile, "--test") }
 
@@ -250,6 +266,24 @@ formula_build_plan :: proc(o: Formula_Build_Options, allocator: Allocator = cont
 		if clean := strip_define_prefix(d); clean != "" {
 			_ = collections.append_slice(&compile, []string {"--define", (strings.clone(clean, allocator) or_else "")})
 		}
+	}
+
+	if eff_target == "darwin" {
+		link := collections.array_make(string, 24, allocator)
+		_     = collections.append_slice(&link, []string {"clang", "-arch", DARWIN_ARM64_ARCH, obj_path})
+		if o.link_native { _ = collections.append(&link, DARWIN_NATIVE_DIR + "/" + DARWIN_NATIVE_LIB) }
+
+		for lib in o.extra_libs { _ = collections.append(&link, (strings.clone(lib, allocator) or_else "")) }
+
+		_ = collections.append(&link, "-mmacosx-version-min=" + DARWIN_MINIMUM_VERSION)
+		for framework in DARWIN_FRAMEWORKS { _ = collections.append_slice(&link, []string {"-framework", framework}) }
+
+		_ = collections.append(&link, "-lobjc")
+
+		for flag in o.extra_link_flags { _ = collections.append(&link, (strings.clone(flag, allocator) or_else "")) }
+
+		_ = collections.append_slice(&link, []string {"-o", (strings.clone(o.out, allocator) or_else "")})
+		return {compile_cmd = collections.to_slice(&compile), link_cmd = collections.to_slice(&link), .obj_path}
 	}
 
 	link := collections.array_make(string, 16, allocator)

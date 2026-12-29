@@ -20,6 +20,13 @@ fm_target :: #import "base:target"
 NATIVE_NAME :: "trame_native"
 NATIVE_CRATE :: "native/trame"
 NATIVE_OUT :: "build/native"
+// Cargo puts a named target between the target directory and the profile directory.
+DARWIN_RUST_TARGET :: "aarch64-apple-darwin"
+#if fm_target.OS == .Darwin {
+	NATIVE_RUST_OUT :: toolbox.DARWIN_NATIVE_DIR
+} else {
+	NATIVE_RUST_OUT :: NATIVE_OUT
+}
 NATIVE_SYMBOL :: "trame_native_rust_eh_personality"
 // The crates it is made of: a change in any builds it again.
 @(rodata) NATIVE_CRATES := ["native/trame", "native/text", "native/mermaid", "native/a11y", "native/webp", "native/pdf", "native/filesearch", "native/jpeg"]
@@ -47,11 +54,15 @@ NATIVE_RELEASE_URL_ENV :: "TRAME_NATIVE_RELEASE_URL"
 NATIVE_RELEASE_URL_DEFAULT :: "https://github.com/sachahjkl/trame/releases/download"
 #if fm_target.OS == .Windows {
 	NATIVE_ARCHIVE_NAME :: "trame-native-windows-x64.zip"
+} else #if fm_target.OS == .Darwin {
+	NATIVE_ARCHIVE_NAME :: "trame-native-darwin-arm64.tar.gz"
 } else {
 	NATIVE_ARCHIVE_NAME :: "trame-native-linux-x64.tar.gz"
 }
 #if fm_target.OS == .Windows {
 	NATIVE_LIB_FILE :: "trame_native.lib"
+} else #if fm_target.OS == .Darwin {
+	NATIVE_LIB_FILE :: toolbox.DARWIN_NATIVE_LIB
 } else {
 	NATIVE_LIB_FILE :: "libtrame_native.a"
 }
@@ -304,6 +315,7 @@ previous_native_release :: proc(text, current: string) -> string {
 }
 
 run_native_restore :: proc(args: []string) -> string {
+	#if fm_target.OS == .Darwin { return "native_restore has no Darwin release archives" }
 	root := toolkit_root()
 	out  := toolbox.flag_value(args, "out", join({root, NATIVE_PACKAGE_OUT_DEFAULT}))
 	_     = os.make_directory_all(out)
@@ -340,8 +352,8 @@ build_native_default :: proc(root: string) -> string {
 	return build_native_lib(root, features, false)
 }
 
-// Builds or fetches native/trame with `features` into build/native/trame_native.lib (Windows) or build/native/libtrame_native.a
-// (elsewhere). Resolution order:
+// Builds native/trame with `features` into NATIVE_RUST_OUT. Darwin only uses its local Cargo build and cache.
+// On Windows and Linux the resolution order is:
 //   1. TRAME_NATIVE_PREBUILT directory (Nix .#native), verified against current native/ source STAMP.
 //   2. Existing local build/native library whose STAMP matches.
 //   3. Prebuilt GitHub Release archive (verified by .sha256 and extracted STAMP), unless force, TRAME_NATIVE_BUILD_LOCAL=1,
@@ -353,18 +365,23 @@ build_native_lib :: proc(root: string, features: []string, force: bool, profile:
 	for c in NATIVE_CRATES { _ = collections.append(&crates, join({ root, c })) }
 
 	crate := join({root, NATIVE_CRATE})
-	out   := join({output_root != "" ?output_root: root, NATIVE_OUT})
+	out   := join({output_root != "" ?output_root: root, NATIVE_RUST_OUT})
 	asked := (strings.join(features, ",", context.temp_allocator) or_else "")
 	explicit_prof     := native_profile(profile)
 	build_prof        := native_profile(profile, fallback_profile)
 	stamp_extra       := explicit_prof == "release" ?asked: fmt.temp("{}|{}", asked, explicit_prof)
-	full_stamp        := rust_stamp(collections.to_slice(&crates), BUILD_STEPS_SOURCE, stamp_extra) or { return fmt.temp("the sources of {} cannot be read", crate) }
 	build_stamp_extra := build_prof == "release" ?asked: fmt.temp("{}|{}", asked, build_prof)
+	#if fm_target.OS == .Darwin {
+		stamp_extra       = fmt.temp("{}|{}", DARWIN_RUST_TARGET, stamp_extra)
+		build_stamp_extra = fmt.temp("{}|{}", DARWIN_RUST_TARGET, build_stamp_extra)
+	}
+	full_stamp        := rust_stamp(collections.to_slice(&crates), BUILD_STEPS_SOURCE, stamp_extra) or { return fmt.temp("the sources of {} cannot be read", crate) }
 	build_stamp, _    := rust_stamp(collections.to_slice(&crates), BUILD_STEPS_SOURCE, build_stamp_extra)
 	src_stamp, src_ok := rust_stamp(collections.to_slice(&crates), "", NATIVE_DEFAULT)
 	src_prof_extra    := build_prof == "release" ?NATIVE_DEFAULT: fmt.temp("{}|{}", NATIVE_DEFAULT, build_prof)
 	src_prof_stamp, src_prof_ok := rust_stamp(collections.to_slice(&crates), "", src_prof_extra)
-	can_use_default_prebuilt    := src_ok && features_in_default(features)
+	// Linux and Darwin use the same file name. A source-only stamp cannot tell ELF from Mach-O.
+	can_use_default_prebuilt    := fm_target.OS != .Darwin && src_ok && features_in_default(features)
 
 	stamp_file := join({out, RUST_STAMP})
 	file       := join({out, NATIVE_LIB_FILE})
@@ -412,10 +429,16 @@ build_native_lib :: proc(root: string, features: []string, force: bool, profile:
 	_ = collections.append_slice(&cargo, []string {"--locked", "--lib", "--manifest-path", join({crate, "Cargo.toml"}), "--target-dir", join({out, "target"}), "--no-default-features", "--features", asked})
 
 	#if fm_target.OS != .Windows {
+		cargo_out := join({out, "target"})
+		#if fm_target.OS == .Darwin {
+			_ = collections.append_slice(&cargo, []string {"--target", DARWIN_RUST_TARGET})
+			cargo_out = join({cargo_out, DARWIN_RUST_TARGET})
+		}
 		if !toolbox.run(collections.to_slice(&cargo)) do return "cargo build failed"
 		_ = os.make_directory_all(out)
+		_ = os.remove(stamp_file)
 		_ = os.remove(file)
-		if os.copy_file(join({ out, "target", build_prof, NATIVE_LIB_FILE }), file) != .None { return fmt.temp("{} cannot be written", file) }
+		if os.copy_file(join({cargo_out, build_prof, NATIVE_LIB_FILE}), file) != .None { return fmt.temp("{} cannot be written", file) }
 		if !toolbox.write_stamp(stamp_file, src_prof_ok && can_use_default_prebuilt ?src_prof_stamp: build_stamp) { return fmt.temp("{} cannot be written", stamp_file) }
 		_ = os.write_standard_output(fmt.to_string("built {} ({}, profile {})\n", file, asked, build_prof))
 		return ""
@@ -465,6 +488,7 @@ build_native_lib :: proc(root: string, features: []string, force: bool, profile:
 // an already-built build/native/<lib> such as one compiled in debian:bookworm) and packs <out>/trame-native-<os>-x64.<ext>
 // (containing the static library and canonical source STAMP) plus <archive>.sha256.
 run_native_package :: proc(args: []string) -> string {
+	#if fm_target.OS == .Darwin { return "native_package has no Darwin release archives" }
 	root      := toolkit_root()
 	out       := toolbox.flag_value(args, "out", join({root, NATIVE_PACKAGE_OUT_DEFAULT}))
 	pack_only := toolbox.has_flag(args, "pack-only")

@@ -1,0 +1,492 @@
+#module platform
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+
+Native_Window :: struct {
+	window, view, layer, delegate, tracking: rawptr,
+	drag_event: rawptr,
+	cursor: Cursor,
+	wake_pending: sync.Futex,
+	events_mode: rawptr, // Borrowed NSApplication for wake posts; nil for offscreen windows.
+	display: Display_Info,
+	injected: collections.Array(Event),
+	returned: int,
+	keep_events, in_poll, closed, paint_requested: bool,
+	stats: Pump_Stats,
+	buttons_down: Mouse_Buttons,
+	offscreen: bool,
+	off_place: [4]int,
+	overlay, transparent, integrated, dark_title: bool,
+	visible, occluded, minimized, maximized, fullscreen: bool,
+	fullscreen_target: Maybe(bool),
+	fullscreen_transition: bool,
+	restore_rect, frame_rect: [4]int,
+	screen_size: [2]int,
+	pointer_pos: [2]f32,
+	pointer_inside, cursor_hidden: bool,
+	live_resize, drawable_set: bool,
+	input: Darwin_Text_Input,
+	key_records: [DARWIN_KEY_RECORDS]Darwin_Key_Record,
+	dnd: ^Dnd_State,
+	open_documents: collections.Array([]string),
+	clip_commands: collections.Array(Clip_Command),
+	clip_seen, clip_watch_seen: u32,
+	clip_seen_valid: bool,
+	clip_timer: rawptr,
+}
+
+// NSWindowStyleMask, NSBackingStoreType and NSWindowOcclusionState in NSWindow.h.
+DARWIN_TITLED :: 1 << 0
+DARWIN_CLOSABLE :: 1 << 1
+DARWIN_MINIATURIZABLE :: 1 << 2
+DARWIN_RESIZABLE :: 1 << 3
+DARWIN_FULLSCREEN :: 1 << 14
+DARWIN_FULL_SIZE_CONTENT :: 1 << 15
+DARWIN_BUFFERED :: 2
+DARWIN_OCCLUSION_VISIBLE :: 1 << 1
+DARWIN_TITLE_VISIBLE :: 0
+DARWIN_TITLE_HIDDEN :: 1
+// NSView autoresizing mask: resize both dimensions with the content area.
+DARWIN_FLEXIBLE_SIZE :: (1 << 1) | (1 << 4)
+
+darwin_make_window :: proc(size: [2]int, user: rawptr, on_frame: proc(user: rawptr)) -> ^Window {
+	heap := os.heap_allocator()
+	w := memory.new(Window, heap) or { return nil }
+	w.user, w.on_frame = user, on_frame
+	w.size = {max(size.x, 1), max(size.y, 1)}
+	w.dpi_scale = 1
+	w.events.allocator, w.batch.allocator, w.injected.allocator = heap, heap, heap
+	return w
+}
+
+darwin_open_window :: proc(title: string, size: [2]int, user: rawptr, on_frame: proc(user: rawptr), transparent, integrated, overlay: bool, area: [4]int, keyboard: Overlay_Keyboard) -> ^Window {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	if !darwin_application_start() do return nil
+	w := darwin_make_window(size, user, on_frame)
+	if w == nil do return nil
+	w.transparent, w.integrated, w.overlay = transparent, integrated, overlay
+	w.events_mode = darwin_app.object
+	ready := false
+	defer if !ready do destroy_window(w)
+
+	rect := Darwin_Rect {size = {f64(w.size.x), f64(w.size.y)}}
+	style := uint(0) // The borderless style is zero in NSWindowStyleMask.
+	if !overlay {
+		style = DARWIN_TITLED | DARWIN_CLOSABLE | DARWIN_MINIATURIZABLE | DARWIN_RESIZABLE
+		if integrated { style |= DARWIN_FULL_SIZE_CONTENT }
+	}
+	w.window = darwin_nswindow_init(darwin_object(darwin_app.window_class, darwin_sel("alloc")), darwin_sel("initWithContentRect:styleMask:backing:defer:"), rect, style, DARWIN_BUFFERED, false)
+	if w.window == nil do return nil
+	darwin_set_bool(w.window, darwin_sel("setReleasedWhenClosed:"), false)
+	w.view = darwin_object_rect(darwin_object(darwin_app.view_class, darwin_sel("alloc")), darwin_sel("initWithFrame:"), rect)
+	w.layer = darwin_retain(darwin_object(darwin_class("CAMetalLayer"), darwin_sel("layer")))
+	w.delegate = darwin_object(darwin_object(darwin_app.window_delegate_class, darwin_sel("alloc")), darwin_sel("init"))
+	if w.view == nil || w.layer == nil || w.delegate == nil do return nil
+	darwin_view_owner(w.view)^ = w
+	darwin_set_bool(w.layer, darwin_sel("setOpaque:"), !transparent)
+	darwin_set_object(w.view, darwin_sel("setLayer:"), w.layer)
+	darwin_set_bool(w.view, darwin_sel("setWantsLayer:"), true)
+	darwin_set_unsigned(w.view, darwin_sel("setAutoresizingMask:"), DARWIN_FLEXIBLE_SIZE)
+	darwin_set_object(w.window, darwin_sel("setContentView:"), w.view)
+	darwin_send(w.view, darwin_sel("updateTrackingAreas"))
+	darwin_register_file_view(w)
+	darwin_set_object(w.window, darwin_sel("setDelegate:"), w.delegate)
+	darwin_set_bool(w.window, darwin_sel("setAcceptsMouseMovedEvents:"), true)
+	_ = darwin_bool_object(w.window, darwin_sel("makeFirstResponder:"), w.view)
+	if transparent {
+		darwin_set_bool(w.window, darwin_sel("setOpaque:"), false)
+		darwin_set_object(w.window, darwin_sel("setBackgroundColor:"), darwin_object(darwin_class("NSColor"), darwin_sel("clearColor")))
+	}
+	if collections.append(&darwin_app.windows, w) != nil do return nil
+	if overlay {
+		// Floating window level puts the overlay above the application's document windows.
+		DARWIN_FLOATING_LEVEL :: 3
+		darwin_set_unsigned(w.window, darwin_sel("setLevel:"), DARWIN_FLOATING_LEVEL)
+		overlay_move(w, area)
+	} else {
+		darwin_send(w.window, darwin_sel("center"))
+		darwin_title_pump(w, integrated)
+	}
+	set_title(w, title)
+	darwin_refresh_window(w)
+	if overlay && keyboard != .Exclusive {
+		darwin_set_object(w.window, darwin_sel("orderFront:"), nil)
+	} else {
+		darwin_set_object(w.window, darwin_sel("makeKeyAndOrderFront:"), nil)
+		darwin_set_bool(darwin_app.object, darwin_sel("activateIgnoringOtherApps:"), true)
+	}
+	darwin_refresh_window(w)
+	darwin_deliver_open_files(w)
+	ready = true
+	return w
+}
+
+open_window :: proc(title: string, size: [2]int, user: rawptr = nil, on_frame: proc(user: rawptr) = nil, transparent: bool = false, integrated_title: bool = false) -> ^Window {
+	return darwin_open_window(title, size, user, on_frame, transparent, integrated_title, false, {}, .Exclusive)
+}
+
+open_overlay :: proc(title: string, area: [4]int, keyboard: Overlay_Keyboard = Overlay_Keyboard.On_Demand, user: rawptr = nil, on_frame: proc(user: rawptr) = nil) -> ^Window {
+	return darwin_open_window(title, {area[2], area[3]}, user, on_frame, true, true, true, area, keyboard)
+}
+
+open_window_offscreen :: proc(title: string, size: [2]int, dpi_scale: f32 = 1, user: rawptr = nil, on_frame: proc(user: rawptr) = nil) -> ^Window {
+	_ = title
+	w := darwin_make_window(size, user, on_frame)
+	if w == nil do return nil
+	w.offscreen, w.focused, w.active = true, true, true
+	w.off_place = {0, 0, w.size.x, w.size.y}
+	w.dpi_scale = dpi_scale > 0 ?dpi_scale: 1
+	offscreen_opened()
+	return w
+}
+
+destroy_window :: proc(w: ^Window) {
+	if w == nil do return
+	if w.destroy_hook != nil do w.destroy_hook(w, w.destroy_hook_user)
+	clip_commands_drop(w)
+	taskbar_end(w)
+	if w.offscreen {
+		darwin_destroy_file_view(w)
+		offscreen_closed()
+	} else {
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		for other, i in collections.to_slice(&darwin_app.windows) {
+			if other == w { collections.unordered_remove(&darwin_app.windows, i); break }
+		}
+		darwin_destroy_file_view(w)
+		darwin_cursor_leave(w)
+		darwin_set_object(w.window, darwin_sel("setDelegate:"), nil)
+		if w.view != nil do darwin_view_owner(w.view)^ = nil
+		darwin_send(w.window, darwin_sel("close"))
+		darwin_release(w.window)
+		darwin_release(w.tracking)
+		darwin_release(w.view)
+		darwin_release(w.layer)
+		darwin_release(w.delegate)
+	}
+	darwin_text_destroy(w)
+	events_release(w)
+	window_commands_free(&w.commands)
+	collections.destroy(&w.events)
+	collections.destroy(&w.batch)
+	collections.destroy(&w.injected)
+	chrome_regions_destroy(&w.chrome)
+	memory.free(w, os.heap_allocator())
+}
+
+native_surface_handles :: proc(w: ^Window) -> Surface_Handles {
+	if w == nil || w.layer == nil do return {}
+	return {backend = .Metal, surface = w.layer, see_through = w.transparent}
+}
+
+darwin_refresh_window :: proc(w: ^Window) {
+	size := darwin_rect_rect(w.view, darwin_sel("convertRectToBacking:"), darwin_rect(w.view, darwin_sel("bounds"))).size
+	pixels := [2]int {max(int(size.width + 0.5), 1), max(int(size.height + 0.5), 1)}
+	scale := f32(max(darwin_double(w.window, darwin_sel("backingScaleFactor")), 1))
+	if pixels != w.size || scale != w.dpi_scale || !w.drawable_set {
+		w.size, w.dpi_scale, w.drawable_set = pixels, scale, true
+		darwin_set_double(w.layer, darwin_sel("setContentsScale:"), f64(scale))
+		darwin_set_size(w.layer, darwin_sel("setDrawableSize:"), {f64(pixels.x), f64(pixels.y)})
+		w.paint_requested = true
+	}
+	darwin_refresh_geometry(w)
+	was_visible, was_occluded := w.visible, w.occluded
+	w.visible = darwin_bool(w.window, darwin_sel("isVisible"))
+	w.occluded = darwin_unsigned(w.window, darwin_sel("occlusionState")) & DARWIN_OCCLUSION_VISIBLE == 0
+	w.minimized = darwin_bool(w.window, darwin_sel("isMiniaturized"))
+	w.maximized = !w.overlay && darwin_bool(w.window, darwin_sel("isZoomed"))
+	w.fullscreen = darwin_unsigned(w.window, darwin_sel("styleMask")) & DARWIN_FULLSCREEN != 0
+	if !w.minimized && !w.maximized && !w.fullscreen && !w.fullscreen_transition do w.restore_rect = w.frame_rect
+	if w.visible && (!was_visible || (was_occluded && !w.occluded)) do w.paint_requested = true
+}
+
+darwin_notification_window :: proc(note: rawptr) -> ^Window {
+	return darwin_window_from_object(darwin_object(note, darwin_sel("object")))
+}
+
+darwin_window_changed :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	w := darwin_notification_window(note)
+	if w == nil do return
+	previous := w.size
+	darwin_refresh_window(w)
+	if w.live_resize && w.on_frame != nil && previous != w.size && frame_gate().stage == .Idle {
+		w.stats.paint_frames += 1
+		w.on_frame(w.user)
+	}
+}
+
+darwin_window_focus :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
+	context = {}
+	w := darwin_notification_window(note)
+	if w == nil do return
+	on := darwin_bool(w.window, darwin_sel("isKeyWindow"))
+	if w.focused == on do return
+	w.focused, w.active = on, on
+	if on {
+		taskbar_focused(w)
+		darwin_preferences_refresh()
+		darwin_deliver_open_files(w)
+	} else {
+		keys_released(w, {})
+		darwin_keys_clear(w)
+		buttons_released(w, w.pointer_pos, {})
+		darwin_mouse_drag_event(w, nil)
+		darwin_cursor_leave(w)
+		darwin_text_cancel(w)
+	}
+	darwin_push(w, {kind = .Activate})
+	w.paint_requested = true
+}
+
+darwin_begin_resize :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
+	context = {}
+	w := darwin_notification_window(note)
+	if w == nil do return
+	w.live_resize = true
+	w.stats.modal_loops += 1
+}
+
+darwin_end_resize :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
+	context = {}
+	w := darwin_notification_window(note)
+	if w == nil do return
+	w.live_resize = false
+	darwin_refresh_window(w)
+}
+
+darwin_end_fullscreen :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
+	context = {}
+	w := darwin_notification_window(note)
+	if w == nil do return
+	w.fullscreen_transition = false
+	darwin_refresh_window(w)
+}
+
+darwin_begin_fullscreen :: proc "c" (_: rawptr, _: rawptr, note: rawptr) {
+	context = {}
+	if w := darwin_notification_window(note); w != nil do w.fullscreen_transition = true
+}
+
+darwin_fail_fullscreen :: proc "c" (_: rawptr, _: rawptr, window: rawptr) {
+	context = {}
+	if w := darwin_window_from_object(window); w != nil {
+		w.fullscreen_transition = false
+		darwin_refresh_window(w)
+	}
+}
+
+darwin_should_close :: proc "c" (_: rawptr, _: rawptr, window: rawptr) -> bool {
+	context = {}
+	if w := darwin_window_from_object(window); w != nil do darwin_request_close(w)
+	return false
+}
+
+// NSApplicationTerminateReply: let the host finish its own cleanup before exiting.
+darwin_should_quit :: proc "c" (_: rawptr, _: rawptr, _: rawptr) -> uint {
+	context = {}
+	DARWIN_TERMINATE_CANCEL :: 0
+	DARWIN_TERMINATE_NOW :: 1
+	for w in collections.to_slice(&darwin_app.windows) do darwin_request_close(w)
+	return darwin_app.windows.count == 0 ?DARWIN_TERMINATE_NOW: DARWIN_TERMINATE_CANCEL
+}
+
+darwin_register_window_methods :: proc(window, app: rawptr) -> bool {
+	if !class_addProtocol(window, objc_getProtocol("NSWindowDelegate")) do return false
+	if !class_addProtocol(app, objc_getProtocol("NSApplicationDelegate")) do return false
+	if !darwin_method(window, "windowShouldClose:", rawptr(darwin_should_close), "B@:@") do return false
+	if !darwin_method(app, "applicationShouldTerminate:", rawptr(darwin_should_quit), "Q@:@") do return false
+	changes := []cstring {
+		"windowDidResize:", "windowDidMove:", "windowDidChangeScreen:", "windowDidChangeBackingProperties:",
+		"windowDidChangeOcclusionState:", "windowDidMiniaturize:", "windowDidDeminiaturize:",
+	}
+	for name in changes {
+		if !darwin_method(window, name, rawptr(darwin_window_changed), "v@:@") do return false
+	}
+	focus_changes := []cstring {"windowDidBecomeKey:", "windowDidResignKey:"}
+	for name in focus_changes {
+		if !darwin_method(window, name, rawptr(darwin_window_focus), "v@:@") do return false
+	}
+	fullscreen_changes := []cstring {"windowDidEnterFullScreen:", "windowDidExitFullScreen:"}
+	for name in fullscreen_changes {
+		if !darwin_method(window, name, rawptr(darwin_end_fullscreen), "v@:@") do return false
+	}
+	fullscreen_start := []cstring {"windowWillEnterFullScreen:", "windowWillExitFullScreen:"}
+	for name in fullscreen_start {
+		if !darwin_method(window, name, rawptr(darwin_begin_fullscreen), "v@:@") do return false
+	}
+	fullscreen_failed := []cstring {"windowDidFailToEnterFullScreen:", "windowDidFailToExitFullScreen:"}
+	for name in fullscreen_failed {
+		if !darwin_method(window, name, rawptr(darwin_fail_fullscreen), "v@:@") do return false
+	}
+	return darwin_method(window, "windowWillStartLiveResize:", rawptr(darwin_begin_resize), "v@:@") &&
+		darwin_method(window, "windowDidEndLiveResize:", rawptr(darwin_end_resize), "v@:@")
+}
+
+is_closed :: proc(w: ^Window) -> bool { return w == nil || w.closed }
+is_offscreen :: proc(w: ^Window) -> bool { return w != nil && w.offscreen }
+is_overlay :: proc(w: ^Window) -> bool { return w != nil && w.overlay }
+is_fullscreen :: proc(w: ^Window) -> bool { return w != nil && w.fullscreen }
+is_maximized :: proc(w: ^Window) -> bool { return w != nil && w.maximized }
+is_minimized :: proc(w: ^Window) -> bool { return w != nil && w.minimized }
+is_integrated_title :: proc(w: ^Window) -> bool { return w.title_pending.? or_else w.integrated }
+is_window_visible :: proc(w: ^Window) -> bool { return w != nil && w.visible }
+is_window_occluded :: proc(w: ^Window) -> bool { return w != nil && !w.offscreen && w.occluded }
+can_hide_windows :: proc() -> bool { return true }
+system_menu_available :: proc(_: ^Window) -> bool { return false } // macOS has an application menu instead.
+system_title_available :: proc(w: ^Window) -> bool { return w != nil && !w.overlay }
+needs_frame_outline :: proc(_: ^Window) -> bool { return false }
+needs_top_border :: proc(_: ^Window) -> bool { return false }
+resize_border :: proc(w: ^Window) -> int { return max(int(RESIZE_BAND_PX * w.dpi_scale), 1) }
+
+show_window :: proc(w: ^Window) {
+	if w == nil || w.offscreen do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	was_visible := w.visible
+	darwin_set_object(w.window, darwin_sel("orderFront:"), nil)
+	darwin_refresh_window(w)
+	if !was_visible && w.visible { w.shown_again += 1 }
+}
+
+hide_window :: proc(w: ^Window) {
+	if w == nil || w.offscreen do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_set_object(w.window, darwin_sel("orderOut:"), nil)
+	darwin_refresh_window(w)
+}
+
+raise_window :: proc(w: ^Window) {
+	if w == nil || w.offscreen do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_set_object(w.window, darwin_sel("makeKeyAndOrderFront:"), nil)
+	darwin_set_bool(darwin_app.object, darwin_sel("activateIgnoringOtherApps:"), true)
+	darwin_refresh_window(w)
+}
+
+raise_window_token :: proc(w: ^Window, _: string) { raise_window(w) }
+
+minimize :: proc(w: ^Window) { _ = window_command_queue(w, .Minimize) }
+toggle_maximize :: proc(w: ^Window) { _ = window_command_queue(w, .Toggle_Maximize) }
+set_fullscreen :: proc(w: ^Window, on: bool) { _ = window_command_queue(w, on ? .Fullscreen: .Exit_Fullscreen) }
+request_close :: proc(w: ^Window) { _ = window_command_queue(w, .Close) }
+
+darwin_request_close :: proc(w: ^Window) {
+	if w.closed do return
+	w.closed = true
+	darwin_push(w, {kind = .Close})
+}
+
+darwin_window_commands :: proc(w: ^Window) {
+	if w.commands.count > 0 {
+		commands := window_commands_take(w)
+		defer window_commands_free(&commands)
+		for request in collections.to_slice(&commands) {
+			if request.command == .Close { darwin_request_close(w); continue }
+			if w.offscreen || w.overlay do continue
+			switch request.command {
+			case .Minimize: darwin_set_object(w.window, darwin_sel("miniaturize:"), nil)
+			case .Toggle_Maximize: darwin_set_object(w.window, darwin_sel("zoom:"), nil)
+			case .Fullscreen: w.fullscreen_target = true
+			case .Exit_Fullscreen: w.fullscreen_target = false
+			case .Integrated_Title: darwin_title_pump(w, true)
+			case .System_Title: darwin_title_pump(w, false)
+			case .Close, .Taskbar:
+			}
+		}
+	}
+	if wanted, pending := w.fullscreen_target.?; pending && !w.fullscreen_transition {
+		w.fullscreen_target = nil
+		if wanted != w.fullscreen {
+			w.fullscreen_transition = true
+			darwin_set_object(w.window, darwin_sel("toggleFullScreen:"), nil)
+		}
+	}
+}
+
+darwin_title_pump :: proc(w: ^Window, on: bool) {
+	w.integrated = on
+	chrome_regions_clear(&w.chrome)
+	style := darwin_unsigned(w.window, darwin_sel("styleMask"))
+	if on { style |= DARWIN_FULL_SIZE_CONTENT } else { style &= ~uint(DARWIN_FULL_SIZE_CONTENT) }
+	darwin_set_unsigned(w.window, darwin_sel("setStyleMask:"), style)
+	darwin_set_unsigned(w.window, darwin_sel("setTitleVisibility:"), on ?DARWIN_TITLE_HIDDEN: DARWIN_TITLE_VISIBLE)
+	darwin_set_bool(w.window, darwin_sel("setTitlebarAppearsTransparent:"), on)
+	// NSWindowButton: Close, Miniaturize and Zoom. Integrated chrome draws their replacements.
+	DARWIN_ZOOM_BUTTON :: 2
+	for index in uint(0)..=DARWIN_ZOOM_BUTTON {
+		button := darwin_at_index(w.window, darwin_sel("standardWindowButton:"), index)
+		darwin_set_bool(button, darwin_sel("setHidden:"), on)
+	}
+	darwin_refresh_window(w)
+}
+
+set_title :: proc(w: ^Window, title: string) {
+	if w == nil || w.offscreen do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_set_object(w.window, darwin_sel("setTitle:"), darwin_string(title))
+}
+
+set_size :: proc(w: ^Window, size: [2]int) {
+	if w == nil || w.overlay do return
+	if w.offscreen {
+		w.size = {max(size.x, 1), max(size.y, 1)}
+		w.off_place[2], w.off_place[3] = w.size.x, w.size.y
+		return
+	}
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_set_size(w.window, darwin_sel("setContentSize:"), {f64(max(size.x, 1)), f64(max(size.y, 1))})
+	darwin_refresh_window(w)
+}
+
+set_dark_title :: proc(w: ^Window, dark: bool) {
+	if w == nil || w.dark_title == dark do return
+	w.dark_title = dark
+	if w.offscreen do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	appearance := darwin_with_object(darwin_class("NSAppearance"), darwin_sel("appearanceNamed:"), darwin_string(dark ?"NSAppearanceNameDarkAqua": "NSAppearanceNameAqua"))
+	darwin_set_object(w.window, darwin_sel("setAppearance:"), appearance)
+}
+
+is_dark_title :: proc(w: ^Window) -> bool { return w != nil && w.dark_title }
+set_border_color :: proc(_: ^Window, _: Maybe(u32)) {}
+set_square_corners :: proc(_: ^Window, _: bool) {}
+set_backdrop :: proc(w: ^Window, _: bool) -> bool { return w != nil && !w.offscreen && w.transparent }
+set_input_region :: proc(w: ^Window, rects: [][4]int) {
+	if w == nil || !w.overlay do return
+	darwin_set_bool(w.window, darwin_sel("setIgnoresMouseEvents:"), len(rects) == 0)
+}
+clear_input_region :: proc(w: ^Window) {
+	if w == nil || !w.overlay do return
+	darwin_set_bool(w.window, darwin_sel("setIgnoresMouseEvents:"), false)
+}
+show_system_menu :: proc(_: ^Window, _: [2]f32) {}
+set_app_id :: proc(_: string) {} // Launch Services uses CFBundleIdentifier.
+
+// CPU-stage presentation and explicit compositor feedback are not part of the CAMetalLayer contract.
+show_pixels :: proc(_: ^Window, _: []u8, _: [2]int, _: bool) -> bool { return false }
+can_show_pixels :: proc(_: ^Window) -> bool { return false }
+drop_pixels :: proc(_: ^Window) {}
+frame_shown_ask :: proc(_: ^Window) {}
+frame_shown_forget :: proc(_: ^Window) {}
+frame_shown_held :: proc(_: ^Window) {}
+frame_shown_pending :: proc(_: ^Window) -> bool { return false }
+frame_shown_waited_ms :: proc(_: ^Window) -> int { return -1 }
+vblank_ask :: proc(_: Surface_Handles) {}
+vblank_timing :: proc(_: Surface_Handles) -> (Vblank_Timing, bool) { return {}, false }
+
+request_activation_token :: proc(_: ^Window, _: proc(user: rawptr, token: string), _: rawptr) -> bool { return false }
+activation_token_from_env :: proc(allocator: Allocator = context.allocator) -> string { _ = allocator; return "" }
+app_icon_rgba :: proc(size: int, allocator: Allocator = context.allocator) -> ([]u8, bool) { _ = size; _ = allocator; return nil, false }
+system_font_path :: proc(file: string, allocator: Allocator = context.temp_allocator) -> string { _ = file; _ = allocator; return "" }
+wheel_lines :: proc(across: bool = false) -> f32 { _ = across; return input_defaults().wheel_lines }

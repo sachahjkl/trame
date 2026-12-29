@@ -56,6 +56,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [infrastructure/macos.md](infrastructure/macos.md): AppKit events, Metal surfaces and the installed application test.
+
 - [features/rich-paint.md](features/rich-paint.md): bounded reuse of positioned glyphs for visible rich text.
 
 - [infrastructure/reveal-bench.md](infrastructure/reveal-bench.md): how to measure the cost of a reveal over a live view.

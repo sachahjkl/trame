@@ -35,6 +35,7 @@ CPU_STAGE_FRAMES_MAX :: 3
 // shows the pixels on Wayland and X11), Windows on Direct3D 12 or Vulkan (a layered popup over the client area), and
 // Modus (permanent CPU stage blitting BGRA frames to modus:display via platform.show_pixels).
 CPU_FIRST :: #config(TOOLKIT_CPU_FIRST, true) && ((HAS_VULKAN && target.OS == .Linux) || HAS_D3D12 || target.OS == .Modus)
+@(private) CPU_RASTER :: CPU_FIRST || HAS_METAL
 
 // What the renderer keeps on the CPU while a CPU rasteriser can read it.
 Cpu_Stage :: struct {
@@ -87,7 +88,7 @@ cpu_stage_next :: proc(r: ^Renderer) -> (owed, failed: bool) {
 // The last frame drawn on the CPU had nothing it could not draw (no layer, filter, blend mode, picture, plane or
 // application shader): the GPU's next frame shows the same picture.
 cpu_frame_exact :: proc(r: ^Renderer) -> bool {
-	#if CPU_FIRST { return r.cpu.exact } else { return false }
+	#if CPU_RASTER { return r.cpu.exact } else { return false }
 }
 
 // TOOLKIT_CPU_FIRST=0 turns the stage off; read once per process.
@@ -216,16 +217,35 @@ cpu_texel_bytes :: proc(td: ^Texture_Data) -> int {
 // Whether the renderer keeps CPU copies of what it is given now.
 @(private)
 cpu_mirroring :: #force_inline proc(r: ^Renderer) -> bool {
-	#if CPU_FIRST { return r.cpu.active || r.cpu.shadow } else { return false }
+	#if HAS_METAL {
+		return r.metal.gpu != nil
+	} else #if CPU_FIRST {
+		return r.cpu.active || r.cpu.shadow
+	} else {
+		return false
+	}
+}
+
+// Metal and the CPU stage own the sole copies of their textures. A CPU shadow does not.
+@(private)
+cpu_texture_storage :: #force_inline proc(r: ^Renderer) -> bool {
+	#if HAS_METAL { return cpu_mirroring(r) } else { return cpu_stage_active(r) }
 }
 
 // A texture of the stage: a slot with no GPU object, its CPU copy zeroed.
 @(private)
 cpu_texture_add :: proc(r: ^Renderer, td: Texture_Data) -> Texture {
-	#if !CPU_FIRST { return 0 } else {
+	#if !CPU_RASTER { return 0 } else {
 		if td.w <= 0 || td.h <= 0 do return 0
+		if r.free_textures.count == 0 && collections.array_reserve(&r.textures, r.textures.count + 1) != .None do return 0
 		t := add_texture(r, td)
 		cpu_mirror_made(r, t)
+		#if HAS_METAL {
+			if int(t) >= r.cpu.texels.count || r.cpu.texels.data[int(t)] == nil {
+				destroy_texture(r, t)
+				return 0
+			}
+		}
 		return t
 	}
 }
@@ -233,13 +253,13 @@ cpu_texture_add :: proc(r: ^Renderer, td: Texture_Data) -> Texture {
 // A texture just made: its CPU copy, zeroed, when copies are kept.
 @(private)
 cpu_mirror_made :: proc(r: ^Renderer, t: Texture) {
-	#if CPU_FIRST {
+	#if CPU_RASTER {
 		if t == 0 || !cpu_mirroring(r) do return
 		td  := &r.textures.data[int(t)]
 		bpp := cpu_texel_bytes(td)
 		if bpp == 0 do return
 
-		for r.cpu.texels.count <= int(t) { _ = collections.append(&r.cpu.texels, nil) }
+		if r.cpu.texels.count <= int(t) && collections.resize(&r.cpu.texels, int(t) + 1) != .None do return
 
 		memory.free(r.cpu.texels.data[int(t)], context.allocator)
 		r.cpu.texels.data[int(t)], _ = memory.make_slice(u8, td.w * td.h * bpp, context.allocator)
@@ -249,7 +269,7 @@ cpu_mirror_made :: proc(r: ^Renderer, t: Texture) {
 // A texture destroyed: its copy goes.
 @(private)
 cpu_mirror_gone :: proc(r: ^Renderer, t: Texture) {
-	#if CPU_FIRST {
+	#if CPU_RASTER {
 		if int(t) <= 0 || int(t) >= r.cpu.texels.count do return
 		memory.free(r.cpu.texels.data[int(t)], context.allocator)
 		r.cpu.texels.data[int(t)] = nil
@@ -259,7 +279,7 @@ cpu_mirror_gone :: proc(r: ^Renderer, t: Texture) {
 // Rows written into a texture's copy: w x h texels at (x, y), `pitch` bytes apart in `pixels`.
 @(private)
 cpu_mirror_write :: proc(r: ^Renderer, t: Texture, x, y, w, h: int, pixels: rawptr, pitch: int) {
-	#if CPU_FIRST {
+	#if CPU_RASTER {
 		if r.cpu.resting && int(t) > 0 && int(t) < r.textures.count && (int(t) >= r.cpu.texels.count || r.cpu.texels.data[int(t)] == nil) {
 			// (a texture of before the rest, written now: its copy, zeroed, the rest of it lost with the device)
 			cpu_mirror_made(r, t)
@@ -267,7 +287,7 @@ cpu_mirror_write :: proc(r: ^Renderer, t: Texture, x, y, w, h: int, pixels: rawp
 		if int(t) <= 0 || int(t) >= r.cpu.texels.count || r.cpu.texels.data[int(t)] == nil || pixels == nil { return }
 		td  := &r.textures.data[int(t)]
 		bpp := cpu_texel_bytes(td)
-		if x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > td.w || y + h > td.h do return
+		if x < 0 || y < 0 || w <= 0 || h <= 0 || w > td.w - x || h > td.h - y || pitch < w * bpp do return
 		dst := r.cpu.texels.data[int(t)]
 		src := ([^]u8)(pixels)
 
@@ -279,7 +299,7 @@ cpu_mirror_write :: proc(r: ^Renderer, t: Texture, x, y, w, h: int, pixels: rawp
 
 @(private)
 cpu_mirror_free :: proc(r: ^Renderer) {
-	#if CPU_FIRST {
+	#if CPU_RASTER {
 		for t in collections.to_slice(&r.cpu.texels) { memory.free(t, context.allocator) }
 
 		collections.destroy(&r.cpu.texels)
@@ -290,9 +310,11 @@ cpu_mirror_free :: proc(r: ^Renderer) {
 // What the stage holds, released (destroy).
 @(private)
 cpu_stage_destroy :: proc(r: ^Renderer) {
-	#if CPU_FIRST {
-		if r.cpu.active && device_preload_state() != .Not_Started { release_preloaded_device() }
-		if r.cpu.shown && r.cpu.window != nil { platform.drop_pixels(r.cpu.window) }
+	#if CPU_RASTER {
+		#if CPU_FIRST {
+			if r.cpu.active && device_preload_state() != .Not_Started { release_preloaded_device() }
+			if r.cpu.shown && r.cpu.window != nil { platform.drop_pixels(r.cpu.window) }
+		}
 		cpu_mirror_free(r)
 
 		for &h in r.cpu.heaps { collections.destroy(&h) }
@@ -328,7 +350,7 @@ cpu_heap_write :: proc(r: ^Renderer, kind: Heap_Kind, offset: int, data: rawptr,
 // frame_begin of the stage: the frame cleared to `clear` (linear, premultiplied), in the blend space's values.
 @(private)
 cpu_frame_begin :: proc(r: ^Renderer, clear: [4]f32) {
-	#if CPU_FIRST {
+	#if CPU_RASTER {
 		c := clear
 		if r.space == .Srgb && c.a > 0 {
 			for k in 0..<3 { c[k] = linear_to_srgb(c[k] / c.a) * c.a }
@@ -388,7 +410,7 @@ cpu_after_present :: proc(r: ^Renderer) {
 // The frame as the window gets it: premultiplied B, G, R, A bytes, sRGB-encoded as an 8-bit frame stores them.
 @(private)
 cpu_encode_bgra :: proc(r: ^Renderer) -> bool {
-	#if CPU_FIRST {
+	#if CPU_RASTER {
 		frame := collections.to_slice(&r.cpu.frame)
 		if r.space == .Srgb {
 			surface, err := software.init({backend = .Software, width = r.cpu.drawn.x, height = r.cpu.drawn.y, pixels = frame})

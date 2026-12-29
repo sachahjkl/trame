@@ -1,0 +1,38 @@
+# AppKit windows
+
+Open native windows from the main thread. Each poll runs the application event queue.
+Read the returned events for the window passed to `platform.poll_events`.
+
+Use `platform.native_surface_handles` to get the window's Metal surface. The `surface` field
+borrows the window's `CAMetalLayer`. Destroy the renderer surface before destroying the window.
+The drawable size and input positions use backing pixels. Window positions use AppKit desktop
+points with the vertical axis pointing down.
+
+The application menu provides native application, editing and window commands.
+Command invokes Trame's Ctrl bindings. AppKit sends committed text separately from key presses.
+Use `platform.ime_preedit` and `platform.ime_set_cursor_rect` to draw preedit and position the
+input method's candidate window. Trame does not send the editor's surrounding document to AppKit.
+
+Use `platform.wake_handle` and `platform.wake_signal` to wake the event pump from a worker.
+Stop the worker before destroying the window. Close and Quit request closure through each window's
+event queue. Use `platform.cancel_close` to keep a window open.
+
+CPU pixel presentation, custom cursor images, arbitrary overlay input regions and vblank timing
+are unavailable on AppKit.
+
+## Tests
+
+Build and run the platform tests on macOS:
+
+```sh
+formula build --test --collection trame=src --collection vendor=vendor src/platform -o build/platform-tests
+./build/platform-tests
+```
+
+On an isolated macOS desktop, add `-D TRAME_DARWIN_DESKTOP_TEST=true` to the build. Run the native
+window test with `FORMULA_TEST_FILTER=darwin_desktop_surface_wake_and_close`.
+The test opens two windows. It checks drawable size after resize, wake routing and close cancellation.
+
+Use `examples/hello` for the renderer and text input test. Move the window between displays with
+different scales. Type in the editor with a dead key and with an input method that shows candidates.
+Check editing commands from the menu and the keyboard.

@@ -1,0 +1,306 @@
+#module platform
+
+// NSEventModifierFlags in NSEvent.h. Command occupies Ctrl in shared Trame bindings.
+DARWIN_SHIFT :: 1 << 17
+DARWIN_CONTROL :: 1 << 18
+DARWIN_OPTION :: 1 << 19
+DARWIN_COMMAND :: 1 << 20
+DARWIN_KEY_UP_EVENT :: 11 // NSEventTypeKeyUp.
+
+// NSTrackingAreaOptions: AppKit computes the current visible rect and reports entry even for an inactive window.
+DARWIN_TRACKING_ENTRY_EXIT :: 1 << 0
+DARWIN_TRACKING_ACTIVE_ALWAYS :: 1 << 7
+DARWIN_TRACKING_VISIBLE_RECT :: 1 << 9
+// NSEventPhaseEnded and NSEventPhaseCancelled end a touchpad gesture, including a zero-delta end.
+DARWIN_PHASE_ENDED :: 1 << 3
+DARWIN_PHASE_CANCELLED :: 1 << 4
+// AppKit reports precise scrolling in points. Trame's Scroll event expresses a wheel step.
+DARWIN_POINTS_PER_SCROLL_STEP :: 10
+
+darwin_input_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+Darwin_Objc_Super :: struct { receiver, super_class: rawptr }
+#foreign darwin_input_runtime {
+	@(link_name = "objc_msgSend") darwin_tracking_init :: proc "c" (receiver, selector: rawptr, rect: Darwin_Rect, options: uint, owner, info: rawptr) -> rawptr ---
+	@(link_name = "objc_msgSendSuper") darwin_super_send :: proc "c" (receiver: ^Darwin_Objc_Super, selector: rawptr) ---
+}
+
+darwin_modifiers :: proc(flags: uint) -> Modifiers {
+	mods: Modifiers
+	if flags & (DARWIN_COMMAND | DARWIN_CONTROL) != 0 { mods += {.Ctrl} }
+	if flags & DARWIN_SHIFT != 0 { mods += {.Shift} }
+	if flags & DARWIN_OPTION != 0 { mods += {.Alt} }
+	return mods
+}
+
+darwin_yes :: proc "c" (_: rawptr, _: rawptr) -> bool { return true }
+darwin_yes_event :: proc "c" (_: rawptr, _: rawptr, _: rawptr) -> bool { return true }
+darwin_no :: proc "c" (_: rawptr, _: rawptr) -> bool { return false }
+
+// HIToolbox Events.h virtual key codes for keys that do not name a layout character.
+darwin_special_key :: proc(code: u16) -> Key {
+	switch code {
+	case 36, 76: return .Return // Return, keypad Enter.
+	case 48: return .Tab
+	case 49: return .Space
+	case 51: return .Backspace
+	case 53: return .Escape
+	case 69: return .Num_Add
+	case 78: return .Num_Subtract
+	case 122: return .F1
+	case 120: return .F2
+	case 99: return .F3
+	case 118: return .F4
+	case 96: return .F5
+	case 97: return .F6
+	case 98: return .F7
+	case 100: return .F8
+	case 101: return .F9
+	case 109: return .F10
+	case 103: return .F11
+	case 111: return .F12
+	case 114: return .Insert // Help on extended keyboards.
+	case 115: return .Home
+	case 116: return .Page_Up
+	case 117: return .Delete
+	case 119: return .End
+	case 121: return .Page_Down
+	case 123: return .Left
+	case 124: return .Right
+	case 125: return .Down
+	case 126: return .Up
+	}
+	return .None
+}
+
+darwin_character_key :: proc(character: rune) -> Key {
+	switch character {
+	case 'a'..='z': return Key(int(Key.A) + int(character - 'a'))
+	case 'A'..='Z': return Key(int(Key.A) + int(character - 'A'))
+	case '0'..='9': return Key(int(Key.N0) + int(character - '0'))
+	case ',': return .Comma
+	case '.': return .Period
+	case '/': return .Slash
+	case '-': return .Minus
+	case '=': return .Equal
+	case '`': return .Grave
+	}
+	return .None
+}
+
+darwin_first_rune :: proc(text: string) -> rune {
+	for value in text do return value
+	return 0
+}
+
+darwin_key_event :: proc(w: ^Window, event: rawptr, down: bool) {
+	flags := darwin_unsigned(event, darwin_sel("modifierFlags"))
+	code := darwin_key_code(event, darwin_sel("keyCode"))
+	if !down {
+		found := code < len(w.native.key_records) && w.native.key_records[code].down
+		if found {
+			record := &w.native.key_records[code]
+			key, character := record.key, record.char
+			record^ = {}
+			_ = key_changes(w, key, false)
+			darwin_push(w, {kind = .Key_Release, .key, char = character, mods = darwin_modifiers(flags), super = flags & DARWIN_COMMAND != 0})
+		}
+		return
+	}
+
+	shortcut := flags & (DARWIN_COMMAND | DARWIN_CONTROL) != 0
+	composing := !shortcut && w.input.marked != ""
+	if composing && darwin_text_key(w, event) do return
+	key := darwin_special_key(code)
+	character: rune
+	if key == .None {
+		characters := darwin_at_index(event, darwin_sel("charactersByApplyingModifiers:"), 0)
+		character = darwin_first_rune(darwin_utf8(characters))
+		key = darwin_character_key(character)
+		if key == .None {
+			// Some layouts, such as French, need Shift to name a digit.
+			shifted := darwin_first_rune(darwin_utf8(darwin_at_index(event, darwin_sel("charactersByApplyingModifiers:"), DARWIN_SHIFT)))
+			if shifted >= '0' && shifted <= '9' do key = darwin_character_key(shifted)
+		}
+	}
+	if key != .None do character = 0
+	if code < len(w.native.key_records) { w.native.key_records[code] = {.key, char = character, down = true} }
+	_ = key_changes(w, key, true)
+	darwin_push(w, {kind = .Key_Press, .key, char = character, mods = darwin_modifiers(flags),
+		super = flags & DARWIN_COMMAND != 0, repeat = darwin_bool(event, darwin_sel("isARepeat"))})
+	if !shortcut && !composing do _ = darwin_text_key(w, event)
+}
+
+Darwin_Key_Record :: struct { key: Key, char: rune, down: bool }
+DARWIN_KEY_RECORDS :: 128 // One entry per HID keyboard position in HIToolbox's virtual key table.
+
+darwin_keys_clear :: proc(w: ^Window) { w.native.key_records = {} }
+
+darwin_key_down :: proc "c" (view: rawptr, _: rawptr, event: rawptr) {
+	context = {}
+	if w := darwin_window_from_view(view); w != nil do darwin_key_event(w, event, true)
+}
+
+darwin_key_up :: proc "c" (view: rawptr, _: rawptr, event: rawptr) {
+	context = {}
+	if w := darwin_window_from_view(view); w != nil do darwin_key_event(w, event, false)
+}
+
+darwin_key_equivalent :: proc "c" (view: rawptr, _: rawptr, event: rawptr) -> bool {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil || darwin_unsigned(event, darwin_sel("modifierFlags")) & DARWIN_COMMAND == 0 do return false
+	if darwin_object(w.window, darwin_sel("firstResponder")) != view do return false
+	// AppKit checks the application menu before it asks the window for an equivalent.
+	darwin_key_event(w, event, true)
+	return true
+}
+
+darwin_flags_changed :: proc "c" (view: rawptr, _: rawptr, event: rawptr) {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil do return
+	flags := darwin_unsigned(event, darwin_sel("modifierFlags"))
+	mods := darwin_modifiers(flags)
+	for modifier in Modifier {
+		key := Key.Ctrl
+		switch modifier {
+		case .Ctrl: key = .Ctrl
+		case .Shift: key = .Shift
+		case .Alt: key = .Alt
+		}
+		down := modifier in mods
+		if down != (key in w.keys_down) {
+			_ = key_changes(w, key, down)
+			darwin_push(w, {kind = down ? .Key_Press: .Key_Release, .key, .mods, super = flags & DARWIN_COMMAND != 0})
+		}
+	}
+}
+
+// AppKit's view is flipped; convert the position to backing pixels after changing from window to view space.
+darwin_view_pixels :: proc(w: ^Window, window_point: Darwin_Point) -> [2]f32 {
+	point := darwin_point_object(w.view, darwin_sel("convertPoint:fromView:"), window_point, nil)
+	return {f32(point.x) * w.dpi_scale, f32(point.y) * w.dpi_scale}
+}
+
+darwin_pointer_position :: proc(w: ^Window, event: rawptr) -> [2]f32 {
+	return darwin_view_pixels(w, darwin_point(event, darwin_sel("locationInWindow")))
+}
+
+darwin_mouse_button :: proc(number: uint) -> Maybe(Mouse_Button) {
+	// NSEvent buttonNumber: primary, secondary, middle, then the two standard side buttons.
+	if number <= uint(Mouse_Button.Forward) do return Mouse_Button(number)
+	return nil
+}
+
+darwin_mouse_button_event :: proc(view, event: rawptr, down: bool) {
+	w := darwin_window_from_view(view)
+	if w == nil do return
+	button := darwin_mouse_button(darwin_unsigned(event, darwin_sel("buttonNumber"))).? or { return }
+	pos := darwin_pointer_position(w, event)
+	w.pointer_pos = pos
+	mods := darwin_modifiers(darwin_unsigned(event, darwin_sel("modifierFlags")))
+	if down && w.integrated && button == .Left &&
+		hit_test_chrome(&w.chrome, pos, {f32(w.size.x), f32(w.size.y)}, 0, 0, {}) == .Caption {
+		darwin_push(w, {kind = .Frame_Press, .pos, .mods})
+		if darwin_unsigned(event, darwin_sel("clickCount")) == 2 {
+			darwin_set_object(w.window, darwin_sel("zoom:"), nil)
+		} else {
+			darwin_set_object(w.window, darwin_sel("performWindowDragWithEvent:"), event)
+		}
+		return
+	}
+	if !button_changes(w, button, down) do return
+	if button == .Left do darwin_mouse_drag_event(w, down ?event: nil)
+	darwin_push(w, {kind = down ? .Mouse_Press: .Mouse_Release, .button, .pos, .mods, buttons = w.buttons_down})
+}
+
+darwin_mouse_drag_event :: proc(w: ^Window, event: rawptr) {
+	retained := darwin_retain(event)
+	darwin_release(w.drag_event)
+	w.drag_event = retained
+}
+
+darwin_mouse_down :: proc "c" (view: rawptr, _: rawptr, event: rawptr) {
+	context = {}
+	darwin_mouse_button_event(view, event, true)
+}
+
+darwin_mouse_up :: proc "c" (view: rawptr, _: rawptr, event: rawptr) {
+	context = {}
+	darwin_mouse_button_event(view, event, false)
+}
+
+darwin_mouse_move :: proc "c" (view: rawptr, selector: rawptr, event: rawptr) {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil do return
+	if selector == darwin_sel("mouseDragged:") && .Left in w.buttons_down do darwin_mouse_drag_event(w, event)
+	w.pointer_pos = darwin_pointer_position(w, event)
+	darwin_push(w, {kind = .Mouse_Move, pos = w.pointer_pos, buttons = w.buttons_down,
+		mods = darwin_modifiers(darwin_unsigned(event, darwin_sel("modifierFlags")))})
+}
+
+darwin_mouse_enter :: proc "c" (view: rawptr, selector: rawptr, event: rawptr) {
+	context = {}
+	if w := darwin_window_from_view(view); w != nil {
+		w.pointer_inside = true
+		darwin_cursor_apply(w)
+	}
+	darwin_mouse_move(view, selector, event)
+}
+
+darwin_mouse_exit :: proc "c" (view: rawptr, _: rawptr, event: rawptr) {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil do return
+	darwin_cursor_leave(w)
+	darwin_push(w, {kind = .Mouse_Leave, pos = darwin_pointer_position(w, event), buttons = w.buttons_down,
+		mods = darwin_modifiers(darwin_unsigned(event, darwin_sel("modifierFlags")))})
+}
+
+darwin_scroll :: proc "c" (view: rawptr, _: rawptr, event: rawptr) {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil do return
+	precise := darwin_bool(event, darwin_sel("hasPreciseScrollingDeltas"))
+	scale := f32(precise ?1.0 / DARWIN_POINTS_PER_SCROLL_STEP: 1.0)
+	delta := [2]f32 {-f32(darwin_double(event, darwin_sel("scrollingDeltaX"))) * scale, -f32(darwin_double(event, darwin_sel("scrollingDeltaY"))) * scale}
+	phase := darwin_unsigned(event, darwin_sel("phase"))
+	end := precise && phase & (DARWIN_PHASE_ENDED | DARWIN_PHASE_CANCELLED) != 0
+	if delta == {} && !end do return
+	darwin_push(w, {kind = .Scroll, pos = darwin_pointer_position(w, event), .delta,
+		mods = darwin_modifiers(darwin_unsigned(event, darwin_sel("modifierFlags"))), buttons = w.buttons_down,
+		scroll_source = precise ? .Finger: .Wheel, scroll_end = end})
+}
+
+darwin_tracking_update :: proc "c" (view: rawptr, selector: rawptr) {
+	context = {}
+	parent := Darwin_Objc_Super {view, darwin_class("NSView")}
+	darwin_super_send(&parent, selector)
+	w := darwin_window_from_view(view)
+	if w == nil || w.tracking != nil do return
+	options := uint(DARWIN_TRACKING_ENTRY_EXIT | DARWIN_TRACKING_ACTIVE_ALWAYS | DARWIN_TRACKING_VISIBLE_RECT)
+	w.tracking = darwin_tracking_init(darwin_object(darwin_class("NSTrackingArea"), darwin_sel("alloc")), darwin_sel("initWithRect:options:owner:userInfo:"), {}, options, view, nil)
+	darwin_set_object(view, darwin_sel("addTrackingArea:"), w.tracking)
+}
+
+darwin_register_input_methods :: proc(view: rawptr) -> bool {
+	if !darwin_method(view, "isFlipped", rawptr(darwin_yes), "B@:") ||
+		!darwin_method(view, "acceptsFirstResponder", rawptr(darwin_yes), "B@:") ||
+		!darwin_method(view, "acceptsFirstMouse:", rawptr(darwin_yes_event), "B@:@") ||
+		!darwin_method(view, "performKeyEquivalent:", rawptr(darwin_key_equivalent), "B@:@") ||
+		!darwin_method(view, "mouseDownCanMoveWindow", rawptr(darwin_no), "B@:") ||
+		!darwin_method(view, "updateTrackingAreas", rawptr(darwin_tracking_update), "v@:") do return false
+	methods := []struct {name: cstring, fn: rawptr} {
+		{"keyDown:", rawptr(darwin_key_down)}, {"keyUp:", rawptr(darwin_key_up)}, {"flagsChanged:", rawptr(darwin_flags_changed)},
+		{"mouseDown:", rawptr(darwin_mouse_down)}, {"rightMouseDown:", rawptr(darwin_mouse_down)}, {"otherMouseDown:", rawptr(darwin_mouse_down)},
+		{"mouseUp:", rawptr(darwin_mouse_up)}, {"rightMouseUp:", rawptr(darwin_mouse_up)}, {"otherMouseUp:", rawptr(darwin_mouse_up)},
+		{"mouseMoved:", rawptr(darwin_mouse_move)}, {"mouseDragged:", rawptr(darwin_mouse_move)},
+		{"rightMouseDragged:", rawptr(darwin_mouse_move)}, {"otherMouseDragged:", rawptr(darwin_mouse_move)},
+		{"mouseEntered:", rawptr(darwin_mouse_enter)}, {"mouseExited:", rawptr(darwin_mouse_exit)}, {"scrollWheel:", rawptr(darwin_scroll)},
+	}
+	for method in methods {
+		if !darwin_method(view, method.name, method.fn, "v@:@") do return false
+	}
+	return true
+}

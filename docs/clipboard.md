@@ -3,6 +3,8 @@
 Plain text stays `get_clipboard` / `set_clipboard`. The rest (`src/platform/clipboard.fm`; Windows in
 `clipboard_win32.fm`, Linux in `clipboard_linux.fm` (Wayland and X11), other systems in `clipboard_stub.fm`: nothing there, nothing written):
 
+macOS uses NSPasteboard for text, HTML, images and file URLs. See [the macOS protocol](macos-files.md).
+
 ```formula
 // Copy a selection of a chat message: text and markup, one owner
 platform.clipboard_set(app.win, {text = plain, html = markup, source_url = ""})
@@ -20,7 +22,7 @@ if .Image in fmts {
 ## Writing from a build
 
 Use `clipboard_set_later(w, content)` on the window's thread. It copies the content before queuing it.
-On Linux, `poll_events` publishes the content. On Windows, one worker per process publishes deferred text and
+On Linux and macOS, `poll_events` publishes the content. On Windows, one worker per process publishes deferred text and
 rich copies and serves widget pastes in submission order, even across windows.
 The return value reports admission, not publication. A stopped or full queue refuses the request.
 
@@ -29,7 +31,7 @@ The return value reports admission, not publication. A stopped or full queue ref
 Another program owns what it copied: a read asks it, and it may be slow or hung. `get_clipboard` and the
 `clipboard_get_*` procedures wait for it (on Linux up to 0.5 s for the text, 2 to 3 s for the other flavours: the window
 does not move meanwhile). `clipboard_request` delivers an answer in a later `poll_events`, as a `Clipboard_Data`
-event. It returns at once on Linux; on Windows it reads in the call. For a Windows read from a frame, use the
+event. It queues the request on Linux and macOS; on Windows it reads in the call. For a Windows read from a frame, use the
 widget paste API or `clipboard_read_later`.
 
 ```formula

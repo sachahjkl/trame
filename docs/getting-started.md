@@ -6,7 +6,8 @@ This guide walks through adding Trame to a Formula project, opening a window wit
 
 | Requirement | Version | Purpose |
 |---|---|---|
-| Windows 10/11 x64 or Linux x64 | Current drivers | Windows uses Win32 and Direct3D 12 (Shader Model 6.9) by default. Linux uses X11 or Wayland with Vulkan 1.3 (a GPU driver or Mesa lavapipe for headless software rendering). No macOS renderer exists. |
+| Windows 10/11 x64 or Linux x64 | Current drivers | Windows uses Win32 and Direct3D 12 (Shader Model 6.9) by default. Linux uses X11 or Wayland with Vulkan 1.3. |
+| [macOS on Apple Silicon](macos-build.md) | macOS 13 or later | AppKit owns the window. [Metal](metal.md) presents the frame. |
 | [Formula](https://github.com/sachahjkl/formula) | 0.21.0, pinned in `flake.nix` | Provides `std:render` for CPU frames. Use `nix develop` on Linux or `.github/actions/setup-formula` on Windows CI. |
 | MSVC + `lld-link` (Windows) or `cc`/`clang` (Linux) | System default | Links object files emitted by `formula build --emit obj`. Formula embeds Windows icons, version info, and manifests directly via `pe.Program_Identity`. |
 | Rust toolchain ([rustup](https://rustup.rs)) | Stable | Required only when building optional native libraries locally (native text shaping on Linux, accessibility, Mermaid, PDF, or WebP). |
@@ -245,6 +246,11 @@ The low-level `ui.begin_build` call selects the state, but its Formula scope end
 Move blocking work such as `os.stat` to a worker. Formula checks declared effects across direct calls.
 For an indirect call, it checks the selected callback at runtime. An unmarked system call can escape
 this check. Keep the [session checks](testing.md) enabled.
+
+For Finder requests, set `Host.open_documents` before the first frame.
+Trame calls `proc(h: ^host.Host, paths: []string)` once per request, in order.
+The paths remain valid during the callback. Copy paths before sending them to a worker.
+Use a worker for file access. Finder requests have no drop position.
 
 ## 3. Building toolkit examples with `trame build`
 

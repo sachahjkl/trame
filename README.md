@@ -284,7 +284,9 @@ the version when one is published ([CONTRIBUTING.md](CONTRIBUTING.md)).
   the wheel drops an anchor and the pointer's distance from it scrolls, the farther the faster, along a tunable
   acceleration curve; hold or toggle modes, a direction cursor and an anchor marker ([docs/autoscroll.md](docs/autoscroll.md)).
 
-Not there yet: a macOS backend; off Windows, color glyphs in SVG and sbix; on Linux, pixel tests (its CI runs the other tests, and the backends against real X11 and Wayland servers).
+On Apple Silicon, [build Hello](docs/macos-build.md) to try [AppKit](docs/macos-appkit.md) and [Metal](docs/metal.md).
+See [Finder and file drops](docs/macos-files.md), [workspace actions](docs/macos-workspace.md) and [disk images](docs/macos-package.md).
+Color glyphs in SVG and sbix remain unavailable outside Windows.
 
 ## Testing
 

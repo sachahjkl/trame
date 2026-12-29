@@ -1,0 +1,166 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:text/ascii"
+
+// Launch Services can call the delegate before AppKit has a key window.
+@(private) darwin_pending_documents: collections.Array([]string)
+
+@(private = "file") DARWIN_OPEN_SUCCESS :: 0 // NSApplicationDelegateReplySuccess.
+@(private = "file") DARWIN_OPEN_FAILURE :: 2 // NSApplicationDelegateReplyFailure.
+
+finder_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+#foreign finder_runtime {
+	@(link_name = "objc_msgSend") darwin_url_with_path :: proc "c" (receiver, selector, path: rawptr, directory: bool) -> rawptr ---
+	@(link_name = "objc_msgSend") darwin_path_byte_count :: proc "c" (receiver, selector: rawptr, encoding: uint) -> uint ---
+}
+
+@(private)
+darwin_absolute_file_path :: proc(path: string) -> bool {
+	return strings.has_prefix(path, "/") && strings.index_byte(path, 0) < 0
+}
+
+@(private)
+darwin_file_path :: proc(url: rawptr) -> string {
+	if !darwin_bool(url, darwin_sel("isFileURL")) do return ""
+	host := darwin_utf8(darwin_object(url, darwin_sel("host")))
+	if host != "" && !ascii.equal_fold(host, "localhost") do return ""
+	return darwin_path_text(darwin_object(url, darwin_sel("path")))
+}
+
+@(private = "file")
+darwin_path_text :: proc(object: rawptr) -> string {
+	path := darwin_utf8(object)
+	if !darwin_absolute_file_path(path) do return ""
+	// UTF8String ends at the first NUL. Do not treat a truncated string as another path.
+	length := darwin_path_byte_count(object, darwin_sel("lengthOfBytesUsingEncoding:"), DARWIN_UTF8_ENCODING)
+	return length == uint(len(path)) ?path: ""
+}
+
+@(private)
+darwin_file_url :: proc(path: string) -> rawptr {
+	if !darwin_absolute_file_path(path) do return nil
+	text := darwin_string(path)
+	if text == nil do return nil
+	return darwin_url_with_path(darwin_class("NSURL"), darwin_sel("fileURLWithPath:isDirectory:"), text, strings.has_suffix(path, "/"))
+}
+
+// NSURL and NSString belong to the delegate's autorelease pool. Each accepted path gets its own storage.
+@(private)
+darwin_copy_paths :: proc(array: rawptr, urls: bool, allocator: Allocator) -> collections.Array(string) {
+	count := int(darwin_unsigned(array, darwin_sel("count")))
+	paths := collections.array_make(string, 0, allocator)
+	for i in 0..<count {
+		item := darwin_at_index(array, darwin_sel("objectAtIndex:"), uint(i))
+		path := urls ?darwin_file_path(item): darwin_path_text(item)
+		if path == "" do continue
+		owned := strings.clone(path, allocator) or { continue }
+		if collections.append(&paths, owned) != nil { memory.free(owned, allocator) }
+	}
+	return paths
+}
+
+@(private)
+darwin_free_paths :: proc(paths: []string, allocator: Allocator) {
+	for path in paths { memory.free(path, allocator) }
+	memory.free(paths, allocator)
+}
+
+// A slice owner must free the exact allocation, even when the path array has spare capacity.
+@(private)
+darwin_take_paths :: proc(paths: ^collections.Array(string)) -> []string {
+	if collections.array_shrink(paths) != nil {
+		for path in collections.to_slice(paths) { memory.free(path, paths.allocator) }
+		collections.destroy(paths)
+		return nil
+	}
+	out := collections.to_slice(paths)
+	paths^ = {}
+	return out
+}
+
+@(private)
+darwin_enqueue_documents :: proc(queue: ^collections.Array([]string), paths: []string) -> bool {
+	if len(paths) == 0 do return false
+	heap := os.heap_allocator()
+	if queue.allocator.procedure == nil { queue.allocator = heap }
+	if collections.append(queue, paths) == nil do return true
+	darwin_free_paths(paths, heap)
+	return false
+}
+
+@(private = "file")
+darwin_queue_documents :: proc(items: rawptr, urls: bool) -> bool {
+	paths := darwin_copy_paths(items, urls, os.heap_allocator())
+	if !darwin_enqueue_documents(&darwin_pending_documents, darwin_take_paths(&paths)) do return false
+	darwin_deliver_open_files(darwin_window_from_object(darwin_object(darwin_app.object, darwin_sel("keyWindow"))))
+	return true
+}
+
+@(private = "file")
+darwin_open_urls :: proc "c" (_: rawptr, _: rawptr, _: rawptr, urls: rawptr) {
+	context = {}
+	_ = darwin_queue_documents(urls, true)
+}
+
+@(private = "file")
+darwin_open_filenames :: proc "c" (_: rawptr, _: rawptr, application, filenames: rawptr) {
+	context = {}
+	accepted := darwin_queue_documents(filenames, false)
+	darwin_set_unsigned(application, darwin_sel("replyToOpenOrPrint:"), accepted ?DARWIN_OPEN_SUCCESS: DARWIN_OPEN_FAILURE)
+}
+
+@(private)
+darwin_register_file_methods :: proc(view_class, app_delegate_class: rawptr) -> bool {
+	return darwin_register_drag_methods(view_class) && darwin_register_clipboard_methods(view_class) &&
+		darwin_method(app_delegate_class, "application:openURLs:", cast(rawptr)darwin_open_urls, "v@:@@") &&
+		darwin_method(app_delegate_class, "application:openFiles:", cast(rawptr)darwin_open_filenames, "v@:@@")
+}
+
+@(private)
+darwin_deliver_open_files :: proc(w: ^Window) {
+	if w == nil || w.closed || w.native.window == nil || darwin_pending_documents.count == 0 do return
+	if darwin_object(darwin_app.object, darwin_sel("keyWindow")) != w.native.window do return
+	if darwin_move_documents(w, &darwin_pending_documents) { wake(w) }
+}
+
+@(private)
+darwin_move_documents :: proc(w: ^Window, pending: ^collections.Array([]string)) -> bool {
+	queue := &w.open_documents
+	if queue.allocator.procedure == nil { queue.allocator = os.heap_allocator() }
+	if collections.append_slice(queue, collections.to_slice(pending)) != nil do return false
+	collections.destroy(pending)
+	pending^ = {}
+	return true
+}
+
+// Returns the oldest Finder request for this window. Free each string and the slice with `allocator`.
+take_open_documents :: proc(w: ^Window, allocator: Allocator = context.allocator) -> []string {
+	if w == nil || w.open_documents.count == 0 do return nil
+	heap := os.heap_allocator()
+	paths := w.open_documents.data[0]
+	out := memory.make_slice(string, len(paths), allocator) or { return nil }
+	for path, i in paths {
+		out[i] = strings.clone(path, allocator) or {
+			for previous in out[:i] { memory.free(previous, allocator) }
+			memory.free(out, allocator)
+			return nil
+		}
+	}
+	collections.ordered_remove(&w.open_documents, 0)
+	darwin_free_paths(paths, heap)
+	return out
+}
+
+@(private)
+darwin_destroy_file_view :: proc(w: ^Window) {
+	_ = clipboard_watch(w, false)
+	darwin_mouse_drag_event(w, nil)
+	darwin_destroy_drag(w)
+	for paths in collections.to_slice(&w.open_documents) { darwin_free_paths(paths, os.heap_allocator()) }
+	collections.destroy(&w.open_documents)
+}

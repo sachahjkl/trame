@@ -1,0 +1,191 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:os"
+filepath :: #import "std:path"
+#import "std:sync"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private = "file") drag_test_graphics :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+	@(private = "file") drag_test_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+
+	#foreign drag_test_graphics {
+		CGPreflightPostEventAccess :: proc "c" () -> bool ---
+		CGEventCreateMouseEvent :: proc "c" (source: rawptr, kind: Darwin_Test_Mouse_Event, point: Darwin_Point, button: u32) -> rawptr ---
+		CGEventPost :: proc "c" (tap: u32, event: rawptr) ---
+	}
+	#foreign drag_test_foundation {
+		@(link_name = "CFRelease") darwin_test_release :: proc "c" (object: rawptr) ---
+	}
+
+	@(private = "file") DARWIN_TEST_SESSION_TAP :: 1 // kCGSessionEventTap: the current user's WindowServer session.
+	@(private = "file") DARWIN_TEST_LEFT_BUTTON :: 0 // kCGMouseButtonLeft.
+	@(private = "file") DARWIN_TEST_LEFT_BUTTON_MASK :: 1 << DARWIN_TEST_LEFT_BUTTON // NSEvent.pressedMouseButtons.
+	@(private = "file") DARWIN_TEST_NS_DRAG_EVENT :: 6 // NSEventTypeLeftMouseDragged.
+	@(private = "file") DARWIN_TEST_PUMP_MS :: 25
+	@(private = "file") DARWIN_TEST_INPUT_LIMIT :: 4 * time.Second
+	@(private = "file") DARWIN_TEST_DRAG_LIMIT :: 12 * time.Second
+
+	@(private = "file") Darwin_Test_Mouse_Event :: enum u32 {
+		Press = 1, Release = 2, Move = 5, Drag = 6, // CGEventType.
+	}
+
+	@(private = "file") Darwin_Test_Drag_Phase :: enum u32 { Setup, Pressed, Tracking, Entered, Done }
+
+	@(private = "file") Darwin_Test_Drag :: struct {
+		phase: sync.Futex,
+		start: time.Monotonic_Instant,
+		source_point, target_point: Darwin_Point,
+		directory, path: string,
+		target: ^Window,
+		entered, dropped: bool,
+	}
+
+	@(private = "file")
+	darwin_test_mouse :: proc(kind: Darwin_Test_Mouse_Event, point: Darwin_Point) -> bool {
+		event := CGEventCreateMouseEvent(nil, kind, point, DARWIN_TEST_LEFT_BUTTON)
+		if event == nil do return false
+		CGEventPost(DARWIN_TEST_SESSION_TAP, event)
+		darwin_test_release(event)
+		return true
+	}
+
+	@(private = "file")
+	darwin_test_drag_phase :: proc(test: ^Darwin_Test_Drag, phase: Darwin_Test_Drag_Phase) {
+		test.phase.store(u32(phase), .Release)
+		sync.futex_signal(&test.phase)
+	}
+
+	// Only the WindowServer receives the mouse input. The destination callback tells the worker when it can release.
+	@(private = "file")
+	darwin_test_drive_drag :: proc(user: rawptr) {
+		test := (^Darwin_Test_Drag)(user)
+		released := false
+		phase: Darwin_Test_Drag_Phase
+		for {
+			phase = Darwin_Test_Drag_Phase(test.phase.load(.Acquire))
+			if phase == .Done do return
+			left := DARWIN_TEST_DRAG_LIMIT - time.monotonic_since(test.start)
+			if left <= 0 do break
+			switch phase {
+			case .Setup, .Pressed, .Done:
+			case .Tracking:
+				_ = darwin_test_mouse(.Drag, test.target_point)
+				left = min(left, DARWIN_TEST_PUMP_MS * time.Millisecond)
+			case .Entered:
+				if !released { released = darwin_test_mouse(.Release, test.target_point) }
+				if !released { left = min(left, DARWIN_TEST_PUMP_MS * time.Millisecond) }
+			}
+			_ = sync.futex_wait_with_timeout(&test.phase, u32(phase), left)
+		}
+
+		// AppKit can block inside a drag even when its native pump has a timeout.
+		_ = os.write_standard_error("darwin_desktop_file_drag_between_windows: timeout; AppKit did not complete the posted gesture\n")
+		if phase != .Setup { _ = darwin_test_mouse(.Release, test.source_point) }
+		_ = os.remove(test.path)
+		_ = os.remove(test.directory)
+		darwin._exit(1)
+	}
+
+	@(private = "file")
+	darwin_test_receive_file :: proc(user: rawptr, w: ^Window, event: Event) -> Maybe(Drop_Effect) {
+		test := (^Darwin_Test_Drag)(user)
+		data := drop_data(w)
+		valid := w == test.target && !event.injected && .Copy in event.drop_allowed &&
+			data != nil && data.files.count == 1 && data.files.data[0] == test.path
+		#partial switch event.kind {
+		case .Drop_Enter:
+			test.entered = valid
+			darwin_test_drag_phase(test, .Entered)
+		case .Drop:
+			test.dropped = valid
+		}
+		return .Copy
+	}
+
+	@(test)
+	darwin_desktop_file_drag_between_windows :: proc(t: ^testing.T) {
+		if !testing.expect(t, CGPreflightPostEventAccess(), "BLOCKED: macOS does not permit this process to post mouse events") do return
+		directory, err := os.make_directory_temp("", "trame-native-drag-*", context.temp_allocator)
+		if !testing.expect(t, err == .None, "create a temporary directory") do return
+		defer _ = os.remove(directory)
+		root, root_error := os.canonical_path(directory, context.temp_allocator)
+		if !testing.expect(t, root_error == .None, "resolve the temporary directory path") do return
+		path := filepath.join(root, "drag # é%.txt", allocator = context.temp_allocator)
+		defer _ = os.remove(path)
+		if !testing.expect(t, os.write_entire_file(path, transmute([]u8) string("Trame native drag")) == .None, "create the drag source file") do return
+
+		test := Darwin_Test_Drag {start = time.monotonic_now(), .directory, .path}
+		worker := threads.create_and_start_with_data(&test, darwin_test_drive_drag)
+		if !testing.expect(t, worker != nil, "start the native gesture driver") do return
+		defer {
+			darwin_test_drag_phase(&test, .Done)
+			_ = threads.destroy(worker)
+		}
+
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		source := open_window("Trame drag source", {220, 160})
+		if !testing.expect(t, source != nil, "open the source AppKit window") do return
+		defer destroy_window(source)
+		target := open_window("Trame drop target", {220, 160})
+		if !testing.expect(t, target != nil, "open the destination AppKit window") do return
+		defer destroy_window(target)
+		test.target = target
+		if !testing.expect(t, drop_target_enable(target, true), "register the destination view with AppKit") do return
+		drop_sync_set(target, darwin_test_receive_file, &test)
+
+		visible := darwin_rect(darwin_primary_screen(), darwin_sel("visibleFrame"))
+		if !testing.expect(t, visible.size.width >= 520 && visible.size.height >= 240, "fit two separate windows on the primary display") do return
+		x := int(visible.origin.x) + 32
+		y := int(darwin_desktop_top() - visible.origin.y - visible.size.height) + 32
+		move_window(source, x, y)
+		move_window(target, x + 250, y)
+		darwin_set_object(source.window, darwin_sel("makeKeyAndOrderFront:"), nil)
+		for time.monotonic_since(test.start) < DARWIN_TEST_INPUT_LIMIT {
+			if darwin_object(darwin_app.object, darwin_sel("keyWindow")) == source.window &&
+				darwin_bool(darwin_app.object, darwin_sel("isActive")) do break
+			_ = darwin_pump_one(darwin_poll_until(true, DARWIN_TEST_PUMP_MS))
+		}
+		if !testing.expect(t, darwin_object(darwin_app.object, darwin_sel("keyWindow")) == source.window &&
+			darwin_bool(darwin_app.object, darwin_sel("isActive")), "activate the source window in the runner's desktop session") do return
+
+		origin := client_origin(source)
+		destination := client_origin(target)
+		test.source_point = {f64(origin.x) + 48, f64(origin.y) + 48}
+		test.target_point = {f64(destination.x) + 48, f64(destination.y) + 48}
+		darwin_test_drag_phase(&test, .Pressed)
+		if !testing.expect(t, darwin_test_mouse(.Move, test.source_point) && darwin_test_mouse(.Press, test.source_point),
+			"post the source mouse press through WindowServer") do return
+		defer if darwin_unsigned(darwin_class("NSEvent"), darwin_sel("pressedMouseButtons")) & DARWIN_TEST_LEFT_BUTTON_MASK != 0 {
+			_ = darwin_test_mouse(.Release, test.source_point)
+		}
+		moved := Darwin_Point {test.source_point.x + 12, test.source_point.y}
+		if !testing.expect(t, darwin_test_mouse(.Drag, moved), "post a drag event inside the source view") do return
+		input_start := time.monotonic_now()
+		for time.monotonic_since(input_start) < DARWIN_TEST_INPUT_LIMIT {
+			if darwin_unsigned(source.drag_event, darwin_sel("type")) == DARWIN_TEST_NS_DRAG_EVENT do break
+			_ = darwin_pump_one(darwin_poll_until(true, DARWIN_TEST_PUMP_MS))
+		}
+		if !testing.expect(t, .Left in source.buttons_down &&
+			darwin_unsigned(source.drag_event, darwin_sel("type")) == DARWIN_TEST_NS_DRAG_EVENT,
+			"BLOCKED: posted mouse events did not reach the source AppKit view") do return
+
+		data: Drag_Data
+		defer drag_data_destroy(&data)
+		_ = collections.append(&data.files, clone_string(path))
+		darwin_test_drag_phase(&test, .Tracking)
+		effect, started := drag_start(source, data, {.Copy})
+		testing.expect(t, started, "AppKit started the session from the posted gesture")
+		if chosen, valid := effect.?; testing.expect(t, valid, "the native drag returned a drop effect") {
+			testing.expect_value(t, chosen, Drop_Effect.Copy)
+		}
+		testing.expect(t, test.entered, "NSDraggingDestination received the temporary path on enter")
+		testing.expect(t, test.dropped, "NSDraggingDestination received the same path on drop")
+	}
+}

@@ -1,9 +1,8 @@
 # http: requests over HTTP and HTTPS, event streams, WebSockets
 
-`#import "trame:http"`. Requests over
-HTTP or HTTPS with what the system has: WinHTTP on Windows (its proxy settings and certificates), libcurl on Linux, loaded at
-run time (`libcurl.so.4`: a program that never asks for a URL starts on a system without it). Every request blocks: call it
-on a thread of its own.
+`#import "trame:http"`. Windows uses WinHTTP. Linux uses Formula sockets and TLS.
+macOS loads `/usr/lib/libcurl.4.dylib` on the first request. The app needs no copy of that library.
+Every request blocks. Call it on a worker.
 
 ## A GET
 
@@ -62,11 +61,11 @@ port) goes on a connection already made, with no new TCP connection and no new T
 client to keep: the pool is the process's, for every thread.
 
 - Several requests at the same time to one server use one connection each; after them, those connections are reused.
-- Linux: at most `POOL_IDLE` (8) idle libcurl handles wait, each with libcurl's connections (5 at most; one idle for more
-  than 118 s is not reused). Windows: one WinHTTP session for the process, which pools its connections by server.
+- Linux keeps up to `POOL_IDLE` (8) idle connections. macOS keeps up to `POOL_IDLE` idle libcurl handles.
+  Windows uses one WinHTTP session that pools its connections by server.
 - A connection that the server or a tunnel closed while it waited is found closed by the client, which connects again.
 - An event stream (`events`) and a WebSocket hold a connection of their own for their whole life. A body received in
-  chunks (`receive`) takes its connection from the pool on Linux, as `request` does.
+  chunks (`receive`) takes its connection from the pool on Linux and macOS, as `request` does.
 
 ## A body received in chunks
 
@@ -84,7 +83,7 @@ defer http.response_destroy(&res)
 
 - `receive(method, url, req, on_part, user, stop)` gives the answer's body to `on_part` chunk by chunk and keeps none
   of it: a file of any size takes the memory of one chunk. It blocks: call it on a worker. `on_part` runs on that
-  thread (Linux: from libcurl's call, with `runtime.default_context()`); it never runs on the interface's thread.
+  thread. On macOS, libcurl calls it with a heap allocation context.
 - `Body_Part`: `bytes`, the answer's `status`, the bytes `received` so far (this chunk's included) and the body's
   `length` (its Content-Length; -1 when there is none, or with `req.compressed`, whose chunks come decoded).
 - It ends when the body is whole, when `on_part` returns `.Stop` (`.None`: what came stands), or when `stop_ask(&stop)`
@@ -162,19 +161,27 @@ for {
 - `ws_stop(s)`, from any thread: a waiting `ws_recv` returns `.Stopped` at once, and every call after it too.
 - `ws_close(s)`: sends the close (1000) if the socket is open and frees it. Call it on the reader's thread, after its last
   `ws_recv`, when no other thread uses the socket.
-- Windows: WinHTTP's WebSocket. Linux: any libcurl (7.18.1 or later), with or without its own WebSocket API: curl makes
-  the connection (TLS, a proxy as a tunnel), the package writes the upgrade and the frames.
-- Linux: a `ws://` socket to a loopback address written as such (`127.x.x.x`, `[::1]`) needs no libcurl: the package
-  makes the TCP connection itself (no TLS and no proxy apply there). `trame:cdp` connects there, so a program's tools drive
-  it in a shell without curl. `ws://localhost` is a name: libcurl looks it up.
+- Windows uses WinHTTP's WebSocket. On Linux, Trame uses Formula sockets and TLS and handles the upgrade and frames.
+- macOS does not provide a WebSocket transport. `ws_connect`, `ws_recv` and `ws_send` return `.No_Client`.
 - A frame that breaks the protocol (masked by the server, an unknown opcode) ends the socket: `.Closed`.
 
 ## Errors
 
-`Error`: `No_Client` (Linux without libcurl), `Bad_Url` (not http or https, credentials in the address), `Bad_Request`,
+`Error`: `No_Client` (the transport is unavailable), `Bad_Url` (not http or https, credentials in the address), `Bad_Request`,
 `Unreachable` (the name, the network, TLS, the time limit), `Too_Large`; for streams and sockets `Stopped`, `Timed_Out`,
 `Closed` and `Refused` (no upgrade, or a wrong `Sec-WebSocket-Accept`). `error_text` says it in a sentence.
 
 `url_parse` gives the parts of an http or https URL (secure, host, port, path with its query).
 
 The Updater (`docs/update.md`) downloads with it.
+
+## Test on macOS
+
+The HTTP suite uses loopback sockets. Use a Formula build with Darwin support in `std:net/socket`.
+Build and run the test executable on an Apple Silicon Mac:
+
+```sh
+formula build --test --target darwin --emit obj --collection trame=src --collection vendor=vendor src/http -o build/http-tests.o
+clang -arch arm64 build/http-tests.o -o build/http-tests
+NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost ./build/http-tests
+```

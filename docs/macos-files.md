@@ -1,0 +1,69 @@
+# Files and clipboard on macOS
+
+## Finder documents
+
+Declare the document types in the application's `Info.plist` so Finder can offer the app for those files.
+The AppKit delegate copies the paths from each open request. If no window is key, it keeps the batches until a Trame window becomes key.
+
+After polling a window, call `platform.take_open_documents(w, allocator)` until it returns an empty slice.
+Each call returns one batch in Finder order. The caller owns the paths and the slice.
+Free each path with `memory.free(path, allocator)`. Then free the slice with the same allocator.
+Finder opens do not enter the drag event queue.
+
+## Drag and clipboard
+
+Use the [drop target and drag source API](dragdrop.md) on the AppKit thread. Incoming drags deliver absolute paths and positions in client pixels.
+Outgoing drags use the left-button gesture. AppKit exchanges local file URLs and displays a document icon.
+File promises and custom drag formats are outside this backend's scope.
+
+Use [the clipboard API](clipboard.md) on the AppKit thread. A queued copy or paste runs during the next poll.
+NSPasteboard stores text, HTML, PNG and file URLs. The backend also reads JPEG, BMP and TIFF.
+The cut flag is private to Trame; Finder file lists have copy semantics through this API.
+An offscreen window uses the in-memory clipboard. A native window that enables `clipboard_watch` checks the change count every 250 ms.
+
+## Checks on Apple Silicon
+
+Run the windowless platform tests on the macOS runner:
+
+```sh
+mkdir -p build
+formula build --test --target darwin --emit obj --collection trame=src --collection vendor=vendor src/platform -o build/platform-tests.o
+clang -arch arm64 build/platform-tests.o -framework AppKit -framework QuartzCore -lobjc -o build/platform-tests
+./build/platform-tests
+```
+
+The tests cover Finder batch order, drag effects and refusal, files and text on a unique pasteboard, and deferred clipboard commands.
+The unique pasteboard test does not write to the general clipboard.
+
+### Native drag between two windows
+
+The `macos-26` job runs `darwin_desktop_file_drag_between_windows` through `trame desktop_tests appkit`.
+The test posts mouse events to WindowServer in the runner's desktop session.
+The source calls `drag_start`. The destination checks the same temporary path on enter and drop.
+The source must report `.Copy`. A 12-second deadline bounds the test even if AppKit stops returning events.
+
+Run this test only on an isolated Apple Silicon desktop:
+
+```sh
+mkdir -p build
+formula build --test --emit obj -D TRAME_DARWIN_DESKTOP_TEST=true --threads 2 --target darwin --collection trame=src --collection vendor=vendor src/platform -o build/platform-desktop-tests.o
+clang -arch arm64 build/platform-desktop-tests.o -framework AppKit -framework CoreFoundation -framework CoreGraphics -framework QuartzCore -lobjc -o build/platform-desktop-tests
+FORMULA_TEST_FILTER=darwin_desktop_file_drag_between_windows ./build/platform-desktop-tests
+```
+
+If macOS denies event posting, the test reports `BLOCKED`. It does not request Accessibility access.
+If macOS accepts posting but does not deliver the events, the test reports the missing input or the timeout.
+
+### Finder and clipboard interoperability
+
+Run the following checks on an isolated macOS desktop with a packaged consumer of the Finder and drag APIs.
+Use two test files with spaces and non-ASCII characters in their names.
+
+1. Quit the app. Open both files from Finder in one action. Check that the first key window gets one batch with both paths.
+2. Open one file while a second app window is key. Check that only that window receives it.
+3. Drag both files from Finder onto an enabled target. Check the hover positions and confirm that the drop returns both paths.
+4. Repeat on a target that refuses the drop. Check for `Drop_Leave` without `Drop`.
+5. Drag files from the app to a different folder in Finder with copy enabled. Check that the copies exist and the source reports `.Copy`.
+6. Cancel an outgoing drag with Escape. Check for a nil effect and start another drag.
+7. Copy text and files from Finder or another app. Paste into the app and back into another app. Check Unicode text and both paths.
+8. Change the general clipboard in another app while the Trame window is idle. Check that `clipboard_changed` reports the change once.

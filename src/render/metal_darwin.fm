@@ -1,0 +1,253 @@
+#module render
+
+api :: #import "std:sys/darwin/metal"
+#import "std:sys/darwin"
+#import "std:collections"
+#import "std:memory"
+#import "../platform"
+time :: #import "std:temporal"
+
+@(private) metal_selector :: api.sel_registerName
+
+// Metal Feature Set Tables: Apple Silicon supports a 16K 2D texture on either axis.
+@(private) METAL_TEXTURE_LIMIT :: 16_384
+
+@(private) metal_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+
+#foreign metal_runtime {
+	@(private)
+	@(link_name = "objc_msgSend")
+	metal_replace_region :: proc "c" (receiver, selector: rawptr, region: api.Region, level: uint, bytes: rawptr, stride: uint) ---
+	@(private)
+	@(link_name = "objc_msgSend")
+	metal_copy_texture :: proc "c" (receiver, selector, source, destination: rawptr) ---
+	@(private)
+	@(link_name = "objc_msgSend")
+	metal_cstring :: proc "c" (receiver, selector: rawptr) -> cstring ---
+	@(private)
+	@(link_name = "objc_msgSend")
+	metal_seconds :: proc "c" (receiver, selector: rawptr) -> f64 ---
+	@(private)
+	@(link_name = "objc_retain")
+	metal_retain :: proc "c" (object: rawptr) -> rawptr ---
+}
+
+@(private)
+metal_size_valid :: proc(size: [2]int) -> bool {
+	return size.x > 0 && size.y > 0 && size.x <= METAL_TEXTURE_LIMIT && size.y <= METAL_TEXTURE_LIMIT
+}
+
+@(private)
+metal_make_texture :: proc(r: ^Renderer, size: [2]int, usage: uint) -> rawptr {
+	desc := api.object(api.objc_getClass("MTLTextureDescriptor"), metal_selector("new"))
+	if desc == nil do return nil
+	defer api.objc_release(desc)
+	api.set_unsigned(desc, metal_selector("setPixelFormat:"), api.MTLPixelFormatBGRA8Unorm)
+	api.set_unsigned(desc, metal_selector("setWidth:"), uint(size.x))
+	api.set_unsigned(desc, metal_selector("setHeight:"), uint(size.y))
+	api.set_unsigned(desc, metal_selector("setStorageMode:"), api.MTLStorageModeShared)
+	api.set_unsigned(desc, metal_selector("setUsage:"), usage)
+	return api.with_object(r.metal.gpu, metal_selector("newTextureWithDescriptor:"), desc)
+}
+
+@(private)
+metal_device_open :: proc(r: ^Renderer) -> bool {
+	r.metal.gpu = api.MTLCreateSystemDefaultDevice()
+	if r.metal.gpu == nil { return init_fail(r, .No_Driver, "Metal has no default device") }
+	r.metal.queue = api.object(r.metal.gpu, metal_selector("newCommandQueue"))
+	if r.metal.queue == nil { return init_fail(r, .Failed, "Metal could not create a command queue") }
+	#if METAL_COMPOSE { metal_compose_pipeline(r) or_return }
+	name := api.object(r.metal.gpu, metal_selector("name"))
+	r.metal.name_len = copy(r.metal.name[:], string(metal_cstring(name, metal_selector("UTF8String"))))
+	return true
+}
+
+@(private)
+metal_window_setup :: proc(r: ^Renderer, handles: platform.Surface_Handles, transparent: bool) -> bool {
+	if handles.backend != .Metal || handles.surface == nil do return false
+	layer := handles.surface
+	api.set_object(layer, metal_selector("setDevice:"), r.metal.gpu)
+	api.set_unsigned(layer, metal_selector("setPixelFormat:"), api.MTLPixelFormatBGRA8Unorm)
+	api.set_unsigned(layer, metal_selector("setMaximumDrawableCount:"), METAL_MAX_DRAWABLES)
+	// Blits require access to the drawable texture outside a render pass.
+	api.set_bool(layer, metal_selector("setFramebufferOnly:"), METAL_COMPOSE)
+	api.set_bool(layer, metal_selector("setOpaque:"), !transparent)
+	return true
+}
+
+@(private)
+metal_init :: proc(r: ^Renderer, handles: platform.Surface_Handles, size: [2]int, offscreen, transparent: bool, space: Blend_Space) -> bool {
+	if !metal_size_valid(size) { return init_fail(r, .Failed, "Metal framebuffer size is out of range") }
+	if collections.append(&r.textures, Texture_Data {}) != .None {
+		return init_fail(r, .Failed, "Metal could not allocate texture slots")
+	}
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+	metal_device_open(r) or_return
+	if offscreen {
+		r.metal_target.texture = metal_make_texture(r, size, METAL_FRAME_USAGE)
+		if r.metal_target.texture == nil { return init_fail(r, .Failed, "Metal could not allocate the framebuffer") }
+	} else if !metal_window_setup(r, handles, transparent) {
+		return init_fail(r, .No_Window, "Metal requires a CAMetalLayer")
+	}
+	r.surface_handles = handles
+	r.size, r.buffer_size = size, size
+	r.transparent, r.transparent_asked = transparent, transparent
+	r.frame_format = .B8G8R8A8_UNORM
+	r.space, r.text = space, text_rendering_default(space)
+	r.corner_smoothing = 1
+	r.blur_sigma_limit = DEFAULT_BLUR_SIGMA_LIMIT
+	return true
+}
+
+@(private)
+metal_target_drop :: proc(target: ^Metal_Target) {
+	for slot in target.pending[:target.pending_count] {
+		api.objc_release(slot.drawable)
+		api.objc_release(slot.command)
+	}
+	api.objc_release(target.command)
+	api.objc_release(target.texture)
+	target^ = {}
+}
+
+@(private)
+metal_destroy :: proc(r: ^Renderer) {
+	metal_target_drop(&r.metal_target)
+	api.objc_release(r.metal.pipeline)
+	api.objc_release(r.metal.queue)
+	api.objc_release(r.metal.gpu)
+	r.metal = {}
+	capture_destroy(r)
+	present_destroy(r)
+	readback_renderer_gone(r)
+	collections.destroy(&r.textures)
+	collections.destroy(&r.free_textures)
+	collections.destroy(&r.scratch)
+	r.textures, r.free_textures, r.scratch = {}, {}, {}
+}
+
+// Query the drawable itself. A completed command does not prove that the window displayed its drawable.
+@(private)
+metal_observe_present :: proc(r: ^Renderer) {
+	target := &r.metal_target
+	if target.pending_count == 0 do return
+	// A covered or hidden window can skip presentation after the GPU completes.
+	skipped_after :: time.Second
+	now := time.monotonic_now()
+	remaining := 0
+
+	for slot in target.pending[:target.pending_count] {
+		shown := metal_seconds(slot.drawable, metal_selector("presentedTime")) > 0
+		state := api.status(slot.command, metal_selector("status"))
+		expired := state == api.MTLCommandBufferStatusCompleted && time.monotonic_diff(slot.submitted, now) >= skipped_after
+		if !shown && !expired && state != api.MTLCommandBufferStatusError {
+			target.pending[remaining] = slot
+			remaining += 1
+			continue
+		}
+		if shown { r.present.displayed += 1 }
+		api.objc_release(slot.drawable)
+		api.objc_release(slot.command)
+	}
+	for &slot in target.pending[remaining:target.pending_count] { slot = {} }
+	target.pending_count = remaining
+}
+
+@(private)
+metal_resize :: proc(r: ^Renderer, size: [2]int) -> bool {
+	if !metal_size_valid(size) do return false
+	if is_offscreen(r) {
+		pool := api.objc_autoreleasePoolPush()
+		defer api.objc_autoreleasePoolPop(pool)
+		texture := metal_make_texture(r, size, METAL_FRAME_USAGE)
+		if texture == nil do return false
+		metal_target_drop(&r.metal_target)
+		r.metal_target.texture = texture
+	}
+	r.size, r.buffer_size = size, size
+	r.present.presented_full = false
+	return true
+}
+
+@(private)
+metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
+	metal_observe_present(r)
+	size := r.size
+	// An inexact frame can still contain the clear, quads and glyphs that the rasterizer drew.
+	if r.hidden || r.lost || !metal_size_valid(size) || r.cpu.drawn != size || r.cpu.frame.count != size.x * size.y do return
+	target := &r.metal_target
+	layer := r.surface_handles.surface
+	offscreen := is_offscreen(r)
+	if !offscreen && (layer == nil || target.pending_count == len(target.pending)) do return
+	if !cpu_encode_bgra(r) do return
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+	texture, drawable := target.texture, rawptr(nil)
+	if !offscreen {
+		api.set_bool(layer, metal_selector("setDisplaySyncEnabled:"), vsync)
+		drawable = api.object(layer, metal_selector("nextDrawable"))
+		if drawable == nil do return
+		texture = api.object(drawable, metal_selector("texture"))
+		if api.status(texture, metal_selector("width")) != uint(size.x) ||
+			api.status(texture, metal_selector("height")) != uint(size.y) do return
+	}
+	staging := metal_make_texture(r, size, METAL_UPLOAD_USAGE)
+	if staging == nil do return
+	defer api.objc_release(staging)
+	region := api.Region {0, 0, 0, uint(size.x), uint(size.y), 1}
+	metal_replace_region(staging, metal_selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+		region, 0, r.cpu.bgra.data, uint(size.x * api.BGRA8_BYTES_PER_PIXEL))
+	command := api.object(r.metal.queue, metal_selector("commandBuffer"))
+	if command == nil do return
+	// A regular command buffer retains the staging texture and its destination until the GPU is done.
+	#if METAL_COMPOSE {
+		if !metal_compose_encode(command, r.metal.pipeline, staging, texture) do return
+	} else {
+		encoder := api.object(command, metal_selector("blitCommandEncoder"))
+		if encoder == nil do return
+		metal_copy_texture(encoder, metal_selector("copyFromTexture:toTexture:"), staging, texture)
+		api.send(encoder, metal_selector("endEncoding"))
+	}
+	if drawable != nil { api.set_object(command, metal_selector("presentDrawable:"), drawable) }
+	api.send(command, metal_selector("commit"))
+	r.stats.upload_bytes = len(collections.to_slice(&r.cpu.bgra))
+	if drawable != nil {
+		target.pending[target.pending_count] = {metal_retain(drawable), metal_retain(command), time.monotonic_now()}
+		target.pending_count += 1
+		r.present.presents += 1
+		r.present.presented_full = true
+	} else {
+		api.objc_release(target.command)
+		target.command = metal_retain(command)
+	}
+}
+
+@(private)
+metal_read_frame_raw :: proc(r: ^Renderer, allocator: Allocator) -> []u8 {
+	target := &r.metal_target
+	if !is_offscreen(r) || target.command == nil do return nil
+	// Poll only for offscreen readback. A command in error cannot supply frame pixels.
+	microseconds_per_poll :: u32(1000)
+	microseconds_per_second :: 1_000_000
+	nanoseconds_per_second :: u64(1_000_000_000)
+	timeout_seconds :: 5
+	max_polls :: timeout_seconds * microseconds_per_second / microseconds_per_poll
+	start := darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC)
+	for _ in 0..<max_polls {
+		state := api.status(target.command, metal_selector("status"))
+		if state == api.MTLCommandBufferStatusError do return nil
+		if state == api.MTLCommandBufferStatusCompleted {
+			size := r.size
+			row  := size.x * api.BGRA8_BYTES_PER_PIXEL
+			out, err := memory.make_slice(u8, row * size.y, allocator)
+			if err != .None do return nil
+			region := api.Region {0, 0, 0, uint(size.x), uint(size.y), 1}
+			api.get_bytes(target.texture, metal_selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:"), raw_data(out), uint(row), region, 0)
+			return out
+		}
+		if darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC) - start >= timeout_seconds * nanoseconds_per_second do return nil
+		_ = api.usleep(microseconds_per_poll)
+	}
+	return nil
+}

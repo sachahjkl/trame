@@ -1,0 +1,195 @@
+#module platform
+
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+Darwin_Text_Input :: struct {
+	marked: string, // Owned UTF-8 bytes.
+	selection: Darwin_Range, // NSTextInputClient uses UTF-16 code units.
+	cursor: int, // The byte offset the Trame editor draws.
+	caret: [4]int, // Top-down client pixels.
+	enabled, changed, command: bool,
+}
+
+DARWIN_RANGE_NOT_FOUND :: uint(0x7fff_ffff_ffff_ffff) // NSNotFound is NSIntegerMax on arm64.
+DARWIN_SURROGATE_FIRST :: 0x10000 // Scalars above the BMP use two UTF-16 code units.
+
+darwin_utf16_units :: proc(text: string) -> uint {
+	units: uint
+	for character in text do units += character >= DARWIN_SURROGATE_FIRST ?2: 1
+	return units
+}
+
+darwin_utf16_offset :: proc(text: string, offset: uint) -> int {
+	units: uint
+	for character, index in text {
+		units += character >= DARWIN_SURROGATE_FIRST ?2: 1
+		if units > offset do return index
+	}
+	return len(text)
+}
+
+ime_backend_set_enabled :: proc(w: ^Window, on: bool) {
+	if w == nil || w.input.enabled == on do return
+	w.input.enabled = on
+	if !on do darwin_text_clear(w)
+}
+
+ime_backend_set_cursor_rect :: proc(w: ^Window, x, y, width, height: int) {
+	if w == nil do return
+	w.input.caret = {x, y, max(width, 1), max(height, 1)}
+}
+
+ime_backend_preedit :: proc(w: ^Window) -> (string, int) {
+	if w == nil do return "", 0
+	return w.input.marked, w.input.cursor
+}
+
+ime_backend_preedit_changed :: proc(w: ^Window) -> bool {
+	if w == nil do return false
+	changed := w.input.changed
+	w.input.changed = false
+	return changed
+}
+
+darwin_text_destroy :: proc(w: ^Window) { memory.free(w.input.marked, os.heap_allocator()) }
+
+darwin_text_clear :: proc(w: ^Window) {
+	if w.input.marked == "" do return
+	darwin_text_destroy(w)
+	w.input.marked, w.input.cursor, w.input.selection = "", 0, {}
+	w.input.changed = true
+	w.paint_requested = true
+}
+
+darwin_text_cancel :: proc(w: ^Window) {
+	darwin_text_clear(w)
+	darwin_send(darwin_object(w.view, darwin_sel("inputContext")), darwin_sel("discardMarkedText"))
+}
+
+darwin_text_key :: proc(w: ^Window, event: rawptr) -> bool {
+	w.input.command = false
+	array := darwin_with_object(darwin_class("NSArray"), darwin_sel("arrayWithObject:"), event)
+	darwin_set_object(w.view, darwin_sel("interpretKeyEvents:"), array)
+	return !w.input.command
+}
+
+darwin_text_value :: proc(value: rawptr) -> string {
+	if darwin_bool_object(value, darwin_sel("isKindOfClass:"), darwin_class("NSAttributedString")) {
+		text := darwin_object(value, darwin_sel("string"))
+		return darwin_utf8(text)
+	}
+	return darwin_utf8(value)
+}
+
+darwin_text_insert :: proc "c" (view: rawptr, _: rawptr, value: rawptr, _: Darwin_Range) {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil do return
+	darwin_text_clear(w)
+	darwin_text_commit(w, darwin_text_value(value))
+}
+
+darwin_text_commit :: proc(w: ^Window, text: string) {
+	for character in text {
+		if character >= RUNE_FIRST_PRINTABLE && character != RUNE_DEL do darwin_push(w, {kind = .Text, text = character})
+	}
+}
+
+darwin_text_mark :: proc "c" (view: rawptr, _: rawptr, value: rawptr, selection: Darwin_Range, _: Darwin_Range) {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil do return
+	text := darwin_text_value(value)
+	units := darwin_utf16_units(text)
+	start := min(selection.location, units)
+	length := min(selection.length, units - start)
+	cursor := darwin_utf16_offset(text, start)
+	if text == w.input.marked && cursor == w.input.cursor && length == w.input.selection.length do return
+	owned := strings.clone(text, os.heap_allocator()) or { return }
+	darwin_text_destroy(w)
+	w.input.marked, w.input.cursor, w.input.selection = owned, cursor, {start, length}
+	w.input.changed = true
+	w.paint_requested = true
+}
+
+darwin_text_unmark :: proc "c" (view: rawptr, _: rawptr) {
+	context = {}
+	if w := darwin_window_from_view(view); w != nil {
+		darwin_text_commit(w, w.input.marked)
+		darwin_text_clear(w)
+	}
+}
+
+darwin_text_has_mark :: proc "c" (view: rawptr, _: rawptr) -> bool {
+	context = {}
+	w := darwin_window_from_view(view)
+	return w != nil && w.input.marked != ""
+}
+
+darwin_text_marked_range :: proc "c" (view: rawptr, _: rawptr) -> Darwin_Range {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil || w.input.marked == "" do return {DARWIN_RANGE_NOT_FOUND, 0}
+	return {0, darwin_utf16_units(w.input.marked)}
+}
+
+darwin_text_selection :: proc "c" (view: rawptr, _: rawptr) -> Darwin_Range {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil || w.input.marked == "" do return {DARWIN_RANGE_NOT_FOUND, 0}
+	return w.input.selection
+}
+
+darwin_text_attributes :: proc "c" (_: rawptr, _: rawptr) -> rawptr {
+	return darwin_object(darwin_class("NSArray"), darwin_sel("array"))
+}
+
+darwin_text_substring :: proc "c" (_: rawptr, _: rawptr, _: Darwin_Range, actual: ^Darwin_Range) -> rawptr {
+	// Trame exposes preedit and its caret, not the editor's surrounding document.
+	if actual != nil do actual^ = {DARWIN_RANGE_NOT_FOUND, 0}
+	return nil
+}
+
+darwin_text_index :: proc "c" (_: rawptr, _: rawptr, _: Darwin_Point) -> uint { return DARWIN_RANGE_NOT_FOUND }
+
+darwin_text_caret :: proc "c" (view: rawptr, _: rawptr, range: Darwin_Range, actual: ^Darwin_Range) -> Darwin_Rect {
+	context = {}
+	if actual != nil do actual^ = range
+	w := darwin_window_from_view(view)
+	if w == nil do return {}
+	caret := w.input.caret
+	scale := f64(w.dpi_scale)
+	rect := Darwin_Rect {{f64(caret[0]) / scale, f64(caret[1]) / scale}, {f64(max(caret[2], 1)) / scale, f64(max(caret[3], 1)) / scale}}
+	window_rect := darwin_rect_object(view, darwin_sel("convertRect:toView:"), rect, nil)
+	return darwin_rect_rect(w.window, darwin_sel("convertRectToScreen:"), window_rect)
+}
+
+darwin_text_command :: proc "c" (view: rawptr, _: rawptr, _: rawptr) {
+	context = {}
+	// The platform already sends editing commands as keys. Do not ring the system bell or duplicate the action.
+	if w := darwin_window_from_view(view); w != nil do w.input.command = true
+}
+
+darwin_register_text_methods :: proc(view: rawptr) -> bool {
+	if !class_addProtocol(view, objc_getProtocol("NSTextInputClient")) do return false
+	// Type encodings mirror Cocoa's _NSRange, CGPoint and CGRect declarations on arm64.
+	methods := []struct {name: cstring, fn: rawptr, encoding: cstring} {
+		{"insertText:replacementRange:", rawptr(darwin_text_insert), "v@:@{_NSRange=QQ}"},
+		{"setMarkedText:selectedRange:replacementRange:", rawptr(darwin_text_mark), "v@:@{_NSRange=QQ}{_NSRange=QQ}"},
+		{"unmarkText", rawptr(darwin_text_unmark), "v@:"},
+		{"hasMarkedText", rawptr(darwin_text_has_mark), "B@:"},
+		{"markedRange", rawptr(darwin_text_marked_range), "{_NSRange=QQ}@:"},
+		{"selectedRange", rawptr(darwin_text_selection), "{_NSRange=QQ}@:"},
+		{"validAttributesForMarkedText", rawptr(darwin_text_attributes), "@@:"},
+		{"attributedSubstringForProposedRange:actualRange:", rawptr(darwin_text_substring), "@@:{_NSRange=QQ}^{_NSRange=QQ}"},
+		{"characterIndexForPoint:", rawptr(darwin_text_index), "Q@:{CGPoint=dd}"},
+		{"firstRectForCharacterRange:actualRange:", rawptr(darwin_text_caret), "{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}^{_NSRange=QQ}"},
+		{"doCommandBySelector:", rawptr(darwin_text_command), "v@::"},
+	}
+	for method in methods {
+		if !darwin_method(view, method.name, method.fn, method.encoding) do return false
+	}
+	return true
+}

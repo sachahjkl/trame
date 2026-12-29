@@ -1,0 +1,149 @@
+#module platform
+
+#import "std:collections"
+#import "std:sync"
+time :: #import "std:temporal"
+
+DARWIN_APP_DEFINED_EVENT :: 15 // NSEventTypeApplicationDefined.
+DARWIN_WAKE_SUBTYPE :: 0x5452 // "TR": Trame's private subtype in the application event queue.
+DARWIN_ALL_EVENT_TYPES :: ~uint(0) // NSEventMaskAny.
+
+darwin_push :: proc(w: ^Window, event: Event) {
+	e := event
+	e.stamp = time.monotonic_now()
+	_ = collections.append(&w.events, e)
+}
+
+// The handle borrows the window. Stop the worker that uses it before destroying that window.
+wake_handle :: proc(w: ^Window) -> rawptr { return rawptr(w) }
+
+wake_signal :: proc(handle: rawptr) { wake((^Window)(handle)) }
+
+wake :: proc(w: ^Window) {
+	if w == nil || w.wake_pending.exchange(1) != 0 do return
+	if w.events_mode == nil {
+		sync.futex_signal(&w.wake_pending)
+		return
+	}
+	// postEvent:atStart: accepts calls from a worker. No worker reads any mutable AppKit window state.
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	event := darwin_other_event(darwin_class("NSEvent"), darwin_sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+		DARWIN_APP_DEFINED_EVENT, {}, 0, 0, 0, nil, DARWIN_WAKE_SUBTYPE, 0, 0)
+	darwin_post_event(w.events_mode, darwin_sel("postEvent:atStart:"), event, true)
+}
+
+darwin_poll_until :: proc(wait: bool, timeout_ms: int) -> rawptr {
+	date := darwin_class("NSDate")
+	if !wait do return darwin_object(date, darwin_sel("distantPast"))
+	if timeout_ms <= 0 do return darwin_object(date, darwin_sel("distantFuture"))
+	return darwin_object_double(date, darwin_sel("dateWithTimeIntervalSinceNow:"), f64(timeout_ms) / 1000)
+}
+
+// Reads a native event without changing any window's last returned batch.
+darwin_pump_one :: proc(until: rawptr) -> bool {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	event := darwin_next_event(darwin_app.object, darwin_sel("nextEventMatchingMask:untilDate:inMode:dequeue:"),
+		DARWIN_ALL_EVENT_TYPES, until, darwin_app.event_mode, true)
+	if event == nil do return false
+	kind := darwin_unsigned(event, darwin_sel("type"))
+	if kind == DARWIN_APP_DEFINED_EVENT && darwin_short(event, darwin_sel("subtype")) == DARWIN_WAKE_SUBTYPE do return true
+	// AppKit can swallow Command key-up before it reaches the first responder.
+	if kind == DARWIN_KEY_UP_EVENT && darwin_unsigned(event, darwin_sel("modifierFlags")) & DARWIN_COMMAND != 0 {
+		window := darwin_object(event, darwin_sel("window"))
+		if window == nil do window = darwin_object(darwin_app.object, darwin_sel("keyWindow"))
+		if w := darwin_window_from_object(window); w != nil {
+			darwin_key_event(w, event, false)
+			return true
+		}
+	}
+	darwin_set_object(darwin_app.object, darwin_sel("sendEvent:"), event)
+	return true
+}
+
+darwin_drain_app :: proc(wait: bool, timeout_ms: int) {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	if wait do _ = darwin_pump_one(darwin_poll_until(true, timeout_ms))
+	past := darwin_poll_until(false, 0)
+	for darwin_pump_one(past) {}
+	darwin_send(darwin_app.object, darwin_sel("updateWindows"))
+	darwin_preferences_refresh()
+}
+
+darwin_wait_offscreen :: proc(w: ^Window, timeout_ms: int) {
+	if timeout_ms > 0 {
+		_ = sync.futex_wait_with_timeout(&w.wake_pending, 0, time.Duration(timeout_ms) * time.Millisecond)
+	} else {
+		sync.futex_wait(&w.wake_pending, 0)
+	}
+}
+
+poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
+	if w == nil || w.in_poll || (!w.offscreen && darwin_app.pumping) do return nil
+	w.in_poll = true
+	if !w.offscreen do darwin_app.pumping = true
+	defer {
+		w.in_poll = false
+		if !w.offscreen do darwin_app.pumping = false
+		if wait do wait_deadline_run()
+	}
+	if !w.keep_events do drop_returned(w)
+	w.keep_events = false
+	pending := events_waiting(w)
+	pool: rawptr
+	if !w.offscreen do pool = darwin_pool_push()
+	defer if pool != nil do darwin_pool_pop(pool)
+	darwin_window_commands(w)
+	clip_commands_pump(w)
+	take_injected(w)
+
+	block := wait && !pending && !events_waiting(w)
+	limit := wait_deadline_bound(timeout_ms)
+	if w.offscreen {
+		if block do darwin_wait_offscreen(w, limit)
+	} else {
+		darwin_drain_app(block, limit)
+		darwin_deliver_open_files(w)
+	}
+	if w.wake_pending.exchange(0) != 0 do w.woken = true
+	return hand_out(w)
+}
+
+wait_event :: proc(w: ^Window, timeout_ms: int = 0) {
+	defer wait_deadline_run()
+	if w == nil || w.in_poll || (!w.offscreen && darwin_app.pumping) || events_waiting(w) do return
+	limit := wait_deadline_bound(timeout_ms)
+	if w.offscreen {
+		darwin_wait_offscreen(w, limit)
+	} else {
+		darwin_app.pumping = true
+		defer darwin_app.pumping = false
+		darwin_drain_app(true, limit)
+	}
+}
+
+events_waiting :: proc(w: ^Window) -> bool {
+	if w == nil do return false
+	return w.events.count > w.returned || w.injected.count > 0 || w.commands.count > 0 ||
+		w.clip_commands.count > 0 || w.wake_pending.load() != 0 || w.paint_requested
+}
+
+inject_event :: proc(w: ^Window, event: Event) {
+	if w == nil do return
+	_ = collections.append(&w.injected, event)
+}
+
+// Metal does not expose a frame-latency wait handle to this event pump.
+wait_handle :: proc(w: ^Window, handle: rawptr, timeout_ms: int = 0, until_press: bool = false) -> bool {
+	if handle == nil do return true
+	if timeout_ms > 0 {
+		if until_press {
+			wait_slot(w, time.Duration(timeout_ms) * time.Millisecond)
+		} else {
+			wait_event(w, timeout_ms)
+		}
+	}
+	return false
+}

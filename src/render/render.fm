@@ -1,7 +1,5 @@
-// Package render: a 2D GPU painter. One instanced-quad pipeline (rect.bento) draws everything, through one of two
-// backends chosen at build time: Direct3D 12 (Windows) or Vulkan (every other system, or Windows fallback). This file holds the shared types (Rect_Inst, the frame description, the Renderer and Texture_Data structs)
-// and the backend-agnostic procedures (texture bookkeeping, pooled targets, the sRGB conversions, the GPU-timing and
-// presentation accessors). The backend-specific work is dispatched by `HAS_VULKAN` / `HAS_D3D12` and `Renderer.backend`.
+// Package render: a 2D painter. Direct3D 12 and Vulkan draw instanced quads through rect.bento.
+// Metal presents the output of the CPU rasterizer. This file holds the shared frame and resource types.
 //
 // The Renderer and Texture_Data structs name Direct3D 12 and DXGI types in some of their fields. Those types and the
 // Win32 types alongside them still compile on every system (the vendor bindings check everywhere; only linking to
@@ -360,7 +358,9 @@ Frame_Data :: struct {
 // atlas (the Windows default); Vulkan blends both Slug and the coverage atlas when the device has dual-source blending.
 text_subpixel_supported :: proc(r: ^Renderer, slug: bool) -> bool {
 	// (the CPU stage blends each channel by itself)
-	#if HAS_VULKAN && HAS_D3D12 {
+	#if HAS_METAL {
+		return false
+	} else #if HAS_VULKAN && HAS_D3D12 {
 		if is_vulkan(r) { return r.vk.can_dual || cpu_stage_active(r) }
 		return !slug
 	} else #if HAS_VULKAN {
@@ -395,6 +395,30 @@ Texture_Data :: struct {
 	mip_count: int,
 	canvas:    u8, // RGBA, 2D canvas: 0 not a canvas texture, else a CANVAS_TEX_* (see canvas_texture_objects)
 	version:   u64, // texture_version: a stamp of the renderer's, new at creation and at each write of its texels
+}
+
+@(private)
+Metal_Device :: struct {
+	gpu, queue, pipeline: rawptr,
+	name: [256]u8,
+	name_len: int,
+}
+
+// CAMetalLayer supports at most three drawables on macOS.
+@(private) METAL_MAX_DRAWABLES :: 3
+
+@(private)
+Metal_Present :: struct {
+	drawable, command: rawptr,
+	submitted: time.Monotonic_Instant,
+}
+
+@(private)
+Metal_Target :: struct {
+	texture: rawptr, // owned shared offscreen texture
+	command: rawptr, // owned command buffer for the latest offscreen frame
+	pending: [METAL_MAX_DRAWABLES]Metal_Present,
+	pending_count: int,
 }
 
 // All that is one window's: a Renderer has the one it draws to, a Surface one set aside, and surface_use exchanges the
@@ -435,6 +459,7 @@ Window_Target :: struct {
 	// window's own), not by the end of a stage nor after a new device (device-rest.md)
 	hidden:     bool,
 	d12_window: D12_Window, // Direct3D 12: the frame image, the back buffers
+	metal_target: Metal_Target,
 }
 
 Renderer :: struct {
@@ -475,9 +500,10 @@ Renderer :: struct {
 	software:         bool, // the device is a software one (Direct3D 12: WARP; Vulkan: lavapipe)
 	@(private) transient_vulkan: bool, // a worker cannot take the preload or overwrite the shared cache
 	half_float_offscreen: bool, // init_offscreen's `half_float`: the offscreen frame in half floats, as a translucent window's
-	backend: Backend, // the active backend of this renderer (D3D12 or Vulkan)
+	backend: Backend, // the active backend of this renderer
 	vk:      Vk_State, // the Vulkan backend; zero on the other backends
 	d12:     D12_State, // the Direct3D 12 backend; zero on the other backends
+	metal:   Metal_Device,
 	cpu:     Cpu_Stage, // the CPU stage and the CPU copies its rasteriser reads
 	failure: Init_Failure, // why the last init failed
 	first_present_noted: bool, // (the program's first, whichever window: a trace of its start)
@@ -823,6 +849,7 @@ targets_generation :: proc(r: ^Renderer) -> u64 { return r.targets_gen }
 @(private)
 acquire_pooled :: proc(r: ^Renderer, w, h: int, snapshot: bool, unorm: bool = false, mips: bool = false) -> Texture {
 	// (the CPU stage has no layers: trame:draw draws a layer's content plainly, with its alpha, when it gets none)
+	#if HAS_METAL { return 0 }
 	if cpu_stage_active(r) do return 0
 	if w <= 0 || h <= 0 || w > max_texture_size(r) || h > max_texture_size(r) { return 0 }
 	if mips && (snapshot || unorm || (w <= 1 && h <= 1)) do return 0
@@ -842,7 +869,9 @@ acquire_pooled :: proc(r: ^Renderer, w, h: int, snapshot: bool, unorm: bool = fa
 	ah    := min((h + TARGET_STEP - 1) / TARGET_STEP * TARGET_STEP, limit)
 	td    := Texture_Data {w = aw, h = ah, size = max(aw, ah), kind = snapshot ? .Snapshot: .Target, unorm = unorm && !snapshot, .mips}
 	made: bool
-	#if HAS_VULKAN && HAS_D3D12 {
+	#if HAS_METAL {
+		return 0
+	} else #if HAS_VULKAN && HAS_D3D12 {
 		made = is_vulkan(r) ?vk_target_objects(r, &td): d12_target_objects(r, &td)
 	} else #if HAS_VULKAN {
 		made = vk_target_objects(r, &td)
@@ -931,7 +960,9 @@ gpu_result :: proc(r: ^Renderer) -> (ms: f32, frame: int, ok: bool) {
 // True when the active device supports GPU timestamp queries.
 gpu_timestamps_supported :: proc(r: ^Renderer) -> bool {
 	if r == nil do return false
-	#if HAS_VULKAN && HAS_D3D12 {
+	#if HAS_METAL {
+		return false
+	} else #if HAS_VULKAN && HAS_D3D12 {
 		return is_vulkan(r) ?r.vk.can_timestamp: d12_timestamps(r)
 	} else #if HAS_VULKAN {
 		return r.vk.can_timestamp

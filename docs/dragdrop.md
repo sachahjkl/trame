@@ -2,6 +2,7 @@
 
 The API is the same on every system (`src/platform/dragdrop.fm`, `src/platform/pointer.fm`). Windows implements it
 (`dragdrop_win32.fm`: OLE; `pointer_win32.fm`: `WM_POINTER`), Linux too (`dragdrop_linux.fm`: `wl_data_device`, XDND).
+On macOS, AppKit exchanges local file URLs with Finder and other applications. See [the macOS protocol](macos-files.md).
 Other systems build with `dragdrop_stub.fm`, which answers "not supported" (`drop_target_enable` returns false,
 `drag_start` returns `ok = false`). `Pointer_*` events come on Windows (fingers and pens) and on Wayland (the pens of
 a tablet, `tablet_wl_linux.fm`; on X11, XInput 2 via `libxcb-xinput.so.0`, `x11_pen_linux.fm`).
@@ -28,6 +29,8 @@ for e in platform.poll_events(win, false) {
   Linux (X11 and Wayland) only at the drop, the source serving each type over a pipe or a selection: before it,
   `drop_types(win)` says the MIME types the drag offers (a program's own, `text/uri-list`...), which a target judges a
   drop by.
+- On macOS, `drop_data(win).files` holds the paths from `Drop_Enter` onward. AppKit uses a provisional effect until the
+  app calls `drop_set_effect`. If the app refuses the drop, it gets `Drop_Leave`.
 - The system asks synchronously what a drop would do; the app answers in its next frame with `drop_set_effect`. The
   window gives the system the app's last answer (nil = refused). This is what browsers do with their renderer.
   On Wayland, a changed answer goes to the active offer immediately, even if the pointer stops after entering the window.
@@ -56,6 +59,9 @@ effect, ok := platform.drag_start(win, d, {.Copy, .Link}, platform.Drag_Image{rg
 the drag was given up. Call it between frames, from the press-and-move that started the drag; an app that wants
 in-window drags without the system's loop handles those itself and calls `drag_start` when the pointer leaves the
 window. `drag_threshold(win)` is the distance the system uses before a press becomes a drag.
+
+On macOS, supply absolute paths in `Drag_Data.files` and start the drag while the left button is still held.
+AppKit shows a document icon. Native macOS drags support file URLs. The scripted test path can carry other data.
 
 ### A box dragged out (`ui.Drag_Out`)
 

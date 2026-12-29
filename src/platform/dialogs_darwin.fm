@@ -1,0 +1,112 @@
+#+build darwin
+#module platform
+
+base :: #import "../base"
+#import "std:strings"
+
+workspace_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+#foreign workspace_runtime {
+	@(link_name = "objc_msgSend") darwin_search_directories :: proc "c" (receiver, selector: rawptr, directory, domains: uint) -> rawptr ---
+	@(link_name = "objc_msgSend") darwin_select_file :: proc "c" (receiver, selector, path, root: rawptr) -> bool ---
+}
+
+@(private)
+darwin_file_manager :: proc() -> rawptr {
+	return darwin_object(darwin_class("NSFileManager"), darwin_sel("defaultManager"))
+}
+
+// NSURL resolves relative paths against the working directory. It does not interpret path bytes as URI escapes.
+@(private)
+darwin_local_file_url :: proc(path: string) -> rawptr {
+	if path == "" || strings.index_byte(path, 0) >= 0 do return nil
+	text := darwin_string(path)
+	if text == nil do return nil
+	return darwin_with_object(darwin_class("NSURL"), darwin_sel("fileURLWithPath:"), text)
+}
+
+@(private)
+darwin_clone_file_url_path :: proc(url: rawptr, allocator: Allocator) -> string {
+	path := darwin_file_path(url)
+	return strings.clone(path, allocator) or_else ""
+}
+
+// The current user's system folder. Call from a task and free the result with `allocator`.
+known_folder_path :: proc(k: Known_Folder, allocator: Allocator = context.allocator, loc := #caller_location) -> string {
+	if k == .None do return ""
+	base.blocking("platform.known_folder_path", loc)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	manager := darwin_file_manager()
+	if k == .Home {
+		return darwin_clone_file_url_path(darwin_object(manager, darwin_sel("homeDirectoryForCurrentUser")), allocator)
+	}
+
+	// NSSearchPathDirectory and NSUserDomainMask from Foundation's NSPathUtilities.h.
+	DOCUMENT_DIRECTORY :: 9
+	DESKTOP_DIRECTORY :: 12
+	DOWNLOADS_DIRECTORY :: 15
+	MOVIES_DIRECTORY :: 17
+	MUSIC_DIRECTORY :: 18
+	PICTURES_DIRECTORY :: 19
+	USER_DOMAIN_MASK :: 1
+	directory: uint = switch k {
+	case .Documents: DOCUMENT_DIRECTORY
+	case .Desktop: DESKTOP_DIRECTORY
+	case .Downloads: DOWNLOADS_DIRECTORY
+	case .Videos: MOVIES_DIRECTORY
+	case .Music: MUSIC_DIRECTORY
+	case .Pictures: PICTURES_DIRECTORY
+	case .Home, .None: return ""
+	}
+	urls := darwin_search_directories(manager, darwin_sel("URLsForDirectory:inDomains:"), directory, USER_DOMAIN_MASK)
+	return darwin_clone_file_url_path(darwin_object(urls, darwin_sel("firstObject")), allocator)
+}
+
+@(private = "file")
+darwin_workspace :: proc() -> rawptr {
+	return darwin_object(darwin_class("NSWorkspace"), darwin_sel("sharedWorkspace"))
+}
+
+@(private = "file")
+darwin_absolute_url :: proc(url: string) -> rawptr {
+	if url == "" || strings.index_byte(url, 0) >= 0 do return nil
+	text := darwin_string(url)
+	if text == nil do return nil
+	object := darwin_with_object(darwin_class("NSURL"), darwin_sel("URLWithString:"), text)
+	if darwin_object(object, darwin_sel("scheme")) == nil do return nil
+	return object
+}
+
+// Opens a URL with the system's handler. Call from a task.
+open_url :: proc(url: string, loc := #caller_location) -> bool {
+	base.blocking("platform.open_url", loc)
+	if base.restricted() do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	target := darwin_absolute_url(url)
+	return target != nil && darwin_bool_object(darwin_workspace(), darwin_sel("openURL:"), target)
+}
+
+// Opens a local file or folder with the system's handler. Call from a task.
+open_path :: proc(path: string, loc := #caller_location) -> bool {
+	base.blocking("platform.open_path", loc)
+	if base.restricted() do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	target := darwin_local_file_url(path)
+	return target != nil && darwin_bool_object(darwin_workspace(), darwin_sel("openURL:"), target)
+}
+
+// Selects a local file or folder in Finder. Call from a task.
+reveal_in_folder :: proc(path: string, loc := #caller_location) -> bool {
+	base.blocking("platform.reveal_in_folder", loc)
+	if base.restricted() do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	url := darwin_local_file_url(path)
+	if url == nil do return false
+	full_path := darwin_object(url, darwin_sel("path"))
+	if full_path == nil do return false
+	// An empty root reuses Finder's main viewer. This selector reports selection success.
+	return darwin_select_file(darwin_workspace(), darwin_sel("selectFile:inFileViewerRootedAtPath:"), full_path, darwin_string(""))
+}

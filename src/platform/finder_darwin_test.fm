@@ -1,0 +1,133 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:os"
+#import "std:testing"
+
+@(test)
+darwin_finder_keeps_distinct_batches_and_drops_other_urls :: proc(t: ^testing.T) {
+	heap := os.heap_allocator()
+	paths := []string {"/tmp/Été #1%.txt", "/tmp/資料 2.txt"}
+	pending: collections.Array([]string)
+	w, other: Window
+	defer darwin_destroy_file_view(&w)
+	defer darwin_destroy_file_view(&other)
+	pool := darwin_pool_push()
+	urls := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
+	web := darwin_with_object(darwin_class("NSURL"), darwin_sel("URLWithString:"), darwin_string("https://example.com/"))
+	for path in paths { darwin_set_object(urls, darwin_sel("addObject:"), darwin_file_url(path)) }
+	darwin_set_object(urls, darwin_sel("addObject:"), web)
+	names := darwin_with_object(darwin_class("NSArray"), darwin_sel("arrayWithObject:"), darwin_string("/tmp/third.txt"))
+	first := darwin_copy_paths(urls, true, heap)
+	second := darwin_copy_paths(names, false, heap)
+	darwin_pool_pop(pool)
+
+	first_ok := darwin_enqueue_documents(&pending, darwin_take_paths(&first))
+	second_ok := darwin_enqueue_documents(&pending, darwin_take_paths(&second))
+	defer {
+		for batch in collections.to_slice(&pending) { darwin_free_paths(batch, heap) }
+		collections.destroy(&pending)
+	}
+	if !testing.expect(t, first_ok && second_ok, "two pending requests") do return
+	testing.expect_value(t, len(take_open_documents(&w, heap)), 0)
+	if !testing.expect(t, darwin_move_documents(&w, &pending), "first document window receives the pending requests") do return
+	testing.expect_value(t, pending.count, 0)
+	received := take_open_documents(&w, heap)
+	defer darwin_free_paths(received, heap)
+	if testing.expect_value(t, len(received), 2) {
+		testing.expect_value(t, received[0], paths[0])
+		testing.expect_value(t, received[1], paths[1])
+	}
+	received_next := take_open_documents(&w, heap)
+	defer darwin_free_paths(received_next, heap)
+	if testing.expect_value(t, len(received_next), 1) {
+		testing.expect_value(t, received_next[0], "/tmp/third.txt")
+	}
+	testing.expect_value(t, len(take_open_documents(&w, heap)), 0)
+	testing.expect_value(t, len(take_open_documents(&other, heap)), 0)
+}
+
+@(test)
+darwin_drag_uses_the_appkit_copy_move_and_link_mask :: proc(t: ^testing.T) {
+	effects := Drop_Effects {.Copy, .Move, .Link}
+	testing.expect_value(t, darwin_drag_mask(effects), uint(19))
+	testing.expect_value(t, darwin_drop_effects(19), effects)
+	testing.expect_value(t, darwin_drop_effects(~uint(19)), Drop_Effects {})
+}
+
+@(test)
+darwin_drag_refusal_ends_with_leave :: proc(t: ^testing.T) {
+	Counts :: struct { enter, leave, drop: int }
+	w := open_window_offscreen("drag refusal", {100, 100})
+	if !testing.expect(t, w != nil, "open an offscreen window") do return
+	defer destroy_window(w)
+	seen: Counts
+	drop_sync_set(w, proc(user: rawptr, _: ^Window, event: Event) -> Maybe(Drop_Effect) {
+		counts := (^Counts)(user)
+		#partial switch event.kind {
+		case .Drop_Enter: counts.enter += 1
+		case .Drop_Leave: counts.leave += 1
+		case .Drop: counts.drop += 1
+		}
+		return nil
+	}, &seen)
+	data: Drag_Data
+	defer drag_data_destroy(&data)
+	_ = collections.append(&data.files, clone_string("/tmp/Été.txt"))
+	if !testing.expect(t, drag_script(w, {{pos = {30, 30}}}), "queue one in-window release") do return
+	effect, ok := drag_start(w, data, {.Copy})
+	testing.expect(t, ok, "the scripted drag ran")
+	testing.expect(t, effect == nil, "the target refused the drag")
+	testing.expect_value(t, seen.enter, 1)
+	testing.expect_value(t, seen.leave, 1)
+	testing.expect_value(t, seen.drop, 0)
+	testing.expect(t, !drop_active(w), "the destination is no longer active")
+}
+
+@(test)
+darwin_clipboard_keeps_file_order_and_text_on_one_pasteboard :: proc(t: ^testing.T) {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	board := darwin_object(darwin_class("NSPasteboard"), darwin_sel("pasteboardWithUniqueName"))
+	if !testing.expect(t, board != nil, "AppKit provides a temporary pasteboard") do return
+	defer darwin_send(board, darwin_sel("releaseGlobally"))
+	paths := []string {"/tmp/Été #1%.txt", "/tmp/資料 2.txt"}
+	item_text := "Résumé"
+	items := darwin_clip_items({text = item_text, html = "<b>Résumé</b>", files = paths})
+	if !testing.expect(t, items != nil && darwin_bool_object(board, darwin_sel("writeObjects:"), items), "write clipboard flavors together") do return
+	heap := os.heap_allocator()
+	files := darwin_pasteboard_paths(board, heap)
+	defer darwin_free_paths(files, heap)
+	if testing.expect_value(t, len(files), 2) {
+		testing.expect_value(t, files[0], paths[0])
+		testing.expect_value(t, files[1], paths[1])
+	}
+	text, text_ok := darwin_board_text(board, "public.utf8-plain-text", context.temp_allocator)
+	testing.expect(t, text_ok, "the native text flavor was present")
+	testing.expect_value(t, text, item_text)
+}
+
+@(test)
+darwin_clipboard_requests_run_in_order_when_polled :: proc(t: ^testing.T) {
+	w := open_window_offscreen("clipboard request", {1, 1})
+	if !testing.expect(t, w != nil, "open an offscreen window") do return
+	defer destroy_window(w)
+	defer clip_store_put({})
+	mutable := [3]u8 {'o', 'n', 'e'}
+	if !testing.expect(t, clipboard_set_later(w, {text = string(mutable[:])}), "queue the first write") do return
+	first := clipboard_request(w, .Text)
+	mutable[0] = 'd'
+	if !testing.expect(t, clipboard_set_later(w, {text = "two"}), "queue the second write") do return
+	second := clipboard_request(w, .Text)
+	testing.expect(t, first != 0 && second > first, "return distinct request IDs")
+	testing.expect_value(t, w.events.count, 0)
+	events := poll_events(w, false)
+	if !testing.expect_value(t, len(events), 2) do return
+	testing.expect_value(t, events[0].kind, Event_Kind.Clipboard_Data)
+	testing.expect_value(t, events[0].clipboard.id, first)
+	testing.expect_value(t, events[0].clipboard.text, "one")
+	testing.expect_value(t, events[1].kind, Event_Kind.Clipboard_Data)
+	testing.expect_value(t, events[1].clipboard.id, second)
+	testing.expect_value(t, events[1].clipboard.text, "two")
+}

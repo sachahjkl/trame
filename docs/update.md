@@ -2,6 +2,7 @@
 
 `#import "trame:update"` (or the relative path of the submodule). Pure Formula (`std:` and the toolkit's nothing else), any
 target; the placement of a new program is written for Windows and Linux.
+On macOS, the [HTTP transport](http.md) uses system libcurl. This does not add a macOS update format or install path.
 
 
 It checks what a release publishes and puts the new program in place of the running one. The `Updater` does all of it on a

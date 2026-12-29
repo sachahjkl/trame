@@ -92,6 +92,9 @@ serve_start :: proc(t: ^testing.T, count: int) -> ^Server {
 				switch path {
 				case "/file": answer = fmt.temp("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", len(FILE_BODY), FILE_BODY)
 				case "/moved": answer = fmt.temp("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", s.port)
+				case "/see-other": answer = "HTTP/1.1 303 See Other\r\nLocation: echo\r\nContent-Length: 16\r\nConnection: close\r\n\r\nredirect payload"
+				case "/wrong-scheme": answer = "HTTP/1.1 302 Found\r\nLocation: file:///nonexistent\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+				case "/truncated": answer = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\npartial"
 				case "/big": answer = fmt.temp("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n{}", (strings.repeat("x", 4096, context.temp_allocator) or_else ""))
 				case "/gzip":
 					// (gzip only when asked: a client that asked for nothing gets the plain text and says so)
@@ -150,10 +153,18 @@ serve_start :: proc(t: ^testing.T, count: int) -> ^Server {
 
 @(private = "file")
 serve_end :: proc(s: ^Server) {
-	thread.join(s.thread)
-	thread.destroy(s.thread)
-	(proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream { handle = _h }; socket.tcp_close(&_s) })(s.socket)
+	http_test_close_listener(s.socket, s.thread)
 	memory.free(s, context.allocator)
+}
+
+// On Linux, closing a listener alone does not wake the accept waiting on it.
+@(private)
+http_test_close_listener :: proc(handle: socket.Socket_Handle, worker: ^thread.Thread) {
+	stream := socket.Tcp_Stream {.handle}
+	_       = socket.shutdown(stream, .Both)
+	socket.tcp_close(&stream)
+	thread.join(worker)
+	thread.destroy(worker)
 }
 
 @(private = "file")
@@ -477,4 +488,45 @@ a_url_in_parts :: proc(t: ^testing.T) {
 	testing.expect(t, !ok, "a port")
 	_, ok = url_parse("file:///etc/passwd")
 	testing.expect(t, !ok)
+}
+
+#if target.OS == .Darwin {
+	@(test)
+	a_custom_method_follows_a_relative_303 :: proc(t: ^testing.T) {
+		s := serve_start(t, 3)
+		defer serve_end(s)
+		res, err := request("PUT", at(s, "/see-other"), {
+				headers   = {{"Content-Length", "4"}},
+				body      = transmute([]u8) string("data"),
+				max_bytes = 8,
+				timeout   = 5 * time.Second,
+			})
+		defer response_destroy(&res)
+		testing.expect_value(t, err, Error.None)
+		testing.expect_value(t, res.status, 201)
+		testing.expect_value(t, res.url, at(s, "/echo"))
+		testing.expect_value(t, string(res.body), "GET\n\n\n")
+		_, has_location := header_value(res.headers, "Location")
+		testing.expect(t, !has_location)
+
+		_, _, err = get(at(s, "/wrong-scheme"), {timeout = 5 * time.Second})
+		testing.expect_value(t, err, Error.Unreachable)
+	}
+
+	@(test)
+	a_truncated_body_is_a_transport_failure :: proc(t: ^testing.T) {
+		s := serve_start(t, 2)
+		defer serve_end(s)
+		req := Request {timeout = 5 * time.Second}
+		_, body, err := get(at(s, "/truncated"), req)
+		testing.expect_value(t, err, Error.Unreachable)
+		testing.expect(t, body == nil)
+
+		r        := received_make()
+		res, err := receive("GET", at(s, "/truncated"), req, on_received, &r)
+		defer response_destroy(&res)
+		testing.expect_value(t, err, Error.Unreachable)
+		testing.expect_value(t, res.status, 0)
+		testing.expect_value(t, string(collections.to_slice(&r.text)), "partial")
+	}
 }

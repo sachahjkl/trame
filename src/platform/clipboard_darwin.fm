@@ -1,0 +1,328 @@
+#+build darwin
+#module platform
+
+base :: #import "../base"
+#import "std:collections"
+#import "std:os"
+#import "std:slice"
+#import "std:strings"
+
+@(private) URI_PATHS_HAVE_DRIVES :: false
+@(private = "file") DARWIN_TEXT_TYPE :: "public.utf8-plain-text"
+@(private = "file") DARWIN_HTML_TYPE :: "public.html"
+@(private = "file") DARWIN_HTML_SOURCE_TYPE :: "software.froment.trame.html-source-url"
+@(private = "file") DARWIN_FILE_CUT_TYPE :: "software.froment.trame.file-cut"
+@(private = "file") DARWIN_PNG_TYPE :: "public.png"
+@(private = "file") DARWIN_JPEG_TYPE :: "public.jpeg"
+@(private = "file") DARWIN_BMP_TYPE :: "com.microsoft.bmp"
+@(private = "file") DARWIN_TIFF_TYPE :: "public.tiff"
+@(private = "file") DARWIN_BITMAP_PNG :: 4 // NSBitmapImageFileTypePNG.
+@(private = "file") DARWIN_CLIP_WATCH_SECONDS :: 0.25 // AppKit has no change notification for the general pasteboard.
+
+clipboard_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+#foreign clipboard_runtime {
+	@(link_name = "objc_msgSend") darwin_clip_bool_pair :: proc "c" (receiver, selector, first, second: rawptr) -> bool ---
+	@(link_name = "objc_msgSend") darwin_clip_object_pair :: proc "c" (receiver, selector, first, second: rawptr) -> rawptr ---
+	@(link_name = "objc_msgSend") darwin_clip_data :: proc "c" (receiver, selector: rawptr, bytes: rawptr, length: uint) -> rawptr ---
+	@(link_name = "objc_msgSend") darwin_clip_image_encoding :: proc "c" (receiver, selector: rawptr, kind: uint, properties: rawptr) -> rawptr ---
+	@(link_name = "objc_msgSend") darwin_clip_schedule_timer :: proc "c" (receiver, selector: rawptr, seconds: f64, target, action, info: rawptr, repeats: bool) -> rawptr ---
+}
+
+@(private = "file")
+darwin_clipboard :: proc() -> rawptr {
+	return darwin_object(darwin_class("NSPasteboard"), darwin_sel("generalPasteboard"))
+}
+
+@(private = "file")
+darwin_native_clipboard :: proc(w: ^Window) -> bool {
+	return w == nil || !w.offscreen
+}
+
+@(private)
+darwin_pasteboard_paths :: proc(board: rawptr, allocator: Allocator) -> []string {
+	paths := darwin_pasteboard_files(board, allocator)
+	return darwin_take_paths(&paths)
+}
+
+@(private)
+darwin_pasteboard_files :: proc(board: rawptr, allocator: Allocator) -> collections.Array(string) {
+	classes := darwin_with_object(darwin_class("NSArray"), darwin_sel("arrayWithObject:"), darwin_class("NSURL"))
+	urls := darwin_clip_object_pair(board, darwin_sel("readObjectsForClasses:options:"), classes, nil)
+	return darwin_copy_paths(urls, true, allocator)
+}
+
+@(private = "file")
+darwin_data_bytes :: proc(data: rawptr) -> []u8 {
+	length := int(darwin_unsigned(data, darwin_sel("length")))
+	if length <= 0 do return nil
+	bytes := ([^]u8)(darwin_object(data, darwin_sel("bytes")))
+	return bytes[:length]
+}
+
+@(private)
+darwin_board_text :: proc(board: rawptr, kind: string, allocator: Allocator) -> (text: string, ok: bool) {
+	object := darwin_with_object(board, darwin_sel("stringForType:"), darwin_string(kind))
+	if object == nil do return "", false
+	data := darwin_at_index(object, darwin_sel("dataUsingEncoding:"), DARWIN_UTF8_ENCODING)
+	if data == nil do return "", false
+	text = strings.clone(string(darwin_data_bytes(data)), allocator) or { return "", false }
+	return text, true
+}
+
+@(private = "file")
+darwin_board_image :: proc(board: rawptr) -> (bytes: []u8, mime: string) {
+	for kind, i in [DARWIN_PNG_TYPE, DARWIN_JPEG_TYPE, DARWIN_BMP_TYPE] {
+		data := darwin_with_object(board, darwin_sel("dataForType:"), darwin_string(kind))
+		if bytes = darwin_data_bytes(data); len(bytes) > 0 {
+			mimes := ["image/png", "image/jpeg", "image/bmp"]
+			return bytes, mimes[i]
+		}
+	}
+	// Some AppKit applications offer only TIFF. Convert it to the shared PNG reply format.
+	tiff := darwin_with_object(board, darwin_sel("dataForType:"), darwin_string(DARWIN_TIFF_TYPE))
+	if tiff == nil do return nil, ""
+	rep := darwin_with_object(darwin_class("NSBitmapImageRep"), darwin_sel("imageRepWithData:"), tiff)
+	properties := darwin_object(darwin_class("NSDictionary"), darwin_sel("dictionary"))
+	png := darwin_clip_image_encoding(rep, darwin_sel("representationUsingType:properties:"), DARWIN_BITMAP_PNG, properties)
+	return darwin_data_bytes(png), "image/png"
+}
+
+@(private = "file")
+darwin_board_contains :: proc(board: rawptr, kind: string) -> bool {
+	types := darwin_object(board, darwin_sel("types"))
+	return darwin_bool_object(types, darwin_sel("containsObject:"), darwin_string(kind))
+}
+
+@(private = "file")
+darwin_clip_formats :: proc(board: rawptr) -> Clipboard_Formats {
+	out: Clipboard_Formats
+	if darwin_board_contains(board, DARWIN_TEXT_TYPE) { out += {.Text} }
+	if darwin_board_contains(board, DARWIN_HTML_TYPE) { out += {.Html} }
+	if darwin_board_contains(board, DARWIN_FILE_URL_TYPE) { out += {.Files} }
+	for kind in [DARWIN_PNG_TYPE, DARWIN_JPEG_TYPE, DARWIN_BMP_TYPE, DARWIN_TIFF_TYPE] {
+		if darwin_board_contains(board, kind) { out += {.Image}; break }
+	}
+	return out
+}
+
+clipboard_sequence :: proc() -> u32 {
+	if darwin_app.object == nil do return clip.seq.load()
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	return u32(darwin_unsigned(darwin_clipboard(), darwin_sel("changeCount")))
+}
+
+clipboard_formats :: proc() -> Clipboard_Formats {
+	if darwin_app.object == nil do return clip_store_formats()
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	return darwin_clip_formats(darwin_clipboard())
+}
+
+clipboard_format_names :: proc(w: ^Window, allocator: Allocator = context.allocator) -> []string {
+	formats := clip_store_formats()
+	if darwin_native_clipboard(w) { formats = clipboard_formats() }
+	names := [Clipboard_Format]string {.Text = "text/plain", .Html = "text/html", .Image = "image/png", .Files = "text/uri-list"}
+	out := collections.array_make(string, 0, allocator)
+	for format in Clipboard_Format {
+		if format in formats { _ = collections.append(&out, clone_string(names[format], allocator)) }
+	}
+	return collections.to_slice(&out)
+}
+
+get_clipboard :: proc(w: ^Window, allocator: Allocator = context.allocator, loc := #caller_location) -> string {
+	if !darwin_native_clipboard(w) do return clip_store_text(allocator)
+	base.blocking("platform.get_clipboard", loc)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	text, _ := darwin_board_text(darwin_clipboard(), DARWIN_TEXT_TYPE, allocator)
+	return text
+}
+
+clipboard_get_image :: proc(w: ^Window, allocator: Allocator = context.allocator, loc := #caller_location) -> (img: Clipboard_Image, ok: bool) {
+	if !darwin_native_clipboard(w) do return clip_store_image(allocator)
+	base.blocking("platform.clipboard_get_image", loc)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	bytes, mime := darwin_board_image(darwin_clipboard())
+	if len(bytes) == 0 do return {}, false
+	return clipboard_image_decode(mime, bytes, allocator)
+}
+
+clipboard_get_html :: proc(w: ^Window, allocator: Allocator = context.allocator, loc := #caller_location) -> (html, source_url: string, ok: bool) {
+	if !darwin_native_clipboard(w) do return clip_store_html(allocator)
+	base.blocking("platform.clipboard_get_html", loc)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	board := darwin_clipboard()
+	html, ok = darwin_board_text(board, DARWIN_HTML_TYPE, allocator)
+	if ok { source_url, _ = darwin_board_text(board, DARWIN_HTML_SOURCE_TYPE, allocator) }
+	return
+}
+
+clipboard_get_files :: proc(w: ^Window, allocator: Allocator = context.allocator, loc := #caller_location) -> (paths: []string, ok: bool) {
+	if !darwin_native_clipboard(w) do return clip_store_files(allocator)
+	base.blocking("platform.clipboard_get_files", loc)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	paths = darwin_pasteboard_paths(darwin_clipboard(), allocator)
+	return paths, len(paths) > 0
+}
+
+clipboard_files_cut :: proc(w: ^Window) -> bool {
+	if !darwin_native_clipboard(w) do return clip_store_files_cut()
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	return darwin_board_contains(darwin_clipboard(), DARWIN_FILE_CUT_TYPE)
+}
+
+@(private)
+clip_request_start :: proc(w: ^Window, request: Clipboard_Reply) {
+	reply := request
+	if !darwin_native_clipboard(w) {
+		clip_store_reply(&reply)
+	} else {
+		heap := os.heap_allocator()
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		board := darwin_clipboard()
+		switch reply.format {
+		case .Text:
+			reply.text, reply.ok = darwin_board_text(board, DARWIN_TEXT_TYPE, heap)
+		case .Files:
+			reply.files = darwin_pasteboard_paths(board, heap)
+			reply.ok = len(reply.files) > 0
+			reply.cut = reply.ok && darwin_board_contains(board, DARWIN_FILE_CUT_TYPE)
+		case .Image:
+			bytes, mime := darwin_board_image(board)
+			if len(bytes) > 0 {
+				reply.data = slice.clone(bytes, heap) or_else nil
+				reply.ok = len(reply.data) > 0
+				if reply.ok { reply.mime = clone_string(mime, heap) }
+			}
+		case .Html:
+		}
+	}
+	clipboard_reply_queue(w, reply)
+}
+
+@(private = "file")
+darwin_item_text :: proc(item: rawptr, value, kind: string) -> bool {
+	if value == "" do return true
+	text := darwin_string(value)
+	return text != nil && darwin_clip_bool_pair(item, darwin_sel("setString:forType:"), text, darwin_string(kind))
+}
+
+// Prepare items before clearing the old pasteboard. Keeping the additional types on the first file item
+// lets AppKit read the file list and each other flavor after one write.
+@(private)
+darwin_clip_items :: proc(content: Clipboard_Content) -> rawptr {
+	items := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
+	first := darwin_object(darwin_class("NSPasteboardItem"), darwin_sel("new"))
+	defer darwin_release(first)
+
+	for path, index in content.files {
+		url := darwin_file_url(path)
+		if url == nil do return nil
+		item := first
+		if index > 0 { item = darwin_object(darwin_class("NSPasteboardItem"), darwin_sel("new")) }
+		uri := darwin_object(url, darwin_sel("absoluteString"))
+		written := uri != nil && darwin_clip_bool_pair(item, darwin_sel("setString:forType:"), uri, darwin_string(DARWIN_FILE_URL_TYPE))
+		if written { darwin_set_object(items, darwin_sel("addObject:"), item) }
+		if index > 0 { darwin_release(item) }
+		if !written do return nil
+	}
+	if !darwin_item_text(first, content.text, DARWIN_TEXT_TYPE) ||
+		!darwin_item_text(first, content.html, DARWIN_HTML_TYPE) ||
+		!darwin_item_text(first, content.source_url, DARWIN_HTML_SOURCE_TYPE) do return nil
+	if len(content.files) > 0 && content.files_cut && !darwin_item_text(first, "1", DARWIN_FILE_CUT_TYPE) do return nil
+	if preview, has := content.image.?; has {
+		bytes := png_encode(preview, context.temp_allocator)
+		if len(bytes) == 0 do return nil
+		data := darwin_clip_data(darwin_class("NSData"), darwin_sel("dataWithBytes:length:"), raw_data(bytes), uint(len(bytes)))
+		if data == nil || !darwin_clip_bool_pair(first, darwin_sel("setData:forType:"), data, darwin_string(DARWIN_PNG_TYPE)) do return nil
+	}
+	if len(content.files) == 0 && darwin_unsigned(darwin_object(first, darwin_sel("types")), darwin_sel("count")) > 0 {
+		darwin_set_object(items, darwin_sel("addObject:"), first)
+	}
+	return items
+}
+
+@(private)
+clip_set :: proc(w: ^Window, content: Clipboard_Content, confirm: bool) -> bool {
+	_ = confirm // NSPasteboard writes are synchronous.
+	if !darwin_native_clipboard(w) {
+		clip_store_put(content)
+		return true
+	}
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	items := darwin_clip_items(content)
+	if items == nil do return false
+	board := darwin_clipboard()
+	if board == nil do return false
+	_ = darwin_unsigned(board, darwin_sel("clearContents"))
+	if darwin_unsigned(items, darwin_sel("count")) == 0 do return true
+	return darwin_bool_object(board, darwin_sel("writeObjects:"), items)
+}
+
+clipboard_set :: proc(w: ^Window, content: Clipboard_Content) -> bool { return clip_set(w, content, confirm = true) }
+
+set_clipboard :: proc(w: ^Window, text: string) { _ = clipboard_set(w, {.text}) }
+
+@(nonblocking)
+clipboard_copy_later :: proc(w: ^Window, text: string) { _ = clipboard_set_later(w, {.text}) }
+
+clipboard_set_html :: proc(w: ^Window, html: string, text: string = "", source_url: string = "") -> bool {
+	return clipboard_set(w, {.text, .html, .source_url})
+}
+
+clipboard_set_image :: proc(w: ^Window, img: Clipboard_Image) -> bool { return clipboard_set(w, {image = img}) }
+
+clipboard_set_files :: proc(w: ^Window, paths: []string) -> bool { return clipboard_set(w, {files = paths}) }
+
+clipboard_watch :: proc(w: ^Window, on: bool) -> bool {
+	if w == nil do return !on
+	if w.offscreen do return true
+	if !on {
+		if w.clip_timer != nil {
+			darwin_send(w.clip_timer, darwin_sel("invalidate"))
+			darwin_release(w.clip_timer)
+			w.clip_timer = nil
+		}
+		return true
+	}
+	if w.native.view == nil do return false
+	if w.clip_timer != nil do return true
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	w.clip_watch_seen = clipboard_sequence()
+	timer := darwin_clip_schedule_timer(darwin_class("NSTimer"), darwin_sel("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"),
+		DARWIN_CLIP_WATCH_SECONDS, w.native.view, darwin_sel("trameClipboardTimer:"), nil, true)
+	w.clip_timer = darwin_retain(timer)
+	return w.clip_timer != nil
+}
+
+clipboard_changed :: proc(w: ^Window) -> bool {
+	if w == nil do return false
+	seen := w.offscreen ?clip.seq.load(): clipboard_sequence()
+	if w.clip_seen_valid && w.clip_seen == seen do return false
+	w.clip_seen, w.clip_seen_valid = seen, true
+	return true
+}
+
+@(private = "file")
+darwin_clipboard_tick :: proc "c" (view: rawptr, _: rawptr, timer: rawptr) {
+	context = {}
+	w := darwin_window_from_view(view)
+	if w == nil || w.closed || w.clip_timer != timer do return
+	seen := clipboard_sequence()
+	if seen == w.clip_watch_seen do return
+	w.clip_watch_seen = seen
+	wake(w)
+}
+
+@(private)
+darwin_register_clipboard_methods :: proc(view_class: rawptr) -> bool {
+	return darwin_method(view_class, "trameClipboardTimer:", cast(rawptr)darwin_clipboard_tick, "v@:@")
+}

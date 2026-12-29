@@ -235,8 +235,7 @@ Vulkan is Linux's only renderer, and wgpu-native is gone from every system.
   `vk_prewarm`) transfer their validation messages back to the caller thread so validation errors there fail tests too.
   `tk desktop_tests` runs the windows of every Linux backend on Vulkan. `tests/no_graphics` checks the sentence of a machine without
   Vulkan and a window drawn by lavapipe.
-- **macOS** has no renderer that draws: it compiles the Vulkan backend (`-target:darwin_arm64` checks), with no Metal surface.
-  A window there needs MoltenVK (ROADMAP).
+- **macOS** uses a [Metal layer owned by AppKit](macos.md). The window and the renderer share its lifetime.
 - **Windows** draws with the Vulkan backend too (`-define:TOOLKIT_RENDER=vulkan`): below.
 
 ## Windows' Vulkan as built

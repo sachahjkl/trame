@@ -1,0 +1,156 @@
+#module platform
+
+// Screen positions use the AppKit desktop origin with a top-down axis. Sizes use the window's backing scale.
+darwin_screen_rect :: proc(rect: Darwin_Rect, desktop_top, scale: f64) -> [4]int {
+	return {int(rect.origin.x), int(desktop_top - rect.origin.y - rect.size.height),
+		int(rect.size.width * scale + 0.5), int(rect.size.height * scale + 0.5)}
+}
+
+darwin_screen_frame :: proc(rect: [4]int, desktop_top, scale: f64) -> Darwin_Rect {
+	width, height := f64(rect[2]) / scale, f64(rect[3]) / scale
+	return {{f64(rect[0]), desktop_top - f64(rect[1]) - height}, {width, height}}
+}
+
+darwin_primary_screen :: proc() -> rawptr {
+	screens := darwin_object(darwin_class("NSScreen"), darwin_sel("screens"))
+	if darwin_unsigned(screens, darwin_sel("count")) == 0 do return nil
+	return darwin_at_index(screens, darwin_sel("objectAtIndex:"), 0)
+}
+
+darwin_desktop_top :: proc() -> f64 {
+	screen := darwin_primary_screen()
+	if screen == nil do return 0
+	rect := darwin_rect(screen, darwin_sel("frame"))
+	return rect.origin.y + rect.size.height
+}
+
+darwin_refresh_geometry :: proc(w: ^Window) {
+	top := darwin_desktop_top()
+	scale := f64(w.dpi_scale)
+	frame := darwin_rect(w.window, darwin_sel("frame"))
+	view := darwin_rect_object(w.view, darwin_sel("convertRect:toView:"), darwin_rect(w.view, darwin_sel("bounds")), nil)
+	client := darwin_rect_rect(w.window, darwin_sel("convertRectToScreen:"), view)
+	w.frame_rect = darwin_screen_rect(frame, top, scale)
+	w.outer_position = [2]int {w.frame_rect[0], w.frame_rect[1]}
+	client_rect := darwin_screen_rect(client, top, scale)
+	w.client_position = [2]int {client_rect[0], client_rect[1]}
+
+	screen := darwin_object(w.window, darwin_sel("screen"))
+	if screen == nil do return
+	screen_rect := darwin_rect(screen, darwin_sel("frame"))
+	w.screen_size = {int(screen_rect.size.width * scale + 0.5), int(screen_rect.size.height * scale + 0.5)}
+	max_hz := u32(darwin_unsigned(screen, darwin_sel("maximumFramesPerSecond")))
+	hz := max_hz > 0 ?max_hz: DISPLAY_FALLBACK_HZ
+	if w.display.monitor != screen || w.display.numerator != hz || w.display.serial == 0 {
+		w.display = {monitor = screen, hz = f64(hz), max_hz = f64(hz), numerator = hz, denominator = 1, serial = w.display.serial + 1}
+		// maximumFramesPerSecond is a ceiling on a variable-refresh display.
+		w.display.source = max_hz == 0 ? .Default: .Mode
+	}
+}
+
+get_placement :: proc(w: ^Window) -> Placement {
+	if w == nil do return {}
+	if w.offscreen do return {rect = w.off_place}
+	return {rect = w.restore_rect == {} ?w.frame_rect: w.restore_rect, maximized = w.maximized}
+}
+
+set_placement :: proc(w: ^Window, p: Placement) {
+	if w == nil || p.rect[2] <= 0 || p.rect[3] <= 0 do return
+	if w.offscreen {
+		w.off_place = p.rect
+		w.size = {p.rect[2], p.rect[3]}
+		return
+	}
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	frame := darwin_screen_frame(p.rect, darwin_desktop_top(), f64(w.dpi_scale))
+	darwin_set_rect_display(w.window, darwin_sel("setFrame:display:"), frame, true)
+	darwin_refresh_window(w)
+	if p.maximized != w.maximized do toggle_maximize(w)
+}
+
+move_window :: proc(w: ^Window, x, y: int) {
+	if w == nil do return
+	if w.offscreen {
+		w.off_place[0], w.off_place[1] = x, y
+		return
+	}
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_set_point(w.window, darwin_sel("setFrameTopLeftPoint:"), {f64(x), darwin_desktop_top() - f64(y)})
+	darwin_refresh_window(w)
+}
+
+client_origin :: proc(w: ^Window) -> [2]int { return client_origin_cached(w).? or_else [2]int {} }
+positions_known :: proc(w: ^Window) -> bool { return client_origin_cached(w) != nil }
+
+outer_rect :: proc(w: ^Window) -> [4]int {
+	if w == nil do return {}
+	return w.offscreen ?w.off_place: w.frame_rect
+}
+
+monitor_size :: proc(w: ^Window) -> [2]int {
+	if w != nil && !w.offscreen do return w.screen_size
+	return virtual_screen().size
+}
+
+window_output_name :: proc(_: ^Window) -> string { return "" }
+
+overlay_move :: proc(w: ^Window, area: [4]int) -> bool {
+	if !is_overlay(w) do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	top := darwin_desktop_top()
+	rect: Darwin_Rect
+	if area[2] > 0 && area[3] > 0 {
+		rect = darwin_screen_frame(area, top, 1)
+	} else {
+		screen := darwin_object(darwin_class("NSScreen"), darwin_sel("mainScreen"))
+		if screen == nil do return false
+		rect = darwin_rect(screen, darwin_sel("frame"))
+	}
+	darwin_set_rect_display(w.window, darwin_sel("setFrame:display:"), rect, true)
+	darwin_refresh_window(w)
+	return true
+}
+
+display_info :: proc(w: ^Window) -> Display_Info {
+	if w != nil {
+		if w.offscreen do return offscreen_display(w)
+		if w.display.hz > 0 do return w.display
+	}
+	return {hz = DISPLAY_FALLBACK_HZ, max_hz = DISPLAY_FALLBACK_HZ, numerator = DISPLAY_FALLBACK_HZ, denominator = 1, source = .Default}
+}
+
+display_invalidate :: proc(w: ^Window) {
+	if w == nil || w.offscreen do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_refresh_geometry(w)
+}
+
+display_live_hz :: proc(w: ^Window) -> (f64, bool) {
+	info := display_info(w)
+	return info.hz, info.source != .Default
+}
+
+darwin_dark: Atomic(bool)
+
+darwin_preferences_refresh :: proc() {
+	if darwin_app.object == nil do return
+	appearance := darwin_object(darwin_app.object, darwin_sel("effectiveAppearance"))
+	name := darwin_utf8(darwin_object(appearance, darwin_sel("name")))
+	dark := name == "NSAppearanceNameDarkAqua" || name == "NSAppearanceNameAccessibilityHighContrastDarkAqua"
+	if darwin_dark.exchange(dark) != dark do color_scheme_bump()
+	workspace := darwin_object(darwin_class("NSWorkspace"), darwin_sel("sharedWorkspace"))
+	animations_set(!darwin_bool(workspace, darwin_sel("accessibilityDisplayShouldReduceMotion")))
+}
+
+dark_mode_preferred :: proc(loc := #caller_location) -> bool {
+	_ = loc
+	color_scheme_watch()
+	return darwin_dark.load()
+}
+
+@(private) color_scheme_watch :: proc() {}
+@(private) animations_watch :: proc() {}

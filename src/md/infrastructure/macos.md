@@ -1,0 +1,53 @@
+# Trame on Apple Silicon
+
+The first boundary test is the same `examples/hello` that runs on Linux and Windows.
+It exercises a real host, glyphs, editable text and a button. An offscreen quad alone cannot test
+AppKit ownership, presentation or text input.
+
+Formula emits a Darwin arm64 Mach-O object. Apple Clang links the object against the SDK and the
+Rust text archive. This uses the SDK's framework stubs and the system C runtime.
+Cargo names the arm64 target explicitly. Its output and stamp live under `build/native/darwin-arm64`.
+A Linux source stamp cannot qualify an archive for this cache.
+
+AppKit owns the application event queue. A window owns its view and its CAMetalLayer.
+The renderer borrows the layer through `Surface_Handles.surface` with backend `.Metal`.
+Destroy the rendering surface before the window. Convert points to backing pixels at the view boundary.
+Update the drawable size when the window changes screens, even if its size in points stays constant.
+
+The main thread owns NSApplication, the native windows and their event queues.
+Each platform poll drains AppKit events for all windows, then returns only the caller's events.
+A worker posts one application-defined wake event per pending window wake.
+Closing a native window and quitting from the application menu request closure from the host.
+AppKit keeps each window open until the host decides to destroy it.
+
+Keep application shortcuts separate from committed text. AppKit interprets key events for the input method.
+Command invokes the shared Ctrl bindings. The native Edit menu uses the same bindings.
+The view implements NSTextInputClient and converts marked-text offsets from UTF-16 to UTF-8.
+The app draws the preedit. AppKit uses the caret rectangle to place its candidate window.
+Copy paths from file URLs before the autorelease pool drains. Finder can open a document before the
+first window exists. Queue the request until a window can receive it. A drop retains its destination.
+
+Keep Finder document requests separate from drag events. Deliver each Finder batch to the key window.
+AppKit asks for a drag effect before the next frame, so give it the last answer from the destination.
+A local drop can ask its destination directly while the source waits.
+
+Use file URLs for both the drag pasteboard and the general pasteboard. This preserves order and
+leaves URL escaping to Foundation. Keep clipboard requests in the window command queue so a build
+does not enter AppKit. Compare pasteboard change counts because AppKit sends no clipboard notification.
+
+Known folders, file opening, Finder reveal and Trash are worker operations. Foundation supplies
+the current user's folders without creating them. NSWorkspace selects the item itself in Finder
+and returns the result of that request. These calls do not depend on a Trame window or the AppKit pump.
+Keep the native dialog stubs until their panels can run on the AppKit thread and report completion
+to the worker without blocking the pump.
+
+Let Foundation choose the Trash and resolve name collisions. Use its returned URL for undo.
+Copy the path before releasing the autorelease pool. A failed Trash operation never falls back
+to deletion. Undo must leave an occupied destination intact.
+
+Use Metal directly. A Vulkan translation layer adds a second runtime and another surface lifetime.
+Keep Bento as the shader source. Check actual output pixels as well as command completion.
+
+Package one signed application. Test a copy from the mounted disk image after detaching it.
+This catches dependencies on the build directory and on the installer volume.
+Only isolated macOS runners can opt into the desktop test.

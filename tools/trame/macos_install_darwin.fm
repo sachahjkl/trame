@@ -1,0 +1,78 @@
+#+build darwin
+#module trame
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+time :: #import "std:temporal"
+toolbox :: #import "../../src/toolbox"
+
+MACOS_DISK_IMAGE_TOOL :: "/usr/bin/hdiutil"
+MACOS_RUNNER_VERSION :: "26." // The isolated desktop test targets the macos-26 runner image.
+// A debug app on a shared runner has time to open a first window, check it and exit.
+MACOS_LAUNCH_LIMIT :: 60 * time.Second
+
+macos_launch_runner :: proc() -> bool {
+	a := context.temp_allocator
+	if os.get_env("GITHUB_ACTIONS", a) != "true" || os.get_env("RUNNER_OS", a) != "macOS" do return false
+	version, code := toolbox.capture({"/usr/bin/sw_vers", "-productVersion"})
+	return code == 0 && strings.has_prefix(strings.trim_space(version), MACOS_RUNNER_VERSION)
+}
+
+macos_install_test :: proc(p: MacOS_Package, image, app_name: string) -> (why: string) {
+	if !toolbox.run({MACOS_DISK_IMAGE_TOOL, "verify", image}) do return "hdiutil verify failed"
+	root := os.make_directory_temp("", "trame-macos-install-*", context.temp_allocator) or { return "cannot create the installation test directory" }
+	mount := join({root, "volume"})
+	installed := join({root, MACOS_APPLICATIONS_LINK})
+	attached := false
+	defer {
+		// If attach failed partway, removing an empty mount directory is safe.
+		// If it is in use, detach the image before any recursive cleanup.
+		if !attached {
+			if err := os.remove(mount); err != .None && err != .Not_Found do attached = true
+		}
+		if attached {
+			if toolbox.run({MACOS_DISK_IMAGE_TOOL, "detach", "-force", mount}) {
+				attached = false
+			} else {
+				_ = os.write_standard_error(fmt.temp("The installation test directory remains at {}\n", root))
+			}
+		}
+		if !attached do _ = os.remove_all(root)
+	}
+	if os.make_directory(mount) != .None || os.make_directory(installed) != .None do return "cannot prepare the installation test directory"
+	if !toolbox.run({MACOS_DISK_IMAGE_TOOL, "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, image}) {
+		return "hdiutil attach failed"
+	}
+	attached = true
+	if link, err := os.read_link(join({mount, MACOS_APPLICATIONS_LINK}), context.temp_allocator); err != .None || link != MACOS_APPLICATIONS {
+		return "the mounted disk image has no valid Applications link"
+	}
+	bundle := join({mount, app_name})
+	copy := join({installed, app_name})
+	if !toolbox.run({"/usr/bin/ditto", bundle, copy}) do return "cannot install the app from the mounted disk image"
+	if !toolbox.run({MACOS_DISK_IMAGE_TOOL, "detach", mount}) do return "hdiutil detach failed"
+	attached = false
+	if why = macos_verify_signature(copy); why != "" do return
+	if p.launch_argument != "" do return macos_launch_test(copy, root, p.executable, p.launch_argument)
+	return ""
+}
+
+macos_launch_test :: proc(app, root, executable, argument: string) -> string {
+	home := join({root, "home"})
+	temp := join({root, "tmp"})
+	if os.make_directory(home) != .None || os.make_directory(temp) != .None do return "cannot prepare the launch test directories"
+	// Do not inherit the build's working directory, PATH, library paths or settings.
+	binary := join({app, MACOS_EXECUTABLES, executable})
+	command := ["/usr/bin/env", "-i", fmt.temp("HOME={}", home), fmt.temp("TMPDIR={}", temp), "PATH=/usr/bin:/bin", binary, argument]
+	child := os.process_start({
+		command = command[:], working_dir = home, kill_tree = true,
+		stdout = os.stdout, stderr = os.stderr,
+	}) or { return fmt.temp("cannot launch {}", binary) }
+	state, err := os.process_wait(&child, MACOS_LAUNCH_LIMIT)
+	close_err := os.process_close(&child)
+	if err == .Timeout do return fmt.temp("installed app did not exit within {} seconds", MACOS_LAUNCH_LIMIT / time.Second)
+	if err != .None || close_err != .None || !state.exited do return "could not collect the installed app process"
+	if state.exit_code != 0 do return fmt.temp("installed app exited with code {}", state.exit_code)
+	return ""
+}

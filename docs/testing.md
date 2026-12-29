@@ -12,6 +12,13 @@ Run `./build/run_tests buttons_optimized` to check rounded button layout with Fo
 This step builds only `tests/scenarios/rounded_ends_test.fm` and runs it offscreen on Linux and Windows.
 The debug `scenarios` step also runs this file as part of the full package.
 
+## Check AppKit and Metal (Apple Silicon)
+
+On an isolated `macos-26` GitHub runner, run `./build/trame desktop_tests appkit`.
+The command builds Hello and checks the platform, Metal pixels and package metadata.
+Hello must display a frame with interface content within ten seconds.
+The [installation test](macos-package.md) repeats this check after ejecting the disk image.
+
 ## Find copied procedures
 
 Run `./build/trame hygiene` before committing a change to the toolkit or its tools.
