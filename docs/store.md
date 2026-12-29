@@ -43,6 +43,12 @@ These procedures copy the request and return without taking the store mutex or w
 The worker applies accepted requests in order. A false result means the worker did not accept the request.
 Call `flush` outside the frame before reading back queued changes. Call `close` after the last producer stops.
 
+On a worker, `prepare_close(s, claim, user)` waits for publication and asks `claim(user)` to retire the store.
+The claim must only check and update in-memory ownership. It runs under the saver mutex.
+Return true only when no producer can submit another change.
+If the claim succeeds, the saver starts no more writes. Call `close` to join and release it.
+If the claim fails, the store stays open. Use `writer_prepare_close` with a `Writer`.
+
 ## When it reads, when it writes
 
 `open` and `open_queued` read on the calling thread. If the first frame needs the values, open the store

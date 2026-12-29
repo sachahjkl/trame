@@ -1,0 +1,168 @@
+#module ui
+
+fmt :: #import "std:format"
+#import "std:collections"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:testing"
+#import "std:threads"
+time :: #import "std:temporal"
+#import "../fsx"
+#import "../store"
+
+@(private = "file") STORAGE_TEST_WAIT :: 5 * time.Second
+
+@(private = "file")
+Storage_Test_Write :: struct {
+	entered, proceed: sync.Futex,
+	passed: Atomic(bool),
+}
+
+@(private = "file")
+storage_test_signal :: proc(flag: ^sync.Futex) {
+	flag.store(1, .Release)
+	sync.futex_signal(flag)
+}
+
+@(private = "file")
+storage_test_wait :: proc(flag: ^sync.Futex) -> bool {
+	start := time.monotonic_now()
+
+	for flag.load(.Acquire) == 0 {
+		left := STORAGE_TEST_WAIT - time.monotonic_since(start)
+		if left <= 0 do return false
+		_ = sync.futex_wait_with_timeout(flag, 0, left)
+	}
+
+	return true
+}
+
+@(private = "file")
+storage_test_hold_write :: proc(user: rawptr, _: []byte, data: []byte, out: ^strings.Builder) {
+	gate := (^Storage_Test_Write)(user)
+	storage_test_signal(&gate.entered)
+	gate.passed.store(storage_test_wait(&gate.proceed), .Release)
+	_, _ = strings.builder_write_bytes(out, data)
+}
+
+@(private = "file")
+Storage_Test_Close :: struct {
+	close: Storage_Close,
+	done:  sync.Futex,
+}
+
+@(private = "file")
+storage_test_finish :: proc(data: rawptr) {
+	w := (^Storage_Test_Close)(data)
+	storage_close_finish(&w.close)
+	storage_test_signal(&w.done)
+}
+
+@(test)
+storage_close_views_reopen_while_the_first_write_is_held :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-views-close", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/views.dat", root)
+	views, reopened: Views
+	defer views_destroy(&views)
+	defer views_destroy(&reopened)
+	views_init(&views, {.path})
+	stable := views.memory.file
+	if !testing.expect(t, stable != nil) do return
+	gate: Storage_Test_Write
+	saver := &stable.store.saver
+	sync.mutex_lock(&saver.mutex)
+	saver.merge, saver.merge_user = storage_test_hold_write, &gate
+	sync.mutex_unlock(&saver.mutex)
+	testing.expect(t, view_storage_set(&views.memory, "value", "first", context.allocator))
+
+	work: Storage_Test_Close
+	views_destroy_begin(&views, &work.close)
+	testing.expect(t, views.memory.file == nil && work.close.head != nil)
+	worker := threads.create_and_start_with_data(&work, storage_test_finish)
+	if !testing.expect(t, worker != nil) {
+		storage_test_signal(&gate.proceed)
+		storage_close_finish(&work.close)
+		return
+	}
+	defer {
+		storage_test_signal(&gate.proceed)
+		threads.join(worker)
+		_ = threads.destroy(worker)
+	}
+	if !testing.expect(t, storage_test_wait(&gate.entered)) do return
+	views_init(&reopened, {.path})
+	testing.expect(t, reopened.memory.file == stable)
+	before, _ := view_storage_get(&reopened.memory, "value")
+	testing.expect_value(t, before, "first")
+	testing.expect(t, view_storage_set(&reopened.memory, "value", "second", context.allocator))
+	joined: Storage_Close
+	views_destroy_begin(&reopened, &joined)
+	testing.expect(t, joined.head == nil && work.done.load(.Acquire) == 0)
+	storage_test_signal(&gate.proceed)
+	if !testing.expect(t, storage_test_wait(&work.done)) do return
+	testing.expect(t, gate.passed.load(.Acquire))
+	data, _ := fsx.read_all(path, context.temp_allocator)
+	testing.expect_value(t, string(data), "value\tsecond\n")
+}
+
+@(test)
+storage_close_palette_reuses_the_unread_baseline_after_reopen :: proc(t: ^testing.T) {
+	// With the chores stopped, the read and save submissions are refused. The close still owns the data.
+	if !testing.expect(t, chores_stop()) do return
+	root, err := os.make_directory_temp("", "trame-palette-close", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path    := fmt.temp("{}/choices.dat", root)
+	stamp   := choice_now()
+	initial := transmute([]byte) fmt.temp("{}\n3\t{}\topen\n", CHOICE_FILE_HEADER, stamp)
+	if !testing.expect(t, fsx.write_atomic(path, initial)) do return
+	s: State
+	defer task_box_shut(&s)
+	p, reopened: Command_Palette
+	defer palette_destroy(&p)
+	defer palette_destroy(&reopened)
+	palette_memory_open(&p, &s, path)
+	stable := p.memory
+	if !testing.expect(t, stable != nil) do return
+	testing.expect(t, !stable.loaded)
+	choice_note(stable, "open", stamp)
+	gate: Storage_Test_Write
+	store.writer_open(&stable.writer, path, allocator = os.heap_allocator())
+	store.writer_put_merged(&stable.writer, initial, storage_test_hold_write, &gate)
+	defer storage_test_signal(&gate.proceed)
+	if !testing.expect(t, storage_test_wait(&gate.entered)) do return
+
+	work: Storage_Test_Close
+	palette_destroy_begin(&p, &work.close)
+	testing.expect(t, p.memory == nil && work.close.head != nil)
+	worker := threads.create_and_start_with_data(&work, storage_test_finish)
+	if !testing.expect(t, worker != nil) {
+		storage_test_signal(&gate.proceed)
+		storage_close_finish(&work.close)
+		return
+	}
+	defer {
+		storage_test_signal(&gate.proceed)
+		threads.join(worker)
+		_ = threads.destroy(worker)
+	}
+	palette_memory_open(&reopened, &s, path)
+	testing.expect(t, reopened.memory == stable)
+	choice_note(reopened.memory, "open", stamp)
+	choice_note(reopened.memory, "new", stamp)
+	joined: Storage_Close
+	palette_destroy_begin(&reopened, &joined)
+	testing.expect(t, joined.head == nil && work.done.load(.Acquire) == 0)
+	storage_test_signal(&gate.proceed)
+	if !testing.expect(t, storage_test_wait(&work.done)) do return
+	testing.expect(t, gate.passed.load(.Acquire))
+	data, _ := fsx.read_all(path, context.temp_allocator)
+	memory: Choice_Memory
+	defer choice_memory_close(&memory)
+	testing.expect(t, choice_memory_merge(&memory, string(data), stamp))
+	testing.expect_value(t, (collections.get(&memory.entries, "open") or_else {}).count, 5)
+	testing.expect_value(t, (collections.get(&memory.entries, "new") or_else {}).count, 1)
+}

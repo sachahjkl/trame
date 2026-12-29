@@ -5,39 +5,93 @@ store :: #import "../store"
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
+#import "std:sync"
 
 @(private)
 View_Storage :: struct {
-	entries:    collections.Array(store.Entry),
-	index:      collections.Map(string, int),
-	persistent: bool,
-	file:       store.Store,
+	local: View_Values,
+	file:  ^View_File,
+}
+
+@(private = "file")
+View_Values :: struct {
+	entries: collections.Array(store.Entry),
+	index:   collections.Map(string, int),
+}
+
+@(private = "file")
+View_File :: struct {
+	path:     string,
+	values:   View_Values,
+	store:    store.Store,
+	refs:     int,
+	revision: u64,
+	queued:   bool,
+	close:    Storage_Close_Node,
+}
+
+@(private = "file")
+view_storage_registry: struct {
+	mutex: sync.Mutex,
+	files: collections.Map(string, ^View_File),
 }
 
 // Restore the initial snapshot before any view opens. The file is owned by the drain after this point.
 @(private)
-view_storage_open :: proc(storage: ^View_Storage, path: string, allocator: Allocator) {
+view_storage_open :: proc(storage: ^View_Storage, path: string) {
 	if path == "" do return
-	_ = store.open_queued(&storage.file, path, os.heap_allocator())
+	registry := &view_storage_registry
+	sync.mutex_lock(&registry.mutex)
+	if file, found := collections.get(&registry.files, path); found {
+		file.refs   += 1
+		storage.file = file
+		sync.mutex_unlock(&registry.mutex)
+		return
+	}
+	heap := os.heap_allocator()
+	file := memory.new(View_File, heap) or { sync.mutex_unlock(&registry.mutex); return }
+	file.path = strings.clone(path, heap) or {
+		sync.mutex_unlock(&registry.mutex)
+		memory.free(file, heap)
+		return
+	}
+	file.refs = 1
+	if registry.files.allocator.procedure == nil { registry.files.allocator = heap }
+	err := collections.set(&registry.files, file.path, file)
+	sync.mutex_unlock(&registry.mutex)
+	if err != .None {
+		memory.free(file.path, heap)
+		memory.free(file, heap)
+		return
+	}
+	// The interface owns the snapshot. Its first startup read never holds the registry lock.
+	_ = store.open_queued(&file.store, file.path, heap)
 
-	for entry in store.list(&storage.file) {
-		_ = view_storage_set(storage, entry.key, entry.value, allocator)
+	for entry in store.list(&file.store) {
+		_, _ = view_values_set(&file.values, entry.key, entry.value, heap)
 	}
 
-	storage.persistent = true
+	storage.file = file
+}
+
+@(private = "file")
+view_storage_values :: proc(storage: ^View_Storage) -> ^View_Values {
+	return storage.file != nil ? & storage.file.values: &storage.local
 }
 
 @(private)
 view_storage_get :: proc(storage: ^View_Storage, key: string) -> (string, bool) {
-	index := collections.get(&storage.index, key) or { return "", false }
-	return (strings.clone(storage.entries.data[index].value, context.temp_allocator) or_else ""), true
+	values := view_storage_values(storage)
+	index  := collections.get(&values.index, key) or { return "", false }
+	return (strings.clone(values.entries.data[index].value, context.temp_allocator) or_else ""), true
 }
 
 @(private)
 view_storage_keys :: proc(storage: ^View_Storage) -> []string {
-	keys := memory.make_slice(string, storage.entries.count, context.temp_allocator) or_else nil
+	values := view_storage_values(storage)
+	keys   := memory.make_slice(string, values.entries.count, context.temp_allocator) or_else nil
 
-	for entry, index in collections.to_slice(&storage.entries) {
+	for entry, index in collections.to_slice(&values.entries) {
 		keys[index] = strings.clone(entry.key, context.temp_allocator) or_else ""
 	}
 
@@ -46,52 +100,131 @@ view_storage_keys :: proc(storage: ^View_Storage) -> []string {
 
 @(private)
 view_storage_set :: proc(storage: ^View_Storage, key, value: string, allocator: Allocator) -> bool {
-	if key == "" || strings.index_any(key, "\t\r\n") >= 0 || strings.index_any(value, "\r\n") >= 0 do return false
-	if storage.entries.allocator.procedure == nil {
-		storage.entries = collections.array_make(store.Entry, 0, allocator)
-		storage.index   = collections.map_make(string, int, 0, allocator)
+	if file := storage.file; file != nil {
+		ok, changed := view_values_set(&file.values, key, value, os.heap_allocator())
+		return ok && (!changed || store.set_later(&file.store, key, value))
 	}
-	if index, found := collections.get(&storage.index, key); found {
-		entry := &storage.entries.data[index]
-		if entry.value == value do return true
-		copy := strings.clone(value, allocator) or { return false }
+	ok, _ := view_values_set(&storage.local, key, value, allocator)
+	return ok
+}
+
+@(private = "file")
+view_values_set :: proc(values: ^View_Values, key, value: string, allocator: Allocator) -> (ok, changed: bool) {
+	if key == "" || strings.index_any(key, "\t\r\n") >= 0 || strings.index_any(value, "\r\n") >= 0 do return false, false
+	if values.entries.allocator.procedure == nil {
+		values.entries = collections.array_make(store.Entry, 0, allocator)
+		values.index   = collections.map_make(string, int, 0, allocator)
+	}
+	if index, found := collections.get(&values.index, key); found {
+		entry := &values.entries.data[index]
+		if entry.value == value do return true, false
+		copy := strings.clone(value, allocator) or { return false, false }
 		memory.free(entry.value, allocator)
 		entry.value = copy
 	} else {
-		entry_key   := strings.clone(key, allocator) or { return false }
-		entry_value := strings.clone(value, allocator) or { memory.free(entry_key, allocator); return false }
-		_ = collections.set(&storage.index, entry_key, storage.entries.count)
-		_ = collections.append(&storage.entries, store.Entry {entry_key, entry_value})
+		entry_key   := strings.clone(key, allocator) or { return false, false }
+		entry_value := strings.clone(value, allocator) or { memory.free(entry_key, allocator); return false, false }
+		if collections.reserve(&values.entries, values.entries.count + 1) != nil ||
+		collections.set(&values.index, entry_key, values.entries.count) != nil {
+			memory.free(entry_key, allocator)
+			memory.free(entry_value, allocator)
+			return false, false
+		}
+		_ = collections.append(&values.entries, store.Entry {entry_key, entry_value})
 	}
-	return !storage.persistent || store.set_later(&storage.file, key, value)
+	return true, true
 }
 
 @(private)
 view_storage_remove :: proc(storage: ^View_Storage, key: string) {
-	index := collections.get(&storage.index, key) or { return }
-	entry := storage.entries.data[index]
-	if storage.persistent { _ = store.remove_later(&storage.file, entry.key) }
-	collections.remove(&storage.index, entry.key)
-	collections.ordered_remove(&storage.entries, index)
+	values := view_storage_values(storage)
+	index  := collections.get(&values.index, key) or { return }
+	entry  := values.entries.data[index]
+	if file := storage.file; file != nil { _ = store.remove_later(&file.store, entry.key) }
+	collections.remove(&values.index, entry.key)
+	collections.ordered_remove(&values.entries, index)
 
-	for slot in index..<storage.entries.count {
-		_ = collections.set(&storage.index, storage.entries.data[slot].key, slot)
+	for slot in index..<values.entries.count {
+		_ = collections.set(&values.index, values.entries.data[slot].key, slot)
 	}
 
-	memory.free(entry.key, storage.entries.allocator)
-	memory.free(entry.value, storage.entries.allocator)
+	memory.free(entry.key, values.entries.allocator)
+	memory.free(entry.value, values.entries.allocator)
 }
 
 @(private)
-view_storage_close :: proc(storage: ^View_Storage) {
-	if storage.persistent { store.close(&storage.file) }
-	allocator := storage.entries.allocator
+view_storage_close_begin :: proc(storage: ^View_Storage, close: ^Storage_Close) {
+	file := storage.file
+	view_values_destroy(&storage.local)
+	storage^ = {}
+	if file == nil do return
+	registry := &view_storage_registry
+	sync.mutex_lock(&registry.mutex)
+	defer sync.mutex_unlock(&registry.mutex)
+	file.refs -= 1
+	if file.refs != 0 do return
+	file.revision += 1
+	if file.queued do return
+	file.queued = true
+	storage_close_add(close, &file.close, view_storage_finish, file)
+}
 
-	for entry in collections.to_slice(&storage.entries) {
+@(private = "file")
+View_Close_Claim :: struct {
+	file:     ^View_File,
+	revision: u64,
+}
+
+@(private = "file")
+view_storage_claim :: proc(data: rawptr) -> bool {
+	claim    := (^View_Close_Claim)(data)
+	registry := &view_storage_registry
+	sync.mutex_lock(&registry.mutex)
+	defer sync.mutex_unlock(&registry.mutex)
+	if claim.file.refs != 0 || claim.file.revision != claim.revision do return false
+	collections.remove(&registry.files, claim.file.path)
+	if registry.files.count == 0 { collections.destroy(&registry.files); registry.files = {} }
+	return true
+}
+
+@(private = "file")
+view_storage_finish :: proc(data: rawptr) {
+	file     := (^View_File)(data)
+	registry := &view_storage_registry
+
+	for {
+		sync.mutex_lock(&registry.mutex)
+		if file.refs != 0 {
+			file.queued = false
+			sync.mutex_unlock(&registry.mutex)
+			return
+		}
+		claim := View_Close_Claim {file, file.revision}
+		sync.mutex_unlock(&registry.mutex)
+		if store.prepare_close(&file.store, view_storage_claim, &claim) do break
+	}
+
+	view_file_destroy(file)
+}
+
+@(private = "file")
+view_file_destroy :: proc(file: ^View_File) {
+	store.close(&file.store)
+	view_values_destroy(&file.values)
+	heap := os.heap_allocator()
+	memory.free(file.path, heap)
+	memory.free(file, heap)
+}
+
+@(private = "file")
+view_values_destroy :: proc(values: ^View_Values) {
+	allocator := values.entries.allocator
+
+	for entry in collections.to_slice(&values.entries) {
 		memory.free(entry.key, allocator)
 		memory.free(entry.value, allocator)
 	}
 
-	collections.destroy(&storage.entries)
-	collections.destroy(&storage.index)
+	collections.destroy(&values.entries)
+	collections.destroy(&values.index)
 }

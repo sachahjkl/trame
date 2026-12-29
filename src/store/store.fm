@@ -59,10 +59,11 @@ Saver :: struct {
 	writing:      bool, // the worker writes what it took
 	flushes:      int, // flushes waiting: the worker writes without waiting for the rest
 	closing:      bool,
-	first:        time.Monotonic_Instant, // the first change not written, the last
-	last:         time.Monotonic_Instant,
-	thread:       ^thread.Thread,
-	allocator:    Allocator,
+	discard_pending: bool, // a retirement claim ends publication even if writes resume
+	first:     time.Monotonic_Instant, // the first change not written, the last
+	last:      time.Monotonic_Instant,
+	thread:    ^thread.Thread,
+	allocator: Allocator,
 }
 
 Store :: struct {
@@ -191,6 +192,12 @@ count :: proc(s: ^Store) -> int {
 // is suspended. Call it at the end of a program or in a test.
 flush :: proc(s: ^Store) { saver_flush(&s.saver) }
 
+// On a worker, waits for admitted writes and asks a short, in-memory callback to claim retirement.
+// If claimed, no further writes start. Call close to join and release the store.
+prepare_close :: proc(s: ^Store, claim: proc(user: rawptr) -> bool, user: rawptr) -> bool {
+	return saver_prepare_close(&s.saver, claim, user)
+}
+
 // Ends the worker and frees the store. It writes what changed if publication is enabled. It is zero after.
 close :: proc(s: ^Store) {
 	saver_stop(&s.saver) // (the worker ended: nothing else holds the store, and the mutex goes with it)
@@ -237,6 +244,11 @@ writer_put_merged :: proc(w: ^Writer, data: []byte, merge: Merge_Proc, user: raw
 }
 
 writer_flush :: proc(w: ^Writer) { saver_flush(&w.saver) }
+
+// Writer equivalent of prepare_close. Call writer_close after claiming retirement.
+writer_prepare_close :: proc(w: ^Writer, claim: proc(user: rawptr) -> bool, user: rawptr) -> bool {
+	return saver_prepare_close(&w.saver, claim, user)
+}
 
 // Writes what was put last, ends the worker and frees the Writer. It is zero after.
 writer_close :: proc(w: ^Writer) {
@@ -353,6 +365,25 @@ saver_flush :: proc(v: ^Saver) {
 	v.flushes -= 1
 }
 
+// Keep the saver stopped between a successful claim and the subsequent join.
+@(private)
+saver_prepare_close :: proc(v: ^Saver, claim: proc(user: rawptr) -> bool, user: rawptr) -> bool {
+	if v.thread == nil do return claim(user)
+	sync.mutex_lock(&v.mutex); defer sync.mutex_unlock(&v.mutex)
+	v.flushes += 1
+	sync.cond_signal(&v.changed)
+
+	for v.writing || !writes_paused.load(.Acquire) && (v.dirty || store_updates_pending(v.queued_store)) {
+		sync.cond_wait(&v.written, &v.mutex)
+	}
+
+	v.flushes -= 1
+	if !claim(user) do return false
+	v.closing, v.discard_pending = true, true
+	sync.cond_signal(&v.changed)
+	return true
+}
+
 @(private)
 saver_stop :: proc(v: ^Saver) {
 	if v.thread != nil {
@@ -383,6 +414,7 @@ saver_run :: proc(data: rawptr) {
 			if v.queued_store != nil && store_updates_drain(v.queued_store) {
 				if v.flushes > 0 && !v.dirty { sync.cond_broadcast(&v.written) }
 			}
+			if v.discard_pending { sync.mutex_unlock(&v.mutex); return }
 			if writes_paused.load(.Acquire) {
 				if v.closing { sync.mutex_unlock(&v.mutex); return }
 				if v.flushes > 0 { sync.cond_broadcast(&v.written) }

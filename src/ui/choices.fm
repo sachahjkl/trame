@@ -67,6 +67,7 @@ Choice_Memory :: struct {
 	save_jobs:    sync.Wait_Group,
 	noted:        bool, // a choice made before the file was read: written after it is merged
 	read:         Task_Slot,
+	shared:       ^Choice_Shared,
 }
 
 @(private)
@@ -75,6 +76,7 @@ Choice_Read :: struct {
 	data:   []byte,
 	found:  bool,
 	now_ms: i64,
+	shared: ^Choice_Shared,
 }
 
 // Starts the memory of the file at `path`: it is read on the chores, merged on `s`'s thread at a next build (the
@@ -87,9 +89,21 @@ choice_memory_open :: proc(m: ^Choice_Memory, s: ^State, path: string, o: Choice
 		return
 	}
 	m.path = strings.clone(path, os.heap_allocator()) or_else ""
-	r     := (memory.new(Choice_Read, os.heap_allocator()) or_else nil)
-	r.path = strings.clone(path, os.heap_allocator()) or_else ""
-	task_shared(s, &m.read, fmt.temp("trame.choices:{}", path), choice_read_work, r, choice_read_release, choice_read_done, m)
+	choice_read_start(m, s)
+}
+
+@(private = "file")
+choice_read_start :: proc(m: ^Choice_Memory, s: ^State) {
+	r   := memory.new(Choice_Read, os.heap_allocator()) or { return }
+	key := fmt.temp("trame.choices:{}", m.path)
+	if sh := m.shared; sh != nil {
+		r.shared = sh
+		_        = sh.lifetime.add(1, .Relaxed)
+		key      = fmt.temp("trame.choices.shared:{}", uintptr(sh))
+	} else {
+		r.path = strings.clone(m.path, os.heap_allocator()) or_else ""
+	}
+	task_shared(s, &m.read, key, choice_read_work, r, choice_read_release, choice_read_done, m)
 }
 
 ////////////////////////////////
@@ -103,9 +117,19 @@ choice_memory_open :: proc(m: ^Choice_Memory, s: ^State, path: string, o: Choice
 // (the memory first: a ^Choice_Memory of choice_memory_acquire is a ^Choice_Shared)
 @(private = "file")
 Choice_Shared :: struct {
-	memory: Choice_Memory,
-	path:   string, // "" : in memory only, not shared
-	refs:   int, // (choice_shared_lock)
+	memory:      Choice_Memory,
+	path:        string, // "" : in memory only, not shared
+	refs:        int, // (choice_shared_lock)
+	revision:    u64,
+	queued:      bool,
+	close:       Storage_Close_Node,
+	lifetime:    Atomic(int), // registry and outstanding reads or saves
+	writer_lock: sync.Mutex, // only workers take this lock
+	retired:     bool, // writer_lock
+	baseline_lock: sync.Mutex, // worker-only; may cover the initial disk read
+	baseline_ready, baseline_found: bool,
+	baseline:    []byte,
+	baseline_ms: i64,
 }
 
 // The memory of the file at `path`, shared by everyone who acquires that path (choice_memory_open on the first, read on
@@ -114,43 +138,127 @@ Choice_Shared :: struct {
 choice_memory_acquire :: proc(s: ^State, path: string, o: Choice_Memory_Options = Choice_Memory_Options {}) -> ^Choice_Memory {
 	a := os.heap_allocator()
 	if path == "" {
-		sh     := (memory.new(Choice_Shared, a) or_else nil)
+		sh     := memory.new(Choice_Shared, a) or { return nil }
 		sh.refs = 1
 		choice_memory_open(&sh.memory, s, "", o)
 		return &sh.memory
 	}
-	sync.mutex_lock(&choice_shared_lock); defer sync.mutex_unlock(&choice_shared_lock)
+	sync.mutex_lock(&choice_shared_lock)
 	if (choice_shared.entries == nil) { choice_shared = collections.map_make(string, ^Choice_Shared, 4, a) }
 	if sh, ok := collections.get(&choice_shared, path); ok {
+		reopen  := sh.refs == 0
 		sh.refs += 1
+		sync.mutex_unlock(&choice_shared_lock)
+		if reopen && !sh.memory.loaded { choice_read_start(&sh.memory, s) }
 		return &sh.memory
 	}
-	sh := (memory.new(Choice_Shared, a) or_else nil)
-	sh.path, sh.refs = (strings.clone(path, a) or_else ""), 1
-	_ = collections.set(&choice_shared, sh.path, sh)
-	choice_memory_open(&sh.memory, s, path, o)
+	sh := memory.new(Choice_Shared, a) or { sync.mutex_unlock(&choice_shared_lock); return nil }
+	sh.path = strings.clone(path, a) or {
+		memory.free(sh, a)
+		sync.mutex_unlock(&choice_shared_lock)
+		return nil
+	}
+	sh.refs = 1
+	sh.lifetime.store(1, .Relaxed)
+	sh.memory.options, sh.memory.path, sh.memory.shared = o, sh.path, sh
+	sh.memory.entries = collections.map_make(string, Choice, 0, a)
+	collections.set(&choice_shared, sh.path, sh) or {
+		choice_shared_unref(sh)
+		sync.mutex_unlock(&choice_shared_lock)
+		return nil
+	}
+	sync.mutex_unlock(&choice_shared_lock)
+	choice_read_start(&sh.memory, s)
 	return &sh.memory
 }
 
-// Lets go of a memory of choice_memory_acquire; the last one closes it (choice_memory_close: it waits for the disk).
+// Lets go of a memory of choice_memory_acquire and waits for its last detached close.
 choice_memory_release :: proc(m: ^Choice_Memory) {
+	close: Storage_Close
+	choice_memory_release_begin(m, &close)
+	storage_close_finish(&close)
+}
+
+@(private)
+choice_memory_release_begin :: proc(m: ^Choice_Memory, close: ^Storage_Close) {
 	if m == nil do return
-	a  := os.heap_allocator()
 	sh := (^Choice_Shared)(m)
-	if sh.path != "" {
-		// (closed under the lock: an acquire of the same file meanwhile must read what this one writes)
-		sync.mutex_lock(&choice_shared_lock); defer sync.mutex_unlock(&choice_shared_lock)
-		sh.refs -= 1
-		if sh.refs > 0 do return
-		collections.remove(&choice_shared, sh.path)
-		if choice_shared.count == 0 { collections.destroy(&choice_shared); choice_shared = nil }
-		choice_memory_close(&sh.memory)
-		memory.free(sh.path, a)
-		memory.free(sh, a)
+	if sh.path == "" {
+		choice_entries_destroy(m)
+		memory.free(sh, os.heap_allocator())
 		return
 	}
-	choice_memory_close(&sh.memory)
-	memory.free(sh, a)
+	sync.mutex_lock(&choice_shared_lock)
+	if sh.refs > 1 {
+		sh.refs -= 1
+		sync.mutex_unlock(&choice_shared_lock)
+		return
+	}
+	sync.mutex_unlock(&choice_shared_lock)
+	// Keep the last reference until the final snapshot is visible to the writer.
+	task_cancel(&m.read)
+	if !m.loaded && m.noted { choice_save(m) }
+	sync.mutex_lock(&choice_shared_lock)
+	defer sync.mutex_unlock(&choice_shared_lock)
+	sh.refs     -= 1
+	sh.revision += 1
+	if sh.queued do return
+	sh.queued = true
+	storage_close_add(close, &sh.close, choice_shared_finish, sh)
+}
+
+@(private = "file")
+choice_shared_unref :: proc(sh: ^Choice_Shared) {
+	if sh.lifetime.add(-1, .Acq_Rel) != 1 do return
+	heap := os.heap_allocator()
+	choice_entries_destroy(&sh.memory)
+	memory.free(sh.baseline, heap)
+	memory.free(sh.path, heap)
+	memory.free(sh, heap)
+}
+
+@(private = "file")
+Choice_Close_Claim :: struct {
+	shared:   ^Choice_Shared,
+	revision: u64,
+}
+
+@(private = "file")
+choice_shared_claim :: proc(data: rawptr) -> bool {
+	claim := (^Choice_Close_Claim)(data)
+	sh    := claim.shared
+	sync.mutex_lock(&choice_shared_lock)
+	defer sync.mutex_unlock(&choice_shared_lock)
+	if sh.refs != 0 || sh.revision != claim.revision do return false
+	collections.remove(&choice_shared, sh.path)
+	if choice_shared.count == 0 { collections.destroy(&choice_shared); choice_shared = {} }
+	sh.retired = true
+	return true
+}
+
+@(private = "file")
+choice_shared_finish :: proc(data: rawptr) {
+	sh := (^Choice_Shared)(data)
+
+	for {
+		sync.mutex_lock(&choice_shared_lock)
+		if sh.refs != 0 {
+			sh.queued = false
+			sync.mutex_unlock(&choice_shared_lock)
+			return
+		}
+		claim := Choice_Close_Claim {sh, sh.revision}
+		sync.mutex_unlock(&choice_shared_lock)
+		sync.mutex_lock(&sh.writer_lock)
+		choice_save_drain(&sh.memory)
+		if store.writer_prepare_close(&sh.memory.writer, choice_shared_claim, &claim) {
+			store.writer_close(&sh.memory.writer)
+			sync.mutex_unlock(&sh.writer_lock)
+			choice_shared_unref(sh)
+			return
+		}
+		sync.mutex_unlock(&sh.writer_lock)
+	}
 }
 
 // Writes the choices now and waits for the disk: a program's end, a test.
@@ -348,7 +456,7 @@ choice_snapshot :: proc(m: ^Choice_Memory, allocator: Allocator) -> Choice_Memor
 	return out
 }
 
-@(private = "file")
+@(private)
 choice_entries_destroy :: proc(m: ^Choice_Memory) {
 	for entry in m.entries.entries {
 		if entry.state == .Occupied { memory.free(entry.key, os.heap_allocator()) }
@@ -360,8 +468,9 @@ choice_entries_destroy :: proc(m: ^Choice_Memory) {
 @(private = "file")
 choice_save :: proc(m: ^Choice_Memory) {
 	if m.path == "" do return
-	snapshot := memory.new(Choice_Memory, os.heap_allocator()) or { return }
-	snapshot^ = choice_snapshot(m, os.heap_allocator())
+	snapshot       := memory.new(Choice_Memory, os.heap_allocator()) or { return }
+	snapshot^       = choice_snapshot(m, os.heap_allocator())
+	snapshot.loaded = m.loaded
 	if old := intrinsics.atomic_exchange(&m.save_pending, snapshot); old != nil {
 		choice_entries_destroy(old)
 		memory.free(old, os.heap_allocator())
@@ -374,17 +483,30 @@ choice_save_schedule :: proc(m: ^Choice_Memory) -> bool {
 	if intrinsics.atomic_load(&m.save_pending) == nil do return true
 	if intrinsics.atomic_exchange(&m.save_running, true) do return true
 	sync.wait_group_add(&m.save_jobs, 1)
+	sh := m.shared
+	if sh != nil { _ = sh.lifetime.add(1, .Relaxed) }
 	if chore_submit(choice_save_work, m) do return true
 	intrinsics.atomic_store(&m.save_running, false)
 	sync.wait_group_done(&m.save_jobs)
+	if sh != nil { choice_shared_unref(sh) }
 	return false
 }
 
 @(private = "file")
 choice_save_work :: proc(data: rawptr) {
-	m := (^Choice_Memory)(data)
-	defer sync.wait_group_done(&m.save_jobs)
-	choice_save_drain(m)
+	m  := (^Choice_Memory)(data)
+	sh := m.shared
+	defer {
+		sync.wait_group_done(&m.save_jobs)
+		if sh != nil { choice_shared_unref(sh) }
+	}
+	if sh != nil {
+		sync.mutex_lock(&sh.writer_lock)
+		if !sh.retired { choice_save_drain(m) }
+		sync.mutex_unlock(&sh.writer_lock)
+	} else {
+		choice_save_drain(m)
+	}
 	intrinsics.atomic_store(&m.save_running, false)
 	_ = choice_save_schedule(m)
 }
@@ -401,6 +523,10 @@ choice_save_drain :: proc(m: ^Choice_Memory) {
 	for {
 		snapshot := intrinsics.atomic_exchange(&m.save_pending, nil)
 		if snapshot == nil do return
+		if sh := m.shared; sh != nil && !snapshot.loaded {
+			baseline, found, stamp := choice_shared_baseline(sh)
+			if found { _ = choice_memory_merge_at(snapshot, string(baseline), stamp) }
+		}
 		choice_writer_open(m)
 		store.writer_put(&m.writer, transmute([]byte) choice_memory_text(snapshot))
 		choice_entries_destroy(snapshot)
@@ -418,8 +544,24 @@ choice_save_finish :: proc(m: ^Choice_Memory) {
 @(private = "file")
 choice_read_work :: proc(d: rawptr, _: ^Shared_Read) {
 	r := (^Choice_Read)(d)
+	if r.shared != nil {
+		r.data, r.found, r.now_ms = choice_shared_baseline(r.shared)
+		return
+	}
 	r.data, r.found = fsx.read_all(r.path, os.heap_allocator())
 	r.now_ms        = choice_now()
+}
+
+@(private = "file")
+choice_shared_baseline :: proc(sh: ^Choice_Shared) -> ([]byte, bool, i64) {
+	sync.mutex_lock(&sh.baseline_lock)
+	defer sync.mutex_unlock(&sh.baseline_lock)
+	if !sh.baseline_ready {
+		sh.baseline, sh.baseline_found = fsx.read_all(sh.path, os.heap_allocator())
+		sh.baseline_ms    = choice_now()
+		sh.baseline_ready = true
+	}
+	return sh.baseline, sh.baseline_found, sh.baseline_ms
 }
 
 // (on the interface's thread, at a build)
@@ -435,7 +577,11 @@ choice_read_done :: proc(user, d: rawptr) {
 @(private = "file")
 choice_read_release :: proc(d: rawptr) {
 	r := (^Choice_Read)(d)
-	memory.free(r.path, os.heap_allocator())
-	memory.free(r.data, os.heap_allocator())
+	if r.shared != nil {
+		choice_shared_unref(r.shared)
+	} else {
+		memory.free(r.path, os.heap_allocator())
+		memory.free(r.data, os.heap_allocator())
+	}
 	memory.free(r, os.heap_allocator())
 }

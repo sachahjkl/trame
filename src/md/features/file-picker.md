@@ -43,6 +43,9 @@ asks the person to choose a file. One picker serves the three, with the same key
 
 ## Decisions
 
+The application selects the initial file dialog through its standard defaults. A Mac application can start
+with AppKit panels and still let the user choose the built-in browser. A saved preference takes precedence.
+
 - **A reply names its picker by id and serial, not by pointer.** `File_Reply.picker` is an id of the State's
   `live` map; `serial` counts the picker's requests (`file_picker_start`). A source may answer after the program
   destroyed its picker: the id is then absent and the answer changes nothing. A pointer in the reply would be freed

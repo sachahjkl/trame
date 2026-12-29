@@ -110,6 +110,9 @@ order among a program's own (theirs have the order 0): General, Appearance and W
 
 ### Applying them
 
+For native file panels, set `Standard_Defaults.file_dialogs = .System` before registering `.Session`.
+The default is `.Toolkit`. A saved `general.file_dialog` choice takes precedence. Reset restores the application's default.
+
 `standard_apply(prefs, state, targets)` gives every standard preference that is registered, at its default too (a program's own default is its
 `Standard_Defaults.values`), to
 the toolkit's setters: `ui.set_feel` (repeats, undo, typeahead, steps, zoom step, tooltips, menus, the fade, the
