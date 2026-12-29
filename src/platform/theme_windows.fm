@@ -1,0 +1,177 @@
+#+build windows
+#module platform
+
+win :: #import "std:sys/windows"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "../base"
+#import "../tasks"
+
+@(private) SCHEME_DARK :: i32(1)
+@(private) SCHEME_LIGHT :: i32(2)
+@(private) scheme_dark: Atomic(i32)
+
+@(private)
+Theme_Wake :: struct {
+	hwnd:  win.HWND,
+	event: win.HANDLE,
+}
+
+@(private)
+Windows_Theme :: struct {
+	cache:     ^Atomic(i32),
+	bump:      proc(user: rawptr),
+	read:      proc(user: rawptr) -> i32,
+	user:      rawptr,
+	pool:      Atomic(^tasks.Pool),
+	requested: Atomic(u64),
+	completed: Atomic(u64),
+	lock:      sync.Mutex,
+	targets:   collections.Array(Theme_Wake),
+}
+
+@(private)
+windows_theme := Windows_Theme {
+	cache = &scheme_dark,
+	read  = windows_theme_read,
+	bump  = proc(_: rawptr) { color_scheme_bump() },
+}
+
+// A caller before the first frame can wait for the initial value. An interface thread only reads the cache.
+dark_mode_preferred :: proc(loc := #caller_location) -> bool {
+	if scheme_dark.load() == 0 && !base.on_interface_thread() {
+		base.blocking("platform.dark_mode_preferred", loc)
+		windows_theme_prime(&windows_theme)
+	}
+	return dark_mode_cached()
+}
+
+// Windows broadcasts the change to top-level windows.
+@(private)
+color_scheme_watch :: proc() {}
+
+@(private)
+windows_theme_prime :: proc(theme: ^Windows_Theme) {
+	_ = tasks.run_startup(proc(data: rawptr) {
+			theme := (^Windows_Theme)(data)
+			if theme.cache.load() != 0 do return
+			revision := theme.requested.load()
+			value    := theme.read(theme.user)
+			windows_theme_publish(theme, revision, value, initial = true)
+		}, theme)
+}
+
+// Check admission before exposing the pool. Leave it unavailable on failure so a later window open can retry.
+@(private)
+windows_theme_start :: proc(theme: ^Windows_Theme, allocator: Allocator = os.heap_allocator()) {
+	if theme.pool.load() != nil do return
+	sync.mutex_lock(&theme.lock)
+	defer sync.mutex_unlock(&theme.lock)
+	if theme.pool.load() != nil do return
+	pool   := memory.new(tasks.Pool, allocator) or { return }
+	context = Context {.allocator, temp_allocator = os.heap_allocator()}
+	tasks.start(pool, {threads = 1, submission_capacity = 1})
+	if !tasks.submit(pool, windows_theme_refresh, theme) {
+		_ = tasks.stop(pool)
+		memory.free(pool, allocator)
+		return
+	}
+	theme.pool.store(pool)
+	// A request can arrive after the probe starts but before the pool becomes visible.
+	_ = tasks.submit(pool, windows_theme_refresh, theme)
+}
+
+@(private)
+windows_theme_attach :: proc(theme: ^Windows_Theme, target: Theme_Wake) {
+	sync.mutex_lock(&theme.lock)
+	if theme.targets.data == nil {
+		theme.targets = collections.array_make(Theme_Wake, allocator = os.heap_allocator())
+	}
+	_ = collections.append(&theme.targets, target)
+	sync.mutex_unlock(&theme.lock)
+	if theme.cache.load() == 0 { windows_theme_request(theme) }
+}
+
+@(private)
+windows_theme_detach :: proc(theme: ^Windows_Theme, target: Theme_Wake) {
+	sync.mutex_lock(&theme.lock)
+	defer sync.mutex_unlock(&theme.lock)
+
+	for existing, i in collections.to_slice(&theme.targets) {
+		if existing == target {
+			collections.unordered_remove(&theme.targets, i)
+			return
+		}
+	}
+}
+
+@(private, nonblocking)
+windows_theme_setting_changed :: proc(theme: ^Windows_Theme, name: win.wstring) {
+	if name == nil do return
+	SETTING :: "ImmersiveColorSet"
+
+	for i in 0..<len(SETTING) {
+		if name[i] != u16(SETTING[i]) do return
+	}
+
+	if name[len(SETTING)] == 0 { windows_theme_request(theme) }
+}
+
+// A full ring already holds a refresh. It reads the revision after the worker takes it out of the ring.
+@(private, nonblocking)
+windows_theme_request :: proc(theme: ^Windows_Theme) {
+	_ = theme.requested.add(1)
+	if pool := theme.pool.load(); pool != nil { _ = tasks.submit(pool, windows_theme_refresh, theme) }
+}
+
+@(private = "file")
+windows_theme_refresh :: proc(data: rawptr) {
+	theme    := (^Windows_Theme)(data)
+	revision := theme.requested.load()
+	if revision == theme.completed.load() do return
+	value := theme.read(theme.user)
+	windows_theme_publish(theme, revision, value)
+}
+
+@(private = "file")
+windows_theme_publish :: proc(theme: ^Windows_Theme, revision: u64, value: i32, initial: bool = false) {
+	sync.mutex_lock(&theme.lock)
+	defer sync.mutex_unlock(&theme.lock)
+	if initial && theme.cache.load() != 0 do return
+	// Claim the result before updating the cache. A concurrent request either invalidates this read or follows it.
+	_, current := theme.requested.compare_exchange(revision, revision, .Acq_Rel, .Acquire)
+	if !current do return
+	if !initial { theme.completed.store(revision) }
+	if value == 0 do return
+	theme.cache.store(value)
+	if initial && theme.targets.count == 0 do return
+	theme.bump(theme.user)
+
+	// Teardown removes the handle under the same lock before closing it. No reader holds a Window pointer.
+	for target in collections.to_slice(&theme.targets) {
+		if target.hwnd != nil { win.PostMessageW(target.hwnd, win.WM_NULL, 0, 0) }
+		else { wake_signal(rawptr(target.event)) }
+	}
+}
+
+@(private = "file")
+windows_theme_read :: proc(_: rawptr) -> i32 {
+	KEY :: `Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`
+	NAME :: "AppsUseLightTheme"
+	key: [len(KEY) + 1]u16
+	name: [len(NAME) + 1]u16
+
+	for i in 0..<len(KEY) { key[i] = u16(KEY[i]) }
+
+	for i in 0..<len(NAME) { name[i] = u16(NAME[i]) }
+
+	value, size: win.DWORD = 1, size_of(win.DWORD)
+	result := win.RegGetValueW(win.HKEY_CURRENT_USER, cast(win.wstring) & key[0], cast(win.wstring) & name[0], win.RRF_RT_REG_DWORD, nil, &value, &size)
+	switch u32(result) {
+	case win.ERROR_SUCCESS: return value == 0 ?SCHEME_DARK: SCHEME_LIGHT
+	case win.ERROR_FILE_NOT_FOUND, win.ERROR_PATH_NOT_FOUND: return SCHEME_LIGHT
+	}
+	return 0
+}

@@ -478,6 +478,10 @@ are made on the window's thread.
 
 ### Dialogs, shell and live theme
 
+On Windows, call `dark_mode_preferred` before the first frame to prime the theme cache. On the interface thread,
+`dark_mode_preferred` and `dark_mode_cached` return the cached preference immediately. The default is light.
+When Windows reports an app theme change, a worker updates the cache and its serial, then wakes the window loops.
+
 `portal_linux.fm` adds the **XDG portals**: `org.freedesktop.portal.FileChooser` (OpenFile / SaveFile / a folder,
 filters, multiple, suggested name; the result arrives on a `Response` signal), `org.freedesktop.portal.OpenURI`
 (`open_url`, except `file:` URIs which `OpenURI` forbids; `open_path` and `reveal_in_folder` use `xdg-open`), and `org.freedesktop.portal.Settings` for **live light / dark** — `dark_mode_preferred`

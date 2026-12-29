@@ -62,3 +62,19 @@ non-opaque layered, and complex-region windows, and insetting non-maximized Wind
 tests exact rectangle-union coverage (`occlusion_rect_covered`). While occluded, `hosts_due` pauses animation and timer
 wakes and `host_frame` skips building/drawing on unrelated WinEvents; uncovering sets `paint_requested` and resumes
 immediately.
+
+## Windows theme changes
+
+The window procedure queues a refresh when Windows broadcasts `ImmersiveColorSet`. A process-wide worker reads the
+registry. The queue holds one pending refresh because one read can cover several notifications, including broadcasts
+to multiple windows. A request advances the revision before admission. If the queue is full, an accepted refresh
+still covers the new revision. If the worker cannot start, the cache stays available and a later window open retries.
+
+A read claims its revision before it publishes. A newer request invalidates an older read that has not claimed its
+revision. Publication stores the theme, advances the public serial, then wakes the window loops. The publication
+lock also protects the list of native wake targets. No registry read holds that lock.
+
+The wake list holds only native handles. Window teardown removes its handle before it destroys the native window
+or closes the offscreen event. Closing a window during a read neither waits for the read nor gives the worker a
+pointer to the window. An initial call outside the interface thread can wait for a worker to prime the cache. A call
+on the interface thread returns the cached theme, which defaults to light before the first publication.

@@ -191,6 +191,7 @@ window_class_register :: proc() -> win.HINSTANCE {
 			native_shield_class_register(instance)
 			pixels_class_register(instance)
 		})
+	windows_theme_start(&windows_theme)
 	return win.HINSTANCE(win.GetModuleHandleW(nil))
 }
 
@@ -243,6 +244,8 @@ open_window_offscreen :: proc(title: string, size: [2]int, dpi_scale: f32 = 1, u
 	// an emulated place: a sensible top-left and the client size (getBounds reports it; a remote client reads it)
 	w.off_place = {0, 0, w.size.x, w.size.y}
 	offscreen_opened()
+	windows_theme_start(&windows_theme)
+	windows_theme_attach(&windows_theme, {event = ev})
 	clipboard_worker_start()
 	return w
 }
@@ -650,6 +653,7 @@ destroy_window :: proc(w: ^Window) {
 	drop_pixels(w)
 	occlusion_detach(w)
 	if w.hwnd != nil {
+		windows_theme_detach(&windows_theme, {hwnd = w.hwnd})
 		// Disarm any active modal frame timer before detaching GWLP_USERDATA so DestroyWindow never leaves it armed.
 		if w.modal > 0 { win.KillTimer(w.hwnd, TIMER_MODAL_FRAME) }
 		w.modal, w.sizemove = 0, 0
@@ -657,7 +661,11 @@ destroy_window :: proc(w: ^Window) {
 		win.DestroyWindow(w.hwnd)
 		w.hwnd = nil
 	}
-	if w.off_event != nil { win.CloseHandle(w.off_event); w.off_event = nil }
+	if w.off_event != nil {
+		windows_theme_detach(&windows_theme, {event = w.off_event})
+		win.CloseHandle(w.off_event)
+		w.off_event = nil
+	}
 	if w.offscreen { offscreen_closed() }
 	cursors_destroy(w)
 	events_release(w)
@@ -852,45 +860,6 @@ wheel_lines :: proc(across: bool = false) -> f32 {
 	if !win.SystemParametersInfoW(across ?win.SPI_GETWHEELSCROLLCHARS: win.SPI_GETWHEELSCROLLLINES, 0, &n, 0) { return input_defaults().wheel_lines }
 	return n == win.WHEEL_PAGESCROLL ?0: f32(n)
 }
-
-// Whether the user prefers dark apps (Settings > Personalization > Colors > "Choose your app mode"; the registry's
-// AppsUseLightTheme, 0: dark). Absent (older systems): light, Windows' own default.
-// The value is read once a process (a registry read: it waits on the system) and kept; WM_SETTINGCHANGE
-// "ImmersiveColorSet" reads it again (the window's messages), so a frame that asks waits on nothing.
-dark_mode_preferred :: proc(loc := #caller_location) -> bool {
-	switch scheme_dark.load() {
-	case SCHEME_DARK: return true
-	case SCHEME_LIGHT: return false
-	}
-	base.blocking("platform.dark_mode_preferred", loc)
-	return dark_mode_reread()
-}
-
-// The preference last read (atomic): not read yet, dark, light.
-@(private) SCHEME_DARK :: 1
-@(private = "file") SCHEME_LIGHT :: 2
-@(private) scheme_dark: Atomic(i32)
-
-// Reads the preference from the registry and keeps it.
-@(private)
-dark_mode_reread :: proc() -> bool {
-	dark := dark_mode_read()
-	scheme_dark.store(dark ?SCHEME_DARK: SCHEME_LIGHT)
-	return dark
-}
-
-@(private = "file")
-dark_mode_read :: proc() -> bool {
-	v, size: win.DWORD = 1, size_of(win.DWORD)
-	key  := base.utf8_to_wstring(`Software\Microsoft\Windows\CurrentVersion\Themes\Personalize`, context.temp_allocator)
-	name := base.utf8_to_wstring("AppsUseLightTheme", context.temp_allocator)
-	if win.RegGetValueW(win.HKEY_CURRENT_USER, key, name, win.RRF_RT_REG_DWORD, nil, &v, &size) != 0 { return false }
-	return v == 0
-}
-
-// (Windows tells every top-level window of WM_SETTINGCHANGE: nothing to start.)
-@(private)
-color_scheme_watch :: proc() {}
 
 ////////////////////////////////
 // internals
@@ -1090,6 +1059,10 @@ window_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM,
 	}
 
 	switch msg {
+	case win.WM_CREATE:
+		windows_theme_attach(&windows_theme, {.hwnd})
+		return 0
+
 	case win.WM_NULL:
 		w.woken = true
 		return 0
@@ -1100,6 +1073,7 @@ window_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM,
 		return 0
 
 	case win.WM_DESTROY:
+		windows_theme_detach(&windows_theme, {.hwnd})
 		if w.modal > 0 { win.KillTimer(hwnd, TIMER_MODAL_FRAME) }
 		w.modal, w.sizemove = 0, 0
 		occlusion_detach(w)
@@ -1220,10 +1194,7 @@ window_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM,
 
 	case win.WM_SETTINGCHANGE:
 		w.drag_distance = read_drag_threshold()
-		if lparam != 0 { // (the light / dark choice of the apps: "ImmersiveColorSet")
-			name := win.wstring(rawptr(uintptr(lparam)))
-			if s, err := base.wstring_to_utf8(name, -1, context.temp_allocator); err == nil && s == "ImmersiveColorSet" { _ = dark_mode_reread(); color_scheme_bump() }
-		}
+		windows_theme_setting_changed(&windows_theme, win.wstring(rawptr(uintptr(lparam))))
 		SPI_SETCLIENTAREAANIMATION :: 0x1043
 		if wparam == SPI_SETCLIENTAREAANIMATION { animations_set(animations_read()) }
 		if wparam == win.WPARAM(win.SPI_SETCURSORS) { // another pointer size or scheme: drawn cursors are made again

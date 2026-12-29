@@ -1,0 +1,177 @@
+#+build windows
+#module platform
+
+win :: #import "std:sys/windows"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+time :: #import "std:temporal"
+#import "std:collections"
+#import "../base"
+#import "../tasks"
+
+@(private = "file") THEME_TEST_WAIT :: 3000
+
+@(private = "file")
+Theme_Test :: struct {
+	cache, value_at_bump: Atomic(i32),
+	serial:        Atomic(u32),
+	reads:         Atomic(int),
+	reader_thread: Atomic(u32),
+	read_timed_out: Atomic(bool),
+	began, release: win.HANDLE,
+	values:         [2]i32,
+}
+
+@(private = "file")
+theme_test_reader :: proc(data: rawptr) -> i32 {
+	state := (^Theme_Test)(data)
+	index := state.reads.add(1)
+	state.reader_thread.store(win.GetCurrentThreadId())
+	if state.began != nil {
+		win.SetEvent(state.began)
+		if win.WaitForSingleObject(state.release, THEME_TEST_WAIT) != win.WAIT_OBJECT_0 {
+			state.read_timed_out.store(true)
+			return 0
+		}
+	}
+	if index >= len(state.values) do return 0
+	return state.values[index]
+}
+
+@(private = "file")
+theme_test_bump :: proc(data: rawptr) {
+	state := (^Theme_Test)(data)
+	state.value_at_bump.store(state.cache.load())
+	_ = state.serial.add(1)
+}
+
+@(private = "file")
+theme_test_stop :: proc(t: ^testing.T, theme: ^Windows_Theme) {
+	pool := theme.pool.exchange(nil)
+	if pool == nil do return
+	stopped := tasks.stop(pool, bound = 2 * THEME_TEST_WAIT * time.Millisecond)
+	testing.expect(t, stopped, "the theme worker stops")
+	if stopped { memory.free(pool, os.heap_allocator()) }
+}
+
+@(test)
+windows_theme_rejects_an_old_read_and_wakes_each_live_target :: proc(t: ^testing.T) {
+	fixture := Theme_Test {values = {SCHEME_LIGHT, SCHEME_DARK}}
+	fixture.cache.store(SCHEME_LIGHT)
+	theme := Windows_Theme {cache = &fixture.cache, read = theme_test_reader, bump = theme_test_bump, user = &fixture}
+	handles: [5]win.HANDLE
+	defer { for handle in handles { if handle != nil { win.CloseHandle(handle) } } }
+
+	for &handle in handles {
+		handle = win.CreateEventW(nil, false, false, nil)
+		if handle == nil {
+			testing.expect(t, false, "create a test event")
+			return
+		}
+	}
+
+	fixture.began, fixture.release = handles[0], handles[1]
+	first, second, closing        := Theme_Wake {event = handles[2]}, Theme_Wake {event = handles[3]}, Theme_Wake {event = handles[4]}
+	process := win.GetCurrentProcess()
+	closed_event: win.HANDLE
+	if !win.DuplicateHandle(process, closing.event, process, &closed_event, 0, false, win.DUPLICATE_SAME_ACCESS) {
+		testing.expect(t, false, "keep a test reference to the closing wake event")
+		return
+	}
+	defer win.CloseHandle(closed_event)
+	defer collections.destroy(&theme.targets)
+	defer theme_test_stop(t, &theme)
+	windows_theme_start(&theme)
+	if theme.pool.load() == nil {
+		testing.expect(t, false, "start the refresh worker")
+		return
+	}
+	windows_theme_attach(&theme, first)
+	windows_theme_attach(&theme, second)
+	windows_theme_attach(&theme, closing)
+
+	windows_theme_setting_changed(&theme, nil)
+	windows_theme_setting_changed(&theme, base.utf8_to_wstring("ImmersiveColor"))
+	windows_theme_setting_changed(&theme, base.utf8_to_wstring("ImmersiveColorSetExtra"))
+	testing.expect_value(t, theme.requested.load(), u64(0))
+	change := base.utf8_to_wstring("ImmersiveColorSet")
+	windows_theme_setting_changed(&theme, change)
+	first_read := win.WaitForSingleObject(fixture.began, THEME_TEST_WAIT) == win.WAIT_OBJECT_0
+	testing.expect(t, first_read, "the first read starts")
+	if !first_read do return
+
+	// Hold the first read while the pending slot fills and a newer request is refused.
+	windows_theme_setting_changed(&theme, change)
+	windows_theme_setting_changed(&theme, change)
+	windows_theme_detach(&theme, closing)
+	win.CloseHandle(closing.event)
+	handles[4] = nil
+	testing.expect_value(t, fixture.cache.load(), SCHEME_LIGHT)
+	testing.expect_value(t, fixture.serial.load(), u32(0))
+	win.SetEvent(fixture.release)
+
+	second_read := win.WaitForSingleObject(fixture.began, THEME_TEST_WAIT) == win.WAIT_OBJECT_0
+	testing.expect(t, second_read, "the accepted refresh covers the refused request")
+	if !second_read do return
+	testing.expect_value(t, fixture.cache.load(), SCHEME_LIGHT)
+	testing.expect_value(t, fixture.serial.load(), u32(0))
+	testing.expect_value(t, win.WaitForSingleObject(first.event, 0), win.WAIT_TIMEOUT)
+	testing.expect_value(t, win.WaitForSingleObject(second.event, 0), win.WAIT_TIMEOUT)
+	win.SetEvent(fixture.release)
+
+	testing.expect_value(t, win.WaitForSingleObject(first.event, THEME_TEST_WAIT), win.WAIT_OBJECT_0)
+	testing.expect_value(t, win.WaitForSingleObject(second.event, THEME_TEST_WAIT), win.WAIT_OBJECT_0)
+	testing.expect_value(t, win.WaitForSingleObject(closed_event, 0), win.WAIT_TIMEOUT)
+	testing.expect_value(t, theme.completed.load(), u64(3))
+	testing.expect_value(t, fixture.serial.load(), u32(1))
+	testing.expect_value(t, fixture.value_at_bump.load(), SCHEME_DARK)
+	testing.expect_value(t, fixture.reads.load(), 2)
+	testing.expect(t, fixture.reader_thread.load() != win.GetCurrentThreadId())
+	testing.expect(t, !fixture.read_timed_out.load())
+}
+
+@(test)
+windows_theme_replays_a_request_after_start_failure :: proc(t: ^testing.T) {
+	fixture := Theme_Test {values = {SCHEME_DARK, 0}}
+	fixture.cache.store(SCHEME_LIGHT)
+	theme := Windows_Theme {cache = &fixture.cache, read = theme_test_reader, bump = theme_test_bump, user = &fixture}
+	defer theme_test_stop(t, &theme)
+	// Leave room for the pool but not its ring or worker handles.
+	backing: [size_of(tasks.Pool) + align_of(tasks.Pool)]u8
+	arena := memory.arena_make(backing)
+	windows_theme_start(&theme, memory.arena_allocator(&arena))
+	testing.expect(t, theme.pool.load() == nil, "a pool without admission stays unavailable")
+	windows_theme_request(&theme)
+	testing.expect_value(t, fixture.cache.load(), SCHEME_LIGHT)
+	testing.expect_value(t, fixture.serial.load(), u32(0))
+	testing.expect_value(t, fixture.reads.load(), 0)
+
+	windows_theme_start(&theme)
+	pool := theme.pool.load()
+	if pool == nil {
+		testing.expect(t, false, "retry starts the worker")
+		return
+	}
+	testing.expect(t, tasks.wait_rest(pool, THEME_TEST_WAIT * time.Millisecond))
+	testing.expect_value(t, fixture.cache.load(), SCHEME_DARK)
+	testing.expect_value(t, fixture.serial.load(), u32(1))
+
+	windows_theme_request(&theme)
+	testing.expect(t, tasks.wait_rest(pool, THEME_TEST_WAIT * time.Millisecond))
+	testing.expect_value(t, fixture.cache.load(), SCHEME_DARK)
+	testing.expect_value(t, fixture.serial.load(), u32(1))
+	testing.expect_value(t, fixture.reads.load(), 2)
+}
+
+@(test)
+windows_theme_prime_reads_once_on_a_worker :: proc(t: ^testing.T) {
+	fixture := Theme_Test {values = {SCHEME_DARK, SCHEME_LIGHT}}
+	theme   := Windows_Theme {cache = &fixture.cache, read = theme_test_reader, bump = theme_test_bump, user = &fixture}
+	windows_theme_prime(&theme)
+	windows_theme_prime(&theme)
+	testing.expect_value(t, fixture.cache.load(), SCHEME_DARK)
+	testing.expect_value(t, fixture.serial.load(), u32(0))
+	testing.expect_value(t, fixture.reads.load(), 1)
+	testing.expect(t, fixture.reader_thread.load() != win.GetCurrentThreadId())
+}

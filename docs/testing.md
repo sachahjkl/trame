@@ -12,6 +12,10 @@ Run `./build/run_tests buttons_optimized` to check rounded button layout with Fo
 This step builds only `tests/scenarios/rounded_ends_test.fm` and runs it offscreen on Linux and Windows.
 The debug `scenarios` step also runs this file as part of the full package.
 
+On Windows, `./build/run_tests platform_pkg` checks theme changes with a substitute registry reader and native wake
+events. The theme tests need no windows or registry changes. They cover a refused request, a failed worker start,
+and a window that closes during a read.
+
 ## Check AppKit and Metal (Apple Silicon)
 
 On an isolated `macos-26` GitHub runner, run `./build/trame desktop_tests appkit`.
