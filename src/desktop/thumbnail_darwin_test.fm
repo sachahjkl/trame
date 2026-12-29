@@ -1,0 +1,159 @@
+#+build darwin
+#module desktop
+
+#import "../platform"
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:testing"
+time :: #import "std:temporal"
+
+@(private = "file") thumbnail_test_cf :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") thumbnail_test_cg :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+
+#foreign thumbnail_test_cf {
+	@(private = "file") CFDataCreate :: proc "c" (allocator: rawptr, bytes: [^]u8, length: int) -> rawptr ---
+	@(private = "file") CFRelease :: proc "c" (object: rawptr) ---
+}
+
+#foreign thumbnail_test_cg {
+	@(private = "file", link_name = "kCGColorSpaceSRGB") thumbnail_test_srgb: rawptr
+	@(private = "file", link_name = "CGColorSpaceCreateWithName") thumbnail_test_color_space :: proc "c" (name: rawptr) -> rawptr ---
+	@(private = "file") CGDataProviderCreateWithCFData :: proc "c" (data: rawptr) -> rawptr ---
+	@(private = "file") CGImageCreate :: proc "c" (width, height, bits, pixel_bits, stride: uint, space: rawptr, info: u32,
+		provider: rawptr, decode: ^f64, interpolate: bool, intent: u32) -> rawptr ---
+	@(private = "file", link_name = "CGImageRelease") thumbnail_test_image_release :: proc "c" (image: rawptr) ---
+}
+
+@(private = "file")
+darwin_thumbnail_fixture_image :: proc() -> rawptr {
+	// An opaque red row above a half-transparent green row. Core Graphics copies the data into its provider.
+	bytes := [24]u8 {255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 0, 100, 0, 128, 0, 100, 0, 128, 0, 100, 0, 128}
+	data  := CFDataCreate(nil, raw_data(bytes[:]), len(bytes))
+	if data == nil do return nil
+	defer CFRelease(data)
+	provider := CGDataProviderCreateWithCFData(data)
+	if provider == nil do return nil
+	defer CFRelease(provider)
+	space := thumbnail_test_color_space(thumbnail_test_srgb)
+	if space == nil do return nil
+	defer CFRelease(space)
+	return CGImageCreate(3, 2, 8, 32, 12, space, (4 << 12) | 1, provider, nil, false, 0)
+}
+
+@(private = "file")
+Darwin_Thumbnail_Probe :: struct {
+	image: rawptr,
+	generate_count, cancel_count:   int,
+	request_ok, late, same_request: bool,
+	request:    rawptr,
+	completion: ^Darwin_Thumbnail_Block,
+}
+
+@(private = "file")
+darwin_thumbnail_fake_generate :: proc "c" (generator, selector, request, completion: rawptr) {
+	context = {}
+	probe  := (^Darwin_Thumbnail_Probe)(generator)
+	probe.generate_count += 1
+	probe.request         = request
+	size := platform.darwin_size(request, platform.darwin_sel("size"))
+	probe.request_ok = selector == platform.darwin_sel("generateBestRepresentationForRequest:completionHandler:") &&
+	size.width == 12 && size.height == 12 && platform.darwin_double(request, platform.darwin_sel("scale")) == 1 &&
+	platform.darwin_unsigned(request, platform.darwin_sel("representationTypes")) == 6 &&
+	!platform.darwin_bool(request, platform.darwin_sel("iconMode"))
+	if probe.late {
+		probe.completion = thumbnail_block_copy(completion)
+	} else if probe.image == nil {
+		block := (^Darwin_Thumbnail_Block)(completion)
+		block.invoke(block, nil, request)
+	} else {
+		darwin_thumbnail_publish((^Darwin_Thumbnail_Block)(completion), probe.image)
+	}
+}
+
+@(private = "file")
+darwin_thumbnail_fake_cancel :: proc "c" (generator, selector, request: rawptr) {
+	context = {}
+	probe  := (^Darwin_Thumbnail_Probe)(generator)
+	probe.cancel_count += 1
+	probe.same_request  = selector == platform.darwin_sel("cancelRequest:") && request == probe.request
+}
+
+@(test)
+darwin_thumbnail_copies_straight_rgba :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-thumbnail-*", context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return
+	defer _ = os.remove(root)
+	path := fmt.temp("{}/test # %20.png", root)
+	if !testing.expect_value(t, os.write_entire_file(path, {}), os.Error.None) do return
+	defer _ = os.remove(path)
+	image := darwin_thumbnail_fixture_image()
+	if !testing.expect(t, image != nil, "make the synthetic CGImage") do return
+	defer thumbnail_test_image_release(image)
+	probe         := Darwin_Thumbnail_Probe {.image}
+	provider      := Darwin_Thumbnail_Provider {&probe, darwin_thumbnail_fake_generate, darwin_thumbnail_fake_cancel}
+	thumbnail, ok := darwin_thumbnail_request(path, 12, .Make, context.allocator, time.Second, provider)
+	defer thumbnail_destroy(&thumbnail)
+	testing.expect(t, probe.request_ok, "request a thumbnail without an icon at scale 1")
+	testing.expect_value(t, probe.generate_count, 1)
+	testing.expect_value(t, probe.cancel_count, 0)
+	if !testing.expect(t, ok && len(thumbnail.rgba) == 24) do return
+	testing.expect_value(t, thumbnail.size, [2]int {3, 2})
+	px := thumbnail.rgba
+	testing.expect(t, px[0] > 245 && px[1] < 5 && px[2] < 5 && px[3] == 255, "the first row is red and opaque")
+	testing.expect(t, px[12] < 5 && abs(int(px[13]) - 199) <= 3 && px[14] < 5 && px[15] == 128, "the second row is straight-alpha green")
+	resized, fits := darwin_thumbnail_pixels(image, 2, context.allocator)
+	defer thumbnail_destroy(&resized)
+	testing.expect(t, fits && resized.size == [2]int {2, 1} && len(resized.rgba) == 8, "fit the longer side without stretching")
+}
+
+@(test)
+darwin_thumbnail_cache_policy_and_path_validation :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-thumbnail-*", context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return
+	defer _ = os.remove(root)
+	path := fmt.temp("{}/selected.png", root)
+	if !testing.expect_value(t, os.write_entire_file(path, {}), os.Error.None) do return
+	defer _ = os.remove(path)
+	link := fmt.temp("{}/link.png", root)
+	if !testing.expect_value(t, os.symlink(path, link), os.Error.None) do return
+	defer _ = os.remove(link)
+	probe: Darwin_Thumbnail_Probe
+	provider  := Darwin_Thumbnail_Provider {&probe, darwin_thumbnail_fake_generate, darwin_thumbnail_fake_cancel}
+	_, cached := darwin_thumbnail_request(path, 12, .Cached, context.allocator, 0, provider)
+	testing.expect(t, !cached, "cache-only cannot start Quick Look")
+	invalid := []string {root, link, "relative.png", "/invalid\x00.png", fmt.temp("{}/missing.png", root)}
+
+	for name in invalid {
+		_, ok := darwin_thumbnail_request(name, 12, .Make, context.allocator, 0, provider)
+		testing.expect(t, !ok)
+	}
+
+	testing.expect_value(t, probe.generate_count, 0)
+	testing.expect_value(t, probe.cancel_count, 0)
+	_, ok := darwin_thumbnail_request(path, 12, .Make, context.allocator, time.Second, provider)
+	testing.expect(t, !ok, "a generation error returns no image")
+	testing.expect_value(t, probe.generate_count, 1)
+	testing.expect_value(t, probe.cancel_count, 0)
+}
+
+@(test)
+darwin_thumbnail_drops_a_late_completion :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-thumbnail-*", context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return
+	defer _ = os.remove(root)
+	path := fmt.temp("{}/late.png", root)
+	if !testing.expect_value(t, os.write_entire_file(path, {}), os.Error.None) do return
+	defer _ = os.remove(path)
+	image := darwin_thumbnail_fixture_image()
+	if !testing.expect(t, image != nil) do return
+	defer thumbnail_test_image_release(image)
+	probe    := Darwin_Thumbnail_Probe {late = true}
+	provider := Darwin_Thumbnail_Provider {&probe, darwin_thumbnail_fake_generate, darwin_thumbnail_fake_cancel}
+	_, ok    := darwin_thumbnail_request(path, 12, .Make, context.allocator, 0, provider)
+	if !testing.expect(t, probe.completion != nil, "the mock retains its completion") do return
+	defer thumbnail_block_release(probe.completion)
+	testing.expect(t, !ok && probe.same_request, "cancel the submitted request at the deadline")
+	testing.expect_value(t, probe.cancel_count, 1)
+	darwin_thumbnail_publish(probe.completion, image)
+	testing.expect(t, probe.completion.image == nil, "discard the image after the caller returned")
+}

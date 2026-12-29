@@ -1,13 +1,12 @@
 # pty: a child on a pseudo-terminal
 
-`#import "trame:pty"` (or the relative path of the submodule). Linux and Windows;
-elsewhere `start` answers `io.Error.Unsupported`. The design is in
+`#import "trame:pty"` (or the relative path of the submodule). Supports Linux, macOS 13 and later, and Windows.
+On other systems, `start` returns `os.Error.Unsupported`. The design is in
 [src/md/features/local-terminal.md](../src/md/features/local-terminal.md).
 
 A child on a pseudo-terminal believes it writes to a terminal: it prints colours, edits its line, answers `isatty`, and
 knows the terminal's size. A pipe gives none of this: a compiler and a shell then write as to a file. The child runs as a
-process tree (`process.tree_start_terminal`, [process.md](process.md)): it ends with `stop`, with its own end (what it
-left running is killed), and with the program however the program ends.
+process tree (`process.tree_start_terminal`, [process.md](process.md)). The cleanup guarantees depend on the platform.
 
 ```formula
 p, err := pty.start({command = {"bash", "-l"}, dir = folder, env = env, cols = 100, rows = 30})   // on a worker
@@ -32,7 +31,7 @@ pty.destroy(p)                           // after the reader returned
 | `start(Start_Options) -> (^Pty, Error)` | starts `command` on a new pseudo-terminal of `cols` by `rows`. A bare name is found in the absolute folders of `PATH`, as `process.start` finds it (`os.General_Error.Not_Exist` otherwise). On an error nothing is left open |
 | `read(p, buf) -> (n, Error)` | what the child wrote; waits until there is some. 0 with no error: the child's terminal closed (the child ended) or `stop` was called |
 | `write(p, data) -> (n, Error)` | bytes for the child, as typed; all of them unless an error. Waits while the terminal's input is full. `Broken_Pipe` once the child is gone |
-| `resize(p, cols, rows) -> Error` | the new size in cells: Linux sends `SIGWINCH` to the child's foreground group, Windows a window size event |
+| `resize(p, cols, rows) -> Error` | the new size in cells: Linux and macOS send `SIGWINCH` to the terminal's foreground group; Windows sends a window size event |
 | `stop(p)` | ends the child's tree, wakes a waiting `read`, waits `STOP_BOUND` at most for the end. Safe twice |
 | `wait(p, timeout_ms) -> (exited, code)` | whether the child ended within the limit (0: only asks; negative: no limit); `code` is its exit code, or 128 + the signal that ended it |
 | `destroy(p)` | `stop`, then releases the terminal and the tree and frees `p` |
@@ -54,6 +53,10 @@ pty.destroy(p)                           // after the reader returned
 - **Linux**: the secondary end of `/dev/ptmx` (opened by `TIOCGPTPEER`) is the child's three ends and its
   controlling terminal (`setsid`, `TIOCSCTTY`), then closes here. The child leads a session and a group of its own;
   the tree's keeper kills the group when the child ends, at `stop`, and when the program ends.
+- **macOS**: `posix_spawn` starts the executable in a new session. Its terminal entry point attaches the controlling
+  terminal and executes the command. `stop` signals only the original child group and wakes blocked reads and writes.
+  Call `destroy` after the reader and writer return. This closes the terminal even if `wait` already reported the exit.
+  Trame does not guarantee cleanup of jobs in other process groups or cleanup after an abrupt parent exit.
 - **Windows**: a pseudo console (`CreatePseudoConsole`) between two pipes, given to the child through its attribute
   list; the child is in a Job Object that ends with the program. The console's host keeps the output open after the
   child ends, so a wait on the child closes the console then: `read` sees the end, as on Linux. Before Windows 11

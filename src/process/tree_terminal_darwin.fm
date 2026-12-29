@@ -1,0 +1,286 @@
+#+build darwin
+#module process
+
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+#import "std:threads"
+time :: #import "std:temporal"
+base :: #import "../base"
+
+@(private = "file") TERMINAL_ARG :: "--trame-darwin-terminal"
+@(private = "file") TERMINAL_REPORT :: i32(3)
+@(private = "file") TERMINAL_SETSID :: i16(0x0400)
+@(private = "file") TERMINAL_RESET_SIGNALS :: i16(0x000c)
+@(private = "file") TIOCSCTTY :: u64(0x20007461)
+@(private = "file") TERMINAL_START_BOUND :: 5 * time.Second
+
+terminal_system :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign terminal_system {
+	@(private = "file")
+	ioctl :: proc "c" (fd: i32, request: u64, #c_vararg args: ..any) -> i32 ---
+	@(private = "file")
+	execve :: proc "c" (path: cstring, argv, env: [^]cstring) -> i32 ---
+	@(private = "file")
+	getsid :: proc "c" (pid: i32) -> i32 ---
+	@(private = "file")
+	posix_spawnattr_setsigmask :: proc "c" (attributes: ^rawptr, mask: ^u32) -> i32 ---
+	@(private = "file")
+	posix_spawnattr_setsigdefault :: proc "c" (attributes: ^rawptr, defaults: ^u32) -> i32 ---
+}
+
+// Spawns a fresh executable because Darwin applies the session attributes after its file actions.
+tree_start_terminal :: proc(desc: os.Process_Desc, terminal: uintptr, loc := #caller_location) -> (t: Tree, err: os.Error) {
+	base.blocking("process.tree_start_terminal", loc)
+	if len(desc.command) == 0 || desc.command[0] == "" do return {}, .Invalid_Command
+	if !base.may_start(desc.command[0]) do return {}, .Permission_Denied
+	arena := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator := memory.growing_arena_allocator(&arena)
+	self      := os.executable_path(allocator) or_return
+	argv      := terminal_vector({self, TERMINAL_ARG}, desc.command, allocator) or_return
+	env       := desc.env
+	if env == nil { env = os.environ_list(allocator) or_return }
+	envp := terminal_vector(nil, env, allocator) or_return
+
+	reader, writer := pipe() or_return
+	defer _ = os.close(reader)
+	defer if os.file_is_valid(writer) { _ = os.close(writer) }
+	// All sources must be outside the range filled by the file actions, even with closed stdio.
+	slave := darwin.fcntl(i32(terminal), darwin.F_DUPFD_CLOEXEC, TERMINAL_REPORT + 1)
+	if slave < 0 do return {}, terminal_error(darwin.__error()^)
+	defer _ = darwin.close(slave)
+	report := darwin.fcntl(writer.descriptor, darwin.F_DUPFD_CLOEXEC, TERMINAL_REPORT + 1)
+	if report < 0 do return {}, terminal_error(darwin.__error()^)
+	defer if report >= 0 { _ = darwin.close(report) }
+
+	attributes, actions: rawptr
+	result := darwin.posix_spawnattr_init(&attributes)
+	if result != 0 do return {}, terminal_error(result)
+	defer _ = darwin.posix_spawnattr_destroy(&attributes)
+	result = darwin.posix_spawn_file_actions_init(&actions)
+	if result != 0 do return {}, terminal_error(result)
+	defer _ = darwin.posix_spawn_file_actions_destroy(&actions)
+	flags := TERMINAL_SETSID | TERMINAL_RESET_SIGNALS | darwin.POSIX_SPAWN_CLOEXEC_DEFAULT
+	result = darwin.posix_spawnattr_setflags(&attributes, flags)
+	if result != 0 do return {}, terminal_error(result)
+	empty: u32
+	// SIGKILL and SIGSTOP cannot have dispositions.
+	defaults := max(u32) & ~(u32(1) << (9 - 1) | u32(1) << (17 - 1))
+	result    = posix_spawnattr_setsigmask(&attributes, &empty)
+	if result != 0 do return {}, terminal_error(result)
+	result = posix_spawnattr_setsigdefault(&attributes, &defaults)
+	if result != 0 do return {}, terminal_error(result)
+
+	sources := [slave, slave, slave, report]
+
+	for source, index in sources {
+		result = darwin.posix_spawn_file_actions_adddup2(&actions, source, i32(index))
+		if result != 0 do return {}, terminal_error(result)
+	}
+
+	if desc.working_dir != "" {
+		dir   := terminal_string(desc.working_dir, allocator) or_return
+		result = darwin.posix_spawn_file_actions_addchdir_np(&actions, dir)
+		if result != 0 do return {}, terminal_error(result)
+	}
+
+	pid: i32
+	result = darwin.posix_spawn(&pid, argv[0], &actions, &attributes, raw_data(argv), raw_data(envp))
+	if result != 0 do return {}, terminal_error(result)
+	_      = os.close(writer)
+	writer = {}
+	_      = darwin.close(report)
+	report = -1
+	tree  := Tree {pid = int(pid), keep = uintptr(pid)}
+	if failure := terminal_start_result(reader.descriptor); failure != .None {
+		terminal_tree_close(&tree)
+		return {}, failure
+	}
+	return tree
+}
+
+@(private = "file")
+terminal_string :: proc(text: string, allocator: Allocator) -> (value: cstring, err: os.Error) {
+	if strings.index_byte(text, 0) >= 0 do return nil, .Invalid_Argument
+	result, failure := strings.clone_to_cstring(text, allocator)
+	if failure != .None do return nil, .Out_Of_Memory
+	return result
+}
+
+@(private = "file")
+terminal_vector :: proc(prefix, entries: []string, allocator: Allocator) -> (args: []cstring, err: os.Error) {
+	vector, failure := memory.make_slice(cstring, len(prefix) + len(entries) + 1, allocator)
+	if failure != .None do return nil, .Out_Of_Memory
+
+	for text, index in prefix { vector[index] = terminal_string(text, allocator) or_return }
+
+	for text, index in entries { vector[len(prefix) + index] = terminal_string(text, allocator) or_return }
+
+	return vector
+}
+
+@(private = "file")
+terminal_start_result :: proc(fd: i32) -> os.Error {
+	started := time.monotonic_now()
+	ready   := false
+
+	for {
+		left := TERMINAL_START_BOUND - time.monotonic_since(started)
+		if left <= 0 do return .Timeout
+		poll  := darwin.Poll_Descriptor {descriptor = fd, events = darwin.POLLIN}
+		count := darwin.poll(&poll, 1, max(1, i32(left / time.Millisecond)))
+		if count < 0 {
+			reason := darwin.__error()^
+			if reason == darwin.EINTR do continue
+			return terminal_error(reason)
+		}
+		if count == 0 do continue
+		reason: i32
+		read := darwin.read(fd, &reason, size_of(reason))
+		if read < 0 && darwin.__error()^ == darwin.EINTR do continue
+		if read == 0 && ready do return .None
+		if read != size_of(reason) do return .IO_Error
+		if reason != 0 do return terminal_error(reason)
+		ready = true
+	}
+}
+
+// As on Linux, this entry point runs before the application's main in the new executable.
+@(init, private = "file")
+terminal_init :: proc "contextless" () {
+	if len(os.args) < 3 || os.args[1] != TERMINAL_ARG do return
+	if getsid(0) != darwin.getpid() || darwin.isatty(0) != 1 do return
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	reason := terminal_exec()
+	terminal_report(reason)
+	darwin._exit(127)
+}
+
+@(private = "file")
+terminal_exec :: proc() -> i32 {
+	if darwin.fcntl(TERMINAL_REPORT, darwin.F_SETFD, darwin.FD_CLOEXEC) < 0 do return darwin.__error()^
+	if ioctl(0, TIOCSCTTY) < 0 do return darwin.__error()^
+	terminal_report(0)
+	allocator   := context.allocator
+	argv        := terminal_vector(nil, os.args[2:], allocator) or { return darwin.ENOMEM }
+	environment := darwin._NSGetEnviron()^
+	command     := os.args[2]
+	if strings.index_byte(command, '/') >= 0 {
+		_ = execve(argv[0], raw_data(argv), environment)
+		return darwin.__error()^
+	}
+	path := "/usr/local/bin:/usr/bin:/bin"
+
+	for index := 0; environment[index] != nil; index += 1 {
+		entry := string(environment[index])
+		if strings.has_prefix(entry, "PATH=") {
+			path = entry[len("PATH="):]
+			break
+		}
+	}
+
+	denied := false
+
+	for {
+		separator := strings.index_byte(path, ':')
+		directory := path if separator < 0 else path[:separator]
+		if strings.has_prefix(directory, "/") {
+			text, failure := strings.concatenate({directory, "/", command}, allocator)
+			if failure != .None do return darwin.ENOMEM
+			candidate := terminal_string(text, allocator) or { return darwin.ENOMEM }
+			memory.free(text, allocator)
+			_       = execve(candidate, raw_data(argv), environment)
+			reason := darwin.__error()^
+			if reason == darwin.EACCES { denied = true }
+			else if reason != darwin.ENOENT && reason != darwin.ENOTDIR { return reason }
+		}
+		if separator < 0 do break
+		path = path[separator + 1:]
+	}
+
+	return darwin.EACCES if denied else darwin.ENOENT
+}
+
+@(private = "file")
+terminal_report :: proc(reason: i32) {
+	value := reason
+
+	for darwin.write(TERMINAL_REPORT, &value, size_of(value)) < 0 {
+		if darwin.__error()^ != darwin.EINTR do break
+	}
+}
+
+@(private)
+terminal_tree_signal :: proc(t: ^Tree, signal: Signal) -> bool {
+	if t.pid <= 1 || t.keep == TREE_GONE do return false
+	info: darwin.Signal_Info
+
+	// If another owner reaped the leader, never signal a group that can now belong to someone else.
+	for darwin.waitid(darwin.P_PID, u32(t.pid), &info, darwin.WEXITED | darwin.WNOWAIT | darwin.WNOHANG) < 0 {
+		if darwin.__error()^ != darwin.EINTR do return false
+	}
+
+	numbers := [Signal]i32 {.Terminate = 15, .Kill = 9, .Stop = 17, .Continue = 19, .Hangup = 1, .Interrupt = 2, .Quit = 3, .User1 = 30, .User2 = 31}
+	return darwin.kill(-i32(t.pid), numbers[signal]) == 0
+}
+
+@(private)
+terminal_tree_wait :: proc(t: ^Tree, timeout: time.Duration) -> (end: Tree_End, ended: bool) {
+	if t.pid <= 1 || t.keep == TREE_GONE do return
+	flags := darwin.WEXITED | darwin.WNOWAIT
+	if timeout >= 0 { flags |= darwin.WNOHANG }
+	started := time.monotonic_now()
+
+	for {
+		info: darwin.Signal_Info
+		if darwin.waitid(darwin.P_PID, u32(t.pid), &info, flags) < 0 {
+			if darwin.__error()^ != darwin.EINTR do return
+			if timeout < 0 do continue
+		} else if info.pid != 0 {
+			return {signaled = info.code != darwin.CLD_EXITED, code = int(info.status)}, true
+		}
+		left := timeout - time.monotonic_since(started)
+		if left <= 0 do return
+		threads.sleep(min(left, time.Millisecond))
+	}
+}
+
+@(private)
+terminal_tree_close :: proc(t: ^Tree) {
+	if t.pid <= 1 || t.keep == TREE_GONE do return
+	_      = terminal_tree_signal(t, .Kill)
+	pid   := i32(t.pid)
+	t.keep = TREE_GONE
+
+	for {
+		result := darwin.waitpid(pid, nil, darwin.WNOHANG)
+		if result > 0 do return
+		if result == 0 {
+			queue := darwin.dispatch_get_global_queue(darwin.DISPATCH_QUEUE_PRIORITY_DEFAULT, 0)
+			darwin.dispatch_async_f(queue, rawptr(uintptr(pid)), terminal_reap)
+			return
+		}
+		if darwin.__error()^ != darwin.EINTR do return
+	}
+}
+
+@(private = "file")
+terminal_reap :: proc "c" (data: rawptr) {
+	for darwin.waitpid(i32(uintptr(data)), nil, 0) < 0 {
+		if darwin.__error()^ != darwin.EINTR do break
+	}
+}
+
+@(private = "file")
+terminal_error :: proc(reason: i32) -> os.Error {
+	switch reason {
+	case darwin.ENOENT, darwin.ENOTDIR: return .Not_Found
+	case darwin.EPERM, darwin.EACCES: return .Permission_Denied
+	case darwin.EINVAL: return .Invalid_Argument
+	case darwin.ENOMEM: return .Out_Of_Memory
+	case darwin.EBADF: return .Invalid_File
+	}
+	return .IO_Error
+}

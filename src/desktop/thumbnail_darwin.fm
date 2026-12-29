@@ -1,0 +1,208 @@
+#+build darwin
+#module desktop
+
+base :: #import "../base"
+#import "../platform"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+time :: #import "std:temporal"
+
+@(require, private = "file") thumbnail_quick_look :: #foreign "/System/Library/Frameworks/QuickLookThumbnailing.framework/Versions/A/QuickLookThumbnailing"
+@(private = "file") thumbnail_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+@(private = "file") thumbnail_blocks :: #foreign "/usr/lib/libSystem.B.dylib"
+@(private = "file") thumbnail_cg :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+
+#foreign thumbnail_objc {
+	@(private = "file", link_name = "objc_msgSend") thumbnail_init_request :: proc "c" (request, selector, url: rawptr, size: platform.Darwin_Size, scale: f64, representations: uint) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") thumbnail_submit :: proc "c" (generator, selector, request, completion: rawptr) ---
+}
+
+#foreign thumbnail_blocks {
+	@(private = "file", link_name = "_NSConcreteStackBlock") thumbnail_stack_block: u8
+	@(private, link_name = "_Block_copy") thumbnail_block_copy :: proc "c" (block: rawptr) -> ^Darwin_Thumbnail_Block ---
+	@(private, link_name = "_Block_release") thumbnail_block_release :: proc "c" (block: ^Darwin_Thumbnail_Block) ---
+}
+
+#foreign thumbnail_cg {
+	@(private = "file", link_name = "kCGColorSpaceSRGB") thumbnail_srgb: rawptr
+	@(private = "file", link_name = "CGColorSpaceCreateWithName") thumbnail_color_space :: proc "c" (name: rawptr) -> rawptr ---
+	@(private = "file", link_name = "CGColorSpaceRelease") thumbnail_color_space_release :: proc "c" (space: rawptr) ---
+	@(private = "file", link_name = "CGImageRetain") thumbnail_image_retain :: proc "c" (image: rawptr) -> rawptr ---
+	@(private = "file", link_name = "CGImageRelease") thumbnail_image_release :: proc "c" (image: rawptr) ---
+	@(private = "file", link_name = "CGImageGetWidth") thumbnail_image_width :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file", link_name = "CGImageGetHeight") thumbnail_image_height :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file", link_name = "CGBitmapContextCreate") thumbnail_bitmap :: proc "c" (pixels: [^]u8, width, height, bits, stride: uint, space: rawptr, info: u32) -> rawptr ---
+	@(private = "file", link_name = "CGContextDrawImage") thumbnail_draw :: proc "c" (bitmap: rawptr, bounds: platform.Darwin_Rect, image: rawptr) ---
+	@(private = "file", link_name = "CGContextRelease") thumbnail_bitmap_release :: proc "c" (bitmap: rawptr) ---
+}
+
+@(private = "file") DARWIN_THUMBNAIL_LIMIT :: 3 * time.Second
+@(private = "file") DARWIN_THUMBNAIL_MAX_SIDE :: 2048
+@(private = "file") QUICK_LOOK_THUMBNAIL_TYPES :: uint((1 << 1) | (1 << 2)) // Low quality and full thumbnails, no icon.
+
+@(private)
+Darwin_Thumbnail_Provider :: struct {
+	generator: rawptr,
+	generate:  proc "c" (generator, selector, request, completion: rawptr),
+	cancel:    proc "c" (generator, selector, request: rawptr),
+}
+
+@(private)
+thumbnail_native :: proc(path: string, size: int, mode: Thumbnail_Mode, allocator: Allocator, _: ^string = nil) -> (Thumbnail, bool) {
+	if mode == .Cached do return {}, false
+	if platform.darwin_bool(platform.darwin_class("NSThread"), platform.darwin_sel("isMainThread")) do return {}, false
+	base.blocking("desktop.thumbnail")
+	return darwin_thumbnail_request(path, size, mode, allocator, DARWIN_THUMBNAIL_LIMIT)
+}
+
+@(private)
+thumbnail_store_native :: proc(_: string, _: []u8, _, _, _: int) -> bool { return false }
+
+@(private)
+darwin_thumbnail_request :: proc(path: string, size: int, mode: Thumbnail_Mode, allocator: Allocator, limit: time.Duration,
+	provider: Darwin_Thumbnail_Provider = {}) -> (Thumbnail, bool) {
+	// The public Quick Look API can generate even a low-quality thumbnail. It has no cache-only request.
+	if mode != .Make || size <= 0 || !strings.has_prefix(path, "/") || strings.index_byte(path, 0) >= 0 do return {}, false
+	info, err := os.lstat(path, context.temp_allocator)
+	if err != .None || info.type != .Regular do return {}, false
+	pool := platform.darwin_pool_push()
+	defer platform.darwin_pool_pop(pool)
+	url := darwin_open_with_url(path)
+	if url == nil do return {}, false
+	request_class := platform.darwin_class("QLThumbnailGenerationRequest")
+	generator     := provider
+	if generator.generate == nil {
+		generator = {
+			generator = platform.darwin_object(platform.darwin_class("QLThumbnailGenerator"), platform.darwin_sel("sharedGenerator")),
+			generate = thumbnail_submit, cancel = platform.darwin_set_object,
+		}
+	}
+	if request_class == nil || generator.generator == nil || generator.cancel == nil do return {}, false
+	side := min(size, DARWIN_THUMBNAIL_MAX_SIDE)
+	request := thumbnail_init_request(platform.darwin_object(request_class, platform.darwin_sel("alloc")),
+		platform.darwin_sel("initWithFileAtURL:size:scale:representationTypes:"), url, {f64(side), f64(side)}, 1, QUICK_LOOK_THUMBNAIL_TYPES)
+	if request == nil do return {}, false
+	defer platform.darwin_release(request)
+	return darwin_thumbnail_generate(generator, request, side, allocator, limit)
+}
+
+@(private = "file") THUMBNAIL_PENDING :: u32(0)
+@(private = "file") THUMBNAIL_READY :: u32(1)
+@(private = "file") THUMBNAIL_ABANDONED :: u32(2)
+
+@(private)
+Darwin_Thumbnail_Block :: struct {
+	isa: rawptr,
+	flags, reserved: i32,
+	invoke:     proc "c" (block: ^Darwin_Thumbnail_Block, representation, error: rawptr),
+	descriptor: ^Darwin_Thumbnail_Descriptor,
+	status:     sync.Futex,
+	image:      rawptr,
+}
+
+@(private = "file")
+Darwin_Thumbnail_Descriptor :: struct {
+	reserved, size: uint,
+	copy:      proc "c" (target, source: ^Darwin_Thumbnail_Block),
+	dispose:   proc "c" (block: ^Darwin_Thumbnail_Block),
+	signature: cstring,
+}
+
+@(private = "file")
+darwin_thumbnail_generate :: proc(provider: Darwin_Thumbnail_Provider, request: rawptr, side: int, allocator: Allocator, limit: time.Duration) -> (Thumbnail, bool) {
+	// The native generator can keep the heap block after the worker releases its reference.
+	@(static, rodata) descriptor := Darwin_Thumbnail_Descriptor {
+		size = size_of(Darwin_Thumbnail_Block), copy = darwin_thumbnail_block_seed,
+		dispose = darwin_thumbnail_block_dispose, signature = "v24@?0@8@16",
+	}
+	stack := Darwin_Thumbnail_Block {
+		isa = &thumbnail_stack_block, flags = (1 << 25) | (1 << 30), // BLOCK_HAS_COPY_DISPOSE | BLOCK_HAS_SIGNATURE.
+		invoke = darwin_thumbnail_complete, descriptor = &descriptor,
+	}
+	block := thumbnail_block_copy(&stack)
+	if block == nil do return {}, false
+	defer thumbnail_block_release(block)
+	start := time.monotonic_now()
+	provider.generate(provider.generator, platform.darwin_sel("generateBestRepresentationForRequest:completionHandler:"), request, block)
+
+	for block.status.load(.Acquire) == THUMBNAIL_PENDING {
+		left := limit - time.monotonic_since(start)
+		if left <= 0 {
+			_, abandoned := block.status.compare_exchange(THUMBNAIL_PENDING, THUMBNAIL_ABANDONED, .Acq_Rel, .Acquire)
+			if abandoned {
+				provider.cancel(provider.generator, platform.darwin_sel("cancelRequest:"), request)
+				return {}, false
+			}
+			break
+		}
+		_ = sync.futex_wait_with_timeout(&block.status, THUMBNAIL_PENDING, left)
+	}
+
+	if block.status.load(.Acquire) != THUMBNAIL_READY || block.image == nil do return {}, false
+	return darwin_thumbnail_pixels(block.image, side, allocator)
+}
+
+// The runtime copies an empty stack block. Retaining a heap block does not copy its fields again.
+@(private = "file")
+darwin_thumbnail_block_seed :: proc "c" (_: ^Darwin_Thumbnail_Block, _: ^Darwin_Thumbnail_Block) {}
+
+@(private = "file")
+darwin_thumbnail_block_dispose :: proc "c" (block: ^Darwin_Thumbnail_Block) {
+	if block.image != nil { thumbnail_image_release(block.image) }
+}
+
+@(private = "file")
+darwin_thumbnail_complete :: proc "c" (block: ^Darwin_Thumbnail_Block, representation, error: rawptr) {
+	context = {}
+	if block.status.load(.Acquire) != THUMBNAIL_PENDING do return
+	image: rawptr
+	if error == nil && representation != nil {
+		image = platform.darwin_object(representation, platform.darwin_sel("CGImage"))
+	}
+	darwin_thumbnail_publish(block, image)
+}
+
+@(private)
+darwin_thumbnail_publish :: proc(block: ^Darwin_Thumbnail_Block, image: rawptr) {
+	if block.status.load(.Acquire) != THUMBNAIL_PENDING do return
+	if image != nil { block.image = thumbnail_image_retain(image) }
+	_, ready := block.status.compare_exchange(THUMBNAIL_PENDING, THUMBNAIL_READY, .Release, .Relaxed)
+	if ready {
+		sync.futex_signal(&block.status)
+	} else if block.image != nil {
+		thumbnail_image_release(block.image)
+		block.image = nil
+	}
+}
+
+@(private)
+darwin_thumbnail_pixels :: proc(image: rawptr, side: int, allocator: Allocator) -> (Thumbnail, bool) {
+	source_width  := f64(thumbnail_image_width(image))
+	source_height := f64(thumbnail_image_height(image))
+	if source_width == 0 || source_height == 0 || side <= 0 do return {}, false
+	side_limit := min(side, DARWIN_THUMBNAIL_MAX_SIDE)
+	scale      := min(1.0, f64(side_limit) / max(source_width, source_height))
+	width      := clamp(int(source_width * scale + 0.5), 1, side_limit)
+	height     := clamp(int(source_height * scale + 0.5), 1, side_limit)
+	space      := thumbnail_color_space(thumbnail_srgb)
+	if space == nil do return {}, false
+	defer thumbnail_color_space_release(space)
+	pixels := memory.make_slice(u8, width * height * 4, allocator) or_else nil
+	if pixels == nil do return {}, false
+	RGBA_PREMULTIPLIED :: u32((4 << 12) | 1) // Big-endian component order, premultiplied alpha last.
+	bitmap := thumbnail_bitmap(raw_data(pixels), uint(width), uint(height), 8, uint(width * 4), space, RGBA_PREMULTIPLIED)
+	if bitmap == nil { memory.free(pixels, allocator); return {}, false }
+	thumbnail_draw(bitmap, {size = {f64(width), f64(height)}}, image)
+	thumbnail_bitmap_release(bitmap)
+
+	for i := 0; i < len(pixels); i += 4 {
+		alpha := int(pixels[i + 3])
+		if alpha == 0 || alpha == 255 do continue
+
+		for &channel in pixels[i:i + 3] { channel = u8(min((int(channel) * 255 + alpha / 2) / alpha, 255)) }
+	}
+
+	return {rgba = pixels, size = {width, height}}, true
+}

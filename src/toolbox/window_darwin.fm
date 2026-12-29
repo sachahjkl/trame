@@ -4,6 +4,7 @@ p :: #import "../platform"
 hex :: #import "std:encoding/base"
 fmt :: #import "std:format"
 #import "std:os"
+#import "std:collections"
 #import "std:strings"
 #import "std:sys/darwin"
 time :: #import "std:temporal"
@@ -131,7 +132,7 @@ window_test_exit_status :: proc(event: Window_Event, pid: i32) -> (status: i64, 
 }
 
 // Only the isolated runner has the desktop and private installed copy that this test needs.
-window_test :: proc(bundle: string, screenshot: string = "") -> (why: string) {
+window_test :: proc(bundle: string, screenshot: string = "", arguments: []string = nil, require_ready: bool = false) -> (why: string) {
 	a := context.temp_allocator
 	if os.get_env("GITHUB_ACTIONS", a) != "true" || os.get_env("RUNNER_OS", a) != "macOS" do return "the window test requires a GitHub macOS runner"
 	if !strings.has_prefix(bundle, "/") || !strings.has_suffix(bundle, ".app") || strings.contains(bundle, "\x00") do return "expected an absolute application bundle path"
@@ -153,11 +154,19 @@ window_test :: proc(bundle: string, screenshot: string = "") -> (why: string) {
 
 	random: [16]byte
 	darwin.arc4random_buf(&random, size_of(random))
-	nonce := hex.hex_encode(random, false, a) or { return "cannot encode the window test nonce" }
-	log   := fmt.temp("{}/application.log", dir)
-	png   := screenshot == "" ?"": fmt.temp("{}/window.png", dir)
-	opened := run({"/usr/bin/open", "-n", "-a", bundle_path, "--env", fmt.temp("TRAME_WINDOW_TEST={}", string(nonce)),
-			"--env", fmt.temp("TRAME_WINDOW_PNG={}", png), "--stderr", log}, {limit = FINDER_OPEN_LIMIT})
+	nonce   := hex.hex_encode(random, false, a) or { return "cannot encode the window test nonce" }
+	log     := fmt.temp("{}/application.log", dir)
+	png     := screenshot == "" ?"": fmt.temp("{}/window.png", dir)
+	command := collections.Array(string) {allocator = a}
+	defer collections.destroy(&command)
+	if collections.append_slice(&command, []string { "/usr/bin/open", "-n", "-a", bundle_path, "--env", fmt.temp("TRAME_WINDOW_TEST={}", string(nonce)),
+			"--env", fmt.temp("TRAME_WINDOW_PNG={}", png), "--env", require_ready ?"TRAME_WINDOW_READY=1": "TRAME_WINDOW_READY=0", "--stderr", log}) != nil do return "cannot prepare window test"
+	if len(arguments) > 0 {
+		for arg in arguments { if strings.contains(arg, "\x00") do return "invalid window test argument" }
+
+		if collections.append(&command, "--args") != nil || collections.append_slice(&command, arguments) != nil do return "cannot prepare window test arguments"
+	}
+	opened := run(collections.to_slice(&command), {limit = FINDER_OPEN_LIMIT})
 	// Launch Services can start the application even if open returns an error.
 	start := time.monotonic_now()
 	app   := finder_instance(identifier, path)
@@ -188,7 +197,8 @@ window_test :: proc(bundle: string, screenshot: string = "") -> (why: string) {
 	if queue < 0 do return "cannot create the window test exit queue"
 	defer _ = darwin.close(queue)
 	if !window_test_watch_exit(queue, pid) do return "cannot watch the window test process exit status"
-	expected := fmt.temp("trame-window {} {}", string(nonce), pid)
+	tag      := require_ready ?"trame-window-ready": "trame-window"
+	expected := fmt.temp("{} {} {}", tag, string(nonce), pid)
 	marked   := false
 
 	for {
@@ -200,6 +210,7 @@ window_test :: proc(bundle: string, screenshot: string = "") -> (why: string) {
 		}
 		if marked && window_test_visible(pid) do break
 		if time.monotonic_since(start) >= PROGRAM_START_WAIT {
+			if !marked && require_ready do return "the application did not present a ready window"
 			if !marked do return "the window test application did not report its marker"
 			return "WindowServer did not report a visible application window"
 		}

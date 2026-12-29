@@ -1,0 +1,212 @@
+#+build darwin
+#module platform
+
+base :: #import "../base"
+#import "std:sync"
+
+@(private) DARWIN_PRINT_EVENT :: 0x5451 // "TQ": print sheet work in the AppKit event queue.
+
+@(private)
+Darwin_Print_Job :: struct {
+	next:     ^Darwin_Print_Job,
+	owner:    ^Window,
+	owner_id: u64,
+	title:    string,
+	pages:    u32,
+	done:     sync.Futex,
+	status:   Print_Status,
+	native:   Darwin_Print_Native,
+	token:    uintptr,
+	handling_panel, cancelled:  bool,
+	panel, info, window, sheet: rawptr,
+}
+
+@(private = "file")
+Darwin_Print_Queue :: struct {
+	// The panel registry lock owns the worker queue and the admission decision.
+	first, last: ^Darwin_Print_Job,
+	// Only the AppKit thread accesses these fields.
+	active:     ^Darwin_Print_Job,
+	next_token: uintptr,
+	hooked:     bool,
+}
+
+@(private = "file") darwin_print_queue: Darwin_Print_Queue
+
+print_image :: proc(owner: ^Window, title: string, rgba: []u8, size: [2]int) -> Print_Status {
+	if size.x <= 0 || size.y <= 0 || size.x > PRINT_BAND_BYTES / 4 || size.y > len(rgba) / (size.x * 4) do return .Failed
+	return darwin_print_run(owner, title, 1, {picture = rgba, picture_size = size})
+}
+
+print_document :: proc(owner: ^Window, doc: Print_Document) -> Print_Status {
+	if doc.page_count <= 0 || doc.page_count >= int(max(u32)) || doc.page_size == nil || doc.render == nil do return .Failed
+	return darwin_print_run(owner, doc.title, u32(doc.page_count), {document = doc})
+}
+
+@(private = "file")
+darwin_print_run :: proc(owner: ^Window, title: string, pages: u32, source: Darwin_Print_Source) -> Print_Status {
+	if darwin_bool(darwin_class("NSThread"), darwin_sel("isMainThread")) do return .Failed
+	base.blocking("platform.print")
+	if base.restricted() do return .Unsupported
+
+	job := Darwin_Print_Job {.owner, .title, .pages, status = .Failed}
+	if status := darwin_print_submit(&job); status != .Printed do return status
+
+	for job.done.load(.Acquire) == 0 { sync.futex_wait(&job.done, 0) }
+
+	// The publisher must finish signalling before the worker can discard its stack.
+	sync.mutex_lock(&darwin_panels.lock)
+	sync.mutex_unlock(&darwin_panels.lock)
+	if job.status != .Printed do return job.status
+	defer darwin_print_native_destroy(&job.native)
+	return darwin_print_spool(job.native, source, int(pages), darwin_print_job_live, &job)
+}
+
+// Register the exact window identity and append the job in the same critical section used by owner invalidation.
+@(private = "file")
+darwin_print_submit :: proc(job: ^Darwin_Print_Job) -> Print_Status {
+	sync.mutex_lock(&darwin_panels.lock)
+	app   := darwin_panels.app
+	owner := darwin_print_find_owner(darwin_panels.owners, job.owner)
+	if owner == nil || app == nil {
+		sync.mutex_unlock(&darwin_panels.lock)
+		return job.owner != nil ? .Cancelled: .Failed
+	}
+	job.owner, job.owner_id = owner, owner.panel_id
+	if darwin_print_queue.last == nil { darwin_print_queue.first = job }
+	else { darwin_print_queue.last.next = job }
+	darwin_print_queue.last = job
+	sync.mutex_unlock(&darwin_panels.lock)
+	darwin_print_wake(app)
+	return .Printed
+}
+
+@(private)
+darwin_print_find_owner :: proc(owners, requested: ^Window, expected: u64 = 0) -> ^Window {
+	for owner := owners; owner != nil; owner = owner.panel_owner_next {
+		if (requested == nil || owner == requested) && owner.panel_id != 0 && (expected == 0 || owner.panel_id == expected) {
+			return owner
+		}
+	}
+
+	return nil
+}
+
+@(private = "file")
+darwin_print_job_live :: proc(state: rawptr) -> bool {
+	job := (^Darwin_Print_Job)(state)
+	sync.mutex_lock(&darwin_panels.lock)
+	defer sync.mutex_unlock(&darwin_panels.lock)
+	return darwin_print_find_owner(darwin_panels.owners, job.owner, job.owner_id) != nil
+}
+
+@(private = "file")
+darwin_print_wake :: proc(app: rawptr) {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	event := darwin_other_event(darwin_class("NSEvent"), darwin_sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+		DARWIN_APP_DEFINED_EVENT, {}, 0, 0, 0, nil, DARWIN_PRINT_EVENT, 0, 0)
+	darwin_post_event(app, darwin_sel("postEvent:atStart:"), event, false)
+}
+
+@(private)
+darwin_print_pump :: proc() {
+	if darwin_print_queue.active != nil do return
+	sync.mutex_lock(&darwin_panels.lock)
+	job := darwin_print_queue.first
+	if job != nil {
+		darwin_print_queue.first = job.next
+		if job.next == nil do darwin_print_queue.last = nil
+		job.next = nil
+	}
+	sync.mutex_unlock(&darwin_panels.lock)
+	if job == nil do return
+	darwin_print_queue.active = job
+	if !darwin_file_panel_owner_live(job.owner, job.owner_id) {
+		darwin_print_finish(job, .Cancelled)
+		return
+	}
+	// A native setup call can re-enter AppKit. Keep the worker's stack alive until setup finishes.
+	job.handling_panel = true
+	job.window         = job.owner.window
+	if job.window == nil || darwin_object(job.window, darwin_sel("attachedSheet")) != nil {
+		darwin_print_finish(job, job.cancelled ? .Cancelled: .Failed)
+		return
+	}
+	if !darwin_print_begin_sheet(job) do darwin_print_finish(job, job.cancelled ? .Cancelled: .Failed)
+}
+
+@(private)
+darwin_print_next_token :: proc() -> uintptr {
+	if darwin_print_queue.next_token == max(uintptr) do return 0
+	darwin_print_queue.next_token += 1
+	return darwin_print_queue.next_token
+}
+
+@(private)
+darwin_print_reply_job :: proc(token: uintptr, panel: rawptr) -> ^Darwin_Print_Job {
+	job := darwin_print_queue.active
+	if job == nil || !darwin_print_reply_matches(job, token, panel) do return nil
+	return job
+}
+
+@(private)
+darwin_print_reply_matches :: proc(job: ^Darwin_Print_Job, token: uintptr, panel: rawptr) -> bool {
+	return token != 0 && job.token == token && job.panel == panel
+}
+
+@(private)
+darwin_print_install_reply :: proc(class, selector, implementation: rawptr) -> bool {
+	if !darwin_print_queue.hooked {
+		darwin_print_queue.hooked = class_addMethod(class, selector, implementation, "v40@0:8@16q24^v32")
+	}
+	return darwin_print_queue.hooked
+}
+
+@(private)
+darwin_print_finish :: proc(job: ^Darwin_Print_Job, status: Print_Status) {
+	if darwin_print_queue.active != job do return
+	darwin_print_queue.active = nil
+	darwin_release(job.panel)
+	darwin_release(job.info)
+	darwin_release(job.sheet)
+	job.panel, job.info, job.sheet = nil, nil, nil
+	sync.mutex_lock(&darwin_panels.lock)
+	darwin_print_publish_locked(job, status)
+	pending := darwin_print_queue.first != nil
+	sync.mutex_unlock(&darwin_panels.lock)
+	if pending do darwin_print_wake(darwin_app.object)
+}
+
+@(private = "file")
+darwin_print_publish_locked :: proc(job: ^Darwin_Print_Job, status: Print_Status) {
+	job.status = status
+	job.done.store(1, .Release)
+	sync.futex_signal(&job.done)
+}
+
+// Called after removal from the panel registry. A reopened window does not revive these jobs.
+@(private)
+darwin_print_close_owner :: proc(owner: ^Window) {
+	sync.mutex_lock(&darwin_panels.lock)
+	link := &darwin_print_queue.first
+	darwin_print_queue.last = nil
+
+	for link^ != nil {
+		job := link^
+		if job.owner == owner {
+			link^ = job.next
+			darwin_print_publish_locked(job, .Cancelled)
+		} else {
+			darwin_print_queue.last = job
+			link = &job.next
+		}
+	}
+
+	sync.mutex_unlock(&darwin_panels.lock)
+	job := darwin_print_queue.active
+	if job != nil && job.owner == owner {
+		job.cancelled = true
+		if !job.handling_panel do darwin_print_cancel_sheet(job)
+	}
+}

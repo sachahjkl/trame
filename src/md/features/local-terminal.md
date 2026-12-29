@@ -11,7 +11,9 @@ worker. A paste requested after a copy reads the new selection.
 
 - **`trame:pty`: the pseudo-terminal and its child.** Linux opens a pseudo-terminal (`openpty`), and its child becomes a
   session leader with the terminal as its controlling one (`setsid`, `TIOCSCTTY`), in a process tree that ends with the
-  program (src/md/features/process-trees.md). Windows makes a pseudo console (`CreatePseudoConsole`) and gives it to
+  program (src/md/features/process-trees.md). On macOS, `posix_spawn` starts the same executable in a new session.
+  Its terminal entry point attaches the controlling terminal and replaces itself with the command.
+  Windows makes a pseudo console (`CreatePseudoConsole`) and gives it to
   the child through its attribute list. One API: `start` (a command, its folder, its environment, a size), `read` and
   `write` on a worker, `resize`, `stop`, the exit code.
 - **`trame:vt`: the emulation.** libghostty-vt, Ghostty's terminal emulation, as Tower already uses it: the bytes of the
@@ -37,21 +39,27 @@ worker. A paste requested after a copy reads the new selection.
   not read. The interface publishes input batches without locking. The writer takes the batches in arrival order,
   even when a paste arrives during a build. Start and stop run on a chore.
 - **The size goes at rest**, once (`trame:term`'s rule): a shell paints its whole screen for each size it takes.
-- **The child ends with the program**: its process tree (Linux: its group; Windows: a job object), so a shell left open
+- **On Linux and Windows, the child ends with the program**: its process tree (Linux: its group; Windows: a job object), so a shell left open
   is never orphaned.
 
 ## `trame:pty`'s choices
 
 - **The secondary end by `TIOCGPTPEER`**, not by its path (`ptsname`, then `open`): no other process can open the
   path between the unlock and the open. Linux 4.13; the toolkit already needs 5.3 (`pidfd_open`).
+- **Darwin attaches the terminal after spawn.** Spawn file actions run before `POSIX_SPAWN_SETSID`.
+  The terminal entry point runs after `exec`, without a fork in the interface process. It calls `TIOCSCTTY`
+  and then `execve`. A close-on-exec pipe reports setup and command errors to `start`.
+- **Darwin reserves the group ID until close.** `waitid` observes the leader without reaping it.
+  `stop` signals only that group, and wakes both the reader and the writer. Closing the primary end
+  gives the usual terminal hangup. Jobs in other groups and cleanup after an abrupt parent exit are not guaranteed.
 - **A read wakes on a pipe of its own.** `close` does not wake a thread that waits in `read`, and closing a descriptor
   that another thread reads races with its reuse. `stop` writes one byte on the wake pipe; `destroy` closes after
   the reader returned.
 - **Windows closes the console when the child ends.** The console's host keeps the output's pipe open after the child
   ends, so a read would wait for ever; a wait on the child's process (`RegisterWaitForSingleObject`) closes the console
   then, and the read sees the pipe's end as on Linux.
-- **Two locks, not one.** `wait` may wait without a limit on the reader's thread; `stop` must still kill. The kill and
-  the wait touch different fields of the tree, each under its own lock.
+- **Wait does not block stop.** On Linux and Windows, separate locks protect signaling and the cached exit status.
+  Darwin observes the exit without changing the tree, so concurrent waiters do not take a lock.
 - **The exit code is a shell's**: 128 + the signal when a signal ended the child, so a program shows one number.
 - **`TERM` is the caller's.** The package passes the environment as it is given: the emulator, not the terminal, knows
   which `TERM` it answers to.

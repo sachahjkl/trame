@@ -1,0 +1,169 @@
+#+build darwin
+#module pty
+
+#import "std:memory"
+#import "std:os"
+#import "std:sys/darwin"
+base :: #import "../base"
+process :: #import "../process"
+
+@(private = "file") TIOCPTYGNAME :: u64(0x40807453)
+@(private = "file") TIOCSWINSZ :: u64(0x80087467)
+@(private = "file") POLLOUT :: i16(0x0004)
+@(private = "file") POLLHUP :: i16(0x0010)
+@(private = "file") POLLNVAL :: i16(0x0020)
+
+pty_system :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign pty_system {
+	@(private = "file")
+	grantpt :: proc "c" (fd: i32) -> i32 ---
+	@(private = "file")
+	unlockpt :: proc "c" (fd: i32) -> i32 ---
+	@(private = "file")
+	ioctl :: proc "c" (fd: i32, request: u64, #c_vararg args: ..any) -> i32 ---
+}
+
+@(private)
+Sys :: struct {
+	primary: i32,
+	wake_read, wake_write: os.File,
+}
+
+@(private = "file")
+Winsize :: struct { rows, cols, x_pixels, y_pixels: u16 }
+
+start :: proc(o: Start_Options, loc := #caller_location) -> (p: ^Pty, err: Error) {
+	base.blocking("pty.start", loc)
+	if len(o.command) == 0 do return nil, .Invalid_Command
+	flags   := darwin.O_RDWR | darwin.O_NOCTTY | darwin.O_CLOEXEC
+	primary := darwin.open("/dev/ptmx", flags | darwin.O_NONBLOCK)
+	if primary < 0 do return nil, pty_error(darwin.__error()^)
+	ok := false
+	defer if !ok { _ = darwin.close(primary) }
+	// XNU returns the path in caller-owned storage, unlike ptsname's static buffer.
+	path: [128]u8
+	if grantpt(primary) < 0 || ioctl(primary, TIOCPTYGNAME, &path) < 0 || unlockpt(primary) < 0 {
+		return nil, pty_error(darwin.__error()^)
+	}
+	slave := darwin.open(cstring(&path[0]), flags)
+	if slave < 0 do return nil, pty_error(darwin.__error()^)
+	defer _ = darwin.close(slave)
+	if failure := set_size(primary, o.cols, o.rows); failure != .None do return nil, failure
+	wake_read, wake_write := process.pipe() or_return
+	defer if !ok {
+		_ = os.close(wake_read)
+		_ = os.close(wake_write)
+	}
+	handle, failure := memory.new(Pty, context.allocator)
+	if failure != .None do return nil, .Out_Of_Memory
+	defer if !ok { memory.free(handle, context.allocator) }
+	tree   := process.tree_start_terminal({command = o.command, working_dir = o.dir, env = o.env}, uintptr(slave), loc) or_return
+	handle^ = {.tree, sys = {primary, wake_read, wake_write}}
+	ok      = true
+	return handle
+}
+
+read :: proc(p: ^Pty, buf: []u8, loc := #caller_location) -> (n: int, err: Error) {
+	base.blocking("pty.read", loc)
+	if len(buf) == 0 do return 0
+
+	for {
+		events := primary_events(p, darwin.POLLIN) or_return
+		if events == 0 do return 0
+		count := darwin.read(p.sys.primary, raw_data(buf), min(len(buf), darwin.MAX_TRANSFER_BYTES))
+		if count >= 0 do return count
+		reason := darwin.__error()^
+		if reason == darwin.EINTR do continue
+		if reason == darwin.EAGAIN {
+			if events & POLLHUP != 0 do return 0
+			continue
+		}
+		if reason == darwin.EIO do return 0
+		return 0, pty_error(reason)
+	}
+}
+
+write :: proc(p: ^Pty, data: []u8, loc := #caller_location) -> (n: int, err: Error) {
+	base.blocking("pty.write", loc)
+
+	for n < len(data) {
+		events, failure := primary_events(p, POLLOUT)
+		if failure != .None do return n, failure
+		if events == 0 || events & POLLHUP != 0 do return n, .Broken_Pipe
+		count := darwin.write(p.sys.primary, raw_data(data[n:]), min(len(data) - n, darwin.MAX_TRANSFER_BYTES))
+		if count > 0 {
+			n += count
+			continue
+		}
+		if count == 0 do return n, .Broken_Pipe
+		reason := darwin.__error()^
+		if reason == darwin.EINTR || reason == darwin.EAGAIN do continue
+		if reason == darwin.EIO do return n, .Broken_Pipe
+		return n, pty_error(reason)
+	}
+
+	return n
+}
+
+resize :: proc(p: ^Pty, cols, rows: int, loc := #caller_location) -> Error {
+	base.blocking("pty.resize", loc)
+	return set_size(p.sys.primary, cols, rows)
+}
+
+@(private)
+sys_stop :: proc(p: ^Pty) {
+	value := u8(1)
+
+	// Leave the byte in the pipe so both pollers, and any later calls, see stop.
+	for darwin.write(p.sys.wake_write.descriptor, &value, 1) < 0 {
+		if darwin.__error()^ != darwin.EINTR do break
+	}
+}
+
+@(private)
+sys_release :: proc(p: ^Pty) {
+	_ = darwin.close(p.sys.primary)
+	_ = os.close(p.sys.wake_read)
+	_ = os.close(p.sys.wake_write)
+}
+
+@(private = "file")
+primary_events :: proc(p: ^Pty, events: i16) -> (ready: i16, err: Error) {
+	fds := [2]darwin.Poll_Descriptor {
+		{descriptor = p.sys.primary, .events},
+		{descriptor = p.sys.wake_read.descriptor, events = darwin.POLLIN},
+	}
+
+	for {
+		if darwin.poll(raw_data(fds[:]), 2, -1) < 0 {
+			reason := darwin.__error()^
+			if reason == darwin.EINTR do continue
+			return 0, pty_error(reason)
+		}
+		if fds[1].returned_events != 0 do return 0
+		ready = fds[0].returned_events
+		if ready & POLLNVAL != 0 do return 0, .Invalid_File
+		if ready != 0 do return ready
+	}
+}
+
+@(private = "file")
+set_size :: proc(fd: i32, cols, rows: int) -> Error {
+	c, r := clamp_size(cols, rows, int(max(u16)))
+	size := Winsize {rows = u16(r), cols = u16(c)}
+	if ioctl(fd, TIOCSWINSZ, &size) < 0 do return pty_error(darwin.__error()^)
+	return .None
+}
+
+@(private = "file")
+pty_error :: proc(reason: i32) -> Error {
+	switch reason {
+	case darwin.ENOENT: return .Not_Found
+	case darwin.EPERM, darwin.EACCES: return .Permission_Denied
+	case darwin.EINVAL: return .Invalid_Argument
+	case darwin.EBADF: return .Invalid_File
+	case darwin.EPIPE: return .Broken_Pipe
+	case darwin.ENOMEM: return .Out_Of_Memory
+	}
+	return .IO_Error
+}

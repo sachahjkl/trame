@@ -1,0 +1,116 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:math"
+
+@(private)
+Darwin_Print_Source :: struct {
+	document:     Print_Document,
+	picture:      []u8,
+	picture_size: [2]int,
+}
+
+@(private)
+Darwin_Print_Sheet :: struct {
+	paper, area, offset, dpi: [2]f64,
+}
+
+@(private)
+Darwin_Print_Buffers :: struct {
+	rgba, rgb: collections.Array(u8),
+}
+
+@(private) Darwin_Print_Live :: proc(state: rawptr) -> bool
+@(private) Darwin_Print_Band :: proc(state: rawptr, target: Darwin_Rect, size: [2]int, rgb: []u8) -> bool
+
+// PrintCore numbers pages from one and uses an inclusive last page. The renderer uses zero-based ranges.
+@(private)
+darwin_print_page_range :: proc(first, last: u32, count: int) -> ([2]int, bool) {
+	end := last == max(u32) ?count: int(last)
+	if first == 0 || end < int(first) || end > count do return {}, false
+	return {int(first) - 1, end}, true
+}
+
+@(private)
+darwin_print_positive :: proc(size: [2]f64) -> bool {
+	return size.x > 0 && size.y > 0 && size.x <= max(f64) && size.y <= max(f64)
+}
+
+@(private)
+darwin_print_page_place :: proc(sheet: Darwin_Print_Sheet, page: [2]f64) -> (Darwin_Rect, bool) {
+	if !darwin_print_positive(page) || !darwin_print_positive(sheet.area) || !darwin_print_positive(sheet.paper) do return {}, false
+	x, y, w, h := print_page_fit(page, sheet.paper, sheet.offset, sheet.area, {POINTS_PER_INCH, POINTS_PER_INCH})
+	if !darwin_print_positive({ w, h }) do return {}, false
+	return {origin = {x, y}, size = {w, h}}, true
+}
+
+@(private)
+darwin_print_raster_size :: proc(place: Darwin_Rect, dpi: [2]f64) -> ([2]int, bool) {
+	pixels := [2]f64 {place.size.width, place.size.height} / POINTS_PER_INCH * dpi
+	if !darwin_print_positive(pixels) do return {}, false
+	if big := max(pixels.x, pixels.y); big > PRINT_PAGE_MAX_PX { pixels *= PRINT_PAGE_MAX_PX / big }
+	return {max(1, int(math.ceiling(pixels.x))), max(1, int(math.ceiling(pixels.y)))}, true
+}
+
+@(private)
+darwin_print_band_rect :: proc(place: Darwin_Rect, sheet: Darwin_Print_Sheet, pixels: int, rows: [2]int) -> Darwin_Rect {
+	top    := place.size.height * f64(rows.x) / f64(pixels)
+	bottom := place.size.height * f64(rows.y) / f64(pixels)
+	// Quartz starts at the lower-left corner of the sheet, outside the printable margins.
+	return {origin = {sheet.offset.x + place.origin.x, sheet.paper.y - sheet.offset.y - place.origin.y - bottom},
+		size = {place.size.width, bottom - top}}
+}
+
+// Rasterize one selected page on the caller's worker. The sink sees only complete opaque bands.
+@(private)
+darwin_print_render_page :: proc(source: Darwin_Print_Source, sheet: Darwin_Print_Sheet, page: int,
+	bands: ^Darwin_Print_Buffers, live: Darwin_Print_Live, live_state: rawptr, draw: Darwin_Print_Band,
+	draw_state: rawptr, band_limit: int = max(int)) -> Print_Status {
+	if !live(live_state) do return .Cancelled
+	picture := source.picture_size.x > 0
+	points: [2]f64
+	if picture {
+		points = {f64(source.picture_size.x) * POINTS_PER_INCH / PRINT_PICTURE_DPI,
+			f64(source.picture_size.y) * POINTS_PER_INCH / PRINT_PICTURE_DPI}
+	} else {
+		points = source.document.page_size(source.document.user, page)
+	}
+	place, valid := darwin_print_page_place(sheet, points)
+	if !valid do return .Failed
+	size := source.picture_size
+	if !picture {
+		size, valid = darwin_print_raster_size(place, sheet.dpi)
+		if !valid do return .Failed
+	}
+	band := min(print_band_rows(size.x), band_limit)
+	if band <= 0 do return .Failed
+
+	for top := 0; top < size.y; top += band {
+		if !live(live_state) do return .Cancelled
+		last   := min(top + band, size.y)
+		length := (last - top) * size.x
+		rgba: []u8
+		if picture {
+			rgba = source.picture[top * size.x * 4:][:length * 4]
+		} else {
+			if collections.resize(&bands.rgba, length * 4) != .None do return .Failed
+			rgba = collections.to_slice(&bands.rgba)
+
+			for &channel in rgba { channel = 255 }
+
+			rendered := source.document.render(source.document.user, page, size, {top, last}, rgba)
+			if !live(live_state) do return .Cancelled
+			if !rendered do return .Failed
+		}
+		if collections.resize(&bands.rgb, length * 3) != .None do return .Failed
+		rgb := collections.to_slice(&bands.rgb)
+		print_rgb_over_white(rgba, rgb)
+		if !live(live_state) do return .Cancelled
+		if !draw(draw_state, darwin_print_band_rect(place, sheet, size.y, { top, last }), { size.x, last - top }, rgb) {
+			return .Failed
+		}
+	}
+
+	return .Printed
+}

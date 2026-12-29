@@ -1,0 +1,44 @@
+# Embedded WebKit views on macOS
+
+`trame:platform` can attach a WKWebView to a native Trame window on macOS.
+Link WebKit and ImageIO in addition to the platform's AppKit and CoreFoundation frameworks.
+Check `webview_available()` before offering the feature. Run all view calls on the AppKit thread.
+
+| Call | Result |
+|---|---|
+| `webview_open(parent, callback, user)` | Attaches a hidden view. It delivers `Ready` before returning. Nil means the view did not open. |
+| `webview_parent(view, parent)` | Moves the same view to a new window. Pass nil to detach it. |
+| `webview_place(view, x, y, w, h, visible)` | Sets the frame from top-left client pixels. A hidden view retains the supplied size. |
+| `webview_navigate(view, url)` | Submits an HTTP, HTTPS, `about:blank` or local file URL. |
+| `webview_can(view, action)`, `webview_act(view, action)` | Checks or requests `Back`, `Forward`, `Reload`, `Stop` or `Focus`. |
+| `webview_script(view, code, id)` | Submits JavaScript in this view's page. The reply contains JSON in UTF-8. |
+| `webview_capture(view, id)` | Requests a PNG snapshot of this view's viewport. |
+| `webview_close(view)` | Detaches the view, stops the load and consumes the handle. |
+
+A true return from an asynchronous call means it submitted the request. The callback reports the result separately.
+Keep the view handle until close. If its window is destroyed, attach the view to another live window or close it.
+
+## Events
+
+The callback receives a `Webview_Event` on the AppKit thread. Copy any bytes or strings that must survive the callback.
+Keep callback work short. Queue updates for the next application step.
+
+- `Source` and `Title` carry the URL and title as UTF-8 bytes.
+- `Nav_Start` and `Loaded` carry the same navigation ID. Check `Loaded.ok` for success.
+- `Script` and `Capture` carry the caller's request ID. A script without a value returns JSON `null`.
+- If an operation fails, check `error`, `error_domain` and `error_code`. If WebKit gave no error, only `error` is set.
+- A new navigation can invalidate an outstanding request. Its reply keeps the original ID and reports an error.
+- `Failed` reports loss of the WebKit content process. Close the view or replace it. Closing or losing the view discards pending replies.
+
+## Isolation
+
+Each view has its own nonpersistent WebKit data store. No host objects or script message handlers are installed.
+Local navigation grants read access only to the requested file. WebKit applies the normal policy for loads and site isolation.
+A snapshot uses only the WKWebView and its viewport. It can fail if WebKit cannot render that viewport.
+JSON and PNG encoding run on a worker. Delivery returns to the AppKit thread.
+
+## Tests
+
+Run the `src/platform` tests with the `darwin_webview_` filter.
+If `TRAME_DARWIN_DESKTOP_TEST` is enabled, run only in an isolated desktop session.
+The desktop test uses `about:blank` and a static HTML string with no remote resources.

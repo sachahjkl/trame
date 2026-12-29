@@ -1,0 +1,201 @@
+#+build darwin
+#module pty_test
+
+#import "std:collections"
+#import "std:strings"
+#import "std:sync"
+#import "std:sys/darwin"
+#import "std:testing"
+#import "std:text/strconv"
+#import "std:threads"
+time :: #import "std:temporal"
+#import "trame:pty"
+
+@(private = "file") BOUND :: 10 * time.Second
+@(private = "file") END_MS :: int(BOUND / time.Millisecond)
+
+@(private = "file")
+Reader :: struct {
+	p:       ^pty.Pty,
+	text:    collections.Array(u8),
+	lock:    sync.Mutex,
+	changed: sync.Cond,
+	done:    bool,
+	err:     pty.Error,
+}
+
+@(private = "file")
+read_output :: proc(r: ^Reader) {
+	buffer: [512]u8
+
+	for {
+		n, err := pty.read(r.p, buffer)
+		sync.mutex_lock(&r.lock)
+		if n > 0 { _ = collections.append_slice(&r.text, buffer[:n]) }
+		r.done = n == 0 || err != .None
+		r.err  = err
+		done  := r.done
+		sync.cond_broadcast(&r.changed)
+		sync.mutex_unlock(&r.lock)
+		if done do return
+	}
+}
+
+@(private = "file")
+await_output :: proc(r: ^Reader, text: string) -> bool {
+	started := time.monotonic_now()
+	sync.mutex_lock(&r.lock)
+	defer sync.mutex_unlock(&r.lock)
+
+	for {
+		if text == "" && r.done do return r.err == .None
+		if text != "" && strings.contains(string(collections.to_slice(&r.text)), text) do return true
+		left := BOUND - time.monotonic_since(started)
+		if r.done || left <= 0 do return false
+		_ = sync.cond_wait_with_timeout(&r.changed, &r.lock, left)
+	}
+}
+
+@(test)
+darwin_pty_attaches_the_terminal_and_resizes :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 3 * BOUND)
+	command := []string {"sh", "-c", `test -t 0 && test -t 1 && test -t 2 && (: </dev/tty) || exit 91
+printf 'ready:%s:%s\n' "$PWD" "$TRAME_PTY_TEST"
+/bin/stty size || exit 92
+IFS= read -r line && test "$line" = 'fixed input' || exit 93
+/bin/stty size || exit 94
+exit 37`}
+	p, err := pty.start({command, dir = "/private/tmp", env = {"PATH=/bin", "TRAME_PTY_TEST=exact"}, cols = 81, rows = 25})
+	if !testing.expectf(t, err == .None && p != nil, "start: {}", int(err)) do return
+	defer pty.destroy(p)
+	r := Reader {.p, text = collections.array_make(u8, 0, context.allocator)}
+	defer collections.destroy(&r.text)
+	reader := threads.create_and_start_with_poly_data(&r, read_output)
+	if !testing.expect(t, reader != nil) do return
+	defer {
+		pty.stop(p)
+		threads.join(reader)
+		_ = threads.destroy(reader)
+	}
+	if !testing.expect(t, await_output(&r, "ready:/private/tmp:exact")) do return
+	if !testing.expect(t, await_output(&r, "25 81")) do return
+	exited, _ := pty.wait(p, 0)
+	testing.expect(t, !exited)
+	testing.expect_value(t, pty.resize(p, 119, 41), pty.Error.None)
+	input   := transmute([]u8) string("fixed input\n")
+	n, werr := pty.write(p, input)
+	testing.expect(t, n == len(input) && werr == .None)
+	testing.expect(t, await_output(&r, "41 119"))
+	testing.expect(t, await_output(&r, ""))
+	ended, code := pty.wait(p, END_MS)
+	testing.expect(t, ended && code == 37)
+	again, same_code := pty.wait(p, 0)
+	testing.expect(t, again && same_code == code)
+}
+
+@(private = "file")
+Stop_Work :: struct {
+	p: ^pty.Pty,
+	waiting, writing: sync.Futex,
+	exited:        bool,
+	code, written: int,
+	write_error:   pty.Error,
+}
+
+@(private = "file")
+signal_started :: proc(flag: ^sync.Futex) {
+	flag.store(1, .Release)
+	sync.futex_signal(flag)
+}
+
+@(private = "file")
+await_started :: proc(flag: ^sync.Futex) -> bool {
+	started := time.monotonic_now()
+
+	for flag.load(.Acquire) == 0 {
+		left := BOUND - time.monotonic_since(started)
+		if left <= 0 do return false
+		_ = sync.futex_wait_with_timeout(flag, 0, left)
+	}
+
+	return true
+}
+
+@(test)
+darwin_pty_stops_its_group_and_wakes_io_and_wait :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 3 * BOUND)
+	command := []string {"/bin/sh", "-c", `/bin/stty raw -echo || exit 91
+/bin/sleep 30 &
+printf 'group-child:%s.\n' "$!"
+wait`}
+	p, err := pty.start({command, cols = 80, rows = 24})
+	if !testing.expectf(t, err == .None && p != nil, "start: {}", int(err)) do return
+	defer pty.destroy(p)
+	r := Reader {.p, text = collections.array_make(u8, 0, context.allocator)}
+	defer collections.destroy(&r.text)
+	reader := threads.create_and_start_with_poly_data(&r, read_output)
+	if !testing.expect(t, reader != nil) do return
+	defer {
+		pty.stop(p)
+		threads.join(reader)
+		_ = threads.destroy(reader)
+	}
+	if !testing.expect(t, await_output(&r, ".")) do return
+	sync.mutex_lock(&r.lock)
+	text  := string(collections.to_slice(&r.text))
+	first := strings.index_string(text, "group-child:")
+	last  := strings.index_byte(text, '.')
+	member, parsed := 0, false
+	if first >= 0 && last > first + len("group-child:") {
+		member, parsed = strconv.parse_int(text[first + len("group-child:"):last])
+	}
+	sync.mutex_unlock(&r.lock)
+	if !testing.expect(t, parsed && member > 1) do return
+	group := i32(p.tree.pid)
+	testing.expect_value(t, darwin.getpgid(i32(member)), group)
+
+	work := Stop_Work {.p}
+	waiter := threads.create_and_start_with_poly_data(&work, proc(w: ^Stop_Work) {
+			signal_started(&w.waiting)
+			w.exited, w.code = pty.wait(w.p, -1)
+		})
+	if !testing.expect(t, waiter != nil) do return
+	defer {
+		pty.stop(p)
+		threads.join(waiter)
+		_ = threads.destroy(waiter)
+	}
+	writer := threads.create_and_start_with_poly_data(&work, proc(w: ^Stop_Work) {
+			input: [128 * 1024]u8
+			signal_started(&w.writing)
+			w.written, w.write_error = pty.write(w.p, input)
+		})
+	if !testing.expect(t, writer != nil) do return
+	defer {
+		pty.stop(p)
+		threads.join(writer)
+		_ = threads.destroy(writer)
+	}
+	if !testing.expect(t, await_started(&work.waiting) && await_started(&work.writing)) do return
+	pty.stop(p)
+	threads.join(waiter)
+	threads.join(writer)
+	testing.expect(t, work.exited && work.code == 137)
+	testing.expect(t, work.written < 128 * 1024 && work.write_error == .Broken_Pipe)
+	testing.expect(t, await_output(&r, ""))
+	started := time.monotonic_now()
+
+	for darwin.getpgid(i32(member)) == group && time.monotonic_since(started) < BOUND {
+		threads.sleep(time.Millisecond)
+	}
+
+	testing.expect(t, darwin.getpgid(i32(member)) != group)
+}
+
+@(test)
+darwin_pty_reports_a_missing_local_command :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, BOUND)
+	p, err := pty.start({command = {"/dev/null/trame-pty-test"}, cols = 80, rows = 24})
+	defer pty.destroy(p)
+	testing.expect(t, p == nil && err == .Not_Found)
+}

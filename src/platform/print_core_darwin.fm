@@ -1,0 +1,190 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:os"
+
+@(private = "file") darwin_print_services :: #foreign "/System/Library/Frameworks/ApplicationServices.framework/Versions/A/ApplicationServices"
+@(private = "file") darwin_print_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") darwin_print_graphics :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+
+@(private = "file")
+Darwin_Print_PM_Rect :: struct { top, left, bottom, right: f64 }
+
+#foreign darwin_print_services {
+	@(private = "file") PMRetain :: proc "c" (object: rawptr) -> i32 ---
+	@(private = "file") PMRelease :: proc "c" (object: rawptr) -> i32 ---
+	@(private = "file") PMSetPageRange :: proc "c" (settings: rawptr, first, last: u32) -> i32 ---
+	@(private = "file") PMSetFirstPage :: proc "c" (settings: rawptr, page: u32, lock: bool) -> i32 ---
+	@(private = "file") PMSetLastPage :: proc "c" (settings: rawptr, page: u32, lock: bool) -> i32 ---
+	@(private = "file") PMGetFirstPage :: proc "c" (settings: rawptr, page: ^u32) -> i32 ---
+	@(private = "file") PMGetLastPage :: proc "c" (settings: rawptr, page: ^u32) -> i32 ---
+	@(private = "file") PMPrintSettingsSetJobName :: proc "c" (settings, name: rawptr) -> i32 ---
+	@(private = "file") PMGetAdjustedPaperRect :: proc "c" (format: rawptr, bounds: ^Darwin_Print_PM_Rect) -> i32 ---
+	@(private = "file") PMGetAdjustedPageRect :: proc "c" (format: rawptr, bounds: ^Darwin_Print_PM_Rect) -> i32 ---
+	@(private = "file") PMSessionGetCurrentPrinter :: proc "c" (session: rawptr, printer: ^rawptr) -> i32 ---
+	@(private = "file") PMPrinterGetOutputResolution :: proc "c" (printer, settings: rawptr, dpi: ^Darwin_Size) -> i32 ---
+	@(private = "file") PMSessionBeginCGDocumentNoDialog :: proc "c" (session, settings, format: rawptr) -> i32 ---
+	@(private = "file") PMSessionEndDocumentNoDialog :: proc "c" (session: rawptr) -> i32 ---
+	@(private = "file") PMSessionBeginPageNoDialog :: proc "c" (session, format: rawptr, frame: ^Darwin_Print_PM_Rect) -> i32 ---
+	@(private = "file") PMSessionEndPageNoDialog :: proc "c" (session: rawptr) -> i32 ---
+	@(private = "file") PMSessionGetCGGraphicsContext :: proc "c" (session: rawptr, graphics: ^rawptr) -> i32 ---
+	@(private = "file") PMSessionSetError :: proc "c" (session: rawptr, error: i32) -> i32 ---
+	@(private = "file") PMSessionError :: proc "c" (session: rawptr) -> i32 ---
+}
+
+#foreign darwin_print_foundation {
+	@(private = "file", link_name = "CFDataCreate") darwin_print_data :: proc "c" (allocator, bytes: rawptr, length: int) -> rawptr ---
+	@(private = "file", link_name = "CFRelease") darwin_print_release :: proc "c" (object: rawptr) ---
+}
+
+#foreign darwin_print_graphics {
+	@(private = "file") CGDataProviderCreateWithCFData :: proc "c" (data: rawptr) -> rawptr ---
+	@(private = "file", link_name = "CGColorSpaceCreateWithName") darwin_print_color_space :: proc "c" (name: rawptr) -> rawptr ---
+	@(private = "file", link_name = "kCGColorSpaceSRGB") darwin_print_srgb: rawptr
+	@(private = "file", link_name = "CGImageCreate") darwin_print_image :: proc "c" (width, height, bits, pixel_bits, stride: uint,
+		space: rawptr, bitmap: u32, provider: rawptr, decode: ^f64, interpolate: bool, intent: i32) -> rawptr ---
+	@(private = "file") CGContextDrawImage :: proc "c" (graphics: rawptr, rect: Darwin_Rect, image: rawptr) ---
+}
+
+@(private = "file") DARWIN_PRINT_JOB_CANCELLED :: i32(-9643)
+
+@(private)
+Darwin_Print_Native :: struct { session, settings, format: rawptr }
+
+@(private)
+darwin_print_configure :: proc(settings: rawptr, pages: u32, title: rawptr) -> bool {
+	return settings != nil && title != nil && PMSetPageRange(settings, 1, pages) == 0 &&
+	PMSetFirstPage(settings, 1, false) == 0 && PMSetLastPage(settings, pages, false) == 0 &&
+	PMPrintSettingsSetJobName(settings, title) == 0
+}
+
+@(private)
+darwin_print_native_keep :: proc(session, settings, format: rawptr) -> Darwin_Print_Native {
+	native: Darwin_Print_Native
+	if session != nil && PMRetain(session) == 0 { native.session = session }
+	if settings != nil && PMRetain(settings) == 0 { native.settings = settings }
+	if format != nil && PMRetain(format) == 0 { native.format = format }
+	if native.session == nil || native.settings == nil || native.format == nil do darwin_print_native_destroy(&native)
+	return native
+}
+
+@(private)
+darwin_print_native_destroy :: proc(native: ^Darwin_Print_Native) {
+	if native.format != nil do _ = PMRelease(native.format)
+	if native.settings != nil do _ = PMRelease(native.settings)
+	if native.session != nil do _ = PMRelease(native.session)
+	native^ = {}
+}
+
+@(private = "file")
+darwin_print_read_settings :: proc(native: Darwin_Print_Native, count: int) -> (pages: [2]int, sheet: Darwin_Print_Sheet, ok: bool) {
+	first, last: u32
+	if PMGetFirstPage(native.settings, &first) != 0 || PMGetLastPage(native.settings, &last) != 0 do return
+	pages, ok = darwin_print_page_range(first, last, count)
+	if !ok do return
+	paper, area: Darwin_Print_PM_Rect
+	ok = PMGetAdjustedPaperRect(native.format, &paper) == 0 && PMGetAdjustedPageRect(native.format, &area) == 0
+	if !ok do return
+	sheet = {
+		paper  = {paper.right - paper.left, paper.bottom - paper.top},
+		area   = {area.right - area.left, area.bottom - area.top},
+		offset = {area.left - paper.left, area.top - paper.top},
+		dpi    = {PRINT_DOCUMENT_DPI, PRINT_DOCUMENT_DPI},
+	}
+	printer: rawptr
+	resolution: Darwin_Size
+	if PMSessionGetCurrentPrinter(native.session, &printer) == 0 && printer != nil &&
+	PMPrinterGetOutputResolution(printer, native.settings, &resolution) == 0 &&
+	darwin_print_positive({resolution.width, resolution.height}) {
+		sheet.dpi = {resolution.width, resolution.height}
+	}
+	return
+}
+
+@(private = "file")
+darwin_print_os_status :: proc(native: Darwin_Print_Native, error: i32) -> Print_Status {
+	if error == DARWIN_PRINT_JOB_CANCELLED || PMSessionError(native.session) == DARWIN_PRINT_JOB_CANCELLED do return .Cancelled
+	return .Failed
+}
+
+@(private)
+darwin_print_spool :: proc(native: Darwin_Print_Native, source: Darwin_Print_Source, count: int, live: Darwin_Print_Live,
+	state: rawptr) -> Print_Status {
+	if !live(state) do return .Cancelled
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	pages, sheet, ok := darwin_print_read_settings(native, count)
+	if !ok do return .Failed
+	space := darwin_print_color_space(darwin_print_srgb)
+	if space == nil do return .Failed
+	defer darwin_print_release(space)
+	if !live(state) do return .Cancelled
+	error := PMSessionBeginCGDocumentNoDialog(native.session, native.settings, native.format)
+	if error != 0 do return darwin_print_os_status(native, error)
+	committed := false
+	defer if !committed {
+		// Mark the job before closing the session, so no successful prefix reaches the printer.
+		_ = PMSessionSetError(native.session, DARWIN_PRINT_JOB_CANCELLED)
+		_ = PMSessionEndDocumentNoDialog(native.session)
+	}
+
+	heap  := os.heap_allocator()
+	bands := Darwin_Print_Buffers {rgba = {allocator = heap}, rgb = {allocator = heap}}
+	defer {
+		collections.destroy(&bands.rgba)
+		collections.destroy(&bands.rgb)
+	}
+
+	for page in pages.x..<pages.y {
+		if !live(state) do return .Cancelled
+		darwin_print_spool_page(native, source, sheet, &bands, space, page, live, state) or_return
+	}
+
+	if !live(state) do return .Cancelled
+	error     = PMSessionEndDocumentNoDialog(native.session)
+	committed = true
+	if error != 0 do return darwin_print_os_status(native, error)
+	return .Printed
+}
+
+@(private = "file")
+Darwin_Print_Canvas :: struct { graphics, space: rawptr }
+
+@(private = "file")
+darwin_print_spool_page :: proc(native: Darwin_Print_Native, source: Darwin_Print_Source, sheet: Darwin_Print_Sheet,
+	bands: ^Darwin_Print_Buffers, space: rawptr, page: int, live: Darwin_Print_Live, state: rawptr) -> Print_Status {
+	error := PMSessionBeginPageNoDialog(native.session, native.format, nil)
+	if error != 0 do return darwin_print_os_status(native, error)
+	ended := false
+	defer if !ended {
+		_ = PMSessionSetError(native.session, DARWIN_PRINT_JOB_CANCELLED)
+		_ = PMSessionEndPageNoDialog(native.session)
+	}
+	canvas := Darwin_Print_Canvas {.space}
+	if error = PMSessionGetCGGraphicsContext(native.session, &canvas.graphics); error != 0 || canvas.graphics == nil {
+		return darwin_print_os_status(native, error)
+	}
+	darwin_print_render_page(source, sheet, page, bands, live, state, darwin_print_draw_band, &canvas) or_return
+	error = PMSessionEndPageNoDialog(native.session)
+	ended = true
+	if error != 0 do return darwin_print_os_status(native, error)
+	return .Printed
+}
+
+@(private = "file")
+darwin_print_draw_band :: proc(state: rawptr, target: Darwin_Rect, size: [2]int, rgb: []u8) -> bool {
+	canvas := (^Darwin_Print_Canvas)(state)
+	// A printing context can retain the image after DrawImage returns, so Quartz owns a copy of the band.
+	data := darwin_print_data(nil, raw_data(rgb), len(rgb))
+	if data == nil do return false
+	defer darwin_print_release(data)
+	provider := CGDataProviderCreateWithCFData(data)
+	if provider == nil do return false
+	defer darwin_print_release(provider)
+	image := darwin_print_image(uint(size.x), uint(size.y), 8, 24, uint(size.x) * 3, canvas.space, 0, provider, nil, false, 0)
+	if image == nil do return false
+	defer darwin_print_release(image)
+	CGContextDrawImage(canvas.graphics, target, image)
+	return true
+}

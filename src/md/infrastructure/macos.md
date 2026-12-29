@@ -56,6 +56,10 @@ Automated checks use synthetic images and callbacks. They never request permissi
 
 ## Rendering and packaging
 
+The terminal test must exercise the same handoff as the editor. Send input through the terminal widget,
+check the child's reply in the emulated grid and wait for its workers to release the terminal.
+Use a local command with fixed input and an offscreen session. This tests the PTY and Ghostty together.
+
 Large decoded images must not cause another full image pass when a window first draws them.
 Prepare straight RGBA on the decoding worker in the chosen blend space. Keep the original pixels available for edits.
 Share the prepared storage with the Metal rasterizer and export snapshots. Each owner holds a reference.
@@ -66,6 +70,9 @@ Test a document-free start on the installed, signed copy after detaching the ima
 LaunchServices starts a fresh instance with a private log and a one-use marker. No debugger or document is necessary.
 Enable capture only with the launch marker or an explicit display check in Hello.
 Compare samples from a submitted frame with its visible client area in WindowServer.
+For a functional check, the application marks its own window ready only after the requested data is visible.
+Ignore other surfaces and earlier frames. A distinct marker binds this condition to the launch nonce and PID.
+An ordinary startup check or an older executable cannot satisfy a functional check.
 Keep capture and logging on a worker. A uniform surface or a completion without visible content proves nothing.
 Only an explicit screenshot request saves a PNG. Capture the verified window by number, including its native frame.
 Never include the desktop or other windows. Transfer the private image before requesting shutdown.
@@ -131,6 +138,8 @@ Keep the path spelling that Foundation supplies. Its Unicode encoding can differ
 Rewriting a path to a fixed normalization can change its meaning on a mounted volume.
 
 Keep Finder document requests separate from drag events. Deliver each Finder batch to the key window.
+Only the cold launch can select an isolated profile. Send the second document to the running instance
+without arguments so the test cannot start a second profile to handle it.
 Only Darwin program tests opt into the offscreen Finder injection hook. Keep the definition out of project
 defaults so ordinary builds, tool tests and disk images never acquire it through the test runner.
 Move the pending FIFO to that window by linking its endpoints. A frame consumes at most one batch before

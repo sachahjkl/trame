@@ -1,0 +1,205 @@
+#+build darwin
+#module platform
+
+#import "std:memory"
+#import "std:os"
+#import "std:sys/darwin"
+
+@(private = "file") webview_blocks :: #foreign "/usr/lib/libSystem.B.dylib"
+@(private = "file") webview_objective_c :: #foreign "/usr/lib/libobjc.A.dylib"
+@(private = "file") webview_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") webview_image_io :: #foreign "/System/Library/Frameworks/ImageIO.framework/Versions/A/ImageIO"
+
+#foreign webview_blocks {
+	@(link_name = "_NSConcreteStackBlock") webview_stack_block: u8
+	@(link_name = "_dispatch_main_q") webview_main_queue: u8
+}
+
+#foreign webview_objective_c {
+	@(link_name = "objc_msgSend")
+	darwin_webview_request_send :: proc "c" (receiver, selector, argument, completion: rawptr) ---
+	@(link_name = "objc_msgSend")
+	darwin_webview_get_image :: proc "c" (receiver, selector: rawptr, proposed: ^Darwin_Rect, graphics, hints: rawptr) -> rawptr ---
+	@(link_name = "objc_msgSend")
+	darwin_webview_json_data :: proc "c" (receiver, selector, value: rawptr, options: uint, error: ^rawptr) -> rawptr ---
+}
+
+#foreign webview_foundation {
+	@(link_name = "CFRetain") webview_cf_retain :: proc "c" (object: rawptr) -> rawptr ---
+	@(link_name = "CFRelease") webview_cf_release :: proc "c" (object: rawptr) ---
+	@(link_name = "CFDataCreateMutable") webview_cf_data_create :: proc "c" (allocator: rawptr, capacity: int) -> rawptr ---
+}
+
+#foreign webview_image_io {
+	CGImageDestinationCreateWithData :: proc "c" (data, kind: rawptr, count: uint, options: rawptr) -> rawptr ---
+	CGImageDestinationAddImage :: proc "c" (destination, image, options: rawptr) ---
+	CGImageDestinationFinalize :: proc "c" (destination: rawptr) -> bool ---
+}
+
+@(private)
+Darwin_Webview_Request :: struct {
+	token, generation, id: u64,
+	kind: Webview_Event_Kind,
+}
+
+@(private = "file")
+Darwin_Webview_Block_Descriptor :: struct {
+	reserved, size: uint,
+	signature:      cstring,
+}
+
+@(private = "file")
+Darwin_Webview_Block :: struct {
+	isa: rawptr,
+	flags, reserved: i32,
+	invoke:     proc "c" (block: ^Darwin_Webview_Block, result, error: rawptr),
+	descriptor: ^Darwin_Webview_Block_Descriptor,
+	request:    Darwin_Webview_Request,
+}
+
+@(private = "file")
+Darwin_Webview_Format :: struct {
+	request: Darwin_Webview_Request,
+	value, bytes, error: rawptr,
+	failure: string, // Static text for a failure without NSError.
+}
+
+// Evaluate only in this view's page. A successful submission has one result unless the view closes or fails.
+webview_script :: proc(view: ^Webview, code: string, id: u64) -> bool {
+	if !darwin_webview_can_request(view) do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	text := darwin_string(code)
+	if text == nil do return false
+	darwin_webview_submit(view, .Script, id, "evaluateJavaScript:completionHandler:", text)
+	return true
+}
+
+// Snapshot this view's viewport through WebKit.
+webview_capture :: proc(view: ^Webview, id: u64) -> bool {
+	if !darwin_webview_can_request(view) do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_webview_submit(view, .Capture, id, "takeSnapshotWithConfiguration:completionHandler:", nil)
+	return true
+}
+
+@(private = "file")
+darwin_webview_can_request :: proc(view: ^Webview) -> bool {
+	return view != nil && !view.failed && view.callback != nil && darwin_webview_main()
+}
+
+@(private = "file")
+darwin_webview_submit :: proc(view: ^Webview, kind: Webview_Event_Kind, id: u64, selector: cstring, argument: rawptr) {
+	// WebKit copies the completion block. All captured fields are values.
+	@(static, rodata) descriptor := Darwin_Webview_Block_Descriptor {size = size_of(Darwin_Webview_Block), signature = "v24@?0@8@16"}
+	block := Darwin_Webview_Block {
+		isa        = &webview_stack_block,
+		flags      = 1 << 30,
+		invoke     = darwin_webview_completed,
+		descriptor = &descriptor,
+		request    = {view.token, view.generation, id, kind},
+	}
+	darwin_webview_request_send(view.native, darwin_sel(selector), argument, &block)
+}
+
+@(private = "file")
+darwin_webview_completed :: proc "c" (block: ^Darwin_Webview_Block, result, error: rawptr) {
+	context  = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	request := block.request
+	view    := darwin_webview_find(request.token)
+	if view == nil || view.failed do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	if view.generation != request.generation || error != nil {
+		darwin_webview_reply(request, nil, error)
+		return
+	}
+	if request.kind == .Script && result == nil {
+		darwin_webview_reply(request, transmute([]u8) string("null"), nil)
+		return
+	}
+	value := result
+	if request.kind == .Capture {
+		value = darwin_webview_get_image(result, darwin_sel("CGImageForProposedRect:context:hints:"), nil, nil, nil)
+	}
+	if value == nil {
+		darwin_webview_reply(request, nil, nil, "WebKit did not return an image.")
+		return
+	}
+	job := memory.new(Darwin_Webview_Format, os.heap_allocator()) or {
+		darwin_webview_reply(request, nil, nil, "Could not allocate a WebKit result.")
+		return
+	}
+	value  = webview_cf_retain(value) if request.kind == .Capture else darwin_retain(value)
+	job^   = {.request, .value}
+	queue := darwin.dispatch_get_global_queue(darwin.DISPATCH_QUEUE_PRIORITY_DEFAULT, 0)
+	darwin.dispatch_async_f(queue, job, darwin_webview_format)
+}
+
+@(private = "file")
+darwin_webview_format :: proc "c" (data: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	job    := (^Darwin_Webview_Format)(data)
+	pool   := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	if job.request.kind == .Capture {
+		job.bytes = darwin_webview_png(job.value)
+		webview_cf_release(job.value)
+		if job.bytes == nil do job.failure = "Could not encode the WebKit snapshot as PNG."
+	} else {
+		json := darwin_class("NSJSONSerialization")
+		// Validate as a container so nil, strings and numbers can be handled without raising an Objective-C exception.
+		box := darwin_with_object(darwin_class("NSArray"), darwin_sel("arrayWithObject:"), job.value)
+		if darwin_bool_object(json, darwin_sel("isValidJSONObject:"), box) {
+			fragments_allowed :: 1 << 2
+			error: rawptr
+			encoded := darwin_webview_json_data(json, darwin_sel("dataWithJSONObject:options:error:"), job.value, fragments_allowed, &error)
+			job.bytes, job.error = darwin_retain(encoded), darwin_retain(error)
+		}
+		darwin_release(job.value)
+		if job.bytes == nil do job.failure = "The script result is not JSON."
+	}
+	darwin.dispatch_async_f(&webview_main_queue, job, darwin_webview_formatted)
+}
+
+@(private = "file")
+darwin_webview_png :: proc(image: rawptr) -> rawptr {
+	data := webview_cf_data_create(nil, 0)
+	if data == nil do return nil
+	success := false
+	defer if !success do webview_cf_release(data)
+	destination := CGImageDestinationCreateWithData(data, darwin_string("public.png"), 1, nil)
+	if destination == nil do return nil
+	defer webview_cf_release(destination)
+	CGImageDestinationAddImage(destination, image, nil)
+	success = CGImageDestinationFinalize(destination)
+	return data if success else nil
+}
+
+@(private = "file")
+darwin_webview_formatted :: proc "c" (data: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	job    := (^Darwin_Webview_Format)(data)
+	pool   := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	defer memory.free(job, os.heap_allocator())
+	defer if job.bytes != nil do webview_cf_release(job.bytes)
+	defer darwin_release(job.error)
+	darwin_webview_reply(job.request, darwin_data_bytes(job.bytes), job.error, job.failure)
+}
+
+@(private)
+darwin_webview_reply :: proc(request: Darwin_Webview_Request, data: []u8, error: rawptr, failure: string = "") {
+	view := darwin_webview_find(request.token)
+	if view == nil || view.failed do return
+	event := Webview_Event {kind = request.kind, id = request.id}
+	switch {
+	case view.generation != request.generation: event.error = "The page navigated before this request finished."
+	case error != nil: darwin_webview_error(&event, error)
+	case failure != "": event.error = failure
+	case:
+		event.ok, event.data = true, data
+	}
+	darwin_webview_emit(view, event)
+}

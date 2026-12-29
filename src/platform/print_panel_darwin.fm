@@ -1,0 +1,88 @@
+#+build darwin
+#module platform
+
+@(private = "file") darwin_print_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+#foreign darwin_print_objc {
+	@(private = "file", link_name = "object_getClass")
+	darwin_print_class_of :: proc "c" (object: rawptr) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend")
+	darwin_print_begin_native_sheet :: proc "c" (panel, selector, info, window, delegate, completion, token: rawptr) ---
+	@(private = "file", link_name = "objc_msgSend")
+	darwin_print_end_native_sheet :: proc "c" (window, selector, sheet: rawptr, code: int) ---
+}
+
+@(private = "file") DARWIN_PRINT_SHOW_COPIES :: 1 << 0
+@(private = "file") DARWIN_PRINT_SHOW_RANGE :: 1 << 1
+@(private = "file") DARWIN_PRINT_SHOW_PAPER :: 1 << 2
+@(private = "file") DARWIN_PRINT_SHOW_ORIENTATION :: 1 << 3
+@(private = "file") DARWIN_PRINT_ACCEPTED :: 1
+
+@(private)
+darwin_print_begin_sheet :: proc(job: ^Darwin_Print_Job) -> bool {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	selector := darwin_sel("tramePrintPanelDidEnd:returnCode:contextInfo:")
+	if !darwin_print_install_reply(darwin_print_class_of(darwin_app.delegate), selector, transmute(rawptr) darwin_print_panel_reply) do return false
+	job.token = darwin_print_next_token()
+	if job.token == 0 do return false
+	job.panel = darwin_retain(darwin_object(darwin_class("NSPrintPanel"), darwin_sel("printPanel")))
+	job.info  = darwin_object(darwin_object(darwin_class("NSPrintInfo"), darwin_sel("sharedPrintInfo")), darwin_sel("copy"))
+	if job.panel == nil || job.info == nil do return false
+	darwin_send(job.info, darwin_sel("setUpPrintOperationDefaultValues"))
+	settings := darwin_object(job.info, darwin_sel("PMPrintSettings"))
+	title    := darwin_string(job.title == "" ?"Print": job.title)
+	if !darwin_print_configure(settings, job.pages, title) do return false
+	darwin_send(job.info, darwin_sel("updateFromPMPrintSettings"))
+	options := DARWIN_PRINT_SHOW_COPIES | DARWIN_PRINT_SHOW_PAPER | DARWIN_PRINT_SHOW_ORIENTATION
+	if job.pages > 1 { options |= DARWIN_PRINT_SHOW_RANGE }
+	darwin_set_unsigned(job.panel, darwin_sel("setOptions:"), uint(options))
+	if job.cancelled do return false
+
+	// A numeric token lets a late native reply run after a worker has returned.
+	panel, window, token := job.panel, darwin_retain(job.window), job.token
+	defer darwin_release(window)
+	job.handling_panel = false
+	darwin_print_begin_native_sheet(panel, darwin_sel("beginSheetWithPrintInfo:modalForWindow:delegate:didEndSelector:contextInfo:"),
+		job.info, window, darwin_app.delegate, selector, rawptr(token))
+	sheet := darwin_retain(darwin_object(window, darwin_sel("attachedSheet")))
+	if active := darwin_print_reply_job(token, panel); active != nil {
+		active.sheet = sheet
+	} else {
+		darwin_release(sheet)
+	}
+	return true
+}
+
+@(private = "file")
+darwin_print_panel_reply :: proc "c" (_: rawptr, _: rawptr, panel: rawptr, code: int, token: rawptr) {
+	context = {}
+	job    := darwin_print_reply_job(uintptr(token), panel)
+	if job == nil do return
+	if code != DARWIN_PRINT_ACCEPTED || !darwin_file_panel_owner_live(job.owner, job.owner_id) {
+		darwin_print_finish(job, .Cancelled)
+		return
+	}
+	job.handling_panel = true
+	session   := darwin_object(job.info, darwin_sel("PMPrintSession"))
+	settings  := darwin_object(job.info, darwin_sel("PMPrintSettings"))
+	format    := darwin_object(job.info, darwin_sel("PMPageFormat"))
+	job.native = darwin_print_native_keep(session, settings, format)
+	if job.cancelled {
+		darwin_print_native_destroy(&job.native)
+		darwin_print_finish(job, .Cancelled)
+		return
+	}
+	darwin_print_finish(job, job.native.session != nil ? .Printed: .Failed)
+}
+
+@(private)
+darwin_print_cancel_sheet :: proc(job: ^Darwin_Print_Job) {
+	window := darwin_retain(job.window)
+	defer darwin_release(window)
+	sheet := darwin_retain(job.sheet)
+	defer darwin_release(sheet)
+	darwin_print_finish(job, .Cancelled)
+	if sheet != nil && darwin_object(window, darwin_sel("attachedSheet")) == sheet {
+		darwin_print_end_native_sheet(window, darwin_sel("endSheet:returnCode:"), sheet, 0)
+	}
+}

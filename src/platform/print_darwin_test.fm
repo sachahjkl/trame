@@ -1,0 +1,126 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:testing"
+
+@(private = "file")
+Darwin_Print_Probe :: struct {
+	called, drawn:      int,
+	cancel_at, fail_at: int,
+	cancelled, clean:   bool,
+	page:    int,
+	size:    [2]int,
+	rows:    [2][2]int,
+	targets: [2]Darwin_Rect,
+	pixel:   [3]u8,
+}
+
+@(private = "file")
+darwin_print_probe_live :: proc(state: rawptr) -> bool {
+	return !(^Darwin_Print_Probe)(state).cancelled
+}
+
+@(private = "file")
+darwin_print_probe_render :: proc(state: rawptr, page: int, size, rows: [2]int, rgba: []u8) -> bool {
+	probe := (^Darwin_Print_Probe)(state)
+	if probe.called >= len(probe.rows) do return false
+	probe.page, probe.size, probe.rows[probe.called] = page, size, rows
+	probe.called += 1
+	probe.clean   = probe.clean && len(rgba) == size.x * (rows.y - rows.x) * 4
+
+	for value in rgba { probe.clean = probe.clean && value == 255 }
+
+	rgba[0], rgba[1], rgba[2], rgba[3] = 255, 0, 0, 128
+	if probe.called == probe.cancel_at do probe.cancelled = true
+	return probe.called != probe.fail_at
+}
+
+@(private = "file")
+darwin_print_probe_draw :: proc(state: rawptr, target: Darwin_Rect, size: [2]int, rgb: []u8) -> bool {
+	probe := (^Darwin_Print_Probe)(state)
+	if probe.drawn >= len(probe.targets) || len(rgb) != size.x * size.y * 3 do return false
+	probe.targets[probe.drawn] = target
+	probe.drawn += 1
+	probe.pixel  = {rgb[0], rgb[1], rgb[2]}
+	return true
+}
+
+@(test)
+darwin_print_converts_the_selected_page_range :: proc(t: ^testing.T) {
+	pages, ok := darwin_print_page_range(2, 3, 5)
+	testing.expect(t, ok)
+	testing.expect_value(t, pages, [2]int {1, 3})
+	pages, ok = darwin_print_page_range(1, max(u32), 5)
+	testing.expect(t, ok)
+	testing.expect_value(t, pages, [2]int {0, 5})
+	_, ok = darwin_print_page_range(4, 3, 5)
+	testing.expect(t, !ok)
+	_, ok = darwin_print_page_range(1, 6, 5)
+	testing.expect(t, !ok)
+}
+
+@(test)
+darwin_print_preserves_sheet_margins_and_picture_dpi :: proc(t: ^testing.T) {
+	sheet := Darwin_Print_Sheet {paper = {20, 18}, area = {11, 12}, offset = {6, 2}, dpi = {72, 72}}
+	image := [8]u8 {0, 100, 200, 0, 30, 40, 50, 255}
+	probe: Darwin_Print_Probe
+	bands: Darwin_Print_Buffers
+	defer collections.destroy(&bands.rgb)
+	result := darwin_print_render_page({picture = image[:], picture_size = {2, 1}}, sheet, 0, &bands,
+		darwin_print_probe_live, &probe, darwin_print_probe_draw, &probe)
+	testing.expect_value(t, result, Print_Status.Printed)
+	testing.expect_value(t, probe.drawn, 1)
+	testing.expect_value(t, probe.targets[0], Darwin_Rect {origin = {9.25, 8.625}, size = {1.5, 0.75}})
+	testing.expect_value(t, probe.pixel, [3]u8 {255, 255, 255})
+	place, ok := darwin_print_page_place(sheet, {16, 8})
+	testing.expect(t, ok)
+	testing.expect_value(t, place.origin.x, f64(0))
+	testing.expect_value(t, place.size, Darwin_Size {11, 5.5})
+}
+
+@(test)
+darwin_print_renders_only_current_page_bands :: proc(t: ^testing.T) {
+	sheet    := Darwin_Print_Sheet {paper = {20, 18}, area = {11, 12}, offset = {6, 2}, dpi = {72, 72}}
+	probes   := [3]Darwin_Print_Probe {{clean = true}, {clean = true, cancel_at = 2}, {clean = true, fail_at = 2}}
+	expected := [3]Print_Status {.Printed, .Cancelled, .Failed}
+
+	for &probe, i in probes {
+		doc := Print_Document {page_count = 3, user = &probe, render = darwin_print_probe_render,
+			page_size = proc(_: rawptr, _: int) -> [2]f64 { return { 6, 4 } } }
+		bands: Darwin_Print_Buffers
+		defer { collections.destroy(&bands.rgba); collections.destroy(&bands.rgb) }
+		status := darwin_print_render_page({document = doc}, sheet, 2, &bands, darwin_print_probe_live,
+			&probe, darwin_print_probe_draw, &probe, band_limit = 2)
+		testing.expect_value(t, status, expected[i])
+		testing.expect_value(t, probe.page, 2)
+		testing.expect_value(t, probe.size, [2]int {6, 4})
+		testing.expect_value(t, probe.rows, [2][2]int {{0, 2}, {2, 4}})
+		testing.expect(t, probe.clean, "Every band has the exact length and starts white.")
+		testing.expect_value(t, probe.pixel, [3]u8 {255, 127, 127})
+		testing.expect_value(t, probe.targets[0], Darwin_Rect {origin = {7, 9}, size = {6, 2}})
+		if i == 0 {
+			testing.expect_value(t, probe.drawn, 2)
+			testing.expect_value(t, probe.targets[1], Darwin_Rect {origin = {7, 7}, size = {6, 2}})
+		} else {
+			testing.expect_value(t, probe.drawn, 1)
+		}
+	}
+}
+
+@(test)
+darwin_print_rejects_replaced_owners_and_late_replies :: proc(t: ^testing.T) {
+	first, second: Window
+	first.panel_id = 7
+	second.panel_id, second.panel_owner_next = 8, &first
+	testing.expect(t, darwin_print_find_owner(&second, &first, 7) == &first)
+	first.panel_id = 9
+	testing.expect(t, darwin_print_find_owner(&second, &first, 7) == nil)
+	testing.expect(t, darwin_print_find_owner(&second, nil) == &second)
+
+	job := Darwin_Print_Job {owner = &first, owner_id = 9, token = 44, panel = &second}
+	testing.expect(t, darwin_print_reply_matches(&job, 44, &second))
+	job.token = 45
+	testing.expect(t, !darwin_print_reply_matches(&job, 44, &second))
+	testing.expect(t, !darwin_print_reply_matches(&job, 45, &first))
+}

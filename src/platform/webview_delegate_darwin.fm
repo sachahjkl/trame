@@ -1,0 +1,141 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:os"
+
+@(private = "file") WEBVIEW_DELEGATE_TOKEN :: cstring("_trameWebviewToken")
+
+@(private)
+darwin_webview_delegate_start :: proc() -> bool {
+	if darwin_webviews.delegate_class != nil do return true
+	class := objc_allocateClassPair(darwin_class("NSObject"), "TrameWebviewDelegate", 0)
+	if class == nil do return false
+	ready := false
+	defer if !ready do objc_disposeClassPair(class)
+	if !class_addIvar(class, WEBVIEW_DELEGATE_TOKEN, size_of(u64), DARWIN_POINTER_ALIGNMENT_LOG2, "Q") ||
+	!darwin_method(class, "webView:didStartProvisionalNavigation:", rawptr(darwin_webview_started), "v@:@@") ||
+	!darwin_method(class, "webView:didFinishNavigation:", rawptr(darwin_webview_loaded), "v@:@@") ||
+	!darwin_method(class, "webView:didFailProvisionalNavigation:withError:", rawptr(darwin_webview_load_failed), "v@:@@@") ||
+	!darwin_method(class, "webView:didFailNavigation:withError:", rawptr(darwin_webview_load_failed), "v@:@@@") ||
+	!darwin_method(class, "webViewWebContentProcessDidTerminate:", rawptr(darwin_webview_process_ended), "v@:@") ||
+	!darwin_method(class, "observeValueForKeyPath:ofObject:change:context:", rawptr(darwin_webview_changed), "v@:@@@^v") do return false
+	objc_registerClassPair(class)
+	darwin_webviews.delegate_offset = ivar_getOffset(class_getInstanceVariable(class, WEBVIEW_DELEGATE_TOKEN))
+	darwin_webviews.delegate_class  = class
+	ready = true
+	return true
+}
+
+@(private)
+darwin_webview_delegate_token :: proc(delegate: rawptr) -> ^u64 {
+	return (^u64)(uintptr(delegate) + uintptr(darwin_webviews.delegate_offset))
+}
+
+@(private = "file")
+darwin_webview_from_delegate :: proc(delegate, native: rawptr) -> ^Webview {
+	view := darwin_webview_find(darwin_webview_delegate_token(delegate)^)
+	if view == nil || view.native != native || view.failed do return nil
+	return view
+}
+
+@(private = "file")
+darwin_webview_started :: proc "c" (delegate, _: rawptr, native, navigation: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	view   := darwin_webview_from_delegate(delegate, native)
+	if view == nil do return
+	view.generation += 1
+	id, _ := darwin_webview_navigation(view, navigation)
+	if id == 0 do return
+	darwin_webview_emit(view, {kind = .Nav_Start, .id, ok = true})
+}
+
+@(private = "file")
+darwin_webview_loaded :: proc "c" (delegate, _: rawptr, native, navigation: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	darwin_webview_finish_navigation(delegate, native, navigation, nil)
+}
+
+@(private = "file")
+darwin_webview_load_failed :: proc "c" (delegate, _: rawptr, native, navigation, error: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	darwin_webview_finish_navigation(delegate, native, navigation, error)
+}
+
+@(private = "file")
+darwin_webview_finish_navigation :: proc(delegate, native, navigation, error: rawptr) {
+	view := darwin_webview_from_delegate(delegate, native)
+	if view == nil do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	id, pending := darwin_webview_navigation(view, navigation)
+	if id == 0 do return
+	if collections.remove(&view.navigation_ids, navigation) do darwin_release(navigation)
+	// A provisional failure can arrive without a start callback.
+	if !pending {
+		token := view.token
+		darwin_webview_emit(view, {kind = .Nav_Start, .id, ok = true})
+		view = darwin_webview_find(token)
+		if view == nil do return
+	}
+	event := Webview_Event {kind = .Loaded, .id, ok = error == nil}
+	if error != nil do darwin_webview_error(&event, error)
+	darwin_webview_emit(view, event)
+}
+
+@(private = "file")
+darwin_webview_navigation :: proc(view: ^Webview, navigation: rawptr) -> (u64, bool) {
+	if id, found := collections.get(&view.navigation_ids, navigation); found do return id, true
+	id := view.next_navigation + 1
+	if id == 0 || collections.set(&view.navigation_ids, navigation, id) != nil {
+		darwin_webview_fail(view, "Could not track the WebKit navigation.")
+		return 0, false
+	}
+	view.next_navigation = id
+	_ = darwin_retain(navigation)
+	return id, false
+}
+
+@(private = "file")
+darwin_webview_changed :: proc "c" (delegate, _: rawptr, path, native, _, _: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	view   := darwin_webview_from_delegate(delegate, native)
+	if view == nil do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	kind: Webview_Event_Kind
+	text: rawptr
+	switch darwin_utf8(path) {
+	case "URL":
+		kind = .Source
+		text = darwin_object(darwin_object(native, darwin_sel("URL")), darwin_sel("absoluteString"))
+	case "title":
+		kind = .Title
+		text = darwin_object(native, darwin_sel("title"))
+	case: return
+	}
+	encoded := darwin_at_index(text, darwin_sel("dataUsingEncoding:"), DARWIN_UTF8_ENCODING)
+	darwin_webview_emit(view, {.kind, data = darwin_data_bytes(encoded), ok = true})
+}
+
+@(private = "file")
+darwin_webview_process_ended :: proc "c" (delegate, _: rawptr, native: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	view   := darwin_webview_from_delegate(delegate, native)
+	if view == nil do return
+	darwin_webview_fail(view, "The WebKit content process stopped.")
+}
+
+@(private = "file")
+darwin_webview_fail :: proc(view: ^Webview, message: string) {
+	view.failed = true
+	darwin_webview_emit(view, {kind = .Failed, error = message})
+}
+
+@(private)
+darwin_webview_error :: proc(event: ^Webview_Event, error: rawptr) {
+	event.error        = darwin_utf8(darwin_object(error, darwin_sel("localizedDescription")))
+	event.error_domain = darwin_utf8(darwin_object(error, darwin_sel("domain")))
+	// NSError.code returns an NSInteger, including negative URL errors.
+	event.error_code = transmute(int) darwin_unsigned(error, darwin_sel("code"))
+}

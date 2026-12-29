@@ -1,0 +1,135 @@
+#+build darwin
+#module platform
+
+#import "std:testing"
+time :: #import "std:temporal"
+
+@(private = "file")
+Webview_Test_Reply :: struct {
+	calls:   int,
+	last_id: u64,
+	ok:      bool,
+	expected_data: bool,
+	has_error:     bool,
+}
+
+@(private = "file")
+darwin_test_webview_reply :: proc(user: rawptr, event: Webview_Event) {
+	reply       := (^Webview_Test_Reply)(user)
+	reply.calls += 1
+	reply.last_id, reply.ok = event.id, event.ok
+	reply.expected_data     = string(event.data) == "null"
+	reply.has_error         = event.error != ""
+}
+
+@(test)
+darwin_webview_replies_use_the_view_token_and_document_generation :: proc(t: ^testing.T) {
+	first_reply, second_reply: Webview_Test_Reply
+	first  := Webview {callback = darwin_test_webview_reply, user = &first_reply}
+	second := Webview {callback = darwin_test_webview_reply, user = &second_reply}
+	if !testing.expect(t, darwin_webview_track(&first)) do return
+	defer darwin_webview_untrack(&first)
+	if !testing.expect(t, darwin_webview_track(&second)) do return
+	defer darwin_webview_untrack(&second)
+	request := Darwin_Webview_Request {token = first.token, generation = first.generation, id = 42, kind = .Script}
+	darwin_webview_reply(request, transmute([]u8) string("null"), nil)
+	testing.expect_value(t, first_reply.calls, 1)
+	testing.expect(t, first_reply.ok && first_reply.expected_data)
+	testing.expect_value(t, first_reply.last_id, request.id)
+	testing.expect_value(t, second_reply.calls, 0)
+
+	first.generation += 1
+	darwin_webview_reply(request, transmute([]u8) string("null"), nil)
+	testing.expect_value(t, first_reply.calls, 2)
+	testing.expect(t, !first_reply.ok && first_reply.has_error)
+	testing.expect_value(t, first_reply.last_id, request.id)
+
+	darwin_webview_untrack(&first)
+	darwin_webview_reply(request, transmute([]u8) string("null"), nil)
+	testing.expect_value(t, first_reply.calls, 2)
+	request.token = second.token
+	darwin_webview_reply(request, transmute([]u8) string("null"), nil)
+	testing.expect_value(t, second_reply.calls, 1)
+	testing.expect(t, second_reply.ok && second_reply.expected_data)
+}
+
+@(test)
+darwin_webview_frame_converts_client_pixels_to_parent_points :: proc(t: ^testing.T) {
+	frame := darwin_webview_frame({30, 60, 200, 150}, 2, true, 250)
+	testing.expect_value(t, frame, Darwin_Rect {origin = {15, 30}, size = {100, 75}})
+	unflipped := darwin_webview_frame({30, 60, 200, 150}, 2, false, 250)
+	testing.expect_value(t, unflipped, Darwin_Rect {origin = {15, 145}, size = {100, 75}})
+}
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private = "file")
+	Webview_Test_Page :: struct {
+		created, loaded, title, script, snapshot: bool,
+		failed: bool,
+		navigation, finished: u64,
+	}
+
+	@(private = "file")
+	darwin_test_webview_page_event :: proc(user: rawptr, event: Webview_Event) {
+		page := (^Webview_Test_Page)(user)
+		#partial switch event.kind {
+		case .Ready: page.created = event.ok
+		case .Failed: page.failed = true
+		case .Nav_Start: page.navigation = event.id
+		case .Loaded: page.loaded, page.finished = event.ok, event.id
+		case .Title: page.title = string(event.data) == "Trame WebKit fixture"
+		case .Script: page.script = event.ok && event.id == 300 && string(event.data) == `"Controlled fixture"`
+		case .Capture:
+			page.snapshot = event.ok && event.id == 400 && len(event.data) > 8 &&
+			event.data[0] == 137 && string(event.data[1:4]) == "PNG"
+		}
+	}
+
+	@(private = "file")
+	darwin_test_webview_wait :: proc(window: ^Window, complete: ^bool, failed: ^bool) -> bool {
+		deadline := time.monotonic_advance(time.monotonic_now(), 5 * time.Second)
+
+		for !complete^ && !failed^ && time.monotonic_diff(time.monotonic_now(), deadline) > 0 {
+			_ = poll_events(window, true, 25)
+		}
+
+		return complete^ && !failed^
+	}
+
+	@(test)
+	darwin_webview_desktop_loads_and_captures_a_controlled_page :: proc(t: ^testing.T) {
+		first := open_window("WebKit fixture source", {420, 320})
+		if !testing.expect(t, first != nil) do return
+		defer { destroy_window(first) }
+		second := open_window("WebKit fixture destination", {420, 320})
+		if !testing.expect(t, second != nil) do return
+		defer destroy_window(second)
+		page: Webview_Test_Page
+		view := webview_open(first, darwin_test_webview_page_event, &page)
+		if !testing.expect(t, view != nil && page.created) do return
+		defer webview_close(view)
+		testing.expect(t, !webview_navigate(view, "javascript:1"))
+		destroy_window(first)
+		first = nil
+		testing.expect(t, webview_parent(view, second))
+		testing.expect(t, darwin_object(view.native, darwin_sel("superview")) == second.native.view)
+		show_window(second)
+		webview_place(view, 8, 8, 320, 220, true)
+		if !testing.expect(t, webview_navigate(view, "about:blank")) do return
+		if !testing.expect(t, darwin_test_webview_wait(second, &page.loaded, &page.failed), "load about:blank") do return
+
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		page.loaded = false
+		html :: "<!doctype html><meta charset=utf-8><title>Trame WebKit fixture</title><h1>Controlled fixture</h1>"
+		if !testing.expect(t, darwin_clip_object_pair(view.native, darwin_sel("loadHTMLString:baseURL:"), darwin_string(html), nil) != nil) do return
+		if !testing.expect(t, darwin_test_webview_wait(second, &page.loaded, &page.failed), "load the controlled fixture") do return
+		testing.expect(t, page.navigation != 0 && page.finished == page.navigation)
+		testing.expect(t, darwin_test_webview_wait(second, &page.title, &page.failed), "observe the title")
+		testing.expect(t, webview_can(view, .Reload))
+		if !testing.expect(t, webview_script(view, "document.querySelector('h1').textContent", 300)) do return
+		testing.expect(t, darwin_test_webview_wait(second, &page.script, &page.failed), "receive the identified JSON result")
+		if !testing.expect(t, webview_capture(view, 400)) do return
+		testing.expect(t, darwin_test_webview_wait(second, &page.snapshot, &page.failed), "receive PNG from the view")
+	}
+}

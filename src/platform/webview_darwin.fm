@@ -1,0 +1,266 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:text/ascii"
+
+@(require, private) darwin_webkit :: #foreign "/System/Library/Frameworks/WebKit.framework/Versions/A/WebKit"
+@(private = "file") webview_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+
+#foreign webview_runtime {
+	@(link_name = "objc_msgSend")
+	darwin_webview_init :: proc "c" (receiver, selector: rawptr, frame: Darwin_Rect, configuration: rawptr) -> rawptr ---
+	@(link_name = "objc_msgSend")
+	darwin_webview_set_frame :: proc "c" (receiver, selector: rawptr, frame: Darwin_Rect) ---
+	@(link_name = "objc_msgSend")
+	darwin_webview_add_observer :: proc "c" (receiver, selector, observer, key: rawptr, options: uint, token: rawptr) ---
+	@(link_name = "objc_msgSend")
+	darwin_webview_remove_observer :: proc "c" (receiver, selector, observer, key: rawptr) ---
+}
+
+Webview_Action :: enum { Back, Forward, Reload, Stop, Focus }
+Webview_Event_Kind :: enum { Ready, Failed, Source, Title, Nav_Start, Loaded, Script, Capture }
+
+Webview_Event :: struct {
+	kind: Webview_Event_Kind,
+	id:   u64,
+	data: []u8, // Borrowed until the callback returns.
+	ok:   bool,
+	error, error_domain: string, // Also borrowed.
+	error_code: int,
+}
+
+Webview_Callback :: #type proc(user: rawptr, event: Webview_Event)
+
+Webview :: struct {
+	native, delegate: rawptr,
+	callback:         Webview_Callback,
+	user: rawptr,
+	token, generation: u64,
+	navigation_ids:    collections.Map(rawptr, u64),
+	next_navigation:   u64,
+	pixels: [4]int,
+	visible, failed: bool,
+}
+
+@(private)
+Darwin_Webview_Runtime :: struct {
+	views:      collections.Map(u64, ^Webview),
+	next_token: u64,
+	delegate_class:  rawptr,
+	delegate_offset: int,
+}
+
+// Only the AppKit thread changes the registry or calls a view's callback.
+@(private) darwin_webviews: Darwin_Webview_Runtime
+
+webview_available :: proc() -> bool { return darwin_class("WKWebView") != nil }
+
+@(private)
+darwin_webview_main :: proc() -> bool {
+	return darwin_bool(darwin_class("NSThread"), darwin_sel("isMainThread"))
+}
+
+// The Ready callback runs before return. Nil means the view was not created.
+webview_open :: proc(parent: ^Window, callback: Webview_Callback, user: rawptr) -> ^Webview {
+	if !darwin_webview_main() || parent == nil || parent.native.view == nil || parent.closed || !webview_available() do return nil
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	if !darwin_webview_delegate_start() do return nil
+	config := darwin_object(darwin_class("WKWebViewConfiguration"), darwin_sel("new"))
+	if config == nil do return nil
+	defer darwin_release(config)
+	store := darwin_object(darwin_class("WKWebsiteDataStore"), darwin_sel("nonPersistentDataStore"))
+	if store == nil do return nil
+	darwin_set_object(config, darwin_sel("setWebsiteDataStore:"), store)
+	native := darwin_webview_init(darwin_object(darwin_class("WKWebView"), darwin_sel("alloc")), darwin_sel("initWithFrame:configuration:"), {}, config)
+	if native == nil do return nil
+	ready := false
+	defer if !ready do darwin_release(native)
+	delegate := darwin_object(darwin_webviews.delegate_class, darwin_sel("new"))
+	if delegate == nil do return nil
+	defer if !ready do darwin_release(delegate)
+
+	heap := os.heap_allocator()
+	view := memory.new(Webview, heap) or { return nil }
+	defer if !ready do memory.free(view, heap)
+	view.native, view.delegate, view.callback, view.user = native, delegate, callback, user
+	view.navigation_ids.allocator = heap
+	if !darwin_webview_track(view) do return nil
+	darwin_webview_delegate_token(delegate)^ = view.token
+	darwin_set_object(native, darwin_sel("setNavigationDelegate:"), delegate)
+	darwin_webview_observe(view, true)
+	darwin_set_bool(native, darwin_sel("setHidden:"), true)
+	darwin_set_object(parent.native.view, darwin_sel("addSubview:"), native)
+	token := view.token
+	ready  = true
+	darwin_webview_emit(view, {kind = .Ready, ok = true})
+	return darwin_webview_find(token)
+}
+
+// Consume the view. Later WebKit completions do not call the caller.
+webview_close :: proc(view: ^Webview) {
+	if view == nil || !darwin_webview_main() do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_webview_untrack(view)
+	darwin_webview_observe(view, false)
+	darwin_set_object(view.native, darwin_sel("setNavigationDelegate:"), nil)
+	darwin_send(view.native, darwin_sel("stopLoading"))
+	darwin_send(view.native, darwin_sel("removeFromSuperview"))
+
+	for entry in view.navigation_ids.entries {
+		if entry.state == .Occupied do darwin_release(entry.key)
+	}
+
+	collections.destroy(&view.navigation_ids)
+	darwin_release(view.native)
+	darwin_release(view.delegate)
+	memory.free(view, os.heap_allocator())
+}
+
+// Move the same view to another window. Nil detaches it without ending the document.
+webview_parent :: proc(view: ^Webview, parent: ^Window) -> bool {
+	if view == nil || !darwin_webview_main() do return false
+	if parent != nil && (parent.native.view == nil || parent.closed) do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	target := parent.native.view if parent != nil else nil
+	if darwin_object(view.native, darwin_sel("superview")) != target {
+		darwin_send(view.native, darwin_sel("removeFromSuperview"))
+		if target != nil do darwin_set_object(target, darwin_sel("addSubview:"), view.native)
+	}
+	darwin_webview_place(view)
+	return true
+}
+
+// Submit a navigation without expanding WebKit's access to local files.
+webview_navigate :: proc(view: ^Webview, url: string) -> bool {
+	if view == nil || view.failed || !darwin_webview_main() || strings.index_byte(url, 0) >= 0 do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	address := darwin_with_object(darwin_class("NSURL"), darwin_sel("URLWithString:"), darwin_string(url))
+	if address == nil do return false
+	scheme := darwin_utf8(darwin_object(address, darwin_sel("scheme")))
+	if ascii.equal_fold(scheme, "file") {
+		if darwin_file_path(address) == "" do return false
+		view.generation += 1
+		return darwin_clip_object_pair(view.native, darwin_sel("loadFileURL:allowingReadAccessToURL:"), address, address) != nil
+	}
+	web := ascii.equal_fold(scheme, "http") || ascii.equal_fold(scheme, "https")
+	if url != "about:blank" && (!web || darwin_utf8(darwin_object(address, darwin_sel("host"))) == "") do return false
+	request := darwin_with_object(darwin_class("NSURLRequest"), darwin_sel("requestWithURL:"), address)
+	if request == nil do return false
+	view.generation += 1
+	return darwin_with_object(view.native, darwin_sel("loadRequest:"), request) != nil
+}
+
+webview_can :: proc(view: ^Webview, action: Webview_Action) -> bool {
+	if view == nil || view.failed || !darwin_webview_main() do return false
+	switch action {
+	case .Back: return darwin_bool(view.native, darwin_sel("canGoBack"))
+	case .Forward: return darwin_bool(view.native, darwin_sel("canGoForward"))
+	case .Reload: return darwin_object(view.native, darwin_sel("URL")) != nil
+	case .Stop: return darwin_bool(view.native, darwin_sel("isLoading"))
+	case .Focus: return !darwin_bool(view.native, darwin_sel("isHidden")) && darwin_webview_owner(view) != nil
+	}
+	return false
+}
+
+webview_act :: proc(view: ^Webview, action: Webview_Action) -> bool {
+	if !webview_can(view, action) do return false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	selector: cstring
+	switch action {
+	case .Back: selector = "goBack"
+	case .Forward: selector = "goForward"
+	case .Reload: selector = "reload"
+	case .Stop:
+		darwin_send(view.native, darwin_sel("stopLoading"))
+		return true
+	case .Focus:
+		window := darwin_object(view.native, darwin_sel("window"))
+		return darwin_bool_object(window, darwin_sel("makeFirstResponder:"), view.native)
+	}
+	if selector == nil do return false
+	view.generation += 1
+	return darwin_object(view.native, darwin_sel(selector)) != nil
+}
+
+// Client pixels from the top left. A hidden view retains the supplied viewport.
+webview_place :: proc(view: ^Webview, x, y, w, h: int, visible: bool) {
+	if view == nil || !darwin_webview_main() do return
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	view.pixels, view.visible = {x, y, max(w, 0), max(h, 0)}, visible
+	darwin_webview_place(view)
+}
+
+@(private = "file")
+darwin_webview_place :: proc(view: ^Webview) {
+	parent := darwin_object(view.native, darwin_sel("superview"))
+	w      := darwin_webview_owner(view)
+	if w == nil {
+		darwin_set_bool(view.native, darwin_sel("setHidden:"), true)
+		return
+	}
+	scale  := darwin_double(w.native.window, darwin_sel("backingScaleFactor"))
+	bounds := darwin_rect(parent, darwin_sel("bounds"))
+	frame  := darwin_webview_frame(view.pixels, scale, darwin_bool(parent, darwin_sel("isFlipped")), bounds.size.height)
+	darwin_webview_set_frame(view.native, darwin_sel("setFrame:"), frame)
+	darwin_set_bool(view.native, darwin_sel("setHidden:"), !view.visible || frame.size.width == 0 || frame.size.height == 0)
+}
+
+@(private)
+darwin_webview_frame :: proc(pixels: [4]int, scale: f64, flipped: bool, height: f64) -> Darwin_Rect {
+	scale := scale if scale > 0 else 1
+	frame := Darwin_Rect {origin = {f64(pixels[0]) / scale, f64(pixels[1]) / scale}, size = {f64(pixels[2]) / scale, f64(pixels[3]) / scale}}
+	if !flipped do frame.origin.y = height - frame.origin.y - frame.size.height
+	return frame
+}
+
+@(private = "file")
+darwin_webview_owner :: proc(view: ^Webview) -> ^Window {
+	return darwin_window_from_view(darwin_object(view.native, darwin_sel("superview")))
+}
+
+@(private)
+darwin_webview_track :: proc(view: ^Webview) -> bool {
+	if darwin_webviews.next_token == max(u64) do return false
+	darwin_webviews.next_token += 1
+	view.token = darwin_webviews.next_token
+	darwin_webviews.views.allocator = os.heap_allocator()
+	return collections.set(&darwin_webviews.views, view.token, view) == nil
+}
+
+@(private)
+darwin_webview_untrack :: proc(view: ^Webview) {
+	_ = collections.remove(&darwin_webviews.views, view.token)
+}
+
+@(private)
+darwin_webview_find :: proc(token: u64) -> ^Webview {
+	return collections.get(&darwin_webviews.views, token) or_else nil
+}
+
+@(private)
+darwin_webview_emit :: proc(view: ^Webview, event: Webview_Event) {
+	if owner := darwin_webview_owner(view); owner != nil do wake(owner)
+	if view.callback != nil do view.callback(view.user, event)
+}
+
+@(private = "file")
+darwin_webview_observe :: proc(view: ^Webview, on: bool) {
+	for key in ["URL", "title"] {
+		name := darwin_string(key)
+		if on {
+			darwin_webview_add_observer(view.native, darwin_sel("addObserver:forKeyPath:options:context:"), view.delegate, name, 0, nil)
+		} else {
+			darwin_webview_remove_observer(view.native, darwin_sel("removeObserver:forKeyPath:"), view.delegate, name)
+		}
+	}
+}

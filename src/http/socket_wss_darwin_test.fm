@@ -1,0 +1,159 @@
+#+build darwin
+#module http
+
+fmt :: #import "std:format"
+#import "std:collections"
+#import "std:net/socket"
+#import "std:strings"
+#import "std:testing"
+thread :: #import "std:threads"
+time :: #import "std:temporal"
+
+@(test)
+darwin_wss_host_and_request_validation :: proc(t: ^testing.T) {
+	testing.expect_value(t, wss_host("example.test"), "example.test")
+	testing.expect_value(t, wss_host("[::1]"), "::1")
+	testing.expect_value(t, wss_host("127.0.0.1"), "127.0.0.1")
+	testing.expect_value(t, wss_host("[::1"), "")
+	testing.expect_value(t, wss_host("127.0.0.1\x00ignored"), "")
+	testing.expect_value(t, wss_check({host = "127.0.0.1", path = "/line\r\nbreak"}, {}), Error.Bad_Url)
+	testing.expect_value(t, wss_check({host = "127.0.0.1", path = "/"}, {user_agent = "line\r\nbreak"}), Error.Bad_Request)
+}
+
+@(test)
+darwin_wss_upgrade_uses_original_headers :: proc(t: ^testing.T) {
+	u, ok := url_parse("https://[::1]:8443/fixture?mode=test")
+	if !testing.expect(t, ok) do return
+	req := Request {headers = {{"X-Fixture", "synthetic"}}, user_agent = "trame-test"}
+	testing.expect_value(t, wss_check(u, req), Error.None)
+	bytes, _ := ws_upgrade_request(u, req)
+	request  := string(bytes)
+	testing.expect(t, strings.has_prefix(request, "GET /fixture?mode=test HTTP/1.1\r\nHost: [::1]:8443\r\n"))
+	testing.expect(t, strings.contains(request, "\r\nX-Fixture: synthetic\r\n"))
+	testing.expect(t, strings.contains(request, "\r\nUser-Agent: trame-test\r\n"))
+}
+
+@(test)
+darwin_wss_timeout_keeps_a_partial_message :: proc(t: ^testing.T) {
+	transport := wss_transport_new()
+	if !testing.expect(t, transport != nil) do return
+	defer wss_close(transport)
+	// A TLS read was scheduled for the bytes after this partial WebSocket frame.
+	transport.reading = true
+	s        := Socket {tls = transport, max_bytes = 16, write_limit = time.Second}
+	s.input   = collections.array_make(u8)
+	s.message = collections.array_make(u8)
+	defer collections.destroy(&s.input)
+	defer collections.destroy(&s.message)
+	partial := [3]u8 {0x81, 5, 'h'}
+	_        = collections.append_slice(&s.input, partial)
+
+	_, timed_out := ws_recv(&s, 10 * time.Millisecond)
+	testing.expect_value(t, timed_out, Error.Timed_Out)
+	testing.expect(t, transport.reading)
+	testing.expect_value(t, s.input.count, 3)
+	if !testing.expect(t, darwin_wss_feed(transport, "ello", true)) do return
+	message, err := ws_recv(&s, time.Second)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, message.kind, Message_Kind.Text)
+	testing.expect_value(t, string(message.data), "hello")
+	_, closed := ws_recv(&s, time.Second)
+	testing.expect_value(t, closed, Error.Closed)
+}
+
+@(test)
+darwin_wss_close_keeps_the_code_and_reason :: proc(t: ^testing.T) {
+	transport := wss_transport_new()
+	if !testing.expect(t, transport != nil) do return
+	defer wss_close(transport)
+	transport.reading = true
+	s        := Socket {tls = transport, max_bytes = 16, write_limit = time.Second}
+	s.input   = collections.array_make(u8)
+	s.message = collections.array_make(u8)
+	defer collections.destroy(&s.input)
+	defer collections.destroy(&s.message)
+	if !testing.expect(t, darwin_wss_feed(transport, "\x88\x06\x03\xe8done", true)) do return
+	wss_ended(transport)
+	message, err := ws_recv(&s, time.Second)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, message.kind, Message_Kind.Close)
+	testing.expect_value(t, message.code, 1000)
+	testing.expect_value(t, string(message.data), "done")
+	_, closed := ws_recv(&s, time.Second)
+	testing.expect_value(t, closed, Error.Closed)
+}
+
+@(test)
+darwin_wss_stop_while_receiving :: proc(t: ^testing.T) {
+	transport := wss_transport_new()
+	if !testing.expect(t, transport != nil) do return
+	defer wss_close(transport)
+	transport.reading = true
+	s       := Socket {tls = transport, max_bytes = 16}
+	stopper := thread.create_and_start_with_poly_data(&s, proc(ws: ^Socket) { ws_stop(ws) })
+	if !testing.expect(t, stopper != nil) do return
+	_, stopped := ws_recv(&s, time.Second)
+	thread.join(stopper)
+	thread.destroy(stopper)
+	testing.expect_value(t, stopped, Error.Stopped)
+	testing.expect_value(t, ws_send(&s, {0}, .Binary), Error.Stopped)
+	testing.expect(t, darwin_wss_feed(transport, "late result", false))
+	testing.expect(t, transport.read_data == nil)
+}
+
+@(test)
+darwin_wss_late_block_keeps_completion_state :: proc(t: ^testing.T) {
+	transport := wss_transport_new()
+	if !testing.expect(t, transport != nil) do return
+	block := wss_completion(transport, .Read)
+	if !testing.expect(t, block != nil) {
+		wss_close(transport)
+		return
+	}
+	defer wss_block_release(block)
+	if !testing.expect_value(t, transport.refs.load(.Acquire), u32(2)) {
+		wss_close(transport)
+		return
+	}
+	transport.reading = true
+	wss_close(transport)
+	testing.expect_value(t, transport.refs.load(.Acquire), u32(1))
+	testing.expect(t, darwin_wss_feed(transport, "late result", true))
+	testing.expect(t, transport.read_data == nil)
+}
+
+// Use the same retained dispatch bytes as the native completion, without opening a connection.
+@(private = "file")
+darwin_wss_feed :: proc(transport: ^Darwin_Wss, bytes: string, eof: bool) -> bool {
+	data := dispatch_data_create(raw_data(bytes), uint(len(bytes)), nil, nil)
+	if data == nil do return false
+	defer dispatch_release(data)
+	wss_received(transport, data, eof)
+	return true
+}
+
+@(test)
+darwin_wss_rejects_plaintext_peer_before_upgrade :: proc(t: ^testing.T) {
+	Peer :: struct {
+		server: Http_Test_Server,
+		hello:  Atomic(bool),
+	}
+	peer: Peer
+	if !http_test_listen(t, &peer.server) do return
+	peer.server.worker = thread.create_and_start_with_poly_data(&peer, proc(p: ^Peer) {
+			stream := http_test_accept(&p.server)
+			if !stream.handle.open do return
+			defer socket.tcp_close(&stream)
+			first: [1]u8
+			if http_test_read(&p.server, stream, first) != 1 do return
+			p.hello.store(first[0] == 22, .Release) // TLS handshake record, not an HTTP request.
+			_ = http_test_write(&p.server, stream, transmute([]u8) string("HTTP/1.1 101 Switching Protocols\r\n\r\n"))
+		})
+	defer http_test_stop(&peer.server)
+	if !testing.expect(t, peer.server.worker != nil) do return
+	ws, err := ws_connect(fmt.temp("wss://127.0.0.1:{}/fixture", peer.server.port), {timeout = 3 * time.Second})
+	ws_close(ws)
+	testing.expect(t, ws == nil)
+	testing.expect_value(t, err, Error.Unreachable)
+	testing.expect(t, peer.hello.load(.Acquire))
+}

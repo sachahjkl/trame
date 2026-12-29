@@ -1,0 +1,242 @@
+#+build darwin
+#module http
+
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:net/address"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+time :: #import "std:temporal"
+
+@(private)
+Darwin_Wss :: struct {
+	refs:       Atomic(u32),
+	connection: rawptr, // Only worker calls use the connection handle.
+	queue:      rawptr,
+	lock:       sync.Mutex,
+	changed:    sync.Cond,
+	ready, ended, cancelled:       bool,
+	reading, read_ready, read_eof: bool,
+	read_data: rawptr, // Retained dispatch data, handed to the reader once.
+	write_done, write_ok: bool,
+}
+
+// Keep the bracketed spelling for HTTP's Host header. Network.framework takes the literal without brackets.
+@(private)
+wss_host :: proc(host: string) -> string {
+	if len(host) == 0 || len(host) > 253 do return ""
+	if host[0] == '[' && host[len(host) - 1] == ']' {
+		literal := host[1:len(host) - 1]
+		_, err  := address.parse_ip6(literal)
+		return literal if err == .None else ""
+	}
+
+	for c in transmute([]u8) host {
+		if !('a' <= c && c <= 'z' || 'A' <= c && c <= 'Z' || '0' <= c && c <= '9' || c == '.' || c == '-') do return ""
+	}
+
+	return host
+}
+
+@(private)
+wss_check :: proc(u: Url, req: Request) -> Error {
+	if wss_host(u.host) == "" do return .Bad_Url
+
+	for c in transmute([]u8) u.path {
+		if c <= 0x20 || c == 0x7f do return .Bad_Url
+	}
+
+	if strings.contains_any(req.user_agent, "\r\n\x00") do return .Bad_Request
+	return .None
+}
+
+@(private)
+wss_transport_new :: proc() -> ^Darwin_Wss {
+	t := memory.new(Darwin_Wss, os.heap_allocator()) or { return nil }
+	t.refs.store(1, .Relaxed)
+	return t
+}
+
+@(private)
+wss_release :: proc(t: ^Darwin_Wss) {
+	if t.refs.sub(1, .Acq_Rel) != 1 do return
+	if t.read_data != nil { dispatch_release(t.read_data) }
+	memory.free(t, os.heap_allocator())
+}
+
+@(private)
+wss_open :: proc(u: Url, deadline: time.Monotonic_Instant) -> (^Darwin_Wss, Error) {
+	if ms_left(deadline, true) == 0 do return nil, .Unreachable
+	host     := strings.clone_to_cstring(wss_host(u.host), context.temp_allocator) or { return nil, .Unreachable }
+	port     := strings.clone_to_cstring(fmt.temp("{}", u.port), context.temp_allocator) or { return nil, .Unreachable }
+	endpoint := nw_endpoint_create_host(host, port)
+	if endpoint == nil do return nil, .Unreachable
+	defer nw_release(endpoint)
+
+	// The endpoint supplies the identity for Network.framework's default chain and name verification.
+	configuration := _nw_parameters_configure_protocol_default_configuration
+	parameters    := nw_parameters_create_secure_tcp(configuration, configuration)
+	if parameters == nil do return nil, .Unreachable
+	defer nw_release(parameters)
+	connection := nw_connection_create(endpoint, parameters)
+	if connection == nil do return nil, .Unreachable
+	t := wss_transport_new()
+	if t == nil {
+		nw_release(connection)
+		return nil, .Unreachable
+	}
+	t.connection = connection
+	connected   := false
+	defer if !connected { wss_close(t) }
+	t.queue = dispatch_queue_create("software.froment.trame.wss", nil)
+	if t.queue == nil do return nil, .Unreachable
+	nw_connection_set_queue(connection, t.queue)
+	block := wss_completion(t, .Connect)
+	if block == nil do return nil, .Unreachable
+	defer wss_block_release(block)
+	nw_connection_set_state_changed_handler(connection, block)
+	nw_connection_start(connection)
+	sync.mutex_lock(&t.lock)
+	err := wss_wait_locked(t, .Connect, deadline, true)
+	sync.mutex_unlock(&t.lock)
+	if err != .None do return nil, .Unreachable
+	connected = true
+	return t, .None
+}
+
+@(private)
+wss_connected :: proc(t: ^Darwin_Wss) {
+	sync.mutex_lock(&t.lock)
+	t.ready = true
+	sync.cond_broadcast(&t.changed)
+	sync.mutex_unlock(&t.lock)
+}
+
+@(private)
+wss_ended :: proc(t: ^Darwin_Wss) {
+	sync.mutex_lock(&t.lock)
+	t.ended = true
+	sync.cond_broadcast(&t.changed)
+	sync.mutex_unlock(&t.lock)
+}
+
+@(private)
+wss_received :: proc(t: ^Darwin_Wss, data: rawptr, eof: bool) {
+	sync.mutex_lock(&t.lock)
+	defer sync.mutex_unlock(&t.lock)
+	if !t.reading || t.cancelled do return
+	if data != nil { dispatch_retain(data) }
+	t.read_data = data
+	t.reading, t.read_ready, t.read_eof = false, true, eof
+	sync.cond_broadcast(&t.changed)
+}
+
+@(private)
+wss_sent :: proc(t: ^Darwin_Wss, ok: bool) {
+	sync.mutex_lock(&t.lock)
+	t.write_done, t.write_ok = true, ok
+	sync.cond_broadcast(&t.changed)
+	sync.mutex_unlock(&t.lock)
+}
+
+@(private)
+wss_wait_locked :: proc(t: ^Darwin_Wss, operation: Wss_Operation, deadline: time.Monotonic_Instant, bounded: bool) -> Error {
+	for {
+		if t.cancelled do return .Closed
+		left: time.Duration
+		if bounded {
+			left = time.monotonic_diff(time.monotonic_now(), deadline)
+			if left <= 0 do return .Timed_Out
+		}
+		switch operation {
+		case .Connect: if t.ready && !t.ended do return .None
+		case .Read:
+			if t.read_ready do return .None
+			if t.read_eof do return .Closed
+		case .Write: if t.write_done do return .None if t.write_ok else .Closed
+		}
+		if t.ended do return .Closed
+		if bounded { _ = sync.cond_wait_with_timeout(&t.changed, &t.lock, left) }
+		else { sync.cond_wait(&t.changed, &t.lock) }
+	}
+}
+
+@(private)
+wss_read :: proc(t: ^Darwin_Wss, out: []u8, deadline: time.Monotonic_Instant, bounded: bool) -> (int, Error) {
+	sync.mutex_lock(&t.lock)
+	start := !t.reading && !t.read_ready && !t.read_eof && !t.ended && !t.cancelled
+	if start { t.reading = true }
+	sync.mutex_unlock(&t.lock)
+	if start {
+		block := wss_completion(t, .Read)
+		if block == nil {
+			wss_abort(t)
+			return 0, .Closed
+		}
+		nw_connection_receive(t.connection, 1, u32(len(out)), block)
+		wss_block_release(block)
+	}
+
+	sync.mutex_lock(&t.lock)
+	err := wss_wait_locked(t, .Read, deadline, bounded)
+	if err != .None {
+		sync.mutex_unlock(&t.lock)
+		return 0, err
+	}
+	data := t.read_data
+	t.read_data, t.read_ready = nil, false
+	sync.mutex_unlock(&t.lock)
+	if data == nil do return 0, .Closed
+	defer dispatch_release(data)
+
+	bytes: ^u8
+	size: uint
+	buffer := dispatch_data_create_map(data, &bytes, &size)
+	if buffer == nil do return 0, .Closed
+	defer dispatch_release(buffer)
+	if bytes == nil || size == 0 || size > uint(len(out)) do return 0, .Closed
+	copy(out, ([^]u8)(bytes)[:int(size)])
+	return int(size), .None
+}
+
+@(private)
+wss_write :: proc(t: ^Darwin_Wss, bytes: []u8, deadline: time.Monotonic_Instant) -> Error {
+	if ms_left(deadline, true) == 0 do return .Timed_Out
+	// DISPATCH_DATA_DESTRUCTOR_DEFAULT copies the bytes before it returns.
+	data := dispatch_data_create(raw_data(bytes), uint(len(bytes)), nil, nil)
+	if data == nil do return .Closed
+	defer dispatch_release(data)
+	block := wss_completion(t, .Write)
+	if block == nil do return .Closed
+	defer wss_block_release(block)
+	sync.mutex_lock(&t.lock)
+	if t.cancelled || t.ended {
+		sync.mutex_unlock(&t.lock)
+		return .Closed
+	}
+	t.write_done = false
+	sync.mutex_unlock(&t.lock)
+	nw_connection_send(t.connection, data, _nw_content_context_default_message, true, block)
+	sync.mutex_lock(&t.lock)
+	defer sync.mutex_unlock(&t.lock)
+	return wss_wait_locked(t, .Write, deadline, true)
+}
+
+@(private)
+wss_abort :: proc(t: ^Darwin_Wss) {
+	sync.mutex_lock(&t.lock)
+	cancel     := !t.cancelled
+	t.cancelled = true
+	sync.cond_broadcast(&t.changed)
+	sync.mutex_unlock(&t.lock)
+	if cancel && t.connection != nil { nw_connection_cancel(t.connection) }
+}
+
+@(private)
+wss_close :: proc(t: ^Darwin_Wss) {
+	wss_abort(t)
+	if t.connection != nil { nw_release(t.connection) }
+	if t.queue != nil { dispatch_release(t.queue) }
+	wss_release(t)
+}

@@ -1,0 +1,109 @@
+#+build darwin
+#module http
+
+// Network.framework provides TLS verification, DNS and TCP. The WebSocket's HTTP and frames travel as bytes.
+
+@(private) wss_network :: #foreign "/System/Library/Frameworks/Network.framework/Versions/A/Network"
+@(private) wss_system :: #foreign "/usr/lib/libSystem.B.dylib"
+
+@(private, default_calling_convention = "c")
+#foreign wss_network {
+	nw_endpoint_create_host :: proc(host, port: cstring) -> rawptr ---
+	nw_parameters_create_secure_tcp :: proc(configure_tls, configure_tcp: rawptr) -> rawptr ---
+	nw_connection_create :: proc(endpoint, parameters: rawptr) -> rawptr ---
+	nw_connection_set_queue :: proc(connection, queue: rawptr) ---
+	nw_connection_set_state_changed_handler :: proc(connection, block: rawptr) ---
+	nw_connection_start :: proc(connection: rawptr) ---
+	nw_connection_cancel :: proc(connection: rawptr) ---
+	nw_connection_receive :: proc(connection: rawptr, minimum, maximum: u32, callback: rawptr) ---
+	nw_connection_send :: proc(connection, data, message_context: rawptr, complete: bool, callback: rawptr) ---
+	nw_release :: proc(object: rawptr) ---
+
+	_nw_parameters_configure_protocol_default_configuration: rawptr
+	_nw_content_context_default_message: rawptr
+}
+
+@(private, default_calling_convention = "c")
+#foreign wss_system {
+	@(link_name = "_NSConcreteStackBlock") wss_stack_block: u8
+	@(link_name = "_Block_copy") wss_block_copy :: proc(block: rawptr) -> rawptr ---
+	@(link_name = "_Block_release") wss_block_release :: proc(block: rawptr) ---
+	dispatch_queue_create :: proc(label: cstring, attributes: rawptr) -> rawptr ---
+	dispatch_data_create :: proc(bytes: rawptr, size: uint, queue, destructor: rawptr) -> rawptr ---
+	dispatch_data_create_map :: proc(data: rawptr, bytes: ^^u8, size: ^uint) -> rawptr ---
+	dispatch_retain :: proc(object: rawptr) ---
+	dispatch_release :: proc(object: rawptr) ---
+}
+
+@(private)
+Wss_Operation :: enum { Connect, Read, Write }
+
+@(private = "file")
+Wss_Block_Descriptor :: struct {
+	reserved, size: uint,
+	copy:      proc "c" (destination, source: ^Wss_Block),
+	dispose:   proc "c" (block: ^Wss_Block),
+	signature: cstring,
+}
+
+@(private = "file")
+Wss_Block :: struct {
+	isa: rawptr,
+	flags, reserved: i32,
+	invoke:     rawptr,
+	descriptor: ^Wss_Block_Descriptor,
+	transport:  ^Darwin_Wss,
+}
+
+#assert(size_of(Wss_Block) == 40)
+
+// A callback owns the completion state even if the worker has closed the socket.
+@(private)
+wss_completion :: proc(transport: ^Darwin_Wss, operation: Wss_Operation) -> rawptr {
+	DESCRIPTORS :: [Wss_Operation]Wss_Block_Descriptor {
+		.Connect = {size = size_of(Wss_Block), copy = wss_capture, dispose = wss_dispose, signature = "v24@?0i8@16"},
+		.Read = {size = size_of(Wss_Block), copy = wss_capture, dispose = wss_dispose, signature = "v40@?0@8@16B24@32"},
+		.Write = {size = size_of(Wss_Block), copy = wss_capture, dispose = wss_dispose, signature = "v16@?0@8"},
+	}
+	invoke: rawptr
+	switch operation {
+	case .Connect: invoke = rawptr(wss_connection_changed)
+	case .Read: invoke = rawptr(wss_receive_done)
+	case .Write: invoke = rawptr(wss_send_done)
+	}
+	block := Wss_Block {isa = &wss_stack_block, flags = 1 << 25 | 1 << 30, .invoke, descriptor = &DESCRIPTORS[operation], .transport}
+	return wss_block_copy(&block)
+}
+
+@(private = "file")
+wss_capture :: proc "c" (_: ^Wss_Block, source: ^Wss_Block) {
+	_ = source.transport.refs.add(1, .Relaxed)
+}
+
+@(private = "file")
+wss_dispose :: proc "c" (block: ^Wss_Block) {
+	context = {}
+	wss_release(block.transport)
+}
+
+@(private = "file")
+wss_connection_changed :: proc "c" (block: ^Wss_Block, state: i32, _: rawptr) {
+	context = {}
+	// Invalid, waiting and preparing can precede a usable connection.
+	switch state {
+	case 3: wss_connected(block.transport)
+	case 4, 5: wss_ended(block.transport)
+	}
+}
+
+@(private = "file")
+wss_receive_done :: proc "c" (block: ^Wss_Block, data, _: rawptr, complete: bool, error: rawptr) {
+	context = {}
+	wss_received(block.transport, data, complete || error != nil)
+}
+
+@(private = "file")
+wss_send_done :: proc "c" (block: ^Wss_Block, error: rawptr) {
+	context = {}
+	wss_sent(block.transport, error == nil)
+}
