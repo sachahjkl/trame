@@ -18,6 +18,7 @@ On an isolated `macos-26` GitHub runner, run `./build/trame desktop_tests appkit
 The command checks AppKit, Metal pixels, package metadata and HTTP over loopback.
 `offscreen_annotation_tiles` reads two tiles in reverse order. It checks the source image, annotation and alpha values.
 The archive tests check that the caller can synchronize and close a borrowed file after `zip_end` succeeds or fails.
+Headless Host and Testkit sessions use the Mac's Metal device without opening a window. Metal has no software adapter.
 `darwin_file_drop_destination_selectors` sends drag messages to the native view with a private pasteboard.
 It checks that a copy-only destination accepts Copy or Move as a copy and rejects Move alone.
 This test needs no gestures or Accessibility permission. A separate test drives a drag between two windows.

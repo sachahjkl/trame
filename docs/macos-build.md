@@ -37,6 +37,7 @@ Trame checks the SHA-256 of the official Zig download before use. It installs
 `libghostty-vt.a` beside `libtrame_native.a` in `build/native/darwin-arm64`.
 The project tool writes the archives to the project's build directory.
 The final Clang command links the archives from that directory.
+It also links the SDK's `libiconv` for applications that use libgit2.
 
 To check the example's Formula code for Darwin without linking it:
 

@@ -6,8 +6,12 @@ AppKit ownership, presentation or text input.
 
 Formula emits a Darwin arm64 Mach-O object. Apple Clang links the object against the SDK and the
 Rust text archive. This uses the SDK's framework stubs and the system C runtime.
+Link the SDK's iconv library after the native archives. The libgit2 archive needs its encoding conversion symbols.
 Cargo names the arm64 target explicitly. Its output and stamp live under `build/native/darwin-arm64`.
 A Linux source stamp cannot qualify an archive for this cache.
+
+Headless tests need no window. They still need a Metal device because Metal has no software adapter.
+Select the same device for preload and initialization. Keep explicit software requests on the renderer API strict.
 
 Hello can draw bundled fonts even if CoreText cannot resolve a system font file.
 Check the file and face selected by CoreText separately. The native text library must
