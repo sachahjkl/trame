@@ -1,5 +1,8 @@
 # Drop batches
 
+An offscreen window accepts injected drops only while its target is enabled. Disabling it ends an active offer with
+one leave event. No native registration is needed. A completed batch remains available to the consumer.
+
 Each destination window gives an offer a new identifier at entry. Events and data carry that identifier.
 The active offer owns the hover state and the native answer. An earlier drop must not change either.
 

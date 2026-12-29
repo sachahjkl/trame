@@ -180,6 +180,7 @@ After the drag, restore both with `platform.drop_sync_set(win, handler, user)`.
   another application; the last one is the release) through the window's own drop target, never the real mouse.
 
 - `drop_inject(win, kind, pos, &data)`: the same events with data of the app's choice, through `inject_event`.
+  For an offscreen window, first call `drop_target_enable(win, true)`. Disabling the target queues a leave for an active offer and refuses new injections.
 - Every event made by `inject_event` has `Event.injected` set: an app that reads the pointer's screen position from the
   system during a drag of its own (a window carried across the screen) takes the event's position for these instead.
 - `drop_self_test(win, data, pos, allowed)` (Windows): the data object `drag_start` would build goes through the window's

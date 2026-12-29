@@ -39,6 +39,27 @@ none) takes the text the program gives for its name (`Project_Work.crate`), kept
 fetches a text from the network: the notices must be the same on every run. It names every such crate in one error, so
 the program fixes them in one pass.
 
+## Shared licences for file search
+
+`trame_filesearch` reaches `objc2-core-foundation` and `objc2-core-services` through `notify` on macOS. Their 0.3.2
+archives have no licence file. Both package manifests declare `Zlib OR Apache-2.0 OR MIT`. Both archives point to
+[objc2 revision `7b1abfd750a2cacaea71d6a56ecfb83cb7de560b`][objc2] in `.cargo_vcs_info.json`.
+
+Trame keeps the [shared upstream notice][upstream-license] verbatim, including its note on the Apple SDK.
+Trame also includes the [Apache-2.0 text][apache], one of the options that upstream offers. The generator inserts these
+texts only when it finds either crate among the linked dependencies. Applications do not need to carry their own copies.
+
+The archive SHA-256 values match `native/filesearch/Cargo.lock`:
+
+- [objc2-core-foundation 0.3.2][foundation]: `2a180dd8642fa45cdb7dd721cd4c11b1cadd4929ce112ebd8b9f5803cc79d536`
+- [objc2-core-services 0.3.2][services]: `583300ad934cba24ff5292aee751ecc070f7ca6b39a574cc21b7b5e588e06a0b`
+
+[objc2]: https://github.com/madsmtm/objc2/tree/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b
+[upstream-license]: https://github.com/madsmtm/objc2/blob/7b1abfd750a2cacaea71d6a56ecfb83cb7de560b/LICENSE.md
+[apache]: https://www.apache.org/licenses/LICENSE-2.0.txt
+[foundation]: https://static.crates.io/crates/objc2-core-foundation/objc2-core-foundation-0.3.2.crate
+[services]: https://static.crates.io/crates/objc2-core-services/objc2-core-services-0.3.2.crate
+
 ## Refused
 
 - A notices file per system: several files to release, a check that depends on the system.

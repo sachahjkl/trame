@@ -2,6 +2,9 @@
 
 ## Shared application services
 
+Strip a LaunchServices process serial number only at the start of the arguments after the executable.
+Require the exact decimal pair. Leave later arguments and malformed values for the application's own parser.
+
 Keep the instance protocol independent of AppKit. A per-user owner receives the existing launch messages on its service thread.
 Validate the peer and the optional application identity before delivery. Bound all waits, including shutdown with a partial message.
 

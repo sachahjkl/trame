@@ -743,6 +743,9 @@ and `text`. A work with neither or both is an error. A work with `crate` (a crat
 its package ships no licence file (webview2-com's repository has one, its package none): it is listed with the crates,
 not as a work. The error for crates with no licence names them all at once.
 
+Trame supplies the missing licence texts for its native dependencies. For file search, this includes
+`objc2-core-foundation` and `objc2-core-services` on macOS. An application does not need to list them in `p.works`.
+
 ```formula
 p := toolbox.Project{name = "sample", features = {.Mermaid, .Webp},
 	crates = {"rust/core/Cargo.toml"},

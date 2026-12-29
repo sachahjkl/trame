@@ -1,5 +1,9 @@
 # cli: the command line
 
+Pass `os.args[1:]` to `cli.launch_arguments` before parsing options. On macOS, it skips one leading LaunchServices
+argument of the form `-psn_123_456`. Each number must contain at least one ASCII digit and no other character.
+The returned slice borrows the original arguments. On other systems the slice stays unchanged.
+
 `#import "trame:cli"`. A program's options in one table: `cli.check` answers `--help`
 (also `-h`) with the help made from the table, `--version` with the version, and refuses an option the table does not
 have, a switch given a value or an option without the value it needs: it prints why, then the help, and the program ends
