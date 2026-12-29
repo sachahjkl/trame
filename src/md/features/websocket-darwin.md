@@ -11,3 +11,5 @@ The worker owns the connection. Native asynchronous blocks retain a separate com
 Test the TLS boundary on a loopback listener with a temporary certificate chain. A test build can set the anchor for one connection. Evaluate the trust object from Network.framework with its TLS server name policy intact. Keep the fixture identity in memory and leave the trust store untouched.
 
 The trusted connection must finish the HTTP upgrade with status 101 and the offered subprotocol, then deliver a WebSocket frame. The same server identity must fail before HTTP if its anchor is absent or the URL host does not match the certificate. Keep the plaintext peer test to catch accidental cleartext upgrades.
+
+The fixture uses separate CA and server subjects. Its dispatch callback owns the scratch space for parsing and formatting HTTP because it runs on a native thread. Record TLS, HTTP and frame progress separately so a test failure identifies the stalled step.
