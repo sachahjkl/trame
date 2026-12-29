@@ -93,6 +93,7 @@ and its memory, the views, the texts in the user's language.
 - [features/atspi-editable.md](features/atspi-editable.md): editing requests and clipboard ownership.
 
 - [features/launch-focus.md](features/launch-focus.md): transfer focus from a Wayland gesture to a launched application.
+- [features/instance-reply.md](features/instance-reply.md): acknowledge a handoff only after the receiver accepts it.
 
 - [features/markdown-viewport.md](features/markdown-viewport.md): block heights, list alignment and anchoring inside an existing scroll box.
 - [features/markdown-custom-blocks.md](features/markdown-custom-blocks.md): line matching, literal spans and document-owned text.

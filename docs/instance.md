@@ -77,6 +77,13 @@ handler, user)`** serves the Owner `acquire` gave (First) on a new thread: the t
 the message window is its own), sleeps until a start connects, and runs the handler there. Copy the message before
 passing it to the interface thread. If startup fails, `serve_start` stops the Owner and returns nil.
 
+If decoding or publication can fail, call `serve_start_checked(owner, handler, user)` instead.
+Its `Checked_Handler` has the signature `proc(user: rawptr, message: []byte) -> bool`.
+Return `true` after accepting the request. Copy all borrowed data before publishing it to another thread.
+If decoding, allocation or publication fails, release temporary data and return `false`.
+On rejection, `send` and `acquire` return `Unresponsive` without retrying the message.
+The server stays available. A `Forwarded` result confirms acceptance, not completion of the requested action.
+
 Pass `on_stop = proc(user: rawptr) { ... }` to release application resources on the server thread.
 After a successful start, this hook runs once, after the last handler and after the Owner releases the name.
 Keep the handler, the hook and both allocators valid until shutdown completes.
