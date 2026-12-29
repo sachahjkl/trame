@@ -68,6 +68,9 @@ Use copy-on-write for subsequent updates. Reject a different blend space rather 
 
 Test a document-free start on the installed, signed copy after detaching the image.
 LaunchServices starts a fresh instance with a private log and a one-use marker. No debugger or document is necessary.
+An installed application must see the test's private home, configuration and fixture services.
+Pass only the requested fixture variables to `open` as separate `--env` arguments before `--args`.
+Reject duplicate names and keep the window marker, screenshot path and readiness flag under the harness's control.
 Enable capture only with the launch marker or an explicit display check in Hello.
 Compare samples from a submitted frame with its visible client area in WindowServer.
 For a functional check, the application marks its own window ready only after the requested data is visible.

@@ -36,6 +36,16 @@ The test requests a normal quit. A timeout or forced cleanup fails the test.
 If you also set `launch-test`, the direct executable check runs first.
 
 `toolbox.window_test(bundle)` runs this check on a private install. It returns an empty string on success.
+
+Use `environment = {"HOME=/private/test home", "NIX_CONFIG=key = value"}` to configure the installed copy.
+Each `NAME=value` becomes one `open --env` argument before the application arguments. Do not quote the value.
+The test rejects duplicate names, NUL bytes and names outside this list:
+
+- `PATH`, `HOME`, `TMPDIR`
+- `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`
+- `NIX_CONF_DIR`, `NIX_USER_CONF_FILES`, `NIX_CONFIG`
+- `REX_SERVER`, `REX_BIN_DIR`
+
 It refuses an existing instance. It waits up to 60 seconds for visible content and 8 seconds for a normal exit.
 For a direct display check, call `render.metal_window_check(&renderer)` before the first frame and after each frame.
 It returns zero until WindowServer matches the submitted frame, then returns the number of matching foreground samples.
