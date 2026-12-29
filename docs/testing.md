@@ -23,7 +23,8 @@ The instance tests check message delivery between processes. The Host test forwa
 The native panel tests run on the isolated desktop. The clipboard history tests use a private pasteboard.
 `darwin_file_drop_destination_selectors` sends drag messages to the native view with a private pasteboard.
 It checks that a copy-only destination accepts Copy or Move as a copy and rejects Move alone.
-This test needs no gestures or Accessibility permission. A separate test drives a drag between two windows.
+This test needs no gestures or Accessibility permission. Separate processes drive ordinary and prepared file drags between two windows.
+Each process waits for the source view to receive the press before it posts the drag through WindowServer.
 It runs Hello with a Metal blit and again with the Bento shaders.
 The CoreText test opens the regular and bold Helvetica faces and compares their PostScript names with the native library.
 Each run must display a frame with interface content within ten seconds.
