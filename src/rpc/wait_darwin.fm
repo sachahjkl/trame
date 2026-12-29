@@ -1,0 +1,182 @@
+#+build darwin
+#module rpc
+
+#import "std:os"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+process :: #import "../process"
+
+@(private = "file") EVFILT_PROC :: i16(-5)
+@(private = "file") EVFILT_USER :: i16(-10)
+@(private = "file") EV_ADD :: u16(0x0001)
+@(private = "file") EV_ONESHOT :: u16(0x0010)
+@(private = "file") EV_CLEAR :: u16(0x0020)
+@(private = "file") NOTE_EXIT :: u32(0x80000000)
+@(private = "file") NOTE_TRIGGER :: u32(0x01000000)
+@(private = "file") POLLOUT :: i16(0x0004)
+@(private = "file") WAKE_EVENT :: uintptr(1)
+
+@(private = "file")
+Kevent :: struct {
+	ident:  uintptr,
+	filter: i16,
+	flags:  u16,
+	fflags: u32,
+	data:   int,
+	udata:  rawptr,
+}
+
+#assert(size_of(Kevent) == 32)
+
+@(private = "file")
+wait_system :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign wait_system {
+	@(private = "file")
+	kqueue :: proc "c" () -> i32 ---
+
+	@(private = "file")
+	kevent :: proc "c" (queue: i32, changes: ^Kevent, change_count: i32, events: ^Kevent, event_count: i32, timeout: ^darwin.Timespec) -> i32 ---
+}
+
+@(private)
+Waker :: struct {
+	queue:    i32,
+	stops:    [2]i32,
+	watching: bool,
+}
+
+@(private)
+Wait_Result :: enum u8 { Ended, Woken, Timed_Out }
+
+@(private)
+waker_handle :: proc(tree: ^process.Tree) -> uintptr { return uintptr(tree.pid) }
+
+@(private)
+waker_make :: proc(w: ^Waker) -> bool {
+	queue := kqueue()
+	if queue < 0 do return false
+	wake := Kevent {ident = WAKE_EVENT, filter = EVFILT_USER, flags = EV_ADD | EV_CLEAR}
+	if darwin.fcntl(queue, darwin.F_SETFD, darwin.FD_CLOEXEC) < 0 ||
+	kevent(queue, &wake, 1, nil, 0, nil) < 0 || darwin.pipe(&w.stops) < 0 {
+		_ = darwin.close(queue)
+		return false
+	}
+	w.queue = queue
+
+	for fd in w.stops {
+		if darwin.fcntl(fd, darwin.F_SETFD, darwin.FD_CLOEXEC) < 0 {
+			waker_destroy(w)
+			return false
+		}
+	}
+
+	return true
+}
+
+@(private)
+waker_destroy :: proc(w: ^Waker) {
+	pipes_stop(w)
+	_  = darwin.close(w.stops[0])
+	_  = darwin.close(w.queue)
+	w^ = {}
+}
+
+@(private)
+waker_wake :: proc(w: ^Waker) {
+	wake := Kevent {ident = WAKE_EVENT, filter = EVFILT_USER, fflags = NOTE_TRIGGER}
+
+	for kevent(w.queue, &wake, 1, nil, 0, nil) < 0 {
+		if darwin.__error()^ != darwin.EINTR do break
+	}
+}
+
+@(private)
+waker_wait :: proc(w: ^Waker, handle: uintptr, timeout: time.Duration) -> Wait_Result {
+	if handle != 0 && !w.watching {
+		exit := Kevent {ident = handle, filter = EVFILT_PROC, flags = EV_ADD | EV_ONESHOT, fflags = NOTE_EXIT}
+		if kevent(w.queue, &exit, 1, nil, 0, nil) < 0 {
+			if darwin.__error()^ == darwin.EINTR do return .Woken
+			// A child that exits before registration gives ESRCH. The process tree still owns its status.
+			return .Ended
+		}
+		w.watching = true
+	}
+	limit: darwin.Timespec
+	deadline: ^darwin.Timespec
+	if timeout >= 0 {
+		limit    = {i64(timeout / time.Second), i64(timeout % time.Second)}
+		deadline = &limit
+	}
+	event: Kevent
+	count := kevent(w.queue, nil, 0, &event, 1, deadline)
+	if count < 0 {
+		if darwin.__error()^ == darwin.EINTR do return .Woken
+		return .Ended
+	}
+	if count == 0 do return .Timed_Out
+	if handle != 0 && event.filter == EVFILT_PROC do return .Ended
+	return .Woken
+}
+
+@(private)
+pipes_stop :: proc(w: ^Waker) {
+	if w.stops[1] < 0 do return
+	_ = darwin.close(w.stops[1])
+	w.stops[1] = -1
+}
+
+@(private)
+pipes_prepare :: proc(input, output, errors: os.File) -> bool {
+	for f in [input, output, errors] {
+		fd    := i32(os.fd(f))
+		flags := darwin.fcntl(fd, darwin.F_GETFL)
+		if flags < 0 || darwin.fcntl(fd, darwin.F_SETFL, flags | darwin.O_NONBLOCK) < 0 do return false
+	}
+
+	// A closed child input must fail the write without changing the caller's signal disposition.
+	return darwin.fcntl(i32(os.fd(input)), darwin.F_SETNOSIGPIPE, i32(1)) == 0
+}
+
+@(private = "file")
+pipe_wait :: proc(w: ^Waker, fd: i32, events: i16) -> bool {
+	poll := [2]darwin.Poll_Descriptor {{descriptor = fd, .events}, {descriptor = w.stops[0], events = darwin.POLLIN}}
+
+	for {
+		if darwin.poll(raw_data(poll[:]), 2, -1) >= 0 do return poll[1].returned_events == 0
+		if darwin.__error()^ != darwin.EINTR do return false
+	}
+}
+
+@(private)
+write_pipe :: proc(w: ^Waker, f: os.File, data: []u8) -> bool {
+	fd   := i32(os.fd(f))
+	rest := data
+
+	for len(rest) > 0 {
+		if !pipe_wait(w, fd, POLLOUT) do return false
+		n := darwin.write(fd, raw_data(rest), len(rest))
+		if n < 0 {
+			err := darwin.__error()^
+			if err == darwin.EINTR || err == darwin.EAGAIN do continue
+			return false
+		}
+		if n == 0 do return false
+		rest = rest[n:]
+	}
+
+	return true
+}
+
+@(private)
+read_pipe :: proc(w: ^Waker, f: os.File, buf: []u8) -> int {
+	fd := i32(os.fd(f))
+
+	for pipe_wait(w, fd, darwin.POLLIN) {
+		n := darwin.read(fd, raw_data(buf), len(buf))
+		if n >= 0 do return n
+		err := darwin.__error()^
+		if err != darwin.EINTR && err != darwin.EAGAIN do break
+	}
+
+	return 0
+}

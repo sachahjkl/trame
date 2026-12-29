@@ -46,15 +46,20 @@ Four threads per peer, none of them the interface's:
 - **The watch waits on the process, not on the pipes.** A grandchild that inherited the standard output keeps the pipe
   open after the child ended; an end found by EOF would then never come. The watch waits on the process (Linux: a
   pidfd and the peer's wake pipe in one `poll`; Windows: `WaitForMultipleObjects` on the process and an event), and a
-  deadline is its time limit. At the end it kills what is left of the tree, so the pipes close.
+  deadline is its time limit. On Darwin, `kqueue` waits for `NOTE_EXIT` on the child's PID and a peer wake event.
+  This does not reap the child. If the child exits before registration, `kqueue` reports `ESRCH`.
+  The process tree retains the PID until it has finished group cleanup. At the end the watch kills what is left
+  of the tree, so the pipes close.
 - **The deadlines are not the writer's.** A writer blocked in a write to a child that reads nothing cannot keep time.
   The watch does, and its last step (the tree killed) makes that write fail.
-- **The readers and the writer poll a stop pipe on Linux.** A process that left the tree (its own `setsid`) can keep
+- **The readers and the writer poll a stop pipe on Linux and Darwin.** A process that left the tree (its own `setsid`) can keep
   the output or the input open after the kill. The readers and the writer wait in a `poll` on their pipe and the stop
   pipe; the input's end is non-blocking, so a write never waits outside that `poll` (a blocking write to a full pipe
   that nobody reads never returns). Once the tree is gone the watch closes the stop pipe when both readers are done,
   or after `ENDING_BOUND`: nothing that left the tree holds the end back. On Windows no process leaves
-  the job (breakaway refused), and the readers block in `ReadFile`.
+  the job (breakaway refused), and the readers block in `ReadFile`. On Darwin, all three parent ends are non-blocking.
+  The writer suppresses `SIGPIPE` on its descriptor only, so a child that closes standard input cannot end the
+  caller or change its signal disposition.
 
 ## Delivery to the program
 
@@ -105,7 +110,7 @@ Starting --spawn ok--> Running --stop()--> Stopping --exit--> Ending --pipes clo
 ```
 
 - **`stop(grace)`**: the writer writes what is queued, then closes the standard input (an ACP agent ends at the end of
-  its input). If the child has not ended after `grace`, the tree gets `Terminate` (Linux: SIGTERM to its group;
+  its input). If the child has not ended after `grace`, the tree gets `Terminate` (Linux and Darwin: SIGTERM to its group;
   Windows has no gentle signal for a child without a console window: the job is ended). After a second `grace`, the
   tree is killed. A stop takes at most two graces and the kill.
 - **Ending**: the child has exited; the rest of the tree is killed, the pipes close, the reader delivers what it had.
@@ -138,4 +143,5 @@ child answers it.
 requests, sends notifications and requests back, floods its standard error, exits with a code, crashes, never answers,
 writes a line beyond `message_max`. The peer must answer each case with values: replies matched by tag, time limits,
 a `Too_Long` message with the next message still read, the stderr tail, the exit code or the signal, a stop within its
-graces.
+graces. On Darwin, an escaped test descendant holds the pipes beyond the stop bound. The peer must still observe
+the child's exit and cancel blocked I/O. A separate child closes standard input before the peer sends a request.

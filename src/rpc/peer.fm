@@ -14,8 +14,7 @@ time :: #import "std:temporal"
 process :: #import "../process"
 #import "std:collections"
 
-// How long the end waits for the pipes to close once the tree is gone; then the readers are let go (Linux: a process
-// that left the tree holds them).
+// How long the end waits for the pipes to close once the tree is gone; then the pipe waits are canceled.
 @(private = "file") ENDING_BOUND :: 2 * time.Second
 @(private = "file") READ_BYTES :: 64 * 1024
 // A message's arena: blocks of twice its text, within these bounds; an allocation larger than half a block (the text's
@@ -32,7 +31,7 @@ Peer :: struct {
 	options:      Options,
 	arena:        mem.Growing_Arena, // the options' copies
 	waker:        Waker,
-	waker_ok:     bool,
+	waker_ok:     Atomic(bool),
 	tree:         process.Tree,
 	stdin:        os.File,
 	stdout:       os.File,
@@ -91,7 +90,6 @@ start :: proc(o: Options) -> ^Peer {
 	p.pending  = collections.map_make(i64, Pending, 0, heap)
 	p.tail     = tail_make(p.options.stderr_tail, heap)
 	p.next_id  = 1
-	p.waker_ok = waker_make(&p.waker)
 	p.watch    = thread.create_and_start_with_poly_data(p, watch_main, peer_context())
 	if p.watch == nil { end_not_started(p, "no thread for the peer") }
 	return p
@@ -116,7 +114,7 @@ call :: proc(p: ^Peer, method: string, params: string = "", tag: u64 = 0, user: 
 	_ = collections.set(&p.pending, id, pend)
 	sync.mutex_unlock(&p.lock)
 	// (a new time limit: the watch counts it)
-	if timeout > 0 { waker_wake(&p.waker) }
+	if timeout > 0 { wake_watch(p) }
 	return id, .None
 }
 
@@ -158,7 +156,7 @@ stop :: proc(p: ^Peer, grace := STOP_GRACE) {
 	if p.state == .Running { p.state = .Stopping }
 	sync.cond_broadcast(&p.out_cond)
 	sync.mutex_unlock(&p.lock)
-	waker_wake(&p.waker)
+	wake_watch(p)
 }
 
 // Runs `handle` on the messages that wait (`budget` at most; negative: all), in their order, on this thread. A
@@ -259,7 +257,7 @@ destroy_start :: proc(p: ^Peer) {
 	if p.stop_asked { p.grace = 0 }
 	sync.mutex_unlock(&p.lock)
 	stop(p, 0)
-	waker_wake(&p.waker)
+	wake_watch(p)
 }
 
 // destroy's second half: the threads joined (bounded by the kill), everything freed.
@@ -279,7 +277,7 @@ destroy_finish :: proc(p: ^Peer) {
 	collections.destroy(&p.outbound)
 	collections.destroy(&p.pending)
 	tail_destroy(&p.tail, os.heap_allocator())
-	if p.waker_ok { waker_destroy(&p.waker) }
+	if p.waker_ok.load(.Acquire) { waker_destroy(&p.waker) }
 	mem.growing_arena_destroy(&p.arena)
 	mem.free(p, os.heap_allocator())
 }
@@ -419,11 +417,18 @@ end_locked :: proc(p: ^Peer, end: End) -> (wake: bool) {
 // ---- the watch: the spawn, the time limits, the stop's steps, the end
 
 @(private = "file")
+wake_watch :: proc(p: ^Peer) {
+	// Before the wait exists, the watch will read the queued change on its first pass.
+	if p.waker_ok.load(.Acquire) { waker_wake(&p.waker) }
+}
+
+@(private = "file")
 watch_main :: proc(p: ^Peer) {
-	if !p.waker_ok {
+	if !waker_make(&p.waker) {
 		end_not_started(p, "this system cannot run a peer")
 		return
 	}
+	p.waker_ok.store(true, .Release)
 	in_r, in_w, e1 := process.pipe()
 	if e1 != .None { end_not_started(p, fmt.temp("no pipe ({})", int(e1))); return }
 	out_r, out_w, e2 := process.pipe()
@@ -438,6 +443,12 @@ watch_main :: proc(p: ^Peer) {
 		end_not_started(p, fmt.temp("no pipe ({})", int(e3)))
 		return
 	}
+	if !pipes_prepare(in_w, out_r, err_r) {
+		for f in [in_r, in_w, out_r, out_w, err_r, err_w] { _ = os.close(f) }
+
+		end_not_started(p, "cannot prepare peer pipes")
+		return
+	}
 	o := &p.options
 	tree, serr := process.tree_start({command = o.command, working_dir = o.dir, env = o.env, stdin = in_r, stdout = out_w, stderr = err_w})
 	_ = os.close(in_r); _ = os.close(out_w); _ = os.close(err_w)
@@ -448,7 +459,6 @@ watch_main :: proc(p: ^Peer) {
 		return
 	}
 	p.tree = tree
-	writer_prepare(in_w)
 	p.stdin, p.stdout, p.stderr = in_w, out_r, err_r
 	sync.mutex_lock(&p.lock)
 	p.state = p.stop_asked ? .Stopping: .Running
@@ -461,10 +471,12 @@ watch_main :: proc(p: ^Peer) {
 	if p.errors == nil { p.errors_done.store(true, .Release) }
 	if p.reader == nil || p.errors == nil || p.writer == nil { process.tree_kill(&p.tree) }
 
-	for {
+	handle := waker_handle(&p.tree)
+
+	for p.reader != nil && p.errors != nil && p.writer != nil {
 		mem.free_all(context.temp_allocator)
-		next := watch_step(p)
-		if waker_wait(&p.waker, uintptr(p.tree.process.handle), next) == .Ended do break
+		next, killed := watch_step(p)
+		if killed || waker_wait(&p.waker, handle, next) == .Ended do break
 	}
 
 	end, ended := process.tree_wait(&p.tree, ENDING_BOUND)
@@ -481,11 +493,7 @@ watch_main :: proc(p: ^Peer) {
 
 	for !p.reader_done.load(.Acquire) || !p.errors_done.load(.Acquire) {
 		left := time.monotonic_diff(time.monotonic_now(), bound)
-		if left <= 0 {
-			pipes_stop(&p.waker)
-			break
-		}
-		_ = waker_wait(&p.waker, 0, left)
+		if left <= 0 || waker_wait(&p.waker, 0, left) == .Ended do break
 	}
 
 	// (the tree is gone: a write still waiting has no reader of the tree left, only one that left it, which may never
@@ -519,11 +527,11 @@ watch_main :: proc(p: ^Peer) {
 	if wake { call_wake(p) }
 }
 
-// The time limits that passed and the stop's step that is due; the time until the next one (negative: none).
+// Report expired requests and advance the stop. After a kill, the watch uses the bounded tree wait.
 @(private = "file")
-watch_step :: proc(p: ^Peer) -> time.Duration {
-	now  := time.monotonic_now()
-	next := time.Duration(-1)
+watch_step :: proc(p: ^Peer) -> (next: time.Duration, killed: bool) {
+	now := time.monotonic_now()
+	next = time.Duration(-1)
 	soonest :: proc(next: ^time.Duration, d: time.Duration) { if next^ < 0 || d < next^ { next^ = d } }
 	wake := false
 	sync.mutex_lock(&p.lock)
@@ -558,6 +566,7 @@ watch_step :: proc(p: ^Peer) -> time.Duration {
 		if p.stop_step == 1 && since >= 2 * p.grace {
 			process.tree_kill(&p.tree)
 			p.stop_step = 2
+			killed      = true
 		}
 		switch p.stop_step {
 		case 0: soonest(&next, p.grace - since)
@@ -566,7 +575,7 @@ watch_step :: proc(p: ^Peer) -> time.Duration {
 	}
 	sync.mutex_unlock(&p.lock)
 	if wake { call_wake(p) }
-	return next
+	return
 }
 
 // ---- the writer

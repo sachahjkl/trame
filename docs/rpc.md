@@ -1,11 +1,12 @@
 # rpc: a JSON-RPC peer over a child's pipes
 
-`#import "trame:rpc"` (or the relative path of the submodule). Linux and Windows; elsewhere
+`#import "trame:rpc"` (or the relative path of the submodule). Linux, macOS and Windows; elsewhere
 a peer ends at once with `Not_Started`. The design is in [src/md/features/rpc.md](../src/md/features/rpc.md).
 
 A peer starts a child that speaks JSON-RPC 2.0 on its standard input and output (an ACP agent, a language server) and
 gives the program its messages as values. The child runs as a process tree (`process.tree_start`,
-[process.md](process.md)): it ends with the peer, and with the program however the program ends.
+[process.md](process.md)): the peer stops the tree when it closes. On Linux and Windows, the tree also ends if the
+program exits. On macOS, the child runs in a dedicated group without a terminal.
 
 ## An ACP agent
 
@@ -142,6 +143,9 @@ Four threads per peer: the watch (the spawn, the time limits, the stop's steps, 
 output, a writer to the standard input, a reader of the standard error. None of them is the interface's, and no call
 of the program waits for them, except `destroy` before `Ended`.
 
+- On macOS, the watch detects the child's exit even if a descendant still holds its pipes.
+  If a pipe remains open after the drain bound, the peer cancels its pending I/O.
+- On macOS, a child that closes standard input causes the write to fail without sending `SIGPIPE` to the program.
 - The handler runs on `drain`'s thread. Messages come in the child's order; an answer to a batch comes apart into
   its messages.
 - `call`, `notify`, `reply`, `reply_error`, `cancel` and `stop` may be called from any thread.

@@ -1,0 +1,53 @@
+#+build darwin
+#module rpc_test
+
+#import "std:strings"
+#import "std:sys/darwin"
+#import "std:testing"
+time :: #import "std:temporal"
+rpc :: #import "trame:rpc"
+
+@(test)
+darwin_exit_cancels_pipes_held_by_a_descendant :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, BOUND)
+	box: Box
+	p := open(&box, "exit-with-stdio-held")
+	defer rpc.destroy(p)
+	payload := (strings.repeat("x", 1 << 20, context.temp_allocator) or_else "")
+	params  := (strings.concatenate({"\"", payload, "\""}, context.temp_allocator) or_else "")
+	if !testing.expect(t, len(params) > 1 << 20) do return
+
+	start  := time.monotonic_now()
+	_, err := rpc.call(p, "large", params, tag = 1)
+	testing.expect_value(t, err, rpc.Send_Error.None)
+	if !testing.expect(t, wait_for(p, &box, has_end)) do return
+	testing.expect(t, time.monotonic_since(start) < 10 * time.Second, "the peer ends before the holder closes its streams")
+	end := end_of(&box)
+	testing.expect(t, end.how == .Exited && end.code == 23 && !end.stopped)
+	reply, ok := reply_of(&box, 1)
+	testing.expect(t, ok && reply.local == .Ended)
+	testing.expect_value(t, rpc.peer_stats(p).sent, 0)
+}
+
+@(test)
+darwin_closed_input_does_not_send_sigpipe :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, BOUND)
+	before, after: darwin.Signal_Action
+	testing.expect_value(t, darwin.sigaction(.SIGPIPE, nil, &before), 0)
+	box: Box
+	p := open(&box, "close-input")
+	defer rpc.destroy(p)
+	ready :: proc(box: ^Box, _: u64) -> bool { return count(box, .Notification, "ready") > 0 }
+	if !testing.expect(t, wait_for(p, &box, ready)) do return
+
+	_, err := rpc.call(p, "closed", tag = 1, timeout = 100 * time.Millisecond)
+	testing.expect_value(t, err, rpc.Send_Error.None)
+	if !testing.expect(t, wait_for(p, &box, has_reply, 1)) do return
+	reply, _ := reply_of(&box, 1)
+	testing.expect_value(t, reply.local, rpc.Local.Timed_Out)
+	testing.expect_value(t, darwin.sigaction(.SIGPIPE, nil, &after), 0)
+	testing.expect(t, after.sa_handler == before.sa_handler)
+	testing.expect_value(t, after.sa_mask, before.sa_mask)
+	testing.expect_value(t, after.sa_flags, before.sa_flags)
+	testing.expect_value(t, rpc.peer_stats(p).sent, 0)
+}
