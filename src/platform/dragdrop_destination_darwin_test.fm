@@ -1,0 +1,141 @@
+#+build darwin
+#module platform
+
+#import "std:collections"
+#import "std:os"
+filepath :: #import "std:path"
+#import "std:testing"
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private = "file") drag_info_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+	#foreign drag_info_runtime {
+		@(private = "file") class_createInstance :: proc "c" (class: rawptr, extra: uint) -> rawptr ---
+		@(private = "file") object_getIndexedIvars :: proc "c" (object: rawptr) -> rawptr ---
+		@(private = "file", link_name = "objc_msgSend") darwin_test_drag_operation :: proc "c" (view, selector, info: rawptr) -> uint ---
+	}
+
+	@(private = "file")
+	Darwin_Test_Drag_Info :: struct {
+		board:       rawptr,
+		source_mask: uint,
+		location:    Darwin_Point,
+	}
+
+	@(private = "file")
+	darwin_test_drag_board :: proc "c" (info, _: rawptr) -> rawptr {
+		return (^Darwin_Test_Drag_Info)(object_getIndexedIvars(info)).board
+	}
+
+	@(private = "file")
+	darwin_test_drag_source_mask :: proc "c" (info, _: rawptr) -> uint {
+		return (^Darwin_Test_Drag_Info)(object_getIndexedIvars(info)).source_mask
+	}
+
+	@(private = "file")
+	darwin_test_drag_location :: proc "c" (info, _: rawptr) -> Darwin_Point {
+		return (^Darwin_Test_Drag_Info)(object_getIndexedIvars(info)).location
+	}
+
+	@(private = "file")
+	darwin_test_drag_external_source :: proc "c" (_, _: rawptr) -> rawptr { return nil }
+
+	@(private = "file")
+	darwin_test_drag_info_class :: proc() -> rawptr {
+		class := objc_allocateClassPair(darwin_class("NSObject"), "TrameTestDraggingInfo", 0)
+		if class == nil do return nil
+		if !class_addProtocol(class, objc_getProtocol("NSDraggingInfo")) ||
+		!darwin_method(class, "draggingPasteboard", rawptr(darwin_test_drag_board), "@@:") ||
+		!darwin_method(class, "draggingSourceOperationMask", rawptr(darwin_test_drag_source_mask), "Q@:") ||
+		!darwin_method(class, "draggingLocation", rawptr(darwin_test_drag_location), "{CGPoint=dd}@:") ||
+		!darwin_method(class, "draggingSource", rawptr(darwin_test_drag_external_source), "@@:") {
+			objc_disposeClassPair(class)
+			return nil
+		}
+		objc_registerClassPair(class)
+		return class
+	}
+
+	@(test)
+	darwin_file_drop_destination_selectors :: proc(t: ^testing.T) {
+		directory, err := os.make_directory_temp("", "trame-native-drop-*", context.temp_allocator)
+		if !testing.expect(t, err == .None, "create a temporary directory") do return
+		defer _ = os.remove(directory)
+		root, root_error := os.canonical_path(directory, context.temp_allocator)
+		if !testing.expect(t, root_error == .None, "resolve the temporary directory path") do return
+		path := filepath.join(root, "dropped # file%.txt", allocator = context.temp_allocator)
+		defer _ = os.remove(path)
+		content :: "Trame native drop"
+		if !testing.expect(t, os.write_entire_file(path, transmute([]u8) string(content)) == .None, "create the drop file") do return
+
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		w := open_window("Trame drop destination test", {220, 160})
+		if !testing.expect(t, w != nil, "create a hidden native window") do return
+		defer destroy_window(w)
+		if !testing.expect(t, drop_target_enable(w, true), "register the destination view with AppKit") do return
+		drop_target_effects(w, {.Copy})
+
+		board := darwin_object(darwin_class("NSPasteboard"), darwin_sel("pasteboardWithUniqueName"))
+		if !testing.expect(t, board != nil, "create a private pasteboard") do return
+		defer darwin_send(board, darwin_sel("releaseGlobally"))
+		url := darwin_file_url(path)
+		if !testing.expect(t, url != nil, "create a file URL") do return
+		urls := darwin_with_object(darwin_class("NSArray"), darwin_sel("arrayWithObject:"), url)
+		if !testing.expect(t, darwin_bool_object(board, darwin_sel("writeObjects:"), urls), "write the file URL to the pasteboard") do return
+
+		class := darwin_test_drag_info_class()
+		if !testing.expect(t, class != nil, "register the test NSDraggingInfo class") do return
+		defer objc_disposeClassPair(class)
+		info := darwin_object(class_createInstance(class, size_of(Darwin_Test_Drag_Info)), darwin_sel("init"))
+		if !testing.expect(t, info != nil, "create a test NSDraggingInfo instance") do return
+		defer darwin_release(info)
+		drag := (^Darwin_Test_Drag_Info)(object_getIndexedIvars(info))
+
+		view := w.native.view
+		copy_mask :: uint(1) // NSDragOperationCopy.
+		move_mask :: uint(16) // NSDragOperationMove.
+		enter_point  := Darwin_Point {24, 32}
+		update_point := Darwin_Point {48, 56}
+
+		for source_mask in [copy_mask | move_mask, move_mask] {
+			accept        := source_mask & copy_mask != 0
+			expected_mask := accept ?copy_mask: 0
+			expected_effects  := accept ?Drop_Effects {.Copy}: Drop_Effects {}
+			expected_terminal := accept ?Event_Kind.Drop: Event_Kind.Drop_Leave
+			first_event       := w.events.count
+			drag^    = {.board, .source_mask, location = darwin_point_object(view, darwin_sel("convertPoint:toView:"), enter_point, nil)}
+			entered := darwin_test_drag_operation(view, darwin_sel("draggingEntered:"), info)
+			testing.expect_value(t, entered, expected_mask)
+			drag.location = darwin_point_object(view, darwin_sel("convertPoint:toView:"), update_point, nil)
+			updated      := darwin_test_drag_operation(view, darwin_sel("draggingUpdated:"), info)
+			testing.expect_value(t, updated, expected_mask)
+			prepared := darwin_bool_object(view, darwin_sel("prepareForDragOperation:"), info)
+			testing.expect_value(t, prepared, accept)
+			// Even if the sender calls perform after a failed prepare, the destination must refuse it.
+			performed := darwin_bool_object(view, darwin_sel("performDragOperation:"), info)
+			testing.expect_value(t, performed, accept)
+			testing.expect(t, !drop_active(w), "the destination no longer tracks the drag")
+
+			events := collections.to_slice(&w.events)[first_event:]
+			if testing.expect_value(t, len(events), 3) {
+				kinds := [Event_Kind.Drop_Enter, Event_Kind.Drop_Over, expected_terminal]
+
+				for event, i in events {
+					testing.expect_value(t, event.kind, kinds[i])
+					testing.expect_value(t, event.drop_allowed, expected_effects)
+					testing.expect(t, !event.injected)
+				}
+
+				testing.expect_value(t, events[0].pos, [2]f32 {f32(enter_point.x) * w.dpi_scale, f32(enter_point.y) * w.dpi_scale})
+				testing.expect_value(t, events[1].pos, [2]f32 {f32(update_point.x) * w.dpi_scale, f32(update_point.y) * w.dpi_scale})
+			}
+			if !accept do continue
+			data := drop_data(w)
+			if !testing.expect(t, data != nil && data.files.count == 1, "the drop carries one file") do continue
+			received := data.files.data[0]
+			darwin_test_expect_path(t, received, path)
+			bytes, read_error := os.read_entire_file(received, context.temp_allocator)
+			testing.expect(t, read_error == .None && string(bytes) == content, "the drop path opens the temporary file")
+		}
+	}
+}

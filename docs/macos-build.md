@@ -62,9 +62,11 @@ Run these steps from the application repository:
   id: app
   with:
     program: galerie
+    debug: "true"
 - uses: ./ext/trame/.github/actions/package-darwin
   with:
     executable: build/galerie
+    finder-test: build/galerietool
     name: Galerie
     id: software.froment.galerie
     version: ${{ steps.app.outputs.version }}
@@ -72,13 +74,13 @@ Run these steps from the application repository:
 ```
 
 `build-app-darwin` builds and checks the signatures of `build/trame` and `build/<program>tool`.
-It builds the application with `./build/<program>tool build`, then checks its architecture and signature.
+It passes `build debug` for the Finder test and `build release` by default, then checks the architecture and signature.
 The application must print `<program> x.y.z` to standard output and exit successfully when called with `--version`.
 The action returns `x.y.z` in its `version` output.
 
-For an isolated Finder test, set `debug: "true"` on `build-app-darwin`. This selects `build debug`.
-Package that test build before running `./build/<program>tool finder-test`.
-Keep DevTools out of distribution builds. The action defaults to `debug: "false"`.
+For an isolated Finder test, use both `debug: "true"` and `finder-test` as shown above.
+The package action tests a temporary debug bundle. It runs the application tool with `build release`
+before creating the disk image. If the application has no Finder test, omit both inputs.
 
 If Trame is in another checkout directory, set `trame` to that directory in both the build and package actions.
 The default is `ext/trame`.

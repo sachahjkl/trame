@@ -13,6 +13,16 @@ The command writes `My App.app` and `My App.dmg` to `-out`. The default director
 If either output exists, choose another directory. The command refuses to overwrite an existing output.
 Relative arguments resolve against the current directory.
 
+The command runs `xcrun vtool -arch arm64 -show-build` on the executable inside the bundle.
+Its `platform` must be `MACOS` and its `minos` must match the deployment target, currently `13.0`.
+The SDK version can differ from the deployment target.
+
+On the isolated macOS 26 runner, add `-finder-test:build/galerietool` to package a debug build of Galerie.
+The command signs a temporary `.app` and runs `build/galerietool finder-test` with that bundle.
+If the test passes, it runs `build/galerietool build release` and checks the new executable's signature and version.
+An unchanged executable fails the check. Only the release bundle enters the disk image.
+Use `-launch-test` to check the installed release after the disk image is detached.
+
 Use an ICNS file or a square PNG. For a PNG, `sips` and `iconutil` produce the standard icon sizes.
 A 1024 × 1024 PNG provides the largest size at its native resolution.
 The disk image contains the signed app and a symbolic link to `/Applications`.

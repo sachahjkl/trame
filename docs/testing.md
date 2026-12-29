@@ -16,6 +16,9 @@ The debug `scenarios` step also runs this file as part of the full package.
 
 On an isolated `macos-26` GitHub runner, run `./build/trame desktop_tests appkit`.
 The command checks AppKit, Metal pixels, package metadata and HTTP over loopback.
+`darwin_file_drop_destination_selectors` sends drag messages to the native view with a private pasteboard.
+It checks that a copy-only destination accepts Copy or Move as a copy and rejects Move alone.
+This test needs no gestures or Accessibility permission. A separate test drives a drag between two windows.
 It runs Hello with a Metal blit and again with the Bento shaders.
 The CoreText test opens the regular and bold Helvetica faces and compares their PostScript names with the native library.
 Each run must display a frame with interface content within ten seconds.

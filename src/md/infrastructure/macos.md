@@ -47,6 +47,8 @@ The application owns the fixture contents and the assertions. Its tool borrows a
 documents so the paths from Foundation and the paths in the assertions use the same parent.
 AppKit asks for a drag effect before the next frame, so give it the last answer from the destination.
 A local drop can ask its destination directly while the source waits.
+Exercise the registered view selectors with a private pasteboard as well as a real drag.
+Changing only the source mask isolates negotiation from mouse timing and Accessibility permissions.
 
 Use file URLs for both the drag pasteboard and the general pasteboard. This preserves order and
 leaves URL escaping to Foundation. Keep clipboard requests in the window command queue so a build
@@ -75,5 +77,8 @@ Test a different foreground colour after each Finder event. A cached image canno
 The WindowServer test remains independent: the renderer can capture a frame without displaying it.
 
 Package one signed application. Test a copy from the mounted disk image after detaching it.
+Keep the Finder debug bundle in its own temporary directory. Give that path only to the fixture command.
+Require a new release executable before staging the disk image. The default development build can include DevTools.
+Compare the Mach-O deployment target with the plist so testing on a newer runner cannot hide a mismatch.
 This catches dependencies on the build directory and on the installer volume.
 Only isolated macOS runners can opt into the desktop test.

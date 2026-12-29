@@ -7,6 +7,7 @@ fmt :: #import "std:format"
 #import "std:strings"
 #import "std:text/ascii"
 #import "std:text/utf8"
+time :: #import "std:temporal"
 toolbox :: #import "../../src/toolbox"
 
 // These paths and names are the application bundle and Finder disk image conventions.
@@ -32,6 +33,7 @@ MacOS_Package :: struct {
 	out:        string,
 	install_test:    bool,
 	launch_argument: string,
+	finder_tool:     string,
 }
 
 macos_component_valid :: proc(value: string) -> bool {
@@ -96,6 +98,10 @@ run_macos :: proc(args: []string) -> string {
 	if !macos_version_valid(p.version) do return "-version must contain three decimal components: x.y.z"
 	if toolbox.has_flag(args, "launch-test") && p.launch_argument == "" do return "-launch-test requires a nonempty argument"
 	if p.launch_argument != "" && !macos_launch_runner() do return "-launch-test requires an isolated GitHub Actions macos-26 runner"
+	if toolbox.has_flag(args, "finder-test") {
+		if !macos_launch_runner() do return "-finder-test requires an isolated GitHub Actions macos-26 runner"
+		p.finder_tool = macos_absolute_file(toolbox.flag_value(args, "finder-test")) or { return "-finder-test needs an application tool" }
+	}
 	input       := toolbox.plain_args(args)[0]
 	p.source     = macos_absolute_file(input) or { return fmt.temp("no executable file at {}", input) }
 	p.executable = path.base_name(p.source)
@@ -130,6 +136,9 @@ macos_package :: proc(p: MacOS_Package) -> string {
 	// Stage on the output filesystem so that both final renames can refuse existing paths.
 	stage := os.make_directory_temp(p.out, ".trame-macos-*", context.temp_allocator) or { return fmt.temp("cannot stage in {}", p.out) }
 	defer _ = os.remove_all(stage)
+	if p.finder_tool != "" {
+		if why := macos_finder_release(p, stage); why != "" do return why
+	}
 	image_dir := join({stage, "image"})
 	app       := join({image_dir, app_name})
 	dmg       := join({stage, dmg_name})
@@ -149,6 +158,28 @@ macos_package :: proc(p: MacOS_Package) -> string {
 	return ""
 }
 
+// The debug bundle must never enter the directory passed to hdiutil.
+macos_finder_release :: proc(p: MacOS_Package, stage: string) -> string {
+	FINDER_LIMIT :: 5 * time.Minute
+	BUILD_LIMIT :: 15 * time.Minute
+	dir := join({stage, "finder"})
+	app := join({dir, fmt.temp("{}.app", p.name)})
+	if why := macos_make_app(p, app, dir); why != "" do return why
+	debug_sum := toolbox.sha256_file(p.source) or { return "cannot identify the debug executable" }
+	env       := toolbox.env_with(nil, fmt.temp("{}={}", toolbox.FINDER_DIRECTORY_ENV, dir))
+	if env == nil do return "cannot prepare the Finder test environment"
+	if !toolbox.run({ p.finder_tool, "finder-test" }, { .env, limit = FINDER_LIMIT, echo = true }) do return "Finder document test failed"
+	if !toolbox.run({ p.finder_tool, "build", "release" }, { limit = BUILD_LIMIT, echo = true }) do return "release build failed"
+	release_sum := toolbox.sha256_file(p.source) or { return "cannot identify the release executable" }
+	if release_sum == debug_sum do return "the release build left the debug executable unchanged"
+	if why := macos_verify_signature(p.source); why != "" do return why
+	version_file := join({stage, "release-version"})
+	if !toolbox.run({ p.source, "--version" }, { log = version_file, limit = MACOS_LAUNCH_LIMIT }) do return "cannot read the release version"
+	output := os.read_entire_file(version_file, context.temp_allocator) or { return "missing release version" }
+	if strings.trim_space(string(output)) != fmt.temp("{} {}", p.executable, p.version) do return "the release executable name or version changed"
+	return ""
+}
+
 macos_make_app :: proc(p: MacOS_Package, app, stage: string) -> string {
 	binaries  := join({app, MACOS_EXECUTABLES})
 	resources := join({app, MACOS_RESOURCES})
@@ -164,10 +195,35 @@ macos_make_app :: proc(p: MacOS_Package, app, stage: string) -> string {
 	// otool names the Mach-O file type as EXECUTE only for a launchable image.
 	header, code := toolbox.capture({"/usr/bin/otool", "-hv", executable})
 	if code != 0 || !macos_executable_header(header) do return fmt.temp("{} is not a Mach-O executable", p.source)
+	build, status := toolbox.capture({"/usr/bin/xcrun", "vtool", "-arch", "arm64", "-show-build", executable})
+	if status != 0 || !macos_deployment_target(build) {
+		return fmt.temp("{} must target macOS {} on arm64: {}", p.source, toolbox.DARWIN_MINIMUM_VERSION, build)
+	}
+	_ = os.write_standard_output(fmt.temp("Verified {}: arm64 macOS minos {}\n", p.executable, toolbox.DARWIN_MINIMUM_VERSION))
 	if why := macos_make_icon(p.icon, join({ resources, MACOS_ICON }), stage); why != "" do return why
 	if why := macos_write_plist(p, join({ app, MACOS_INFO })); why != "" do return why
 	if !toolbox.run({ "/usr/bin/codesign", "--force", "--sign", "-", app }) do return "ad hoc codesign failed"
 	return macos_verify_signature(app)
+}
+
+macos_deployment_target :: proc(build: string) -> bool {
+	platform, minimum := false, false
+	rest := build
+
+	for line in strings.split_iterator(&rest, "\n") {
+		fields := strings.fields(line, context.temp_allocator) or { return false }
+		if len(fields) != 2 do continue
+		if fields[0] == "platform" {
+			if platform || fields[1] != "MACOS" do return false
+			platform = true
+		}
+		if fields[0] == "minos" {
+			if minimum || fields[1] != toolbox.DARWIN_MINIMUM_VERSION do return false
+			minimum = true
+		}
+	}
+
+	return platform && minimum
 }
 
 macos_executable_header :: proc(header: string) -> bool {
