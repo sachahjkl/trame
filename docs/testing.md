@@ -28,6 +28,8 @@ The command builds a separate Hello bundle with DevTools and opens a text file w
 The first check deliberately fails. The next launch verifies that the test closed the previous instance.
 It opens a second text file while Hello is running and checks that the same process received both paths in order.
 The test waits up to ten seconds at each stage for Hello to report its paths through the DevTools protocol.
+After each document, the test decodes a full PNG and a crop from `Page.captureScreenshot`.
+It checks the marker in both images. The first document sets it to red. The second sets it to blue.
 
 After building the native text library, run `./build/trame desktop_tests vt` on the same runner.
 It builds the arm64 Ghostty archive and runs the terminal emulation tests against it.

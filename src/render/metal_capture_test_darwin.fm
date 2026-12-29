@@ -1,0 +1,156 @@
+#+build darwin
+#module render
+
+api :: #import "std:sys/darwin/metal"
+time :: #import "std:temporal"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+@(private)
+metal_capture_test_wait :: proc(r: ^Renderer, until_copy_queued: bool = false, allocator: Allocator = os.heap_allocator()) -> (Capture_Raw, Capture_Status) {
+	timeout :: 5 * time.Second
+	poll_us :: 1000
+	max_polls :: 5000
+	start := time.monotonic_now()
+
+	for _ in 0..<max_polls {
+		raw, status := capture_poll_raw(r, allocator, submitted_only = true)
+		if status != .Pending do return raw, status
+		if until_copy_queued && r.capture.metal_copy != nil do return {}, .Pending
+		if time.monotonic_since(start) >= timeout do break
+		_ = api.usleep(poll_us)
+	}
+
+	return {}, .Pending
+}
+
+@(test)
+metal_capture_pixels_rect :: proc(t: ^testing.T) {
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { 9, 7 }), init_failure_text(&r)) do return
+	defer if has_device(&r) { destroy(&r) }
+	ticket := capture_request_ticket(&r, {-2, 1, 7, 3})
+	if !testing.expect(t, ticket != nil, "request a clipped rectangle") do return
+	defer capture_abandon(nil, &ticket)
+	_, waiting := capture_poll_raw(&r, submitted_only = true)
+	testing.expect_value(t, waiting, Capture_Status.Pending)
+
+	red :: [4]f32 {1, 0, 0, 1}
+	inst  := [1]Rect_Inst {{dst = {2, 1, 5, 3}, colors = {red, red, red, red}, flags = FLAG_PLAIN}}
+	batch := [1]Batch {{clip = {0, 0, 9, 7}, first = 0, count = 1}}
+	frame_begin(&r, {0, 0, 1, 1})
+	frame_submit(&r, {insts = inst[:], batches = batch[:]})
+	frame_end(&r)
+
+	raw, status := metal_capture_test_wait(&r)
+	if !testing.expect_value(t, status, Capture_Status.Ready) do return
+	defer memory.free(raw.pixels, os.heap_allocator())
+	testing.expect_value(t, raw.format, Capture_Raw_Format.BGRA8)
+	if !testing.expect_value(t, raw.size, [2]int { 5, 3 }) do return
+	if !testing.expect_value(t, len(raw.pixels), 5 * 3 * 4) do return
+	testing.expect_value(t, ticket.references, 1)
+	_, empty := capture_poll_raw(&r)
+	testing.expect_value(t, empty, Capture_Status.None)
+
+	// The caller's memory stays valid after the Metal command, buffer, texture and device are released.
+	destroy(&r)
+	pixels := capture_raw_finish(raw)
+	expect_metal_pixel(t, pixels, 5, 0, 0, {0, 0, 255, 255})
+	expect_metal_pixel(t, pixels, 5, 2, 0, {255, 0, 0, 255})
+	expect_metal_pixel(t, pixels, 5, 4, 1, {255, 0, 0, 255})
+	expect_metal_pixel(t, pixels, 5, 2, 2, {0, 0, 255, 255})
+}
+
+@(test)
+metal_capture_tickets_follow_surfaces :: proc(t: ^testing.T) {
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { 4, 3 }), init_failure_text(&r)) do return
+	defer destroy(&r)
+
+	first := capture_request_ticket(&r, {})
+	if !testing.expect(t, first != nil, "request the first capture") do return
+	capture_abandon(&r, &first)
+	testing.expect(t, !capture_pending(&r) && first == nil, "abandon the request before submission")
+
+	first = capture_request_ticket(&r, {})
+	if !testing.expect(t, first != nil, "request a replacement capture") do return
+	defer capture_abandon(&r, &first)
+	frame_begin(&r, {1, 0, 0, 1})
+	frame_end(&r)
+	if !testing.expect(t, r.capture.pending, "the capture copy was submitted") do return
+
+	s: Surface
+	s.valid = true
+	defer surface_destroy(&r, &s)
+	surface_use(&r, &s)
+	capture_abandon(&r, &first)
+	if !testing.expect(t, capture_request(&r), "request a capture on the other surface") do return
+	frame_end(&r)
+	_, absent := capture_poll_raw(&r)
+	testing.expect_value(t, absent, Capture_Status.Failed)
+	surface_use(&r, &s)
+	testing.expect(t, !capture_pending(&r) && r.capture.metal_buffer == nil, "rebinding clears only the abandoned capture")
+
+	if !testing.expect(t, capture_request(&r), "request a capture after abandoning an in-flight copy") do return
+	frame_begin(&r, {0, 1, 0, 1})
+	frame_end(&r)
+	scratch: [128]u8
+	arena       := memory.arena_make(scratch)
+	allocator   := memory.arena_allocator(&arena)
+	raw, status := metal_capture_test_wait(&r, allocator = allocator)
+	if !testing.expect_value(t, status, Capture_Status.Ready) do return
+	defer memory.free(raw.pixels, allocator)
+	if !testing.expect_value(t, len(raw.pixels), 4 * 3 * 4) do return
+	expect_metal_pixel(t, capture_raw_finish(raw), 4, 0, 0, {0, 255, 0, 255})
+
+	if !testing.expect(t, capture_request(&r, { max(int), 0, max(int), 2 }), "request an out-of-range rectangle") do return
+	frame_end(&r)
+	_, clipped := capture_poll_raw(&r)
+	testing.expect_value(t, clipped, Capture_Status.Failed)
+
+	if !testing.expect(t, capture_request(&r), "capture before device loss") do return
+	frame_end(&r)
+	simulate_device_loss(&r)
+	_, lost := capture_poll_raw(&r)
+	testing.expect_value(t, lost, Capture_Status.Failed)
+	testing.expect(t, !capture_pending(&r) && r.capture.metal_buffer == nil, "device loss releases the readback")
+}
+
+@(test)
+metal_capture_worker_outlives_surface :: proc(t: ^testing.T) {
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { 4, 3 }), init_failure_text(&r)) do return
+	defer if has_device(&r) { destroy(&r) }
+
+	ticket: ^Capture_Ticket
+	defer capture_abandon(nil, &ticket)
+	{
+		s: Surface
+		s.size = {4, 3}
+		s.metal_target.texture = metal_make_texture(&r, s.size, METAL_FRAME_USAGE)
+		if !testing.expect(t, s.metal_target.texture != nil, "allocate a second Metal framebuffer") do return
+		s.valid = true
+		defer surface_destroy(&r, &s)
+		surface_use(&r, &s)
+		ticket = capture_request_ticket(&r, {})
+		if !testing.expect(t, ticket != nil, "request a capture on the second surface") do return
+		frame_begin(&r, {0, 0, 1, 1})
+		frame_end(&r)
+		raw, status := metal_capture_test_wait(&r, until_copy_queued = true)
+		defer memory.free(raw.pixels, os.heap_allocator())
+		if !testing.expect(t, status == .Pending && r.capture.metal_copy != nil, "queue the copy before delivering pixels") do return
+		surface_use(&r, &s)
+	}
+	testing.expect_value(t, ticket.references, 1)
+	testing.expect(t, !capture_pending(&r), "destroying the second surface leaves the first capture idle")
+
+	capture_abandon(nil, &ticket)
+	ticket = capture_request_ticket(&r, {})
+	if !testing.expect(t, ticket != nil, "request one last capture on the main surface") do return
+	frame_begin(&r, {1, 0, 0, 1})
+	frame_end(&r)
+	if !testing.expect(t, r.capture.pending, "a GPU copy is pending before renderer destruction") do return
+	destroy(&r)
+	testing.expect_value(t, ticket.references, 1)
+}

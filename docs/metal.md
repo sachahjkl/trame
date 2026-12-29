@@ -16,9 +16,24 @@ Use `render.read_pixels` to read RGBA8 bytes from the Metal texture after the co
 Run readback on the renderer's worker thread. Readback waits up to five seconds for the command.
 
 Metal currently redraws the whole frame. It draws atlas and Slug text with grayscale antialiasing.
-It does not support GPU layers, filters, retained pictures, custom shaders or window capture yet.
+It does not support GPU layers, filters, retained pictures or custom shaders yet.
 When the CPU rasterizer skips an unsupported command, Metal still presents the clear and the commands that ran.
 `render.cpu_frame_exact` reports that the frame is incomplete.
+
+## Capture with DevTools
+
+`Page.captureScreenshot` reads the finished Metal texture. The frame command buffer copies the requested rectangle to shared memory before presentation.
+If the rectangle is empty after clipping, no drawable is available, or the GPU command fails, the capture reports `Failed`.
+An omitted rectangle captures the full frame. Rectangles use backing pixels.
+
+On the interface thread, pass `os.heap_allocator()` to `render.capture_poll_raw`.
+After the GPU copy completes, Grand Central Dispatch copies the tight BGRA8 rows into a caller-owned slice.
+Polling never waits for the GPU or the worker. Use `render.capture_raw_finish` on the encoding worker.
+If a caller needs a different allocator, poll on a non-interface thread. This path copies directly into the requested allocation.
+
+Each surface holds its own capture ticket and staging buffer. Canceling a ticket drops the surface's references.
+The Metal command buffer retains the staging buffer until the GPU copy completes.
+Once the worker owns the buffer, it can finish or skip the copy after the surface closes.
 
 ## Verify the renderer
 
@@ -33,6 +48,10 @@ The test checks the clear color, quad clipping, glyph coverage, row orientation 
 It also checks an alpha value and the visible parts of an incomplete CPU frame.
 It does not open a window.
 The expected result is `PASS 1 FAIL 0 TOTAL 1`.
+
+Run the same executable with `FORMULA_TEST_FILTER=metal_capture_`.
+The tests check cropped GPU pixels, cancellation, surface switches, device loss and release while a worker owns the buffer.
+Run them with the default blit and with `-D TOOLKIT_METAL_COMPOSE=true`.
 
 On an isolated macOS desktop, use `render.present_totals` on the window's renderer to check presentation.
 Its first result counts submitted presentations.
@@ -75,7 +94,7 @@ clang -arch arm64 -mmacosx-version-min=13.0 build/hello-metal.o \
 
 The pipeline uses `vs_mip` and `ps_copy` from `src/render/mip.bento`. The fragment shader reads one texel at each pixel.
 It writes directly to the BGRA8 attachment with blending off. It needs no sampler, intermediate target or second upload.
-In this mode, `CAMetalLayer.framebufferOnly` is true.
+`CAMetalLayer.framebufferOnly` stays off so a requested capture can read the final drawable in either mode.
 
 Generate or compare the checked-in `.metallib` files with `./build/shaders metal` or `./build/shaders metal -check`.
 Shokado 0.1.1-alpha emits `.metallib` containers with `--target=air --env=macos13`.

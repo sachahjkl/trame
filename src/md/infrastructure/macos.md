@@ -68,6 +68,12 @@ comparing the submitted pixels with the visible window's client area from Window
 Capture only Hello's own window. A blank image or GPU completion alone cannot pass.
 Keep Bento as the shader source. Check actual output pixels as well as command completion.
 
+Capture the final Metal texture in the same command buffer as the draw. A screenshot must include
+the Bento pass and must never wait for the GPU on the interface thread. An abandoned ticket can
+outlive a surface switch. Keep its GPU resources alive independently of the caller.
+Test a different foreground colour after each Finder event. A cached image cannot pass both checks.
+The WindowServer test remains independent: the renderer can capture a frame without displaying it.
+
 Package one signed application. Test a copy from the mounted disk image after detaching it.
 This catches dependencies on the build directory and on the installer volume.
 Only isolated macOS runners can opt into the desktop test.

@@ -48,12 +48,13 @@ Capture_State :: struct {
 	dbuf:    D12_Buffer,
 	drow:    int,
 	dserial: u64,
+	// Metal: the shared buffer and command belong to this surface until poll transfers them or cancels them.
+	metal_buffer, metal_command, metal_copy: rawptr,
 }
 
 // Asks for a copy of the next frame (`rect`: x, y, w, h in the frame's pixels; zeros: the whole frame). False: a capture
 // is already waiting to be taken. Both backends read their frame back.
 capture_request :: proc(r: ^Renderer, rect: [4]int = [4]int {}) -> bool {
-	#if HAS_METAL { return false }
 	capture_reap(r)
 	if r.capture.blocked || r.capture.requested || r.capture.pending do return false
 	#if HAS_VULKAN { if is_vulkan(r) { vk_garbage_buffer(r, &r.vk.capture_vbuf) } } // (the last capture's copy may still be on its way: it goes after its frame)
@@ -97,6 +98,7 @@ capture_ticket_release :: proc(ticket: ^^Capture_Ticket) {
 
 // Forgets a capture asked for (not yet copied, or copied and not yet read): the next capture_request is free to start.
 capture_cancel :: proc(r: ^Renderer) {
+	#if HAS_METAL { metal_capture_release(&r.capture) }
 	#if HAS_VULKAN { if is_vulkan(r) { vk_garbage_buffer(r, &r.vk.capture_vbuf) } } // (its copy may still be on its way)
 	#if HAS_D3D12 { if is_d3d12(r) { d12_garbage_buffer(r, &r.capture.dbuf) } }
 	r.capture.requested, r.capture.pending, r.capture.failed = false, false, false
@@ -126,15 +128,20 @@ Capture_Raw :: struct {
 	format: Capture_Raw_Format,
 }
 
-// capture_poll in two halves, so that a frame's thread only pays for the copy of the rows: capture_poll_raw there,
-// capture_raw_finish on any thread (it touches nothing of the renderer). With submitted_only, a recorded copy
+// capture_poll in two halves: capture_poll_raw on the frame's thread, and capture_raw_finish on any thread
+// (it touches nothing of the renderer). With submitted_only, a recorded copy
 // stays Pending until frame submission. Polling cannot submit the frame or wait for another command slot.
+// On the Metal interface thread, pass os.heap_allocator() to keep the pixel copy on a worker.
 capture_poll_raw :: proc(r: ^Renderer, allocator: Allocator = context.allocator, submitted_only: bool = false) -> (raw: Capture_Raw, status: Capture_Status) {
 	c := &r.capture
 	defer { if status != .Pending { capture_ticket_release(&c.ticket) } }
+	#if HAS_METAL {
+		if !metal_can_capture(r) { metal_capture_unserved(c) }
+	}
 	if c.failed { c.failed = false; return {}, .Failed }
 	if c.requested do return {}, .Pending
 	if !c.pending do return {}, .None
+	#if HAS_METAL { return metal_capture_poll(r, allocator) }
 	#if HAS_VULKAN {
 		if is_vulkan(r) {
 			defer vk_validation_flush()
@@ -248,6 +255,7 @@ srgb_byte :: proc(v: f32) -> u8 {
 capture_release_device_objects :: proc(c: ^Capture_State) {
 	// Vulkan: Vk_Window.capture_vbuf is freed for every window by vk_window_release_device_objects before vkDestroyDevice.
 	#if HAS_D3D12 { d12_buffer_free(&c.dbuf) }
+	#if HAS_METAL { metal_capture_release(c) }
 	if c.pending { c.pending = false; c.failed = true }
 }
 
@@ -259,6 +267,12 @@ capture_destroy :: proc(r: ^Renderer) {
 			if r.d12.device != nil { d12_garbage_buffer(r, &r.capture.dbuf) } else { d12_buffer_free(&r.capture.dbuf) }
 		}
 	}
-	capture_ticket_release(&r.capture.ticket)
-	r.capture = {}
+	capture_destroy_state(&r.capture)
+}
+
+@(private)
+capture_destroy_state :: proc(c: ^Capture_State) {
+	#if HAS_METAL { metal_capture_release(c) }
+	capture_ticket_release(&c.ticket)
+	c^ = {}
 }
