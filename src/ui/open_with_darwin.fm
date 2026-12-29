@@ -1,0 +1,76 @@
+#+build darwin
+#module ui
+
+#import "base:intrinsics"
+thread :: #import "std:threads"
+desktop :: #import "../desktop"
+i18n :: #import "../i18n"
+#import "../platform"
+#import "std:memory"
+#import "std:os"
+
+@(private = "file")
+Open_With_Panel :: struct {
+	owner:    ^platform.Window,
+	owner_id: u64,
+	link:     ^Open_With_Link,
+	delivery: ^Task_Box,
+	serial:   u64,
+	picked:   desktop.Handler,
+	status:   platform.Dialog_Status,
+}
+
+@(private)
+open_with_choose_darwin :: proc(ow: ^Open_With) {
+	if ow.choosing || ow.link == nil do return
+	owner    := ow.owner.window
+	owner_id := platform.darwin_file_panel_owner(owner)
+	if owner_id == 0 do return
+	panel := memory.new(Open_With_Panel, os.heap_allocator()) or { return }
+	panel^ = {.owner, .owner_id, link = ow.link, delivery = task_link(ow.owner), serial = ow.serial}
+	intrinsics.atomic_add(&ow.link.refs, 1)
+	ow.choosing = true
+	start :: proc(data: rawptr) {
+		if thread.create_and_start_with_data(data, open_with_panel_worker, self_cleanup = true) == nil {
+			panel       := (^Open_With_Panel)(data)
+			panel.status = .Failed
+			task_link_post(panel.delivery, open_with_panel_done, panel, open_with_panel_free)
+		}
+	}
+	if !chore_submit(start, panel) {
+		ow.choosing = false
+		open_with_panel_free(panel)
+	}
+}
+
+@(private = "file")
+open_with_panel_worker :: proc(data: rawptr) {
+	panel := (^Open_With_Panel)(data)
+	panel.picked, panel.status = desktop.darwin_choose_open_with_application(panel.owner, panel.owner_id, os.heap_allocator())
+	task_link_post(panel.delivery, open_with_panel_done, panel, open_with_panel_free)
+}
+
+@(private = "file")
+open_with_panel_done :: proc(data: rawptr, _: u64) {
+	panel := (^Open_With_Panel)(data)
+	defer open_with_panel_free(panel)
+	ow := panel.link.ow
+	if ow == nil || ow.serial != panel.serial || !ow.choosing do return
+	ow.choosing = false
+	if !platform.darwin_file_panel_owner_live(panel.owner, panel.owner_id) do return
+	if panel.status == .Cancelled do return
+	if panel.status != .Chosen { toast_add(.Bad, nil, nil, i18n.tr("No application")); return }
+	open_with_handler_free(&ow.pick)
+	ow.pick, panel.picked = panel.picked, {}
+	if ow.on_chosen != nil { ow.on_chosen(ow.user, ow.path, ow.pick) } else { open_with_run(ow) }
+}
+
+@(private = "file")
+open_with_panel_free :: proc(data: rawptr) {
+	panel := (^Open_With_Panel)(data)
+	open_with_handler_free(&panel.picked)
+	open_with_link_release(panel.link)
+	// The panel releases its link here. The posted task owns and releases a separate reference.
+	task_link_release(panel.delivery)
+	memory.free(panel, os.heap_allocator())
+}

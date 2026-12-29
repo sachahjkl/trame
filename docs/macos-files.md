@@ -25,8 +25,10 @@ A path can refer to the same file even when its UTF-8 bytes differ from the orig
 ## Drag and clipboard
 
 Use the [drop target and drag source API](dragdrop.md) on the AppKit thread. Incoming drags deliver absolute paths and positions in client pixels.
-Outgoing drags use the left-button gesture. AppKit exchanges local file URLs and displays a document icon.
-File promises and custom drag formats are outside this backend's scope.
+Outgoing drags use the left-button gesture and display a document icon.
+Each file keeps its own item. Text, HTML, PNG and private data can accompany the files or travel without them.
+If the payload includes both files and a web link, AppKit gets a separate URL item with its title.
+File promises are unsupported.
 
 Use [the clipboard API](clipboard.md) on the AppKit thread. A queued copy or paste runs during the next poll.
 NSPasteboard stores text, HTML, PNG and file URLs. The backend also reads JPEG, BMP and TIFF.
@@ -45,8 +47,8 @@ clang -arch arm64 build/platform-tests.o -framework AppKit -framework QuartzCore
 ```
 
 The tests cover Finder batch order, allocation counts, path addresses, window close and worker cleanup.
-They also cover drag effects and refusal, files and text on a unique pasteboard, and deferred clipboard commands.
-The unique pasteboard test does not write to the general clipboard.
+They also cover drag effects and refusal, outgoing drag formats on a unique pasteboard, and deferred clipboard commands.
+The unique pasteboard tests do not write to the general clipboard and do not open a window.
 
 ### Native drag between two windows
 

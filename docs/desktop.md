@@ -321,27 +321,27 @@ an `id` and a `name` for a menu, and `icon`, where its icon is; free the list wi
 `open_with(path, id)` opens the file with one of them. The system's default application is `platform.open_path`.
 `ui.Open_With` builds the submenu ([menus.md](menus.md#open-with)).
 
-A file of a type no application declares still opens: "Choose an application…" lists every application, or shows the
-system's dialog.
+On Linux, "Choose an application…" lists applications beyond those associated with the file. On Windows it opens the system dialog.
+On macOS, it opens a [native panel to select an application bundle](open-with-darwin.md).
 
 - `applications()` lists every application a person can choose, by name: on Linux the usable desktop entries a menu
   shows (not `NoDisplay`). Empty on Windows and elsewhere. It reads files: call it on a worker.
 - `set_default_handler(path, id)` makes `id` the application of the type of the file at `path`: on Linux the person's
   `mimeapps.list` gets it first in `[Default Applications]` and in `[Added Associations]` (`mimeapps_with_id`), so an
-  application whose entry does not list the type becomes its default. False on Windows, whose dialog keeps the choice.
+  application whose entry does not list the type becomes its default. False on macOS and Windows. The Windows dialog keeps the choice.
 - `open_with_dialog(path)` shows the system's "Open with" dialog where there is one (`OPEN_WITH_DIALOG`: Windows,
   `SHOpenWithDialog` with "Always use this app"; it opens the file itself). It blocks until the dialog closes: call it
   on a worker. False elsewhere.
 
 `handler_icon(h, size)` reads a handler's icon, about `size` pixels square: on Linux the desktop entry's `Icon` key in
 the person's icon theme (`theme_icon`), on Windows the shell's icon location of the handler
-(`IAssocHandler.GetIconLocation`, "file,index", drawn by `SHDefExtractIconW`). ok is false when it has none, and
-elsewhere. It reads files: call it on a worker.
+(`IAssocHandler.GetIconLocation`, "file,index", drawn by `SHDefExtractIconW`), and on macOS the application bundle's icon.
+`ok` is false when the icon is unavailable. Call it on a worker.
 
 `type_name(name)` is what the system calls the type of a file of that name ("Plain text document", "PNG image"): on
 Linux the English `<comment>` of `mime/<type>.xml` for the type shared-mime-info's globs give the name, on Windows the
-shell's type name (`SHGetFileInfoW`, `SHGFI_TYPENAME`, from the extension alone). "" when the system says nothing. It
-reads the system's files the first time a type is asked: call it on a worker and keep the answer by extension.
+shell's type name (`SHGetFileInfoW`, `SHGFI_TYPENAME`, from the extension alone), and on macOS the localized UTType description.
+It returns "" for an unknown type. Call it on a worker and keep the answer by extension.
 
 - Linux reads the XDG specifications: the type from shared-mime-info (`mime/globs2` and `mime/subclasses` under each data
   directory; every `text/*` is also `text/plain`), the applications from the desktop entries under `applications/` (their
@@ -359,6 +359,7 @@ reads the system's files the first time a type is asked: call it on a worker and
 - Windows asks the shell for the recommended handlers of the extension (`SHAssocEnumHandlers`, as Explorer's "Open with"
   shows them). The id is the handler's name; `open_with` calls `IAssocHandler.Invoke` with the file. The default is the
   handler of the program `AssocQueryStringW` names.
+- macOS asks NSWorkspace. The id identifies the exact application bundle. `open_with` opens only with that bundle.
 - Elsewhere: no handler.
 
 `exec_arguments(value)` splits an `Exec` value as the specification quotes it: each `Exec_Argument` has its `text` and

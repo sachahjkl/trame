@@ -1,0 +1,543 @@
+#+build darwin
+#module platform
+
+fmt :: #import "std:format"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+Notify_State :: struct {}
+
+@(private = "file") DARWIN_NOTIFY_MAX_ACTIONS :: 4
+@(private = "file") DARWIN_NOTIFY_MAX_LIVE :: 64
+@(private = "file") DARWIN_NOTIFY_MAX_TEXT :: 16 * 1024
+@(private = "file") DARWIN_NOTIFY_MAX_ICON :: 4 * 1024 * 1024
+@(private = "file") DARWIN_NOTIFY_MAX_INPUT_ACTIONS :: 64
+@(private = "file") DARWIN_NOTIFY_AUTHORIZED :: 2
+@(private = "file") DARWIN_NOTIFY_DISMISS_OPTION :: 1 // UNNotificationCategoryOptionCustomDismissAction.
+
+@(private)
+Darwin_Notify_Job :: struct {
+	refs:      Atomic(u32),
+	command:   Notify_Command,
+	owner:     u64,
+	serial:    u32,
+	replacing: bool,
+	id:        Notification_Id,
+	ok:        bool,
+	kind:      Event_Kind,
+	action:    int,
+	reason:    Notification_Reason,
+	native_identifier: rawptr, // Retained until submission or response handling finishes.
+}
+
+@(private)
+Darwin_Notify_Record :: struct {
+	owner:  u64,
+	id:     Notification_Id,
+	serial: u32,
+	identifier, category: rawptr, // Retained Foundation objects.
+	accepted: bool,
+	response: Maybe(Darwin_Notify_Response),
+}
+
+@(private)
+Darwin_Notify_Response :: struct {
+	kind:   Event_Kind,
+	action: int,
+	reason: Notification_Reason,
+}
+
+@(private = "file")
+Darwin_Notify_Service :: struct {
+	queue:      rawptr, // Created on the AppKit thread before the first dispatch.
+	authorized: Atomic(bool),
+	center, delegate: rawptr, // The remaining fields belong to the serial dispatch queue.
+	nonce:       rawptr,
+	next_serial: u32,
+	records:     collections.Array(Darwin_Notify_Record),
+}
+
+@(private = "file") darwin_notify_service: Darwin_Notify_Service
+
+@(private) notify_app_declared :: proc() {}
+
+// UserNotifications provides authorization only through its asynchronous settings callback.
+notify_supported :: proc() -> bool { return darwin_notify_service.authorized.load(.Acquire) }
+
+// The synchronous entry point cannot report permission without waiting on the notification center.
+notify :: proc(_: ^Window, _: Notification) -> (id: Notification_Id, ok: bool) { return 0, false }
+
+notify_async :: proc(w: ^Window, n: Notification, done: Notify_Done = nil, user: rawptr = nil) -> bool {
+	return darwin_notify_later(w, n, done, nil, user, 0)
+}
+
+notify_activation_token :: proc(_: ^Window) -> string { return "" }
+
+@(private)
+darwin_notify_later :: proc(w: ^Window, n: Notification, done: Notify_Done, refused: Notify_Refused, user: rawptr, word: u64) -> bool {
+	if !darwin_notify_input_fits(n) || !darwin_notify_can_queue(w) do return false
+	job := darwin_notify_job_new(w.panel_id)
+	if job == nil do return false
+	owned      := notification_clone(n, os.heap_allocator())
+	job.command = {notification = owned, .done, .refused, .user, .word}
+	if !darwin_notify_copy_complete(n, owned) {
+		darwin_notify_job_release(job)
+		return false
+	}
+	darwin_notify_dispatch(darwin_notify_service.queue, job, darwin_notify_check)
+	return true
+}
+
+@(private)
+darwin_notify_close :: proc(w: ^Window, id: Notification_Id) {
+	if id == 0 || !darwin_notify_can_queue(w) do return
+	job := darwin_notify_job_new(w.panel_id)
+	if job == nil do return
+	job.id = id
+	darwin_notify_dispatch(darwin_notify_service.queue, job, darwin_notify_close_worker)
+}
+
+@(private = "file")
+darwin_notify_input_fits :: proc(n: Notification) -> bool {
+	if len(n.title) > DARWIN_NOTIFY_MAX_TEXT || len(n.body) > DARWIN_NOTIFY_MAX_TEXT ||
+	len(n.progress.status) > DARWIN_NOTIFY_MAX_TEXT || len(n.icon_png) > DARWIN_NOTIFY_MAX_ICON ||
+	len(n.actions) > DARWIN_NOTIFY_MAX_INPUT_ACTIONS do return false
+
+	for action in n.actions {
+		if len(action.label) > DARWIN_NOTIFY_MAX_TEXT do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+darwin_notify_copy_complete :: proc(source, copy: Notification) -> bool {
+	if len(source.title) != len(copy.title) || len(source.body) != len(copy.body) ||
+	len(source.progress.status) != len(copy.progress.status) || len(source.icon_png) != len(copy.icon_png) ||
+	len(source.actions) != len(copy.actions) do return false
+
+	for action, index in source.actions {
+		if len(action.label) != len(copy.actions[index].label) do return false
+	}
+
+	return true
+}
+
+@(private = "file")
+darwin_notify_can_queue :: proc(w: ^Window) -> bool {
+	if w == nil || w.closed || w.offscreen || w.panel_id == 0 do return false
+	if darwin_notify_service.queue == nil {
+		darwin_notify_service.queue = darwin_notify_make_queue("software.froment.trame.notifications", nil)
+	}
+	return darwin_notify_service.queue != nil
+}
+
+@(private = "file")
+darwin_notify_job_new :: proc(owner: u64) -> ^Darwin_Notify_Job {
+	job      := memory.new(Darwin_Notify_Job, os.heap_allocator()) or { return nil }
+	job.owner = owner
+	job.refs.store(1, .Relaxed)
+	return job
+}
+
+@(private)
+darwin_notify_job_release :: proc(job: ^Darwin_Notify_Job) {
+	if job.refs.sub(1, .Acq_Rel) != 1 do return
+	heap := os.heap_allocator()
+	notification_destroy(&job.command.notification, heap)
+	darwin_release(job.native_identifier)
+	memory.free(job, heap)
+}
+
+@(private = "file")
+darwin_notify_requeue :: proc(job: ^Darwin_Notify_Job, work: proc "c" (rawptr)) {
+	_ = job.refs.add(1, .Relaxed)
+	darwin_notify_dispatch(darwin_notify_service.queue, job, work)
+}
+
+@(private = "file")
+darwin_notify_reply :: proc(job: ^Darwin_Notify_Job, ok: bool) {
+	job.ok = ok
+	_      = job.refs.add(1, .Relaxed)
+	darwin_notify_dispatch(&darwin_notify_main_queue, job, darwin_notify_main)
+}
+
+@(private = "file")
+darwin_notify_main :: proc "c" (data: rawptr) {
+	context = {}
+	job    := (^Darwin_Notify_Job)(data)
+	defer darwin_notify_job_release(job)
+	w := darwin_notify_owner(collections.to_slice(&darwin_app.windows), job.owner)
+	if w == nil do return
+	// nextEvent can run a dispatch callback without returning an NSEvent.
+	wake(w)
+	darwin_notify_deliver(w, job)
+}
+
+@(private)
+darwin_notify_owner :: proc(windows: []^Window, owner: u64) -> ^Window {
+	if owner == 0 do return nil
+
+	for w in windows {
+		if w.panel_id == owner && !w.closed do return w
+	}
+
+	return nil
+}
+
+@(private)
+darwin_notify_deliver :: proc(w: ^Window, job: ^Darwin_Notify_Job) {
+	if job.kind != .None {
+		darwin_push(w, {kind = job.kind, notification = {id = job.id, action = job.action, reason = job.reason}})
+	} else if !job.ok && job.command.refused != nil {
+		job.command.refused(job.command.user, job.command.notification, job.command.word)
+	} else if job.command.done != nil {
+		job.command.done(job.command.user, job.ok ?job.id: 0, job.ok)
+	}
+}
+
+@(private)
+darwin_notify_is_bundle :: proc(bundle, executable, identifier, kind: string, ci: bool) -> bool {
+	if ci || identifier == "" || kind != "APPL" || !strings.has_suffix(bundle, ".app") do return false
+	if !strings.has_prefix(executable, bundle) do return false
+	contents :: "/Contents/MacOS/"
+	relative := executable[len(bundle):]
+	return strings.has_prefix(relative, contents) && len(relative) > len(contents) && !strings.contains(relative[len(contents):], "/")
+}
+
+@(private)
+darwin_notify_granted :: proc(status: uint) -> bool { return status == DARWIN_NOTIFY_AUTHORIZED }
+
+@(private = "file")
+darwin_notify_center :: proc() -> rawptr {
+	bundle := darwin_object(darwin_class("NSBundle"), darwin_sel("mainBundle"))
+	if bundle == nil do return nil
+	path         := darwin_utf8(darwin_object(bundle, darwin_sel("bundlePath")))
+	executable   := darwin_utf8(darwin_object(bundle, darwin_sel("executablePath")))
+	identifier   := darwin_utf8(darwin_object(bundle, darwin_sel("bundleIdentifier")))
+	package_type := darwin_with_object(bundle, darwin_sel("objectForInfoDictionaryKey:"), darwin_string("CFBundlePackageType"))
+	if !darwin_bool_object(package_type, darwin_sel("isKindOfClass:"), darwin_class("NSString")) do return nil
+	kind := darwin_utf8(package_type)
+	if !darwin_notify_is_bundle(path, executable, identifier, kind, false) do return nil
+	return darwin_object(darwin_class("UNUserNotificationCenter"), darwin_sel("currentNotificationCenter"))
+}
+
+@(private = "file")
+darwin_notify_check :: proc "c" (data: rawptr) {
+	context = {}
+	job    := (^Darwin_Notify_Job)(data)
+	defer darwin_notify_job_release(job)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	if darwin_notify_env("CI") != nil || darwin_notify_service.next_serial == max(u32) {
+		darwin_notify_reply(job, false)
+		return
+	}
+	if darwin_notify_service.center == nil { darwin_notify_service.center = darwin_notify_center() }
+	if darwin_notify_service.center == nil {
+		darwin_notify_reply(job, false)
+		return
+	}
+	darwin_notify_service.next_serial += 1
+	job.serial    = darwin_notify_service.next_serial
+	job.replacing = darwin_notify_find(collections.to_slice(&darwin_notify_service.records), job.owner, job.command.notification.replace) >= 0
+	block        := darwin_notify_completion(job, darwin_notify_settings)
+	if block == nil {
+		darwin_notify_reply(job, false)
+		return
+	}
+	defer darwin_notify_block_release(block)
+	darwin_set_object(darwin_notify_service.center, darwin_sel("getNotificationSettingsWithCompletionHandler:"), block)
+}
+
+@(private = "file")
+darwin_notify_settings :: proc "c" (block: ^Darwin_Notify_Block, settings: rawptr) {
+	context = {}
+	job    := block.job
+	job.ok  = settings != nil && darwin_notify_granted(darwin_unsigned(settings, darwin_sel("authorizationStatus")))
+	darwin_notify_requeue(job, darwin_notify_submit)
+}
+
+@(private = "file")
+darwin_notify_submit :: proc "c" (data: rawptr) {
+	context = {}
+	defer memory.free_all(context.temp_allocator)
+	job := (^Darwin_Notify_Job)(data)
+	defer darwin_notify_job_release(job)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_notify_service.authorized.store(job.ok, .Release)
+	replace, stale := darwin_notify_replacement(collections.to_slice(&darwin_notify_service.records), job)
+	if stale do return
+	if !job.ok || !darwin_notify_delegate() || !darwin_notify_send(job, replace) { darwin_notify_reply(job, false) }
+}
+
+@(private = "file")
+darwin_notify_send :: proc(job: ^Darwin_Notify_Job, replace: int) -> bool {
+	service := &darwin_notify_service
+	job.id   = Notification_Id(job.serial)
+	if replace >= 0 {
+		job.id = service.records.data[replace].id
+	}
+
+	identifier := darwin_with_object(service.nonce, darwin_sel("stringByAppendingString:"), darwin_string(fmt.temp("-{}", job.serial)))
+	content    := darwin_notify_content(job.command.notification)
+	if identifier == nil || content == nil do return false
+	actions  := job.command.notification.actions
+	category := darwin_notify_make_category(identifier, actions[:min(len(actions), DARWIN_NOTIFY_MAX_ACTIONS)])
+	if category == nil do return false
+	darwin_set_object(content, darwin_sel("setCategoryIdentifier:"), identifier)
+	request := darwin_notify_request(darwin_class("UNNotificationRequest"), darwin_sel("requestWithIdentifier:content:trigger:"), identifier, content, nil)
+	block   := darwin_notify_completion(job, darwin_notify_added)
+	defer if block != nil do darwin_notify_block_release(block)
+	if request == nil || block == nil do return false
+
+	if replace >= 0 { darwin_notify_remove(replace, true) }
+	if service.records.count == DARWIN_NOTIFY_MAX_LIVE { darwin_notify_remove(0, true, true) }
+	record := Darwin_Notify_Record {owner = job.owner, id = job.id, serial = job.serial, .identifier, .category}
+	if collections.append(&service.records, record) != .None do return false
+	_ = darwin_retain(identifier)
+	_ = darwin_retain(category)
+	job.native_identifier = darwin_retain(identifier)
+	darwin_notify_categories()
+	darwin_notify_send_request(service.center, darwin_sel("addNotificationRequest:withCompletionHandler:"), request, block)
+	return true
+}
+
+@(private = "file")
+darwin_notify_content :: proc(n: Notification) -> rawptr {
+	content := darwin_object(darwin_object(darwin_class("UNMutableNotificationContent"), darwin_sel("new")), darwin_sel("autorelease"))
+	title   := darwin_string(n.title)
+	body    := n.body
+	if n.progress.shown && n.progress.status != "" {
+		body = body == "" ?n.progress.status: fmt.temp("{}\n{}", body, n.progress.status)
+	}
+	text := darwin_string(body)
+	if title == nil || text == nil do return nil
+	darwin_set_object(content, darwin_sel("setTitle:"), title)
+	darwin_set_object(content, darwin_sel("setBody:"), text)
+	if !n.silent {
+		sound := darwin_object(darwin_class("UNNotificationSound"), darwin_sel("defaultSound"))
+		darwin_set_object(content, darwin_sel("setSound:"), sound)
+	}
+	return content
+}
+
+@(private = "file")
+darwin_notify_make_category :: proc(identifier: rawptr, buttons: []Notification_Action) -> rawptr {
+	actions := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
+
+	for button in buttons {
+		key   := darwin_string(fmt.temp("{}{}", TOAST_ACTION_PREFIX, button.id))
+		title := darwin_string(button.label)
+		if key == nil || title == nil do return nil
+		action := darwin_notify_action(darwin_class("UNNotificationAction"), darwin_sel("actionWithIdentifier:title:options:"), key, title, 0)
+		if action == nil do return nil
+		darwin_set_object(actions, darwin_sel("addObject:"), action)
+	}
+
+	intents := darwin_object(darwin_class("NSArray"), darwin_sel("array"))
+	return darwin_notify_category(darwin_class("UNNotificationCategory"), darwin_sel("categoryWithIdentifier:actions:intentIdentifiers:options:"),
+		identifier, actions, intents, DARWIN_NOTIFY_DISMISS_OPTION)
+}
+
+@(private = "file")
+darwin_notify_categories :: proc() {
+	set := darwin_object(darwin_class("NSMutableSet"), darwin_sel("set"))
+
+	for record in collections.to_slice(&darwin_notify_service.records) {
+		darwin_set_object(set, darwin_sel("addObject:"), record.category)
+	}
+
+	darwin_set_object(darwin_notify_service.center, darwin_sel("setNotificationCategories:"), set)
+}
+
+@(private)
+darwin_notify_find :: proc(records: []Darwin_Notify_Record, owner: u64, id: Notification_Id, serial: u32 = 0) -> int {
+	if owner == 0 || id == 0 do return -1
+
+	for record, index in records {
+		if record.owner == owner && record.id == id && (serial == 0 || record.serial == serial) do return index
+	}
+
+	return -1
+}
+
+// A close or a newer replacement can win while Notification Center is checking authorization.
+@(private)
+darwin_notify_replacement :: proc(records: []Darwin_Notify_Record, job: ^Darwin_Notify_Job) -> (int, bool) {
+	index := darwin_notify_find(records, job.owner, job.command.notification.replace)
+	if index < 0 do return index, job.replacing
+	return index, records[index].serial > job.serial
+}
+
+@(private = "file")
+darwin_notify_remove :: proc(index: int, remove_native: bool, report_close: bool = false) {
+	service := &darwin_notify_service
+	record  := service.records.data[index]
+	collections.ordered_remove(&service.records, index)
+	if remove_native { darwin_notify_remove_native(record.identifier) }
+	darwin_release(record.identifier)
+	darwin_release(record.category)
+	if report_close && record.accepted { darwin_notify_event(record, { kind = .Notification_Closed, reason = .Closed }) }
+}
+
+@(private = "file")
+darwin_notify_remove_native :: proc(identifier: rawptr) {
+	center      := darwin_notify_service.center
+	identifiers := darwin_with_object(darwin_class("NSArray"), darwin_sel("arrayWithObject:"), identifier)
+	darwin_set_object(center, darwin_sel("removePendingNotificationRequestsWithIdentifiers:"), identifiers)
+	darwin_set_object(center, darwin_sel("removeDeliveredNotificationsWithIdentifiers:"), identifiers)
+}
+
+@(private = "file")
+darwin_notify_close_worker :: proc "c" (data: rawptr) {
+	context = {}
+	job    := (^Darwin_Notify_Job)(data)
+	defer darwin_notify_job_release(job)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	if index := darwin_notify_find(collections.to_slice(&darwin_notify_service.records), job.owner, job.id); index >= 0 {
+		darwin_notify_remove(index, true, true)
+		darwin_notify_categories()
+	}
+}
+
+@(private = "file")
+darwin_notify_added :: proc "c" (block: ^Darwin_Notify_Block, error: rawptr) {
+	context = {}
+	job    := block.job
+	job.ok  = error == nil
+	darwin_notify_requeue(job, darwin_notify_added_worker)
+}
+
+@(private = "file")
+darwin_notify_added_worker :: proc "c" (data: rawptr) {
+	context = {}
+	job    := (^Darwin_Notify_Job)(data)
+	defer darwin_notify_job_release(job)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	index := darwin_notify_find(collections.to_slice(&darwin_notify_service.records), job.owner, job.id, job.serial)
+	if index < 0 {
+		if job.ok { darwin_notify_remove_native(job.native_identifier) }
+		return
+	}
+	if !job.ok {
+		darwin_notify_remove(index, false)
+		darwin_notify_categories()
+		darwin_notify_reply(job, false)
+		return
+	}
+	record         := &darwin_notify_service.records.data[index]
+	record.accepted = true
+	darwin_notify_reply(job, true)
+	if response, pending := record.response.?; pending { darwin_notify_end(index, response) }
+}
+
+@(private = "file")
+darwin_notify_delegate :: proc() -> bool {
+	service := &darwin_notify_service
+	current := darwin_object(service.center, darwin_sel("delegate"))
+	if current != nil do return current == service.delegate
+	if service.delegate == nil {
+		protocol := objc_getProtocol("UNUserNotificationCenterDelegate")
+		class    := objc_allocateClassPair(darwin_class("NSObject"), "TrameNotificationDelegate", 0)
+		if class == nil || protocol == nil {
+			if class != nil { objc_disposeClassPair(class) }
+			return false
+		}
+		if !class_addProtocol(class, protocol) ||
+		!darwin_method(class, "userNotificationCenter:willPresentNotification:withCompletionHandler:", rawptr(darwin_notify_present), "v@:@@@?") ||
+		!darwin_method(class, "userNotificationCenter:didReceiveNotificationResponse:withCompletionHandler:", rawptr(darwin_notify_respond), "v@:@@@?") {
+			objc_disposeClassPair(class)
+			return false
+		}
+		objc_registerClassPair(class)
+		service.delegate = darwin_object(class, darwin_sel("new"))
+	}
+	if service.nonce == nil {
+		uuid         := darwin_object(darwin_class("NSUUID"), darwin_sel("UUID"))
+		service.nonce = darwin_retain(darwin_object(uuid, darwin_sel("UUIDString")))
+	}
+	if service.delegate == nil || service.nonce == nil do return false
+	darwin_set_object(service.center, darwin_sel("setDelegate:"), service.delegate)
+	return true
+}
+
+@(private = "file")
+darwin_notify_present :: proc "c" (_: rawptr, _: rawptr, _: rawptr, completion: ^Darwin_Notify_Presentation) {
+	// List, banner and sound. User settings and the request's sound still control what is shown.
+	if completion != nil { completion.invoke(completion, 1 << 3 | 1 << 4 | 1 << 1) }
+}
+
+@(private)
+darwin_notify_response_of :: proc(key: string, default_action, dismiss_action: bool) -> (Darwin_Notify_Response, bool) {
+	if default_action do return { kind = .Notification_Click }, true
+	if dismiss_action do return { kind = .Notification_Closed, reason = .Dismissed }, true
+	if !strings.has_prefix(key, TOAST_ACTION_PREFIX) do return {}, false
+	kind, action, ok := toast_activation_of(key)
+	return {.kind, .action}, ok
+}
+
+@(private = "file")
+darwin_notify_respond :: proc "c" (_: rawptr, _: rawptr, response: rawptr, completion: ^Darwin_Notify_Response_Done) {
+	context = {}
+	defer if completion != nil do completion.invoke(completion)
+	action := darwin_object(response, darwin_sel("actionIdentifier"))
+	if action == nil do return
+	equals := darwin_sel("isEqualToString:")
+	result, ok := darwin_notify_response_of(darwin_utf8(action),
+		darwin_bool_object(action, equals, UNNotificationDefaultActionIdentifier),
+		darwin_bool_object(action, equals, UNNotificationDismissActionIdentifier))
+	if !ok do return
+	notification := darwin_object(response, darwin_sel("notification"))
+	request      := darwin_object(notification, darwin_sel("request"))
+	identifier   := darwin_object(request, darwin_sel("identifier"))
+	if identifier == nil do return
+	job := darwin_notify_job_new(0)
+	if job == nil do return
+	job.native_identifier = darwin_retain(identifier)
+	job.kind, job.action, job.reason = result.kind, result.action, result.reason
+	darwin_notify_dispatch(darwin_notify_service.queue, job, darwin_notify_response_worker)
+}
+
+@(private = "file")
+darwin_notify_response_worker :: proc "c" (data: rawptr) {
+	context = {}
+	job    := (^Darwin_Notify_Job)(data)
+	defer darwin_notify_job_release(job)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+
+	for &record, index in collections.to_slice(&darwin_notify_service.records) {
+		if !darwin_bool_object(record.identifier, darwin_sel("isEqualToString:"), job.native_identifier) do continue
+		response := Darwin_Notify_Response {kind = job.kind, action = job.action, reason = job.reason}
+		if record.accepted {
+			darwin_notify_end(index, response)
+		} else if record.response == nil {
+			record.response = response
+		}
+		return
+	}
+}
+
+@(private = "file")
+darwin_notify_end :: proc(index: int, response: Darwin_Notify_Response) {
+	record := darwin_notify_service.records.data[index]
+	darwin_notify_remove(index, true)
+	darwin_notify_categories()
+	if response.kind != .Notification_Closed { darwin_notify_event(record, response) }
+	darwin_notify_event(record, {kind = .Notification_Closed, reason = .Dismissed})
+}
+
+@(private = "file")
+darwin_notify_event :: proc(record: Darwin_Notify_Record, response: Darwin_Notify_Response) {
+	job := darwin_notify_job_new(record.owner)
+	if job == nil do return
+	job.id, job.kind, job.action, job.reason = record.id, response.kind, response.action, response.reason
+	darwin_notify_reply(job, true)
+	darwin_notify_job_release(job)
+}

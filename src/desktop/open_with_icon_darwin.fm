@@ -1,0 +1,63 @@
+#+build darwin
+#module desktop
+
+#import "../platform"
+#import "std:memory"
+
+@(private = "file") open_with_icon_cg :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+@(private = "file") open_with_icon_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+
+#foreign open_with_icon_objc {
+	@(private = "file", link_name = "objc_msgSend") open_with_icon_image :: proc "c" (image, selector: rawptr, proposed: ^platform.Darwin_Rect, graphics, hints: rawptr) -> rawptr ---
+}
+
+#foreign open_with_icon_cg {
+	@(private = "file") kCGColorSpaceSRGB: rawptr
+	@(private = "file") CGColorSpaceCreateWithName :: proc "c" (name: rawptr) -> rawptr ---
+	@(private = "file") CGColorSpaceRelease :: proc "c" (space: rawptr) ---
+	@(private = "file") CGImageGetWidth :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file") CGImageGetHeight :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file") CGBitmapContextCreate :: proc "c" (data: [^]u8, width, height, component_bits, stride: uint, space: rawptr, format: u32) -> rawptr ---
+	@(private = "file") CGContextRelease :: proc "c" (bitmap: rawptr) ---
+	@(private = "file") CGContextDrawImage :: proc "c" (bitmap: rawptr, area: platform.Darwin_Rect, image: rawptr) ---
+}
+
+@(private)
+handler_icon_native :: proc(icon: string, size: int, allocator: Allocator) -> (File_Icon, bool) {
+	pool := platform.darwin_pool_push()
+	defer platform.darwin_pool_pop(pool)
+	url := darwin_open_with_url(icon)
+	if url == nil do return {}, false
+	path  := platform.darwin_object(url, platform.darwin_sel("path"))
+	image := platform.darwin_with_object(darwin_open_with_workspace(), platform.darwin_sel("iconForFile:"), path)
+	if image == nil do return {}, false
+	side     := clamp(size, 1, 256)
+	area     := platform.Darwin_Rect {size = {f64(side), f64(side)}}
+	cg_image := open_with_icon_image(image, platform.darwin_sel("CGImageForProposedRect:context:hints:"), &area, nil, nil)
+	if cg_image == nil do return {}, false
+	width, height := f64(CGImageGetWidth(cg_image)), f64(CGImageGetHeight(cg_image))
+	if width == 0 || height == 0 do return {}, false
+	space := CGColorSpaceCreateWithName(kCGColorSpaceSRGB)
+	if space == nil do return {}, false
+	defer CGColorSpaceRelease(space)
+	pixels := memory.make_slice(u8, side * side * 4, allocator) or_else nil
+	if pixels == nil do return {}, false
+	// Byte order and alpha flags select premultiplied RGBA in memory on Apple Silicon.
+	RGBA_PREMULTIPLIED :: u32((4 << 12) | 1)
+	bitmap := CGBitmapContextCreate(raw_data(pixels), uint(side), uint(side), 8, uint(side * 4), space, RGBA_PREMULTIPLIED)
+	if bitmap == nil { memory.free(pixels, allocator); return {}, false }
+	scale := f64(side) / max(width, height)
+	w, h  := width * scale, height * scale
+	CGContextDrawImage(bitmap, {{(f64(side) - w) * 0.5, (f64(side) - h) * 0.5}, {w, h}}, cg_image)
+	CGContextRelease(bitmap)
+
+	for index in 0..<side * side {
+		pixel := pixels[index * 4:][:4]
+		alpha := int(pixel[3])
+		if alpha == 0 do continue
+
+		for &channel in pixel[:3] { channel = u8(min((int(channel) * 255 + alpha / 2) / alpha, 255)) }
+	}
+
+	return {rgba = pixels, size = {side, side}}, true
+}

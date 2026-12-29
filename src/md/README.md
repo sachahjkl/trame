@@ -194,6 +194,8 @@ and its memory, the views, the texts in the user's language.
 - [features/h264-darwin.md](features/h264-darwin.md): H.264 encoding with VideoToolbox.
 - [features/ui-storage-close.md](features/ui-storage-close.md): close native views on the interface thread and finish pending writes on a worker.
 - [features/drag-data-darwin.md](features/drag-data-darwin.md): native pasteboard items for outgoing drags.
+- [features/open-with-darwin.md](features/open-with-darwin.md): choose a handler for a document with NSWorkspace.
+- [features/notify-darwin.md](features/notify-darwin.md): deliver native notifications when macOS has permission.
 - [features/global-shortcuts-darwin.md](features/global-shortcuts-darwin.md): native registration of global shortcuts on macOS.
 - [features/program-logo.md](features/program-logo.md): the program's logo (`ui.set_logo`, `ui.logo`): its icon pictures given once, decoded on a chore, the size that covers the box drawn, a texture per size at its first draw; the About modal's default
 - [features/svg-icons.md](features/svg-icons.md): SVG bytes rendered by the desktop icon engine on a worker, with the same pixel format as file icons

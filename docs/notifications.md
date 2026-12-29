@@ -2,8 +2,8 @@
 
 `src/platform/notify.fm`: a program shows a desktop notification with no icon in the notification area. Linux uses
 `org.freedesktop.Notifications` on the session bus (`notify_linux.fm`); Windows uses toast notifications through the
-Windows Runtime (`notify_windows.fm`, with the [winrt](winrt.md) package). On other systems `notify_supported` is
-false. `tray_notify` ([tray.md](tray.md)) shows a notification from a tray icon; on Linux it uses the same code.
+Windows Runtime (`notify_windows.fm`, with the [winrt](winrt.md) package). macOS uses the UserNotifications framework.
+`tray_notify` ([tray.md](tray.md)) shows a notification from a tray icon; on Linux it uses the same code.
 
 ```formula
 platform.notify_set_app({name = "Chat", aumid = "Example.Chat", icon_path = icon})   // once, before the first window
@@ -28,9 +28,10 @@ for e in platform.poll_events(w, true) {
 | | |
 |---|---|
 | `notify_set_app(Notify_App)` | the program's name, its Windows AppUserModelID and its icon file; once, at start, before the first window |
-| `notify_supported() -> bool` | Linux: a notification server answers on the session bus. Windows: Windows 10 or later, with toasts |
-| `notify(w, Notification) -> (Notification_Id, bool)` | shows a notification and waits for the system (a blocking call); its results come as events of `w` |
-| `notify_async(w, Notification, done, user) -> bool` | the same without waiting: it returns at once, `done(user, id, ok)` runs from the window loop when the system answers (Linux: the D-Bus reply; Windows: the notification thread's answer). False: nothing was sent, and `done` does not run. What the interface's thread calls |
+| `notify_supported() -> bool` | Linux: the session bus has a notification server. Windows: Windows 10 or later. macOS: the last asynchronous check confirmed authorization. |
+| `notify(w, Notification) -> (Notification_Id, bool)` | shows a notification and waits for the system on Linux and Windows; macOS returns `(0, false)` |
+| `notify_async(w, Notification, done, user) -> bool` | queues the notification; `done(user, id, ok)` runs on the window thread when the system answers. False means nothing was queued and `done` does not run. |
+| `notify_later(w, Notification, done, refused, user, word) -> bool` | queues an owned copy from the interface thread; if macOS refuses the request, `refused` receives the original message when supplied |
 | `notification_clone`, `notification_destroy` | a notification that owns its text, kept until it is sent |
 | `notify_close(w, id)` | call on the window's thread; its event pump closes a live notification and reports `Notification_Closed` (reason `Closed`) |
 | `notify_activation_token(w) -> string` | Linux: the xdg-activation token of the last click on a notification of `w`, for 10 s |
@@ -125,6 +126,22 @@ uses the server's activation token, so the compositor gives the window the focus
 - A click after the program has ended starts nothing: the toolkit registers no COM activator.
 - The window needs its HWND: an offscreen window shows no toasts, and `notify_async` returns false for it.
 - Windows gives no activation token: `notify_activation_token` is `""`.
+
+## macOS
+
+Use `notify_later` with a window that belongs to a packaged `.app`. The window can stay hidden.
+The backend sends only if the user has already authorized notifications. It never prompts for permission.
+An unpackaged process, a missing grant, or an error from the notification center counts as a refusal.
+If `refused` is absent, `done` receives `(0, false)` on refusal. A synchronous queue refusal returns `false` and runs neither callback.
+
+- The application bundle supplies the name and icon. The system controls banner style, urgency and duration.
+- A notification carries up to four buttons. A body click or button sends its event, then `Notification_Closed`.
+  The system can also report a dismissal. It does not report banner expiry.
+- A replacement reuses the public ID and submits a new notification. If progress has a status, the status appears under the body.
+- Late replies for a destroyed window are discarded. The callback never raises a hidden window.
+
+Link the `UserNotifications` framework if the build links Trame's Darwin objects manually.
+The `darwin_notify_*` tests use synthetic requests and replies. They never access the notification center.
 
 ## Saying what was done: ui.announce
 

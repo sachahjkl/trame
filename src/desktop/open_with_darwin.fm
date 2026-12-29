@@ -1,0 +1,293 @@
+#+build darwin
+#module desktop
+
+base :: #import "../base"
+i18n :: #import "../i18n"
+#import "../platform"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:strings"
+#import "std:sync"
+time :: #import "std:temporal"
+#import "std:text/ascii"
+
+@(require, private = "file") open_with_types :: #foreign "/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers"
+@(private = "file") open_with_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+@(private = "file") open_with_blocks :: #foreign "/usr/lib/libSystem.B.dylib"
+
+#foreign open_with_objc {
+	@(private = "file", link_name = "objc_msgSend") open_with_file_exists :: proc "c" (manager, selector, path: rawptr, directory: ^bool) -> bool ---
+	@(private = "file", link_name = "objc_msgSend") open_with_send :: proc "c" (workspace, selector, documents, application, configuration, completion: rawptr) ---
+}
+
+#foreign open_with_blocks {
+	@(private = "file", link_name = "_NSConcreteStackBlock") open_with_stack_block: rawptr
+}
+
+@(private)
+darwin_open_with_workspace :: proc() -> rawptr {
+	return platform.darwin_object(platform.darwin_class("NSWorkspace"), platform.darwin_sel("sharedWorkspace"))
+}
+
+@(private)
+darwin_open_with_url :: proc(path: string) -> rawptr {
+	if path == "" || strings.index_byte(path, 0) >= 0 do return nil
+	text := platform.darwin_string(path)
+	if text == nil do return nil
+	return platform.darwin_with_object(platform.darwin_class("NSURL"), platform.darwin_sel("fileURLWithPath:"), text)
+}
+
+@(private)
+darwin_open_with_path :: proc(url: rawptr) -> string {
+	if !platform.darwin_bool(url, platform.darwin_sel("isFileURL")) do return ""
+	host := platform.darwin_utf8(platform.darwin_object(url, platform.darwin_sel("host")))
+	if host != "" && !ascii.equal_fold(host, "localhost") do return ""
+	path := platform.darwin_utf8_bytes(url, platform.darwin_sel("fileSystemRepresentation"))
+	if path == nil || !strings.has_prefix(string(path), "/") do return ""
+	return string(path)
+}
+
+@(private = "file")
+darwin_open_with_file_manager :: proc() -> rawptr {
+	return platform.darwin_object(platform.darwin_class("NSFileManager"), platform.darwin_sel("defaultManager"))
+}
+
+@(private = "file")
+darwin_open_with_type :: proc(url: rawptr) -> rawptr {
+	extension := platform.darwin_object(url, platform.darwin_sel("pathExtension"))
+	if platform.darwin_unsigned(extension, platform.darwin_sel("length")) == 0 do return nil
+	return platform.darwin_with_object(platform.darwin_class("UTType"), platform.darwin_sel("typeWithFilenameExtension:"), extension)
+}
+
+@(private)
+type_name_native :: proc(name: string, allocator: Allocator) -> string {
+	base.blocking("desktop.type_name")
+	pool := platform.darwin_pool_push()
+	defer platform.darwin_pool_pop(pool)
+	kind := darwin_open_with_type(darwin_open_with_url(name))
+	if platform.darwin_bool(kind, platform.darwin_sel("isDynamic")) do return ""
+	description := platform.darwin_object(kind, platform.darwin_sel("localizedDescription"))
+	return clone_or_empty(platform.darwin_utf8(description), allocator)
+}
+
+@(private)
+Darwin_Open_With_Applications :: struct { urls, default_url: rawptr }
+
+@(private = "file")
+darwin_open_with_query :: proc(workspace, document: rawptr, exists: bool) -> Darwin_Open_With_Applications {
+	if exists {
+		urls        := platform.darwin_with_object(workspace, platform.darwin_sel("URLsForApplicationsToOpenURL:"), document)
+		default_url := platform.darwin_with_object(workspace, platform.darwin_sel("URLForApplicationToOpenURL:"), document)
+		return {urls, default_url}
+	}
+	kind := darwin_open_with_type(document)
+	if kind == nil do return {}
+	urls        := platform.darwin_with_object(workspace, platform.darwin_sel("URLsForApplicationsToOpenContentType:"), kind)
+	default_url := platform.darwin_with_object(workspace, platform.darwin_sel("URLForApplicationToOpenContentType:"), kind)
+	return {urls, default_url}
+}
+
+@(private)
+handlers_for_file_native :: proc(path: string, allocator: Allocator) -> []Handler {
+	base.blocking("desktop.handlers_for_file")
+	pool := platform.darwin_pool_push()
+	defer platform.darwin_pool_pop(pool)
+	document := darwin_open_with_url(path)
+	if document == nil do return nil
+	manager     := darwin_open_with_file_manager()
+	native_path := platform.darwin_object(document, platform.darwin_sel("path"))
+	exists      := platform.darwin_bool_object(manager, platform.darwin_sel("fileExistsAtPath:"), native_path)
+	return darwin_open_with_handlers(darwin_open_with_query(darwin_open_with_workspace(), document, exists), manager, allocator)
+}
+
+@(private)
+darwin_open_with_handlers :: proc(apps: Darwin_Open_With_Applications, manager: rawptr, allocator: Allocator) -> []Handler {
+	list := collections.Array(Handler) {.allocator}
+	darwin_open_with_append(&list, manager, apps.default_url, true, allocator)
+
+	for index in 0..<platform.darwin_unsigned(apps.urls, platform.darwin_sel("count")) {
+		url := platform.darwin_at_index(apps.urls, platform.darwin_sel("objectAtIndex:"), index)
+		darwin_open_with_append(&list, manager, url, false, allocator)
+	}
+
+	handlers := collections.to_slice(&list)
+	slice.sort_by(handlers, proc(a, b: Handler) -> bool {
+			if a.default != b.default do return a.default
+			order := ascii.compare_fold(a.name, b.name)
+			return order < 0 || (order == 0 && a.id < b.id)
+		})
+	return handlers
+}
+
+@(private = "file")
+darwin_open_with_append :: proc(list: ^collections.Array(Handler), manager, url: rawptr, default: bool, allocator: Allocator) {
+	id := darwin_open_with_path(url)
+	if id == "" do return
+
+	for handler in collections.to_slice(list) { if handler.id == id do return }
+
+	path := platform.darwin_object(url, platform.darwin_sel("path"))
+	name := platform.darwin_utf8(platform.darwin_with_object(manager, platform.darwin_sel("displayNameAtPath:"), path))
+	if name == "" {
+		leaf := platform.darwin_object(url, platform.darwin_sel("lastPathComponent"))
+		name  = platform.darwin_utf8(platform.darwin_object(leaf, platform.darwin_sel("stringByDeletingPathExtension")))
+	}
+	handler := Handler {.default}
+	kept    := false
+	defer if !kept {
+		memory.free(handler.id, allocator)
+		memory.free(handler.name, allocator)
+		memory.free(handler.icon, allocator)
+	}
+	handler.id   = strings.clone(id, allocator) or { return }
+	handler.name = strings.clone(name, allocator) or { return }
+	handler.icon = strings.clone(id, allocator) or { return }
+	kept         = collections.append(list, handler) == .None
+}
+
+@(private)
+open_with_native :: proc(path, id: string) -> bool {
+	pool := platform.darwin_pool_push()
+	defer platform.darwin_pool_pop(pool)
+	document := darwin_open_with_url(path)
+	if document == nil || id == "" do return false
+	manager     := darwin_open_with_file_manager()
+	native_path := platform.darwin_object(document, platform.darwin_sel("path"))
+	directory: bool
+	if !open_with_file_exists(manager, platform.darwin_sel("fileExistsAtPath:isDirectory:"), native_path, &directory) || directory do return false
+	application := darwin_open_with_bundle(id)
+	return darwin_open_with_selected(darwin_open_with_workspace(), document, application, open_with_send, 10 * time.Second)
+}
+
+@(private)
+darwin_open_with_bundle :: proc(id: string) -> rawptr {
+	if !strings.has_prefix(id, "/") do return nil
+	url := darwin_open_with_url(id)
+	if url == nil do return nil
+	extension := platform.darwin_utf8(platform.darwin_object(url, platform.darwin_sel("pathExtension")))
+	if !ascii.equal_fold(extension, "app") do return nil
+	bundle       := platform.darwin_with_object(platform.darwin_class("NSBundle"), platform.darwin_sel("bundleWithURL:"), url)
+	package      := platform.darwin_with_object(bundle, platform.darwin_sel("objectForInfoDictionaryKey:"), platform.darwin_string("CFBundlePackageType"))
+	package_type := platform.darwin_utf8(package)
+	if package_type != "" && package_type != "APPL" do return nil
+	executable := platform.darwin_object(bundle, platform.darwin_sel("executableURL"))
+	if executable == nil do return nil
+	path := platform.darwin_object(executable, platform.darwin_sel("path"))
+	if !platform.darwin_bool_object(darwin_open_with_file_manager(), platform.darwin_sel("isExecutableFileAtPath:"), path) do return nil
+	return url
+}
+
+// Select an application on a worker. The caller opens the document after it is ready.
+darwin_choose_open_with_application :: proc(owner: ^platform.Window, owner_id: u64, allocator: Allocator) -> (Handler, platform.Dialog_Status) {
+	if base.restricted() do return {}, .Failed
+	result := platform.darwin_open_file_dialog_for_owner({
+			.owner, title = i18n.tr("Choose an application…"), start_dir = "/Applications",
+			filters = {{name = i18n.tr("Applications"), patterns = {"*.app"}}},
+		}, owner_id, allocator)
+	defer platform.dialog_result_destroy(&result, allocator)
+	if result.status != .Chosen do return {}, result.status
+	if len(result.paths) != 1 do return {}, .Failed
+	pool := platform.darwin_pool_push()
+	defer platform.darwin_pool_pop(pool)
+	url := darwin_open_with_bundle(result.paths[0])
+	if url == nil do return {}, .Failed
+	list := collections.Array(Handler) {.allocator}
+	darwin_open_with_append(&list, darwin_open_with_file_manager(), url, false, allocator)
+	defer collections.destroy(&list)
+	if list.count != 1 do return {}, .Failed
+	return list.data[0], .Chosen
+}
+
+@(private)
+Darwin_Open_With_Block :: struct {
+	isa: rawptr,
+	flags, reserved: i32,
+	invoke:     proc "c" (block: ^Darwin_Open_With_Block, app, error: rawptr),
+	descriptor: ^Darwin_Open_With_Descriptor,
+	result:     ^Darwin_Open_With_Result,
+}
+
+@(private = "file")
+Darwin_Open_With_Descriptor :: struct {
+	reserved, size: uint,
+	copy:      proc "c" (target, source: ^Darwin_Open_With_Block),
+	dispose:   proc "c" (block: ^Darwin_Open_With_Block),
+	signature: cstring,
+}
+
+@(private = "file")
+Darwin_Open_With_Result :: struct {
+	references: Atomic(u32),
+	status:     sync.Futex,
+}
+
+@(private)
+darwin_open_with_selected :: proc(workspace, document, application: rawptr,
+	send: proc "c" (workspace, selector, documents, application, configuration, completion: rawptr), limit: time.Duration) -> bool {
+	if workspace == nil || darwin_open_with_path(document) == "" || darwin_open_with_path(application) == "" do return false
+	documents     := platform.darwin_with_object(platform.darwin_class("NSArray"), platform.darwin_sel("arrayWithObject:"), document)
+	configuration := platform.darwin_object(platform.darwin_class("NSWorkspaceOpenConfiguration"), platform.darwin_sel("configuration"))
+	if documents == nil || configuration == nil do return false
+	// A running copy with the same bundle identifier cannot receive this document in place of the chosen copy.
+	platform.darwin_set_bool(configuration, platform.darwin_sel("setAllowsRunningApplicationSubstitution:"), false)
+	platform.darwin_set_bool(configuration, platform.darwin_sel("setPromptsUserIfNeeded:"), false)
+	result := memory.new(Darwin_Open_With_Result, os.heap_allocator()) or { return false }
+	result.references.store(1, .Relaxed)
+	defer darwin_open_with_release(result)
+
+	// The native block can outlive the wait. Its copy owns its own reference to the result.
+	@(static, rodata) descriptor := Darwin_Open_With_Descriptor {
+		size = size_of(Darwin_Open_With_Block), copy = darwin_open_with_block_copy,
+		dispose = darwin_open_with_block_dispose, signature = "v24@?0@8@16",
+	}
+	block := Darwin_Open_With_Block {
+		isa = &open_with_stack_block, flags = (1 << 25) | (1 << 30), // BLOCK_HAS_COPY_DISPOSE | BLOCK_HAS_SIGNATURE.
+		invoke = darwin_open_with_complete, descriptor = &descriptor, .result,
+	}
+	start := time.monotonic_now()
+	send(workspace, platform.darwin_sel("openURLs:withApplicationAtURL:configuration:completionHandler:"), documents, application, configuration, &block)
+
+	for result.status.load(.Acquire) == 0 {
+		left := limit - time.monotonic_since(start)
+		if left <= 0 do return false
+		_ = sync.futex_wait_with_timeout(&result.status, 0, left)
+	}
+
+	return result.status.load(.Acquire) == 1
+}
+
+@(private = "file")
+darwin_open_with_complete :: proc "c" (block: ^Darwin_Open_With_Block, app, error: rawptr) {
+	context     = {}
+	status: u32 = app != nil && error == nil ?1: 2
+	block.result.status.store(status, .Release)
+	sync.futex_signal(&block.result.status)
+}
+
+@(private = "file")
+darwin_open_with_block_copy :: proc "c" (target, source: ^Darwin_Open_With_Block) {
+	context       = {}
+	target.result = source.result
+	_ = target.result.references.add(1, .Relaxed)
+}
+
+@(private = "file")
+darwin_open_with_block_dispose :: proc "c" (block: ^Darwin_Open_With_Block) {
+	context = {}
+	darwin_open_with_release(block.result)
+}
+
+@(private = "file")
+darwin_open_with_release :: proc(result: ^Darwin_Open_With_Result) {
+	if result.references.sub(1, .Acq_Rel) == 1 { memory.free(result, os.heap_allocator()) }
+}
+
+@(private) applications_native :: proc(_: Allocator) -> []Handler { return nil }
+
+@(private) set_default_handler_native :: proc(_, _: string) -> bool { return false }
+
+@(private) can_set_default_handler_native :: proc(_: string) -> bool { return false }
+
+@(private) open_with_dialog_native :: proc(_: string, _: rawptr) -> bool { return false }
