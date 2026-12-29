@@ -1,0 +1,381 @@
+#module ui
+
+#import "base:intrinsics"
+base :: #import "../base"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+
+// Two immediate spans avoid allocating nodes for uniform runs. Each branch divides the rank interval into
+// sixteen equal parts, rounded up. On a 64-bit target the path has at most sixteen branches.
+@(private = "file") ITEM_SPAN_FANOUT :: 16
+@(private = "file") ITEM_SPAN_ALL :: Item_Span(1)
+
+@(private) Item_Span :: distinct uintptr
+
+@(private = "file")
+Item_Span_Node :: struct {
+	children:    [ITEM_SPAN_FANOUT]Item_Span,
+	count, refs: int,
+	next:        ^Item_Span_Node,
+}
+
+@(private = "file")
+Retired_Item_Spans :: struct { first, last: ^Item_Span_Node }
+
+@(private = "file") retired_item_spans: ^Item_Span_Node
+@(private = "file") item_span_worker_pending: Atomic(bool)
+
+@(private)
+Fixed_Item_Selection :: struct {
+	generation:     u64,
+	selected, base: Item_Span,
+	anchor_row:     int,
+}
+
+@(private = "file")
+item_span_node :: proc(span: Item_Span) -> ^Item_Span_Node {
+	return span > ITEM_SPAN_ALL ? (^Item_Span_Node)(uintptr(span)): nil
+}
+
+@(private = "file")
+item_span_retain :: proc(span: Item_Span) -> Item_Span {
+	if node := item_span_node(span); node != nil { intrinsics.atomic_add(&node.refs, 1) }
+	return span
+}
+
+@(private = "file")
+item_span_release :: proc(span: Item_Span, dead: ^Retired_Item_Spans) {
+	node := item_span_node(span)
+	if node == nil || intrinsics.atomic_sub(&node.refs, 1) != 1 do return
+	node.next  = dead.first
+	dead.first = node
+	if dead.last == nil do dead.last = node
+}
+
+@(private = "file")
+item_span_collect :: proc(dead: Retired_Item_Spans) {
+	queue := dead
+
+	for queue.first != nil {
+		node       := queue.first
+		queue.first = node.next
+		if queue.first == nil do queue.last = nil
+
+		for child in node.children { item_span_release(child, &queue) }
+
+		memory.free(node, os.heap_allocator())
+	}
+}
+
+// A refused submission leaves the roots owned by the queue. The next gesture or chores shutdown retries the drain.
+@(private = "file")
+item_spans_retire :: proc(dead: Retired_Item_Spans) {
+	if !base.on_interface_thread() {
+		item_span_collect(dead)
+		return
+	}
+	if dead.first != nil {
+		head := intrinsics.atomic_load(&retired_item_spans)
+
+		for {
+			dead.last.next       = head
+			previous, published := intrinsics.atomic_compare_exchange_strong(&retired_item_spans, head, dead.first)
+			if published do break
+			head = previous
+		}
+	}
+	if item_selection_reclaim_pending() && !item_span_worker_pending.exchange(true) {
+		if !chore_submit(item_selection_reclaim, nil) do item_span_worker_pending.store(false)
+	}
+}
+
+@(private)
+item_selection_reclaim_pending :: proc() -> bool { return intrinsics.atomic_load(&retired_item_spans) != nil }
+
+// The chores also call this on a worker during shutdown, when the submission ring can be full.
+@(private)
+item_selection_reclaim :: proc(_: rawptr) {
+	for {
+		head := intrinsics.atomic_exchange(&retired_item_spans, nil)
+		item_span_collect({first = head})
+		item_span_worker_pending.store(false)
+		if !item_selection_reclaim_pending() || item_span_worker_pending.exchange(true) do return
+	}
+}
+
+@(private = "file")
+item_span_count :: proc(span: Item_Span, width: int) -> int {
+	if node := item_span_node(span); node != nil do return node.count
+	return span == ITEM_SPAN_ALL ?width: 0
+}
+
+@(private = "file")
+item_span_stride :: proc(width: int) -> int { return 1 + (width - 1) / ITEM_SPAN_FANOUT }
+
+@(private = "file")
+item_span_has :: proc(span: Item_Span, width, rank: int) -> bool {
+	current, size, offset := span, width, rank
+
+	for node := item_span_node(current); node != nil; node = item_span_node(current) {
+		stride := item_span_stride(size)
+		i      := offset / stride
+		start  := i * stride
+		current = node.children[i]
+		size    = min(stride, size - start)
+		offset -= start
+	}
+
+	return current == ITEM_SPAN_ALL
+}
+
+// The result owns a reference. An allocation failure leaves the old tree intact.
+@(private = "file")
+item_span_write :: proc(span: Item_Span, lo, hi, first, end: int, want: Item_Span, dead: ^Retired_Item_Spans) -> (Item_Span, bool) {
+	if hi <= first || lo >= end || span == want do return item_span_retain(span), true
+	if first <= lo && hi <= end do return want, true
+
+	children: [ITEM_SPAN_FANOUT]Item_Span
+	original := item_span_node(span)
+	width    := hi - lo
+	stride   := item_span_stride(width)
+	slots    := 1 + (width - 1) / stride
+	sum      := 0
+	changed  := false
+
+	for i in 0..<slots {
+		start    := lo + i * stride
+		stop     := start + min(stride, hi - start)
+		previous := original != nil ?original.children[i]: span
+		next, ok := item_span_write(previous, start, stop, first, end, want, dead)
+		if !ok {
+			for child in children { item_span_release(child, dead) }
+
+			return 0, false
+		}
+		children[i] = next
+		sum        += item_span_count(next, stop - start)
+		changed     = changed || next != previous
+	}
+
+	if changed && sum > 0 && sum < width {
+		node := memory.new(Item_Span_Node, os.heap_allocator()) or {
+			for child in children { item_span_release(child, dead) }
+
+			return 0, false
+		}
+		node^ = {.children, count = sum, refs = 1}
+		return Item_Span(uintptr(node)), true
+	}
+
+	for child in children { item_span_release(child, dead) }
+
+	if !changed do return item_span_retain(span), true
+	return sum == 0 ?Item_Span(0): ITEM_SPAN_ALL, true
+}
+
+@(private = "file")
+item_span_replace :: proc(slot: ^Item_Span, next: Item_Span, dead: ^Retired_Item_Spans) {
+	item_span_release(slot^, dead)
+	slot^ = next
+}
+
+@(private)
+fixed_item_selection_destroy :: proc(fixed: ^Fixed_Item_Selection) {
+	if fixed.generation == 0 do return
+	dead: Retired_Item_Spans
+	item_span_release(fixed.selected, &dead)
+	item_span_release(fixed.base, &dead)
+	fixed^ = {}
+	item_spans_retire(dead)
+}
+
+// Drop positional state before installing a different generation. The caller can restore the cursor by identity.
+item_selection_replace_rows :: proc(sel: ^Item_Selection, old, next: Item_Rows) {
+	before, after := item_rows_index(old), item_rows_index(next)
+	if before == nil && after == nil do return
+	if before != nil && after != nil && before.generation == after.generation do return
+	fixed_item_reset(sel, after)
+}
+
+@(private = "file")
+fixed_item_reset :: proc(sel: ^Item_Selection, index: ^Item_Row_Index) {
+	if sel.sel >= 0 || sel.selected.count > 0 || sel.fixed.selected != 0 do sel.version += 1
+	collections.destroy(&sel.selected)
+	collections.destroy(&sel.base)
+	sel.selected, sel.base = {}, {}
+	fixed_item_selection_destroy(&sel.fixed)
+	if index != nil do sel.fixed.generation = index.generation
+	sel.sel, sel.anchored, sel.select_pending = -1, false, false
+}
+
+@(private = "file")
+fixed_item_begin :: proc(sel: ^Item_Selection, index: ^Item_Row_Index) {
+	if sel.fixed.generation == index.generation do return
+	if sel.fixed.generation == 0 && sel.selected.count == 0 && sel.base.count == 0 && !sel.anchored {
+		sel.fixed.generation = index.generation
+		return
+	}
+	fixed_item_reset(sel, index)
+}
+
+@(private)
+fixed_item_has :: proc(sel: ^Item_Selection, index: ^Item_Row_Index, row: int) -> bool {
+	if sel.fixed.generation != index.generation || row < 0 || row >= index.count do return false
+	rank := item_row_rank_before(index, row)
+	return rank < item_row_rank_before(index, row + 1) && item_span_has(sel.fixed.selected, index.selectable_count, rank)
+}
+
+@(private)
+fixed_item_count :: proc(sel: ^Item_Selection, index: ^Item_Row_Index) -> int {
+	if sel.fixed.generation != index.generation do return 0
+	return item_span_count(sel.fixed.selected, index.selectable_count)
+}
+
+@(private)
+fixed_item_clear :: proc(sel: ^Item_Selection) {
+	dead: Retired_Item_Spans
+	if sel.fixed.selected != 0 do sel.version += 1
+	item_span_replace(&sel.fixed.selected, 0, &dead)
+	item_span_replace(&sel.fixed.base, 0, &dead)
+	item_spans_retire(dead)
+}
+
+@(private)
+fixed_item_all :: proc(sel: ^Item_Selection, index: ^Item_Row_Index) {
+	fixed_item_begin(sel, index)
+	dead: Retired_Item_Spans
+	if fixed_item_count(sel, index) != index.selectable_count do sel.version += 1
+	span := index.selectable_count > 0 ?ITEM_SPAN_ALL: Item_Span(0)
+	item_span_replace(&sel.fixed.selected, span, &dead)
+	item_span_replace(&sel.fixed.base, span, &dead)
+	item_spans_retire(dead)
+}
+
+@(private = "file")
+fixed_item_anchor :: proc(sel: ^Item_Selection, rows: Item_Rows, i: int, dead: ^Retired_Item_Spans) {
+	item_span_replace(&sel.fixed.base, item_span_retain(sel.fixed.selected), dead)
+	sel.fixed.anchor_row     = i
+	sel.anchor, sel.anchored = item_rows_id(rows, i), true
+}
+
+@(private)
+fixed_item_one :: proc(sel: ^Item_Selection, rows: Item_Rows, index: ^Item_Row_Index, i: int) {
+	if i >= 0 && !item_rows_selectable(rows, i) do return
+	fixed_item_begin(sel, index)
+	dead: Retired_Item_Spans
+	defer item_spans_retire(dead)
+	same := sel.sel == i && fixed_item_count(sel, index) == (i >= 0 ?1: 0)
+	span := Item_Span(0)
+	if i >= 0 {
+		rank        := item_row_rank_before(index, i)
+		same         = same && fixed_item_has(sel, index, i)
+		variant, ok := item_span_write(0, 0, index.selectable_count, rank, rank + 1, ITEM_SPAN_ALL, &dead)
+		if !ok do return
+		span = variant
+	}
+	item_span_replace(&sel.fixed.selected, span, &dead)
+	sel.sel, sel.select_pending = i, false
+	if i >= 0 {
+		fixed_item_anchor(sel, rows, i, &dead)
+	} else {
+		item_span_replace(&sel.fixed.base, 0, &dead)
+		sel.anchored = false
+	}
+	if !same do sel.version += 1
+}
+
+@(private)
+fixed_item_set :: proc(sel: ^Item_Selection, rows: Item_Rows, index: ^Item_Row_Index, i: int, on, toggle: bool) {
+	if !item_rows_selectable(rows, i) do return
+	fixed_item_begin(sel, index)
+	had  := fixed_item_has(sel, index, i)
+	want := toggle ?!had: on
+	if had == want do return
+	dead: Retired_Item_Spans
+	defer item_spans_retire(dead)
+	rank     := item_row_rank_before(index, i)
+	span, ok := item_span_write(sel.fixed.selected, 0, index.selectable_count, rank, rank + 1, want ?ITEM_SPAN_ALL: Item_Span(0), &dead)
+	if !ok do return
+	item_span_replace(&sel.fixed.selected, span, &dead)
+	if toggle {
+		fixed_item_anchor(sel, rows, i, &dead)
+		sel.sel = i
+	}
+	sel.version += 1
+}
+
+@(private)
+fixed_item_range :: proc(sel: ^Item_Selection, rows: Item_Rows, index: ^Item_Row_Index, i: int, add: bool) {
+	fixed_item_begin(sel, index)
+	dead: Retired_Item_Spans
+	defer item_spans_retire(dead)
+	from      := sel.fixed.anchor_row
+	base_span := sel.fixed.base
+	if !sel.anchored {
+		from      = sel.sel >= 0 && sel.sel < rows.count ?sel.sel: i
+		base_span = sel.fixed.selected
+	}
+	first    := item_row_rank_before(index, min(from, i))
+	end      := item_row_rank_before(index, max(from, i) + 1)
+	span, ok := item_span_write(add ?base_span: Item_Span(0), 0, index.selectable_count, first, end, ITEM_SPAN_ALL, &dead)
+	if !ok do return
+	if !sel.anchored do fixed_item_anchor(sel, rows, from, &dead)
+	item_span_replace(&sel.fixed.selected, span, &dead)
+	sel.sel      = i
+	sel.version += 1
+}
+
+// Keep the source generation's immutable ID and rank storage alive until the worker has finished with the snapshot.
+Item_Selection_Snapshot :: struct {
+	version: u64,
+	count:   int,
+	ids:     []u64,
+	index:   Item_Row_Index,
+	span:    Item_Span,
+}
+
+item_selection_snapshot :: proc(sel: ^Item_Selection, rows: Item_Rows) -> (Item_Selection_Snapshot, bool) {
+	index := item_rows_index(rows)
+	if index == nil || !sel.multi do return {}, false
+	span := sel.fixed.generation == index.generation ?sel.fixed.selected: Item_Span(0)
+	return {version = sel.version, count = item_span_count(span, index.selectable_count), ids = rows.ids, index = index^, span = item_span_retain(span)}, true
+}
+
+item_selection_snapshot_destroy :: proc(snapshot: ^Item_Selection_Snapshot) {
+	dead: Retired_Item_Spans
+	item_span_release(snapshot.span, &dead)
+	snapshot^ = {}
+	item_spans_retire(dead)
+}
+
+@(private = "file")
+item_span_ids :: proc(span: Item_Span, lo, hi: int, snapshot: ^Item_Selection_Snapshot, out: []u64, used: ^int) {
+	if span == 0 do return
+	if span == ITEM_SPAN_ALL {
+		for rank in lo..<hi {
+			i         := item_row_at_rank(&snapshot.index, rank)
+			out[used^] = i < len(snapshot.ids) ?snapshot.ids[i]: u64(i)
+			used^     += 1
+		}
+
+		return
+	}
+	node   := item_span_node(span)
+	stride := item_span_stride(hi - lo)
+	slots  := 1 + (hi - lo - 1) / stride
+
+	for i in 0..<slots {
+		start := lo + i * stride
+		item_span_ids(node.children[i], start, start + min(stride, hi - start), snapshot, out, used)
+	}
+}
+
+// Materialize the selected IDs in row order on a worker. Nil means empty or allocation failure.
+item_selection_snapshot_ids :: proc(snapshot: Item_Selection_Snapshot, allocator: Allocator = context.allocator) -> []u64 {
+	if snapshot.count == 0 || base.on_interface_thread() do return nil
+	out  := memory.make_slice(u64, snapshot.count, allocator) or { return nil }
+	used := 0
+	item_span_ids(snapshot.span, 0, snapshot.index.selectable_count, &snapshot, out, &used)
+	return out
+}

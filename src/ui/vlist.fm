@@ -89,8 +89,8 @@ Vlist_Rows :: struct {
 }
 
 vlist_destroy :: proc(st: ^Virtual_List) {
-	fixed_rows_destroy(&st.prepared)
 	list_state_destroy(&st.list)
+	fixed_rows_destroy(&st.prepared)
 	collections.destroy(&st.measured)
 	collections.destroy(&st.ids)
 	fenwick_destroy(&st.heights)
@@ -223,6 +223,8 @@ vlist_row_name :: proc(i: int, buf: []u8 = nil) -> string {
 Group_Row :: enum u8 { Item, Header_Item, Header }
 
 Fixed_Rows :: struct {
+	virtual_selection: bool,
+	selection_index:   Item_Row_Index,
 	prefix:     [][2]int,
 	ids:        []u64,
 	selectable: []bool,
@@ -231,6 +233,7 @@ Fixed_Rows :: struct {
 }
 
 fixed_rows_destroy :: proc(data: ^Fixed_Rows) {
+	if data.virtual_selection { item_row_index_destroy(&data.selection_index) }
 	if data.prefix != nil { memory.free(data.prefix, data.allocator) }
 	if data.ids != nil { memory.free(data.ids, data.allocator) }
 	if data.selectable != nil { memory.free(data.selectable, data.allocator) }
@@ -238,13 +241,19 @@ fixed_rows_destroy :: proc(data: ^Fixed_Rows) {
 	data^ = {}
 }
 
-fixed_rows_prepare :: proc(ids: []u64, selectable: []bool = nil, allocator: Allocator = context.allocator, groups: []Group_Row = nil) -> (data: Fixed_Rows, ok: bool) {
+fixed_rows_prepare :: proc(ids: []u64, selectable: []bool = nil, allocator: Allocator = context.allocator, groups: []Group_Row = nil, virtual_selection: bool = false) -> (data: Fixed_Rows, ok: bool) {
 	if len(groups) != 0 && len(groups) != len(ids) do return
 	if len(selectable) != 0 && len(selectable) != len(ids) do return
-	if len(ids) == 0 do return {}, true
 	defer { if !ok { fixed_rows_destroy(&data) } }
 	data.allocator = allocator
-	data.ids       = slice.clone(ids, allocator) or { return }
+	if virtual_selection {
+		index, ready := item_row_index_prepare(selectable, len(ids), allocator)
+		if !ready do return
+		data.selection_index   = index
+		data.virtual_selection = true
+	}
+	if len(ids) == 0 do return data, true
+	data.ids = slice.clone(ids, allocator) or { return }
 	if len(groups) > 0 {
 		data.prefix = memory.make_slice([2]int, len(ids) + 1, allocator) or { return }
 		for kind, i in groups {
@@ -265,18 +274,29 @@ fixed_rows_prepare :: proc(ids: []u64, selectable: []bool = nil, allocator: Allo
 // Keep the visible anchor copies. No borrowed row may still point into the returned generation.
 vlist_replace_fixed :: proc(st: ^Virtual_List, next: ^Fixed_Rows) -> Fixed_Rows {
 	assert(!st.prepared_open && next != &st.prepared)
-	old := st.prepared
+	old        := st.prepared
+	old_cursor := st.sel
+	if old.virtual_selection || next.virtual_selection {
+		before := Item_Rows {count = len(old.ids), ids = old.ids, selectable = old.selectable}
+		after  := Item_Rows {count = len(next.ids), ids = next.ids, selectable = next.selectable}
+		if old.virtual_selection { before.index = &old.selection_index }
+		if next.virtual_selection { after.index = &next.selection_index }
+		item_selection_replace_rows(&st.selection, before, after)
+	}
 	st.prepared, next^ = next^, {}
 	if st.prepared.prefix == nil { st.header_height = 0 }
 	st.prepared_revision += 1
-	if st.grid_columns == 0 && st.sel >= 0 && st.sel < len(old.ids) {
-		st.sel = collections.get(&st.prepared.positions, old.ids[st.sel]) or_else -1
+	if st.grid_columns == 0 && old_cursor >= 0 && old_cursor < len(old.ids) {
+		st.sel = collections.get(&st.prepared.positions, old.ids[old_cursor]) or_else -1
 	}
-	st.row_ids = st.prepared.ids
+	st.row_index = st.prepared.virtual_selection ? & st.prepared.selection_index: nil
+	st.row_ids   = st.prepared.ids
 	st.prepared_selectable = st.prepared.selectable
 	st.count = len(st.row_ids)
 	collections.clear(&st.selectable)
-	item_selection_keep(&st.selection, list_rows(st), &st.prepared.positions)
+	if !old.virtual_selection && !st.prepared.virtual_selection {
+		item_selection_keep(&st.selection, list_rows(st), &st.prepared.positions)
+	}
 	return old
 }
 
@@ -402,7 +422,10 @@ vlist_open :: proc(id: string, st: ^Virtual_List, ids: []u64, labels: []string =
 	n         := len(ids)
 	stride    := max(columns, 1)
 	if n > 0 { n = 1 + (n - 1) / stride }
+	before := list_rows(st)
 	st.prepared_selectable = nil
+	st.row_index = nil
+	if st.prepared_open && columns == 0 && st.prepared.virtual_selection { st.row_index = &st.prepared.selection_index }
 
 	// 1. this build's rows (the comparison is the only pass over them, and only with no `ids_version`)
 	previous_height := st.est
@@ -416,9 +439,12 @@ vlist_open :: proc(id: string, st: ^Virtual_List, ids: []u64, labels: []string =
 	} else {
 		same = vlist_measure(st, ids, ids_version, b, s)
 	}
-	st.fixed_rows    = positions != nil
-	st.grid_columns  = columns
-	st.count         = n
+	st.fixed_rows   = positions != nil
+	st.grid_columns = columns
+	st.count        = n
+	if before.index != st.row_index {
+		item_selection_replace_rows(&st.selection, before, list_rows(st))
+	}
 	st.anchor_probes = 0
 	total := vlist_total(st)
 

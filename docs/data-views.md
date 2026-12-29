@@ -156,7 +156,7 @@ If preparation fails, keep the current generation. Pass only successful results 
 
 Outside a list block, call `old := ui.vlist_replace_fixed(&vl, &next)`. This consumes `next`.
 Release `old` with `ui.fixed_rows_destroy(&old)`. `ui.vlist_destroy` releases the installed generation.
-Replacement reconciles selected identities and the range base through the prepared index.
+By default, replacement reconciles selected identities and the range base through the prepared index.
 
 Use `rows, ok := ui.vlist_fixed(id, &vl, row_height)` like `ui.vlist`. Supply a positive height in pixels.
 
@@ -165,6 +165,22 @@ Use `.Item` for an item, `.Header_Item` for a heading above an item and `.Header
 Mark folded headings as nonselectable in the selection mask. Use `ui.vlist_grouped(id, &vl, row_height, header_height)`.
 Draw each row at the height returned by `ui.vlist_row_extent`. Changing either height does not require new data.
 The grid and the ungrouped list ignore the heading counts.
+
+For a large selection, pass `virtual_selection = true` to `ui.fixed_rows_prepare`.
+Use `ui.list_rows(&vl.list)` to query the selection. The index excludes rows marked as nonselectable.
+Replacing the generation clears the selection and its range anchor. The cursor follows a surviving identity.
+Keep the generation when only cell values change. Grid bands do not use the index of individual items.
+
+Use `item_selection_count` and `item_selection_has` to read a virtual selection. The explicit `selected` map does
+not contain its rows. For a custom list or grid, call `item_row_index_prepare` on a worker and pass the index in
+`Item_Rows.index`. Use `item_selection_replace_rows` before retiring the previous generation.
+Release a custom index with `item_row_index_destroy` when no snapshot uses it.
+
+For an action that needs the selected IDs, take an `item_selection_snapshot` and send it to a worker.
+Retain the generation's IDs and index storage until the worker calls `item_selection_snapshot_destroy`.
+Call `item_selection_snapshot_ids` on the worker. Compare the result's length with `snapshot.count`.
+If the lengths differ, discard the result. If the selection or row generation changed, discard the result.
+
 Build only `[rows.first, rows.last)`. Use `ui.list_row` for each visible row. Keep its selectability consistent with the flags.
 For a grid, use `ui.vlist_grid(id, &vl, columns, row_height)` with the same generation. Include the gap in the height.
 Keep card selection in the application. The first card in row `r` has index `r * columns`.

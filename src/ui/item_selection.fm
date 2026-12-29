@@ -19,6 +19,7 @@ Item_Selection :: struct {
 	anchor:   u64, // multi: the identity of the row a Shift range starts from
 	anchored: bool,
 	base:     collections.Map(u64, struct {}), // multi: the selection when the anchor was set (what Ctrl+Shift adds its range to)
+	fixed:    Fixed_Item_Selection,
 	// moves with every change of the selection: a row selected or no longer, one row for another (the count the same),
 	// and the active row (`sel`, the cursor), which a program's commands often act on. Compare it, not the set: a
 	// palette's `disabled` that follows the selection is made again when it moves (Palette_Commands_Options.version). A
@@ -34,9 +35,11 @@ Item_Rows :: struct {
 	count:      int,
 	ids:        []u64,
 	selectable: []bool,
+	index:      ^Item_Row_Index,
 }
 
 item_selection_destroy :: proc(sel: ^Item_Selection) {
+	fixed_item_selection_destroy(&sel.fixed)
 	collections.destroy(&sel.selected)
 	collections.destroy(&sel.base)
 	sel.selected, sel.base = {}, {}
@@ -49,11 +52,16 @@ item_rows_id :: proc(rows: Item_Rows, i: int) -> u64 {
 }
 
 item_rows_selectable :: proc(rows: Item_Rows, i: int) -> bool {
-	return i >= 0 && i < rows.count && (i >= len(rows.selectable) || rows.selectable[i])
+	if i < 0 || i >= rows.count do return false
+	if index := item_rows_index(rows); index != nil {
+		return item_row_rank_before(index, i) < item_row_rank_before(index, i + 1)
+	}
+	return i >= len(rows.selectable) || rows.selectable[i]
 }
 
 // The next row that can be selected from `from` in direction `dir` (±1); `from` itself, or the nearest end, when none.
 item_rows_next :: proc(rows: Item_Rows, from, dir: int) -> int {
+	if index := item_rows_index(rows); index != nil do return item_index_step(index, from, dir, 1)
 	n := rows.count
 	if n == 0 do return -1
 	i := from
@@ -78,17 +86,24 @@ item_rows_find :: proc(rows: Item_Rows, id: u64) -> int {
 item_selection_has :: proc(sel: ^Item_Selection, rows: Item_Rows, i: int) -> bool {
 	// (a `list`'s row built for the first time is past the last build's count: it may still be the active one)
 	if !sel.multi do return i >= 0 && i == sel.sel
+	if index := item_rows_index(rows); index != nil do return fixed_item_has(sel, index, i)
 	return sel.selected.count > 0 && collections.has(&sel.selected, item_rows_id(rows, i))
 }
 
 // How many rows are selected.
 item_selection_count :: proc(sel: ^Item_Selection, rows: Item_Rows) -> int {
 	if !sel.multi { return sel.sel >= 0 && sel.sel < rows.count ?1: 0 }
+	if index := item_rows_index(rows); index != nil do return fixed_item_count(sel, index)
 	return sel.selected.count
 }
 
-// The identities selected, in the rows' order (a pass over the rows).
+// The identities selected, in row order. Virtual selection requires a worker.
 item_selection_ids :: proc(sel: ^Item_Selection, rows: Item_Rows, allocator: Allocator = context.temp_allocator) -> []u64 {
+	if snapshot, ok := item_selection_snapshot(sel, rows); ok {
+		owned := snapshot
+		defer item_selection_snapshot_destroy(&owned)
+		return item_selection_snapshot_ids(owned, allocator)
+	}
 	out := collections.array_make(u64, item_selection_count(sel, rows), allocator)
 	if !sel.multi {
 		if sel.sel >= 0 && sel.sel < rows.count { _ = collections.append(&out, item_rows_id(rows, sel.sel)) }
@@ -110,6 +125,10 @@ set_copy :: proc(to: ^collections.Map(u64, struct {}), from: collections.Map(u64
 
 // Row `i` alone; the anchor on it.
 item_selection_one :: proc(sel: ^Item_Selection, rows: Item_Rows, i: int) {
+	if index := item_rows_index(rows); sel.multi && index != nil {
+		fixed_item_one(sel, rows, index, i)
+		return
+	}
 	before := sel.sel
 	sel.sel = i
 	sel.select_pending = false
@@ -143,6 +162,10 @@ cursor_to :: proc(sel: ^Item_Selection, i: int) {
 item_selection_toggle :: proc(sel: ^Item_Selection, rows: Item_Rows, i: int) {
 	if !item_rows_selectable(rows, i) do return
 	if !sel.multi { item_selection_one(sel, rows, i); return }
+	if index := item_rows_index(rows); index != nil {
+		fixed_item_set(sel, rows, index, i, false, true)
+		return
+	}
 	id := item_rows_id(rows, i)
 	if collections.has(&sel.selected, id) { collections.remove(&sel.selected, id) } else { _ = collections.set(&sel.selected, id, {}) }
 	set_copy(&sel.base, sel.selected)
@@ -156,6 +179,10 @@ item_selection_toggle :: proc(sel: ^Item_Selection, rows: Item_Rows, i: int) {
 item_selection_range :: proc(sel: ^Item_Selection, rows: Item_Rows, i: int, add: bool) {
 	if !item_rows_selectable(rows, i) do return
 	if !sel.multi { item_selection_one(sel, rows, i); return }
+	if index := item_rows_index(rows); index != nil {
+		fixed_item_range(sel, rows, index, i, add)
+		return
+	}
 	from := sel.anchored ?item_rows_find(rows, sel.anchor): -1
 	if from < 0 {
 		// (no anchor, or its row is gone: the range starts at the cursor, else at this row)
@@ -250,6 +277,10 @@ item_move_target :: proc(key: platform.Key, at, n, per_given: int, flow: Item_Fl
 // Every row that can be selected (multi); the base is then all of them.
 item_selection_all :: proc(sel: ^Item_Selection, rows: Item_Rows) {
 	if !sel.multi do return
+	if index := item_rows_index(rows); index != nil {
+		fixed_item_all(sel, index)
+		return
+	}
 	before := sel.selected.count
 
 	for i in 0..<rows.count { if item_rows_selectable(rows, i) { _ = collections.set(&sel.selected, item_rows_id(rows, i), {}) } }
@@ -264,6 +295,7 @@ item_selection_clear :: proc(sel: ^Item_Selection) {
 		if sel.sel >= 0 { sel.sel = -1; sel.version += 1 }
 		return
 	}
+	if sel.fixed.generation != 0 { fixed_item_clear(sel); return }
 	if sel.selected.count > 0 { collections.clear(&sel.selected); sel.version += 1 }
 	collections.clear(&sel.base)
 }
@@ -274,14 +306,19 @@ item_selection_set :: proc(sel: ^Item_Selection, rows: Item_Rows, i: int, on: bo
 		if on { item_selection_one(sel, rows, i) } else if sel.sel == i { item_selection_clear(sel) }
 		return
 	}
+	if index := item_rows_index(rows); index != nil {
+		fixed_item_set(sel, rows, index, i, on, false)
+		return
+	}
 	id := item_rows_id(rows, i)
 	if on == (collections.has(&sel.selected, id)) do return
 	if on { _ = collections.set(&sel.selected, id, {}) } else { collections.remove(&sel.selected, id) }
 	sel.version += 1
 }
 
-// The identities that are no longer in the rows leave the selection, the base and the anchor (new rows: a pass over them).
+// Prune the explicit selection, base and anchor by ID. Use item_selection_replace_rows for a fixed generation.
 item_selection_keep :: proc(sel: ^Item_Selection, rows: Item_Rows, positions: ^collections.Map(u64, int) = nil) {
+	if item_rows_index(rows) != nil do return
 	if !sel.multi || (sel.selected.count == 0 && sel.base.count == 0 && !sel.anchored) { return }
 	live: collections.Map(u64, int)
 	if positions != nil {
@@ -333,7 +370,7 @@ item_selection_rekey :: proc(sel: ^Item_Selection, old_id, new_id: u64) {
 // that left none lit, with Delete still acting on the cursor's, was refused (src/md/features/selection.md). A program
 // that reads Escape itself (its list does not have the keyboard) calls it first.
 item_selection_escape :: proc(sel: ^Item_Selection, rows: Item_Rows, mods: platform.Modifiers = {}) -> bool {
-	if !sel.multi || mods != {} || sel.selected.count < 2 do return false
+	if !sel.multi || mods != {} || item_selection_count(sel, rows) < 2 do return false
 	if sel.sel >= 0 && sel.sel < rows.count && item_rows_selectable(rows, sel.sel) {
 		item_selection_one(sel, rows, sel.sel)
 	} else {
@@ -358,8 +395,22 @@ item_selection_key :: proc(sel: ^Item_Selection, rows: Item_Rows, key: platform.
 	case .Up: to = up(rows, sel.sel)
 	case .Home: to = item_rows_next(rows, -1, 1)
 	case .End: to = item_rows_next(rows, n, -1)
-	case .Page_Down: to = sel.sel; for _ in 0..<max(page, 1) { to = item_rows_next(rows, to, 1) }
-	case .Page_Up: to = sel.sel; for _ in 0..<max(page, 1) { to = up(rows, to) }
+	case .Page_Down:
+		if index := item_rows_index(rows); index != nil {
+			to = item_index_step(index, sel.sel, 1, max(page, 1))
+		} else {
+			to = sel.sel
+
+			for _ in 0..<max(page, 1) { to = item_rows_next(rows, to, 1) }
+		}
+	case .Page_Up:
+		if index := item_rows_index(rows); index != nil {
+			to = sel.sel < 0 ?item_index_step(index, -1, 1, 1): item_index_step(index, sel.sel, -1, max(page, 1))
+		} else {
+			to = sel.sel
+
+			for _ in 0..<max(page, 1) { to = up(rows, to) }
+		}
 	case .Space:
 		if !ctrl || shift || sel.sel < 0 || sel.sel >= n do return false
 		item_selection_toggle(sel, rows, sel.sel)

@@ -26,6 +26,27 @@ with Ctrl or Shift is not the list's: it stays the program's, as before the mode
 its list has the keyboard). A menu, a palette, a radio list and a list of settings pages are single by nature: they
 keep `multi` off.
 
+## Fixed row generations
+
+A large, fixed list can opt into virtual selection. Prepare its selectable row index on a worker. The index maps
+between row indices and selectable ranks. Section headers have no rank. Use the same index until the order, identity
+or selectability of a row changes. Updates to cell values do not change the generation.
+
+The selection stores uniform spans of ranks. A uniform span selects all its ranks or none. A toggle splits only
+the spans on the path to one rank. A range uses at most two partial spans at each level. The root holds the count,
+and membership follows one path of bounded depth. The Shift base holds an immutable root, so a shorter range restores
+the parts of the base outside it. Ctrl+A selects one uniform span, with no row pass or per-row allocation.
+
+Replacing a generation drops its virtual selection and Shift anchor. The caller can restore the cursor by row
+identity. Never apply the old selection to the new order, even if the row count is identical. In Inspecteur, a new
+process can occupy the same position as one that exited. In normal selection mode, `item_selection_keep` still
+preserves identities through reordering.
+
+Use the count and membership procedures in both modes. A virtual selection does not use the explicit identity map.
+To enumerate a virtual selection, take an immutable snapshot before submitting the work. Keep the generation alive
+until the worker finishes. Use the snapshot's version and the generation to reject a stale result. The UI releases
+unused spans on a worker.
+
 ## The rules (`multi`)
 
 Pointer:
@@ -54,9 +75,8 @@ Keys, while the list has the keyboard:
   selection that only grows was the old behaviour of the marks; it was refused.
 - **Plain Shift drops the base.** The rows that Ctrl selected before go. Ctrl+Shift keeps them. This is the behaviour
   of the file managers of Windows, GNOME and KDE.
-- **The set is always explicit.** The old marks were empty while one row was selected: "the marks, else the active
-  row". That rule was an implicit state machine with two states, and each reader had to know it. Now `selected` is the
-  selection in every state, and `sel` is only the cursor. Ctrl+arrows can then move the cursor away from the selection.
+- **The set is independent of the cursor.** The old marks were empty while one row was selected: "the marks, else the
+  active row". The selection now has its own representation. Ctrl+arrows can move the cursor without changing it.
 - **Identities, not indices.** A row keeps its selection through a sort and a filter. When a row leaves the ids, its
   identity leaves the set (`vlist`, `item_selection_keep`). The anchor goes with it.
 - **The widget computes the target, the model gives it a meaning.** `item_selection_move(to, mods)` takes the row the
