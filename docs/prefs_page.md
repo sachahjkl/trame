@@ -471,8 +471,12 @@ if prefs_page.install_frame(&app.install) == .Launched { quit() }   // the work 
 opts.install = &app.install                                          // the settings: the Installation page
 // --setup
 prefs_page.install_open(&app.install)
-// at the end, before the window's State goes; then last, the single instance released
-prefs_page.install_end(&app.install)
+// On the interface thread, after the last build and before destroying the renderer:
+ui.post_close(&app.main.state)
+prefs_page.install_end_begin(&app.install)
+// On a worker with exclusive access to the same Install:
+prefs_page.install_end_finish(&app.install)
+// After the shutdown worker completes and serve_stop releases the single instance:
 prefs_page.install_launch(&app.install)
 ```
 
@@ -494,13 +498,22 @@ prefs_page.install_launch(&app.install)
   reading, after an install or an uninstall, and when either setting changes; one at a time, the last change winning.
   `install_init`'s `announcer` says when the desktop refuses (nil: the log only). A program writes no code of its own
   for these two settings.
-- `install_end(in)` before the window's State goes: what an uninstall left is deleted once the process ends, the dialog's
-  thread is waited for. `install_launch(in)` last, once the program's single instance is released: the installed copy
-  asked for starts (started earlier, it would find this copy running and hand itself over to it).
+- `install_end_begin(in: ^Install)` removes the preference observer, cancels offer and follow replies, and detaches the
+  setup dialog from the State. It releases the vendor mark without waiting for active setup work.
+- `install_end_finish(in: ^Install)` waits for the setup job and watches. It schedules removal of any files left by
+  uninstall and frees the dialog with the allocator captured by `install_init`. Keep that allocator alive through
+  `install_launch`. Keep the setup options and their user data alive until setup and the offer and follow tasks return.
+- After `install_end_begin`, stop using the installation on the interface thread. Pass its address to the worker without
+  copying it. The shutdown phases can each be repeated in order.
+- `install_launch(in: ^Install)` starts the requested copy. Call it after `serve_stop` so the new copy acquires the single
+  instance.
+- `install_end(in: ^Install)` runs both phases synchronously for callers outside the interface thread. Keep the State and
+  renderer alive through this call.
 - `install_vendor_mark(in, &renderer, png) -> bool`, once the renderer exists: the vendor's mark of the "By" line of the
   modal and the page, a texture made from the PNG's bytes (a `#load`). Once: a later call does nothing (a window that
-  opens again may call it again). A view already open takes it at once; `install_end` frees it. False: the bytes are no
-  PNG, and the line names the vendor alone. `Install.vendor_mark` is the texture, for a program's own "By" line.
+  opens again may call it again). A view already open takes it at once. `install_end_begin` frees the mark. The caller
+  still owns `Install.logo` and can release it on the interface thread after detaching the dialog. False means the
+  bytes are no PNG. In that case the line names the vendor alone.
 - `install_open(in)` shows the modal (`--setup`, Settings > Apps' Uninstall). `install_open_now(in)`: the modal is open,
   a program leaves the keyboard to it.
 - The page (`Page_Options.install`, category `INSTALL_PAGE`) is `setup.page`: while the modal is open it waits.

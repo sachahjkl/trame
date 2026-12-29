@@ -10,8 +10,9 @@
 //   setup.set_logo(&d, logo)                 a logo made later (a task's answer): shown from the next frame
 //   ev := setup.update(&d, cfg)              each frame, open or not: the work that ended, the answer of the view
 //   setup.stale(&d)                          the program knows the install may have changed (its window came back)
-//   setup.finish(&d, cfg)                    at the end of the process (what an uninstall left goes then)
-//   setup.destroy(&d)
+//   setup.destroy_begin(&d)                 on the interface thread, after closing the post queue
+//   setup.finish(&d, cfg)                    on a worker (what an uninstall left goes at process exit)
+//   setup.destroy_finish(&d)                 on that worker
 //
 // A program that draws a screen of its own keeps the Dialog, calls `update` each frame, and the actions below from its
 // buttons (the view uses the same): what the state is, what is offered and how the work goes are the same in every
@@ -203,20 +204,15 @@ logo_destroy :: proc(r: ^render.Renderer, l: ^Maybe(Logo)) {
 }
 
 // The install may have changed (the program's own reason: its window came back, a place no watcher sees): read again.
+// Callers that invalidate from another thread must stop before handing off the dialog for destruction.
 stale :: proc(d: ^Dialog) {
 	d.stale_flag.store(true, .Release)
-	wake(d)
-}
-
-// From any thread: the next frame of the program comes soon (it collects the work, reads the install again).
-@(private = "file")
-wake :: proc(d: ^Dialog) {
 	if s := d.state.load(.Acquire); s != nil { _ = ui.post(s, proc(data: rawptr, word: u64) {}) }
 }
 
-// At the end of the process: what an uninstall left because this process held it goes then (a helper of the system's
-// waits for the process).
+// On a worker: collect files from an uninstall still in flight, then arrange their removal at process exit.
 finish :: proc(d: ^Dialog, o: Setup_Options) {
+	await_leftovers(d)
 	if d.leftovers.count > 0 { _ = remove_later(o, collections.to_slice(&d.leftovers)) }
 
 	for l in collections.to_slice(&d.leftovers) { memory.free(l, context.allocator) }
@@ -225,10 +221,31 @@ finish :: proc(d: ^Dialog, o: Setup_Options) {
 	d.leftovers = {}
 }
 
-// Waits for the work out, stops the watcher, frees everything.
-destroy :: proc(d: ^Dialog) {
-	if d.job != nil { sync.wait_group_wait(&d.job.pending); job_free(d.job) }
+@(private)
+await_leftovers :: proc(d: ^Dialog) {
+	if j := d.job; j != nil && j.kind == .Uninstall {
+		sync.wait_group_wait(&j.pending)
+		take_leftovers(d, j)
+	}
+}
+
+// After the post queue closes and the last build ends, detach the dialog on the interface thread.
+// This does not wait for a job or a watch. The owner can now destroy its logos.
+@(nonblocking)
+destroy_begin :: proc(d: ^Dialog) {
+	if d.views != nil && !d.in_page { ui.view_close(d.views, VIEW) }
+	d.open, d.in_page, d.views = false, false, nil
+	d.logo, d.vendor_mark      = nil, nil
+	d.state.store(nil, .Release)
+	if j := d.job; j != nil { ui.task_link_release(j.link.exchange(nil, .Acq_Rel)) }
 	watch_end(d)
+
+	for w := d.watch_ended; w != nil; w = w.next { w.wake_link.store(nil, .Release) }
+}
+
+// With exclusive access after destroy_begin, wait for the work and free the dialog with its owner's allocator.
+destroy_finish :: proc(d: ^Dialog) {
+	if d.job != nil { sync.wait_group_wait(&d.job.pending); job_free(d.job) }
 
 	for w := d.watch_ended; w != nil; {
 		next := w.next
@@ -253,6 +270,12 @@ destroy :: proc(d: ^Dialog) {
 	collections.destroy(&d.leftovers)
 	if doc, has := &d.nix_logo.?; has { svg.destroy(doc) }
 	d^ = {}
+}
+
+// Synchronous disposal for a caller that can wait. Call finish first if an uninstall can leave files behind.
+destroy :: proc(d: ^Dialog) {
+	destroy_begin(d)
+	destroy_finish(d)
 }
 
 @(private)
@@ -296,15 +319,16 @@ Watch_Phase :: enum u8 { Starting, Active, Cancelled, Stopping, Done }
 
 @(private)
 Watch_Task :: struct {
-	next:     ^Watch_Task,
-	c:        Setup_Options, // (its strings and procedures are the program's: they outlive the work)
-	choices:  []bool, // owned
-	watcher:  ^desktop.Watcher,
-	phase:    Atomic(Watch_Phase),
-	pending:  sync.Wait_Group,
-	link:     Atomic(^ui.Task_Box),
-	watching: Atomic(bool),
-	changed:  Atomic(bool),
+	next:      ^Watch_Task,
+	c:         Setup_Options, // (its strings and procedures are the program's: they outlive the work)
+	choices:   []bool, // owned
+	watcher:   ^desktop.Watcher,
+	phase:     Atomic(Watch_Phase),
+	pending:   sync.Wait_Group,
+	link:      ^ui.Task_Box, // retained until the native watcher stops
+	wake_link: Atomic(^ui.Task_Box), // borrowed by callbacks while the watch can wake the window
+	watching:  Atomic(bool),
+	changed:   Atomic(bool),
 }
 
 @(private = "file")
@@ -318,7 +342,7 @@ watch_begin :: proc(d: ^Dialog, o: Setup_Options) {
 	watch_bind(w, d)
 	sync.wait_group_add(&w.pending, 1)
 	if !ui.chore_submit(watch_run, w) {
-		ui.task_link_release(w.link.load(.Acquire))
+		ui.task_link_release(w.link)
 		watch_task_free(w)
 		if s := d.state.load(.Acquire); s != nil { s.anim_busy = true }
 		return
@@ -327,10 +351,13 @@ watch_begin :: proc(d: ^Dialog, o: Setup_Options) {
 	d.watch_requested = false
 }
 
-@(private = "file")
+@(private)
 watch_bind :: proc(w: ^Watch_Task, d: ^Dialog) {
-	if w.link.load(.Acquire) != nil do return
-	if s := d.state.load(.Acquire); s != nil { w.link.store(ui.task_link(s), .Release) }
+	if w.link != nil do return
+	if s := d.state.load(.Acquire); s != nil {
+		w.link = ui.task_link(s)
+		w.wake_link.store(w.link, .Release)
+	}
 }
 
 @(private)
@@ -357,7 +384,7 @@ watch_wake :: proc(data: rawptr) {
 	phase := w.phase.load(.Acquire)
 	if phase != .Starting && phase != .Active do return
 	w.changed.store(true, .Release)
-	ui.task_link_wake(w.link.load(.Acquire))
+	ui.task_link_wake(w.wake_link.load(.Acquire))
 }
 
 // Retire the watch without waiting for startup or for a native callback.
@@ -408,10 +435,11 @@ watch_stop_worker :: proc(data: rawptr) { watch_finish((^Watch_Task)(data)) }
 watch_finish :: proc(w: ^Watch_Task) {
 	ctx := context; ctx.allocator = os.heap_allocator(); context = ctx
 	desktop.watch_stop(w.watcher)
-	link := w.link.exchange(nil, .Acq_Rel)
+	link      := w.link
+	wake_link := w.wake_link.exchange(nil, .Acq_Rel)
 	w.phase.store(.Done, .Release)
 	sync.wait_group_done(&w.pending)
-	ui.task_link_wake(link)
+	ui.task_link_wake(wake_link)
 	ui.task_link_release(link)
 }
 
@@ -433,7 +461,6 @@ Job_Kind :: enum u8 { Read, Install, Uninstall, Pick_Folder }
 @(private)
 Job :: struct {
 	kind:      Job_Kind,
-	d:         ^Dialog, // (it does not move while the work is out: destroy waits for it)
 	c:         Setup_Options, // (its strings and procedures are the program's: they outlive the work)
 	shortcut:  bool,
 	scope:     desktop.Scope,
@@ -442,7 +469,7 @@ Job :: struct {
 	removed:   bool, // the facts say Removal_Scheduled
 	allocator: Allocator, // the opener's: what the work gives back is freed by the dialog
 	pending:   sync.Wait_Group,
-	link:      ^ui.Task_Box,
+	link:      Atomic(^ui.Task_Box),
 	// what it gives back
 	facts:      Facts,
 	ok:         bool,
@@ -456,22 +483,21 @@ job_start :: proc(d: ^Dialog, o: Setup_Options, kind: Job_Kind) {
 	if d.job != nil do return
 	d.stale_flag.store(false, .Release)
 	j, _ := memory.new(Job, context.allocator)
-	j.kind, j.d, j.c, j.shortcut, j.removed, j.scope = kind, d, o, d.shortcut, d.removed, d.scope
+	j.kind, j.c, j.shortcut, j.removed, j.scope = kind, o, d.shortcut, d.removed, d.scope
 	j.choices, _ = memory.make_slice(bool, d.choices.count, context.allocator)
 	copy(j.choices, collections.to_slice(&d.choices))
 	j.folder, _ = strings.clone(strings.trim_space(ui.line_edit_string(&d.folder)), context.allocator)
 	j.allocator = context.allocator
-	if s := d.state.load(.Acquire); s != nil { j.link = ui.task_link(s) }
+	if s := d.state.load(.Acquire); s != nil { j.link.store(ui.task_link(s), .Release) }
 	sync.wait_group_add(&j.pending, 1)
-	job_started(j, ui.chore_submit(job_run, j))
+	job_started(d, j, ui.chore_submit(job_run, j))
 }
 
 @(private)
-job_started :: proc(j: ^Job, accepted: bool) {
-	d := j.d
+job_started :: proc(d: ^Dialog, j: ^Job, accepted: bool) {
 	if j.kind != .Read { d.confirm = false }
 	if !accepted {
-		ui.task_link_release(j.link)
+		ui.task_link_release(j.link.load(.Acquire))
 		job_free(j)
 		say(d, false, i18n.tr("Setup could not start the task. Try again."))
 		if d.known { d.details = true }
@@ -485,14 +511,7 @@ job_started :: proc(j: ^Job, accepted: bool) {
 job_run :: proc(data: rawptr) {
 	j := (^Job)(data)
 	_ctx_0 := context; _ctx_0.allocator = j.allocator; context = _ctx_0
-	defer {
-		link := j.link
-		sync.wait_group_done(&j.pending)
-		if link != nil {
-			ui.task_link_post(link, proc(_: rawptr, _: u64) {}, nil)
-			ui.task_link_release(link)
-		}
-	}
+	defer job_publish(j)
 	switch j.kind {
 	case .Read:
 	case .Install:
@@ -515,6 +534,14 @@ job_run :: proc(data: rawptr) {
 	j.facts = facts_clone(facts(j.c, j.choices, j.scope))
 }
 
+@(private)
+job_publish :: proc(j: ^Job) {
+	link := j.link.exchange(nil, .Acq_Rel)
+	sync.wait_group_done(&j.pending)
+	ui.task_link_wake(link)
+	ui.task_link_release(link)
+}
+
 @(private = "file")
 job_free :: proc(j: ^Job) {
 	facts_free(&j.facts)
@@ -524,6 +551,15 @@ job_free :: proc(j: ^Job) {
 
 	collections.destroy(&j.leftovers)
 	memory.free(j, context.allocator)
+}
+
+// Pending removal survives later uninstalls and also applies when an uninstall reports an error.
+@(private = "file")
+take_leftovers :: proc(d: ^Dialog, j: ^Job) {
+	for path in collections.to_slice(&j.leftovers) { _ = collections.append(&d.leftovers, path) }
+
+	collections.destroy(&j.leftovers)
+	j.leftovers = {}
 }
 
 // The work that ended: its facts, its words and its event.
@@ -553,10 +589,7 @@ job_collect :: proc(d: ^Dialog, o: Setup_Options) -> (ev: Event) {
 			say(d, false, j.text)
 		}
 	case .Uninstall:
-		for l in collections.to_slice(&j.leftovers) { _ = collections.append(&d.leftovers, l) }
-
-		collections.destroy(&j.leftovers)
-		j.leftovers = {}
+		take_leftovers(d, j)
 		if j.ok {
 			memory.free(d.installed, context.allocator)
 			d.installed  = ""

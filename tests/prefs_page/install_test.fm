@@ -4,11 +4,15 @@
 // uninstall from the Installation page keeps "standalone": the next start offers nothing.
 
 #import "std:testing"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
 config :: #import "trame:config"
 paint :: #import "trame:paint"
 prefs_page :: #import "trame:prefs_page"
 setup :: #import "trame:setup"
 #import "trame:testkit/session"
+#import "trame:testkit"
 #import "trame:ui"
 
 @(test)
@@ -22,6 +26,7 @@ the_offer_obeys_the_choice_in_force :: proc(t: ^testing.T) {
 	testing.expect_value(t, errors.count, 0)
 	in_: prefs_page.Install
 	prefs_page.install_init(&in_, &p, {version = "1.0"})
+	defer end_install(t, &in_)
 	testing.expect_value(t, prefs_page.install_choice(&in_), setup.CHOICE_STANDALONE)
 	// the page's Install writes the user's answer; the command line's still decides this run
 	choice, set := prefs_page.choice_after(.Installed, false, prefs_page.install_choice(&in_), "1.0")
@@ -43,7 +48,7 @@ the_desktop_settings_wait_for_the_installed_copy :: proc(t: ^testing.T) {
 	prefs_page.standard_register(&p, {.Session}, prefs_page.STANDARD_DEFAULTS, context.temp_allocator)
 	in_: prefs_page.Install
 	prefs_page.install_init(&in_, &p, {version = "1.0"})
-	defer prefs_page.install_end(&in_)
+	defer end_install(t, &in_)
 
 	for name in ([2]string { prefs_page.MENU_PREF, prefs_page.AUTOSTART_PREF }) {
 		r := config.ref_of(&p, name)
@@ -72,7 +77,7 @@ install_init_again_watches_the_new_registry :: proc(t: ^testing.T) {
 	prefs_page.install_init(&in_, &b, {version = "1.0"})
 	testing.expect_value(t, a.observers.count, before_a)
 	testing.expect_value(t, b.observers.count, before_b + 1)
-	prefs_page.install_end(&in_)
+	_ = testkit.run_worker(t, proc(data: rawptr) { prefs_page.install_end((^prefs_page.Install)(data)) }, &in_)
 	testing.expect_value(t, b.observers.count, before_b)
 }
 
@@ -97,7 +102,7 @@ an_uninstall_is_a_choice_to_run_standalone :: proc(t: ^testing.T) {
 }
 
 // The vendor's mark is made once, whatever the count of calls (a window that opens again calls it again), and
-// install_end frees it: no program frees it by hand.
+// the interface phase releases it while the renderer still exists.
 @(test)
 the_vendor_mark_is_made_once_and_freed_by_the_end :: proc(t: ^testing.T) {
 	s := session.start(t, { size = { 320, 200 }, build = proc(s: ^session.Session) { ui.label("install###install") } })
@@ -111,11 +116,73 @@ the_vendor_mark_is_made_once_and_freed_by_the_end :: proc(t: ^testing.T) {
 	testing.expect(t, prefs_page.install_vendor_mark(&in_, s.renderer, MARK_PNG), "a second call")
 	again, _ := in_.vendor_mark.?
 	testing.expect_value(t, again.texture, first.texture) // (the same texture: none made twice)
-	prefs_page.install_end(&in_)
+	ui.post_close(s.state)
+	prefs_page.install_end_begin(&in_)
+	prefs_page.install_end_begin(&in_)
 	testing.expect(t, in_.vendor_mark == nil, "freed by the end")
+	testing.expect(t, in_.mark_renderer == nil)
+	finish_install(t, &in_)
 }
 
 @(private = "file") MARK_PNG :: #load("../../site/img/logo.png")
+
+@(private = "file")
+finish_install :: proc(t: ^testing.T, in_: ^prefs_page.Install) {
+	_ = testkit.run_worker(t, proc(data: rawptr) { prefs_page.install_end_finish((^prefs_page.Install)(data)) }, in_)
+}
+
+@(private = "file")
+end_install :: proc(t: ^testing.T, in_: ^prefs_page.Install) {
+	prefs_page.install_end_begin(in_)
+	finish_install(t, in_)
+}
+
+@(test)
+installation_refuses_tasks_on_a_closed_post_queue :: proc(t: ^testing.T) {
+	state: ui.State
+	ui.init(&state, nil, nil)
+	defer ui.destroy(&state)
+	p := config.prefs_make()
+	defer config.prefs_destroy(&p)
+	prefs_page.standard_register(&p, {.Session}, prefs_page.STANDARD_DEFAULTS, context.temp_allocator)
+	in_: prefs_page.Install
+	prefs_page.install_init(&in_, &p, {version = "1.0"})
+	ui.post_close(&state)
+	prefs_page.install_offer(&in_, &state, true)
+	prefs_page.install_follow(&in_)
+	testing.expect(t, !in_.reading && !in_.known && !in_.following && !in_.dialog.open)
+	prefs_page.install_end_begin(&in_)
+	testing.expect(t, in_.state == nil && in_.prefs == nil && in_.watch == 0)
+	finish_install(t, &in_)
+}
+
+@(test)
+installation_finish_uses_the_owner_allocator_and_preserves_launch :: proc(t: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	owner := memory.tracking_allocator(&tracker)
+	p     := config.prefs_make()
+	defer config.prefs_destroy(&p)
+	in_: prefs_page.Install
+	ctx := context; ctx.allocator = owner
+	push_context ctx { prefs_page.install_init(&in_, &p, { version = "1.0" }) }
+	in_.running     = strings.clone("running.exe", owner) or_else ""
+	in_.dialog.note = strings.clone("Setup result", owner) or_else ""
+	in_.launch      = strings.clone("installed.exe", owner) or_else ""
+	testing.expect_value(t, tracker.live_count, 3)
+
+	prefs_page.install_end_begin(&in_)
+	finish_install(t, &in_)
+	finish_install(t, &in_)
+	testing.expect_value(t, in_.launch, "installed.exe")
+	testing.expect_value(t, tracker.live_count, 1)
+	memory.free(in_.launch, owner)
+	in_.launch = ""
+	prefs_page.install_launch(&in_)
+	testing.expect_value(t, tracker.live_count, 0)
+	testing.expect_value(t, tracker.bad_free_count, 0)
+}
 
 @(test)
 the_open_installer_follows_the_program_logo :: proc(t: ^testing.T) {
@@ -130,7 +197,10 @@ the_open_installer_follows_the_program_logo :: proc(t: ^testing.T) {
 				if i.dialog.views == nil { setup.open(&i.dialog, i.options) }
 				_ = prefs_page.install_frame(i)
 			}})
-	defer prefs_page.install_end(&in_)
+	defer {
+		ui.post_close(s.state)
+		end_install(t, &in_)
+	}
 	session.wait_box(s, "setup_scroll")
 	cv := paint.canvas_make(64, 64, context.temp_allocator)
 

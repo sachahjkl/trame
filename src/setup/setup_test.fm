@@ -1,5 +1,6 @@
 #module setup
 
+#import "std:collections"
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
@@ -7,22 +8,23 @@
 #import "std:testing"
 cli :: #import "../cli"
 #import "../ui"
+#import "../testkit"
 #import "base:target"
 
 @(test)
 a_missing_worker_never_publishes_a_job :: proc(t: ^testing.T) {
 	d := Dialog {open = true}
 	defer destroy(&d)
-	read, _ := memory.new(Job, context.allocator)
-	read.d, read.kind = &d, .Read
-	job_started(read, false)
+	read, _  := memory.new(Job, context.allocator)
+	read.kind = .Read
+	job_started(&d, read, false)
 	testing.expect(t, !d.known && d.job == nil && !busy(&d))
 	testing.expect(t, d.note != "" && !d.note_good)
 
 	d.known, d.confirm, d.facts.state = true, true, .This_Copy
-	remove, _ := memory.new(Job, context.allocator)
-	remove.d, remove.kind = &d, .Uninstall
-	job_started(remove, false)
+	remove, _  := memory.new(Job, context.allocator)
+	remove.kind = .Uninstall
+	job_started(&d, remove, false)
 	testing.expect(t, d.job == nil && !d.confirm && !busy(&d))
 	testing.expect(t, d.known && d.facts.state == .This_Copy && d.pending == .None)
 	testing.expect(t, d.note != "" && !d.note_good && (d.details.? or_else false))
@@ -61,6 +63,51 @@ watch_wake_does_not_wait_for_space :: proc(t: ^testing.T) {
 	testing.expect(t, ui.post(&state, noop) && ui.post(&state, noop), "fill the post queue")
 	ui.task_link_wake(link)
 	testing.expect_value(t, ui.drain_posts(&state), 2)
+}
+
+@(test)
+shutdown_detaches_setup_before_pending_work_finishes :: proc(t: ^testing.T) {
+	state: ui.State
+	ui.init(&state, nil, nil)
+	d := Dialog {open = true, watch_requested = true}
+	d.state.store(&state, .Release)
+	j := memory.new(Job) or_else nil
+	w := memory.new(Watch_Task, os.heap_allocator()) or_else nil
+	j^ = {kind = .Uninstall, allocator = context.allocator}
+	j.link.store(ui.task_link(&state), .Release)
+	sync.wait_group_add(&j.pending, 1)
+	job_started(&d, j, true)
+	d.watch = w
+	watch_bind(w, &d)
+	sync.wait_group_add(&w.pending, 1)
+	_ = collections.append(&d.leftovers, strings.clone("earlier.exe") or_else "")
+
+	ui.post_close(&state)
+	destroy_begin(&d)
+	destroy_begin(&d)
+	testing.expect(t, !d.open && d.state.load(.Acquire) == nil && !d.watch_requested)
+	testing.expect(t, d.job == j && sync.wait_group_count(&j.pending) == 1 && j.link.load(.Acquire) == nil)
+	testing.expect(t, d.watch == nil && d.watch_ended == w && w.wake_link.load(.Acquire) == nil)
+	testing.expect_value(t, w.phase.load(.Acquire), .Cancelled)
+	ui.destroy(&state)
+
+	// Complete both accepted jobs after the State is gone. No installer, watch or removal helper starts.
+	watch_run(w)
+	_ = collections.append(&j.leftovers, strings.clone("late.exe") or_else "")
+	job_publish(j)
+	owner := context.allocator
+	Probe :: struct { dialog: ^Dialog, allocator: Allocator, kept: bool }
+	probe := Probe {dialog = &d, allocator = owner}
+	_ = testkit.run_worker(t, proc(data: rawptr) {
+			p := (^Probe)(data)
+			ctx := context; ctx.allocator = p.allocator; context = ctx
+			await_leftovers(p.dialog)
+			paths := collections.to_slice(&p.dialog.leftovers)
+			p.kept = len(paths) == 2 && paths[0] == "earlier.exe" && paths[1] == "late.exe"
+			destroy_finish(p.dialog)
+		}, &probe)
+	testing.expect(t, probe.kept, "an earlier uninstall and a late failed uninstall both keep their files for removal")
+	testing.expect(t, d.job == nil && d.watch_ended == nil && d.leftovers.count == 0)
 }
 
 @(test)

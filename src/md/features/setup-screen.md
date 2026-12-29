@@ -30,7 +30,7 @@ glance; the eye had nowhere to go first; the vendor was a line of small grey wor
 - **A footer for the maker and the acts.** Under a hairline: "By <mark> <vendor>" on the left (the same signature as
   the sites' foot), what closes and what installs on the right. The mark's PNG is the program's (the vendor is the
   program's identity, not the toolkit's); its texture is the install's (`prefs_page.install_vendor_mark`: made once,
-  freed by `install_end`), so a window that opens again makes none twice and no program frees it by hand.
+  freed by `install_end_begin`), so a window that opens again makes none twice and no program frees it by hand.
 - **A copy from the Nix store has a screen of its own.** Under the hero, the rest of the dialog is Nix's snowflake on
   a disc of Nix's two blues, "Managed by Nix", why there is nothing to do here, and the store path: it cannot be read
   as an install that failed. What an earlier install left, if any, can still go from the details.
@@ -53,6 +53,16 @@ The view and the settings page use the pool that UI initialization already start
 can start the pool before it opens.
 A view can also take over a controller with supplied facts. Only a controller started by Setup requests a watch.
 If the pool refuses the watch, `update` retries while the controller is open. Closing cancels the retry.
+
+On shutdown, the interface thread first closes the post queue and stops building the window. It detaches the
+dialog's view and wake links, removes the preference observer, and releases the vendor mark before the renderer goes.
+Retiring a watch does not wait for startup or for a native callback. A callback already in flight keeps a counted
+link until it returns, so destroying the State does not leave it with a dangling pointer.
+
+The shutdown worker takes exclusive access to the same installation object. It waits for the setup job and the
+retired watches, then frees the dialog with the owner's allocator. An uninstall can report files for removal
+after the last frame. Collect those files before scheduling removal, even if the uninstall reported an error.
+Keep the requested launch path until the application releases its single instance.
 
 - The settings' Installation page (`src/setup/page.fm`) keeps its own denser layout: it lives inside the settings,
   which have their own header.

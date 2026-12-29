@@ -13,13 +13,15 @@
 //   if prefs_page.install_frame(&app.install) == .Launched { quit() }      each frame: the work that ended, the answer
 //   prefs_page.install_open(&app.install)                                 --setup: the setup's view now (during a build)
 //   opts.install = &app.install                                           the settings show the Installation page
-//   prefs_page.install_end(&app.install)                                  at the end, before the window's State goes
+//   prefs_page.install_end_begin(&app.install)                            after ui.post_close, before renderer destruction
+//   prefs_page.install_end_finish(&app.install)                           on a worker, with exclusive access
 //   prefs_page.install_launch(&app.install)                               last, its single instance released
 //
 // The command line (--install, --uninstall, --setup) is setup.command_of and setup.command_run.
 
 #import "std:log"
 #import "std:strings"
+base :: #import "../base"
 config :: #import "../config"
 desktop :: #import "../desktop"
 i18n :: #import "../i18n"
@@ -53,7 +55,7 @@ Install :: struct {
 	prefs:   ^config.Prefs,
 	logo:    Maybe(setup.Logo), // overrides the window's program logo, even after the modal opens
 	// the vendor's mark in the "By" line of the modal and the page (nil: the name alone): install_vendor_mark makes it,
-	// install_end frees it
+	// install_end_begin frees it
 	vendor_mark:   Maybe(setup.Logo),
 	mark_renderer: ^render.Renderer, // the renderer that holds vendor_mark's texture
 	// what the start's reading found (install_offer): the program may wait for it (its updater wants to know which copy runs)
@@ -70,6 +72,10 @@ Install :: struct {
 	following:    bool,
 	follow_again: bool,
 	watch:        int,
+	offer_task:   ui.Task_Slot,
+	follow_task:  ui.Task_Slot,
+	allocator:    Allocator,
+	ending:       bool,
 }
 
 // The program's declaration. Registers install.choice when the program did not (a value read from the file before
@@ -78,6 +84,8 @@ Install :: struct {
 // with another registry (a program that reads its settings anew), it leaves the old one's watch: call it before the old
 // registry is destroyed.
 install_init :: proc(in_: ^Install, prefs: ^config.Prefs, o: setup.Setup_Options, announcer: ^ui.Announcer = nil) {
+	if in_.ending do return
+	if in_.allocator.procedure == nil { in_.allocator = context.allocator }
 	// (a watch is an id in one registry: kept across registries it would name another observer of the new one, which
 	// install_end would then remove, and the new registry's two settings would go unfollowed)
 	if in_.watch != 0 && in_.prefs != prefs {
@@ -118,7 +126,7 @@ install_follow :: proc(in_: ^Install) {
 	// allocator, a test's tracker, would see a block it never gave)
 	j, _ := memory.new(Follow_Job, os.heap_allocator())
 	j^    = {.in_, o = in_.options, menu = config.bool_of(in_.prefs, MENU_PREF), autostart = config.bool_of(in_.prefs, AUTOSTART_PREF)}
-	ui.task(in_.state, proc(data: rawptr) {
+	ui.task_latest(in_.state, &in_.follow_task, proc(data: rawptr) {
 			j := (^Follow_Job)(data)
 			defer memory.free_all(context.temp_allocator)
 			f := setup.facts(j.o)
@@ -152,6 +160,7 @@ install_follow :: proc(in_: ^Install) {
 				install_follow(in_)
 			}
 		}, j, follow_free)
+	in_.following = ui.task_pending(&in_.follow_task)
 }
 
 @(private = "file")
@@ -186,14 +195,14 @@ Offer_Job :: struct {
 // (setup.wanted: no install, one to repair, an older one) and the user did not answer for this version. `offer` false:
 // never the modal (a test, a demo, a disposable profile); the reading still says which copy runs (known, running_it).
 install_offer :: proc(in_: ^Install, state: ^ui.State, offer: bool) {
-	if !desktop.supported() || in_.reading do return
+	if in_.ending || !desktop.supported() || in_.reading do return
 	// (the job in the heap, as install_follow's: its work makes `running` on the chores, and `lost` may free it there)
 	j, _ := memory.new(Offer_Job, os.heap_allocator())
 	choice_copy, _ := strings.clone(install_choice(in_), os.heap_allocator())
 	j^ = {.in_, o = in_.options, choice = choice_copy, .offer}
 	in_.reading = true
 	in_.state   = state
-	ui.task(state, proc(data: rawptr) {
+	ui.task_latest(state, &in_.offer_task, proc(data: rawptr) {
 			j := (^Offer_Job)(data)
 			f := setup.facts(j.o)
 			j.running_it = f.running_it
@@ -209,12 +218,12 @@ install_offer :: proc(in_: ^Install, state: ^ui.State, offer: bool) {
 			defer offer_free(j)
 			in_ := j.in_
 			in_.reading, in_.known, in_.running_it = false, true, j.running_it
-			// (Install's own copy, in the program's allocator, which install_end frees: the job's is the heap's)
-			memory.free(in_.running, context.allocator)
-			in_.running, _ = strings.clone(j.running, context.allocator)
+			memory.free(in_.running, in_.allocator)
+			in_.running, _ = strings.clone(j.running, in_.allocator)
 			if j.offer { install_open(in_) }
 			install_follow(in_)
 		}, j, offer_free)
+	in_.reading = ui.task_pending(&in_.offer_task)
 }
 
 @(private = "file")
@@ -227,9 +236,10 @@ offer_free :: proc(data: rawptr) {
 
 // The vendor's mark of the "By" line in the modal and on the Installation page, from the bytes of its PNG (a program's
 // #load), as a texture of `r`, the renderer of the windows they show in. Once: a second call does nothing, so a
-// window that opens again calls it again freely. A view already open takes it at once. install_end frees it. False:
+// window that opens again calls it again freely. A view already open takes it at once. install_end_begin frees it. False:
 // the bytes are no PNG (the "By" line names the vendor alone).
 install_vendor_mark :: proc(in_: ^Install, r: ^render.Renderer, png: []u8) -> bool {
+	if in_.ending do return false
 	if in_.mark_renderer != nil do return true
 	mark := setup.logo_make(r, png) or { return false }
 	in_.vendor_mark, in_.mark_renderer = mark, r
@@ -240,6 +250,8 @@ install_vendor_mark :: proc(in_: ^Install, r: ^render.Renderer, png: []u8) -> bo
 // Shows the setup's view now (--setup, Settings > Apps' Uninstall), in the window being built (a task's answer runs
 // in its build).
 install_open :: proc(in_: ^Install) {
+	if in_.ending do return
+	context = install_context(in_)
 	if in_.dialog.open && !in_.dialog.in_page do return
 	if in_.dialog.open { _ = setup.close(&in_.dialog, .Close) } // (the page's: the view takes it over)
 	setup.open(&in_.dialog, in_.options, in_.logo, in_.vendor_mark)
@@ -250,6 +262,8 @@ install_open :: proc(in_: ^Install) {
 // install_launch starts the installed copy. Installed, Uninstalled: the program follows what its own settings say of the
 // desktop again, if it applies them.
 install_frame :: proc(in_: ^Install) -> (ev: setup.Event) {
+	if in_.ending do return
+	context = install_context(in_)
 	// A startup offer can open before the first frame supplies the program's texture.
 	if in_.dialog.open && in_.dialog.logo != in_.logo { setup.set_logo(&in_.dialog, in_.logo) }
 	ev = setup.update(&in_.dialog, in_.options)
@@ -260,25 +274,56 @@ install_frame :: proc(in_: ^Install) -> (ev: setup.Event) {
 	return
 }
 
-// At the end of the process, before the window's State goes: what an uninstall left because this process held it is
-// deleted once it ends; the dialog's thread is waited for.
-install_end :: proc(in_: ^Install) {
+// On the interface thread, after ui.post_close and the last build, before renderer destruction.
+// Detach the installation and release its vendor mark without waiting for setup work.
+@(nonblocking)
+install_end_begin :: proc(in_: ^Install) {
+	if in_.ending do return
+	in_.ending = true
+	if in_.allocator.procedure == nil { in_.allocator = context.allocator }
 	if in_.watch != 0 && in_.prefs != nil { config.unwatch(in_.prefs, in_.watch) }
-	in_.watch, in_.state = 0, nil
-	setup.finish(&in_.dialog, in_.options)
-	setup.destroy(&in_.dialog)
+	in_.watch, in_.state, in_.prefs, in_.announcer = 0, nil, nil, nil
+	ui.task_cancel(&in_.offer_task)
+	ui.task_cancel(&in_.follow_task)
+	in_.reading, in_.following, in_.follow_again = false, false, false
+	in_.pending = .None
+	setup.destroy_begin(&in_.dialog)
 	if in_.mark_renderer != nil { setup.logo_destroy(in_.mark_renderer, &in_.vendor_mark) }
 	in_.mark_renderer = nil
-	memory.free(in_.running, context.allocator)
+}
+
+// On a worker, with exclusive access to the same Install after install_end_begin.
+// Wait for setup work, arrange deferred removal and free the installation's data with its owner's allocator.
+install_end_finish :: proc(in_: ^Install) {
+	assert(in_.ending, "install_end_finish: call install_end_begin first")
+	base.blocking("prefs_page.install_end_finish")
+	context = install_context(in_)
+	setup.finish(&in_.dialog, in_.options)
+	setup.destroy_finish(&in_.dialog)
+	memory.free(in_.running, in_.allocator)
 	in_.running = ""
+}
+
+// Synchronous shutdown for callers outside the interface thread. Keep the State and renderer alive through this call.
+install_end :: proc(in_: ^Install) {
+	install_end_begin(in_)
+	install_end_finish(in_)
 }
 
 // Last, once the program's single instance is released: the installed copy asked for (Launched) starts. Started earlier,
 // it would find this copy still running and hand itself over to it. Nothing when none was asked for.
 install_launch :: proc(in_: ^Install) {
 	if in_.launch != "" { _ = setup.launch(in_.launch) }
-	memory.free(in_.launch, context.allocator)
+	allocator := in_.allocator.procedure != nil ?in_.allocator: context.allocator
+	memory.free(in_.launch, allocator)
 	in_.launch = ""
+}
+
+@(private = "file")
+install_context :: proc(in_: ^Install) -> Context {
+	ctx := context
+	if in_.allocator.procedure != nil { ctx.allocator = in_.allocator }
+	return ctx
 }
 
 // The modal or the page is open: a program leaves the keyboard to it.
@@ -332,6 +377,8 @@ install_page_info :: proc(in_: ^Install) -> Page_Info {
 @(private = "file")
 install_page_build :: proc(user: rawptr, em: f32) {
 	in_ := (^Install)(user)
+	if in_.ending do return
+	context = install_context(in_)
 	// (the modal open over the settings: the page waits for it rather than take its Dialog)
 	if in_.dialog.open && !in_.dialog.in_page do return
 	// (the program's install_frame says what happened, this frame or the next)

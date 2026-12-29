@@ -36,9 +36,13 @@ case .Launched:        quit()   // then setup.launch(d.installed) once the windo
 case .Uninstalled, .None:
 }
 
-// at the end of the process
+// On the interface thread, after the last build:
+ui.post_close(&state)
+setup.destroy_begin(&d)
+// Release the caller's logos before destroying the renderer.
+// On a worker, with exclusive access to the same Dialog:
 setup.finish(&d, cfg)
-setup.destroy(&d)
+setup.destroy_finish(&d)
 ```
 
 The dialog says where everything is: the installed program, the menu's entry, the system's record, this copy. A path
@@ -56,6 +60,13 @@ what that object makes.
 
 If a worker cannot start, Setup releases the job and shows an error. It keeps the last known installation
 state. If the first read fails, reopen Setup to retry. Setup never runs the job on the interface thread.
+
+`destroy_begin(d: ^Dialog)` closes the view and detaches its wake links. It does not wait for jobs or watches.
+`finish(d, cfg)` waits for an uninstall in progress and schedules removal of files that it left behind.
+`destroy_finish(d: ^Dialog)` waits for any remaining setup work and frees the dialog. Use the same allocator as when
+you opened the dialog. A standalone caller that can wait can use `destroy(d)` to run both destroy phases synchronously.
+If a native folder picker is open, close it before joining the shutdown worker. On macOS, keep the main event loop
+running until the panel closes. Closing the last native window also cancels the panel.
 
 ## The page of the settings
 
