@@ -74,7 +74,8 @@ worker. A paste requested after a copy reads the new selection.
 - **Posts through a counted link to the State (`ui.task_link`).** A reader lives as long as its child, longer than a
   `ui.task`: it posts through the State's task box, counted, which outlives `ui.destroy`. A post whose State is gone
   is lost, and its loss releases its reference. A raw `ui.post` with a pointer to the State would write into a State
-  freed.
+  freed. If the link or the startup task is unavailable, report failure immediately. A child without a delivery
+  path cannot report its exit and leaves the terminal in `Starting`.
 - **Three threads per child, and a chore for the start.** The reader waits in `read`; the writer waits in `write` while
   the child does not read; the keeper takes the size, `stop` and the end. The keeper is apart from the writer because a
   write that waits must still be ended: its `pty.stop` kills the child, the write fails, the reader sees the end. The

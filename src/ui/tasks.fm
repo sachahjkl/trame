@@ -44,6 +44,7 @@ chores :: proc() -> ^tasks.Pool {
 		context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
 		_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 		p := memory.new(tasks.Pool, context.allocator) or_else nil
+		if p == nil do return nil
 		tasks.start(p, {threads = CHORES_THREADS, grow = CHORES_GROW, submission_capacity = POST_CAPACITY_DEFAULT})
 		if item_selection_reclaim_pending() { _ = tasks.add(p, item_selection_reclaim, nil) }
 		#if target.OS == .Windows { platform.clipboard_worker_start() }
@@ -93,24 +94,28 @@ chores_stop :: proc(bound := CHORES_STOP_BOUND) -> (all: bool) {
 // Where the tasks of a State post their results: shared by the State and its tasks (counted), so that a task ending after
 // ui.destroy finds it shut instead of a State freed.
 Task_Box :: struct {
-	reads: collections.Map(string, ^Shared_Read),
-	lock:  sync.Mutex,
-	s:     ^State, // nil once shut
-	refs:  int, // (atomic) the State's and each task's: never under the lock, which a task holds while it posts
+	reads:     collections.Map(string, ^Shared_Read),
+	lock:      sync.Mutex,
+	s:         ^State, // nil once shut
+	refs:      int, // (atomic) the State's and each task's: never under the lock, which a task holds while it posts
+	allocator: Allocator,
 }
 
 @(private)
-task_box_of :: proc(s: ^State) -> ^Task_Box {
+task_box_of :: proc(s: ^State, allocator: Allocator = os.heap_allocator()) -> ^Task_Box {
+	if s == nil do return nil
 	if s.task_box == nil {
-		s.task_box  = (memory.new(Task_Box, os.heap_allocator()) or_else nil)
-		s.task_box^ = {.s, refs = 1}
+		box := memory.new(Task_Box, allocator) or_else nil
+		if box == nil do return nil
+		box^       = {.s, refs = 1, .allocator}
+		s.task_box = box
 	}
 	return s.task_box
 }
 
 @(private)
 task_box_release :: proc(b: ^Task_Box) {
-	if intrinsics.atomic_sub(&b.refs, 1) == 1 { memory.free(b, os.heap_allocator()) }
+	if intrinsics.atomic_sub(&b.refs, 1) == 1 { memory.free(b, b.allocator) }
 }
 
 // ui.destroy: the queue closed first (a task blocked on a full one, the box's lock held, gives up), then the box shut.
@@ -134,12 +139,13 @@ task_box_shut :: proc(s: ^State) {
 
 @(private = "file")
 Task :: struct {
-	box:    ^Task_Box,
-	work:   tasks.Work,
-	done:   Post_Proc,
-	lost:   tasks.Work,
-	data:   rawptr,
-	ticket: ^Task_Ticket,
+	box:       ^Task_Box,
+	work:      tasks.Work,
+	done:      Post_Proc,
+	lost:      tasks.Work,
+	data:      rawptr,
+	ticket:    ^Task_Ticket,
+	allocator: Allocator,
 }
 
 @(private)
@@ -163,7 +169,9 @@ view_task_latest :: proc(v: ^View, purpose: string, work: tasks.Work, done: Post
 	assert(purpose != "" && lost != nil, "view_task_latest: give a purpose and a disposal callback")
 	r := v.record
 	if r.owner == nil || r.machine.state == .Closed { lost(data); return }
-	task_latest(r.owner, view_request_slot(r, purpose), work, done, data, lost, urgent)
+	slot := view_request_slot(r, purpose)
+	if slot == nil { lost(data); return }
+	task_latest(r.owner, slot, work, done, data, lost, urgent)
 }
 
 @(private)
@@ -177,7 +185,11 @@ view_request_slot :: proc(r: ^View_Record, purpose: string) -> ^Task_Slot {
 	ctx := context
 	ctx.allocator = r.allocator
 	context       = ctx
-	_ = collections.append(&r.requests, View_Request {purpose = strings.clone(purpose, r.allocator) or_else ""})
+	name         := strings.clone(purpose, r.allocator) or { return nil }
+	if collections.append(&r.requests, View_Request { purpose = name }) != .None {
+		memory.free(name, r.allocator)
+		return nil
+	}
 	return &r.requests.data[r.requests.count - 1].slot
 }
 
@@ -194,11 +206,12 @@ Task_Ticket :: struct {
 	deliver_if: proc(data: rawptr) -> bool,
 	refs:       int,
 	cancelled:  int,
+	allocator:  Allocator,
 }
 
 @(private)
 task_ticket_release :: proc(ticket: ^Task_Ticket) {
-	if ticket != nil && intrinsics.atomic_sub(&ticket.refs, 1) == 1 { memory.free(ticket, os.heap_allocator()) }
+	if ticket != nil && intrinsics.atomic_sub(&ticket.refs, 1) == 1 { memory.free(ticket, ticket.allocator) }
 }
 
 // The worker can outlive the slot and the application data that contained it.
@@ -213,17 +226,26 @@ task_cancel :: proc(slot: ^Task_Slot) {
 
 // The slot holds the last reference after delivery or disposal, even if the worker never posted.
 task_pending :: proc(slot: ^Task_Slot) -> bool {
-	return slot.ticket != nil && intrinsics.atomic_load(&slot.ticket.refs) > 1
+	ticket := slot.ticket
+	if ticket == nil do return false
+	if ticket.read != nil do return intrinsics.atomic_load(&ticket.read.dropped) == 0
+	return intrinsics.atomic_load(&ticket.refs) > 1
 }
 
 // The worker can reject an unchanged result before waking the window. In that case lost disposes of it.
 task_latest :: proc(s: ^State, slot: ^Task_Slot, work: tasks.Work, done: Post_Proc, data: rawptr, lost: tasks.Work, urgent: bool = false, deliver_if: proc(data: rawptr) -> bool = nil) {
+	task_latest_on(s, slot, work, done, data, lost, urgent, deliver_if, intrinsics.atomic_load(&chores_pool), os.heap_allocator())
+}
+
+@(private)
+task_latest_on :: proc(s: ^State, slot: ^Task_Slot, work: tasks.Work, done: Post_Proc, data: rawptr, lost: tasks.Work, urgent: bool, deliver_if: proc(data: rawptr) -> bool, queue: ^tasks.Pool, allocator: Allocator) {
 	assert(done != nil && lost != nil, "task_latest: give both the delivery and disposal callbacks")
 	task_cancel(slot)
-	ticket     := memory.new(Task_Ticket, os.heap_allocator()) or_else nil
-	ticket^     = {refs = 2, .deliver_if}
+	ticket := memory.new(Task_Ticket, allocator) or_else nil
+	if ticket == nil { lost(data); return }
+	ticket^     = {refs = 1, .deliver_if, .allocator}
 	slot.ticket = ticket
-	task_submit(s, work, done, data, lost, ticket, urgent)
+	task_submit(s, work, done, data, lost, slot, urgent, queue = queue, allocator = allocator)
 }
 
 // `work(data)` on the chores, then `done(data, 0)` on the interface's thread of `s` at the start of its next build.
@@ -236,39 +258,63 @@ task :: proc(s: ^State, work: tasks.Work, done: Post_Proc, data: rawptr, lost: t
 }
 
 @(private)
-task_submit :: proc(s: ^State, work: tasks.Work, done: Post_Proc, data: rawptr, lost: tasks.Work, ticket: ^Task_Ticket, urgent: bool, priority: ^tasks.Priority = nil) -> bool {
-	b := task_box_of(s)
-	intrinsics.atomic_add(&b.refs, 1)
-	t     := (memory.new(Task, os.heap_allocator()) or_else nil)
-	t^     = {b, work, done, lost, data, ticket}
-	queue := intrinsics.atomic_load(&chores_pool)
-	if tasks.submit(queue, task_run, t, { .urgent, .priority }) do return true
-	task_end(t, false)
+task_submit :: proc(s: ^State, work: tasks.Work, done: Post_Proc, data: rawptr, lost: tasks.Work, slot: ^Task_Slot, urgent: bool, priority: ^tasks.Priority = nil, queue: ^tasks.Pool = intrinsics.atomic_load(&chores_pool), allocator: Allocator = os.heap_allocator()) -> bool {
+	// A shared read belongs to all its listeners. Only its initial refusal cancels this listener.
+	ticket := slot != nil && slot.ticket != nil && slot.ticket.read == nil ?slot.ticket: nil
+	value  := Task {box = task_box_of(s, allocator), .work, .done, .lost, .data, .ticket, .allocator}
+	t      := task_new(value)
+	if t != nil && tasks.submit(queue, task_run, t, { .urgent, .priority }) do return true
+	// A refusal must detach the slot before lost can start another request.
+	if slot != nil { task_cancel(slot) }
+	if t != nil {
+		task_end(t, false)
+	} else if lost != nil {
+		lost(data)
+	}
 	return false
+}
+
+@(private = "file")
+task_new :: proc(value: Task) -> ^Task {
+	if value.box == nil do return nil
+	t := memory.new(Task, value.allocator) or_else nil
+	if t == nil do return nil
+	t^ = value
+	intrinsics.atomic_add(&value.box.refs, 1)
+	if value.ticket != nil { intrinsics.atomic_add(&value.ticket.refs, 1) }
+	return t
 }
 
 // From a thread of the program's own that holds a reference to `box` (a watching thread): `done(data, 0)` at the start of
 // its State's next build, on its interface's thread; `lost(data)` instead when that State is gone (nil: nothing). Any
 // thread.
 @(private)
-task_post :: proc(box: ^Task_Box, done: Post_Proc, data: rawptr, lost: tasks.Work = nil) {
-	intrinsics.atomic_add(&box.refs, 1)
-	t := (memory.new(Task, os.heap_allocator()) or_else nil)
-	t^ = {box, nil, done, lost, data, nil}
+task_post :: proc(box: ^Task_Box, done: Post_Proc, data: rawptr, lost: tasks.Work = nil, allocator: Allocator = os.heap_allocator()) {
+	t := task_new({.box, .done, .lost, .data, .allocator})
+	if t == nil {
+		if lost != nil { lost(data) }
+		return
+	}
 	task_run(t)
 }
 
 // A link from a thread of the program's own (a reader that lives as long as a child) to the interface's thread of `s`.
 // The link is counted: it outlives `s`. After ui.destroy, a post through it is lost (`lost` runs), never run on a
-// State freed. Take it on the interface's thread; post and release it from any thread. Each task_link is one release.
+// State freed. Take it on the interface's thread; post and release it from any thread. Nil if `s` is nil or allocation fails.
 task_link :: proc(s: ^State) -> ^Task_Box {
-	b := task_box_of(s)
+	return task_link_allocated(s, os.heap_allocator())
+}
+
+@(private)
+task_link_allocated :: proc(s: ^State, allocator: Allocator) -> ^Task_Box {
+	b := task_box_of(s, allocator)
+	if b == nil do return nil
 	intrinsics.atomic_add(&b.refs, 1)
 	return b
 }
 
 // `done(data, 0)` at the start of the next build of the link's State, on its interface's thread; `lost(data)` instead
-// when that State is gone, or goes before the answer runs (nil: nothing). Any thread.
+// if the link is nil or the answer cannot run (nil: nothing). Any thread.
 task_link_post :: proc(link: ^Task_Box, done: Post_Proc, data: rawptr, lost: tasks.Work = nil) {
 	task_post(link, done, data, lost)
 }
@@ -336,7 +382,7 @@ task_end :: proc(t: ^Task, delivered: bool) {
 	if !delivered && t.lost != nil { t.lost(t.data) }
 	task_ticket_release(t.ticket)
 	task_box_release(t.box)
-	memory.free(t, os.heap_allocator())
+	memory.free(t, t.allocator)
 }
 
 ////////////////////////////////

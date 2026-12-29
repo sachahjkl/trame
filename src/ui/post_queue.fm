@@ -138,25 +138,23 @@ post_queue_set_owner :: proc(q: ^Post_Queue, thread_id: int) { intrinsics.atomic
 
 post_queue_set_wake_user :: proc(q: ^Post_Queue, user: rawptr) { intrinsics.atomic_store(&q.wake_user, user) }
 
-// Posts a call from any thread. False when the queue is closed, or full with Fail. A Block push waits for space as
+// Posts a call from any thread. False if the queue is closed, is full with Fail, or cannot grow. A Block push waits for space as
 // long as it takes (until a drain or post_queue_close).
 post_queue_push :: proc(q: ^Post_Queue, fn: Post_Proc, data: rawptr = nil, word: u64 = 0, grow: bool = false) -> bool {
 	m := Post_Message {fn, data, word}
 	if q.slots == nil || intrinsics.atomic_load(&q.closed) { pq_refuse(q); return false } // (no slots: destroyed, or never made)
 	// once something spilled, every push spills until the owner took the list: a producer's later messages may not
 	// overtake its earlier ones by going into the ring
-	if intrinsics.atomic_load(&q.spill_count) > 0 { pq_spill(q, m); pq_accepted(q); return true }
+	if intrinsics.atomic_load(&q.spill_count) > 0 do return pq_push_spilled(q, m)
 	if pq_try_push(q, m) { pq_accepted(q); return true }
 	// A service that the window must stop cannot wait for this same window to make room.
-	if grow { pq_spill(q, m); pq_accepted(q); return true }
+	if grow do return pq_push_spilled(q, m)
 	switch q.overflow {
 	case .Fail:
 		pq_refuse(q)
 		return false
 	case .Grow:
-		pq_spill(q, m)
-		pq_accepted(q)
-		return true
+		return pq_push_spilled(q, m)
 	case .Drop_Oldest:
 		for {
 			if old, ok := pq_pop(q); ok { pq_drop(q, old) }
@@ -165,9 +163,7 @@ post_queue_push :: proc(q: ^Post_Queue, fn: Post_Proc, data: rawptr = nil, word:
 		}
 	case .Block:
 		if sync.current_thread_id() == intrinsics.atomic_load(&q.owner) {
-			pq_spill(q, m)
-			pq_accepted(q)
-			return true
+			return pq_push_spilled(q, m)
 		}
 		intrinsics.atomic_add(&q.stats.blocked, 1)
 		intrinsics.atomic_add(&q.waiting, 1)
@@ -304,18 +300,27 @@ pq_pop :: proc(q: ^Post_Queue) -> (m: Post_Message, ok: bool) {
 	}
 }
 
+@(private = "file")
+pq_push_spilled :: proc(q: ^Post_Queue, m: Post_Message) -> bool {
+	if !pq_spill(q, m) { pq_refuse(q); return false }
+	pq_accepted(q)
+	return true
+}
+
 // Appends to the spill list, or to the ring when the owner emptied the list meanwhile and the ring has room again.
 @(private = "file")
-pq_spill :: proc(q: ^Post_Queue, m: Post_Message) {
+pq_spill :: proc(q: ^Post_Queue, m: Post_Message) -> bool {
 	sync.mutex_lock(&q.spill_lock)
 	defer sync.mutex_unlock(&q.spill_lock)
+	if intrinsics.atomic_load(&q.closed) do return false
 	if q.spill.count == 0 && pq_try_push(q, m) {
 		// (pushed into the ring under the lock: no spilled message of anyone is waiting, the order holds)
-		return
+		return true
 	}
-	_ = collections.append(&q.spill, m)
+	if collections.append(&q.spill, m) != .None do return false
 	intrinsics.atomic_store(&q.spill_count, q.spill.count)
 	intrinsics.atomic_add(&q.stats.spilled, 1)
+	return true
 }
 
 @(private = "file")

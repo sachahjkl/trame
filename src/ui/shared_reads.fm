@@ -12,11 +12,12 @@ Shared_Done :: proc(user, result: rawptr)
 
 Shared_Read :: struct {
 	refs, cancelled, dropped: int,
-	priority: tasks.Priority,
-	key:      string,
-	work:     Shared_Work,
-	data:     rawptr,
-	release:  tasks.Work,
+	priority:  tasks.Priority,
+	key:       string,
+	work:      Shared_Work,
+	data:      rawptr,
+	release:   tasks.Work,
+	allocator: Allocator,
 	// Only the interface thread follows the links below.
 	box:         ^Task_Box,
 	first, last: ^Task_Ticket,
@@ -29,8 +30,8 @@ read_cancelled :: proc(read: ^Shared_Read) -> bool {
 @(private)
 read_release :: proc(r: ^Shared_Read) {
 	if intrinsics.atomic_sub(&r.refs, 1) != 1 do return
-	memory.free(r.key, os.heap_allocator())
-	memory.free(r, os.heap_allocator())
+	memory.free(r.key, r.allocator)
+	memory.free(r, r.allocator)
 }
 
 @(private)
@@ -91,26 +92,37 @@ read_answer :: proc(data: rawptr, _: u64) {
 
 // The first job owns the shared reply. Dispose of an unused duplicate request immediately.
 task_shared :: proc(s: ^State, slot: ^Task_Slot, key: string, work: Shared_Work, data: rawptr, release: tasks.Work, done: Shared_Done, user: rawptr, urgent: bool = false) {
+	task_shared_allocated(s, slot, key, work, data, release, done, user, urgent, os.heap_allocator())
+}
+
+@(private)
+task_shared_allocated :: proc(s: ^State, slot: ^Task_Slot, key: string, work: Shared_Work, data: rawptr, release: tasks.Work, done: Shared_Done, user: rawptr, urgent: bool, allocator: Allocator) {
 	assert(key != "" && work != nil && release != nil && done != nil)
 	ctx := context
-	ctx.allocator = os.heap_allocator()
+	ctx.allocator = allocator
 	context       = ctx
-	box := task_box_of(s)
-	r   := collections.get(&box.reads, key) or_else nil
+	box := task_box_of(s, allocator)
+	if box == nil { task_cancel(slot); release(data); return }
+	r := collections.get(&box.reads, key) or_else nil
 	if r != nil && intrinsics.atomic_load(&r.dropped) != 0 {
 		collections.remove(&box.reads, r.key)
 		read_finish(r, false)
 		r = nil
 	}
+	t := memory.new(Task_Ticket, allocator) or_else nil
+	if t == nil { task_cancel(slot); release(data); return }
 	start := r == nil
 	if start {
-		r  = memory.new(Shared_Read) or_else nil
-		r^ = {refs = 2, key = strings.clone(key) or_else "", .box, .work, .data, .release}
-		_  = collections.set(&box.reads, r.key, r)
+		r = shared_read_new(box, key, work, data, release, allocator)
+		if r == nil {
+			memory.free(t, allocator)
+			task_cancel(slot)
+			release(data)
+			return
+		}
 	}
 	assert(r.work == work && r.release == release, "task_shared: one key must identify one job type")
-	t := memory.new(Task_Ticket) or_else nil
-	t^ = {refs = 2, read = r, .done, .user, prev = r.last}
+	t^ = {refs = 2, read = r, .done, .user, prev = r.last, .allocator}
 	if r.last != nil { r.last.next = t } else { r.first = t }
 	r.last = t
 	// Replace only after subscribing: a refresh of the same key must not cancel its own worker.
@@ -118,12 +130,27 @@ task_shared :: proc(s: ^State, slot: ^Task_Slot, key: string, work: Shared_Work,
 	slot.ticket = t
 	if urgent { tasks.promote(&r.priority) }
 	if start {
-		task_submit(s, read_work, read_answer, r, read_lost, nil, urgent, &r.priority)
+		task_submit(s, read_work, read_answer, r, read_lost, slot, urgent, &r.priority, allocator = allocator)
 	} else { release(data) }
+}
+
+@(private = "file")
+shared_read_new :: proc(box: ^Task_Box, key: string, work: Shared_Work, data: rawptr, release: tasks.Work, allocator: Allocator) -> ^Shared_Read {
+	owned_key := strings.clone(key, allocator) or { return nil }
+	r         := memory.new(Shared_Read, allocator) or_else nil
+	if r != nil && collections.set(&box.reads, owned_key, r) == .None {
+		r^ = {refs = 2, key = owned_key, .box, .work, .data, .release, .allocator}
+		return r
+	}
+	memory.free(r, allocator)
+	memory.free(owned_key, allocator)
+	return nil
 }
 
 view_task_shared :: proc(v: ^View, purpose, key: string, work: Shared_Work, data: rawptr, release: tasks.Work, done: Shared_Done, user: rawptr, urgent: bool = false) {
 	r := v.record
 	if r.owner == nil || r.machine.state == .Closed { release(data); return }
-	task_shared(r.owner, view_request_slot(r, purpose), key, work, data, release, done, user, urgent)
+	slot := view_request_slot(r, purpose)
+	if slot == nil { release(data); return }
+	task_shared(r.owner, slot, key, work, data, release, done, user, urgent)
 }

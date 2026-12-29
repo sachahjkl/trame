@@ -22,7 +22,6 @@ fmt :: #import "std:format"
 #import "std:math"
 #import "std:slice"
 #import "std:strings"
-#import "std:sync"
 i18n :: #import "../i18n"
 lucide :: #import "../lucide"
 #import "../platform"
@@ -494,7 +493,7 @@ palette_open_over :: proc(p: ^Command_Palette, typed: string, over: ^State) {
 		p.fresh, p.sel, p.sel_moved, p.reveal, p.owner = true, 0, false, true, over
 		// (the sources' answers go to the window it is over: a link kept from another window, which may close, would
 		// refuse them)
-		if p.link != nil && p.link.box != task_box_of(p.owner) { palette_unlink(p) }
+		if p.link != nil && p.link.box != p.owner.task_box { palette_unlink(p) }
 		p.ranked.valid = false
 		fm_memory.free(p.text, context.allocator)
 		p.text, p.query, p.prefix = "", "", .None
@@ -721,10 +720,12 @@ palette_source_index :: proc(p: ^Command_Palette, src: ^Palette_Source) -> int {
 @(private = "file")
 palette_link_of :: proc(p: ^Command_Palette) -> ^Palette_Link {
 	if p.link == nil {
-		box := task_box_of(p.owner != nil ?p.owner: gs())
-		intrinsics.atomic_add(&box.refs, 1)
-		p.link  = (fm_memory.new(Palette_Link, os.heap_allocator()) or_else nil)
-		p.link^ = {.p, refs = 1, thread = rawptr(&current), .box}
+		heap := os.heap_allocator()
+		link := fm_memory.new(Palette_Link, heap) or { return nil }
+		box  := task_link(p.owner != nil ?p.owner: gs())
+		if box == nil { fm_memory.free(link, heap); return nil }
+		link^  = {.p, refs = 1, thread = rawptr(&current), .box}
+		p.link = link
 	}
 	return p.link
 }
@@ -769,23 +770,23 @@ Palette_End :: struct {
 // of and the answer freed here, so nothing is left behind at a program's end.
 @(private = "file")
 palette_end_post :: proc(q: Palette_Question, kind: Palette_End_Kind, a: ^Palette_Answer, message: string) {
-	heap     := os.heap_allocator()
-	e        := (fm_memory.new(Palette_End, heap) or_else nil)
+	heap := os.heap_allocator()
+	e := fm_memory.new(Palette_End, heap) or {
+		if a != nil { palette_answer_free(a) }
+		palette_link_release(q.link)
+		return
+	}
 	e^        = {.q, .kind, message = (strings.clone(message, heap) or_else "")}
 	e.q.query = "" // (the palette's string: it can be gone by then)
 	if a != nil {
 		e.answer = a^
 		a^       = {}
 	}
-	b      := q.link.box
-	posted := false
-	sync.mutex_lock(&b.lock)
-	if b.s != nil { posted = post_state(b.s, palette_end_run, e) }
-	sync.mutex_unlock(&b.lock)
-	if !posted {
-		palette_link_release(q.link)
-		palette_end_free(e)
-	}
+	task_link_post(q.link.box, palette_end_run, e, proc(d: rawptr) {
+			e := (^Palette_End)(d)
+			palette_link_release(e.q.link)
+			palette_end_free(e)
+		})
 }
 
 // (on the interface's thread, at a build)
@@ -903,6 +904,7 @@ palette_follow_close :: proc(p: ^Command_Palette) {
 palette_ask :: proc(p: ^Command_Palette) {
 	language := i18n.version()
 	link     := palette_link_of(p)
+	if link == nil { gs().anim_busy = true; return }
 
 	for src, i in collections.to_slice(&p.sources) {
 		if !palette_in_scope(p.prefix, src.prefix, src.plain) || src.read == nil { continue }
@@ -961,11 +963,12 @@ palette_state_free :: proc(st: ^Palette_Source_State) {
 @(private = "file")
 palette_rank_start :: proc(p: ^Command_Palette) {
 	if palette_ranked_current(p) do return
+	link := palette_link_of(p)
+	if link == nil { gs().anim_busy = true; return }
+	j      := fm_memory.new(Palette_Job, os.heap_allocator()) or { gs().anim_busy = true; return }
 	memory := palette_memory(p)
 	fm_memory.free(p.ranked.text, context.allocator)
 	p.ranked  = {valid = true, text = (strings.clone(p.text, context.allocator) or_else ""), generation = p.generation, memory_version = memory.version}
-	link     := palette_link_of(p)
-	j        := (fm_memory.new(Palette_Job, os.heap_allocator()) or_else nil)
 	a        := ui_arena_allocator(&j.arena)
 	p.serial += 1
 	j.link, j.serial, j.prefix, j.query = link, p.serial, p.prefix, (strings.clone(p.query, a) or_else "")

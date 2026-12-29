@@ -161,11 +161,16 @@ lock, got := fsx.file_lock(path, 10 * time.Second)   // Locked, Busy (another ho
 defer fsx.file_unlock(&lock)                         // a lock not held: nothing
 ```
 
-One process at a time holds the lock of `path`; the file is made when it is not there, and it stays. Linux takes
+One process at a time holds the lock of `path`. The file stays in place after use. Linux and macOS take
 `flock` on the open file, so two opens in one process exclude each other too; Windows takes `LockFileEx` on its first
 byte. The system lets go when the process ends, crashed or not. The wait tries again every `LOCK_POLL` (50 ms); 0 is one
 try. Other systems take no lock: `Locked` at once. It waits on the system: call it from a task, or at a start before any
 window. `setup.adopt_earlier` holds one while it moves a program's folders.
+
+On macOS, use a directory you control. Trame creates the lock file with mode `0600`.
+It rejects symbolic links at the file name, multiple hard links, other owners and group or public permissions.
+The descriptor closes on `exec`. If another holder owns the lock, the result is `Busy`. Other errors return `Failed`.
+Do not delete or replace the file while processes use it.
 
 ## Folders followed
 

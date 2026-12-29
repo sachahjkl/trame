@@ -95,6 +95,95 @@ gated :: proc(data: rawptr) {
 }
 
 @(test)
+task_ownership_submissions_survive_ready_allocation_failure :: proc(t: ^testing.T) {
+	for newest in [false, true] {
+		pool: Pool
+		empty := memory.arena_make(nil)
+		pool.ready.allocator = memory.fixed_arena_allocator(&empty)
+		start(&pool, {threads = 1, submission_capacity = 2, newest_first = newest})
+		log: Log
+		defer collections.destroy(&log.order)
+		first, second := Entry {&log, 1}, Entry {&log, 2}
+		priority: Priority
+		sync.mutex_lock(&pool.lock)
+		one := submit(&pool, note, &first, {priority = &priority})
+		two := submit(&pool, note, &second, {urgent = true})
+		// The watcher cannot take ownership when the queue refuses to grow.
+		submissions_admit(&pool)
+		held := pool.submission_tail == 0 && pool.promotable == 0 && !submit(&pool, note, &first)
+		sync.mutex_unlock(&pool.lock)
+		testing.expect(t, one && two && held)
+		testing.expect(t, wait_rest(&pool, WAIT))
+		testing.expect(t, stop(&pool))
+		if testing.expect_value(t, log.order.count, 2) {
+			testing.expect_value(t, log.order.data[0], 1)
+			testing.expect_value(t, log.order.data[1], 2)
+		}
+		testing.expect_value(t, pool.promotable, 0)
+	}
+}
+
+@(test)
+task_ownership_stop_resolves_each_accepted_submission_once :: proc(t: ^testing.T) {
+	Outcome :: struct { ran, lost: int }
+	run :: proc(data: rawptr) { (^Outcome)(data).ran += 1 }
+
+	discard :: proc(data: rawptr) { (^Outcome)(data).lost += 1 }
+	results: [32]Outcome
+	pool: Pool
+	empty := memory.arena_make(nil)
+	pool.ready.allocator = memory.fixed_arena_allocator(&empty)
+	start(&pool, {threads = 1, submission_capacity = len(results)})
+
+	for &result in results { testing.expect(t, submit(&pool, run, &result)) }
+
+	testing.expect(t, stop(&pool, discard))
+
+	for result in results { testing.expect_value(t, result.ran + result.lost, 1) }
+}
+
+@(test)
+task_ownership_refusal_and_accepted_timers :: proc(t: ^testing.T) {
+	empty := memory.arena_make(nil)
+	fail  := memory.fixed_arena_allocator(&empty)
+	log: Log
+	defer collections.destroy(&log.order)
+	entry := Entry {&log, 7}
+	pool: Pool
+	pool.ready.allocator, pool.timed.allocator = fail, fail
+	start(&pool, {threads = 1})
+	priority: Priority
+	testing.expect(t, !add(&pool, note, &entry))
+	testing.expect(t, !add(&pool, note, &entry, {urgent = true, priority = &priority}))
+	testing.expect(t, !add(&pool, note, &entry, {after_ms = 1}))
+	job := Job {work = note, data = &entry}
+	testing.expect(t, !job_ask(&pool, &job) && !job_busy(&pool, &job))
+	testing.expect(t, stop(&pool, note))
+	testing.expect_value(t, log.order.count, 0)
+	testing.expect_value(t, pool.promotable, 0)
+
+	timer: Pool
+	timer.ready.allocator = fail
+	start(&timer, {})
+	testing.expect(t, add(&timer, note, &entry, {after_ms = 10}))
+	testing.expect_value(t, pump(&timer, true), 1)
+	testing.expect(t, stop(&timer, note))
+	testing.expect_value(t, log.order.count, 1)
+}
+
+@(test)
+task_ownership_missing_worker_storage_refuses_work :: proc(t: ^testing.T) {
+	testing.expect(t, !add(nil, note, nil) && !submit(nil, note, nil))
+	pool: Pool
+	empty := memory.arena_make(nil)
+	pool.threads.allocator = memory.fixed_arena_allocator(&empty)
+	start(&pool, {threads = 1, submission_capacity = 1})
+	testing.expect(t, !submit(&pool, note, nil))
+	testing.expect(t, !add(&pool, note, nil))
+	testing.expect(t, stop(&pool, bound = WAIT))
+}
+
+@(test)
 submissions_are_bounded_and_wait_rest_drains_them :: proc(t: ^testing.T) {
 	log: Log
 	defer collections.destroy(&log.order)

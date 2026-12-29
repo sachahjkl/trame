@@ -1,0 +1,164 @@
+#+build darwin
+#module fsx
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+#import "std:testing"
+#import "std:text/strconv"
+time :: #import "std:temporal"
+#import "std:threads"
+
+@(private = "file") LOCK_CHILD_DIR_ENV :: "TRAME_FSX_DARWIN_LOCK_CHILD_DIR"
+@(private = "file") LOCK_CHILD_LIMIT :: 8 * time.Second
+// A test filter that selects nothing exits with zero.
+@(private = "file") LOCK_CHILD_CHECKED :: 42
+
+@(private = "file")
+lock_test_dir :: proc(t: ^testing.T) -> string {
+	dir, err := os.make_directory_temp("", "trame-fsx-lock-*", context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return ""
+	return dir
+}
+
+@(private = "file")
+lock_test_start :: proc(t: ^testing.T, dir: string, arg: string = "") -> (child: os.Process, ok: bool) {
+	exe, err := os.executable_path(context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return {}, false
+
+	// Use default descriptor inheritance so the spawn cannot hide a missing close-on-exec.
+	child, err = os.process_start({
+			command = {exe, arg},
+			env     = {fmt.temp("{}={}", testing.TEST_FILTER_VARIABLE, t.name), fmt.temp("{}={}", LOCK_CHILD_DIR_ENV, dir)},
+		})
+	return child, testing.expect_value(t, err, os.Error.None)
+}
+
+@(private = "file")
+lock_test_close :: proc(t: ^testing.T, child: ^os.Process) {
+	if _, err := os.process_wait(child, 0); err == .Timeout {
+		if testing.expect_value(t, os.process_kill(child), os.Error.None) {
+			_, wait_err := os.process_wait(child, LOCK_CHILD_LIMIT)
+			testing.expect_value(t, wait_err, os.Error.None)
+		}
+	}
+	testing.expect_value(t, os.process_close(child), os.Error.None)
+}
+
+@(private = "file")
+lock_test_wait :: proc(t: ^testing.T, child: ^os.Process, code: int) -> bool {
+	state, err := os.process_wait(child, LOCK_CHILD_LIMIT)
+	if !testing.expect_value(t, err, os.Error.None) do return false
+	return testing.expect_value(t, state.exit_code, code)
+}
+
+@(private = "file")
+lock_test_wait_ready :: proc(t: ^testing.T, child: ^os.Process, ready: string) -> bool {
+	start := time.monotonic_now()
+
+	for time.monotonic_since(start) < LOCK_CHILD_LIMIT {
+		if os.exists(ready) do return true
+		_, err := os.process_wait(child, 0)
+		if !testing.expect(t, err == .Timeout, "the owner stays alive until it publishes readiness") do return false
+		threads.sleep(10 * time.Millisecond)
+	}
+
+	return testing.expect(t, false, "the owner publishes readiness before the deadline")
+}
+
+@(test)
+darwin_file_lock_excludes_another_process :: proc(t: ^testing.T) {
+	if dir := os.get_env(LOCK_CHILD_DIR_ENV, context.temp_allocator); dir != "" {
+		lock, result := file_lock(fmt.temp("{}/lock", dir), 0)
+		file_unlock(&lock)
+		if testing.expect_value(t, result, Lock_Result.Busy) do darwin._exit(LOCK_CHILD_CHECKED)
+		return
+	}
+
+	dir := lock_test_dir(t)
+	if dir == "" do return
+	defer _ = os.remove_all(dir)
+	lock, result := file_lock(fmt.temp("{}/lock", dir), 0)
+	if !testing.expect_value(t, result, Lock_Result.Locked) do return
+	defer file_unlock(&lock)
+
+	child, started := lock_test_start(t, dir)
+	if !started do return
+	defer lock_test_close(t, &child)
+	_ = lock_test_wait(t, &child, LOCK_CHILD_CHECKED)
+}
+
+@(test)
+darwin_file_lock_recovers_after_owner_kill :: proc(t: ^testing.T) {
+	if dir := os.get_env(LOCK_CHILD_DIR_ENV, context.temp_allocator); dir != "" {
+		lock, result := file_lock(fmt.temp("{}/lock", dir), 0)
+		if !testing.expect_value(t, result, Lock_Result.Locked) do return
+		defer file_unlock(&lock)
+
+		ready := fmt.temp("{}/ready", dir)
+		if !testing.expect_value(t, os.write_entire_file(ready, nil), os.Error.None) do return
+
+		// If the parent disappears, the fixture must not hold the lock indefinitely.
+		start := time.monotonic_now()
+
+		for os.exists(ready) && time.monotonic_since(start) < 2 * LOCK_CHILD_LIMIT {
+			threads.sleep(10 * time.Millisecond)
+		}
+
+		return
+	}
+
+	dir := lock_test_dir(t)
+	if dir == "" do return
+	defer _ = os.remove_all(dir)
+	child, started := lock_test_start(t, dir)
+	if !started do return
+	defer lock_test_close(t, &child)
+
+	if !lock_test_wait_ready(t, &child, fmt.temp("{}/ready", dir)) do return
+	path        := fmt.temp("{}/lock", dir)
+	probe, busy := file_lock(path, 0)
+	file_unlock(&probe)
+	if !testing.expect_value(t, busy, Lock_Result.Busy) do return
+	if !testing.expect_value(t, os.process_kill(&child), os.Error.None) do return
+	if !lock_test_wait(t, &child, 128 + int(darwin.SIGKILL)) do return
+
+	lock, result := file_lock(path, 0)
+	defer file_unlock(&lock)
+	testing.expect_value(t, result, Lock_Result.Locked)
+}
+
+@(test)
+darwin_file_lock_does_not_leak_across_exec :: proc(t: ^testing.T) {
+	if dir := os.get_env(LOCK_CHILD_DIR_ENV, context.temp_allocator); dir != "" {
+		if !testing.expect_value(t, len(os.args), 2) do return
+		fd, parsed := strconv.parse_int(os.args[1], 10)
+		if !testing.expect(t, parsed && fd >= 0 && fd <= int(max(i32)), "the parent supplied its descriptor number") do return
+		path := strings.clone_to_cstring(fmt.temp("{}/lock", dir), context.temp_allocator) or_else nil
+		if !testing.expect(t, path != nil) do return
+		entry, descriptor: darwin.File_Status
+		if !testing.expect_value(t, darwin.stat(path, &entry), 0) do return
+
+		// The runtime can reuse the descriptor number for a different file.
+		if darwin.fstat(i32(fd), &descriptor) == 0 {
+			if !testing.expect(t, descriptor.st_dev != entry.st_dev || descriptor.st_ino != entry.st_ino, "exec closed the lock descriptor") do return
+		} else if !testing.expect_value(t, darwin.__error()^, darwin.EBADF) {
+			return
+		}
+		darwin._exit(LOCK_CHILD_CHECKED)
+		return
+	}
+
+	dir := lock_test_dir(t)
+	if dir == "" do return
+	defer _ = os.remove_all(dir)
+	lock, result := file_lock(fmt.temp("{}/lock", dir), 0)
+	if !testing.expect_value(t, result, Lock_Result.Locked) do return
+	defer file_unlock(&lock)
+
+	child, started := lock_test_start(t, dir, fmt.temp("{}", lock.handle))
+	if !started do return
+	defer lock_test_close(t, &child)
+	_ = lock_test_wait(t, &child, LOCK_CHILD_CHECKED)
+}

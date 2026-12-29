@@ -318,14 +318,19 @@ file_tree_is_open_file :: proc(t: ^File_Tree, i: int) -> bool {
 file_tree_update :: proc(t: ^File_Tree) {
 	s := gs()
 	if t.link == nil {
-		a := os.heap_allocator()
-		l := (memory.new(File_Tree_Link, a) or_else nil)
-		l.refs, l.tree = 1, t
-		l.box = task_box_of(s)
-		intrinsics.atomic_add(&l.box.refs, 1)
+		a   := os.heap_allocator()
+		l   := memory.new(File_Tree_Link, a) or { return }
+		box := task_link(s)
+		if box == nil { memory.free(l, a); return }
+		if collections.append(&s.file_trees, t) != .None {
+			task_link_release(box)
+			memory.free(l, a)
+			return
+		}
+		l^      = {refs = 1, tree = t, .box}
 		t.link  = l
 		t.multi = true
-		_       = collections.append(&s.file_trees, t)
+		t.stale = true
 	}
 	// (a folder told changed is read again; its rows stay until the new listing comes. A folder being read keeps its
 	// mark: what changed during that reading is read by the next one. The pass only after a mark, not per build)
@@ -447,13 +452,31 @@ File_Tree_Read :: struct {
 @(private)
 file_tree_ask :: proc(t: ^File_Tree, path: string) {
 	if collections.has(&t.pending, path) || t.link == nil do return
-	if f, ok := collections.get(&t.folders, path); ok { f.dirty = false } // (marked again from now on: read again after this one)
-	a := os.heap_allocator()
-	_  = collections.set(&t.pending, (strings.clone(path, a) or_else ""), {})
-	r := (memory.new(File_Tree_Read, a) or_else nil)
-	r^ = {link = t.link, path = (strings.clone(path, a) or_else ""), generation = t.generation}
+	s := gs()
+	if file_tree_read_submit(s, t, path) {
+		if f, ok := collections.get(&t.folders, path); ok { f.dirty = false }
+		return
+	}
+	if f, ok := collections.get(&t.folders, path); ok { file_tree_mark_dirty(t, f) } else { t.stale = true }
+	s.anim_busy = true
+}
+
+@(private)
+file_tree_read_submit :: proc(s: ^State, t: ^File_Tree, path: string) -> bool {
+	a   := os.heap_allocator()
+	key := strings.clone(path, a) or { return false }
+	if collections.set(&t.pending, key, {}) != .None { memory.free(key, a); return false }
+	submitted := false
+	defer if !submitted {
+		collections.remove(&t.pending, key)
+		memory.free(key, a)
+	}
+	r        := memory.new(File_Tree_Read, a) or { return false }
+	job_path := strings.clone(path, a) or { memory.free(r, a); return false }
+	r^        = {link = t.link, path = job_path, generation = t.generation}
 	intrinsics.atomic_add(&t.link.refs, 1)
-	task(gs(), file_tree_read_work, file_tree_read_done, r, file_tree_read_lost)
+	submitted = task(s, file_tree_read_work, file_tree_read_done, r, file_tree_read_lost)
+	return submitted
 }
 
 @(private = "file")
@@ -555,7 +578,8 @@ file_tree_link_release :: proc(l: ^File_Tree_Link) {
 // The folders followed: the root and every open folder read. The watching thread starts with the first.
 @(private = "file")
 file_tree_watch :: proc(t: ^File_Tree) {
-	l     := t.link
+	l := t.link
+	if l == nil do return
 	shown := collections.map_make(^File_Tree_Folder, struct {}, 16, context.temp_allocator)
 
 	for f in collections.to_slice(&t.row_folder) { _ = collections.set(&shown, f, {}) }

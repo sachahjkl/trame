@@ -37,18 +37,18 @@ ui.task(&app.ui, save_work, save_done, new_clone(Save{path = path, text = text})
 |---|---|
 | `task(s, work, done, data, lost = nil)` | Submit `work(data)` to the chores. `done(data, 0)` runs on the interface thread at the start of the State's next build. If submission fails or the State closes before delivery, `lost(data)` runs instead. When `done` is nil, the job posts no result. |
 | `chore_submit(work, data, options = {})` | Submit immediate work without posting a result. False leaves ownership of `data` with the caller. The submission ring can be full, disabled or closed. |
-| `chores()` | Get or start the program's pool. `ui.init` starts it before the first build. Call `chores()` before submitting work from an application with no State. |
+| `chores()` | Get or start the program's pool. `ui.init` starts it before the first build. If the pool is stopping or allocation fails, the call returns `nil`. |
 | `chores_stop(bound = CHORES_STOP_BOUND)` | Close submissions, drain accepted work and join the workers. False means a worker exceeded the time limit. A later `chores()` starts a new pool. |
 
-The data of a task is the caller's until `done` or `lost` runs: allocate it with an allocator other threads may use
-(the heap), not the frame's temporary memory.
+Allocate the data on a heap that the worker can use. Keep it alive until `done` or `lost` runs.
+If `ui.task` returns false, it has already called `lost` when supplied. Do not free the same data again.
 
 A thread of the program's own (a reader that lives as long as a child, [terminal.md](terminal.md)) posts through a link:
 
 | Procedure | |
 |---|---|
-| `task_link(s) -> ^Task_Box` | on the interface's thread: a counted link to `s`, which outlives it |
-| `task_link_post(link, done, data, lost = nil)` | any thread: `done(data, 0)` at `s`'s next build; `lost(data)` instead when `s` is destroyed, before or after the post |
+| `task_link(s) -> ^Task_Box` | On the interface thread, get a counted link that outlives `s`. If allocation fails, the call returns `nil`. |
+| `task_link_post(link, done, data, lost = nil)` | From any thread, post `done(data, 0)` for the next build. If posting fails or the State closes before delivery, `lost(data)` runs instead. |
 | `task_link_release(link)` | any thread: one per `task_link` |
 
 ## Replace a read without waiting
@@ -167,13 +167,18 @@ dark (`platform.dark_mode_preferred`, read by `host_open`, then told by the port
 
 ## trame:tasks: pools and jobs
 
+After `submit` or `add` returns true, the pool owns the work. If the ready queue cannot grow, a worker can take
+the work directly from the submission ring or the timer list. The work runs once unless `stop` hands it to `lost`.
+If the pool is `nil` or no requested worker starts, `add` and `submit` return false. If the ring allocation fails, `submit` returns false.
+Always call `stop` to release the pool.
+
 `#import "trame:tasks"`. A `tasks.Pool` is a few threads; `ui.chores()` is one. A program makes its own for work of its
 own order (a pool per connection; the pictures last asked for first).
 
 | Procedure | |
 |---|---|
 | `start(p, Pool_Options)` | `threads` started now (0: none, see below), `grow` more while all are held for `stuck` (1 s), an added one ending after `extra_idle` (5 s) with nothing to do; `newest_first`; `clock` a test's clock |
-| `add(p, work, data, Add_Options{after_ms, urgent, priority})` | Queue work in arrival order or newest first. Give urgent work priority. Delay a job with `after_ms`. Returns false after `stop` begins. |
+| `add(p, work, data, Add_Options{after_ms, urgent, priority})` | Queue work in arrival order or newest first. Give urgent work priority. Delay a job with `after_ms`. If the pool stops or cannot allocate the queue entry, the caller keeps the data and the call returns false. |
 | `submit(p, work, data, Add_Options{urgent, priority})` | Submit immediate work without locking or waking a worker on the caller's thread. Set `Pool_Options.submission_capacity` to enable it. False leaves ownership of `data` with the caller. |
 | `Pool_Options.submission_capacity` | Maximum pending submissions. One idle worker checks the ring every 4 ms. A busy pool admits work when a worker becomes available. |
 | `stop(p, lost = nil, bound = 0)` | without `lost`, what waits runs first (timed work too); with it, what waits does not run and `lost` gets its data (as `ui.task`'s `lost`). The threads are joined: work that hangs holds the stop, unless `bound` > 0: then it returns false after that long and leaves the pool to the process's end (a later `stop` joins it) |

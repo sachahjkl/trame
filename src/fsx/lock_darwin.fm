@@ -1,0 +1,35 @@
+#+build darwin
+#module fsx
+
+#import "std:strings"
+#import "std:sys/darwin"
+
+@(private)
+file_lock_try :: proc(path: string) -> (l: File_Lock, result: Lock_Result) {
+	if path == "" || strings.contains(path, "\x00") do return {}, .Failed
+	name := strings.clone_to_cstring(path, context.temp_allocator) or { return {}, .Failed }
+	// System aliases such as /var can occur in the parent directory.
+	no_follow :: i32(1) << u32(darwin.Open_Flag.NOFOLLOW)
+	flags := darwin.O_RDWR | darwin.O_CREAT | darwin.O_CLOEXEC | darwin.O_NONBLOCK | no_follow
+	fd    := darwin.open(name, flags, i32(0o600))
+	if fd < 0 do return {}, .Failed
+	defer if !l.held { darwin.close(fd) }
+	opened, named: darwin.File_Status
+	if darwin.fstat(fd, &opened) != 0 do return {}, .Failed
+	mode := transmute(u16) opened.st_mode
+	if mode & darwin.S_IFMT != darwin.S_IFREG || mode & 0o077 != 0 ||
+	opened.st_uid != darwin.geteuid() || opened.st_nlink != 1 do return {}, .Failed
+	if darwin.flock(fd, darwin.LOCK_EX | darwin.LOCK_NB) != 0 {
+		if darwin.__error()^ == darwin.EAGAIN do return {}, .Busy
+		return {}, .Failed
+	}
+	// A replacement between open and flock must not grant a lease on an unlinked file.
+	if darwin.lstat(name, &named) != 0 || named.st_dev != opened.st_dev ||
+	named.st_ino != opened.st_ino || named.st_nlink != 1 do return {}, .Failed
+	return {handle = uintptr(fd), held = true}, .Locked
+}
+
+file_unlock :: proc(l: ^File_Lock) {
+	if l.held do darwin.close(i32(l.handle))
+	l^ = {}
+}

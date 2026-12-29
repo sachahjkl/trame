@@ -1,0 +1,182 @@
+#module ui
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+@(private = "file")
+Task_Alloc_Probe :: struct {
+	fail_at:  int,
+	attempts: int,
+	live:     int,
+}
+
+@(private = "file")
+task_probe_allocator :: proc(probe: ^Task_Alloc_Probe) -> Allocator {
+	dispatch :: proc(
+		data: rawptr, mode: memory.Allocator_Mode, size, alignment: int,
+		old_memory: rawptr, old_size: int, location: Source_Place,
+	) -> ([]u8, memory.Allocator_Error) {
+		p       := (^Task_Alloc_Probe)(data)
+		heap    := os.heap_allocator()
+		backing := transmute(memory.Allocator_Proc) heap.procedure
+		switch mode {
+		case .Allocate, .Allocate_Non_Zeroed:
+			p.attempts += 1
+			if p.attempts == p.fail_at do return nil, .Out_Of_Memory
+			bytes, err := backing(heap.data, mode, size, alignment, old_memory, old_size, location)
+			if err == .None { p.live += 1 }
+			return bytes, err
+		case .Free:
+			if old_memory != nil { p.live -= 1 }
+			return backing(heap.data, mode, size, alignment, old_memory, old_size, location)
+		case:
+			return nil, .Mode_Not_Implemented
+		}
+	}
+	return Allocator {procedure = transmute(rawptr) dispatch, data = probe}
+}
+
+@(private = "file")
+Task_Result_Probe :: struct {
+	work, done, lost: int,
+	slot: ^Task_Slot,
+	lost_saw_ticket: bool,
+}
+
+@(private = "file")
+probe_task_work :: proc(data: rawptr) { (^Task_Result_Probe)(data).work += 1 }
+
+@(private = "file")
+probe_task_done :: proc(data: rawptr, _: u64) { (^Task_Result_Probe)(data).done += 1 }
+
+@(private = "file")
+probe_task_lost :: proc(data: rawptr) {
+	r      := (^Task_Result_Probe)(data)
+	r.lost += 1
+	if r.slot != nil { r.lost_saw_ticket = r.slot.ticket != nil }
+}
+
+@(test)
+task_submit_refuses_allocation_and_queue_failures :: proc(t: ^testing.T) {
+	for failure in 1..=3 {
+		s: State
+		r: Task_Result_Probe
+		probe     := Task_Alloc_Probe {fail_at = failure}
+		allocator := task_probe_allocator(&probe)
+		accepted  := task_submit(&s, probe_task_work, probe_task_done, &r, probe_task_lost, nil, false, queue = nil, allocator = allocator)
+		testing.expect(t, !accepted)
+		testing.expect(t, r.work == 0 && r.done == 0 && r.lost == 1)
+		testing.expect_value(t, probe.attempts, min(failure, 2))
+		if s.task_box != nil { testing.expect_value(t, s.task_box.refs, 1) }
+		task_box_shut(&s)
+		testing.expect_value(t, probe.live, 0)
+	}
+}
+
+@(test)
+task_latest_clears_the_slot_before_disposing_refused_work :: proc(t: ^testing.T) {
+	for failure in 1..=4 {
+		s: State
+		probe: Task_Alloc_Probe
+		allocator := task_probe_allocator(&probe)
+		prior     := memory.new(Task_Ticket, allocator) or_else nil
+		testing.expect(t, prior != nil)
+		if prior == nil do return
+		prior^ = {refs = 1, .allocator}
+		slot  := Task_Slot {ticket = prior}
+		r     := Task_Result_Probe {slot = &slot}
+		probe.fail_at = probe.attempts + failure
+		task_latest_on(&s, &slot, probe_task_work, probe_task_done, &r, probe_task_lost, false, nil, nil, allocator)
+		testing.expect(t, r.work == 0 && r.done == 0 && r.lost == 1)
+		testing.expect(t, slot.ticket == nil && !task_pending(&slot) && !r.lost_saw_ticket)
+		testing.expect_value(t, probe.attempts, 1 + min(failure, 3))
+		task_cancel(&slot)
+		task_box_shut(&s)
+		testing.expect_value(t, probe.live, 0)
+	}
+}
+
+@(test)
+shared_task_releases_input_when_a_subscription_cannot_be_allocated :: proc(t: ^testing.T) {
+	for failure in 1..=6 {
+		s: State
+		slot: Task_Slot
+		r     := Task_Result_Probe {slot = &slot}
+		probe := Task_Alloc_Probe {fail_at = failure}
+		task_shared_allocated(&s, &slot, "test", proc(d: rawptr, _: ^Shared_Read) { probe_task_work(d) }, &r, probe_task_lost, proc(d, _: rawptr) {
+				(^Task_Result_Probe)(d).done += 1
+			}, &r, false, task_probe_allocator(&probe))
+		testing.expect(t, r.work == 0 && r.done == 0 && r.lost == 1)
+		testing.expect(t, slot.ticket == nil && !r.lost_saw_ticket)
+		testing.expect_value(t, probe.attempts, failure)
+		if s.task_box != nil { testing.expect(t, !collections.has(&s.task_box.reads, "test")) }
+		task_box_shut(&s)
+		testing.expect_value(t, probe.live, 0)
+	}
+}
+
+@(test)
+file_tree_releases_its_pending_read_when_submission_fails :: proc(t: ^testing.T) {
+	link := File_Tree_Link {refs = 1}
+	tree := File_Tree {link = &link}
+	defer collections.destroy(&tree.pending)
+	testing.expect(t, !file_tree_read_submit(nil, &tree, "folder"))
+	testing.expect_value(t, tree.pending.count, 0)
+	testing.expect_value(t, link.refs, 1)
+}
+
+@(test)
+task_link_disposes_replies_on_null_link_and_failed_allocation :: proc(t: ^testing.T) {
+	s: State
+	r: Task_Result_Probe
+	probe     := Task_Alloc_Probe {fail_at = 1}
+	allocator := task_probe_allocator(&probe)
+	testing.expect(t, task_link(nil) == nil)
+	link := task_link_allocated(&s, allocator)
+	testing.expect(t, link == nil && s.task_box == nil)
+	task_link_post(link, probe_task_done, &r, probe_task_lost)
+	task_link_release(link)
+	testing.expect(t, r.done == 0 && r.lost == 1)
+
+	link = task_link_allocated(&s, allocator)
+	testing.expect(t, link != nil)
+	if link == nil do return
+	probe.fail_at = 3
+	task_post(link, probe_task_done, &r, probe_task_lost, allocator)
+	testing.expect(t, r.done == 0 && r.lost == 2)
+	testing.expect_value(t, link.refs, 2)
+	task_box_shut(&s)
+	task_link_release(link)
+	testing.expect_value(t, probe.attempts, 3)
+	testing.expect_value(t, probe.live, 0)
+}
+
+@(test)
+task_link_disposes_a_reply_when_a_full_post_queue_cannot_grow :: proc(t: ^testing.T) {
+	modes := [2]Post_Overflow {.Grow, .Block}
+
+	for overflow in modes {
+		s: State
+		r: Task_Result_Probe
+		probe := Task_Alloc_Probe {fail_at = 1}
+		post_queue_init(&s.posts, 2, overflow)
+		s.posts.spill.allocator = task_probe_allocator(&probe)
+		link := task_link(&s)
+		testing.expect(t, link != nil)
+		testing.expect(t, post_state(&s, probe_task_done, &r))
+		testing.expect(t, post_state(&s, probe_task_done, &r))
+		task_link_post(link, probe_task_done, &r, probe_task_lost)
+		testing.expect(t, r.done == 0 && r.lost == 1)
+		stats := post_stats(&s)
+		testing.expect(t, stats.posted == 2 && stats.refused == 1 && stats.spilled == 0)
+		testing.expect_value(t, probe.attempts, 1)
+		testing.expect_value(t, drain_posts(&s, 3), 2)
+		testing.expect(t, r.done == 2 && r.lost == 1)
+		task_box_shut(&s)
+		task_link_release(link)
+		post_queue_destroy(&s.posts)
+		testing.expect_value(t, probe.live, 0)
+	}
+}
