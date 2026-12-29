@@ -95,6 +95,10 @@ Run `./build/galerietool finder-test` after packaging `build/macos/Galerie.app`.
 canonical directory. Return their absolute paths and an empty error on success.
 The command removes the directory after the test, including when preparation fails.
 
+On Darwin, `toolbox.check_macos_executable(path)` runs Apple tools on a standalone executable.
+It requires arm64 alone, Mach-O `EXECUTE`, macOS 13.0 as the minimum, and a valid ad hoc signature.
+Only dependencies in `/usr/lib/` and `/System/Library/` are accepted. Run this check on a worker.
+
 On an isolated GitHub macOS 26 runner, call `toolbox.finder_test(bundle, cold_path, warm_path, validate)`
 from the application tool. Pass three absolute paths. Use a signed `.app` that starts DevTools from
 `TRAME_DEVTOOLS` and accepts the two documents. The tool must link AppKit, QuartzCore and libobjc.
