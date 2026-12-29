@@ -5,6 +5,7 @@ AppKit owns its editing, application and window shortcuts. A conflicting command
 Use the window's keymap when preparing a menu outside an interface build.
 Menu publication can precede the first selected interface state. Query the editor's own views explicitly.
 The palette and shortcut sheet keep their private instance identifiers even when several editors publish menus.
+When an editor closes, use the same registry for the query and the close. Do not select the editor to clean up its views.
 
 A program names its commands once, in a table of `ui.Command` (`src/ui/commands.fm`). The table gives the keys, the
 menus' and the tooltips' key texts, the palette's commands source and the sheet. This file records two rules of that

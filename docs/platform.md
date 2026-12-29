@@ -215,6 +215,9 @@ has none keeps the shared stubs (neither Windows nor Linux), which answer "not s
 
 ## Native Mac menus and title bar
 
+`platform.system_language` returns the first macOS preferred language even when Finder supplies no shell locale.
+The standard menu titles follow the application's active catalogue.
+
 Open the window with `integrated_title = true`. Put the first row in `ui.title_bar` and end it with `ui.window_buttons()`.
 AppKit supplies the three controls on the left. Trame reserves their space and omits the buttons on the right.
 Offscreen windows keep the toolkit buttons.

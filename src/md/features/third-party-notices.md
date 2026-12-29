@@ -18,13 +18,15 @@ the toolkit's crates into its own library (trame_webp, trame_mermaid by path) li
 
 ## One file for every target
 
-The crates are those of Linux and Windows together (`NOTICES_TARGETS`, two `--filter-platform`). The file is committed
-once, its check runs on every system, and the same file goes beside each build. A file per system would make the check
-differ by system and the release would need two files. A Linux archive then lists a Windows-only crate (`windows`): a
-licence given that a binary does not need costs a line; one missing breaks the licence.
+The notices include crates for Linux x64, Windows x64 and macOS on Apple Silicon. Each target in `NOTICES_TARGETS` adds
+one `--filter-platform` to the same `cargo metadata` call. Cargo returns the union for the project's manifests
+regardless of the host. A manifest with no Apple-specific dependencies adds no Apple-specific notices.
 
-`cargo metadata` runs without `--offline`. A system's build fetches only its own target's crates, so the other target's
-crates are fetched once by the check. `--locked` keeps the versions to the lock.
+The same file goes beside each build. Including a licence for a crate that one build does not use is acceptable.
+Omitting a licence for a crate that another build uses is not.
+
+`cargo metadata` runs without `--offline` to fetch crates for targets that the host build does not fetch.
+`--locked` keeps the versions from the lock file.
 
 ## Path crates
 
@@ -39,6 +41,6 @@ the program fixes them in one pass.
 
 ## Refused
 
-- A notices file per system: two files to release, a check that depends on the system.
-- `--offline`: on Linux, the Windows crates are missing from a fresh registry and the check fails.
+- A notices file per system: several files to release, a check that depends on the system.
+- `--offline`: a fresh registry can lack crates for other targets.
 - Listing a path crate: the program's own crates have no licence file, and the program's licence is already named.

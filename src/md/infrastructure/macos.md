@@ -10,6 +10,8 @@ Deliver the result through the existing `ui.file_dialog` callback. Closing the o
 Applications request panels inside a nonblocking build. Keep the interface queue independent of worker locks and the chore pool.
 Even an immediate failure must reach the next callback drain, within its budget.
 Resolve the starting folder on a worker before presentation. Closing the owner during lookup must suppress presentation and release any waiting caller.
+A close request invalidates the panel owner before the host decides whether to close the window.
+If the host cancels closure, register a new owner identity. Queued requests and undelivered results from the old identity stay invalid.
 
 For clipboard history, inspect declared types before requesting content. A confidential, transient or generated item excludes the whole change.
 Check the pasteboard generation again before returning content. Mark restored items so a history tool can ignore its own writes.
@@ -18,6 +20,9 @@ Copy application resources into the staged bundle before signing. Keep the appli
 Reject ambiguous paths and links that can point outside the bundle.
 
 ## Native menus
+
+Finder launches need no shell locale. Read the first preferred language from Foundation and copy the tag before draining the pool.
+Use the application's selected language for standard menu labels. Rebuild the menu when the catalogue changes.
 
 AppKit owns one menu bar for the process. The key window supplies the current command set.
 Keep standard editing, services, hiding, window management and quitting on AppKit's responder chain.
@@ -88,6 +93,7 @@ A worker posts one application-defined wake event per pending window wake.
 Closing a native window and quitting from the application menu request closure from the host.
 On a Dock reopen, unhide the application first. If no window is visible, restore one minimized document.
 Never reveal an overlay, a window the application ordered out or a window awaiting closure.
+An explicit raise, such as launch forwarding from a second instance, restores its target before bringing it to the front.
 AppKit keeps each window open until the host decides to destroy it.
 
 Keep application shortcuts separate from committed text. AppKit interprets key events for the input method.

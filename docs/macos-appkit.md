@@ -17,6 +17,10 @@ input method's candidate window. Trame does not send the editor's surrounding do
 Use `platform.wake_handle` and `platform.wake_signal` to wake the event pump from a worker.
 Stop the worker before destroying the window. Close and Quit request closure through each window's
 event queue. Use `platform.cancel_close` to keep a window open.
+You can open [new file panels](dialogs.md) for the window after cancelling close.
+
+Call `platform.raise_window` to bring a specific window to the front, for example after a second
+instance forwards a launch request. AppKit restores the target first if it is minimized.
 
 CPU pixel presentation, custom cursor images, arbitrary overlay input regions and vblank timing
 are unavailable on AppKit.
@@ -33,6 +37,8 @@ formula build --test --collection trame=src --collection vendor=vendor src/platf
 On an isolated macOS desktop, add `-D TRAME_DARWIN_DESKTOP_TEST=true` to the build. Run the native
 window test with `FORMULA_TEST_FILTER=darwin_desktop_surface_wake_and_close`.
 The test opens two windows. It checks drawable size after resize, wake routing and close cancellation.
+`darwin_desktop_raise_restores_minimized_window` checks that an explicit raise restores the target and makes it key.
+`darwin_desktop_file_panel_after_cancel_close` checks that a new sheet opens and the previous owner identity stays invalid.
 
 Use `examples/hello` for the renderer and text input test. Move the window between displays with
 different scales. Type in the editor with a dead key and with an input method that shows candidates.

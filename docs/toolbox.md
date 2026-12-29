@@ -731,7 +731,7 @@ own code at `out` (`NOTICES_FILE`, `THIRD-PARTY-NOTICES`), or with `check_only` 
 - the toolkit's works of the project's features that are not crates (`FEATURE_NOTICES`): libghostty-vt (MIT) with `Vt`;
 - the program's works (`p.works`), in their order;
 - the Rust crates of the project's features (`native_crates(p.features)`) and of its own libraries (`p.crates`): `cargo
-  metadata` of each (`--locked`, for `NOTICES_TARGETS`: Linux and Windows together), the crates the library links
+  metadata` of each (`--locked`, for `NOTICES_TARGETS`), the crates the library links
   (`notices_crates(metadata, given)`: the normal dependencies from its package, crate after crate; never a build script's, a
   test's or a procedural macro; a path crate is walked but not listed), each with its licence files (`LICENSE*`,
   `LICENCE*`, `COPYING*`, `NOTICE*`, and its manifest's `license-file`). A crate two libraries link is listed once. A
@@ -749,9 +749,9 @@ p := toolbox.Project{name = "sample", features = {.Mermaid, .Webp},
 	works = {{name = "libghostty-vt", licence = "MIT", file = "vendor/ghostty/LICENSE"}}}
 ```
 
-One file covers Linux and Windows: it goes beside each build, and its check says the same on each system. A Linux
-archive lists a Windows-only crate too. `cargo metadata` is not offline: a build fetches only its own target's crates,
-and the check fetches the other target's once. Why: [src/md/features/third-party-notices.md](../src/md/features/third-party-notices.md).
+One file covers Linux x64, Windows x64 and macOS on Apple Silicon (`aarch64-apple-darwin`).
+The command writes and checks the same file on each host. Cargo can fetch crates for the other targets.
+See the [intent](../src/md/features/third-party-notices.md).
 
 `notices_text(p, works, crates, libraries)` is the file: the list, then each work's texts, then each crate's text once with
 the crates that ship it (`libraries`: the native libraries as the list names them, `Trame's native/text`). `notices_command(p)` is the `notices [--check]` command of a project's tool.
