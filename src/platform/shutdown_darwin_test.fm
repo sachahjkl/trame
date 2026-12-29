@@ -1,0 +1,141 @@
+#+build darwin
+#module platform
+
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:testing"
+time :: #import "std:temporal"
+
+@(test)
+darwin_shutdown_refused_start_keeps_data_for_retry :: proc(t: ^testing.T) {
+	value := 15
+	work :: proc(data: rawptr) { (^int)(data)^ = 42 }
+
+	refuse :: proc(_: rawptr, _: proc(rawptr)) -> bool { return false }
+	_ = testing.expect(t, !run_shutdown(nil, &value))
+	_ = testing.expect(t, !darwin_run_shutdown(work, &value, refuse))
+	_ = testing.expect_value(t, value, 15)
+	_ = testing.expect(t, !darwin_app.shutting_down)
+	#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+		if !testing.expect(t, run_shutdown(work, &value)) do return
+		_ = testing.expect_value(t, value, 42)
+	}
+}
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private = "file") darwin_shutdown_test_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+	#foreign darwin_shutdown_test_objc {
+		@(link_name = "objc_msgSend")
+		darwin_shutdown_test_schedule :: proc "c" (receiver, selector, action, object: rawptr, delay: f64) ---
+		@(link_name = "objc_msgSend")
+		darwin_shutdown_test_notification :: proc "c" (receiver, selector, name, object: rawptr) -> rawptr ---
+	}
+
+	Darwin_Shutdown_Test :: struct {
+		window:        ^Window,
+		native_done:   sync.Futex,
+		frames, value: int,
+		wrong_thread, worker_context, native_main, reentered, reopened, quit_cancelled: bool,
+	}
+
+	darwin_shutdown_test_native :: proc "c" (_: rawptr, _: rawptr, value: rawptr) {
+		context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+		state  := (^Darwin_Shutdown_Test)(darwin_object(value, darwin_sel("pointerValue")))
+		state.native_main    = darwin_bool(darwin_class("NSThread"), darwin_sel("isMainThread"))
+		state.reentered      = run_shutdown(darwin_shutdown_test_mark, &state.value)
+		state.reopened       = darwin_reopen(nil, nil, darwin_app.object, true)
+		state.quit_cancelled = darwin_should_quit(nil, nil, nil) == 0
+		if w := state.window; w != nil {
+			// A resize notification can arrive from AppKit even without sendEvent:.
+			note := darwin_shutdown_test_notification(darwin_class("NSNotification"), darwin_sel("notificationWithName:object:"),
+				darwin_string("NSWindowDidResizeNotification"), w.window)
+			darwin_window_changed(nil, darwin_sel("windowDidResize:"), note)
+		}
+		state.native_done.store(1, .Release)
+		sync.futex_signal(&state.native_done)
+	}
+
+	darwin_shutdown_test_mark :: proc(data: rawptr) { (^int)(data)^ = 12 }
+
+	darwin_shutdown_test_work :: proc(data: rawptr) {
+		state := (^Darwin_Shutdown_Test)(data)
+		state.wrong_thread = !darwin_bool(darwin_class("NSThread"), darwin_sel("isMainThread")) &&
+		!run_shutdown(darwin_shutdown_test_mark, &state.value)
+		scratch, err        := memory.make_slice(u8, 64, context.temp_allocator)
+		state.worker_context = err == .None && len(scratch) == 64 && darwin_string("shutdown worker") != nil
+		start := time.monotonic_now()
+		limit :: 4 * time.Second
+
+		for state.native_done.load(.Acquire) == 0 {
+			remaining := limit - time.monotonic_since(start)
+			if remaining <= 0 do return
+			_ = sync.futex_wait_with_timeout(&state.native_done, 0, remaining)
+		}
+
+		state.value = 42
+	}
+
+	darwin_shutdown_test_pump :: proc(t: ^testing.T, state: ^Darwin_Shutdown_Test) {
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		name :: cstring("TrameShutdownTest")
+		action := darwin_sel("trameShutdownTest:")
+		class  := darwin_class(name)
+		if class == nil {
+			class = objc_allocateClassPair(darwin_class("NSObject"), name, 0)
+			if !testing.expect(t, class != nil) do return
+			if !testing.expect(t, darwin_method(class, "trameShutdownTest:", rawptr(darwin_shutdown_test_native), "v@:@")) {
+				objc_disposeClassPair(class)
+				return
+			}
+			objc_registerClassPair(class)
+		}
+		target := darwin_object(darwin_object(class, darwin_sel("alloc")), darwin_sel("init"))
+		defer darwin_release(target)
+		value := darwin_with_object(darwin_class("NSValue"), darwin_sel("valueWithPointer:"), state)
+		darwin_shutdown_test_schedule(target, darwin_sel("performSelector:withObject:afterDelay:"), action, value, 0)
+		defer darwin_set_object(darwin_class("NSObject"), darwin_sel("cancelPreviousPerformRequestsWithTarget:"), target)
+		if !testing.expect(t, run_shutdown(darwin_shutdown_test_work, state)) do return
+		_ = testing.expect(t, state.value == 42, "the native run loop released the worker before publication")
+		_ = testing.expect(t, state.wrong_thread && state.worker_context)
+		_ = testing.expect(t, state.native_main && state.quit_cancelled)
+		_ = testing.expect(t, !state.reentered && !state.reopened)
+		_ = testing.expect_value(t, state.frames, 0)
+	}
+
+	@(test)
+	darwin_shutdown_pumps_with_the_last_window_hidden :: proc(t: ^testing.T) {
+		state: Darwin_Shutdown_Test
+		frame :: proc(data: rawptr) { (^Darwin_Shutdown_Test)(data).frames += 1 }
+		w := open_window("Hidden shutdown", {320, 200}, &state, frame)
+		if !testing.expect(t, w != nil) do return
+		defer destroy_window(w)
+		show_window(w)
+		hide_window(w)
+		if !testing.expect(t, !is_window_visible(w)) do return
+		id := darwin_file_panel_owner(w)
+		if !testing.expect(t, id != 0) do return
+		darwin_close_panels(w)
+		darwin_close_panels(w)
+		_      = testing.expect_value(t, darwin_file_panel_owner(w), u64(0))
+		stale := Darwin_Print_Job {owner_id = id}
+		_      = testing.expect_value(t, darwin_print_submit(&stale), Print_Status.Cancelled)
+		state.window  = w
+		w.live_resize = true
+		w.size        = {}
+		darwin_shutdown_test_pump(t, &state)
+		_ = testing.expect(t, !is_window_visible(w) && !is_closed(w))
+	}
+
+	@(test)
+	darwin_shutdown_pumps_after_the_last_window_closes :: proc(t: ^testing.T) {
+		w := open_window("Closed shutdown", {320, 200})
+		if !testing.expect(t, w != nil) do return
+		darwin_request_close(w)
+		destroy_window(w)
+		if !testing.expect_value(t, darwin_app.windows.count, 0) do return
+		state: Darwin_Shutdown_Test
+		darwin_shutdown_test_pump(t, &state)
+	}
+}

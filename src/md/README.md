@@ -190,6 +190,7 @@ and its memory, the views, the texts in the user's language.
 - [features/file-lock-darwin.md](features/file-lock-darwin.md): exclusive file locks for local services on macOS.
 - [features/flowgraph-colors.md](features/flowgraph-colors.md): fixed storage for graph colours.
 - [features/second-start.md](features/second-start.md): launch messages, delivery to hidden windows and server shutdown without a join on the interface thread.
+- [features/shutdown-darwin.md](features/shutdown-darwin.md): keep the native run loop active while a worker finishes shutdown.
 - [features/process-darwin.md](features/process-darwin.md): process identity and permitted process operations on macOS.
 - [features/status-item.md](features/status-item.md): Mac status items and application menus.
 - [features/capture-windows-darwin.md](features/capture-windows-darwin.md): exact window selection and geometry on macOS.

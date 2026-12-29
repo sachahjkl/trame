@@ -4,6 +4,9 @@ The worker calls `print_image` or `print_document` after the user asks to print.
 Use a sheet so the main event loop can continue. Spool through PrintCore on the worker only after the user accepts.
 
 Use the registered window identity for the whole job. A close request retires that identity even if the application keeps the window open.
+Capture the identity on the interface thread before handing work to another thread. Only the registry can turn
+that identity back into a window during admission. A replacement at the same address must never receive the old sheet.
+The worker owns its image or document snapshot until PrintCore returns. A native call cannot be interrupted safely.
 Closing the owner cancels a queued or visible sheet. Ignore late replies by request number.
 AppKit can close the owner inside the call that attaches the sheet. Keep setup active until Trame retains the attached sheet.
 If the owner closed during setup, cancel that sheet immediately. A synchronous reply can already have released the worker.
