@@ -1,117 +1,146 @@
 #module host
 
-// A program's single instance served for its window (src/md/features/second-start.md): a PING answered, a QUIT and each
-// second start's launch handed to the window's thread, the window raised with the launch's token.
-//
-//	outcome, owner := instance.acquire(options, instance.launch_encode({token = token, args = paths}))
-//	if outcome == .Forwarded { return }
-//	...the window is open...
-//	if outcome == .First { host.instance_serve(&app.service, &app.main, owner, app_launch) }
-//	...the loop...
-//	host.instance_serve_stop(&app.service)   // before host_close
-//
-// The service is the caller's memory: a call posted to the window points to it, so it must live as long as the State.
-
 #import "std:slice"
-#import "std:sync"
 instance :: #import "../instance"
 #import "../platform"
 #import "../ui"
-#import "std:collections"
 #import "std:memory"
 #import "std:os"
 
-// A launch, on the window's thread; its strings are valid only during the call. true: the window comes to the front
-// with the launch's token.
+// The strings belong to the server until the callback returns. Return true to raise the window.
 On_Launch :: proc(h: ^Host, l: instance.Launch) -> (raise: bool)
-// A QUIT (an installer's --quit), on the window's thread.
 On_Quit :: proc(h: ^Host)
 
+@(private)
+Instance_Message :: struct {
+	next:   Atomic(^Instance_Message),
+	bytes:  []byte,
+	launch: instance.Launch,
+	quit:   bool,
+}
+
+// Posts can outlive a stop. Keep the service beside the Host until the State is destroyed.
 Instance_Service :: struct {
-	host:      ^Host,
-	on_launch: On_Launch,
-	on_quit:   On_Quit,
-	server:    ^instance.Server,
-	lock:      sync.Mutex,
-	launches:  collections.Array([]byte), // (under lock) the messages not yet handed over, in the heap
-	quit:      bool, // (under lock) a QUIT came
-	serving:   bool, // (the window's thread) between instance_serve and instance_serve_stop
+	host:       ^Host,
+	on_launch:  On_Launch,
+	on_quit:    On_Quit,
+	server:     ^instance.Server,
+	stop:       instance.Stop,
+	generation: u64,
+	serving, delivering, stopping: bool,
+	deferred:   int,
+	first:      Instance_Message,
+	head, tail: ^Instance_Message, // Only the server allocates and frees messages.
+	cursor:     Atomic(^Instance_Message),
 }
 
-// Serves `owner` (acquire's, First) on a thread of its own for the window `h`. on_launch nil: each launch only raises
-// the window. on_quit nil: the window closes as its title bar's close does (platform.request_close). false: it could not
-// be served (the Owner is stopped).
 instance_serve :: proc(s: ^Instance_Service, h: ^Host, owner: instance.Owner, on_launch: On_Launch, on_quit: On_Quit = nil) -> bool {
-	s^         = {host = h, .on_launch, .on_quit, serving = true}
-	s.launches = collections.array_make([]byte, 0, os.heap_allocator())
-	s.server   = instance.serve_start(owner, service_message, s, os.heap_allocator())
-	if s.server == nil {
-		collections.destroy(&s.launches)
-		s.launches = nil
-		s.serving  = false
-		return false
-	}
-	return true
+	assert(instance_stop_done(s), "Finish the previous instance service before starting another")
+	generation := s.generation + 1
+	s^ = {host = h, .on_launch, .on_quit, .generation, serving = true}
+	s.head, s.tail = &s.first, &s.first
+	s.cursor.store(&s.first, .Release)
+	s.server = instance.serve_start(owner, service_message, s, os.heap_allocator(), service_cleanup)
+	if s.server == nil { s.serving = false }
+	return s.serving
 }
 
-// Ends the Owner (the name is free when this returns) and drops what was not handed over. On the window's thread,
-// before host_close.
+// A stop requested inside a callback must not release that callback's borrowed arguments.
+instance_stop_begin :: proc(s: ^Instance_Service) {
+	if !s.serving do return
+	s.serving  = false
+	s.stopping = true
+	if !s.delivering do service_stop_server(s)
+}
+
+@(private = "file")
+service_stop_server :: proc(s: ^Instance_Service) {
+	instance.serve_stop_begin(s.server, &s.stop)
+	s.server = nil
+}
+
+instance_stop_done :: proc(s: ^Instance_Service) -> bool {
+	return !s.serving && !s.delivering && (!s.stopping || instance.serve_stop_done(&s.stop))
+}
+
+// Blocking shutdown is for workers after interface dispatch has stopped.
 instance_serve_stop :: proc(s: ^Instance_Service) {
 	if !s.serving do return
-	instance.serve_stop(s.server, os.heap_allocator())
-	s.server  = nil
+	assert(!s.delivering, "Use instance_stop_begin inside a launch callback")
 	s.serving = false
-	sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock)
-
-	for m in collections.to_slice(&s.launches) { memory.free(m, os.heap_allocator()) }
-
-	collections.destroy(&s.launches)
-	s.launches = nil
-	s.quit     = false
+	instance.serve_stop(s.server, os.heap_allocator())
+	s.server = nil
 }
 
-// (the instance's thread) The message is valid only during the call: a launch is copied into the queue.
+@(private = "file")
+service_free_before :: proc(s: ^Instance_Service, limit: ^Instance_Message) {
+	heap := os.heap_allocator()
+
+	for s.head != limit {
+		m     := s.head
+		s.head = m.next.load(.Acquire)
+		if m == &s.first do continue
+		memory.free(m.launch.args, heap)
+		memory.free(m.bytes, heap)
+		memory.free(m, heap)
+	}
+}
+
+@(private = "file")
+service_cleanup :: proc(user: rawptr) {
+	s := (^Instance_Service)(user)
+	service_free_before(s, nil)
+}
+
 @(private = "file")
 service_message :: proc(user: rawptr, message: []byte) {
 	s := (^Instance_Service)(user)
-	switch string(message) {
-	case instance.MESSAGE_PING:
-		return
-	case instance.MESSAGE_QUIT:
-		sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock)
-		s.quit = true
-	case:
-		if _, ok := instance.launch_decode(message); !ok { return }
-		sync.mutex_lock(&s.lock); defer sync.mutex_unlock(&s.lock)
-		_ = collections.append(&s.launches, (slice.clone(message, os.heap_allocator()) or_else nil))
+	service_free_before(s, s.cursor.load(.Acquire))
+	if string(message) == instance.MESSAGE_PING do return
+	heap  := os.heap_allocator()
+	m     := memory.new(Instance_Message, heap) or { return }
+	m.quit = string(message) == instance.MESSAGE_QUIT
+	if !m.quit {
+		m.bytes = slice.clone(message, heap) or { memory.free(m, heap); return }
+		ok: bool
+		m.launch, ok = instance.launch_decode(m.bytes, heap)
+		if !ok {
+			memory.free(m.bytes, heap)
+			memory.free(m, heap)
+			return
+		}
 	}
-	// (a post that fails, the window closing, loses nothing: the queue keeps it until instance_serve_stop)
-	_ = ui.post(&s.host.state, service_run, s)
+	s.tail.next.store(m, .Release)
+	s.tail = m
+	// A closed State cannot deliver the post. The server still owns the message at shutdown.
+	_ = ui.post_queue_push(&s.host.state.posts, service_run, s, s.generation, grow = true)
 }
 
-// (the window's thread) What came, in its order, then the quit.
 @(private = "file")
-service_run :: proc(data: rawptr, _: u64) {
+service_run :: proc(data: rawptr, generation: u64) {
 	s := (^Instance_Service)(data)
-	if !s.serving do return // (posted before the stop, run after it)
-	sync.mutex_lock(&s.lock)
-	pending   := s.launches
-	s.launches = collections.array_make([]byte, 0, os.heap_allocator())
-	quit      := s.quit
-	s.quit     = false
-	sync.mutex_unlock(&s.lock)
-	h := s.host
-
-	for m in collections.to_slice(&pending) {
-		if l, ok := instance.launch_decode(m, context.temp_allocator); ok && (s.on_launch == nil || s.on_launch(h, l)) {
-			platform.raise_window_token(h.win, l.token)
-			host_settle(h)
-		}
-		memory.free(m, os.heap_allocator())
+	if !s.serving || generation != s.generation do return
+	if s.delivering {
+		// A nested drain must finish before the outer callback releases its borrowed launch.
+		s.deferred += 1
+		return
 	}
-
-	collections.destroy(&pending)
-	if quit {
+	m := s.cursor.load(.Acquire).next.load(.Acquire)
+	if m == nil do return
+	s.delivering = true
+	h := s.host
+	if m.quit {
 		if s.on_quit != nil { s.on_quit(h) } else { platform.request_close(h.win) }
+	} else if (s.on_launch == nil || s.on_launch(h, m.launch)) && s.serving {
+		platform.raise_window_token(h.win, m.launch.token)
+		host_settle(h)
+	}
+	s.cursor.store(m, .Release)
+	s.delivering = false
+	if s.stopping {
+		service_stop_server(s)
+	} else if s.deferred > 0 {
+		s.deferred -= 1
+		_ = ui.post_queue_push(&h.state.posts, service_run, s, generation, grow = true)
 	}
 }

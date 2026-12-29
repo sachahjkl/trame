@@ -2,8 +2,11 @@
 #module instance
 
 fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
 #import "std:sync"
 #import "std:testing"
+#import "std:threads"
 time :: #import "std:temporal"
 
 @(private = "file")
@@ -27,7 +30,7 @@ a_server_takes_messages_on_its_thread :: proc(t: ^testing.T) {
 			g.n      = copy(g.text[:], message)
 			g.count += 1
 		}, &got)
-	testing.expect(t, s != nil, "served")
+	if !testing.expect(t, s != nil, "served") do return
 	testing.expect_value(t, send({.name, wait_ms = 2000}, transmute([]u8) string("open /tmp")), Outcome.Forwarded)
 	; {
 		sync.mutex_lock(&got.mutex); defer sync.mutex_unlock(&got.mutex)
@@ -39,4 +42,84 @@ a_server_takes_messages_on_its_thread :: proc(t: ^testing.T) {
 	again, o2 := acquire({.name, wait_ms = 1000}, nil)
 	testing.expect_value(t, again, Outcome.First)
 	owner_stop(&o2)
+}
+
+@(private = "file")
+Stop_Probe :: struct {
+	stop: Stop,
+	handler_thread: int,
+	hook_thread:    int,
+	release_hook:   Atomic(bool),
+	allocations:    memory.Tracking_Allocator,
+}
+
+@(private)
+wait_for_test_stop :: proc(stop: ^Stop, limit: time.Duration) -> bool {
+	deadline := time.monotonic_advance(time.monotonic_now(), limit)
+
+	for !serve_stop_done(stop) {
+		if time.monotonic_diff(time.monotonic_now(), deadline) <= 0 do return false
+		threads.yield()
+	}
+
+	return true
+}
+
+@(test)
+asynchronous_stop_publishes_the_hook_on_the_server_thread :: proc(t: ^testing.T) {
+	name    := fmt.temp("tk.instance.async.{}", i64(time.instant_to_unix_nanoseconds(time.instant_now())))
+	options := Instance_Options {.name, wait_ms = 1000}
+	outcome, owner := acquire(options, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	probe := memory.new(Stop_Probe, os.heap_allocator()) or_else nil
+	if !testing.expect(t, probe != nil) {
+		owner_stop(&owner)
+		return
+	}
+	probe.allocations = memory.tracking_allocator_make(os.heap_allocator(), os.heap_allocator())
+	server := serve_start(owner, proc(user: rawptr, _: []byte) {
+			(^Stop_Probe)(user).handler_thread = sync.current_thread_id()
+		}, probe, allocator = memory.tracking_allocator(&probe.allocations), on_stop = proc(user: rawptr) {
+			p := (^Stop_Probe)(user)
+			p.hook_thread = sync.current_thread_id()
+			deadline     := time.monotonic_advance(time.monotonic_now(), 2 * time.Second)
+
+			for !p.release_hook.load(.Acquire) && time.monotonic_diff(time.monotonic_now(), deadline) > 0 {
+				threads.yield()
+			}
+		})
+	if !testing.expect(t, server != nil) {
+		memory.tracking_allocator_destroy(&probe.allocations)
+		memory.free(probe, os.heap_allocator())
+		return
+	}
+	testing.expect(t, running(options))
+	serve_stop_begin(server, &probe.stop)
+	testing.expect(t, !serve_stop_done(&probe.stop), "completion waits for the hook")
+	probe.release_hook.store(true, .Release)
+	if !testing.expect(t, wait_for_test_stop(&probe.stop, 2 * time.Second), "the stop completes") do return
+	defer memory.free(probe, os.heap_allocator())
+	defer memory.tracking_allocator_destroy(&probe.allocations)
+	testing.expect_value(t, probe.allocations.allocation_count, 1)
+	testing.expect_value(t, probe.allocations.live_count, 0)
+	testing.expect_value(t, probe.handler_thread, probe.hook_thread)
+	testing.expect(t, probe.hook_thread != sync.current_thread_id(), "the hook runs on the server thread")
+	again, next := acquire(options, nil)
+	testing.expect_value(t, again, Outcome.First)
+	owner_stop(&next)
+}
+
+@(test)
+failed_owner_start_releases_the_server_without_calling_the_hook :: proc(t: ^testing.T) {
+	tracker := memory.tracking_allocator_make(os.heap_allocator(), os.heap_allocator())
+	defer memory.tracking_allocator_destroy(&tracker)
+	called := false
+	server := serve_start({}, nil, &called, allocator = memory.tracking_allocator(&tracker), on_stop = proc(user: rawptr) {
+			(^bool)(user)^ = true
+		})
+	testing.expect(t, server == nil, "an unclaimed Owner cannot be served")
+	serve_stop(server)
+	testing.expect(t, !called, "the stop hook belongs to a successful start")
+	testing.expect_value(t, tracker.allocation_count, 1)
+	testing.expect_value(t, tracker.live_count, 0)
 }

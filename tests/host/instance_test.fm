@@ -8,6 +8,8 @@
 fmt :: #import "std:format"
 #import "std:strings"
 #import "std:testing"
+#import "std:threads"
+#import "std:os"
 time :: #import "std:temporal"
 host :: #import "trame:host"
 instance :: #import "trame:instance"
@@ -24,11 +26,13 @@ Served :: struct {
 	launches: collections.Array(string), // "token|arg|arg"
 	quits:    int,
 	raise:    bool,
+	stop:     ^host.Instance_Service,
 }
 
 @(private = "file")
 served_launch :: proc(h: ^host.Host, l: instance.Launch) -> bool {
-	s   := (^Served)(h.user)
+	s := (^Served)(h.user)
+	if s.stop != nil { host.instance_stop_begin(s.stop) }
 	b   := strings.builder_make()
 	_, _ = strings.builder_write_string(&b, l.token)
 
@@ -91,6 +95,53 @@ a_second_start_reaches_the_window_s_thread :: proc(t: ^testing.T) {
 	step(h)
 	testing.expect_value(t, served.quits, 1)
 	testing.expect_value(t, served.launches.count, 1)
+}
+
+@(test)
+instance_stop_with_a_full_ring_and_stale_posts :: proc(t: ^testing.T) {
+	served: Served
+	defer served_free(&served)
+	sh: host.Shared
+	h := memory.new(host.Host) or { testing.fail_now(t, "allocate host"); return }
+	defer memory.free(h)
+	open_main(t, &sh, h, &served.probe)
+	defer host.host_close(h)
+	ui.post_configure(&h.state, capacity = 2)
+	o := instance.Instance_Options {name = unique_name(), wait_ms = SEND_WAIT_MS}
+	defer memory.free(o.name)
+	svc: host.Instance_Service
+
+	for token in ["old", "new"] {
+		result, owner := instance.acquire(o, nil)
+		if !testing.expect_value(t, result, instance.Outcome.First) do return
+		if !testing.expect(t, host.instance_serve(&svc, h, owner, served_launch)) do return
+		defer host.instance_serve_stop(&svc)
+
+		for _ in 0..<4 {
+			testing.expect_value(t, instance.send(o, instance.launch_encode({.token, args = {"path"}})), instance.Outcome.Forwarded)
+		}
+
+		if token == "new" {
+			served.stop = &svc
+			_ = ui.drain_posts(&h.state, 4)
+			testing.expect_value(t, served.launches.count, 0)
+			_ = ui.drain_posts(&h.state)
+			if testing.expect_value(t, served.launches.count, 1) {
+				testing.expect_value(t, served.launches.data[0], "new|path")
+			}
+		}
+		host.instance_stop_begin(&svc)
+		host.instance_stop_begin(&svc)
+		start := time.monotonic_now()
+
+		for !host.instance_stop_done(&svc) && time.monotonic_since(start) < 5 * time.Second { threads.yield() }
+
+		if !host.instance_stop_done(&svc) {
+			// The server still borrows the stack service and Host.
+			_ = os.write_standard_error("instance service shutdown timed out\n")
+			os.exit(1)
+		}
+	}
 }
 
 @(test)

@@ -38,6 +38,9 @@ frames instead of freezing one.
 
 ## Full ring (`Post_Overflow`)
 
+For a service that must stop without waiting for the interface, `post_queue_push(..., grow = true)` uses the spill list
+when the ring fills. A closed queue still refuses the post.
+
 | Mode | A push on a full ring | Lost messages |
 |---|---|---|
 | `Block` (default) | waits until the interface drained some (a futex; the window is woken again every 50 ms meanwhile) | none |

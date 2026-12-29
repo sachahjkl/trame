@@ -38,8 +38,9 @@ Owner :: struct {
 	user:     rawptr,
 	lock:     i32, // the flock'd file: Claimed, Serving, Closing
 	listen:   i32, // the socket: Serving
-	sock:     string, // owned: its path: Serving
+	address:  linux.Sock_Addr_Un, // socket path for cleanup: Serving
 	thread:   int, // the thread whose pump_messages reads the socket: Serving
+	server:   ^Server,
 }
 
 // The owners started in this process (pump_messages serves those of the calling thread).
@@ -175,11 +176,19 @@ owner_start :: proc(o: ^Owner, handler: Handler, user: rawptr) -> bool {
 	addr   := address_of(path) or { return false }
 	s, err := linux.socket(.UNIX, .STREAM, {.CLOEXEC, .NONBLOCK}, .HOPOPT)
 	if err != .NONE do return false
-	cpath := (strings.clone_to_cstring(path, context.temp_allocator) or_else nil)
+	cpath := cstring(&addr.sun_path[0])
 	linux.unlink(cpath) // a socket left by an owner that crashed: the lock says it is ours now
-	if linux.bind(s, &addr) != .NONE || linux.listen(s, LISTEN_BACKLOG) != .NONE { linux.close(s); return false }
-	o.listen, o.sock, o.thread = s, (strings.clone(path, context.allocator) or_else ""), sync.current_thread_id()
-	o.handler, o.user, o.state = handler, user, .Serving
+	if linux.bind(s, &addr) != .NONE {
+		linux.close(s)
+		return false
+	}
+	if linux.listen(s, LISTEN_BACKLOG) != .NONE {
+		linux.close(s)
+		linux.unlink(cpath)
+		return false
+	}
+	o.listen, o.address, o.thread = s, addr, sync.current_thread_id()
+	o.handler, o.user, o.state    = handler, user, .Serving
 	sync.mutex_lock(&owners_mu)
 	_ = collections.append(&owners, o)
 	sync.mutex_unlock(&owners_mu)
@@ -200,9 +209,7 @@ owner_closing :: proc(o: ^Owner) {
 		if owners.count == 0 { collections.destroy(&owners); owners = nil }
 		sync.mutex_unlock(&owners_mu)
 		linux.close(o.listen)
-		linux.unlink((strings.clone_to_cstring(o.sock, context.temp_allocator) or_else nil))
-		memory.free(o.sock, context.allocator)
-		o.sock = ""
+		linux.unlink(cstring(&o.address.sun_path[0]))
 	}
 	if o.state != .None { o.state = .Closing }
 }
@@ -230,13 +237,16 @@ pump_messages :: proc() {
 
 	sync.mutex_unlock(&owners_mu)
 
-	for o in collections.to_slice(&mine) {
-		for {
-			c      := linux.accept(o.listen, cast(^linux.Sock_Addr_Un) nil, {.CLOEXEC}) or_break // EAGAIN: nobody waits
-			answer := [1]u8 {serve(o, c)}
-			linux.send(c, answer, {.NOSIGNAL}) // (one byte on an empty socket; a sender gone is no matter)
-			linux.close(c)
-		}
+	for o in collections.to_slice(&mine) { pump_owner(o) }
+}
+
+@(private)
+pump_owner :: proc(o: ^Owner) {
+	for !stopping(o.server) {
+		c := linux.accept(o.listen, cast(^linux.Sock_Addr_Un) nil, {.CLOEXEC, .NONBLOCK}) or_break
+		defer linux.close(c)
+		answer := [1]u8 {serve(o, c)}
+		linux.send(c, answer, {.NOSIGNAL})
 	}
 }
 
@@ -246,15 +256,15 @@ pump_messages :: proc() {
 serve :: proc(o: ^Owner, c: i32) -> u8 {
 	if o.handler == nil do return 0
 	head: [LENGTH_PREFIX_BYTES]u8
-	if !read_full(c, head) do return 0
+	if !read_full(c, head, o.server) do return 0
 	n := int(endian.unchecked_get_u32_le(head))
 	if n == 0 || n > ENVELOPE_MAX do return 0
 	data := (memory.make_slice(u8, n, context.temp_allocator) or_else nil)
-	if !read_full(c, data) do return 0
+	if len(data) != n || !read_full(c, data, o.server) do return 0
 	identity, message, ok := decode(data)
 	if !ok do return 0
 	if !same_identity(o.identity, identity) do return 2
-	if hung_up(c) do return 0
+	if hung_up(c) || stopping(o.server) do return 0
 	o.handler(o.user, message)
 	return 1
 }
@@ -267,15 +277,19 @@ hung_up :: proc(c: i32) -> bool {
 }
 
 @(private = "file")
-read_full :: proc(c: i32, buf: []u8) -> bool {
+read_full :: proc(c: i32, buf: []u8, server: ^Server) -> bool {
 	at       := 0
 	deadline := time.monotonic_advance(time.monotonic_now(), READ_MS * time.Millisecond)
+	wake_fd  := server != nil ?server.wake.fd: -1
+	fds      := [2]linux.Poll_Fd {{fd = c, events = {.IN}}, {fd = wake_fd, events = {.IN}}}
 
 	for at < len(buf) {
+		if stopping(server) do return false
 		left := time.duration_milliseconds(time.monotonic_diff(time.monotonic_now(), deadline))
 		if left <= 0 do return false
-		fds := []linux.Poll_Fd {{fd = c, events = {.IN}}}
-		if r, _ := linux.poll(fds, i32(left) + 1); r <= 0 { return false }
+		n, err := linux.poll(fds, i32(left) + 1)
+		if err == .EINTR do continue
+		if n <= 0 || fds[1].revents != {} || stopping(server) do return false
 		got, err := linux.recv(c, buf[at:], {})
 		if err == .EINTR || err == .EAGAIN do continue
 		if err != .NONE || got <= 0 do return false

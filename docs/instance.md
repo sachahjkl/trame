@@ -74,9 +74,13 @@ handle (a HWND on Windows; on POSIX raising is the window system's job and this 
 
 A program whose loop sleeps until its window has an event never calls `pump_messages` in time. **`serve_start(owner,
 handler, user)`** serves the Owner `acquire` gave (First) on a new thread: the thread calls `owner_start` (the socket or
-the message window is its own), sleeps until a start connects, and runs the handler there. The handler copies the message
-and hands it to the interface's thread (`ui.post`). **`serve_stop(server)`** ends the Owner (the name is free when it
-returns) and the thread. `serve_start` gives nil, the Owner stopped, when the Owner cannot be served.
+the message window is its own), sleeps until a start connects, and runs the handler there. Copy the message before
+passing it to the interface thread. If startup fails, `serve_start` stops the Owner and returns nil.
+
+Pass `on_stop = proc(user: rawptr) { ... }` to release application resources on the server thread.
+After a successful start, this hook runs once, after the last handler and after the Owner releases the name.
+Keep the handler, the hook and both allocators valid until shutdown completes.
+Use allocators that the server thread can access. The Owner uses the allocator from the caller's context.
 
 ```formula
 outcome, owner := instance.acquire({name = name, wait_ms = 3000}, message)
@@ -84,9 +88,23 @@ if outcome == .Forwarded { return 0 }
 server := instance.serve_start(owner, proc(user: rawptr, message: []byte) {
     ui.post(...)   // a copy of message, to the interface's thread
 }, app)
-// ... the program's loop ...
-instance.serve_stop(server)
+// At shutdown, on the interface thread:
+stop: instance.Stop   // keep this in application state across frames
+instance.serve_stop_begin(server, &stop)
+server = nil
+// On later frames, finish shutdown when instance.serve_stop_done(&stop) is true.
 ```
+
+Call `serve_stop_begin` once per server with a zero-initialized `Stop`. The call wakes the server without waiting.
+Keep the `Stop` and the callback data live until `serve_stop_done` returns true. Do not use the server after the request.
+If the server is nil, the request completes immediately.
+
+A true result means the Owner, the wake handle and the server allocation are gone. It also publishes the hook's writes.
+Formula's self-cleaning thread releases its private runtime resources as it exits.
+
+On a worker, use `serve_stop(server, allocator)` to request shutdown and wait for the same completion.
+The server frees itself with the allocator passed to `serve_start`.
+Do not call the blocking procedure from a handler, a stop hook or the interface thread.
 
 ## The launch message
 
@@ -125,17 +143,20 @@ if outcome == .Forwarded { return }
 // ... the window is open ...
 if outcome == .First { host.instance_serve(&app.service, &app.main, owner, app_launch) }
 // ... the loop ...
-host.instance_serve_stop(&app.service)   // before host.host_close
+host.instance_stop_begin(&app.service)
+// In the event loop, check host.instance_stop_done(&app.service) before host.host_close.
 ```
 
 - **`instance_serve(service, h, owner, on_launch, on_quit = nil) -> bool`** serves the Owner on a thread of its own.
   `on_launch` runs on the window's thread; true raises the window (`platform.raise_window_token`) and settles a few
   frames. nil: each launch raises the window. `on_quit` nil: QUIT closes the window as its title bar does
   (`platform.request_close`). false: it could not be served.
-- **`instance_serve_stop(service)`** ends the Owner and drops the launches not yet handed over. Call it on the window's
-  thread, before `host_close`.
-- **`host.Instance_Service`** is the caller's memory, kept beside its Host: a call posted to the window points to it.
-  A post that fails at the window's end loses nothing; a call that runs after the stop does nothing.
+- **`host.instance_stop_begin(service)`** disables delivery immediately. A callback can request a stop and finish reading its launch.
+- **`host.instance_stop_done(service)`** returns true after the server releases the Owner and queued launches.
+  Until then, keep the window alive and check again on a bounded event loop timeout. Completion does not post an event.
+  After completion, reuse the service or close the Host. Keep the service's memory valid until the State is destroyed.
+- **`host.instance_serve_stop(service)`** waits for cleanup. Use it on a worker only after interface dispatch stops.
+  Use one shutdown path per service. A hidden window can dispatch launches with `ui.drain_posts` without drawing a frame.
 
 ## Pinging without owning
 
@@ -186,8 +207,8 @@ Both start with the byte 0x02, which no path, no launcher's token and no word of
 - `wait_ms` covers the client exchange, with the shared minimum allowance of 200 ms.
   The service gives each connection one second to deliver its entire request.
   The identity and message, including the 4-byte identity length, fit in a 1 MiB envelope.
-- `serve_stop` interrupts a partial connection and joins the service thread. Call it from outside the handler.
-  It waits for a handler that already started. Keep the handler short and post interface work to its own thread.
+- A stop request interrupts a partial connection. A handler that already started runs to completion.
+  Keep the handler short and send interface work to the interface thread.
   A handler can run before a reply is lost. After a complete request without a reply, `acquire` returns `Unresponsive`
   and does not send the request again.
 - The lock stays in place after stop to keep its inode available to all contenders.

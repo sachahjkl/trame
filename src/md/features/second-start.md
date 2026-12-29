@@ -48,12 +48,12 @@ Decisions:
 - **The service is the caller's memory (`Instance_Service`), not a heap object.** A posted call points to it. The
   program keeps it beside its Host, so it lives as long as any call the State still holds. A heap object freed by the
   stop would be read by a call that runs after it.
-- **The launches wait in the service's queue, under its lock. The post carries no data.** A post can fail: the State's
-  queue is closed at the window's end. A failed post then loses nothing and leaks nothing: the launch stays in the
-  queue, and `instance_serve_stop` frees it. A call already posted that runs after the stop finds the service stopped
-  and does nothing.
-- **Launches run in their order, then the quit.** A start that asks to open a file and an installer's quit that comes
-  next both act, in that order.
+- **Keep the wake path for hidden windows.** Papier drains posts without drawing a frame. A full ring must never
+  hold the server during shutdown. Use the existing spill list for these notifications. A closed queue rejects them.
+- **One delivery per post.** Decode messages on the server. It owns a linked queue and frees consumed entries on
+  the next message or shutdown. The window advances a cursor after the callback returns. It never locks the queue.
+  Each notification carries the service generation. Old notifications cannot consume launches after a restart.
+  Launches and quit requests run in receipt order. A stop inside a callback takes effect before the next delivery.
 - **on_launch says whether to raise.** cliche and papier take commands that open no window (a capture, a copy). The
   program decides; the host does the raise with the token, which every program wrote the same way.
 - **The strings of a launch are valid only during on_launch.** The program copies what it keeps, as with any message
@@ -61,9 +61,21 @@ Decisions:
 - **The host knows nothing of the words.** No paths are made absolute here: the second start does that, in its own
   folder, before it encodes.
 
+## Stopping an instance server
+
+The interface requests a stop and continues its event loop. Shutdown does not submit a task or allocate a worker.
+The server interrupts a partial connection, stops its Owner on the thread that started it, then calls the optional stop hook.
+The hook can release queued launches after the final handler call. Completion publishes the hook's writes to the interface.
+The Host and callback data stay live until completion. A handler or stop hook must not wait for the interface.
+
+The caller supplies the completion flag because the server frees its allocation before it publishes completion.
+The stop request wakes the server before it hands over this flag. The server waits for the handoff before closing the wake handle.
+After publication, only the Formula runtime has work left: its self-cleaning thread releases its private resources.
+The blocking stop uses the same handoff and waits on a worker.
+
 ## Subtle points
 
-- Call `instance_serve_stop` before `host_close`: `host_close` destroys the State that the thread posts to.
+- Keep the service alive through State destruction. Finish the stop before `host_close` destroys the post queue.
 - papier serves its instance in a watcher with no window. It takes the message format (`launch_encode`,
   `launch_decode`), not `instance_serve`.
 - The test that breaks a separator format: a path that holds the separator, a newline and non-ASCII letters, sent and

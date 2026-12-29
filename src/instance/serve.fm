@@ -1,91 +1,121 @@
 #module instance
 
-// An Owner served on a thread of its own: for a program whose loop sleeps until its window has an event, and so never
-// calls pump_messages in time. The thread starts the Owner (owner_start: its window or socket is that thread's), wakes
-// when a message comes, runs the handler there, and ends the Owner when serve_stop asks. The handler runs on that thread,
-// not the interface's: it copies the message and hands it over (ui.post).
+// Run the Owner on a worker so it can serve messages while the interface sleeps.
 
 #import "std:sync"
 thread :: #import "std:threads"
 #import "std:memory"
+time :: #import "std:temporal"
 #import "base:target"
 
-Server :: struct {
-	owner:   Owner,
-	handler: Handler,
-	user:    rawptr,
-	thread:  ^thread.Thread,
-	stop:    Atomic(bool), // atomic
-	started: sync.Sema, // posted once owner_start has run (`ok` says how it went)
-	ok:      bool,
-	wake:    Wake, // what serve_stop rings
+// Caller-owned completion flag for one server stop. Start with a zero value.
+Stop :: struct {
+	done: Atomic(bool),
 }
 
-// Serves `owner` (as acquire gave it, First) on a new thread. nil, the Owner stopped, when it cannot be served.
-serve_start :: proc(owner: Owner, handler: Handler, user: rawptr, allocator: Allocator = context.allocator) -> ^Server {
-	s := (memory.new(Server, allocator) or_else nil)
-	#if target.OS == .Darwin {
-		if s == nil {
-			o := owner
-			owner_stop(&o)
-			return nil
-		}
-	}
-	s.owner, s.handler, s.user = owner, handler, user
-	if !wake_make(&s.wake) {
-		o := s.owner
+Server :: struct {
+	owner:      Owner,
+	handler:    Handler,
+	user:       rawptr,
+	on_stop:    proc(user: rawptr),
+	allocator:  Allocator,
+	stop:       Atomic(bool),
+	completion: Atomic(^Stop),
+	started:    sync.Sema,
+	ok:         bool,
+	wake:       Wake,
+}
+
+// Serve the Owner from acquire on a new thread. Return nil and stop the Owner on failure.
+// After a successful start, call on_stop on the server thread after stopping the Owner.
+serve_start :: proc(owner: Owner, handler: Handler, user: rawptr, allocator: Allocator = context.allocator, on_stop: proc(user: rawptr) = nil) -> ^Server {
+	s := memory.new(Server, allocator) or_else nil
+	if s == nil {
+		o := owner
 		owner_stop(&o)
+		return nil
+	}
+	s.owner, s.handler, s.user, s.on_stop, s.allocator = owner, handler, user, on_stop, allocator
+	if !wake_make(&s.wake) {
+		owner_stop(&s.owner)
 		memory.free(s, allocator)
 		return nil
 	}
-	// (with the caller's context: the thread frees the owner's strings, made with the caller's allocator)
-	s.thread = thread.create_and_start_with_data(rawptr(s), serve_main, context)
-	#if target.OS == .Darwin {
-		if s.thread == nil {
-			owner_stop(&s.owner)
-			wake_free(&s.wake)
-			memory.free(s, allocator)
-			return nil
-		}
+	// The Owner's strings use the allocator of the caller's context.
+	if thread.create_and_start_with_data(rawptr(s), serve_main, context, self_cleanup = true) == nil {
+		owner_stop(&s.owner)
+		wake_free(&s.wake)
+		memory.free(s, allocator)
+		return nil
 	}
 	sync.sema_wait(&s.started)
 	if !s.ok {
-		thread.join(s.thread)
-		thread.destroy(s.thread)
-		wake_free(&s.wake)
-		memory.free(s, allocator)
+		serve_stop(s)
 		return nil
 	}
 	return s
 }
 
-// Ends the Owner (the name is free when this returns) and the thread.
-serve_stop :: proc(s: ^Server, allocator: Allocator = context.allocator) {
-	if s == nil do return
+// Transfer the server to its own thread for shutdown. Keep stop alive until serve_stop_done returns true.
+// A nil server completes immediately. Call once per server and do not use s after this call.
+serve_stop_begin :: proc(s: ^Server, stop: ^Stop) {
+	if s == nil {
+		stop.done.store(true, .Release)
+		return
+	}
 	s.stop.store(true, .Release)
 	wake_ring(&s.wake)
-	thread.join(s.thread)
-	thread.destroy(s.thread)
-	wake_free(&s.wake)
-	memory.free(s, allocator)
+	// The server cannot close the wake handle or free s until the signal has returned.
+	s.completion.store(stop, .Release)
+}
+
+// Check completion without waiting. True publishes cleanup and the stop hook's writes.
+serve_stop_done :: proc(stop: ^Stop) -> bool {
+	return stop.done.load(.Acquire)
+}
+
+// Stop the server and wait for cleanup on a worker. The allocator passed to serve_start owns the server.
+@(contract = "blocking")
+serve_stop :: proc(s: ^Server, allocator: Allocator = context.allocator) {
+	_ = allocator
+	stop: Stop
+	serve_stop_begin(s, &stop)
+
+	for !serve_stop_done(&stop) {
+		thread.sleep(time.Millisecond)
+	}
+}
+
+@(private)
+stopping :: proc(s: ^Server) -> bool {
+	return s != nil && s.stop.load(.Acquire)
 }
 
 @(private = "file")
 serve_main :: proc(data: rawptr) {
 	s := (^Server)(data)
-	#if target.OS == .Darwin { s.owner.server = s }
+	#if target.OS == .Darwin || target.OS == .Linux || target.OS == .Windows { s.owner.server = s }
 	s.ok = owner_start(&s.owner, s.handler, s.user)
 	sync.sema_post(&s.started)
-	if !s.ok {
-		owner_stop(&s.owner)
-		return
-	}
 
-	for !s.stop.load(.Acquire) {
+	for !stopping(s) {
 		serve_wait(s)
-		pump_messages()
-		memory.free_all(context.temp_allocator)
+		if s.ok && !stopping(s) {
+			serve_pump(s)
+			memory.free_all(context.temp_allocator)
+		}
 	}
 
 	owner_stop(&s.owner)
+	if s.ok && s.on_stop != nil do s.on_stop(s.user)
+	completion := s.completion.load(.Acquire)
+
+	for completion == nil {
+		thread.yield()
+		completion = s.completion.load(.Acquire)
+	}
+
+	wake_free(&s.wake)
+	memory.free(s, s.allocator)
+	completion.done.store(true, .Release)
 }

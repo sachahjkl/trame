@@ -2,11 +2,14 @@
 #module instance
 
 fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
 #import "std:strings"
 #import "std:sys/linux"
 #import "std:testing"
 time :: #import "std:temporal"
 #import "std:collections"
+#import "std:threads"
 
 // Options that give no wait wait WAIT_MS_DEFAULT; a name nobody owns is not running, and asks to quit go nowhere, at once:
 // no owner is no socket, and the default wait is for an owner that starts or closes.
@@ -46,6 +49,50 @@ a_full_backlog_does_not_hold_a_start :: proc(t: ^testing.T) {
 	}
 
 	testing.expect_value(t, forward_once(name, "", nil, FORWARD_MIN_MS), Reply.No_Window)
+}
+
+@(test)
+linux_stop_interrupts_a_partial_client :: proc(t: ^testing.T) {
+	name := fmt.temp("tk.instance.partial.{}", i64(time.instant_to_unix_nanoseconds(time.instant_now())))
+	outcome, owner := acquire({.name}, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	server := serve_start(owner, proc(_: rawptr, _: []byte) {}, nil)
+	if !testing.expect(t, server != nil) do return
+	defer { serve_stop(server) }
+	addr, ok := address_of(path_of(name, ".sock"))
+	if !testing.expect(t, ok) do return
+	client, err := linux.socket(.UNIX, .STREAM, {.CLOEXEC, .NONBLOCK}, .HOPOPT)
+	if !testing.expect_value(t, err, linux.Errno.NONE) do return
+	defer linux.close(client)
+	if !testing.expect_value(t, linux.connect(client, &addr), linux.Errno.NONE) do return
+	partial     := [1]u8 {32}
+	n, send_err := linux.send(client, partial, {.NOSIGNAL})
+	if !testing.expect(t, n == 1 && send_err == .NONE) do return
+
+	listener := [1]linux.Poll_Fd {{fd = server.owner.listen, events = {.IN}}}
+	deadline := time.monotonic_advance(time.monotonic_now(), 500 * time.Millisecond)
+	accepted := false
+
+	for time.monotonic_diff(time.monotonic_now(), deadline) > 0 {
+		pending, poll_err := linux.poll(listener, 0)
+		if poll_err == .NONE && pending == 0 {
+			accepted = true
+			break
+		}
+		threads.yield()
+	}
+
+	if !testing.expect(t, accepted, "the server accepted the partial client before shutdown") do return
+	stop := memory.new(Stop, os.heap_allocator()) or_else nil
+	if !testing.expect(t, stop != nil) do return
+	serve_stop_begin(server, stop)
+	server = nil
+	if !testing.expect(t, wait_for_test_stop(stop, 500 * time.Millisecond), "shutdown interrupts the partial read") do return
+	memory.free(stop, os.heap_allocator())
+
+	reply: [1]u8
+	read, read_err := linux.recv(client, reply, {})
+	testing.expect(t, read_err == .NONE && (read == 0 || (read == 1 && reply[0] == 0)), "the partial request was refused")
 }
 
 // The runtime directory is used only when it is this user's alone: another user could have made it first, in /tmp.
