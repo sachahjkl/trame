@@ -87,6 +87,26 @@ p, why := toolbox.sway_program(&s, {"build/papier", "--hidden"}, {"TRAME_DEVTOOL
 
 `trame desktop_tests wayland` runs the toolkit's desktop tests in this session.
 
+## Open two documents through Finder
+
+Register `toolbox.finder_command("Galerie", prepare, validate)` in the application tool.
+Run `./build/galerietool finder-test` after packaging `build/macos/Galerie.app`.
+`prepare: proc(directory: string) -> (cold, warm, why: string)` writes both documents in the supplied
+canonical directory. Return their absolute paths and an empty error on success.
+The command removes the directory after the test, including when preparation fails.
+
+On an isolated GitHub macOS 26 runner, call `toolbox.finder_test(bundle, cold_path, warm_path, validate)`
+from the application tool. Pass three absolute paths. Use a signed `.app` that starts DevTools from
+`TRAME_DEVTOOLS` and accepts the two documents. The tool must link AppKit, QuartzCore and libobjc.
+
+`validate: proc(c: ^cdp.Client, path: string, warm: bool) -> string` receives the same connection twice.
+The first call checks the document supplied at launch. The second checks the next document with `warm = true`.
+Use a bounded wait for the application's state. Return an empty string on success or an error message.
+Leave the connection and the application open. The test owns both and closes them on error too.
+
+The test uses a private copy of the bundle. It refuses to start if the bundle identifier is already in use.
+It needs no Accessibility permission. Other systems return an error without launching a program.
+
 ## A program driven by its tool: the program session
 
 A tool's `live`, `shots` or `bench` starts its program on the desktop above, drives its window over the DevTools

@@ -162,7 +162,10 @@ for {
 - `ws_close(s)`: sends the close (1000) if the socket is open and frees it. Call it on the reader's thread, after its last
   `ws_recv`, when no other thread uses the socket.
 - Windows uses WinHTTP's WebSocket. On Linux, Trame uses Formula sockets and TLS and handles the upgrade and frames.
-- macOS does not provide a WebSocket transport. `ws_connect`, `ws_recv` and `ws_send` return `.No_Client`.
+- macOS supports `ws://127.0.0.1:<port>` for local DevTools. Other hosts and `wss://` return `.No_Client`.
+  The connection and upgrade share the `req.timeout` limit. `req.connect_timeout` can set a shorter connection limit.
+  Each send uses `req.timeout` as its limit and `req.max_bytes` as its size limit.
+  If a frame write starts and times out, the connection ends. `ws_close` allows up to one second to send the close frame.
 - A frame that breaks the protocol (masked by the server, an unknown opcode) ends the socket: `.Closed`.
 
 ## Errors
@@ -177,7 +180,8 @@ The Updater (`docs/update.md`) downloads with it.
 
 ## Test on macOS
 
-The HTTP suite uses loopback sockets. Use a Formula build with Darwin support in `std:net/socket`.
+The HTTP suite uses loopback sockets. It tests a real upgrade and frame exchange on a DevTools path.
+Use a Formula build with Darwin support in `std:net/socket`. The test executable needs no extra framework or library.
 Build and run the test executable on an Apple Silicon Mac:
 
 ```sh

@@ -38,6 +38,13 @@ Keep the path spelling that Foundation supplies. Its Unicode encoding can differ
 Rewriting a path to a fixed normalization can change its meaning on a mounted volume.
 
 Keep Finder document requests separate from drag events. Deliver each Finder batch to the key window.
+Test Launch Services with two documents and one CDP connection. A fresh connection can hide a restart.
+Use a private copy of the signed bundle. Refuse an existing instance with the same bundle identifier.
+Keep the running application object for that exact copy, even if its DevTools server never answers.
+Only that object can receive a termination request. A port, a name or a reused PID cannot identify the owner.
+Compare the CDP frame identifier with the endpoint printed by the launched application before passing control to a test.
+The application owns the fixture contents and the assertions. Its tool borrows a canonical directory for both
+documents so the paths from Foundation and the paths in the assertions use the same parent.
 AppKit asks for a drag effect before the next frame, so give it the last answer from the destination.
 A local drop can ask its destination directly while the source waits.
 

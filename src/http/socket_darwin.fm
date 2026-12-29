@@ -1,0 +1,304 @@
+#+build darwin
+#module http
+
+#import "std:collections"
+#import "std:crypto"
+#import "std:memory"
+#import "std:net/socket"
+#import "std:strings"
+#import "std:sync"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+
+@(private = "file") EINPROGRESS :: 36 // XNU sys/errno.h
+@(private = "file") HANDSHAKE_MAX :: 64 * 1024
+@(private = "file") CLOSE_LIMIT :: time.Second
+
+Socket :: struct {
+	stream:      socket.Tcp_Stream,
+	allocator:   Allocator,
+	stopped:     Atomic(bool),
+	closed:      Atomic(bool),
+	write_lock:  sync.Mutex,
+	write_ready: sync.Cond,
+	writing:     bool,
+	write_limit: time.Duration,
+	max_bytes:   int,
+	input:       collections.Array(u8),
+	message:     collections.Array(u8),
+	kind:        Message_Kind,
+	assembling:  bool,
+}
+
+@(private = "file")
+poll_socket :: proc(stream: socket.Tcp_Stream, events: i16, deadline: time.Monotonic_Instant, bounded: bool) -> Error {
+	pending := darwin.Poll_Descriptor {descriptor = i32(stream.handle.raw), .events}
+
+	for {
+		left := ms_left(deadline, bounded)
+		if left == 0 do return .Timed_Out
+		count := darwin.poll(&pending, 1, i32(min(left, int(max(i32)))))
+		if count > 0 do return .Closed if pending.returned_events & darwin.POLLNVAL != 0 else .None
+		if count < 0 && darwin.__error()^ != darwin.EINTR do return .Closed
+	}
+}
+
+@(private = "file")
+connect_loopback :: proc(port: int, deadline: time.Monotonic_Instant) -> (socket.Tcp_Stream, Error) {
+	// std:net/socket's tcp_connect has no deadline. Adopt the descriptor for I/O and close.
+	fd := darwin.socket(darwin.AF_INET, darwin.SOCK_STREAM, darwin.IPPROTO_TCP)
+	if fd < 0 do return {}, .Unreachable
+	stream := socket.Tcp_Stream {handle = {raw = uintptr(fd), open = true}}
+	defer socket.tcp_close(&stream)
+	enabled := i32(1)
+	if darwin.fcntl(fd, darwin.F_SETFD, darwin.FD_CLOEXEC) < 0 ||
+	darwin.setsockopt(fd, darwin.SOL_SOCKET, darwin.SO_NOSIGPIPE, &enabled, size_of(i32)) < 0 ||
+	socket.tcp_set_nonblocking(stream, true) != .None ||
+	socket.tcp_set_option_bool(stream, .TCP_Nodelay, true) != .None do return {}, .Unreachable
+	address := darwin.Sockaddr_In {
+		sin_len    = size_of(darwin.Sockaddr_In),
+		sin_family = u8(darwin.AF_INET),
+		sin_port   = u16be(port),
+		sin_addr   = {127, 0, 0, 1},
+	}
+	if darwin.connect(fd, &address, size_of(darwin.Sockaddr_In)) < 0 {
+		code := darwin.__error()^
+		if code != EINPROGRESS && code != darwin.EINTR do return {}, .Unreachable
+		if poll_socket(stream, darwin.POLLOUT, deadline, true) != .None do return {}, .Unreachable
+		option_length := darwin.Socklen(size_of(i32))
+		if darwin.getsockopt(fd, darwin.SOL_SOCKET, darwin.SO_ERROR, &code, &option_length) < 0 || code != 0 do return {}, .Unreachable
+	}
+	connected := stream
+	stream     = {}
+	return connected, .None
+}
+
+@(private = "file")
+write_status :: proc(s: ^Socket, final_frame: bool) -> Error {
+	if s.stopped.load(.Acquire) do return .Stopped
+	if !final_frame && s.closed.load(.Acquire) do return .Closed
+	return .None
+}
+
+@(private = "file")
+write_bytes :: proc(s: ^Socket, data: []u8, deadline: time.Monotonic_Instant, final_frame: bool = false) -> Error {
+	rest := data
+
+	for len(rest) > 0 {
+		write_status(s, final_frame) or e { return e }
+		if ms_left(deadline, true) == 0 do return .Timed_Out
+		n, err := socket.tcp_write_nonblocking(s.stream, rest)
+		if err == .Would_Block {
+			ready := poll_socket(s.stream, darwin.POLLOUT, deadline, true)
+			write_status(s, final_frame) or e { return e }
+			if ready != .None do return ready
+			continue
+		}
+		if err != .None || n == 0 do return .Closed
+		rest = rest[n:]
+	}
+
+	return .None
+}
+
+@(private = "file")
+read_bytes :: proc(s: ^Socket, deadline: time.Monotonic_Instant, bounded: bool) -> Error {
+	bytes: [16 * 1024]u8
+
+	for {
+		write_status(s, false) or e { return e }
+		if ms_left(deadline, bounded) == 0 do return .Timed_Out
+		n, err := socket.tcp_read_nonblocking(s.stream, bytes)
+		write_status(s, false) or e { return e }
+		if err == .Would_Block {
+			ready := poll_socket(s.stream, darwin.POLLIN, deadline, bounded)
+			write_status(s, false) or e { return e }
+			if ready != .None do return ready
+			continue
+		}
+		if err != .None || collections.append_slice(&s.input, bytes[:n]) != .None do return .Closed
+		return .None
+	}
+}
+
+@(private = "file")
+upgrade_socket :: proc(s: ^Socket, u: Url, req: Request, deadline: time.Monotonic_Instant) -> Error {
+	request, key := ws_upgrade_request(u, req)
+	if write_bytes(s, request, deadline) != .None do return .Unreachable
+
+	for {
+		input := string(collections.to_slice(&s.input))
+		end   := strings.index_string(input, "\r\n\r\n")
+		if end >= 0 {
+			if end + 4 > HANDSHAKE_MAX || !ws_upgrade_accepted(input[:end], key) do return .Refused
+			collections.remove_range(&s.input, 0, end + 4)
+			return .None
+		}
+		if len(input) >= HANDSHAKE_MAX do return .Refused
+		if read_bytes(s, deadline, true) != .None do return .Unreachable
+	}
+}
+
+ws_connect_system :: proc(_, http_url: string, req: Request) -> (^Socket, Error) {
+	u, _ := url_parse(http_url)
+	if u.secure || u.host != "127.0.0.1" do return nil, .No_Client
+	deadline, _   := deadline_of(req.timeout)
+	dial_deadline := deadline
+	if limit := connect_bound(req); limit < req.timeout do dial_deadline, _ = deadline_of(limit)
+	stream, err := connect_loopback(u.port, dial_deadline)
+	if err != .None do return nil, err
+	s := memory.new(Socket) or {
+		socket.tcp_close(&stream)
+		return nil, .Unreachable
+	}
+	s.stream, s.allocator = stream, context.allocator
+	s.input   = collections.array_make(u8)
+	s.message = collections.array_make(u8)
+	s.max_bytes, s.write_limit = req.max_bytes, req.timeout
+	if err = upgrade_socket(s, u, req, deadline); err != .None {
+		free_socket(s)
+		return nil, err
+	}
+	return s, .None
+}
+
+@(private = "file")
+end_socket :: proc(s: ^Socket) {
+	s.closed.store(true, .Release)
+	_ = socket.shutdown(s.stream, .Both)
+}
+
+@(private = "file")
+reserve_writer :: proc(s: ^Socket, deadline: time.Monotonic_Instant, final_frame: bool) -> Error {
+	sync.mutex_lock(&s.write_lock)
+	defer sync.mutex_unlock(&s.write_lock)
+
+	for {
+		write_status(s, final_frame) or e { return e }
+		left := time.monotonic_diff(time.monotonic_now(), deadline)
+		if left <= 0 do return .Timed_Out
+		if !s.writing {
+			s.writing = true
+			return .None
+		}
+		_ = sync.cond_wait_with_timeout(&s.write_ready, &s.write_lock, left)
+	}
+}
+
+@(private = "file")
+write_frame :: proc(s: ^Socket, opcode: u8, data: []u8, limit: time.Duration, final_frame := false) -> Error {
+	if limit <= 0 do return .Timed_Out
+	deadline, _ := deadline_of(limit)
+	reserve_writer(s, deadline, final_frame) or e { return e }
+	defer {
+		sync.mutex_lock(&s.write_lock)
+		s.writing = false
+		sync.cond_broadcast(&s.write_ready)
+		sync.mutex_unlock(&s.write_lock)
+	}
+	mask: [4]u8
+	crypto.rand_bytes(mask)
+	frame := ws_encode(opcode, data, mask)
+	defer memory.free(frame, context.allocator)
+	err := write_bytes(s, frame, deadline, final_frame)
+	// The peer can have part of this frame. No later frame can complete it.
+	if err != .None do end_socket(s)
+	return err
+}
+
+@(private = "file")
+frame_status :: proc(s: ^Socket, input: []u8, used: int) -> Error {
+	if len(input) < 2 do return .None
+	if input[0] & 0x70 != 0 || input[1] & 0x80 != 0 do return .Closed
+	opcode, fin := input[0] & 0x0f, input[0] & 0x80 != 0
+	size_code   := int(input[1] & 0x7f)
+	switch opcode {
+	case WS_PING, WS_PONG, WS_CLOSE:
+		if !fin || size_code > 125 || (opcode == WS_CLOSE && size_code == 1) do return .Closed
+	case WS_TEXT, WS_BINARY, WS_CONTINUATION:
+		if (opcode == WS_CONTINUATION) != s.assembling do return .Closed
+		header := 2
+		if size_code == 126 do header = 4
+		if size_code == 127 do header = 10
+		if used - header > s.max_bytes - s.message.count do return .Too_Large
+	case:
+		return .Closed
+	}
+	return .None
+}
+
+ws_recv_system :: proc(s: ^Socket, wait: time.Duration) -> (Message, Error) {
+	if !s.assembling do collections.clear(&s.message)
+	deadline, bounded := deadline_of(wait)
+
+	for {
+		write_status(s, false) or e { return {}, e }
+		if ms_left(deadline, bounded) == 0 do return {}, .Timed_Out
+		input := collections.to_slice(&s.input)
+		opcode, fin, payload, used, complete := ws_decode(input)
+		frame_status(s, input, used) or e { end_socket(s); return {}, e }
+		if !complete {
+			read_bytes(s, deadline, bounded) or e {
+				if e == .Closed do end_socket(s)
+				return {}, e
+			}
+			continue
+		}
+		control_limit := s.write_limit
+		if bounded do control_limit = min(control_limit, time.monotonic_diff(time.monotonic_now(), deadline))
+		switch opcode {
+		case WS_PING:
+			write_frame(s, WS_PONG, payload, control_limit) or e { return {}, e }
+		case WS_PONG:
+		case WS_CLOSE:
+			s.closed.store(true, .Release)
+			defer end_socket(s)
+			_     = write_frame(s, WS_CLOSE, payload, min(control_limit, CLOSE_LIMIT), final_frame = true)
+			code := 1005
+			if len(payload) >= 2 {
+				code    = int(payload[0]) << 8 | int(payload[1])
+				payload = payload[2:]
+			}
+			return {.Close, payload, code}, .None
+		case:
+			if opcode != WS_CONTINUATION do s.kind = .Binary if opcode == WS_BINARY else .Text
+			if collections.append_slice(&s.message, payload) != .None {
+				end_socket(s)
+				return {}, .Closed
+			}
+			s.assembling = !fin
+			if fin {
+				collections.remove_range(&s.input, 0, used)
+				return {s.kind, collections.to_slice(&s.message), 0}, .None
+			}
+		}
+		collections.remove_range(&s.input, 0, used)
+	}
+}
+
+ws_send_system :: proc(s: ^Socket, data: []u8, kind: Message_Kind) -> Error {
+	write_status(s, false) or e { return e }
+	if len(data) > s.max_bytes do return .Too_Large
+	return write_frame(s, WS_BINARY if kind == .Binary else WS_TEXT, data, s.write_limit)
+}
+
+ws_stop_system :: proc(s: ^Socket) {
+	s.stopped.store(true, .Release)
+	_ = socket.shutdown(s.stream, .Both)
+	sync.mutex_lock(&s.write_lock)
+	sync.cond_broadcast(&s.write_ready)
+	sync.mutex_unlock(&s.write_lock)
+}
+
+ws_close_system :: proc(s: ^Socket) {
+	if write_status(s, false) == .None do _ = write_frame(s, WS_CLOSE, { 0x03, 0xE8 }, CLOSE_LIMIT)
+	free_socket(s)
+}
+
+@(private = "file")
+free_socket :: proc(s: ^Socket) {
+	socket.tcp_close(&s.stream)
+	collections.destroy(&s.input)
+	collections.destroy(&s.message)
+	memory.free(s, s.allocator)
+}

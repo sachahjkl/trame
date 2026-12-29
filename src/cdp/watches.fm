@@ -1,0 +1,68 @@
+#module cdp
+
+#import "std:encoding/json"
+fmt :: #import "std:format"
+time :: #import "std:temporal"
+#import "std:threads"
+
+Watch :: struct {
+	path, value: string,
+}
+
+@(private) WATCH_POLL :: 50 * time.Millisecond
+
+// Waits for every exact watch value in one Toolkit.debugPanels response. Returns an empty string on success.
+// On failure, returns the protocol error or the first mismatch in the latest response, in the temporary allocator.
+wait_watches :: proc(c: ^Client, expected: []Watch, limit: time.Duration) -> string {
+	if len(expected) == 0 do return ""
+	deadline := time.monotonic_advance(time.monotonic_now(), limit)
+	mismatch := ""
+
+	for time.monotonic_diff(time.monotonic_now(), deadline) > 0 {
+		panels, ok := call_with_deadline(c, "Toolkit.debugPanels", "{}", deadline)
+		if !ok {
+			if mismatch == "" do return c.failure
+			return fmt.temp("{}; last snapshot: {}", c.failure, mismatch)
+		}
+		mismatch = watch_mismatch(panels, expected)
+		if mismatch == "" do return ""
+
+		left := time.monotonic_diff(time.monotonic_now(), deadline)
+		if left > 0 { threads.sleep(min(WATCH_POLL, left)) }
+	}
+
+	if mismatch == "" do return "Toolkit.debugPanels: no snapshot in time"
+	return fmt.temp("Toolkit.debugPanels: timed out; {}", mismatch)
+}
+
+@(private)
+watch_mismatch :: proc(snapshot: json.Value, expected: []Watch) -> string {
+	root, _   := snapshot.(json.Object)
+	panels, _ := (json.object_get(&root, "panels") or_else nil).(json.Array)
+
+	for watch in expected {
+		value, found := watch_value(&panels, watch.path)
+		if !found do return fmt.temp("{:q}: expected {:q}, watch missing", watch.path, watch.value)
+		if value != watch.value do return fmt.temp("{:q}: expected {:q}, got {:q}", watch.path, watch.value, value)
+	}
+
+	return ""
+}
+
+@(private)
+watch_value :: proc(panels: ^json.Array, path: string) -> (string, bool) {
+	for panel in json.array_slice(panels) {
+		object, _ := panel.(json.Object)
+		items, _  := (json.object_get(&object, "items") or_else nil).(json.Array)
+
+		for item in json.array_slice(&items) {
+			entry, _ := item.(json.Object)
+			if str(json.object_get(&entry, "kind") or_else nil) != "watch" do continue
+			if str(json.object_get(&entry, "path") or_else nil) != path do continue
+			value, found := (json.object_get(&entry, "value") or_else nil).(json.String)
+			return value, found
+		}
+	}
+
+	return "", false
+}

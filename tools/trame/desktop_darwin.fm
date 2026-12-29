@@ -3,14 +3,18 @@
 
 fmt :: #import "std:format"
 #import "std:os"
+#import "std:path"
 #import "std:strings"
+time :: #import "std:temporal"
+cdp :: #import "../../src/cdp"
 toolbox :: #import "../../src/toolbox"
 
 // Keep the window test opt-in even when a developer runs all package tests.
 run_desktop_tests :: proc(args: []string) -> string {
-	if len(args) != 1 || (args[0] != "appkit" && args[0] != "vt") do return "expected desktop_tests appkit or vt"
-	if !macos_launch_runner() do return "the AppKit test requires an isolated macos-26 runner"
+	if len(args) != 1 || (args[0] != "appkit" && args[0] != "finder" && args[0] != "vt") do return "expected desktop_tests appkit, finder or vt"
+	if !macos_launch_runner() do return "desktop_tests requires an isolated macos-26 runner"
 	root := toolkit_root()
+	if args[0] == "finder" do return run_hello_finder_test(root)
 	if args[0] == "vt" {
 		// Exercise the same separation between the application and its toolkit as Plume.
 		project := join({root, "build", "vt-project"})
@@ -66,4 +70,59 @@ run_desktop_tests :: proc(args: []string) -> string {
 
 	if failed do return "one or more Apple Silicon checks failed"
 	return ""
+}
+
+HELLO_FINDER_COLD_FILE :: "first document.txt"
+HELLO_FINDER_WARM_FILE :: "second document.txt"
+HELLO_FINDER_WAIT :: 10 * time.Second
+
+run_hello_finder_test :: proc(root: string) -> string {
+	executable :: "hello-finder"
+	if why := build_program(root, "examples", "hello", true, true, executable, defines = { "HELLO_FINDER_TEST=true" }); why != "" do return why
+
+	stage := os.make_directory_temp("", "trame-hello-finder-*", context.temp_allocator) or { return "cannot create the Hello Finder test directory" }
+	defer _ = os.remove_all(stage)
+	// Foundation can expand aliases in the temporary path before it gives the document path to Hello.
+	dir := os.canonical_path(stage, context.temp_allocator) or { return "cannot resolve the Hello Finder test directory" }
+	package := MacOS_Package {
+		source = join({root, "build", executable}),
+		.executable,
+		name      = "Hello Finder Test",
+		id        = "software.froment.trame.hello-finder-test",
+		version   = "1.0.0",
+		icon      = join({root, "site", "img", "logo.png"}),
+		documents = join({root, "tests", "macos_package", "documents.plist"}),
+	}
+	bundle := join({dir, fmt.temp("{}.app", package.name)})
+	if why := macos_make_app(package, bundle, dir); why != "" do return why
+
+	cold := join({dir, HELLO_FINDER_COLD_FILE})
+	warm := join({dir, HELLO_FINDER_WARM_FILE})
+
+	for file in [cold, warm] {
+		if os.write_entire_file(file, transmute([]u8)("Hello from Finder\n")) != .None do return fmt.temp("cannot write {}", file)
+	}
+
+	// A failed validator must release the bundle before a second launch with the same identifier.
+	reject :: proc(_: ^cdp.Client, _: string, _: bool) -> string { return "intentional rejection" }
+	if why := toolbox.finder_test(bundle, cold, warm, reject); why != "first document: intentional rejection" {
+		return fmt.temp("expected the first Finder validation to fail, got {:q}", why)
+	}
+	if why := toolbox.finder_test(bundle, cold, warm, validate_hello_finder); why != "" do return why
+	_ = os.write_standard_output("Hello received both Finder documents in order\n")
+	return ""
+}
+
+validate_hello_finder :: proc(c: ^cdp.Client, document: string, warm: bool) -> string {
+	expected := [3]cdp.Watch {
+		{path = "Finder/first", value = document},
+		{path = "Finder/second", value = ""},
+		{path = "Finder/count", value = "1"},
+	}
+	if warm {
+		expected[0].value = join({path.parent(document), HELLO_FINDER_COLD_FILE})
+		expected[1].value = document
+		expected[2].value = "2"
+	}
+	return cdp.wait_watches(c, expected, HELLO_FINDER_WAIT)
 }

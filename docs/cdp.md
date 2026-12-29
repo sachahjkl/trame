@@ -53,6 +53,9 @@ cdp.shot(&c, "out.png")
 - `debug_set(c, path, value)`, `debug_press(c, path)`, `debug_panels(c)`: the program's debug panels (`Toolkit.debug*`,
   [debug.md](debug.md)): a value set by its path as text ("1, 2, 3"), an act pressed, every value listed. In a script:
   `debug-set <path> <value>` and `debug-press <path>`.
+- `wait_watches(c, expected, limit)`: waits for all `Watch {path, value}` entries in one `Toolkit.debugPanels` response.
+  Use the full path and exact text of each `debug.watch` value. The wait returns `""` on success or if `expected` is empty.
+  An error reports the protocol failure or the first mismatch in the latest response, with the actual value if present.
 - `screenshot` (the PNG's bytes) and `shot` (a file), optionally a `Clip` in CSS pixels. `window_size`.
 - `json.quote(text)` of `std:encoding/json` writes a string as JSON for a call's parameters. `number`,
   `integer` and `str` read a JSON value. `stringify` writes a value as

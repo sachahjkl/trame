@@ -1,0 +1,66 @@
+#module toolbox
+
+#import "base:target"
+#import "../cdp"
+#import "../cli"
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+Finder_Prepare :: proc(directory: string) -> (cold, warm, why: string)
+Finder_Validate :: proc(c: ^cdp.Client, path: string, warm: bool) -> string
+
+@(private)
+Finder_Command :: struct {
+	name:     string,
+	prepare:  Finder_Prepare,
+	validate: Finder_Validate,
+}
+
+finder_command :: proc(name: string, prepare: Finder_Prepare, validate: Finder_Validate) -> Command {
+	options, _ := memory.new_clone(Finder_Command {.name, .prepare, .validate}, context.allocator)
+	return {name = "finder-test", usage = "open two documents on an isolated macOS runner", checked = true,
+		run_with = finder_command_run, user = options}
+}
+
+@(private)
+finder_command_run :: proc(_: []string, user: rawptr) -> cli.Exit {
+	o := (^Finder_Command)(user)
+	if o == nil || o.prepare == nil || o.validate == nil do return done("missing Finder test callbacks")
+	if o.name == "" || strings.contains(o.name, "/") || strings.contains(o.name, "\x00") do return done("invalid Finder application name")
+	a := context.temp_allocator
+	if target.OS != .Darwin || os.get_env("GITHUB_ACTIONS", a) != "true" || os.get_env("RUNNER_OS", a) != "macOS" do return done("Finder requires a GitHub macOS runner")
+	path   := fmt.temp("build/macos/{}.app", o.name)
+	bundle := os.canonical_path(path, a) or { return done(fmt.temp("cannot resolve {}", path)) }
+	stage  := os.make_directory_temp("", "trame-documents-*", a) or { return done("cannot create the Finder document directory") }
+	defer _ = os.remove_all(stage)
+	dir := os.canonical_path(stage, a) or { return done("cannot resolve the Finder document directory") }
+	cold, warm, why := o.prepare(dir)
+	if why != "" do return done(why)
+	return done(finder_test(bundle, cold, warm, o.validate))
+}
+
+// Only an explicit test command on the isolated runner can open a window.
+finder_test :: proc(bundle, cold_path, warm_path: string, validate: Finder_Validate) -> string {
+	if validate == nil do return "Finder needs a document check"
+	if !strings.has_suffix(bundle, ".app") || cold_path == warm_path do return "expected an application and two different documents"
+
+	for path, i in [bundle, cold_path, warm_path] {
+		if !strings.has_prefix(path, "/") || strings.contains(path, "\x00") do return fmt.temp("invalid absolute path for {}", ["bundle", "first document", "second document"][i])
+	}
+
+	#if target.OS == .Darwin {
+		return finder_run(bundle, cold_path, warm_path, validate)
+	} else {
+		return "the Finder test requires an isolated macOS 26 runner"
+	}
+}
+
+#if target.OS == .Darwin || #config(TEST, false) {
+	@(private)
+	finder_endpoint :: proc(log: string, port: int, id: string) -> bool {
+		if id == "" || strings.contains(log, "devtools: cannot listen") do return false
+		return strings.contains(log, fmt.temp("devtools: listening on ws://127.0.0.1:{}/devtools/page/{} (", port, id))
+	}
+}

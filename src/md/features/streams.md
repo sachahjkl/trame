@@ -27,6 +27,11 @@ client now uses this package; opencode native can drop ureq and tungstenite for 
   wait and the delayed acknowledgement add 40 ms to each). `localhost` goes through libcurl: it is a name to look up.
 - **One codec in the toolkit.** `frame.fm` is the codec `trame:cdp` had, moved here and made private; its tests came with
   it. `trame:cdp` uses `ws_*`. The devtools server (`src/devtools/server.fm`) speaks the server's side and keeps its own.
+- **Darwin opens the CDP socket directly.** It accepts only `ws://127.0.0.1`, which needs no DNS, proxy or TLS.
+  Formula's socket module provides non-blocking I/O and suppresses `SIGPIPE`. The Darwin binding provides bounded
+  connect and write readiness, which the socket module does not expose. The transport shares the upgrade helpers and
+  frame codec with Linux. A shutdown wakes the reader on stop without freeing its descriptor. An incomplete frame
+  stays buffered after a receive timeout. A failed frame write ends the connection because the peer can have part of it.
 - **TLS asks for HTTP/1.1.** `CURL_HTTP_VERSION_1_1` keeps ALPN from agreeing on HTTP/2, where an upgrade does not
   exist. A proxy is a tunnel (`HTTPPROXYTUNNEL`): it carries the bytes and answers nothing for the server.
 - **Every call blocks, on a worker.** As `request`. A stream or a socket lives on a thread of its own, never the

@@ -7,6 +7,7 @@ fmt :: #import "std:format"
 net :: #import "std:net/address"
 #import "std:slice"
 #import "std:strings"
+#import "std:sync"
 #import "std:testing"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
@@ -149,8 +150,12 @@ an_event_stream_stops_when_asked_or_too_large :: proc(t: ^testing.T) {
 // "pong <its data>", "bye" with a close (1000, "done") and a close with a close.
 @(private = "file")
 Loop :: struct {
-	server: Http_Test_Server,
-	count:  int,
+	server:       Http_Test_Server,
+	count:        int,
+	peer_lock:    sync.Mutex,
+	peer_ready:   sync.Cond,
+	release_peer: bool,
+	silent_seen:  Atomic(bool),
 }
 
 @(private = "file") STREAM_BODY :: ": hello\n\nevent: greet\ndata: one\ndata: two\nid: 7\n\ndata: three\r\n\r\nretry: 1500\ndata:four\n\n"
@@ -187,7 +192,8 @@ take :: proc(c: ^Conn, n: int) -> []u8 {
 @(private = "file")
 frame_read :: proc(c: ^Conn) -> (opcode: u8, payload: []u8, ok: bool) {
 	if !fill(c, 2) do return
-	h     := take(c, 2)
+	h := take(c, 2)
+	if h[1] & 0x80 == 0 do return
 	opcode = h[0] & 0x0f
 	n     := int(h[1] & 0x7f)
 	switch n {
@@ -229,7 +235,7 @@ frame_write :: proc(c: ^Conn, opcode: u8, payload: []u8, fin: bool = true) {
 }
 
 @(private = "file")
-serve_socket :: proc(c: ^Conn, head: string) {
+serve_socket :: proc(c: ^Conn, head: string, start := "", pause_peer: ^Loop = nil) {
 	key := ""
 
 	for line in (strings.split_lines(head, context.temp_allocator) or_else nil) {
@@ -244,8 +250,21 @@ serve_socket :: proc(c: ^Conn, head: string) {
 	digest: [sha1.DIGEST_SIZE]u8
 	_digest_0 := sha1.final(&ctx); _ = memory.bytes_copy(digest, _digest_0)
 	accept, _ := base64.base64_encode(digest, true, context.temp_allocator)
-	answer    := fmt.temp("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept)
+	answer    := fmt.temp("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n{}", accept, start)
 	if !http_test_write(c.server, c.stream, transmute([]u8) answer) do return
+	if pause_peer != nil {
+		deadline, _ := deadline_of(HTTP_TEST_SILENCE)
+		sync.mutex_lock(&pause_peer.peer_lock)
+		defer sync.mutex_unlock(&pause_peer.peer_lock)
+
+		for !pause_peer.release_peer {
+			left := time.monotonic_diff(time.monotonic_now(), deadline)
+			if left <= 0 do break
+			_ = sync.cond_wait_with_timeout(&pause_peer.peer_ready, &pause_peer.peer_lock, left)
+		}
+
+		return
+	}
 
 	for {
 		opcode, payload, ok := frame_read(c)
@@ -263,6 +282,11 @@ serve_socket :: proc(c: ^Conn, head: string) {
 				frame_write(c, 1, transmute([]u8) string("fr"), fin = false)
 				frame_write(c, 9, transmute([]u8) string("p"))
 				frame_write(c, 0, transmute([]u8) string("ag"))
+			case "rest":
+				rest: [127]u8
+				rest[0]   = 126
+				rest[126] = 'z'
+				_         = http_test_write(c.server, c.stream, rest)
 			case:
 				frame_write(c, opcode, payload)
 			}
@@ -302,7 +326,16 @@ loop_start :: proc(t: ^testing.T, count: int) -> ^Loop {
 					switch path {
 					case "/events": _ = http_test_write(&s.server, client, transmute([]u8) fmt.temp("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}", STREAM_BODY))
 					case "/two": _ = http_test_write(&s.server, client, transmute([]u8) string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: 1\n\ndata: 2\n\n"))
-					case "/socket": serve_socket(&c, head)
+					case "/socket", "/devtools/page/fixture": serve_socket(&c, head)
+					case "/devtools/page/partial": serve_socket(&c, head, "\x82\x7e\x00")
+					case "/devtools/page/silent":
+						s.silent_seen.store(true, .Release)
+						if !http_test_write(&s.server, client, transmute([]u8) string("HTTP/1.1 101 Switching Protocols\r\n")) do continue
+
+						for fill(&c, c.buf.count + 1) {}
+					case "/devtools/page/wrong-accept":
+						if !http_test_write(&s.server, client, transmute([]u8) string("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n")) do continue
+					case "/devtools/page/blocked": serve_socket(&c, head, "\x81\x01r", pause_peer = s)
 					case "/open":
 						// (one small event, the connection kept open as a live server's: the client must see it before
 						// any close, and before a whole read chunk fills)
@@ -323,6 +356,10 @@ loop_start :: proc(t: ^testing.T, count: int) -> ^Loop {
 
 @(private = "file")
 loop_end :: proc(s: ^Loop) {
+	sync.mutex_lock(&s.peer_lock)
+	s.release_peer = true
+	sync.cond_signal(&s.peer_ready)
+	sync.mutex_unlock(&s.peer_lock)
 	http_test_stop(&s.server)
 	memory.free(s, context.allocator)
 }
@@ -374,36 +411,86 @@ an_open_stream_s_first_event_comes_at_once :: proc(t: ^testing.T) {
 	testing.expect_value(t, seen.events.count, 1)
 }
 
-// Linux and Windows both accept WebSocket URLs with an address or a host name.
+// The loopback address works on Darwin, Linux and Windows.
 @(test)
 a_web_socket_over_the_loopback :: proc(t: ^testing.T) {
-	#if target.OS == .Darwin { return }
 	s := loop_start(t, 2)
 	if s == nil do return
 	defer loop_end(s)
-	socket_conversation(t, fmt.temp("ws://127.0.0.1:{}/socket", s.server.port))
-}
-
-@(test)
-a_web_socket_to_localhost :: proc(t: ^testing.T) {
-	#if target.OS == .Darwin { return }
-	s := loop_start(t, 2)
-	if s == nil do return
-	defer loop_end(s)
-	socket_conversation(t, fmt.temp("ws://localhost:{}/socket", s.server.port))
+	path := "/devtools/page/fixture" if target.OS == .Darwin else "/socket"
+	socket_conversation(t, fmt.temp("ws://127.0.0.1:{}{}", s.server.port, path))
 }
 
 #if target.OS == .Darwin {
 	@(test)
-	a_web_socket_without_a_transport_fails :: proc(t: ^testing.T) {
-		s, err := ws_connect("ws://127.0.0.1:1/socket")
-		testing.expect(t, s == nil)
-		testing.expect_value(t, err, Error.No_Client)
-		testing.expect_value(t, ws_send(s, nil), Error.No_Client)
-		_, err = ws_recv(s)
-		testing.expect_value(t, err, Error.No_Client)
-		ws_stop(s)
-		ws_close(s)
+	darwin_web_socket_rejects_addresses_without_a_transport :: proc(t: ^testing.T) {
+		for url in ([]string { "ws://localhost:1/devtools/page/fixture", "ws://192.0.2.1:1/devtools/page/fixture", "wss://127.0.0.1:1/devtools/page/fixture" }) {
+			s, err := ws_connect(url, {timeout = time.Second})
+			ws_close(s)
+			testing.expect(t, s == nil)
+			testing.expect_value(t, err, Error.No_Client)
+		}
+	}
+
+	@(test)
+	darwin_web_socket_preserves_a_partial_frame_after_timeout :: proc(t: ^testing.T) {
+		s := loop_start(t, 1)
+		if s == nil do return
+		defer loop_end(s)
+		ws, err := ws_connect(fmt.temp("ws://127.0.0.1:{}/devtools/page/partial", s.server.port), {timeout = time.Second})
+		if !testing.expect_value(t, err, Error.None) || ws == nil do return
+		defer ws_close(ws)
+
+		_, err = ws_recv(ws, 50 * time.Millisecond)
+		testing.expect_value(t, err, Error.Timed_Out)
+		testing.expect_value(t, ws_send(ws, transmute([]u8) string("rest")), Error.None)
+		message, read_err := ws_recv(ws, time.Second)
+		testing.expect_value(t, read_err, Error.None)
+		testing.expect_value(t, message.kind, Message_Kind.Binary)
+		testing.expect(t, len(message.data) == 126 && message.data[125] == 'z')
+	}
+
+	@(test)
+	darwin_web_socket_bounds_and_checks_the_upgrade :: proc(t: ^testing.T) {
+		s := loop_start(t, 2)
+		if s == nil do return
+		defer loop_end(s)
+		ws, err := ws_connect(fmt.temp("ws://127.0.0.1:{}/devtools/page/silent", s.server.port), {timeout = 250 * time.Millisecond})
+		ws_close(ws)
+		testing.expect_value(t, err, Error.Unreachable)
+		testing.expect(t, s.silent_seen.load(.Acquire), "the peer received the upgrade request")
+		ws, err = ws_connect(fmt.temp("ws://127.0.0.1:{}/devtools/page/wrong-accept", s.server.port), {timeout = time.Second})
+		ws_close(ws)
+		testing.expect_value(t, err, Error.Refused)
+	}
+
+	@(test)
+	darwin_web_socket_bounds_a_blocked_write :: proc(t: ^testing.T) {
+		s := loop_start(t, 1)
+		if s == nil do return
+		defer loop_end(s)
+		ws, err := ws_connect(fmt.temp("ws://127.0.0.1:{}/devtools/page/blocked", s.server.port), {timeout = 2 * time.Second})
+		if !testing.expect_value(t, err, Error.None) || ws == nil do return
+		defer ws_close(ws)
+		ready, read_err := ws_recv(ws, time.Second)
+		if !testing.expect_value(t, read_err, Error.None) || !testing.expect_value(t, string(ready.data), "r") do return
+
+		data := memory.make_slice(u8, 16 << 20) or {
+			testing.expect(t, false, "allocate a message larger than the loopback buffers")
+			return
+		}
+		defer memory.free(data, context.allocator)
+		testing.expect_value(t, ws_send(ws, data, .Binary), Error.Timed_Out)
+		testing.expect_value(t, ws_send(ws, data[:1], .Binary), Error.Closed)
+	}
+} else {
+	// Linux and Windows also accept a host name.
+	@(test)
+	a_web_socket_to_localhost :: proc(t: ^testing.T) {
+		s := loop_start(t, 2)
+		if s == nil do return
+		defer loop_end(s)
+		socket_conversation(t, fmt.temp("ws://localhost:{}/socket", s.server.port))
 	}
 }
 
@@ -412,7 +499,9 @@ a_web_socket_to_localhost :: proc(t: ^testing.T) {
 @(private = "file")
 socket_conversation :: proc(t: ^testing.T, url: string) {
 	sock, err := ws_connect(url, {timeout = 10 * time.Second})
-	if err == .No_Client { log.info(fmt.to_string("{}: the WebSocket is not tested", error_text(err))); return }
+	#if target.OS != .Darwin {
+		if err == .No_Client { log.info(fmt.to_string("{}: the WebSocket is not tested", error_text(err))); return }
+	}
 	testing.expect_value(t, err, Error.None)
 	if sock == nil do return
 
@@ -510,7 +599,7 @@ a_web_socket_that_cannot_be :: proc(t: ^testing.T) {
 	ep, _ := (proc(_h: socket.Socket_Handle) -> (struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _a, _err := socket.tcp_local_address(socket.Tcp_Listener { handle = _h }); return { address = _a.address, port = int(_a.port) }, _err })(sock)
 	(proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream { handle = _h }; socket.tcp_close(&_s) })(sock)
 	_, err = ws_connect(fmt.temp("ws://127.0.0.1:{}/x", ep.port), {timeout = 10 * time.Second})
-	testing.expect(t, err == .Unreachable || err == .No_Client, error_text(err))
+	testing.expect(t, err == .Unreachable || (target.OS != .Darwin && err == .No_Client), error_text(err))
 
 	seen  := Seen {events = collections.array_make(Event, 0, context.temp_allocator)}
 	_, err = events(fmt.temp("http://127.0.0.1:{}/x", ep.port), {timeout = 10 * time.Second}, collect, &seen)
@@ -524,7 +613,9 @@ a_web_socket_refused :: proc(t: ^testing.T) {
 	if s == nil do return
 	defer loop_end(s)
 	_, err := ws_connect(fmt.temp("ws://127.0.0.1:{}/missing", s.server.port), {timeout = 10 * time.Second})
-	if err == .No_Client do return
+	#if target.OS != .Darwin {
+		if err == .No_Client do return
+	}
 	testing.expect_value(t, err, Error.Refused)
 }
 

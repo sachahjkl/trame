@@ -10,7 +10,7 @@ From the Trame checkout, build the tool and the example:
 ```sh
 mkdir -p build
 formula build --target darwin --emit obj --collection trame=src --collection vendor=vendor tools/trame -o build/trame.o
-clang -arch arm64 build/trame.o -o build/trame
+clang -arch arm64 build/trame.o -framework AppKit -framework QuartzCore -lobjc -o build/trame
 ./build/trame build hello
 ```
 
@@ -75,6 +75,10 @@ Run these steps from the application repository:
 It builds the application with `./build/<program>tool build`, then checks its architecture and signature.
 The application must print `<program> x.y.z` to standard output and exit successfully when called with `--version`.
 The action returns `x.y.z` in its `version` output.
+
+For an isolated Finder test, set `debug: "true"` on `build-app-darwin`. This selects `build debug`.
+Package that test build before running `./build/<program>tool finder-test`.
+Keep DevTools out of distribution builds. The action defaults to `debug: "false"`.
 
 If Trame is in another checkout directory, set `trame` to that directory in both the build and package actions.
 The default is `ext/trame`.

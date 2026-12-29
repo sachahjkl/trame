@@ -1,0 +1,133 @@
+#module toolbox
+
+#import "../cdp"
+p :: #import "../platform"
+#import "std:encoding/json"
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+filepath :: #import "std:path"
+#import "std:strings"
+time :: #import "std:temporal"
+
+@(private) FINDER_OPEN_LIMIT :: 15 * time.Second
+@(private) FINDER_CHECK_STEP :: 50 * time.Millisecond
+
+// NSRunningApplication updates its state when the main run loop advances.
+@(private)
+finder_pump :: proc() {
+	loop := p.darwin_object(p.darwin_class("NSRunLoop"), p.darwin_sel("currentRunLoop"))
+	date := p.darwin_object_double(p.darwin_class("NSDate"), p.darwin_sel("dateWithTimeIntervalSinceNow:"), f64(FINDER_CHECK_STEP) / f64(time.Second))
+	p.darwin_set_object(loop, p.darwin_sel("runUntilDate:"), date)
+}
+
+@(private)
+finder_instances :: proc(identifier: rawptr) -> rawptr {
+	return p.darwin_with_object(p.darwin_class("NSRunningApplication"), p.darwin_sel("runningApplicationsWithBundleIdentifier:"), identifier)
+}
+
+// The private copy distinguishes our launch from a concurrent launch of the original.
+@(private)
+finder_instance :: proc(identifier, path: rawptr) -> rawptr {
+	apps := finder_instances(identifier)
+
+	for i in 0..<p.darwin_unsigned(apps, p.darwin_sel("count")) {
+		app    := p.darwin_at_index(apps, p.darwin_sel("objectAtIndex:"), i)
+		url    := p.darwin_object(app, p.darwin_sel("bundleURL"))
+		actual := p.darwin_object(url, p.darwin_sel("path"))
+		actual  = p.darwin_object(actual, p.darwin_sel("stringByResolvingSymlinksInPath"))
+		if p.darwin_bool_object(actual, p.darwin_sel("isEqualToString:"), path) do return app
+	}
+
+	return nil
+}
+
+@(private)
+finder_stop :: proc(app: rawptr) -> bool {
+	for action in [cstring("terminate"), cstring("forceTerminate")] {
+		if p.darwin_bool(app, p.darwin_sel("isTerminated")) do return true
+		_      = p.darwin_bool(app, p.darwin_sel(action))
+		start := time.monotonic_now()
+
+		for time.monotonic_since(start) < PROGRAM_END_WAIT {
+			finder_pump()
+			if p.darwin_bool(app, p.darwin_sel("isTerminated")) do return true
+		}
+	}
+
+	return false
+}
+
+@(private)
+finder_run :: proc(bundle, cold_path, warm_path: string, validate: Finder_Validate) -> (why: string) {
+	a := context.temp_allocator
+	if os.get_env("GITHUB_ACTIONS", a) != "true" || os.get_env("RUNNER_OS", a) != "macOS" do return "Finder requires a GitHub macOS runner"
+	dir := os.make_directory_temp("", "trame-finder-*", a) or { return "cannot reserve the Finder test directory" }
+	defer _ = os.remove_all(dir)
+	version := fmt.temp("{}/version", dir)
+	if !run({ "/usr/bin/sw_vers", "-productVersion" }, { log = version, limit = FINDER_OPEN_LIMIT }) do return "cannot identify the macOS runner"
+	text := os.read_entire_file(version, a) or { return "cannot read the macOS version" }
+	if !strings.has_prefix(string(text), "26.") do return "Finder requires macOS 26"
+	if !os.exists(cold_path) || !os.exists(warm_path) do return "missing Finder test document"
+	copy_path := fmt.temp("{}/{}", dir, filepath.base_name(bundle))
+	if !run({ "/usr/bin/ditto", bundle, copy_path }, { limit = PROGRAM_START_WAIT }) do return "cannot copy the Finder test bundle"
+	pool := p.darwin_pool_push()
+	defer p.darwin_pool_pop(pool)
+	path       := p.darwin_object(p.darwin_string(copy_path), p.darwin_sel("stringByResolvingSymlinksInPath"))
+	info       := p.darwin_with_object(p.darwin_class("NSBundle"), p.darwin_sel("bundleWithPath:"), path)
+	identifier := p.darwin_object(info, p.darwin_sel("bundleIdentifier"))
+	if identifier == nil do return "the Finder bundle has no identifier"
+	if p.darwin_unsigned(finder_instances(identifier), p.darwin_sel("count")) != 0 do return "an instance of the Finder test application already runs"
+	port, available := free_port()
+	if !available do return "no loopback port for Finder"
+	log    := fmt.temp("{}/application.log", dir)
+	opened := run({"/usr/bin/open", "-n", "-a", copy_path, "--env", fmt.temp("TRAME_DEVTOOLS={}", port), "--stderr", log, cold_path}, {limit = FINDER_OPEN_LIMIT})
+	// Launch Services can start the application even if open fails to deliver the document.
+	start := time.monotonic_now()
+	app   := finder_instance(identifier, path)
+
+	for app == nil && time.monotonic_since(start) < FINDER_OPEN_LIMIT {
+		finder_pump()
+		app = finder_instance(identifier, path)
+	}
+
+	if app == nil do return "cannot identify the private Finder instance"
+	defer {
+		if !finder_stop(app) { why = fmt.temp("{} cannot stop the Finder test instance", why) }
+	}
+	if !opened do return "Finder could not open the first document"
+	// A second listener can claim the port between free_port and the application's bind.
+	prefix := fmt.temp("devtools: listening on ws://127.0.0.1:{}/devtools/page/", port)
+
+	for {
+		if p.darwin_bool(app, p.darwin_sel("isTerminated")) do return "the Finder application exited before DevTools started"
+		if time.monotonic_since(start) >= PROGRAM_START_WAIT do return "the Finder application did not report its DevTools endpoint"
+		if bytes, read_err := os.read_entire_file(log, os.heap_allocator()); read_err == .None {
+			defer memory.free(bytes, os.heap_allocator())
+			if strings.contains(string(bytes), "devtools: cannot listen") do return "the Finder application could not listen on its port"
+			if strings.contains(string(bytes), prefix) do break
+		}
+		finder_pump()
+	}
+
+	client, connected, _ := cdp.connect_wait(port, PROGRAM_START_WAIT - time.monotonic_since(start))
+	if !connected do return "the Finder test window did not answer"
+	defer cdp.close(&client)
+	cdp.set_read_limit(&client, FINDER_OPEN_LIMIT)
+	frame, ok := cdp.call(&client, "Page.getFrameTree")
+	if !ok do return "cannot verify the Finder window"
+
+	for name in ["frameTree", "frame", "id"] {
+		obj  := frame.(json.Object) or { return "invalid Finder frame tree" }
+		frame = json.object_get(&obj, name) or { return "missing Finder frame identifier" }
+	}
+
+	output := os.read_entire_file(log, a) or { return "cannot read the Finder endpoint" }
+	if !finder_endpoint(string(output), port, cdp.str(frame)) do return "another window answered on the Finder port"
+	defer _ = cdp.send(&client, "Browser.close")
+	if failure := validate(&client, cold_path, false); failure != "" do return fmt.temp("first document: {}", failure)
+	if p.darwin_bool(app, p.darwin_sel("isTerminated")) || p.darwin_unsigned(finder_instances(identifier), p.darwin_sel("count")) != 1 do return "the Finder test instance changed"
+	if !run({ "/usr/bin/open", "-a", copy_path, warm_path }, { limit = FINDER_OPEN_LIMIT }) do return "Finder could not open the second document"
+	if failure := validate(&client, warm_path, true); failure != "" do return fmt.temp("second document: {}", failure)
+	return ""
+}

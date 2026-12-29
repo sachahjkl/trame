@@ -248,6 +248,10 @@ program's variable. The commands set values and press the program's own acts: no
 reads or writes a file. The devtools listen on 127.0.0.1 and only when asked (`TRAME_DEVTOOLS=<port>`): a tool there
 has the person's trust.
 
+`cdp.wait_watches` checks one List response at a time. Values from different responses do not prove that the
+conditions held together. A watch carries a string, so an empty string is distinct from a missing watch.
+One monotonic deadline limits the polls and the reads between events. Another event never gives the wait more time.
+
 ### Threads
 
 Everything runs on the interface thread: the procedure, its passes, the tools' commands (`devtools.service`). A
