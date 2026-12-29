@@ -153,6 +153,8 @@ string. What the text lacks takes its default; a node of an unknown kind, a link
 are dropped or given a new id; a text of a newer version is refused (`why`). Reading and writing the file is the
 program's, on a worker. `set_find`, `set_add`, `set_remove`, `set_destroy`, `entry_clone`, `entry_destroy` edit a set.
 
+`color_text` returns an empty string if temporary storage is unavailable. The graph writer formats each colour in a fixed nine-byte buffer.
+
 ## In a window
 
 `ui` shows a graph with `node_graph` and edits a node with `node_inspector`:
