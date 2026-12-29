@@ -26,6 +26,8 @@ Compare samples from a submitted frame with its visible client area in WindowSer
 Keep capture and logging on a worker. Never save the image. A uniform surface or a completion without visible content proves nothing.
 Identify the running application by its bundle identifier and resolved private path. Refuse an existing instance.
 Request normal termination only after the marker arrives. A crash, timeout or forced cleanup fails the test.
+Keep the launcher's run loop active while checking the kernel exit event. A termination request can arrive
+inside AppKit's event wait without producing an input event. Wake that wait so the host can process the close request.
 
 The first boundary test is the same `examples/hello` that runs on Linux and Windows.
 It exercises a real host, glyphs, editable text and a button. An offscreen quad alone cannot test
