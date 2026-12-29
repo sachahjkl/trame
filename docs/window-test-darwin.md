@@ -17,3 +17,15 @@ An ordinary startup frame cannot satisfy this check. If no ready frame appears w
 Pass `cold_args = {"--profile", "{profile}"}` to `toolbox.finder_test` or `toolbox.finder_command`.
 Keep command arguments alive for the lifetime of the command. Trame creates a temporary profile for the first launch.
 The second document goes to the running application without arguments. Trame removes the profile after the test.
+
+## Capture the second Finder document
+
+Set `finder-test` to the application tool. Set `finder-screenshot: "true"` in `package-darwin`.
+After the second document passes validation, Trame saves its client area in `build/macos/finder.png`.
+The image comes from the private test bundle. Use `window.png` to check the installed application and its native title bar.
+
+If the second document opens in another window, validate that window first.
+Return `toolbox.finder_capture(&second)` from the validation callback before closing the second connection.
+Without a capture request, this call returns an empty string.
+For a direct `toolbox.finder_test` call, pass the same absolute `screenshot` path to both functions.
+Use a new path for each run.

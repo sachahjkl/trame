@@ -140,6 +140,10 @@ Rewriting a path to a fixed normalization can change its meaning on a mounted vo
 Keep Finder document requests separate from drag events. Deliver each Finder batch to the key window.
 Only the cold launch can select an isolated profile. Send the second document to the running instance
 without arguments so the test cannot start a second profile to handle it.
+Keep the Finder image separate from the installed window. Only the private test bundle has the
+DevTools connection that identifies the document. Save its client pixels after the warm check.
+If the second document opens another editor, its validator must capture that target before disconnecting.
+Publish the staged image only after the validator and the test process both succeed.
 Only Darwin program tests opt into the offscreen Finder injection hook. Keep the definition out of project
 defaults so ordinary builds, tool tests and disk images never acquire it through the test runner.
 Move the pending FIFO to that window by linking its endpoints. A frame consumes at most one batch before
