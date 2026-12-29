@@ -1,5 +1,9 @@
 # ZIP writing
 
+A caller can create a temporary file relative to an open directory and keep it open until publication.
+Reopening its path can select another file. Borrow the original handle and require an empty file at offset zero.
+The caller controls synchronization and closure even after a write error. Only the path API owns its file.
+
 The caller selects the compression policy for each file. A mixed archive can store files that the caller knows are already compressed.
 Those files bypass Deflate and its temporary buffer. The default tries normal Deflate on non-empty files and keeps the result only if it saves space.
 An explicit level keeps ZIP method 8 even if the Deflate stream grows. Empty files always use method 0.

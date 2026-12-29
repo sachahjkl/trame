@@ -72,12 +72,16 @@ idx, err := archive.open_as(process.executable_path(), .Zip)  // open_as: whatev
 | | |
 |---|---|
 | `zip_begin(w, path, after)` | makes or empties `path`; `after`: a file copied first, as it is |
+| `zip_begin_file(w, file)` | borrows a writable, seekable, empty `os.File` at offset zero; returns `.Unreadable` for a nonempty file or a different offset |
 | `zip_add(w, name, data, mode, compression)` | adds a file. `mode` sets its Unix permissions (default: `0o644`). `compression` selects a `Zip_Compression` policy. |
 | `zip_add_directory(w, name)` | preserves an empty directory. Pass the name with or without a final slash. The entry uses Unix mode 0755 and the DOS directory bit. |
 | `zip_check_rewrite(idx)` | checks whether a strict ZIP32 archive can be rewritten without losing bytes outside its member records |
 | `zip_copy(w, idx, entry)` | copies one ZIP32 member from a strict index without recompressing it |
-| `zip_end(w, comment)` | writes the central directory and the optional raw archive comment, then closes the file; returns the first error |
+| `zip_end(w, comment)` | writes the central directory and the optional raw archive comment, closes only files opened by `zip_begin` and returns the first error |
 | `open_as(path, kind)` | `open` without the name's guess |
+
+After `zip_begin_file` succeeds, give the writer exclusive use of the file until `zip_end` returns.
+The caller keeps responsibility for synchronization and closure, including on error.
 
 `Zip_Compression` selects the policy for one file:
 
