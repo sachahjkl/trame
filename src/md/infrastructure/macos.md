@@ -126,7 +126,8 @@ Only Darwin program tests opt into the offscreen Finder injection hook. Keep the
 defaults so ordinary builds, tool tests and disk images never acquire it through the test runner.
 Move the pending FIFO to that window by linking its endpoints. A frame consumes at most one batch before
 the occlusion check. Wake the next frame only when a handler and another batch remain after the close decision.
-An assigned batch follows its window when minimized. Unassigned requests wait for the next key window.
+An assigned batch follows its window when minimized. Without a key window, the resident owner receives pending
+batches, including those received before registration. Otherwise requests wait for the next key window.
 Give the owning handler priority. The borrowed handler uses the same storage until it returns.
 Closing the window releases only the batches still queued there. A worker can finish a transferred batch later.
 Test Launch Services with two documents and one CDP connection. A fresh connection can hide a restart.

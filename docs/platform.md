@@ -245,6 +245,8 @@ If `installed` is true, omit the in-window menu button. The active window suppli
 On macOS, call `platform.set_resident_window(w)` on the main thread to register one native window.
 If another owner exists, registration fails. To unregister, pass `nil` or destroy the owner.
 When no window is key, the menu uses the owner's commands after the next event poll.
+Finder also delivers pending document batches to the owner, including requests queued before registration.
+Read `take_open_batch(w)` even when the Dock sends no reopen request.
 After each poll, read `platform.take_resident_reopen(w)` and `platform.take_resident_quit(w)` even when hidden.
 Each call consumes one pending flag. Repeated requests coalesce. A Dock reopen first restores a minimized document.
 If no document is available, the owner receives the reopen request. Quit cancels immediate termination.
