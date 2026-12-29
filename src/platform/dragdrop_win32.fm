@@ -142,13 +142,11 @@ ole_ready :: proc() -> bool {
 @(private) Dnd_State :: struct {
 	target:       Drop_Target,
 	registered:   bool,
-	data:         Drag_Data, // the drag over the window, or the last one dropped (until the next enters)
+	using offers: Dnd_Offers,
 	effect:       Maybe(Drop_Effect), // the app's answer (drop_set_effect)
 	allowed:      Drop_Effects, // the source's
-	over:         bool, // between Drop_Enter and Drop_Leave / Drop
 	helper:       ^IDropTargetHelper,
 	sending:      bool, // drag_start runs from this window
-	allocator:    Allocator, // the app's, when the state was made: `data` lives in it (the system's callbacks have no context)
 	sync:         Drop_Sync, // drop_sync_set: asked at once while drag_start runs from this window
 	sync_user:    rawptr,
 	script:       collections.Array(Drag_Step), // drag_script: the next drag_start follows these steps instead of the mouse
@@ -197,10 +195,8 @@ shell32_dnd :: #foreign "system:Shell32.lib"
 		context = dnd_context(this)
 		w      := this.w
 		d      := w.dnd
-		drag_data_destroy(&d.data)
-		d.data    = read_data_object(data)
+		drop_begin(d, read_data_object(data))
 		d.allowed = effects_from_win(effect^)
-		d.over    = true
 		d.effect  = nil // a new drag: nothing accepted until the app says so
 		pos      := client_point(w, pt)
 		answer, synced := deliver(w, .Drop_Enter, pos, keys)
@@ -224,7 +220,6 @@ shell32_dnd :: #foreign "system:Shell32.lib"
 		context    = dnd_context(this)
 		w         := this.w
 		d         := w.dnd
-		d.over     = false
 		_, synced := deliver(w, .Drop_Leave, {}, 0)
 		if d.helper != nil { d.helper.vt.DragLeave(d.helper) }
 		drag_frame(synced)
@@ -236,9 +231,8 @@ shell32_dnd :: #foreign "system:Shell32.lib"
 		d      := w.dnd
 		// the data again: a source may render some formats only now
 		fresh := read_data_object(data)
-		if !drag_data_empty(fresh) { drag_data_destroy(&d.data); d.data = fresh } else { drag_data_destroy(&fresh) }
-		d.allowed = effects_from_win(effect^)
-		d.over    = false
+		if !drag_data_empty(fresh) { drop_replace_data(d, fresh) } else { drag_data_destroy(&fresh) }
+		d.allowed       = effects_from_win(effect^)
 		answer, synced := deliver(w, .Drop, client_point(w, pt), keys)
 		effect^         = answer
 		if d.helper != nil { p := win.POINT { pt.x, pt.y }; d.helper.vt.Drop(d.helper, data, &p, effect^) }
@@ -285,13 +279,14 @@ mods_from_keys :: proc(keys: u32) -> (m: Modifiers) {
 // window or another) and the app asked for it (drop_sync_set), handed to the app at once.
 @(private)
 deliver :: proc(w: ^Window, kind: Event_Kind, pos: [2]f32, keys: u32) -> (effect: u32, synced: bool) {
-	d  := w.dnd
-	ev := Event {.kind, .pos, mods = mods_from_keys(keys), drop_allowed = d.allowed, stamp = time.monotonic_now()}
-	if (d.sending || dnd_thread.drag_running > 0) && d.sync != nil {
+	d      := w.dnd
+	synced := (d.sending || dnd_thread.drag_running > 0) && d.sync != nil
+	ev     := Event {.kind, .pos, mods = mods_from_keys(keys), drop_allowed = d.allowed, drop_offer = drop_event_phase(d, kind, !synced), stamp = time.monotonic_now()}
+	if synced {
 		e := d.sync(d.sync_user, w, ev)
 		if kind == .Drop_Leave do return 0, true
-		d.effect = e
-		if v, ok := e.?; ok && v in d.allowed { return effects_to_win({ v }), true }
+		if d.serial == ev.drop_offer { d.effect = e }
+		if v, ok := e.?; ok && v in ev.drop_allowed { return effects_to_win({ v }), true }
 		return 0, true
 	}
 	_ = collections.append(&w.events, ev)
@@ -704,7 +699,7 @@ dnd_destroy :: proc(w: ^Window) {
 	if d.registered && w.hwnd != nil { RevokeDragDrop(w.hwnd) }
 	if d.helper != nil { d.helper.vt.Release(d.helper) }
 	_ctx_0 := context; _ctx_0.allocator = d.allocator; context = _ctx_0
-	drag_data_destroy(&d.data)
+	drop_destroy_offers(d)
 	collections.destroy(&d.script)
 	memory.free(d, context.allocator)
 	w.dnd = nil

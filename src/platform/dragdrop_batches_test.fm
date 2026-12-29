@@ -1,0 +1,161 @@
+#+build windows, linux, darwin
+#module platform
+
+#import "base:target"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+#import "std:threads"
+
+@(test)
+drop_batches_keep_order_and_active_offer :: proc(t: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	w := open_window_offscreen("Drop batches", {320, 200}, 1)
+	if !testing.expect(t, w != nil) do return
+	defer { if w != nil { destroy_window(w) } }
+
+	#if target.OS != .Darwin {
+		// Track destination allocations without changing the window or worker context.
+		_ctx := context; _ctx.allocator = memory.tracking_allocator(&tracker); context = _ctx
+		_ = dnd_state(w)
+	}
+
+	files := collections.array_make(string, 2, heap)
+	defer collections.destroy(&files)
+	_       = collections.append_slice(&files, []string {"/first.txt", "/second.txt"})
+	first  := Drag_Data {.files, text = "first"}
+	second := Drag_Data {text = "second"}
+	pos    := [2]f32 {26, 34}
+	_       = drop_inject(w, .Drop_Enter, pos, &first)
+	_       = drop_inject(w, .Drop_Over, pos)
+	_       = drop_inject(w, .Drop, pos)
+	_       = drop_inject(w, .Drop_Enter, pos, &second)
+	_       = drop_inject(w, .Drop, pos)
+	_       = drop_inject(w, .Drop_Enter, pos, &first)
+
+	events := poll_events(w, false)
+	if !testing.expect_value(t, len(events), 6) do return
+	kinds   := [6]Event_Kind {.Drop_Enter, .Drop_Over, .Drop, .Drop_Enter, .Drop, .Drop_Enter}
+	a, b, c := events[0].drop_offer, events[3].drop_offer, events[5].drop_offer
+	offers  := [a, a, a, b, b, c]
+	testing.expect(t, a != 0 && a < b && b < c)
+
+	for e, i in events {
+		testing.expect(t, e.injected)
+		testing.expect_value(t, e.kind, kinds[i])
+		testing.expect_value(t, e.drop_offer, offers[i])
+	}
+
+	borrowed := drop_data(w, a)
+	if !testing.expect(t, borrowed != nil && borrowed.files.count == 2) do return
+	paths     := borrowed.files.data
+	allocator := w.dnd.allocator
+	allocations, live := tracker.allocation_count, tracker.live_count
+	batch := drop_data_take(w, a)
+	defer drop_batch_destroy(&batch)
+	testing.expect_value(t, tracker.allocation_count, allocations)
+	testing.expect_value(t, tracker.live_count, live)
+	testing.expect(t, batch.data.files.data == paths, "the transfer keeps the original path array")
+	testing.expect_value(t, batch.data.offer, a)
+	testing.expect(t, batch.allocator.procedure == allocator.procedure && batch.allocator.data == allocator.data)
+	testing.expect(t, drop_data(w, a) == nil && drop_data_take(w, a).data.offer == 0)
+	testing.expect(t, !drop_active(w, a) && drop_active(w, c))
+	testing.expect(t, drop_has_files(w, c) && !drop_has_files(w, b))
+	testing.expect(t, drop_data_take(w, c).data.offer == 0)
+	drop_data_release(w, c)
+	drop_set_effect(w, .Move, c)
+	drop_set_effect(w, .Copy, b)
+	expected_effect: Maybe(Drop_Effect) = .Move
+	testing.expect_value(t, w.dnd.effect, expected_effect)
+
+	d := drop_data(w, b)
+	if !testing.expect(t, d != nil) do return
+	testing.expect_value(t, d.offer, b)
+	testing.expect_value(t, d.text, "second")
+	_ = poll_events(w, false)
+	testing.expect(t, drop_data(w, b) == nil, "retiring the old event releases unclaimed data")
+	testing.expect(t, drop_active(w, c))
+
+	destroy_window(w)
+	w = nil
+	if !testing.expect(t, batch.data.files.count == 2) do return
+	testing.expect_value(t, batch.data.files.data[1], "/second.txt")
+	worker := threads.create_and_start_with_data(&batch, proc(p: rawptr) {
+			owned := (^Drop_Batch)(p)
+			drop_batch_destroy(owned)
+			drop_batch_destroy(owned)
+		})
+	if !testing.expect(t, worker != nil) do return
+	threads.join(worker)
+	_ = threads.destroy(worker)
+	testing.expect_value(t, batch.data.offer, u64(0))
+	testing.expect_value(t, tracker.live_count, 0)
+	testing.expect_value(t, tracker.bad_free_count, 0)
+}
+
+@(test)
+drop_batch_leave_requires_explicit_transfer :: proc(t: ^testing.T) {
+	w := open_window_offscreen("Drop leave", {320, 200}, 1)
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	data   := Drag_Data {text = "left"}
+	_       = drop_inject(w, .Drop_Enter, {}, &data)
+	_       = drop_inject(w, .Drop_Leave, {})
+	_       = drop_inject(w, .Drop_Enter, {}, &data)
+	_       = drop_inject(w, .Drop_Leave, {})
+	events := poll_events(w, false)
+	if !testing.expect_value(t, len(events), 4) do return
+
+	for i in [1, 3] {
+		e := events[i]
+		testing.expect_value(t, e.kind, Event_Kind.Drop_Leave)
+		testing.expect_value(t, e.drop_offer, events[i - 1].drop_offer)
+		testing.expect_value(t, drop_data_take(w, e.drop_offer).data.offer, u64(0))
+		batch := drop_data_take(w, e.drop_offer, include_leave = true)
+		testing.expect_value(t, batch.data.offer, e.drop_offer)
+		testing.expect_value(t, batch.data.text, "left")
+		drop_batch_destroy(&batch)
+	}
+}
+
+@(test)
+drop_batch_take_during_sync_callback :: proc(t: ^testing.T) {
+	w := open_window_offscreen("Synchronous drop", {320, 200}, 1)
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+
+	Sync_Drop :: struct {
+		t:     ^testing.T,
+		offer: u64,
+		batch: Drop_Batch,
+	}
+	seen := Sync_Drop {.t}
+	defer drop_batch_destroy(&seen.batch)
+	drop_sync_set(w, proc(user: rawptr, w: ^Window, event: Event) -> Maybe(Drop_Effect) {
+			seen := (^Sync_Drop)(user)
+			#partial switch event.kind {
+			case .Drop_Enter:
+				seen.offer = event.drop_offer
+				testing.expect(seen.t, drop_active(w, event.drop_offer))
+				testing.expect_value(seen.t, drop_data_take(w, event.drop_offer).data.offer, u64(0))
+			case .Drop:
+				testing.expect_value(seen.t, event.drop_offer, seen.offer)
+				testing.expect(seen.t, !drop_active(w, event.drop_offer))
+				seen.batch = drop_data_take(w, event.drop_offer)
+			case:
+			}
+			return .Copy
+		}, &seen)
+	steps := []Drag_Step {{pos = {24, 32}}, {pos = {32, 40}}}
+	testing.expect(t, drag_script(w, steps))
+	effect, ok := drag_start(w, Drag_Data {text = "local drop"}, {.Copy})
+	testing.expect(t, ok)
+	testing.expect_value(t, effect, Drop_Effect.Copy)
+	testing.expect(t, seen.offer != 0)
+	testing.expect_value(t, seen.batch.data.offer, seen.offer)
+	testing.expect_value(t, seen.batch.data.text, "local drop")
+	testing.expect(t, drop_data(w, seen.offer) == nil)
+}

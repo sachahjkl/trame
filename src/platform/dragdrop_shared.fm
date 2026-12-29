@@ -7,22 +7,43 @@
 // The API of drag and drop that does not depend on the system's transport: what a window keeps (Dnd_State, one on each
 // system, with these fields) and what the app asks of it. The dragdrop module has the description.
 
-// What the drag over the window carries (from Drop_Enter; the last one dropped stays until the next enters), nil
-// when no drag came yet.
-drop_data :: proc(w: ^Window) -> ^Drag_Data {
-	if w.dnd == nil do return nil
-	return &w.dnd.data
+@(private)
+Dnd_Offers :: struct {
+	data:      Drag_Data,
+	allocator: Allocator,
+	over:      bool,
+	serial:    u64,
+	terminal:  Event_Kind,
+	queued:    bool,
+	pending:   collections.Map(u64, Dnd_Terminal),
+}
+
+@(private)
+Dnd_Terminal :: struct {
+	data: Drag_Data,
+	kind: Event_Kind,
+}
+
+// Borrows data for an event's offer. Use the borrow before the next dispatch, poll, release or transfer.
+// Without an identifier, uses the active or latest offer.
+drop_data :: proc(w: ^Window, offer: u64 = 0) -> ^Drag_Data {
+	if w == nil || w.dnd == nil do return nil
+	d := w.dnd
+	if offer == 0 || offer == d.data.offer do return &d.data
+	if pending := collections.get_ptr(&d.pending, offer); pending != nil do return &pending.data
+	return nil
 }
 
 // Whether a drag of the system is over the window now (between Drop_Enter and Drop_Leave / Drop).
-drop_active :: proc(w: ^Window) -> bool { return w.dnd != nil && w.dnd.over }
+drop_active :: proc(w: ^Window, offer: u64 = 0) -> bool {
+	return w != nil && w.dnd != nil && w.dnd.over && (offer == 0 || offer == w.dnd.data.offer)
+}
 
 // Check the received data or the offered URI-list type without asking the system.
 @(nonblocking)
-drop_has_files :: proc(w: ^Window) -> bool {
-	if w == nil || w.dnd == nil do return false
-	if w.dnd.data.files.count > 0 do return true
-	if !w.dnd.over do return false
+drop_has_files :: proc(w: ^Window, offer: u64 = 0) -> bool {
+	if data := drop_data(w, offer); data != nil && data.files.count > 0 do return true
+	if !drop_active(w, offer) do return false
 	#if target.OS == .Linux {
 		if w.backend == .X11 {
 			if x11c.dnd_target.window != w do return false
@@ -44,7 +65,8 @@ drop_has_files :: proc(w: ^Window) -> bool {
 
 // Wayland sends the answer from its event pump. X11 and Windows use it at the next question.
 @(nonblocking)
-drop_set_effect :: proc(w: ^Window, effect: Maybe(Drop_Effect)) {
+drop_set_effect :: proc(w: ^Window, effect: Maybe(Drop_Effect), offer: u64 = 0) {
+	if offer != 0 && !drop_active(w, offer) do return
 	d       := dnd_state(w)
 	d.effect = effect
 	#if target.OS == .Linux {
@@ -52,11 +74,96 @@ drop_set_effect :: proc(w: ^Window, effect: Maybe(Drop_Effect)) {
 	}
 }
 
-// Frees what drop_data holds (after the app handled a Drop or a Drop_Leave).
-drop_data_release :: proc(w: ^Window) {
-	if w.dnd == nil || w.dnd.over do return
-	_ctx_0 := context; _ctx_0.allocator = w.dnd.allocator; context = _ctx_0
-	drag_data_destroy(&w.dnd.data)
+// Moves the data of a terminal event by identifier. Does not read or copy the payload.
+// Returns an empty batch for an active, unknown or consumed offer. Include leave events to discard them on a worker.
+drop_data_take :: proc(w: ^Window, offer: u64, include_leave: bool = false) -> Drop_Batch {
+	if w == nil || w.dnd == nil || offer == 0 do return {}
+	d := w.dnd
+	if offer == d.data.offer {
+		if d.terminal != .Drop && !(include_leave && d.terminal == .Drop_Leave) do return {}
+		batch := Drop_Batch {d.data, d.allocator}
+		d.data, d.queued = {}, false
+		return batch
+	}
+	pending, found := collections.get(&d.pending, offer)
+	if !found || (pending.kind != .Drop && !include_leave) do return {}
+	collections.remove(&d.pending, offer)
+	return {pending.data, d.allocator}
+}
+
+// Frees the data for a terminal event. Without an identifier, releases the latest data if no offer is active.
+drop_data_release :: proc(w: ^Window, offer: u64 = 0) {
+	if w == nil || w.dnd == nil do return
+	d := w.dnd
+	if offer == 0 || offer == d.data.offer {
+		if !d.over {
+			drop_destroy_data(&d.data, d.allocator)
+			d.queued = false
+		}
+		return
+	}
+	_, pending, found := collections.remove_kv(&d.pending, offer)
+	if found { drop_destroy_data(&pending.data, d.allocator) }
+}
+
+@(private)
+drop_destroy_data :: proc(data: ^Drag_Data, allocator: Allocator) {
+	_ctx := context; _ctx.allocator = allocator; context = _ctx
+	drag_data_destroy(data)
+}
+
+// Archive only the terminal data that a pending event can still reference.
+@(private)
+drop_begin :: proc(d: ^Dnd_State, data: Drag_Data) {
+	if d.data.offer != 0 && d.queued {
+		if d.pending.allocator.procedure == nil { d.pending = collections.map_make(u64, Dnd_Terminal, allocator = d.allocator) }
+		if collections.set(&d.pending, d.data.offer, Dnd_Terminal { d.data, d.terminal }) == .None { d.data = {} }
+	}
+	drop_destroy_data(&d.data, d.allocator)
+	d.serial += 1
+	if d.serial == 0 { d.serial += 1 }
+	d.data, d.over, d.queued = data, true, false
+	d.data.offer, d.terminal = d.serial, .Drop_Enter
+}
+
+#if target.OS != .Darwin {
+	@(private)
+	drop_replace_data :: proc(d: ^Dnd_State, data: Drag_Data) {
+		offer := d.data.offer
+		drop_destroy_data(&d.data, d.allocator)
+		d.data       = data
+		d.data.offer = offer
+	}
+}
+
+// Publish the terminal phase before calling the application so a synchronous handler can take the batch.
+@(private)
+drop_event_phase :: proc(d: ^Dnd_State, kind: Event_Kind, queued: bool) -> u64 {
+	if kind == .Drop || kind == .Drop_Leave {
+		d.over, d.terminal, d.queued = false, kind, queued
+	}
+	return d.data.offer
+}
+
+@(private)
+drop_retire_event :: proc(w: ^Window, offer: u64) {
+	if offer == 0 || w.dnd == nil do return
+	if offer == w.dnd.data.offer {
+		w.dnd.queued = false
+	} else {
+		drop_data_release(w, offer)
+	}
+}
+
+@(private)
+drop_destroy_offers :: proc(d: ^Dnd_State) {
+	drop_destroy_data(&d.data, d.allocator)
+
+	for &entry in d.pending.entries {
+		if entry.state == .Occupied { drop_destroy_data(&entry.value.data, d.allocator) }
+	}
+
+	collections.destroy(&d.pending)
 }
 
 // Queues a Drop_* event as if a drag of the system came (tests, remote control): Drop_Enter takes a copy of `data`;
@@ -69,14 +176,13 @@ drop_inject :: proc(w: ^Window, kind: Event_Kind, pos: [2]f32, data: ^Drag_Data 
 	d := dnd_state(w)
 	if kind != .Drop_Enter && !d.over do return false // (no drag: as the system, nothing comes without an enter)
 	if kind == .Drop_Enter {
-		_ctx_0 := context; _ctx_0.allocator = d.allocator; context = _ctx_0
-		drag_data_destroy(&d.data)
-		if data != nil { d.data = drag_data_clone(data^) }
+		if d.over { _ = drop_inject(w, .Drop_Leave, pos, allowed = d.allowed, mods = mods) }
+		drop_begin(d, data != nil ?drag_data_clone(data^, d.allocator): {})
 		d.effect = nil
 	}
 	d.allowed = allowed
-	d.over    = kind == .Drop_Enter || kind == .Drop_Over
-	inject_event(w, Event {.kind, .pos, .mods, drop_allowed = allowed})
+	offer    := drop_event_phase(d, kind, true)
+	inject_event(w, Event {.kind, .pos, .mods, drop_allowed = allowed, drop_offer = offer})
 	return true
 }
 

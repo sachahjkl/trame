@@ -25,12 +25,11 @@ drag_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
 
 @(private)
 Dnd_State :: struct {
-	data:      Drag_Data,
-	allocator: Allocator,
-	allowed:   Drop_Effects,
+	using offers:   Dnd_Offers,
+	allowed:        Drop_Effects,
 	target_effects: Drop_Effects,
 	effect:         Maybe(Drop_Effect),
-	enabled, over:  bool,
+	enabled:        bool,
 	last_pos:       [2]f32,
 	last_mods:      Modifiers,
 	sync:       Drop_Sync,
@@ -90,9 +89,8 @@ darwin_register_file_view :: proc(w: ^Window) {
 darwin_destroy_drag :: proc(w: ^Window) {
 	if w.dnd == nil do return
 	if w.dnd.enabled && w.native.view != nil { darwin_send(w.native.view, darwin_sel("unregisterDraggedTypes")) }
-	d     := w.dnd
-	d.over = false
-	drop_data_release(w)
+	d := w.dnd
+	drop_destroy_offers(d)
 	collections.destroy(&d.script)
 	memory.free(d, d.allocator)
 	w.dnd = nil
@@ -140,15 +138,16 @@ drag_silence_limit :: proc(_: ^Window, _: int) {}
 
 @(private = "file")
 darwin_dispatch_drop :: proc(w, source: ^Window, kind: Event_Kind) -> Maybe(Drop_Effect) {
-	d     := w.dnd
-	d.over = kind == .Drop_Enter || kind == .Drop_Over
-	event := Event {.kind, pos = d.last_pos, mods = d.last_mods, drop_allowed = d.allowed, stamp = time.monotonic_now()}
-	if source != nil && drag_sending(source) && d.sync != nil {
-		d.effect = d.sync(d.sync_user, w, event)
+	d      := w.dnd
+	synced := source != nil && drag_sending(source) && d.sync != nil
+	event  := Event {.kind, pos = d.last_pos, mods = d.last_mods, drop_allowed = d.allowed, drop_offer = drop_event_phase(d, kind, !synced), stamp = time.monotonic_now()}
+	if synced {
+		effect := d.sync(d.sync_user, w, event)
+		if d.serial == event.drop_offer { d.effect = effect }
 		source.dnd.local_frame_pending = true
-	} else {
-		_ = collections.append(&w.events, event)
+		return effect
 	}
+	_ = collections.append(&w.events, event)
 	return d.effect
 }
 
@@ -170,12 +169,12 @@ darwin_drag_entered :: proc "c" (view: rawptr, _: rawptr, info: rawptr) -> uint 
 	context = {}
 	w      := darwin_window_from_view(view)
 	if !drop_target_enabled(w) do return 0
-	d     := w.dnd
-	d.over = false
-	drop_data_release(w)
-	board       := darwin_object(info, darwin_sel("draggingPasteboard"))
-	d.data.files = darwin_pasteboard_files(board, d.allocator)
-	if d.data.files.count == 0 do return 0
+	d := w.dnd
+	if d.over { _ = darwin_dispatch_drop(w, nil, .Drop_Leave) }
+	board := darwin_object(info, darwin_sel("draggingPasteboard"))
+	files := darwin_pasteboard_files(board, d.allocator)
+	if files.count == 0 { collections.destroy(&files); return 0 }
+	drop_begin(d, Drag_Data {.files})
 	darwin_track_drop(w, info)
 	// AppKit needs a provisional effect before the application can build a frame.
 	d.effect = drop_effect_for(d.allowed, d.last_mods)
@@ -334,10 +333,8 @@ drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Ma
 
 @(private = "file")
 darwin_script_drag :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, steps: []Drag_Step) -> Maybe(Drop_Effect) {
-	d     := w.dnd
-	d.over = false
-	drop_data_release(w)
-	d.data = drag_data_clone(data, d.allocator)
+	d := w.dnd
+	if d.over { _ = darwin_dispatch_drop(w, w, .Drop_Leave) }
 
 	for step, i in steps {
 		d.last_pos, d.last_mods = step.pos, step.mods
@@ -346,6 +343,7 @@ darwin_script_drag :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, s
 		first, second := drag_script_calls(d.over, inside, i == len(steps) - 1)
 		switch first {
 		case .Enter:
+			drop_begin(d, drag_data_clone(data, d.allocator))
 			d.effect = drop_effect_for(d.allowed, step.mods)
 			_        = darwin_dispatch_drop(w, w, .Drop_Enter)
 		case .Over: _ = darwin_dispatch_drop(w, w, .Drop_Over)

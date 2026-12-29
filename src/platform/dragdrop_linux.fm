@@ -35,17 +35,15 @@ drag_limit_ms :: proc(p: Drag_Phase, w: ^Window) -> f64 { return p == .Dropped ?
 // shared logic uses; the backend-specific handles live in the per-backend conn state (wlc / x11 dnd fields).
 @(private)
 Dnd_State :: struct {
-	enabled:   bool,
-	data:      Drag_Data, // the drag over the window, or the last one dropped (until the next enters)
-	effect:    Maybe(Drop_Effect), // the app's answer (drop_set_effect)
-	allowed:   Drop_Effects, // the source's
-	over:      bool, // between Drop_Enter and Drop_Leave / Drop
-	last_pos:  [2]f32, // where the last Drop_* event said
-	sending:   bool, // drag_start runs from this window
-	allocator: Allocator, // the app's, when the state was made: `data` lives in it
-	sync:      Drop_Sync, // drop_sync_set
-	sync_user: rawptr,
-	script:    collections.Array(Drag_Step), // drag_script
+	enabled:      bool,
+	using offers: Dnd_Offers,
+	effect:       Maybe(Drop_Effect), // the app's answer (drop_set_effect)
+	allowed:      Drop_Effects, // the source's
+	last_pos:     [2]f32, // where the last Drop_* event said
+	sending:      bool, // drag_start runs from this window
+	sync:         Drop_Sync, // drop_sync_set
+	sync_user:    rawptr,
+	script:       collections.Array(Drag_Step), // drag_script
 	image_size, image_offset: [2]int,
 	image_held: bool,
 	silence_ms: int, // drag_silence_limit (0: DND_SOURCE_WAIT_MS)
@@ -121,15 +119,11 @@ drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Ma
 
 drop_self_test :: proc(w: ^Window, data: Drag_Data, pos: [2]f32, allowed: Drop_Effects) -> bool {
 	d := dnd_state(w)
-	_ctx_0 := context; _ctx_0.allocator = d.allocator; context = _ctx_0
-	drag_data_destroy(&d.data)
-	d.data    = drag_data_clone(data)
+	drop_begin(d, drag_data_clone(data, d.allocator))
 	d.allowed = allowed
-	d.over    = true
 	deliver_drop(w, .Drop_Enter, pos)
 	deliver_drop(w, .Drop_Over, pos)
 	deliver_drop(w, .Drop, pos)
-	d.over = false
 	return true
 }
 
@@ -153,11 +147,12 @@ deliver_drop :: proc(w: ^Window, kind: Event_Kind, pos: [2]f32, mods: Modifiers 
 	d := w.dnd
 	if d == nil do return nil
 	d.last_pos = pos
-	ev        := Event {.kind, .pos, .mods, drop_allowed = d.allowed, stamp = time.monotonic_now()}
-	if (d.sending || own_drag_runs()) && d.sync != nil {
+	synced    := (d.sending || own_drag_runs()) && d.sync != nil
+	ev        := Event {.kind, .pos, .mods, drop_allowed = d.allowed, drop_offer = drop_event_phase(d, kind, !synced), stamp = time.monotonic_now()}
+	if synced {
 		e := d.sync(d.sync_user, w, ev)
 		if kind == .Drop_Leave do return nil
-		d.effect = e
+		if d.serial == ev.drop_offer { d.effect = e }
 		return e
 	}
 	_ = collections.append(&w.events, ev)
@@ -170,7 +165,6 @@ deliver_drop :: proc(w: ^Window, kind: Event_Kind, pos: [2]f32, mods: Modifiers 
 drop_left :: proc(w: ^Window, pos: [2]f32) {
 	d := w.dnd
 	if d == nil || !d.over do return
-	d.over = false
 	deliver_drop(w, .Drop_Leave, pos)
 }
 
@@ -189,12 +183,8 @@ dnd_answer :: proc(w: ^Window) -> Maybe(Drop_Effect) {
 // A scripted drag (drag_script): feed the window's own drop target along the steps, as a drag that came back over it.
 @(private)
 drag_run_script :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, steps: []Drag_Step) -> Maybe(Drop_Effect) {
-	d := dnd_state(w)
-	_ctx_0 := context; _ctx_0.allocator = d.allocator; context = _ctx_0
-	drag_data_destroy(&d.data)
-	d.data    = drag_data_clone(data)
+	d        := dnd_state(w)
 	d.allowed = allowed
-	d.effect  = nil // (a new drag: nothing accepted until the app says so, as DragEnter on Windows)
 	inside   := false
 	result: Maybe(Drop_Effect)
 
@@ -205,10 +195,13 @@ drag_run_script :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, step
 		for call in ([]Drag_Script_Call { first, second }) {
 			switch call {
 			case .None, .Cancel:
-			case .Enter: d.over = true; deliver_drop(w, .Drop_Enter, s.pos, s.mods)
+			case .Enter:
+				drop_begin(d, drag_data_clone(data, d.allocator))
+				d.effect = nil
+				deliver_drop(w, .Drop_Enter, s.pos, s.mods)
 			case .Over: deliver_drop(w, .Drop_Over, s.pos, s.mods)
-			case .Leave: d.over = false; deliver_drop(w, .Drop_Leave, s.pos, s.mods)
-			case .Drop: d.over = false; result = deliver_drop(w, .Drop, s.pos, s.mods)
+			case .Leave: deliver_drop(w, .Drop_Leave, s.pos, s.mods)
+			case .Drop: result = deliver_drop(w, .Drop, s.pos, s.mods)
 			}
 		}
 
@@ -223,7 +216,7 @@ dnd_destroy :: proc(w: ^Window) {
 	d := w.dnd
 	if d == nil do return
 	_ctx_0 := context; _ctx_0.allocator = d.allocator; context = _ctx_0
-	drag_data_destroy(&d.data)
+	drop_destroy_offers(d)
 	collections.destroy(&d.script)
 	memory.free(d, context.allocator)
 	w.dnd = nil

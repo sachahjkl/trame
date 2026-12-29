@@ -14,28 +14,45 @@ platform.drop_target_enable(win, true)        // false: refused (no OLE on this 
 for e in platform.poll_events(win, false) {
 	#partial switch e.kind {
 	case .Drop_Enter, .Drop_Over:
-		d := platform.drop_data(win)          // files, text, html, url (+ url_title), image (PNG), custom entries
-		platform.drop_set_effect(win, accepts(d, e.pos) ? platform.drop_effect_for(e.drop_allowed, e.mods) : nil)
+		d := platform.drop_data(win, e.drop_offer)
+		platform.drop_set_effect(win, accepts(d, e.pos) ? platform.drop_effect_for(e.drop_allowed, e.mods) : nil, e.drop_offer)
 	case .Drop:
-		handle(platform.drop_data(win)^, e.pos)
-		platform.drop_data_release(win)
+		batch := platform.drop_data_take(win, e.drop_offer)
+		handle(batch.data, e.pos)
+		platform.drop_batch_destroy(&batch)
 	case .Drop_Leave:
+		platform.drop_data_release(win, e.drop_offer)
 	}
 }
 ```
 
+- `Event.drop_offer` is local to the destination window. Every event for the offer and its `Drag_Data.offer` carry
+  the same identifier. Use it to distinguish drops from the same poll.
+- `drop_data(win, offer)` borrows data. Read it before the next dispatch, poll, release or transfer.
+  Without `offer`, the call selects the active or latest offer. `drop_active` and `drop_has_files` also accept the identifier.
+- `drop_data_take(win, offer)` moves a completed drop in constant time with respect to the payload size.
+  A successful batch has `batch.data.offer != 0`. An active, unknown or consumed offer returns an empty batch.
+  To move a `Drop_Leave` batch for disposal, pass `include_leave = true`.
+- Give the batch to one owner. That owner calls `drop_batch_destroy(&batch)`, which frees the data with its original
+  allocator and clears the batch. The allocator must remain valid until the batch is destroyed.
+  If a worker takes the batch, the allocator must support concurrent use and free operations from that worker.
+  On Linux and Windows, Trame uses `context.allocator` from the first initialization of drag and drop on the window.
+  Use a thread-safe allocator at initialization if a worker will own batches. On macOS, Trame uses the system heap.
+- `drop_data_release(win, offer)` frees unclaimed terminal data on the calling thread. The window retires unclaimed
+  data from older offers when it retires their events, and releases the latest data at the next entry or on close.
 - Events come at the pointer's position (client pixels), with the modifiers held and `drop_allowed` (what the source
   allows). On Windows the data is read when the drag enters (and again at the drop, for sources that render late); on
   Linux (X11 and Wayland) only at the drop, the source serving each type over a pipe or a selection: before it,
   `drop_types(win)` says the MIME types the drag offers (a program's own, `text/uri-list`...), which a target judges a
   drop by.
-- On macOS, `drop_data(win).files` holds the paths from `Drop_Enter` onward. AppKit uses a provisional effect until the
+- On macOS, the offer data holds the paths from `Drop_Enter` onward. AppKit uses a provisional effect until the
   app calls `drop_set_effect`. If the app refuses the drop, it gets `Drop_Leave`.
 - On macOS, call `drop_target_effects(win, effects)` after `drop_target_enable` to restrict the effects the window accepts.
   AppKit uses the intersection of this set and the source's offers, which appear in `Event.drop_allowed`.
   The default accepts every offered effect. Pass an empty set to refuse drops.
 - The system asks synchronously what a drop would do; the app answers in its next frame with `drop_set_effect`. The
   window gives the system the app's last answer (nil = refused). This is what browsers do with their renderer.
+  When you pass the offer identifier, the call applies only while that offer is active.
   On Wayland, a changed answer goes to the active offer immediately, even if the pointer stops after entering the window.
   `Drop_Enter`, `Drop_Over` and `Drop` carry the latest keyboard modifiers available to the Wayland client.
   If the source receives Escape before the drop, it cancels the drag.

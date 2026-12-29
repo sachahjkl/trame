@@ -56,6 +56,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/drop-batches.md](features/drop-batches.md): offer identity and transfer of completed drops to a worker.
+
 - [infrastructure/offscreen-state.md](infrastructure/offscreen-state.md): immediate window state and restoration without a window server.
 
 - [infrastructure/macos.md](infrastructure/macos.md): AppKit events, Metal surfaces and the installed application test.

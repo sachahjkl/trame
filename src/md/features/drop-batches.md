@@ -1,0 +1,16 @@
+# Drop batches
+
+Each destination window gives an offer a new identifier at entry. Events and data carry that identifier.
+The active offer owns the hover state and the native answer. An earlier drop must not change either.
+
+A terminal event keeps its data until the program can read that event. A second offer can enter and drop in the same
+native pump without replacing the first offer's data. The event queue still determines the order of delivery.
+
+An application can move the data of a completed drop to a worker by its identifier. Move the data headers and the
+allocator together. The transfer neither copies paths nor walks them. A leave is not a completed drop, but the
+application can explicitly transfer its unused data for disposal on a worker.
+The worker owns the moved data independently of the window. It frees the batch with its original allocator.
+The transfer requires an allocator that can free on the worker and outlive the window.
+
+The window cleans up unclaimed data when it retires the terminal event. It can keep the latest terminal data until the
+next entry for callers that read outside event dispatch. Synchronous dispatch keeps the same latest data without a queue.
