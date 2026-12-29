@@ -65,6 +65,153 @@ wait_for_test_stop :: proc(stop: ^Stop, limit: time.Duration) -> bool {
 	return true
 }
 
+@(private)
+wait_for_test_closing :: proc(s: ^Server, limit: time.Duration) -> bool {
+	deadline := time.monotonic_advance(time.monotonic_now(), limit)
+
+	for !serve_closing_done(s) {
+		if time.monotonic_diff(time.monotonic_now(), deadline) <= 0 do return false
+		threads.yield()
+	}
+
+	return true
+}
+
+@(private = "file")
+wait_for_test_flag :: proc(flag: ^Atomic(bool), limit: time.Duration) -> bool {
+	deadline := time.monotonic_advance(time.monotonic_now(), limit)
+
+	for !flag.load(.Acquire) {
+		if time.monotonic_diff(time.monotonic_now(), deadline) <= 0 do return false
+		threads.yield()
+	}
+
+	return true
+}
+
+@(private = "file")
+Closing_Contender :: struct {
+	options: Instance_Options,
+	held:    Outcome,
+	checked: Atomic(bool),
+	next:    Outcome,
+}
+
+@(test)
+closing_publishes_an_acknowledged_launch_and_keeps_the_name :: proc(t: ^testing.T) {
+	message :: "open /tmp/closing"
+	name    := fmt.temp("tk.instance.closing.{}", i64(time.instant_to_unix_nanoseconds(time.instant_now())))
+	options := Instance_Options {.name, wait_ms = 3000}
+	outcome, owner := acquire(options, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	got: Got
+	server := serve_start(owner, proc(user: rawptr, message: []byte) {
+			g       := (^Got)(user)
+			g.n      = copy(g.text[:], message)
+			g.count += 1
+		}, &got, on_stop = proc(user: rawptr) { (^Got)(user).count += 1 })
+	if !testing.expect(t, server != nil) do return
+	defer { serve_stop(server) }
+	launch := transmute([]u8) string(message)
+	testing.expect_value(t, send(options, launch), Outcome.Forwarded)
+	serve_closing_begin(server)
+	serve_closing_begin(server)
+	if !testing.expect(t, wait_for_test_closing(server, 2 * time.Second)) do return
+	testing.expect_value(t, got.count, 1)
+	testing.expect_value(t, string(got.text[:got.n]), message)
+	testing.expect(t, !running(options), "the endpoint is gone before the lock is released")
+
+	contender := Closing_Contender {.options}
+	worker := threads.create_and_start_with_data(&contender, proc(user: rawptr) {
+			c     := (^Closing_Contender)(user)
+			probe := c.options
+			probe.wait_ms  = -1
+			held, earlier := acquire(probe, transmute([]u8) string("open /tmp/next"))
+			c.held         = held
+			owner_stop(&earlier)
+			c.checked.store(true, .Release)
+			next, owner := acquire(c.options, transmute([]u8) string("open /tmp/next"))
+			c.next       = next
+			owner_stop(&owner)
+		})
+	if !testing.expect(t, worker != nil) do return
+	defer threads.destroy(worker)
+	if !testing.expect(t, wait_for_test_flag(&contender.checked, 2 * time.Second)) do return
+	testing.expect_value(t, contender.held, Outcome.Unresponsive)
+	testing.expect(t, !threads.is_done(worker), "the next launch is waiting for the name")
+	serve_stop(server)
+	server = nil
+	if !testing.expect(t, threads.join(worker)) do return
+	testing.expect_value(t, contender.next, Outcome.First)
+	testing.expect_value(t, got.count, 2)
+}
+
+@(private = "file")
+Closing_Send :: struct {
+	options: Instance_Options,
+	outcome: Outcome,
+}
+
+@(private = "file")
+Closing_In_Flight :: struct {
+	stop:    Stop,
+	entered: Atomic(bool),
+	release: Atomic(bool),
+	handler_thread: int,
+	hook_thread:    int,
+}
+
+@(test)
+stop_supersedes_closing_with_a_handler_in_flight :: proc(t: ^testing.T) {
+	name    := fmt.temp("tk.instance.close-stop.{}", i64(time.instant_to_unix_nanoseconds(time.instant_now())))
+	options := Instance_Options {.name, wait_ms = 3000}
+	outcome, owner := acquire(options, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	probe := memory.new(Closing_In_Flight, os.heap_allocator()) or_else nil
+	if !testing.expect(t, probe != nil) {
+		owner_stop(&owner)
+		return
+	}
+	server := serve_start(owner, proc(user: rawptr, _: []byte) {
+			p := (^Closing_In_Flight)(user)
+			p.handler_thread = sync.current_thread_id()
+			p.entered.store(true, .Release)
+			_ = wait_for_test_flag(&p.release, 2 * time.Second)
+		}, probe, on_stop = proc(user: rawptr) { (^Closing_In_Flight)(user).hook_thread = sync.current_thread_id() })
+	if !testing.expect(t, server != nil) {
+		memory.free(probe, os.heap_allocator())
+		return
+	}
+	defer if server != nil {
+		probe.release.store(true, .Release)
+		serve_stop(server)
+		memory.free(probe, os.heap_allocator())
+	}
+	sender := Closing_Send {.options}
+	worker := threads.create_and_start_with_data(&sender, proc(user: rawptr) {
+			s        := (^Closing_Send)(user)
+			s.outcome = send(s.options, transmute([]u8) string("last launch"))
+		})
+	if !testing.expect(t, worker != nil) do return
+	defer threads.destroy(worker)
+	if !testing.expect(t, wait_for_test_flag(&probe.entered, 2 * time.Second)) do return
+	serve_closing_begin(server)
+	testing.expect(t, !serve_closing_done(server), "the handler has not finished")
+	serve_stop_begin(server, &probe.stop)
+	server = nil
+	testing.expect(t, !serve_stop_done(&probe.stop), "stop also waits for the handler")
+	probe.release.store(true, .Release)
+	if !testing.expect(t, wait_for_test_stop(&probe.stop, 2 * time.Second)) do return
+	defer memory.free(probe, os.heap_allocator())
+	if !testing.expect(t, threads.join(worker)) do return
+	testing.expect_value(t, sender.outcome, Outcome.Forwarded)
+	testing.expect_value(t, probe.hook_thread, probe.handler_thread)
+	testing.expect(t, probe.hook_thread != sync.current_thread_id())
+	next, owner := acquire(options, nil)
+	testing.expect_value(t, next, Outcome.First)
+	owner_stop(&owner)
+}
+
 @(test)
 asynchronous_stop_publishes_the_hook_on_the_server_thread :: proc(t: ^testing.T) {
 	name    := fmt.temp("tk.instance.async.{}", i64(time.instant_to_unix_nanoseconds(time.instant_now())))

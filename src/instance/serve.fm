@@ -13,13 +13,16 @@ Stop :: struct {
 	done: Atomic(bool),
 }
 
+@(private)
+Server_Phase :: enum u8 { Accepting, Closing, Closed, Stopping }
+
 Server :: struct {
 	owner:      Owner,
 	handler:    Handler,
 	user:       rawptr,
 	on_stop:    proc(user: rawptr),
 	allocator:  Allocator,
-	stop:       Atomic(bool),
+	phase:      Atomic(Server_Phase),
 	completion: Atomic(^Stop),
 	started:    sync.Sema,
 	ok:         bool,
@@ -56,6 +59,18 @@ serve_start :: proc(owner: Owner, handler: Handler, user: rawptr, allocator: All
 	return s
 }
 
+// Request an end to admission without releasing the Owner's name or consuming the server.
+serve_closing_begin :: proc(s: ^Server) {
+	if s == nil do return
+	_, changed := s.phase.compare_exchange(.Accepting, .Closing, .Release, .Relaxed)
+	if changed do wake_ring(&s.wake)
+}
+
+// True publishes the final handler's writes. The server still owns the name.
+serve_closing_done :: proc(s: ^Server) -> bool {
+	return s == nil || s.phase.load(.Acquire) == .Closed
+}
+
 // Transfer the server to its own thread for shutdown. Keep stop alive until serve_stop_done returns true.
 // A nil server completes immediately. Call once per server and do not use s after this call.
 serve_stop_begin :: proc(s: ^Server, stop: ^Stop) {
@@ -63,7 +78,7 @@ serve_stop_begin :: proc(s: ^Server, stop: ^Stop) {
 		stop.done.store(true, .Release)
 		return
 	}
-	s.stop.store(true, .Release)
+	s.phase.store(.Stopping, .Release)
 	wake_ring(&s.wake)
 	// The server cannot close the wake handle or free s until the signal has returned.
 	s.completion.store(stop, .Release)
@@ -87,8 +102,8 @@ serve_stop :: proc(s: ^Server, allocator: Allocator = context.allocator) {
 }
 
 @(private)
-stopping :: proc(s: ^Server) -> bool {
-	return s != nil && s.stop.load(.Acquire)
+accepting :: proc(s: ^Server) -> bool {
+	return s == nil || s.phase.load(.Acquire) == .Accepting
 }
 
 @(private = "file")
@@ -98,9 +113,17 @@ serve_main :: proc(data: rawptr) {
 	s.ok = owner_start(&s.owner, s.handler, s.user)
 	sync.sema_post(&s.started)
 
-	for !stopping(s) {
-		serve_wait(s)
-		if s.ok && !stopping(s) {
+	for {
+		phase := s.phase.load(.Acquire)
+		if phase == .Stopping do break
+		if phase == .Closing {
+			owner_closing(&s.owner)
+			// A stop during owner_closing must keep its priority.
+			_, _ = s.phase.compare_exchange(.Closing, .Closed, .Release, .Relaxed)
+			continue
+		}
+		serve_wait(s, s.ok && phase == .Accepting)
+		if s.ok && accepting(s) {
 			serve_pump(s)
 			memory.free_all(context.temp_allocator)
 		}

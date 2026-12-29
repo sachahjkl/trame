@@ -63,6 +63,15 @@ Decisions:
 
 ## Stopping an instance server
 
+When an application saves a profile at exit, it must include every launch the server has acknowledged.
+Closing first stops admission without releasing the profile lock. A handler already in progress finishes before closing completes.
+The server interrupts a partial connection and removes its endpoint on the thread that started the Owner.
+Closing completion publishes the handler's writes. The application can then drain its launch queue and save the profile.
+Later launches can wait for the lock and take ownership after the final stop.
+
+The closing request retains the server and does not run the stop hook. The server consumes the wake signal and waits for stop.
+Stop can bypass or interrupt closing. Only stop releases the lock, runs the hook and consumes the server.
+
 The interface requests a stop and continues its event loop. Shutdown does not submit a task or allocate a worker.
 The server interrupts a partial connection, stops its Owner on the thread that started it, then calls the optional stop hook.
 The hook can release queued launches after the final handler call. Completion publishes the hook's writes to the interface.

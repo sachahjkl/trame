@@ -51,23 +51,17 @@ a_full_backlog_does_not_hold_a_start :: proc(t: ^testing.T) {
 	testing.expect_value(t, forward_once(name, "", nil, FORWARD_MIN_MS), Reply.No_Window)
 }
 
-@(test)
-linux_stop_interrupts_a_partial_client :: proc(t: ^testing.T) {
-	name := fmt.temp("tk.instance.partial.{}", i64(time.instant_to_unix_nanoseconds(time.instant_now())))
-	outcome, owner := acquire({.name}, nil)
-	if !testing.expect_value(t, outcome, Outcome.First) do return
-	server := serve_start(owner, proc(_: rawptr, _: []byte) {}, nil)
-	if !testing.expect(t, server != nil) do return
-	defer { serve_stop(server) }
+@(private = "file")
+linux_partial_client :: proc(t: ^testing.T, name: string, server: ^Server) -> i32 {
 	addr, ok := address_of(path_of(name, ".sock"))
-	if !testing.expect(t, ok) do return
+	if !testing.expect(t, ok) do return -1
 	client, err := linux.socket(.UNIX, .STREAM, {.CLOEXEC, .NONBLOCK}, .HOPOPT)
-	if !testing.expect_value(t, err, linux.Errno.NONE) do return
-	defer linux.close(client)
-	if !testing.expect_value(t, linux.connect(client, &addr), linux.Errno.NONE) do return
+	if !testing.expect_value(t, err, linux.Errno.NONE) do return -1
+	defer if client >= 0 { linux.close(client) }
+	if !testing.expect_value(t, linux.connect(client, &addr), linux.Errno.NONE) do return -1
 	partial     := [1]u8 {32}
 	n, send_err := linux.send(client, partial, {.NOSIGNAL})
-	if !testing.expect(t, n == 1 && send_err == .NONE) do return
+	if !testing.expect(t, n == 1 && send_err == .NONE) do return -1
 
 	listener := [1]linux.Poll_Fd {{fd = server.owner.listen, events = {.IN}}}
 	deadline := time.monotonic_advance(time.monotonic_now(), 500 * time.Millisecond)
@@ -82,17 +76,66 @@ linux_stop_interrupts_a_partial_client :: proc(t: ^testing.T) {
 		threads.yield()
 	}
 
-	if !testing.expect(t, accepted, "the server accepted the partial client before shutdown") do return
+	if !testing.expect(t, accepted, "the server accepted the partial client before shutdown") do return -1
+	connected := client
+	client     = -1
+	return connected
+}
+
+@(private = "file")
+expect_partial_refusal :: proc(t: ^testing.T, client: i32) {
+	reply: [1]u8
+	read, read_err := linux.recv(client, reply, {})
+	testing.expect(t, read_err == .NONE && (read == 0 || (read == 1 && reply[0] == 0)), "the partial request was refused")
+}
+
+@(test)
+linux_stop_interrupts_a_partial_client :: proc(t: ^testing.T) {
+	name := fmt.temp("tk.instance.partial.{}", i64(time.instant_to_unix_nanoseconds(time.instant_now())))
+	outcome, owner := acquire({.name}, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	server := serve_start(owner, proc(_: rawptr, _: []byte) {}, nil)
+	if !testing.expect(t, server != nil) do return
+	defer { serve_stop(server) }
+	client := linux_partial_client(t, name, server)
+	if client < 0 do return
+	defer linux.close(client)
 	stop := memory.new(Stop, os.heap_allocator()) or_else nil
 	if !testing.expect(t, stop != nil) do return
 	serve_stop_begin(server, stop)
 	server = nil
 	if !testing.expect(t, wait_for_test_stop(stop, 500 * time.Millisecond), "shutdown interrupts the partial read") do return
 	memory.free(stop, os.heap_allocator())
+	expect_partial_refusal(t, client)
+}
 
-	reply: [1]u8
-	read, read_err := linux.recv(client, reply, {})
-	testing.expect(t, read_err == .NONE && (read == 0 || (read == 1 && reply[0] == 0)), "the partial request was refused")
+@(test)
+linux_closing_interrupts_a_partial_client_and_consumes_the_wake :: proc(t: ^testing.T) {
+	name := fmt.temp("tk.instance.partial-closing.{}", i64(time.instant_to_unix_nanoseconds(time.instant_now())))
+	outcome, owner := acquire({.name}, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	calls  := 0
+	server := serve_start(owner, proc(user: rawptr, _: []byte) { (^int)(user)^ += 1 }, &calls)
+	if !testing.expect(t, server != nil) do return
+	defer serve_stop(server)
+	client := linux_partial_client(t, name, server)
+	if client < 0 do return
+	defer linux.close(client)
+	serve_closing_begin(server)
+	if !testing.expect(t, wait_for_test_closing(server, 500 * time.Millisecond), "closing interrupts the partial read") do return
+	expect_partial_refusal(t, client)
+	testing.expect_value(t, calls, 0)
+
+	wake     := [1]linux.Poll_Fd {{fd = server.wake.fd, events = {.IN}}}
+	deadline := time.monotonic_advance(time.monotonic_now(), 500 * time.Millisecond)
+
+	for time.monotonic_diff(time.monotonic_now(), deadline) > 0 {
+		pending, err := linux.poll(wake, 0)
+		if err == .NONE && pending == 0 do return
+		threads.yield()
+	}
+
+	testing.expect(t, false, "closing leaves no wake signal pending")
 }
 
 // The runtime directory is used only when it is this user's alone: another user could have made it first, in /tmp.

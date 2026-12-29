@@ -102,6 +102,18 @@ If the server is nil, the request completes immediately.
 A true result means the Owner, the wake handle and the server allocation are gone. It also publishes the hook's writes.
 Formula's self-cleaning thread releases its private runtime resources as it exits.
 
+### Close admission before saving
+
+1. Call `serve_closing_begin(server)` to refuse new launches. This call wakes the server without waiting.
+2. Poll `serve_closing_done(server)` while the interface continues to run.
+3. If it returns true, drain the launches already handed to your handler. Include them in the final save.
+4. After the save, call `serve_stop_begin(server, &stop)` to release the name and run the stop hook.
+
+Closing interrupts a partial connection. An active handler can finish and send its reply before closing completes.
+A true closing result publishes all handler writes. The server still owns the name, so later launches can wait according to `wait_ms`.
+Keep the server until the final stop consumes it. A nil server counts as already closed.
+If no final save needs the lock, stop directly, including during closing.
+
 On a worker, use `serve_stop(server, allocator)` to request shutdown and wait for the same completion.
 The server frees itself with the allocator passed to `serve_start`.
 Do not call the blocking procedure from a handler, a stop hook or the interface thread.
@@ -207,7 +219,7 @@ Both start with the byte 0x02, which no path, no launcher's token and no word of
 - `wait_ms` covers the client exchange, with the shared minimum allowance of 200 ms.
   The service gives each connection one second to deliver its entire request.
   The identity and message, including the 4-byte identity length, fit in a 1 MiB envelope.
-- A stop request interrupts a partial connection. A handler that already started runs to completion.
+- A closing or stop request interrupts a partial connection. A handler that already started runs to completion.
   Keep the handler short and send interface work to the interface thread.
   A handler can run before a reply is lost. After a complete request without a reply, `acquire` returns `Unresponsive`
   and does not send the request again.
