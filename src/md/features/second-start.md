@@ -30,6 +30,9 @@ a length and its bytes. Decisions:
 - **The decode checks every length and the count.** A message cut short, even between two words, or with bytes after
   the last word is refused whole. Half a launch is never acted on. A count larger than the bytes can hold is refused
   before any allocation.
+- **Allocation failure never creates a partial launch.** Check each size against the remaining envelope budget before adding it.
+  The launch alone cannot exceed `ENVELOPE_MAX`. The transport also needs space for its identity and length.
+  Return `nil` if encoding fails. An empty launch still has a header. An empty argument list needs no allocation.
 - **No version field.** Before 1.0, a format change changes both sides in the same release. A launch from an older copy
   is refused, and the identity check of `acquire` already keeps another executable apart.
 

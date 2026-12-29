@@ -134,6 +134,7 @@ one word, whatever bytes it holds: a space, a newline, a NUL.
 
 ```formula
 message := instance.launch_encode({token = platform.activation_token_from_env(context.temp_allocator), args = paths})
+if message == nil do return
 outcome, owner := instance.acquire({name = name}, message)
 
 l, ok := instance.launch_decode(message)   // in the handler: ok = false for a PING, a QUIT, broken bytes
@@ -141,8 +142,8 @@ l, ok := instance.launch_decode(message)   // in the handler: ok = false for a P
 
 | Procedure | What |
 |---|---|
-| `launch_encode(l, allocator)` | the message's bytes: `LAUNCH_MARK`, then the token, the count of words and each word, each with its length |
-| `launch_decode(message, allocator)` | the launch; its strings point into `message`, its list is in `allocator`. `ok = false` for anything else, a message cut short or with bytes after its last word |
+| `launch_encode(l, allocator)` | Encode the token and arguments. If allocation fails or the message exceeds `ENVELOPE_MAX`, return `nil`. The transport also needs space for the identity and its length. |
+| `launch_decode(message, allocator)` | Strings borrow `message`. The argument list uses `allocator`. Invalid lengths, trailing bytes and allocation failure return an empty launch and `false`. |
 
 ## Served for a window: host.instance_serve
 
@@ -157,7 +158,9 @@ app_launch :: proc(h: ^host.Host, l: instance.Launch) -> (raise: bool) {
     return true                                    // the window comes to the front with l.token
 }
 
-outcome, owner := instance.acquire({name = name}, instance.launch_encode({token = token, args = paths}))
+message := instance.launch_encode({token = token, args = paths})
+if message == nil do return
+outcome, owner := instance.acquire({name = name}, message)
 if outcome == .Forwarded { return }
 // ... the window is open ...
 if outcome == .First { host.instance_serve(&app.service, &app.main, owner, app_launch) }
