@@ -1,5 +1,9 @@
 # Commands: a key that types text, the window's commands
 
+The Mac menu uses the first effective binding, like a tooltip. Never substitute a later shortcut when the first is a sequence.
+AppKit owns its editing, application and window shortcuts. A conflicting command stays available through its menu item.
+Use the window's keymap when preparing a menu outside an interface build.
+
 A program names its commands once, in a table of `ui.Command` (`src/ui/commands.fm`). The table gives the keys, the
 menus' and the tooltips' key texts, the palette's commands source and the sheet. This file records two rules of that
 table: what a key that types text may do, and where a window command's key works. The API is in

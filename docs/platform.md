@@ -227,6 +227,9 @@ If `installed` is true, omit the in-window menu button. The active window suppli
 Use `platform.Menu_Command` fields `checked`, `disabled` and `separator` for item state.
 AppKit already supplies About, Hide, Quit, standard editing actions and window management.
 Use `.Ctrl` for Command. `platform.key_text` shows ⌘, ⇧ and ⌥. Saved bindings keep their portable names.
+For a registered command, set `item.key, item.mods = ui.command_menu_key(command)`.
+Outside a build, pass the window's keymap as the second argument. Rebuild the menu after a binding changes.
+The first effective binding must include Command and a letter or comma. Sequences and reserved shortcuts return an empty key.
 
 After `platform.poll_events`, call `platform.take_menu_command(w, context.temp_allocator)` until it returns an empty string.
 Dispatch each identifier once through the same handler as the corresponding toolbar action.
