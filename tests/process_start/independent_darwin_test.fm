@@ -1,0 +1,94 @@
+#+build darwin
+#module process_start_test
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:sys/darwin"
+#import "std:testing"
+#import "std:text/strconv"
+thread :: #import "std:threads"
+time :: #import "std:temporal"
+#import "trame:process"
+
+test_process_system :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign test_process_system {
+	@(private = "file")
+	getsid :: proc "c" (pid: i32) -> i32 ---
+}
+
+@(private)
+darwin_service_child :: proc(mode: string) -> ! {
+	if len(os.args) != 2 do os.exit(81)
+	if mode == "darwin_launcher" {
+		file := darwin.open("/dev/null", darwin.O_RDONLY)
+		if file < 0 do os.exit(82)
+		fd := darwin.fcntl(file, darwin.F_DUPFD_CLOEXEC, i32(64))
+		if fd < 0 || darwin.fcntl(fd, darwin.F_SETFD, i32(0)) < 0 do os.exit(83)
+		exe := process.executable_path()
+		dir := process.parent_dir(exe)
+		service, err := process.start({
+				command     = {exe[len(dir) + 1:], fmt.temp("{}", fd)},
+				working_dir = os.args[1],
+				env         = {"TRAME_PROCESS_TEST_CHILD=darwin_service", fmt.temp("PATH={}", dir), "TRAME_SERVICE_OVERLAY=present"},
+				unset_env   = {"TRAME_SERVICE_REMOVE"},
+			}, independent = true)
+		if err != .None do os.exit(84)
+		_ = os.process_close(&service)
+		os.exit(0)
+	}
+
+	pid := darwin.getpid()
+	if getsid(0) != pid || darwin.getpgid(0) != pid do os.exit(85)
+	tty := darwin.open("/dev/tty", darwin.O_RDONLY)
+	if tty >= 0 { _ = darwin.close(tty); os.exit(86) }
+	fd, ok := strconv.parse_int(os.args[1])
+	if !ok || darwin.fcntl(i32(fd), darwin.F_GETFD) != -1 || darwin.__error()^ != darwin.EBADF do os.exit(87)
+	if os.get_env("TRAME_SERVICE_OVERLAY") != "present" || os.get_env("TRAME_SERVICE_REMOVE") != "" do os.exit(88)
+
+	started := time.monotonic_now()
+
+	for !os.exists("go") {
+		if time.monotonic_since(started) >= 15 * time.Second do os.exit(89)
+		thread.sleep(10 * time.Millisecond)
+	}
+
+	if os.write_entire_file("ready", []u8 {}) != .None do os.exit(90)
+	os.exit(0)
+}
+
+@(test)
+darwin_independent_start_outlives_launcher :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+	dir, err := os.make_directory_temp("", "trame-service-*", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer _ = os.remove_all(dir)
+
+	launcher, launch_error := process.start({
+			command = {process.executable_path(), dir},
+			env     = {"TRAME_PROCESS_TEST_CHILD=darwin_launcher", "TRAME_SERVICE_REMOVE=present"},
+		})
+	if !testing.expect(t, launch_error == .None) do return
+	defer _ = os.process_close(&launcher)
+	state, wait_error := os.process_wait(&launcher, 5 * time.Second)
+	if !testing.expect(t, wait_error == .None && state.success, fmt.temp("launcher exit: {}", state.exit_code)) do return
+	if !testing.expect(t, os.write_entire_file(fmt.temp("{}/go", dir), []u8 {}) == .None) do return
+
+	ready   := fmt.temp("{}/ready", dir)
+	started := time.monotonic_now()
+
+	for !os.exists(ready) {
+		left := 5 * time.Second - time.monotonic_since(started)
+		if !testing.expect(t, left > 0, "the service runs in its working directory after its launcher exits") do return
+		thread.sleep(min(left, 10 * time.Millisecond))
+	}
+}
+
+@(test)
+darwin_independent_start_preserves_errors :: proc(t: ^testing.T) {
+	_, err := process.start({command = {"/no/such/trame-service"}}, independent = true)
+	testing.expect_value(t, err, os.Error.Not_Found)
+	_, err = process.start({command = {process.executable_path()}, working_dir = process.executable_path()}, independent = true)
+	testing.expect_value(t, err, os.Error.Invalid_Dir)
+	_, err = process.start({command = {process.executable_path()}, env = {"BAD"}}, independent = true)
+	testing.expect_value(t, err, os.Error.Invalid_Argument)
+}

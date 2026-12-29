@@ -5,14 +5,11 @@
 #import "std:os"
 #import "std:strings"
 #import "std:sys/darwin"
-#import "std:threads"
 time :: #import "std:temporal"
 base :: #import "../base"
 
 @(private = "file") TERMINAL_ARG :: "--trame-darwin-terminal"
 @(private = "file") TERMINAL_REPORT :: i32(3)
-@(private = "file") TERMINAL_SETSID :: i16(0x0400)
-@(private = "file") TERMINAL_RESET_SIGNALS :: i16(0x000c)
 @(private = "file") TIOCSCTTY :: u64(0x20007461)
 @(private = "file") TERMINAL_START_BOUND :: 5 * time.Second
 
@@ -24,10 +21,6 @@ terminal_system :: #foreign "/usr/lib/libSystem.B.dylib"
 	execve :: proc "c" (path: cstring, argv, env: [^]cstring) -> i32 ---
 	@(private = "file")
 	getsid :: proc "c" (pid: i32) -> i32 ---
-	@(private = "file")
-	posix_spawnattr_setsigmask :: proc "c" (attributes: ^rawptr, mask: ^u32) -> i32 ---
-	@(private = "file")
-	posix_spawnattr_setsigdefault :: proc "c" (attributes: ^rawptr, defaults: ^u32) -> i32 ---
 }
 
 // Spawns a fresh executable because Darwin applies the session attributes after its file actions.
@@ -39,10 +32,10 @@ tree_start_terminal :: proc(desc: os.Process_Desc, terminal: uintptr, loc := #ca
 	defer memory.growing_arena_destroy(&arena)
 	allocator := memory.growing_arena_allocator(&arena)
 	self      := os.executable_path(allocator) or_return
-	argv      := terminal_vector({self, TERMINAL_ARG}, desc.command, allocator) or_return
+	argv      := darwin_spawn_vector({self, TERMINAL_ARG}, desc.command, allocator) or_return
 	env       := desc.env
 	if env == nil { env = os.environ_list(allocator) or_return }
-	envp := terminal_vector(nil, env, allocator) or_return
+	envp := darwin_spawn_vector(nil, env, allocator) or_return
 
 	reader, writer := pipe() or_return
 	defer _ = os.close(reader)
@@ -62,15 +55,7 @@ tree_start_terminal :: proc(desc: os.Process_Desc, terminal: uintptr, loc := #ca
 	result = darwin.posix_spawn_file_actions_init(&actions)
 	if result != 0 do return {}, terminal_error(result)
 	defer _ = darwin.posix_spawn_file_actions_destroy(&actions)
-	flags := TERMINAL_SETSID | TERMINAL_RESET_SIGNALS | darwin.POSIX_SPAWN_CLOEXEC_DEFAULT
-	result = darwin.posix_spawnattr_setflags(&attributes, flags)
-	if result != 0 do return {}, terminal_error(result)
-	empty: u32
-	// SIGKILL and SIGSTOP cannot have dispositions.
-	defaults := max(u32) & ~(u32(1) << (9 - 1) | u32(1) << (17 - 1))
-	result    = posix_spawnattr_setsigmask(&attributes, &empty)
-	if result != 0 do return {}, terminal_error(result)
-	result = posix_spawnattr_setsigdefault(&attributes, &defaults)
+	result = darwin_session_attributes(&attributes, reset_signals = true)
 	if result != 0 do return {}, terminal_error(result)
 
 	sources := [slave, slave, slave, report]
@@ -81,7 +66,7 @@ tree_start_terminal :: proc(desc: os.Process_Desc, terminal: uintptr, loc := #ca
 	}
 
 	if desc.working_dir != "" {
-		dir   := terminal_string(desc.working_dir, allocator) or_return
+		dir   := darwin_spawn_string(desc.working_dir, allocator) or_return
 		result = darwin.posix_spawn_file_actions_addchdir_np(&actions, dir)
 		if result != 0 do return {}, terminal_error(result)
 	}
@@ -93,32 +78,12 @@ tree_start_terminal :: proc(desc: os.Process_Desc, terminal: uintptr, loc := #ca
 	writer = {}
 	_      = darwin.close(report)
 	report = -1
-	tree  := Tree {pid = int(pid), keep = uintptr(pid)}
+	tree  := darwin_tree(os.Process {.pid, running = true, kill_tree = true})
 	if failure := terminal_start_result(reader.descriptor); failure != .None {
-		terminal_tree_close(&tree)
+		tree_close(&tree)
 		return {}, failure
 	}
 	return tree
-}
-
-@(private = "file")
-terminal_string :: proc(text: string, allocator: Allocator) -> (value: cstring, err: os.Error) {
-	if strings.index_byte(text, 0) >= 0 do return nil, .Invalid_Argument
-	result, failure := strings.clone_to_cstring(text, allocator)
-	if failure != .None do return nil, .Out_Of_Memory
-	return result
-}
-
-@(private = "file")
-terminal_vector :: proc(prefix, entries: []string, allocator: Allocator) -> (args: []cstring, err: os.Error) {
-	vector, failure := memory.make_slice(cstring, len(prefix) + len(entries) + 1, allocator)
-	if failure != .None do return nil, .Out_Of_Memory
-
-	for text, index in prefix { vector[index] = terminal_string(text, allocator) or_return }
-
-	for text, index in entries { vector[len(prefix) + index] = terminal_string(text, allocator) or_return }
-
-	return vector
 }
 
 @(private = "file")
@@ -164,7 +129,7 @@ terminal_exec :: proc() -> i32 {
 	if ioctl(0, TIOCSCTTY) < 0 do return darwin.__error()^
 	terminal_report(0)
 	allocator   := context.allocator
-	argv        := terminal_vector(nil, os.args[2:], allocator) or { return darwin.ENOMEM }
+	argv        := darwin_spawn_vector(nil, os.args[2:], allocator) or { return darwin.ENOMEM }
 	environment := darwin._NSGetEnviron()^
 	command     := os.args[2]
 	if strings.index_byte(command, '/') >= 0 {
@@ -189,7 +154,7 @@ terminal_exec :: proc() -> i32 {
 		if strings.has_prefix(directory, "/") {
 			text, failure := strings.concatenate({directory, "/", command}, allocator)
 			if failure != .None do return darwin.ENOMEM
-			candidate := terminal_string(text, allocator) or { return darwin.ENOMEM }
+			candidate := darwin_spawn_string(text, allocator) or { return darwin.ENOMEM }
 			memory.free(text, allocator)
 			_       = execve(candidate, raw_data(argv), environment)
 			reason := darwin.__error()^
@@ -208,67 +173,6 @@ terminal_report :: proc(reason: i32) {
 	value := reason
 
 	for darwin.write(TERMINAL_REPORT, &value, size_of(value)) < 0 {
-		if darwin.__error()^ != darwin.EINTR do break
-	}
-}
-
-@(private)
-terminal_tree_signal :: proc(t: ^Tree, signal: Signal) -> bool {
-	if t.pid <= 1 || t.keep == TREE_GONE do return false
-	info: darwin.Signal_Info
-
-	// If another owner reaped the leader, never signal a group that can now belong to someone else.
-	for darwin.waitid(darwin.P_PID, u32(t.pid), &info, darwin.WEXITED | darwin.WNOWAIT | darwin.WNOHANG) < 0 {
-		if darwin.__error()^ != darwin.EINTR do return false
-	}
-
-	numbers := [Signal]i32 {.Terminate = 15, .Kill = 9, .Stop = 17, .Continue = 19, .Hangup = 1, .Interrupt = 2, .Quit = 3, .User1 = 30, .User2 = 31}
-	return darwin.kill(-i32(t.pid), numbers[signal]) == 0
-}
-
-@(private)
-terminal_tree_wait :: proc(t: ^Tree, timeout: time.Duration) -> (end: Tree_End, ended: bool) {
-	if t.pid <= 1 || t.keep == TREE_GONE do return
-	flags := darwin.WEXITED | darwin.WNOWAIT
-	if timeout >= 0 { flags |= darwin.WNOHANG }
-	started := time.monotonic_now()
-
-	for {
-		info: darwin.Signal_Info
-		if darwin.waitid(darwin.P_PID, u32(t.pid), &info, flags) < 0 {
-			if darwin.__error()^ != darwin.EINTR do return
-			if timeout < 0 do continue
-		} else if info.pid != 0 {
-			return {signaled = info.code != darwin.CLD_EXITED, code = int(info.status)}, true
-		}
-		left := timeout - time.monotonic_since(started)
-		if left <= 0 do return
-		threads.sleep(min(left, time.Millisecond))
-	}
-}
-
-@(private)
-terminal_tree_close :: proc(t: ^Tree) {
-	if t.pid <= 1 || t.keep == TREE_GONE do return
-	_      = terminal_tree_signal(t, .Kill)
-	pid   := i32(t.pid)
-	t.keep = TREE_GONE
-
-	for {
-		result := darwin.waitpid(pid, nil, darwin.WNOHANG)
-		if result > 0 do return
-		if result == 0 {
-			queue := darwin.dispatch_get_global_queue(darwin.DISPATCH_QUEUE_PRIORITY_DEFAULT, 0)
-			darwin.dispatch_async_f(queue, rawptr(uintptr(pid)), terminal_reap)
-			return
-		}
-		if darwin.__error()^ != darwin.EINTR do return
-	}
-}
-
-@(private = "file")
-terminal_reap :: proc "c" (data: rawptr) {
-	for darwin.waitpid(i32(uintptr(data)), nil, 0) < 0 {
 		if darwin.__error()^ != darwin.EINTR do break
 	}
 }

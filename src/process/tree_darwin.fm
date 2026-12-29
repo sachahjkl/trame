@@ -1,0 +1,78 @@
+#+build darwin
+#module process
+
+#import "std:os"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+#import "std:threads"
+base :: #import "../base"
+
+tree_start :: proc(desc: os.Process_Desc, loc := #caller_location) -> (t: Tree, err: os.Error) {
+	base.blocking("process.tree_start", loc)
+	run := desc
+	run.kill_tree = true
+	child        := start(run, loc, independent = true) or_return
+	return darwin_tree(child)
+}
+
+@(private)
+darwin_tree :: proc(child: os.Process) -> Tree {
+	return Tree {process = child, pid = int(child.pid), keep = uintptr(child.pid)}
+}
+
+@(private = "file")
+darwin_tree_child :: proc(t: ^Tree) -> bool {
+	if t.keep == TREE_GONE || t.keep <= 1 do return false
+	info: darwin.Signal_Info
+
+	// Observation preserves the leader's PID. Only this tree can reap it.
+	for darwin.waitid(darwin.P_PID, u32(t.keep), &info, darwin.WEXITED | darwin.WNOWAIT | darwin.WNOHANG) < 0 {
+		if darwin.__error()^ != darwin.EINTR do return false
+	}
+
+	return true
+}
+
+tree_signal :: proc(t: ^Tree, sig: Signal) -> bool {
+	if !darwin_tree_child(t) do return false
+	if sig == .Kill do return os.process_kill(&t.process) == .None
+	return darwin.kill(-i32(t.keep), darwin_signal(sig)) == 0
+}
+
+tree_kill :: proc(t: ^Tree) {
+	_ = tree_signal(t, .Kill)
+}
+
+tree_wait :: proc(t: ^Tree, timeout: time.Duration) -> (end: Tree_End, ended: bool) {
+	if t.ended do return t.end, true
+	if t.keep == TREE_GONE || t.keep <= 1 do return
+	flags := darwin.WEXITED | darwin.WNOWAIT
+	if timeout >= 0 { flags |= darwin.WNOHANG }
+	started := time.monotonic_now()
+
+	for {
+		info: darwin.Signal_Info
+		if darwin.waitid(darwin.P_PID, u32(t.keep), &info, flags) < 0 {
+			if darwin.__error()^ != darwin.EINTR do return
+			if timeout < 0 do continue
+		} else if info.pid != 0 {
+			_       = os.process_kill(&t.process)
+			t.end   = {signaled = info.code != darwin.CLD_EXITED, code = int(info.status)}
+			t.ended = true
+			return t.end, true
+		}
+		left := timeout - time.monotonic_since(started)
+		if left <= 0 do return
+		threads.sleep(min(left, time.Millisecond))
+	}
+}
+
+tree_close :: proc(t: ^Tree) {
+	owned := darwin_tree_child(t)
+	t.keep = TREE_GONE
+	if !owned do return
+	_ = os.process_kill(&t.process)
+	// With the group already signaled, Formula can reap without a blocking group close.
+	t.process.kill_tree = false
+	_ = os.process_close(&t.process)
+}

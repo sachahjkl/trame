@@ -2,10 +2,9 @@
 
 ## Purpose
 
-An agent is a child that starts children: `gemini` is node, which runs shells and tools; on Windows an npm install is a
-`.cmd` shim that runs cmd.exe, which runs node. When the program stops the agent, or crashes, the whole tree must go:
-a node left behind holds files, ports and tokens. And on Windows the shim itself is a trap: cmd.exe parses its command
-line again with rules of its own (BatBadBut, CVE-2024-24576). `trame:process` handles both for every program.
+An agent starts children such as shells and tools. A child left behind can hold files, ports and tokens.
+Each platform defines how Trame stops those children. On Windows, an npm install can use a `.cmd` shim.
+Trame quotes arguments for the second parse by cmd.exe (BatBadBut, CVE-2024-24576).
 
 ## A tree: what ends it
 
@@ -13,7 +12,7 @@ A `Tree` is a child and everything it starts. It ends:
 
 - at `tree_kill` or `tree_close`,
 - when its root (the child) ends: what the root left running is killed,
-- when this program ends, however it ends: a crash and a `SIGKILL` included.
+- on Linux and Windows, when this program ends, even after a crash or a `SIGKILL`.
 
 ### Linux: a keeper per tree
 
@@ -64,10 +63,26 @@ program --(life pipe)--> keeper (the program's executable again, --trame-process
 - `tree_kill` is `TerminateJobObject`. Windows has no gentle signal for a process without a console window, so
   `Terminate` is the same act. The gentle stop of an agent is the end of its standard input.
 
+### Darwin: a session per tree
+
+- Both launch modes create a session at spawn time. The child leads its process group and has no controlling terminal.
+  The pseudo-terminal launcher then attaches its secondary descriptor as the controlling terminal.
+- A pipe-based tree passes the three streams from the description and opens the null device for missing streams.
+  The spawn closes unrelated descriptors so a child cannot keep a pipe or a service socket open by accident.
+- The caller owns the direct child and its PID. An observer can use `waitid` with `WNOWAIT`.
+  The observation leaves the leader unreaped and reserves its PID while Trame can still signal the group.
+- `tree_wait` sends a group kill when it observes the leader's exit. `tree_close` sends the kill before reaping,
+  even if the caller did not wait for the leader. If the leader still needs time to exit, a worker reaps it.
+  No operation signals the group after close.
+- A descendant that leaves the group is out of scope. The caller must close the tree.
+  Darwin has no Job Object or keeper here to kill the group when the caller crashes.
+
+An independent `start` uses the same session spawn without tree ownership. This gives a service no controlling
+terminal and no unrelated descriptors. Closing its process handle leaves the service running.
+
 ### Elsewhere
 
-macOS and the BSDs get the child alone: `tree_start` is `start`, and `tree_kill` kills the child. No program
-drives agents there yet.
+The BSDs get the child alone: `tree_start` is `start`, and `tree_kill` kills the child.
 
 ## Every start: the name resolved first; on Windows our own CreateProcessW
 
@@ -87,6 +102,9 @@ drives agents there yet.
   console. A child's three ends are pipes, files or NUL: it has nothing to show in a console.
 - **Linux: our own fork and exec.** The keeper needs three more descriptors in the child, which `os.process_start`
   cannot place; plain `start` uses the same spawn, so there is one.
+- **Darwin: session creation at spawn.** Formula's `kill_tree` spawn creates a group in the parent's session.
+  The session spawn uses Darwin's session attribute instead. It retains Formula's environment overlay and search
+  for pipe-based launches, and reuses Formula's group kill with the leader still reserved.
 
 ## BatBadBut: a `.bat` or `.cmd` script
 
@@ -128,6 +146,8 @@ the keeper's: the terminal is only another way to give the ends.
 - **Windows.** The pseudo console goes in the attribute list (`PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE`) in place of the
   handle list: the child inherits no handle. No `CREATE_NO_WINDOW`: with it the child gets no console, not the pseudo
   one. `STARTF_USESTDHANDLES` with null handles: else a child of a program whose own ends are redirected takes those.
+- **Darwin.** Spawn starts a fresh executable in a session. The executable attaches the secondary terminal, then
+  replaces itself with the command. The direct PID stays the same.
 - **Elsewhere**: `io.Error.Unsupported`.
 ## Refused
 
@@ -145,6 +165,8 @@ the keeper's: the terminal is only another way to give the ends.
 
 ## The test that breaks it
 
-`tests/process_tree`: the test program starts itself as a parent that starts a tree whose child starts a grandchild;
-the test kills the parent with SIGKILL, and the child and the grandchild must be gone within a bound. A pure table
-checks the command lines of Rust's inputs on every system; Windows' code is compile-checked from Linux.
+`tests/process_tree` starts the test executable again to build a tree. On Linux and Windows it kills the parent
+and checks that both descendants exit within the bound. On Darwin it observes an exited leader without reaping
+it, then checks that the remaining descendant closes its output pipe after group cleanup.
+`tests/process_start` checks that the independent Darwin service runs after its launcher exits and inherits no
+unrelated descriptor. A pure table checks the Windows command line against Rust's inputs on every system.

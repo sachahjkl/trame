@@ -1,0 +1,141 @@
+#+build darwin
+#module process_tree_test
+
+#import "std:os"
+#import "std:sys/darwin"
+#import "std:testing"
+thread :: #import "std:threads"
+time :: #import "std:temporal"
+#import "trame:process"
+
+test_process_system :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign test_process_system {
+	@(private = "file")
+	getsid :: proc "c" (pid: i32) -> i32 ---
+}
+
+@(private)
+alive :: proc(pid: int) -> bool {
+	return pid > 1 && darwin.getpgid(i32(pid)) >= 0
+}
+
+@(private)
+ends_within :: proc(pid: int, bound: time.Duration) -> bool {
+	started := time.monotonic_now()
+
+	for alive(pid) {
+		left := bound - time.monotonic_since(started)
+		if left <= 0 do return false
+		thread.sleep(min(left, time.Millisecond))
+	}
+
+	return true
+}
+
+@(private)
+darwin_streams_child :: proc() -> ! {
+	pid := darwin.getpid()
+	if getsid(0) != pid || darwin.getpgid(0) != pid do os.exit(81)
+	tty := darwin.open("/dev/tty", darwin.O_RDONLY)
+	if tty >= 0 { _ = darwin.close(tty); os.exit(82) }
+
+	byte: [1]u8
+	count, failure := os.read(os.stdin, byte)
+	if failure != .None || count != 1 || byte[0] != 'i' do os.exit(83)
+	_ = os.write_standard_output("o")
+	_ = os.write_standard_error("e")
+
+	// The leader exits first. The descendant holds stdout open until the group stops.
+	child, err := process.start({command = {process.executable_path()}, env = {"TRAME_PROCESS_TREE_TEST=idle"}, stdout = os.stdout})
+	if err != .None || child.pid <= 1 do os.exit(84)
+	os.exit(7)
+}
+
+@(private = "file")
+darwin_stream_read :: proc(t: ^testing.T, file: os.File, expected: string) {
+	started := time.monotonic_now()
+	poll    := darwin.Poll_Descriptor {descriptor = file.descriptor, events = darwin.POLLIN}
+
+	for {
+		left := 5 * time.Second - time.monotonic_since(started)
+		if !testing.expect(t, left > 0, "the pipe becomes ready within the bound") do return
+		ready := darwin.poll(&poll, 1, max(1, i32(left / time.Millisecond)))
+		if ready < 0 && darwin.__error()^ == darwin.EINTR do continue
+		if !testing.expect(t, ready == 1, "the pipe becomes ready") do return
+		break
+	}
+
+	data: [1]u8
+	count, _ := os.read(file, data)
+	testing.expect_value(t, string(data[:count]), expected)
+}
+
+@(test)
+darwin_tree_keeps_its_group_after_leader_exit :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 30 * time.Second)
+
+	for wait_before_close in ([]bool { true, false }) {
+		in_r, in_w, in_err := process.pipe()
+		if !testing.expect(t, in_err == .None) do return
+		defer _ = os.close(in_w)
+		out_r, out_w, out_err := process.pipe()
+		if !testing.expect(t, out_err == .None) { _ = os.close(in_r); return }
+		defer _ = os.close(out_r)
+		err_r, err_w, err_err := process.pipe()
+		if !testing.expect(t, err_err == .None) { _ = os.close(in_r); _ = os.close(out_w); return }
+		defer _ = os.close(err_r)
+
+		tree, err := process.tree_start({
+				command = {process.executable_path()}, env = {"TRAME_PROCESS_TREE_TEST=darwin_streams"},
+				stdin = in_r, stdout = out_w, stderr = err_w,
+			})
+		_ = os.close(in_r)
+		_ = os.close(out_w)
+		_ = os.close(err_w)
+		if !testing.expect(t, err == .None) do return
+		defer process.tree_close(&tree)
+		_, _ = os.write_string(in_w, "i")
+		darwin_stream_read(t, out_r, "o")
+		darwin_stream_read(t, err_r, "e")
+
+		info: darwin.Signal_Info
+		started := time.monotonic_now()
+
+		for info.pid == 0 {
+			status := darwin.waitid(darwin.P_PID, u32(tree.pid), &info, darwin.WEXITED | darwin.WNOHANG | darwin.WNOWAIT)
+			if !testing.expect(t, status == 0 || darwin.__error()^ == darwin.EINTR) do return
+			left := 5 * time.Second - time.monotonic_since(started)
+			if !testing.expect(t, left > 0, "the direct child exits within the bound") do return
+			if info.pid == 0 do thread.sleep(min(left, time.Millisecond))
+		}
+
+		testing.expect_value(t, info.status, i32(7))
+
+		if wait_before_close {
+			end, ended := process.tree_wait(&tree, 0)
+			testing.expect(t, ended && !end.signaled && end.code == 7)
+			darwin_stream_read(t, out_r, "")
+		}
+		process.tree_close(&tree)
+		darwin_stream_read(t, out_r, "")
+		testing.expect(t, !process.tree_signal(&tree, .Kill))
+	}
+}
+
+@(test)
+darwin_tree_signal_stays_in_its_group :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 20 * time.Second)
+	desc := os.Process_Desc {command = {process.executable_path()}, env = {"TRAME_PROCESS_TREE_TEST=idle"}}
+	first, first_error := process.tree_start(desc)
+	if !testing.expect(t, first_error == .None) do return
+	defer process.tree_close(&first)
+	second, second_error := process.tree_start(desc)
+	if !testing.expect(t, second_error == .None) do return
+	defer process.tree_close(&second)
+
+	testing.expect(t, process.tree_signal(&first, .Terminate))
+	end, ended := process.tree_wait(&first, 5 * time.Second)
+	testing.expect(t, ended && end.signaled && end.code == int(darwin.Signal.SIGTERM))
+	_, ended = process.tree_wait(&second, 0)
+	testing.expect(t, !ended, "the other tree still runs")
+}

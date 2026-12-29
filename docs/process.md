@@ -34,7 +34,7 @@ every child; do not call `os.process_start`, `os.process_exec` or `os.pipe` for 
 
 | Procedure | |
 |---|---|
-| `start(desc) -> (os.Process, os.Error)` | starts a child. A bare name is found in the absolute folders of `PATH`, never in the current folder (`Not_Exist` otherwise). On Windows the ends in `desc.stdin`, `stdout` and `stderr` are inheritable during the spawn only, then as they were; the child has no console window and inherits no other handle of the program; a `.bat` or `.cmd` script runs through cmd.exe with quoting it cannot misread (an argument it cannot carry: `Invalid_Command`). In a restricted process (`base.restricted`: elevated) only a full path in an administrator's folder starts; else `io.Error.Permission_Denied` and nothing runs |
+| `start(desc) -> (os.Process, os.Error)` | starts a child. See [the command's file](#the-commands-file) for search rules. On Windows the ends in `desc.stdin`, `stdout` and `stderr` are inheritable during the spawn only, then as they were; the child has no console window and inherits no other handle of the program; a `.bat` or `.cmd` script runs through cmd.exe with quoting it cannot misread (an argument it cannot carry: `Invalid_Command`). In a restricted process (`base.restricted`: elevated) only a full path in an administrator's folder starts; else `io.Error.Permission_Denied` and nothing runs |
 | `tree_start(desc) -> (Tree, os.Error)` | starts a child as a process tree (below) |
 | `tree_start_terminal(desc, terminal) -> (Tree, os.Error)` | starts a child on a pseudo-terminal. Pass the secondary descriptor on Linux or macOS, or the pseudo console (`HPCON`) on Windows. The terminal replaces the three standard streams and becomes the child's controlling terminal. The caller keeps ownership. See [pty.md](pty.md) for cleanup guarantees. |
 | `run(command, Run_Options{dir, env, input}, allocator) -> Ran` | starts it and waits for its end. Its standard output and error are read at once (neither blocks the other) and `input` is written on a thread of its own, then closed ("": the null device). `env` is its whole environment (nil: this process's) |
@@ -54,9 +54,13 @@ every child; do not call `os.process_start`, `os.process_exec` or `os.pipe` for 
 A child that ends before it read its input makes the write fail; `SIGPIPE` is ignored for that, unless the program set
 a handler of its own. For a time limit, use `start` and `os.process_wait(p, limit)`, then `os.process_kill`.
 
+On macOS, `start(desc, independent = true)` starts a child in a new session without a controlling terminal.
+It passes the streams in `desc` and uses `/dev/null` for missing streams. Only an explicit `desc.inherit_file`
+can pass an extra descriptor. Closing the process handle leaves the child running.
+
 ### The command's file
 
-`start`, `run` and `tree_start` find a bare name before the spawn, in each absolute folder of `PATH` (the child's
+`start`, `run` and `tree_start` find a bare name on Linux and Windows before the spawn, in each absolute folder of `PATH` (the child's
 `PATH` when `desc.env` is given, else this process's). An empty or relative entry (`.`) is skipped: it names the
 current folder, where a planted `git` would run. On Windows each extension of `PATHEXT` is tried (`.COM;.EXE;.BAT;.CMD`
 when unset): `gemini` finds npm's `gemini.cmd`. A name with a folder in it is the caller's own path. argv[0] stays as the
@@ -65,6 +69,9 @@ caller wrote it. The same rule as a pure procedure, for a program that shows wha
 ```formula
 path, ok := process.resolve_command("gemini", path_env, pathext, windows = true, exists = my_exists, user = nil)
 ```
+
+On macOS, pipe-based launches search the child's `PATH` after applying `env` and `unset_env`.
+Relative entries and relative executable paths resolve from `working_dir` if it is set.
 
 ### Windows: command lines, scripts and BatBadBut
 
@@ -84,9 +91,8 @@ process.is_script(`C:\npm\gemini.cmd`)   // true; trailing dots and spaces dropp
 
 ## Process trees
 
-A child that starts children (an agent: node, its shells and tools) runs as a tree, which ends whole: at `tree_kill` or
-`tree_close`, when its child ends (what the child left running is killed), and when this program ends however it ends
-(a crash and a `SIGKILL` included). The design is in
+A child that starts children can run as a process tree. Use `tree_kill` or `tree_close` to stop the tree.
+Stop conditions and scope depend on the platform. The design is in
 [src/md/features/process-trees.md](../src/md/features/process-trees.md).
 
 ```formula
@@ -104,7 +110,7 @@ process.tree_close(&tree)                     // kills what is left, waits TREE_
 | `Tree` | |
 |---|---|
 | `pid` | the child's own pid |
-| `process` | what ends with the child: Linux its keeper (below), Windows the child; its `handle` (a pidfd, a process handle) can be waited on with others |
+| `process` | the Linux keeper or the child on Windows and macOS. The tree owns this handle. On Linux and Windows, its `handle` can be waited on with others. |
 | `ended`, `end` | once `tree_wait` saw the end: `end.code` (the exit code, or the signal when `end.signaled`) |
 
 - **Linux.** `tree_start` starts the program's own executable again as the tree's *keeper* (`--trame-process-keeper`,
@@ -118,6 +124,12 @@ process.tree_close(&tree)                     // kills what is left, waits TREE_
   breakaway, then resumed: every process it starts is in the job, and the job ends when the program does. `Terminate`
   and `Kill` both end the job (Windows has no gentle signal for a process without a console); the other signals are
   not sent (`tree_signal` returns false). `tree_wait` that sees the child's end ends the rest of the job.
+- **macOS.** The child leads a new session and process group. `tree_start` passes the three streams without a
+  terminal. `tree_wait` stops the group when it observes the leader's exit. `tree_close` stops the group before
+  reaping the leader. If the leader has not yet exited, the reaping continues on a worker.
+  Observe `tree.pid` only with a non-reaping wait such as `waitid` with `WNOWAIT`.
+  Keep one owner and close the tree even after `tree_wait` reports an exit.
+  The group does not include descendants that have left it. The caller's exit does not stop the group.
 - **Elsewhere** the tree is the child alone.
 
 `tree_start` is a blocking call (`base.blocking`): run it on a worker. `trame:rpc` runs its child as a tree

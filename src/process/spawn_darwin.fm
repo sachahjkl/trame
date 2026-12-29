@@ -1,0 +1,228 @@
+#+build darwin
+#module process
+
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+
+@(private = "file") SPAWN_SETSID :: i16(0x0400)
+@(private = "file") SPAWN_SETSIGDEF :: i16(0x0004)
+@(private = "file") SPAWN_SETSIGMASK :: i16(0x0008)
+
+darwin_spawn_system :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign darwin_spawn_system {
+	@(private = "file")
+	posix_spawnattr_setsigmask :: proc "c" (attributes: ^rawptr, mask: ^u32) -> i32 ---
+	@(private = "file")
+	posix_spawnattr_setsigdefault :: proc "c" (attributes: ^rawptr, defaults: ^u32) -> i32 ---
+}
+
+@(private)
+resolve :: proc(name: string, _: []string) -> (path: string, ok: bool) {
+	return name, name != ""
+}
+
+@(private)
+spawn :: proc(desc: os.Process_Desc, _: string, independent := false) -> (p: os.Process, err: os.Error) {
+	if !independent do return os.process_start(desc)
+	if desc.kill_with_parent do return {}, .Unsupported
+
+	arena := memory.growing_arena_make(os.heap_allocator())
+	defer memory.growing_arena_destroy(&arena)
+	allocator         := memory.growing_arena_allocator(&arena)
+	envp, search_path := darwin_session_environment(desc, allocator) or_return
+	if desc.working_dir != "" {
+		if !os.exists(desc.working_dir) do return {}, .Not_Found
+		if !os.is_dir(desc.working_dir) do return {}, .Invalid_Dir
+	}
+	argv := darwin_spawn_vector(nil, desc.command, allocator) or_return
+
+	attributes, actions: rawptr
+	result := darwin.posix_spawnattr_init(&attributes)
+	if result != 0 do return {}, darwin_spawn_error(result)
+	defer _ = darwin.posix_spawnattr_destroy(&attributes)
+	result = darwin_session_attributes(&attributes, reset_signals = desc.kill_tree)
+	if result != 0 do return {}, darwin_spawn_error(result)
+	result = darwin.posix_spawn_file_actions_init(&actions)
+	if result != 0 do return {}, darwin_spawn_error(result)
+	defer _ = darwin.posix_spawn_file_actions_destroy(&actions)
+	if desc.inherit_file.kind != .Closed {
+		fd := desc.inherit_file.descriptor
+		if desc.inherit_file.kind != .Handle || fd < darwin.STANDARD_STREAM_COUNT do return {}, .Invalid_File
+		result = darwin.posix_spawn_file_actions_addinherit_np(&actions, fd)
+		if result != 0 do return {}, darwin_spawn_error(result)
+	}
+	if desc.working_dir != "" {
+		dir   := darwin_spawn_string(desc.working_dir, allocator) or_return
+		result = darwin.posix_spawn_file_actions_addchdir_np(&actions, dir)
+		if result != 0 do return {}, darwin_spawn_error(result)
+	}
+
+	streams := [darwin.STANDARD_STREAM_COUNT]os.File {desc.stdin, desc.stdout, desc.stderr}
+	copies  := [darwin.STANDARD_STREAM_COUNT]i32 {-1, -1, -1}
+	defer {
+		for fd in copies {
+			if fd >= 0 do _ = darwin.close(fd)
+		}
+	}
+
+	for stream, index in streams {
+		fd := i32(index)
+		if stream.kind == .Closed || stream.kind == .Null {
+			mode  := darwin.O_RDONLY if index == 0 else darwin.O_WRONLY
+			result = darwin.posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", mode, 0)
+		} else {
+			source := stream.descriptor
+			if source < 0 do return {}, .Invalid_File
+			if source < darwin.STANDARD_STREAM_COUNT {
+				// Earlier file actions can replace an original stream before a later action reads it.
+				source = darwin.fcntl(source, darwin.F_DUPFD_CLOEXEC, i32(darwin.STANDARD_STREAM_COUNT))
+				if source < 0 do return {}, darwin_spawn_error(darwin.__error()^)
+				copies[index] = source
+			}
+			result = darwin.posix_spawn_file_actions_adddup2(&actions, source, fd)
+		}
+		if result != 0 do return {}, darwin_spawn_error(result)
+	}
+
+	pid := darwin_session_spawn(desc.command[0], argv, envp, search_path, &actions, &attributes, allocator) or_return
+	return os.Process {.pid, running = true, kill_tree = desc.kill_tree}
+}
+
+@(private)
+darwin_session_attributes :: proc(attributes: ^rawptr, reset_signals: bool) -> i32 {
+	flags := SPAWN_SETSID | darwin.POSIX_SPAWN_CLOEXEC_DEFAULT
+	if reset_signals do flags |= SPAWN_SETSIGDEF | SPAWN_SETSIGMASK
+	result := darwin.posix_spawnattr_setflags(attributes, flags)
+	if result != 0 || !reset_signals do return result
+
+	empty: u32
+	// SIGKILL and SIGSTOP cannot have dispositions.
+	defaults := max(u32) & ~(u32(1) << (u32(darwin.Signal.SIGKILL) - 1) | u32(1) << (u32(darwin.Signal.SIGSTOP) - 1))
+	result    = posix_spawnattr_setsigmask(attributes, &empty)
+	if result != 0 do return result
+	return posix_spawnattr_setsigdefault(attributes, &defaults)
+}
+
+@(private = "file")
+darwin_session_environment :: proc(desc: os.Process_Desc, allocator: Allocator) -> (envp: []cstring, search_path: string, err: os.Error) {
+	for name in desc.unset_env {
+		if name == "" || strings.index_byte(name, '=') >= 0 || strings.index_byte(name, 0) >= 0 do return nil, "", .Invalid_Argument
+	}
+
+	for entry in desc.env {
+		if strings.index_byte(entry, '=') <= 0 || strings.index_byte(entry, 0) >= 0 do return nil, "", .Invalid_Argument
+	}
+
+	inherited        := os.environ_list(allocator) or_return
+	entries, failure := memory.make_slice(string, len(inherited) + len(desc.env), allocator)
+	if failure != .None do return nil, "", .Out_Of_Memory
+	count := 0
+
+	retain: for entry in inherited {
+		separator := strings.index_byte(entry, '=')
+		if separator > 0 {
+			for name in desc.unset_env {
+				if entry[:separator] == name do continue retain
+			}
+		}
+		entries[count] = entry
+		count         += 1
+	}
+
+	overlay: for entry in desc.env {
+		prefix := entry[:strings.index_byte(entry, '=') + 1]
+
+		for index in 0..<count {
+			if strings.has_prefix(entries[index], prefix) {
+				entries[index] = entry
+				continue overlay
+			}
+		}
+
+		entries[count] = entry
+		count         += 1
+	}
+
+	search_path = "/usr/local/bin:/usr/bin:/bin"
+
+	for entry in entries[:count] {
+		if strings.has_prefix(entry, "PATH=") {
+			search_path = entry[len("PATH="):]
+			break
+		}
+	}
+
+	envp = darwin_spawn_vector(nil, entries[:count], allocator) or_return
+	return
+}
+
+@(private = "file")
+darwin_session_spawn :: proc(command: string, argv, envp: []cstring, path: string, actions, attributes: ^rawptr, allocator: Allocator) -> (pid: i32, err: os.Error) {
+	if strings.index_byte(command, '/') >= 0 {
+		result := darwin.posix_spawn(&pid, argv[0], actions, attributes, raw_data(argv), raw_data(envp))
+		return pid, darwin_spawn_error(result)
+	}
+
+	// Spawn resolves each candidate after the child's chdir action. posix_spawnp uses the parent's PATH.
+	remaining := path
+	denied    := false
+
+	for {
+		separator := strings.index_byte(remaining, ':')
+		directory := remaining if separator < 0 else remaining[:separator]
+		candidate := argv[0]
+		if directory != "" {
+			text, failure := strings.concatenate({directory, "/", command}, allocator)
+			if failure != .None do return 0, .Out_Of_Memory
+			candidate = darwin_spawn_string(text, allocator) or_return
+		}
+		result := darwin.posix_spawn(&pid, candidate, actions, attributes, raw_data(argv), raw_data(envp))
+		if result == 0 do return pid
+		if result == darwin.EACCES { denied = true }
+		else if result != darwin.ENOENT && result != darwin.ENOTDIR { return 0, darwin_spawn_error(result) }
+		if separator < 0 do break
+		remaining = remaining[separator + 1:]
+	}
+
+	return 0, .Permission_Denied if denied else .Not_Found
+}
+
+@(private)
+darwin_spawn_string :: proc(text: string, allocator: Allocator) -> (value: cstring, err: os.Error) {
+	if strings.index_byte(text, 0) >= 0 do return nil, .Invalid_Argument
+	result, failure := strings.clone_to_cstring(text, allocator)
+	if failure != .None do return nil, .Out_Of_Memory
+	return result
+}
+
+@(private)
+darwin_spawn_vector :: proc(prefix, entries: []string, allocator: Allocator) -> (args: []cstring, err: os.Error) {
+	vector, failure := memory.make_slice(cstring, len(prefix) + len(entries) + 1, allocator)
+	if failure != .None do return nil, .Out_Of_Memory
+
+	for text, index in prefix { vector[index] = darwin_spawn_string(text, allocator) or_return }
+
+	for text, index in entries { vector[len(prefix) + index] = darwin_spawn_string(text, allocator) or_return }
+
+	return vector
+}
+
+@(private = "file")
+darwin_spawn_error :: proc(reason: i32) -> os.Error {
+	switch reason {
+	case 0: return .None
+	case darwin.ENOENT, darwin.ESRCH, darwin.ECHILD: return .Not_Found
+	case darwin.EPERM, darwin.EACCES, darwin.EROFS: return .Permission_Denied
+	case darwin.ENOMEM: return .Out_Of_Memory
+	case darwin.EEXIST: return .Already_Exists
+	case darwin.ENOTDIR: return .Invalid_Dir
+	case darwin.EISDIR, darwin.EBADF: return .Invalid_File
+	case darwin.EINVAL, darwin.ENAMETOOLONG: return .Invalid_Argument
+	case darwin.EPIPE: return .Broken_Pipe
+	case darwin.ENOTSUP, darwin.ENOSYS, darwin.EOPNOTSUPP: return .Unsupported
+	case darwin.ETIMEDOUT: return .Timeout
+	}
+	return .IO_Error
+}
