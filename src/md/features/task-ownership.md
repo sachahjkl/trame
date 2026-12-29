@@ -8,3 +8,20 @@ Use the same rule for timers. A failed transfer must never require another alloc
 An initial refusal has a different owner. The pool returns false and leaves the data with the caller.
 The UI wrapper already owns the disposal callback at that point. It must call it once on refusal.
 A posted answer and a discarded answer are mutually exclusive. Release ticket and box references on both paths.
+
+Reserve storage before admitting work that owes an answer. Tasks carry their own queue node.
+A producer outside the pool can reserve a reply and release the link once the reply holds its own reference.
+Reserving touches only the link and does not check the lifetime of the State.
+The producer consumes the reservation by posting the answer or releasing it unused.
+After admission, saturation and allocation failures cannot discard an answer. Closing the destination can discard it.
+Task cancellation and a rejected delivery predicate also dispose of the answer.
+
+Use the post queue's ordered spill list for preallocated nodes that cannot use the ring safely.
+In particular, the Drop_Oldest ring must never contain a guaranteed answer.
+While a spill is pending, subsequent posts use that same list to preserve posting order.
+The same wake and drain budget apply to both storage paths.
+Keep allocation, callbacks and freeing out of the spill critical section.
+After publishing a node, the producer no longer owns it. The recipient can drain or destroy it immediately.
+Keep the State alive until an active post finishes accessing its queue.
+Count active posts without holding the box lock while a post waits for space or invokes a callback.
+When the State closes, release producers waiting for space before waiting for active posts.

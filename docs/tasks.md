@@ -48,8 +48,19 @@ A thread of the program's own (a reader that lives as long as a child, [terminal
 | Procedure | |
 |---|---|
 | `task_link(s) -> ^Task_Box` | On the interface thread, get a counted link that outlives `s`. If allocation fails, the call returns `nil`. |
-| `task_link_post(link, done, data, lost = nil)` | From any thread, post `done(data, 0)` for the next build. If posting fails or the State closes before delivery, `lost(data)` runs instead. |
-| `task_link_release(link)` | any thread: one per `task_link` |
+| `task_link_release(link)` | Release a link once, from any thread. |
+| `task_reply_reserve(link) -> ^Task_Reply` | From any thread, reserve storage for one reply. A nil result refuses the reservation. |
+| `task_reply_post(reply, done, data, lost = nil)` | From any thread, consume the reservation and post `done(data, 0)`. If the State closes before delivery, `lost(data)` runs instead. |
+| `task_reply_release(reply)` | From any thread, consume an unused reservation. No callback runs. |
+| `task_link_post(link, done, data, lost = nil)` | From any thread, post a message without a reservation. If the post fails or the State closes before delivery, `lost(data)` runs instead. |
+
+Reserve the reply before you admit the work. If the result is nil, the caller still owns the work and its data.
+After a reservation succeeds, you can release the link. Call either `task_reply_post` or `task_reply_release` exactly once.
+The reservation only checks that storage is available. If the destination is already closed, posting calls `lost`.
+Pass a non-nil `done` to `task_reply_post`. The post uses the reserved storage and does not wait for ring space.
+
+An accepted `ui.task`, `ui.task_latest` or `ui.task_shared` reserves its reply as part of submission.
+Ring saturation and post allocation failures cannot discard a reserved reply.
 
 ## Replace a read without waiting
 

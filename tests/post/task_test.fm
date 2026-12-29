@@ -218,3 +218,162 @@ a_link_posts_while_its_state_lives_and_is_lost_after :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.done, 1)
 	ui.task_link_release(link)
 }
+
+@(private = "file")
+Reply_Log :: struct {
+	values: [8]u64,
+	count:  int,
+	wakes:  int,
+	lost:   int,
+}
+
+@(private = "file")
+Reply_Value :: struct {
+	log:   ^Reply_Log,
+	value: u64,
+}
+
+@(private = "file")
+log_post :: proc(data: rawptr, value: u64) {
+	log := (^Reply_Log)(data)
+	log.values[log.count] = value
+	log.count += 1
+}
+
+@(private = "file")
+log_reply :: proc(data: rawptr, _: u64) {
+	reply := (^Reply_Value)(data)
+	log_post(reply.log, reply.value)
+}
+
+@(private = "file")
+lose_reply :: proc(data: rawptr) { intrinsics.atomic_add(&(^Reply_Value)(data).log.lost, 1) }
+
+@(test)
+reserved_and_task_replies_keep_order_with_ordinary_posts_in_every_mode :: proc(t: ^testing.T) {
+	for mode in ([]ui.Post_Overflow { .Block, .Drop_Oldest, .Grow, .Fail }) {
+		r: Task_Run
+		font.init(&r.fonts)
+		defer font.destroy(&r.fonts)
+		ui.init(&r.s, &r.fonts, &r.theme)
+		defer ui.destroy(&r.s)
+		ui.post_configure(&r.s, 2, mode, per_build = 2)
+		log: Reply_Log
+		ui.set_post_wake(&r.s, proc(user: rawptr) { intrinsics.atomic_add(&(^Reply_Log)(user).wakes, 1) }, &log)
+		link  := ui.task_link(&r.s)
+		reply := ui.task_reply_reserve(link)
+		ui.task_link_release(link)
+		if !testing.expect(t, reply != nil) do return
+		testing.expect(t, ui.post(&r.s, log_post, &log, 0))
+		testing.expect(t, ui.post(&r.s, log_post, &log, 1))
+
+		manual := Reply_Value {&log, 2}
+		ui.task_reply_post(reply, log_reply, &manual, lose_reply)
+		testing.expect(t, ui.post(&r.s, log_post, &log, 3))
+
+		task_value := Reply_Value {&log, 4}
+		testing.expect(t, ui.task(&r.s, nil, log_reply, &task_value, lose_reply))
+		if !testing.expect(t, tasks.wait_rest(ui.chores(), TASK_WAIT)) do return
+		testing.expect(t, ui.post(&r.s, log_post, &log, 5))
+
+		latest := Reply_Value {&log, 6}
+		slot: ui.Task_Slot
+		defer ui.task_cancel(&slot)
+		ui.task_latest(&r.s, &slot, nil, log_reply, &latest, lose_reply)
+		if !testing.expect(t, tasks.wait_rest(ui.chores(), TASK_WAIT)) do return
+		testing.expect_value(t, log.wakes, 1)
+		testing.expect_value(t, log.lost, 0)
+		testing.expect_value(t, ui.post_stats(&r.s).blocked, u64(0))
+
+		for _ in 0..<3 {
+			testing.expect_value(t, ui.drain_posts(&r.s), 2)
+			testing.expect(t, ui.posts_pending(&r.s))
+		}
+
+		testing.expect_value(t, ui.drain_posts(&r.s), 1)
+		testing.expect(t, !ui.posts_pending(&r.s))
+
+		for value, i in log.values[:log.count] { testing.expect_value(t, value, u64(i)) }
+
+		testing.expect_value(t, log.count, 7)
+		testing.expect(t, ui.post(&r.s, log_post, &log, 7))
+		testing.expect_value(t, log.wakes, 2)
+	}
+}
+
+@(test)
+closing_disposes_each_posted_reservation_once :: proc(t: ^testing.T) {
+	r: Task_Run
+	font.init(&r.fonts)
+	defer font.destroy(&r.fonts)
+	ui.init(&r.s, &r.fonts, &r.theme)
+	ui.post_configure(&r.s, 2, .Drop_Oldest)
+	log: Reply_Log
+	value := Reply_Value {&log, 0}
+	link  := ui.task_link(&r.s)
+	queued, unused, late := ui.task_reply_reserve(link), ui.task_reply_reserve(link), ui.task_reply_reserve(link)
+	assert(queued != nil && unused != nil && late != nil)
+	ui.task_reply_release(unused)
+	ui.task_reply_post(queued, log_reply, &value, lose_reply)
+	ui.post_close(&r.s)
+	testing.expect_value(t, log.lost, 0)
+	closed := ui.task_reply_reserve(link)
+	assert(closed != nil)
+	ui.task_reply_post(closed, log_reply, &value, lose_reply)
+	testing.expect_value(t, log.lost, 1)
+	ui.destroy(&r.s)
+	testing.expect_value(t, log.lost, 2)
+	ui.task_link_release(link)
+	ui.task_reply_post(late, log_reply, &value, lose_reply)
+	testing.expect_value(t, log.lost, 3)
+	testing.expect_value(t, log.count, 0)
+}
+
+@(test)
+a_blocked_link_post_does_not_hold_a_reserved_reply :: proc(t: ^testing.T) {
+	r: Task_Run
+	font.init(&r.fonts)
+	defer font.destroy(&r.fonts)
+	ui.init(&r.s, &r.fonts, &r.theme)
+	defer ui.destroy(&r.s)
+	ui.post_configure(&r.s, 2, .Block)
+	log: Reply_Log
+	value := Reply_Value {&log, 2}
+	link  := ui.task_link(&r.s)
+	defer ui.task_link_release(link)
+	reply := ui.task_reply_reserve(link)
+	if !testing.expect(t, reply != nil) do return
+	testing.expect(t, ui.post(&r.s, log_post, &log, 0))
+	testing.expect(t, ui.post(&r.s, log_post, &log, 1))
+	ordinary := threads.create(proc(th: ^threads.Thread) {
+			ui.task_link_post((^ui.Task_Box)(th.data), proc(_: rawptr, _: u64) {}, nil)
+		})
+	ordinary.data = link
+	threads.start(ordinary)
+	defer {
+		ui.post_close(&r.s)
+		threads.join(ordinary)
+		threads.destroy(ordinary)
+	}
+	began := time.monotonic_now()
+
+	for ui.post_stats(&r.s).blocked == 0 && time.monotonic_since(began) < TASK_WAIT { threads.yield() }
+
+	testing.expect_value(t, ui.post_stats(&r.s).blocked, u64(1))
+
+	Reserved_Post :: struct { reply: ^ui.Task_Reply, value: ^Reply_Value }
+	post := Reserved_Post {reply, &value}
+	accepted := tasks.add(ui.chores(), proc(data: rawptr) {
+			post := (^Reserved_Post)(data)
+			ui.task_reply_post(post.reply, log_reply, post.value, lose_reply)
+		}, &post)
+	if !testing.expect(t, accepted) { ui.task_reply_release(reply); return }
+	if !testing.expect(t, tasks.wait_rest(ui.chores(), TASK_WAIT), "the reply posts before the owner drains") {
+		ui.post_close(&r.s)
+		_ = tasks.wait_rest(ui.chores(), TASK_WAIT)
+		return
+	}
+	testing.expect_value(t, ui.drain_posts(&r.s, 3), 3)
+	testing.expect_value(t, log.values[2], u64(2))
+	testing.expect_value(t, log.lost, 0)
+}

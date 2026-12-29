@@ -160,9 +160,8 @@ task_link_disposes_a_reply_when_a_full_post_queue_cannot_grow :: proc(t: ^testin
 	for overflow in modes {
 		s: State
 		r: Task_Result_Probe
-		probe := Task_Alloc_Probe {fail_at = 1}
-		post_queue_init(&s.posts, 2, overflow)
-		s.posts.spill.allocator = task_probe_allocator(&probe)
+		probe := Task_Alloc_Probe {fail_at = 2}
+		post_queue_init(&s.posts, 2, overflow, allocator = task_probe_allocator(&probe))
 		link := task_link(&s)
 		testing.expect(t, link != nil)
 		testing.expect(t, post_state(&s, probe_task_done, &r))
@@ -171,12 +170,94 @@ task_link_disposes_a_reply_when_a_full_post_queue_cannot_grow :: proc(t: ^testin
 		testing.expect(t, r.done == 0 && r.lost == 1)
 		stats := post_stats(&s)
 		testing.expect(t, stats.posted == 2 && stats.refused == 1 && stats.spilled == 0)
-		testing.expect_value(t, probe.attempts, 1)
+		testing.expect_value(t, probe.attempts, 2)
 		testing.expect_value(t, drain_posts(&s, 3), 2)
 		testing.expect(t, r.done == 2 && r.lost == 1)
 		task_box_shut(&s)
 		task_link_release(link)
 		post_queue_destroy(&s.posts)
 		testing.expect_value(t, probe.live, 0)
+	}
+}
+
+@(test)
+reserved_reply_is_admitted_before_posting_and_spills_without_allocating :: proc(t: ^testing.T) {
+	s: State
+	r: Task_Result_Probe
+	probe: Task_Alloc_Probe
+	allocator := task_probe_allocator(&probe)
+	post_queue_init(&s.posts, 2, .Fail, allocator = allocator)
+	defer {
+		task_box_shut(&s)
+		post_queue_destroy(&s.posts)
+		testing.expect_value(t, probe.live, 0)
+	}
+	link := task_link_allocated(&s, allocator)
+	if !testing.expect(t, link != nil) do return
+	testing.expect(t, task_reply_reserve(nil) == nil)
+	probe.fail_at = probe.attempts + 1
+	testing.expect(t, task_reply_reserve(link) == nil)
+	testing.expect_value(t, link.refs, 2)
+	unused := task_reply_reserve(link)
+	if !testing.expect(t, unused != nil) { task_link_release(link); return }
+	testing.expect_value(t, link.refs, 3)
+	task_reply_release(unused)
+	testing.expect_value(t, link.refs, 2)
+	reply := task_reply_reserve(link)
+	task_link_release(link)
+	if !testing.expect(t, reply != nil) do return
+	testing.expect(t, post_state(&s, probe_task_done, &r))
+	testing.expect(t, post_state(&s, probe_task_done, &r))
+	probe.fail_at = probe.attempts + 1
+	task_reply_post(reply, probe_task_done, &r, probe_task_lost)
+	testing.expect_value(t, probe.attempts, probe.fail_at - 1)
+	testing.expect_value(t, drain_posts(&s, 3), 3)
+	testing.expect(t, r.done == 3 && r.lost == 0)
+}
+
+@(test)
+reserved_reply_can_use_the_queue_when_the_ring_allocation_fails :: proc(t: ^testing.T) {
+	s: State
+	r: Task_Result_Probe
+	probe     := Task_Alloc_Probe {fail_at = 1}
+	allocator := task_probe_allocator(&probe)
+	post_queue_init(&s.posts, 2, .Fail, allocator = allocator)
+	defer {
+		task_box_shut(&s)
+		post_queue_destroy(&s.posts)
+		testing.expect_value(t, probe.live, 0)
+	}
+	link := task_link_allocated(&s, allocator)
+	if !testing.expect(t, link != nil) do return
+	reply := task_reply_reserve(link)
+	task_link_release(link)
+	if !testing.expect(t, reply != nil) do return
+	task_reply_post(reply, probe_task_done, &r, probe_task_lost)
+	testing.expect_value(t, drain_posts(&s, 1), 1)
+	testing.expect(t, r.done == 1 && r.lost == 0)
+}
+
+@(test)
+reserved_reply_can_finish_before_its_post_returns :: proc(t: ^testing.T) {
+	for mode in ([]Post_Overflow { .Fail, .Drop_Oldest }) {
+		s: State
+		r: Task_Result_Probe
+		probe: Task_Alloc_Probe
+		allocator := task_probe_allocator(&probe)
+		post_queue_init(&s.posts, 2, mode, proc(user: rawptr) { drain_posts((^State)(user), 1) }, &s)
+		defer {
+			task_box_shut(&s)
+			post_queue_destroy(&s.posts)
+			testing.expect_value(t, probe.live, 0)
+		}
+		link := task_link_allocated(&s, allocator)
+		if !testing.expect(t, link != nil) do return
+		reply := task_reply_reserve(link)
+		task_link_release(link)
+		if !testing.expect(t, reply != nil) do return
+		task_reply_post(reply, probe_task_done, &r, probe_task_lost)
+		testing.expect(t, r.done == 1 && r.lost == 0)
+		testing.expect_value(t, s.task_box.refs, 1)
+		testing.expect_value(t, probe.live, 1)
 	}
 }

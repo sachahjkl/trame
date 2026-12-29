@@ -30,8 +30,8 @@ Example: `examples/stream` (`trame build stream`).
 | `set_post_wake(s, wake, user)` | who to wake when the loop does not wait on the window (its own event, a socket) |
 | `post_close(s)` | refuses further posts and releases the producers waiting on a full ring |
 
-`fn` is `proc(data: rawptr, word: u64)`: a pointer and a word travel with it, nothing is allocated per message (the
-message lives in its slot of the ring). It runs with the interface thread's context.
+`fn` is `proc(data: rawptr, word: u64)`: a pointer and a word travel with it.
+A message that fits in the ring needs no allocation. The callback runs with the interface thread's context.
 
 `needs_frame` is true while calls wait beyond the last build's budget: a burst of ten thousand lines is spread over
 frames instead of freezing one.
@@ -39,7 +39,7 @@ frames instead of freezing one.
 ## Full ring (`Post_Overflow`)
 
 For a service that must stop without waiting for the interface, `post_queue_push(..., grow = true)` uses the spill list
-when the ring fills. A closed queue still refuses the post.
+when the ring fills. A closed queue or an allocation failure still refuses the post.
 
 | Mode | A push on a full ring | Lost messages |
 |---|---|---|
@@ -51,12 +51,17 @@ when the ring fills. A closed queue still refuses the post.
 A `Block` push from the interface's own thread (a call that posts, on a full ring) cannot wait for itself: it spills as
 `Grow` does.
 
+When a spill is pending, new posts use the same list until the owner takes the last spill.
+An ordinary post can fail if allocation of its spill node fails.
+
 ## Order and guarantees
 
 - The calls of one thread run in the order it posted them, in every mode (spilled calls included: once a call spilled,
   the producers keep spilling until the interface emptied the list).
 - The ring is Vyukov's bounded multi-producer queue: a compare-and-swap per push and per pop, no lock.
 - A wake is asked once per drain, not once per call.
+- Reserved replies use the same order, wake and drain budget. They can spill without allocation or a wait for ring space.
+  In `Drop_Oldest` mode, reserved replies always use the spill list so the ring cannot discard them.
 - Shutting down: `post_close`, join the threads that post, then `ui.destroy` (the calls left go to `on_drop`). Destroy
   the State before the window (the window forgets the State then).
 
@@ -65,5 +70,6 @@ State by a loop of its own. Tests: `tests/post`.
 
 ## Work off the interface's thread
 
-A thread that posts is most often a task of the program's chores: `ui.task(s, work, done, data)` runs `work` there and
-posts `done`; a reader asked again and again is a `tasks.Job`. Both are in [tasks.md](tasks.md).
+`ui.task(s, work, done, data)` runs `work` on the chores and posts the reserved reply.
+If you run work on another thread, use `ui.task_reply_reserve` before admitting work that requires a reply.
+See [tasks.md](tasks.md) for reservation and ownership rules.
