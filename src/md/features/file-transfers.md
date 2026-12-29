@@ -8,6 +8,13 @@ The clipboard outlives the initiating gesture. Transfer ownership only when the 
 A rejected write stays with the caller. A queued write must remain valid after the source selection disappears.
 Preserve the order of writes and reads and the source identity at submission.
 
+On macOS a worker can finish after a copy in another program. A guarded write uses the last pasteboard
+generation observed by the window's clipboard watch at the gesture. Reading the cache keeps AppKit out
+of the action. An old sample can reject a valid copy. Never refresh the token on the worker or on retry:
+that can authorize overwriting the newer copy. Check again in the pump immediately before clearing the board.
+AppKit has no atomic conditional write. Keep one guarded write pending per window so the caller can distinguish
+queue admission from publication before reporting success or activating a cut.
+
 The event batch borrows clipboard results from the window queue. A file paste must survive another poll and
 window destruction. Number the queue entries relative to the retired prefix. A number remains valid when
 the queue moves or a nested pump appends more events. Transfer only the original file reply from the current

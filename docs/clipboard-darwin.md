@@ -1,5 +1,25 @@
 # Clipboard history on macOS
 
+## Copy files without replacing a newer copy
+
+`clipboard_set_prepared` only reports queue admission. For a conditional write, use the following calls on the window thread.
+
+1. Enable `clipboard_watch(w, true)` at window setup. Check its return value.
+2. At Copy or Cut, call `sequence, ok := darwin_clipboard_snapshot(w)`. If `ok` is false, cancel the request.
+3. Keep `sequence` with the request. Prepare the file batch on a worker.
+4. Check the selection and request identity. Call `darwin_clipboard_set_if_current(w, &batch, sequence)`.
+   On `false`, the caller still owns the batch. Destroy it on a worker. On `true`, the queue owns it.
+5. After polling, read `darwin_clipboard_write_status(w)` before submitting another guarded write.
+   `Darwin_Clipboard_Write_Status` starts at `.Idle`. While `.Pending`, the window refuses another guarded write.
+   Only `.Published` confirms a write. `.Changed` preserves the newer copy. `.Failed` indicates a closed window or a publication error.
+   A rejected submission leaves the previous status unchanged. Read the status only for an accepted request on a live window.
+
+The snapshot uses the watch cache. A recent change can cause a conservative refusal until the next timer tick.
+The pump checks `changeCount` again just before `clearContents`. AppKit cannot make this check and the write atomic.
+Never replace the sequence without a new gesture.
+
+## Inspect clipboard history
+
 Call `platform.set_clipboard_source(w, bundle_id)` on the window thread to mark copies from shared text controls.
 The window copies the identifier. A write with its own `source` takes precedence. Pass `""` to clear the default.
 If allocation fails, the call returns `false` and keeps the previous identifier. Queued writes keep their initial source.
