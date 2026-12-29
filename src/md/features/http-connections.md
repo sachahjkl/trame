@@ -8,13 +8,21 @@ This keeps certificate validation in the system's HTTP stack and adds no library
 Each worker takes exclusive use of an easy handle. Reset its options before returning it to the pool.
 An event stream holds its own handle.
 
-Let libcurl resolve redirect targets, but start each hop explicitly. Older system libcurl versions keep custom methods
-across redirects. The explicit hop also checks the scheme and removes credentials when the origin changes.
+Start each HTTP redirect hop explicitly. On macOS, let libcurl resolve the target without sending another request.
+On Windows, disable WinHTTP's automatic redirects before sending the request. Linux already opens each hop itself.
+This keeps control of the method and of which headers each origin receives.
+
+An origin is the scheme, case-insensitive host and effective port. On the first origin change, discard all caller
+headers and the caller's User-Agent for the rest of the chain. A header name cannot tell us whether its value is
+private. Keep the client's own defaults, including the default Accept and Cache-Control headers for event streams.
+Same-origin hops keep caller headers except body framing when the redirect changes the method to GET.
+WebSocket handshakes have no redirect loop. If the server responds with a redirect, return `.Refused`.
+
 Intermediate headers and bodies never reach the caller. A header or body callback can stop an incomplete transfer.
 Only a recorded callback stop is a successful early end. A transport failure remains an error.
 
-macOS WebSockets return `.No_Client`. The current Linux socket depends on Linux system calls.
-The HTTP port does not depend on Apple's libcurl build exposing its optional WebSocket API.
+macOS WebSockets open loopback TCP or secure TCP through Network.framework. They do not use libcurl's optional
+WebSocket API. [Streams and sockets](streams.md) describes the upgrade shared by the two transports.
 
 `http.request` and `http.get` keep their connections open and reuse them for the next request to the same server. Each
 request made its own connection before (0.287.0 to 0.288.1): libcurl's easy handle was made and cleaned per request,
@@ -61,6 +69,9 @@ Five requests in a row open one connection. Four threads that make five requests
 The HTTP fixtures share a loopback listener with a stop flag. Readiness waits recheck the flag within a bounded interval.
 The listener is nonblocking because readiness does not guarantee that an accept will succeed. Join the acceptor before
 closing the listener. Closing it from another thread does not reliably wake a waiting operation on Darwin.
+
+`redirect_test.fm` uses two loopback ports. It checks same-origin headers, cross-origin removal and a return to the
+original origin. It checks default event stream headers and verifies that no WebSocket redirect reaches its destination.
 
 The worker that handles a connection closes it. Bound reads and writes so a stalled peer cannot prevent teardown.
 Keep the fixture's silence limit above the live-stream test's client timeout. The fixture must not close early and hide

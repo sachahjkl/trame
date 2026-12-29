@@ -386,7 +386,7 @@ conn_read_some :: proc(c: ^Conn, buf: []u8, deadline: time.Monotonic_Instant, bo
 }
 
 @(private = "file")
-build_request_wire :: proc(method: string, u: Url, req: Request, body: []u8) -> []u8 {
+build_request_wire :: proc(method: string, u: Url, req: Request) -> []u8 {
 	b    := strings.builder_make(0, context.temp_allocator)
 	host := u.host
 	if u.port != (u.secure ?443: 80) { host = fmt.temp("{}:{}", u.host, u.port) }
@@ -409,13 +409,13 @@ build_request_wire :: proc(method: string, u: Url, req: Request, body: []u8) -> 
 	if req.compressed && !has_ae {
 		_, _ = fmt.write(&b, "Accept-Encoding: {}\r\n", ACCEPT_ENCODING)
 	}
-	has_body := body != nil || method == "POST" || method == "PUT" || method == "PATCH"
+	has_body := req.body != nil || method == "POST" || method == "PUT" || method == "PATCH"
 	if has_body && !has_cl {
-		_, _ = fmt.write(&b, "Content-Length: {}\r\n", len(body))
+		_, _ = fmt.write(&b, "Content-Length: {}\r\n", len(req.body))
 	}
 	_, _ = strings.builder_write_string(&b, "\r\n")
-	if len(body) > 0 {
-		_, _ = strings.builder_write_bytes(&b, body)
+	if len(req.body) > 0 {
+		_, _ = strings.builder_write_bytes(&b, req.body)
 	}
 	return transmute([]u8) strings.to_string(&b)
 }
@@ -424,17 +424,10 @@ build_request_wire :: proc(method: string, u: Url, req: Request, body: []u8) -> 
 resolve_redirect_url :: proc(current: Url, location: string) -> (next_url: string, ok: bool) {
 	loc := strings.trim_space(location)
 	if loc == "" do return "", false
-	if strings.has_prefix(loc, "http://") || strings.has_prefix(loc, "https://") {
-		_, valid := url_parse(loc)
-		return loc, valid
-	}
+	if strings.has_prefix(loc, "http://") || strings.has_prefix(loc, "https://") do return loc, true
 	scheme    := current.secure ?"https": "http"
 	host_port := current.port == (current.secure ?443: 80) ?current.host: fmt.temp("{}:{}", current.host, current.port)
-	if strings.has_prefix(loc, "//") {
-		cand     := fmt.temp("{}:{}", scheme, loc)
-		_, valid := url_parse(cand)
-		return cand, valid
-	}
+	if strings.has_prefix(loc, "//") do return fmt.temp("{}:{}", scheme, loc), true
 	if strings.has_prefix(loc, "/") {
 		return fmt.temp("{}://{}{}", scheme, host_port, loc), true
 	}
@@ -515,20 +508,21 @@ Open_Exchange :: struct {
 @(private = "file")
 exchange_open :: proc(
 	init_method, init_url: string,
-	req: Request,
+	first_req: Request,
 	deadline: time.Monotonic_Instant,
 	bounded: bool,
 	silence_mode: bool,
 	stop: ^Stop,
+	events := false,
 ) -> (ex: Open_Exchange, err: Error) {
 	method  := init_method
 	cur_url := init_url
-	body    := req.body
+	req     := first_req
 
 	for hop := 0; hop <= MAX_REDIRECTS; hop += 1 {
 		u      := url_parse(cur_url) or { return {}, .Bad_Url }
 		origin := origin_of(u)
-		wire   := build_request_wire(method, u, req, body)
+		wire   := build_request_wire(method, u, req)
 
 		// Try pooled connection once; on stale EOF/error before response head, redial fresh.
 		c: ^Conn
@@ -615,12 +609,10 @@ exchange_open :: proc(
 			if loc, has_loc := header_value(info.headers, "Location"); has_loc {
 				conn_close(c)
 				if hop == MAX_REDIRECTS do return {}, .Unreachable
-				next_u := resolve_redirect_url(u, loc) or { return {}, .Unreachable }
+				next_u      := resolve_redirect_url(u, loc) or { return {}, .Unreachable }
+				next_origin := url_parse(next_u) or { return {}, .Unreachable }
+				redirect_request(&method, &req, u, next_origin, info.status, events)
 				cur_url = next_u
-				if info.status == 303 || ((info.status == 301 || info.status == 302) && method == "POST") {
-					method = "GET"
-					body   = nil
-				}
 				continue
 			}
 		}
@@ -870,7 +862,7 @@ receive_system :: proc(method, url: string, req: Request, sink: ^Receive_Sink, s
 }
 
 events_system :: proc(url: string, req: Request, parser: ^Event_Parser, on_event: Event_Proc, user: rawptr, stop: ^Stop) -> (status: int, err: Error) {
-	ex := exchange_open("GET", url, req, {}, false, true, stop) or oerr { return 0, oerr }
+	ex := exchange_open("GET", url, req, {}, false, true, stop, events = true) or oerr { return 0, oerr }
 	defer exchange_finish(&ex, false)
 
 	status = ex.head.status

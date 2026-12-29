@@ -235,7 +235,7 @@ frame_write :: proc(c: ^Conn, opcode: u8, payload: []u8, fin: bool = true) {
 }
 
 @(private = "file")
-serve_socket :: proc(c: ^Conn, head: string, start := "", pause_peer: ^Loop = nil) {
+serve_socket :: proc(c: ^Conn, head: string, start := "", pause_peer: ^Loop = nil, extra_headers := "") {
 	key := ""
 
 	for line in (strings.split_lines(head, context.temp_allocator) or_else nil) {
@@ -250,7 +250,7 @@ serve_socket :: proc(c: ^Conn, head: string, start := "", pause_peer: ^Loop = ni
 	digest: [sha1.DIGEST_SIZE]u8
 	_digest_0 := sha1.final(&ctx); _ = memory.bytes_copy(digest, _digest_0)
 	accept, _ := base64.base64_encode(digest, true, context.temp_allocator)
-	answer    := fmt.temp("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n{}", accept, start)
+	answer    := fmt.temp("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n{}\r\n{}", accept, extra_headers, start)
 	if !http_test_write(c.server, c.stream, transmute([]u8) answer) do return
 	if pause_peer != nil {
 		deadline, _ := deadline_of(HTTP_TEST_SILENCE)
@@ -298,6 +298,32 @@ serve_socket :: proc(c: ^Conn, head: string, start := "", pause_peer: ^Loop = ni
 }
 
 @(private = "file")
+serve_protocol_socket :: proc(c: ^Conn, head, path: string) {
+	offer, offered := header_value(headers_parse(head, context.temp_allocator), "Sec-WebSocket-Protocol")
+	selection      := "fixture.beta"
+	switch path {
+	case "/protocol/echo":
+		if !offered || (offer != "fixture.alpha" && offer != "fixture.beta") do return
+		selection = offer
+	case "/protocol/list":
+		if offer != "fixture.alpha, fixture.beta" do return
+	case "/protocol/case":
+		if offer != "fixture.beta" do return
+		selection = "Fixture.beta"
+	case "/protocol/multiple":
+		if offer != "fixture.alpha, fixture.beta" do return
+		selection = offer
+	case "/protocol/duplicate":
+		if offer != "fixture.beta" do return
+		serve_socket(c, head, extra_headers = "Sec-WebSocket-Protocol: fixture.beta\r\nsEc-WeBsOcKeT-pRoToCoL: fixture.beta\r\n")
+		return
+	case "/protocol/unsolicited":
+		if offered do return
+	}
+	serve_socket(c, head, extra_headers = fmt.temp("sec-websocket-protocol: {}\r\n", selection))
+}
+
+@(private = "file")
 loop_start :: proc(t: ^testing.T, count: int) -> ^Loop {
 	s := (memory.new(Loop, context.allocator) or_else nil)
 	if !http_test_listen(t, &s.server) {
@@ -327,6 +353,8 @@ loop_start :: proc(t: ^testing.T, count: int) -> ^Loop {
 					case "/events": _ = http_test_write(&s.server, client, transmute([]u8) fmt.temp("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}", STREAM_BODY))
 					case "/two": _ = http_test_write(&s.server, client, transmute([]u8) string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: 1\n\ndata: 2\n\n"))
 					case "/socket", "/devtools/page/fixture": serve_socket(&c, head)
+					case "/protocol/echo", "/protocol/list", "/protocol/case", "/protocol/multiple", "/protocol/duplicate", "/protocol/unsolicited":
+						serve_protocol_socket(&c, head, path)
 					case "/devtools/page/partial": serve_socket(&c, head, "\x82\x7e\x00")
 					case "/devtools/page/silent":
 						s.silent_seen.store(true, .Release)
@@ -362,6 +390,36 @@ loop_end :: proc(s: ^Loop) {
 	sync.mutex_unlock(&s.peer_lock)
 	http_test_stop(&s.server)
 	memory.free(s, context.allocator)
+}
+
+#if target.OS == .Linux || target.OS == .Windows || target.OS == .Darwin {
+	@(test)
+	websocket_negotiates_the_subprotocol_offered_on_each_connection :: proc(t: ^testing.T) {
+		cases := []struct { path, offer: string, err: Error } {
+			{"/protocol/echo", "fixture.alpha", .None},
+			{"/protocol/echo", "fixture.beta", .None},
+			{"/protocol/list", "fixture.alpha, fixture.beta", .None},
+			{"/socket", "", .None},
+			{"/socket", "fixture.beta", .Refused},
+			{"/protocol/case", "fixture.beta", .Refused},
+			{"/protocol/multiple", "fixture.alpha, fixture.beta", .Refused},
+			{"/protocol/duplicate", "fixture.beta", .Refused},
+			{"/protocol/unsolicited", "", .Refused},
+		}
+		s := loop_start(t, len(cases))
+		if s == nil do return
+		defer loop_end(s)
+
+		for c in cases {
+			req := Request {timeout = 3 * time.Second}
+			if c.offer != "" { req.headers = { { "Sec-WebSocket-Protocol", c.offer } } }
+			url     := fmt.temp("ws://127.0.0.1:{}{}", s.server.port, c.path)
+			ws, err := ws_connect(url, req)
+			testing.expectf(t, err == c.err, "upgrade {}: expected {}, got {}", c.path, error_text(c.err), error_text(err))
+			testing.expect(t, (ws != nil) == (c.err == .None))
+			ws_close(ws)
+		}
+	}
 }
 
 // A stream through the system's client: its events, its end, a stop of the callback, a status that is not 2xx.

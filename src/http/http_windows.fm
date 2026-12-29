@@ -1,8 +1,7 @@
 #+build windows
 #module http
 
-// WinHTTP: the system's, with its proxy settings and its certificates. Redirects are followed by it (never https to http;
-// a POST becomes a GET on 301, 302 and 303, as browsers do).
+// WinHTTP uses the system's proxy settings and certificates. Trame opens each redirect hop.
 
 #import "std:strings"
 #import "std:sync"
@@ -13,6 +12,12 @@ base :: #import "../base"
 #import "std:memory"
 
 winhttp :: #foreign "system:Winhttp.lib"
+shlwapi :: #foreign "system:Shlwapi.lib"
+
+@(default_calling_convention = "system", private = "file")
+#foreign shlwapi {
+	UrlCombineW :: proc(base_url, relative: win.LPCWSTR, combined: ^u16, length: ^u32, flags: u32) -> i32 ---
+}
 
 @(private) HINTERNET :: rawptr
 
@@ -36,6 +41,7 @@ winhttp :: #foreign "system:Winhttp.lib"
 @(private) WINHTTP_FLAG_SECURE :: 0x0080_0000
 @(private) WINHTTP_QUERY_STATUS_CODE :: 19
 @(private) WINHTTP_QUERY_RAW_HEADERS_CRLF :: 22
+@(private = "file") WINHTTP_QUERY_LOCATION :: 33
 @(private) WINHTTP_QUERY_FLAG_NUMBER :: 0x2000_0000
 @(private) WINHTTP_OPTION_URL :: 34
 @(private) WINHTTP_ADDREQ_FLAG_ADD :: 0x2000_0000
@@ -52,49 +58,100 @@ winhttp :: #foreign "system:Winhttp.lib"
 @(private = "file") requests_session: HINTERNET
 @(private = "file") requests_once: sync.Once
 
-request_system :: proc(method, url: string, req: Request, allocator: Allocator = context.allocator) -> (res: Response, err: Error) {
-	u, _ := url_parse(url)
-	if u64(len(req.body)) > 0xFFFF_FFFF do return {}, .Too_Large // (WinHTTP counts a body in 32 bits)
+request_system :: proc(first_method, first_url: string, first_req: Request, allocator: Allocator = context.allocator) -> (res: Response, err: Error) {
+	if u64(len(first_req.body)) > 0xFFFF_FFFF do return {}, .Too_Large // (WinHTTP counts a body in 32 bits)
 	sync.once_do(&requests_once, proc() {
 			requests_session = WinHttpOpen(base.utf8_to_wstring("tk_http"), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nil, nil, 0)
 		})
 	if requests_session == nil do return {}, .Unreachable
-	conn := WinHttpConnect(requests_session, base.utf8_to_wstring(u.host), u16(u.port), 0)
-	if conn == nil do return {}, .Unreachable
-	defer WinHttpCloseHandle(conn)
-	h := WinHttpOpenRequest(conn, base.utf8_to_wstring(method), base.utf8_to_wstring(u.path), nil, nil, nil, u.secure ?WINHTTP_FLAG_SECURE: 0)
-	if h == nil do return {}, .Unreachable
-	defer WinHttpCloseHandle(h)
-	// (a request's own: the session is every request's)
-	winhttp_timeouts(h, req)
-	winhttp_compression(h, req)
-	if req.no_redirects {
-		policy := u32(WINHTTP_OPTION_REDIRECT_POLICY_NEVER)
-		WinHttpSetOption(h, WINHTTP_OPTION_REDIRECT_POLICY, &policy, size_of(policy))
+
+	method, url, req := first_method, first_url, first_req
+
+	for hop in 0..=MAX_REDIRECTS {
+		u    := url_parse(url) or { return {}, .Bad_Url }
+		conn := WinHttpConnect(requests_session, base.utf8_to_wstring(u.host), u16(u.port), 0)
+		if conn == nil do return {}, .Unreachable
+		defer WinHttpCloseHandle(conn)
+		h := WinHttpOpenRequest(conn, base.utf8_to_wstring(method), base.utf8_to_wstring(u.path), nil, nil, nil, u.secure ?WINHTTP_FLAG_SECURE: 0)
+		if h == nil do return {}, .Unreachable
+		defer WinHttpCloseHandle(h)
+		if !winhttp_no_redirects(h) do return {}, .Unreachable
+		winhttp_timeouts(h, req)
+		winhttp_compression(h, req)
+		if err = winhttp_request_headers(h, req); err != .None do return
+		body: rawptr = len(req.body) > 0 ?rawptr(raw_data(req.body)): nil
+		if !WinHttpSendRequest(h, nil, 0, body, u32(len(req.body)), u32(len(req.body)), 0) || !WinHttpReceiveResponse(h, nil) { return {}, .Unreachable }
+		status := winhttp_status(h) or { return {}, .Unreachable }
+		next, address, redirect_err := winhttp_redirect(h, status, url, u, req.no_redirects)
+		if redirect_err != .None do return {}, redirect_err
+		if next == "" do return winhttp_response(h, status, method, url, req.max_bytes, allocator)
+		if hop == MAX_REDIRECTS do return {}, .Unreachable
+		redirect_request(&method, &req, u, address, status, false)
+		url = next
 	}
-	if req.user_agent != "" {
+
+	return {}, .Unreachable
+}
+
+@(private)
+winhttp_no_redirects :: proc(h: HINTERNET) -> bool {
+	policy := u32(WINHTTP_OPTION_REDIRECT_POLICY_NEVER)
+	return bool(WinHttpSetOption(h, WINHTTP_OPTION_REDIRECT_POLICY, &policy, size_of(policy)))
+}
+
+@(private)
+winhttp_status :: proc(h: HINTERNET) -> (status: int, ok: bool) {
+	code: u32
+	size := u32(size_of(code))
+	ok    = bool(WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nil, &code, &size, nil))
+	return int(code), ok
+}
+
+@(private)
+winhttp_redirect :: proc(h: HINTERNET, status: int, url: string, u: Url, no_redirects: bool) -> (next: string, address: Url, err: Error) {
+	if no_redirects || !is_redirect_status(status) do return
+	location := query_text(h, WINHTTP_QUERY_LOCATION, false, context.temp_allocator)
+	if location == "" do return
+	base_url := base.utf8_to_wstring(url)
+	relative := base.utf8_to_wstring(location)
+	length   := u32(len(url) + len(location) + 1)
+	buffer   := memory.make_slice(u16, int(length), context.temp_allocator) or { return "", {}, .Unreachable }
+	if UrlCombineW(base_url, relative, raw_data(buffer), &length, 0) < 0 {
+		if int(length) <= len(buffer) do return "", {}, .Unreachable
+		buffer = memory.make_slice(u16, int(length), context.temp_allocator) or { return "", {}, .Unreachable }
+		if UrlCombineW(base_url, relative, raw_data(buffer), &length, 0) < 0 do return "", {}, .Unreachable
+	}
+	next, _ = base.utf16_to_utf8(buffer[:length], context.temp_allocator)
+	address = url_parse(next) or { return "", {}, .Unreachable }
+	if u.secure && !address.secure do return "", {}, .Unreachable
+	return
+}
+
+@(private)
+winhttp_request_headers :: proc(h: HINTERNET, req: Request, set_agent := true) -> Error {
+	if set_agent && req.user_agent != "" {
 		line := base.utf8_to_wstring((strings.concatenate([]string {"User-Agent: ", req.user_agent}, context.temp_allocator) or_else ""))
-		if !WinHttpAddRequestHeaders(h, line, WINHTTP_NO_LENGTH, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE) { return {}, .Bad_Request }
+		if !WinHttpAddRequestHeaders(h, line, WINHTTP_NO_LENGTH, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE) do return .Bad_Request
 	}
 
 	for hd in req.headers {
 		// (ADD | REPLACE: the caller's value wins over WinHTTP's own, the User-Agent included)
 		line := base.utf8_to_wstring((strings.concatenate([]string {hd.name, ": ", hd.value}, context.temp_allocator) or_else ""))
-		if !WinHttpAddRequestHeaders(h, line, WINHTTP_NO_LENGTH, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE) { return {}, .Bad_Request }
+		if !WinHttpAddRequestHeaders(h, line, WINHTTP_NO_LENGTH, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE) do return .Bad_Request
 	}
 
-	body: rawptr = len(req.body) > 0 ?rawptr(raw_data(req.body)): nil
-	if !WinHttpSendRequest(h, nil, 0, body, u32(len(req.body)), u32(len(req.body)), 0) || !WinHttpReceiveResponse(h, nil) { return {}, .Unreachable }
-	code: u32
-	size := u32(size_of(code))
-	if !WinHttpQueryHeaders(h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nil, &code, &size, nil) { return {}, .Unreachable }
+	return .None
+}
+
+@(private = "file")
+winhttp_response :: proc(h: HINTERNET, status: int, method, url: string, max_bytes: int, allocator: Allocator) -> (res: Response, err: Error) {
 	data := collections.array_make(u8, 0, allocator)
 	if method != "HEAD" {
 		for {
 			available: u32
 			if !WinHttpQueryDataAvailable(h, &available) { collections.destroy(&data); return {}, .Unreachable }
 			if available == 0 do break
-			if data.count + int(available) > req.max_bytes { collections.destroy(&data); return {}, .Too_Large }
+			if data.count + int(available) > max_bytes { collections.destroy(&data); return {}, .Too_Large }
 			at := data.count
 			_   = collections.resize(&data, at + int(available))
 			read: u32
@@ -102,7 +159,7 @@ request_system :: proc(method, url: string, req: Request, allocator: Allocator =
 			_ = collections.resize(&data, at + int(read))
 		}
 	}
-	res.status      = int(code)
+	res.status      = status
 	res.body        = collections.to_slice(&data)
 	res.header_text = query_text(h, WINHTTP_QUERY_RAW_HEADERS_CRLF, false, allocator)
 	res.headers     = headers_parse(res.header_text, allocator)

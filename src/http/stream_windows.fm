@@ -5,7 +5,6 @@
 // instead of ending the connection (its synchronous calls cannot be left). A Job holds the handles, the buffer an
 // operation writes to and the events its callback sets. src/md/features/streams.md says why.
 
-#import "std:strings"
 time :: #import "std:temporal"
 win :: #import "std:sys/windows"
 base :: #import "../base"
@@ -163,12 +162,9 @@ job_start :: proc(method: string, u: Url, req: Request) -> (j: ^Job, err: Error)
 		return nil, .Unreachable
 	}
 	_ = j.open.add(1, .Acq_Rel)
+	if !winhttp_no_redirects(j.request) { job_end(j); return nil, .Unreachable }
 	winhttp_compression(j.request, req)
-
-	for hd in req.headers {
-		line := base.utf8_to_wstring((strings.concatenate([]string {hd.name, ": ", hd.value}, context.temp_allocator) or_else ""))
-		if !WinHttpAddRequestHeaders(j.request, line, WINHTTP_NO_LENGTH, WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE) { job_end(j); return nil, .Bad_Request }
-	}
+	if err = winhttp_request_headers(j.request, req, set_agent = false); err != .None { job_end(j); return nil, err }
 
 	return j, .None
 }
@@ -210,10 +206,8 @@ job_handshake :: proc(j: ^Job, stoppable: bool, stop: ^Stop, body: []u8 = nil) -
 	if !WinHttpReceiveResponse(j.request, nil) do return 0, .Unreachable
 	if job_wait(j, j.done, {}, false, stoppable, stop) != .Done { return 0, .Stopped }
 	if j.failure != 0 do return 0, .Unreachable
-	code: u32
-	size := u32(size_of(code))
-	if !WinHttpQueryHeaders(j.request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nil, &code, &size, nil) { return 0, .Unreachable }
-	return int(code), .None
+	status = winhttp_status(j.request) or { return 0, .Unreachable }
+	return status, .None
 }
 
 // Closes the handles, waits for their last callbacks, then frees the job. (If they never come, the job is leaked: freed,
@@ -234,12 +228,36 @@ job_end :: proc(j: ^Job) {
 	memory.free(j, context.allocator)
 }
 
+@(private = "file")
+job_follow :: proc(first_method, first_url: string, first_req: Request, stop: ^Stop, events := false) -> (j: ^Job, status: int, method, url: string, err: Error) {
+	method, url := first_method, first_url
+	req         := first_req
+	if events { req.body = nil }
+
+	for hop in 0..=MAX_REDIRECTS {
+		if stop_asked(stop) do return nil, 0, "", "", .Stopped
+		u := url_parse(url) or { return nil, 0, "", "", .Bad_Url }
+		j  = job_start(method, u, req) or e { return nil, 0, "", "", e }
+		if status, err = job_handshake(j, false, stop, req.body); err != .None {
+			job_end(j)
+			return nil, 0, "", "", err
+		}
+		next, address, redirect_err := winhttp_redirect(j.request, status, url, u, req.no_redirects)
+		if redirect_err == .None && next == "" do return j, status, method, url, .None
+		job_end(j)
+		if redirect_err != .None do return nil, 0, "", "", redirect_err
+		if hop == MAX_REDIRECTS do return nil, 0, "", "", .Unreachable
+		redirect_request(&method, &req, u, address, status, events)
+		url = next
+	}
+
+	return nil, 0, "", "", .Unreachable
+}
+
 events_system :: proc(url: string, req: Request, parser: ^Event_Parser, on_event: Event_Proc, user: rawptr, stop: ^Stop) -> (status: int, err: Error) {
-	u, _ := url_parse(url)
-	j: ^Job
-	if j, err = job_start("GET", u, req); err != .None { return }
+	j, status, _, _, err := job_follow("GET", url, req, stop, events = true)
+	if err != .None do return status, err
 	defer job_end(j)
-	if status, err = job_handshake(j, false, stop); err != .None { return }
 	if status < 200 || status > 299 do return status, .None
 
 	for {
@@ -270,21 +288,14 @@ events_system :: proc(url: string, req: Request, parser: ^Event_Parser, on_event
 
 // receive on the asynchronous job, as a stream: a stop or a silence leaves a read in flight instead of waiting for it.
 receive_system :: proc(method, url: string, req: Request, sink: ^Receive_Sink, stop: ^Stop, allocator: Allocator = context.allocator) -> (res: Response, err: Error) {
-	u, _ := url_parse(url)
 	if u64(len(req.body)) > 0xFFFF_FFFF do return {}, .Too_Large // (WinHTTP counts a body in 32 bits)
-	j: ^Job
-	if j, err = job_start(method, u, req); err != .None { return }
+	j, status, answer_method, answer_url, err := job_follow(method, url, req, stop)
+	if err != .None do return {}, err
 	defer job_end(j)
-	if req.no_redirects {
-		policy := u32(WINHTTP_OPTION_REDIRECT_POLICY_NEVER)
-		WinHttpSetOption(j.request, WINHTTP_OPTION_REDIRECT_POLICY, &policy, size_of(policy))
-	}
-	status: int
-	if status, err = job_handshake(j, false, stop, req.body); err != .None { return {}, err }
 	head := query_text(j.request, WINHTTP_QUERY_RAW_HEADERS_CRLF, false, context.temp_allocator)
 	receive_head(sink, status, headers_parse(head, context.temp_allocator), req.compressed)
 
-	reading: for _ in 0..<1 { if !sink.refused && method != "HEAD" {
+	reading: for _ in 0..<1 { if !sink.refused && answer_method != "HEAD" {
 			for {
 				// (what has come first, then that much: a read of a whole chunk waits until the chunk is full)
 				if !WinHttpQueryDataAvailable(j.request, nil) do return {}, .Unreachable
@@ -312,5 +323,5 @@ receive_system :: proc(method, url: string, req: Request, sink: ^Receive_Sink, s
 		}}
 
 	effective := query_text(j.request, WINHTTP_OPTION_URL, true, context.temp_allocator)
-	return receive_response(status, effective != "" ?effective: url, head, allocator), .None
+	return receive_response(status, effective != "" ?effective: answer_url, head, allocator), .None
 }

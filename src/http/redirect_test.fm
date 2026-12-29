@@ -1,0 +1,187 @@
+#+build linux, darwin, windows
+#module http
+
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:net/socket"
+#import "std:strings"
+#import "std:testing"
+thread :: #import "std:threads"
+time :: #import "std:temporal"
+
+@(private = "file")
+Redirect_Test_Server :: struct {
+	server:         Http_Test_Server,
+	peer_port:      int,
+	event_defaults: Atomic(int),
+	socket_redirects:    Atomic(int),
+	socket_destinations: Atomic(int),
+}
+
+@(private = "file")
+redirect_pair_start :: proc(t: ^testing.T, origin, peer: ^Redirect_Test_Server) -> bool {
+	return http_test_listen(t, &origin.server) && http_test_listen(t, &peer.server) &&
+	redirect_test_start(t, origin, peer.server.port) && redirect_test_start(t, peer, origin.server.port)
+}
+
+@(private = "file")
+redirect_pair_stop :: proc(origin, peer: ^Redirect_Test_Server) {
+	if peer.server.port != 0 { http_test_stop(&peer.server) }
+	if origin.server.port != 0 { http_test_stop(&origin.server) }
+}
+
+@(private = "file")
+redirect_test_start :: proc(t: ^testing.T, s: ^Redirect_Test_Server, peer_port: int) -> bool {
+	s.peer_port = peer_port
+	s.server.worker = thread.create_and_start_with_poly_data(s, proc(s: ^Redirect_Test_Server) {
+			for {
+				client := http_test_accept(&s.server)
+				if !client.handle.open do return
+				defer socket.tcp_close(&client)
+				defer memory.free_all(context.temp_allocator)
+				head, _ := read_request(&s.server, client)
+				if head == "" do continue
+				answer := redirect_test_answer(s, head)
+				_       = http_test_write(&s.server, client, transmute([]u8) answer)
+			}
+		})
+	return testing.expect(t, s.server.worker != nil, "start the redirect fixture")
+}
+
+@(private = "file")
+redirect_test_answer :: proc(s: ^Redirect_Test_Server, head: string) -> string {
+	fields := strings.fields(head, context.temp_allocator) or_else nil
+	if len(fields) < 2 do return ""
+	headers       := headers_parse(head, context.temp_allocator)
+	want_caller   := fields[1] == "/first" || fields[1] == "/same"
+	wrong_headers := false
+	expected_headers := []Header {
+		{"Authorization", "Bearer fixture-only"},
+		{"Cookie", "test=fixture-only"},
+		{"X-Test-Key", "fixture-only"},
+		{"Last-Event-ID", "fixture-only"},
+		{"User-Agent", "fixture-only"},
+		{"Accept", "application/x-fixture-only"},
+	}
+
+	for expected in expected_headers {
+		value, _ := header_value(headers, expected.name)
+		if (value == expected.value) != want_caller { wrong_headers = true }
+	}
+
+	location: string
+	switch fields[1] {
+	case "/first": location = "/same"
+	case "/same": location = fmt.temp("http://127.0.0.1:{}/other", s.peer_port)
+	case "/other": location = fmt.temp("http://127.0.0.1:{}/final", s.peer_port)
+	case "/final":
+		accept, _ := header_value(headers, "Accept")
+		cache, _  := header_value(headers, "Cache-Control")
+		if accept == "text/event-stream" && cache == "no-cache" { _ = s.event_defaults.add(1, .Acq_Rel) }
+		if !wrong_headers do return "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 15\r\nConnection: close\r\n\r\ndata: fixture\n\n"
+	case "/socket-local", "/socket-cross":
+		key, _ := header_value(headers, "X-Test-Key")
+		if key != "socket-fixture" do return "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+		_        = s.socket_redirects.add(1, .Acq_Rel)
+		location = fields[1] == "/socket-local" ?"/socket-destination": fmt.temp("http://127.0.0.1:{}/socket-destination", s.peer_port)
+	case "/socket-destination": _ = s.socket_destinations.add(1, .Acq_Rel)
+	}
+	if wrong_headers || location == "" do return "HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+	return fmt.temp("HTTP/1.1 302 Found\r\nLocation: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", location)
+}
+
+@(test)
+redirects_keep_caller_headers_only_on_the_original_origin :: proc(t: ^testing.T) {
+	origin, peer: Redirect_Test_Server
+	defer redirect_pair_stop(&origin, &peer)
+	if !redirect_pair_start(t, &origin, &peer) do return
+
+	url := fmt.temp("http://127.0.0.1:{}/first", origin.server.port)
+	req := Request {
+		headers = {
+			{"aUtHoRiZaTiOn", "Bearer fixture-only"},
+			{"Cookie", "test=fixture-only"},
+			{"X-Test-Key", "fixture-only"},
+			{"Last-Event-ID", "fixture-only"},
+			{"Accept", "application/x-fixture-only"},
+		},
+		user_agent = "fixture-only",
+		timeout    = 5 * time.Second,
+	}
+	res, err := request("GET", url, req)
+	defer response_destroy(&res)
+	testing.expect_value(t, err, Error.None)
+	testing.expect_value(t, res.status, 200)
+	testing.expect_value(t, res.url, fmt.temp("http://127.0.0.1:{}/final", origin.server.port))
+	testing.expect_value(t, string(res.body), "data: fixture\n\n")
+
+	bytes: int
+	download, download_err := receive("GET", url, req, proc(user: rawptr, part: Body_Part) -> Keep_Going {
+			(^int)(user)^ += len(part.bytes)
+			return .Continue
+		}, &bytes)
+	defer response_destroy(&download)
+	testing.expect_value(t, download_err, Error.None)
+	testing.expect_value(t, download.status, 200)
+	testing.expect_value(t, bytes, 15)
+
+	event_seen: bool
+	on_event := proc(user: rawptr, event: Event) -> Keep_Going {
+		(^bool)(user)^ = event.data == "fixture"
+		return .Continue
+	}
+	status, event_err := events(url, req, on_event, &event_seen)
+	testing.expect_value(t, event_err, Error.None)
+	testing.expect_value(t, status, 200)
+	testing.expect(t, event_seen)
+	testing.expect_value(t, origin.event_defaults.load(.Acquire), 1)
+
+	req.no_redirects  = true
+	event_seen        = false
+	status, event_err = events(url, req, on_event, &event_seen)
+	testing.expect_value(t, event_err, Error.None)
+	testing.expect_value(t, status, 302)
+	testing.expect(t, !event_seen)
+}
+
+@(test)
+redirect_origin_includes_the_scheme_host_and_effective_port :: proc(t: ^testing.T) {
+	origin, _ := url_parse("https://fixture.test/")
+	targets := []struct { url: string, same: bool } {
+		{"https://FIXTURE.test:443/next", true},
+		{"http://fixture.test:443/next", false},
+		{"https://other.test:443/next", false},
+		{"https://fixture.test:444/next", false},
+	}
+
+	for target in targets {
+		next, ok := url_parse(target.url)
+		if !testing.expect(t, ok) do return
+		method := "GET"
+		req    := Request {headers = {{"X-Test-Key", "fixture-only"}}}
+		redirect_request(&method, &req, origin, next, 302, false)
+		_, has_key := header_value(req.headers, "X-Test-Key")
+		testing.expect_value(t, has_key, target.same)
+	}
+}
+
+@(test)
+websocket_redirects_do_not_contact_the_destination :: proc(t: ^testing.T) {
+	origin, peer: Redirect_Test_Server
+	defer redirect_pair_stop(&origin, &peer)
+	if !redirect_pair_start(t, &origin, &peer) do return
+
+	paths := []string {"/socket-local", "/socket-cross"}
+
+	for path in paths {
+		url    := fmt.temp("ws://127.0.0.1:{}{}", origin.server.port, path)
+		s, err := ws_connect(url, {timeout = 5 * time.Second, headers = {{"X-Test-Key", "socket-fixture"}}})
+		if s != nil { ws_close(s) }
+		testing.expect(t, s == nil)
+		testing.expect_value(t, err, Error.Refused)
+	}
+
+	testing.expect_value(t, origin.socket_redirects.load(.Acquire), 2)
+	testing.expect_value(t, origin.socket_destinations.load(.Acquire), 0)
+	testing.expect_value(t, peer.socket_destinations.load(.Acquire), 0)
+}

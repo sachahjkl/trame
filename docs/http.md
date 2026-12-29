@@ -46,6 +46,10 @@ location, found := http.header_value(res.headers, "Location")
 - `Request.headers` are sent as given; a header the caller names replaces the client's own (the User-Agent too). Nothing
   is added to a body: without a `Content-Type` header, none is sent (libcurl's form type and its `Expect: 100-continue`
   are removed).
+- On a change of scheme, host or port, `request`, `receive` and `events` drop all caller headers and `Request.user_agent`.
+  Later hops never restore those values, even if they return to the original origin.
+  Same-origin hops keep caller headers, except body framing headers when the redirect changes the method to GET.
+  Use `no_redirects` to receive the redirect response and decide whether to send another request.
 - `Request.body`: nil sends none; POST, PUT and PATCH send an empty one then.
 - A method that is not a token, a header name that is not a token, or a header value with a line break is `.Bad_Request`,
   before anything is sent.
@@ -132,6 +136,7 @@ status, err := http.events("https://host/event", {headers = {{"Authorization", a
 - `req.connect_timeout` bounds the connection (0: the silence does). `req.compressed` asks for a compressed stream,
   decoded as it comes.
 - An `Accept: text/event-stream` header is added when `req.headers` has no Accept.
+  After an origin change, the stream uses the client's default Accept and Cache-Control headers.
 - A status that is not 2xx gives no event and no error: read `status`. The end of the stream is no error either. There
   is no reconnection: call `events` again, with a `Last-Event-ID` header from the last `Event.id`, after `Event.retry`.
 - `Event_Parser` (`event_parser_init`, `event_parser_feed`, `event_parser_destroy`) is the parser alone: bytes in any cut,
@@ -154,6 +159,11 @@ for {
 - `ws_connect(url, req)`: `ws://` or `wss://`. `req.headers` go with the handshake; `req.timeout` bounds the handshake,
   `req.connect_timeout` its connection (0: `timeout`); `req.max_bytes` bounds one message; `req.compressed` does
   nothing (a handshake has no body). A server that answers without the upgrade is `.Refused`.
+  This includes every redirect, even one to the same origin.
+- For a subprotocol, set one `Sec-WebSocket-Protocol` header in `req.headers` for that connection.
+  Supply one token or a comma-separated list of distinct tokens. An invalid offer returns `.Bad_Request` before connecting.
+  The server must select one offered token with the same case in its 101 response.
+  A missing, extra or unmatched selection returns `.Refused`. Without an offer, a 101 without a selection works as usual.
 - `ws_recv(s, wait)`: the next whole message, `.Text` or `.Binary`; a ping is answered with a pong. `wait` = 0
   waits without limit; when a wait runs out, `.Timed_Out`, and the socket stays open. The server's close is a `.Close`
   message (`code`, the reason in `data`); the calls after it are `.Closed`.
@@ -161,8 +171,10 @@ for {
 - `ws_stop(s)`, from any thread: a waiting `ws_recv` returns `.Stopped` at once, and every call after it too.
 - `ws_close(s)`: sends the close (1000) if the socket is open and frees it. Call it on the reader's thread, after its last
   `ws_recv`, when no other thread uses the socket.
-- Windows uses WinHTTP's WebSocket. On Linux, Trame uses Formula sockets and TLS and handles the upgrade and frames.
-- macOS supports `ws://127.0.0.1:<port>` for local DevTools. Other hosts and `wss://` return `.No_Client`.
+- Windows uses WinHTTP for `ws://` and `wss://`. Trame checks the response headers before completing the native upgrade.
+- Linux uses Formula sockets and TLS. Trame handles the upgrade, subprotocol selection and frames.
+- macOS uses Formula sockets for `ws://127.0.0.1:<port>` and Network.framework for `wss://` with system trust.
+  Both use Trame's upgrade and frame handling. Plain `ws://` to other hosts returns `.No_Client`.
   The connection and upgrade share the `req.timeout` limit. `req.connect_timeout` can set a shorter connection limit.
   Each send uses `req.timeout` as its limit and `req.max_bytes` as its size limit.
   If a frame write starts and times out, the connection ends. `ws_close` allows up to one second to send the close frame.
@@ -172,7 +184,8 @@ for {
 
 `Error`: `No_Client` (the transport is unavailable), `Bad_Url` (not http or https, credentials in the address), `Bad_Request`,
 `Unreachable` (the name, the network, TLS, the time limit), `Too_Large`; for streams and sockets `Stopped`, `Timed_Out`,
-`Closed` and `Refused` (no upgrade, or a wrong `Sec-WebSocket-Accept`). `error_text` says it in a sentence.
+`Closed` and `Refused` (no upgrade, a wrong `Sec-WebSocket-Accept`, or a wrong subprotocol selection).
+`error_text` says it in a sentence.
 
 `url_parse` gives the parts of an http or https URL (secure, host, port, path with its query).
 
@@ -181,11 +194,11 @@ The Updater (`docs/update.md`) downloads with it.
 ## Test on macOS
 
 The HTTP suite uses loopback sockets. It tests a real upgrade and frame exchange on a DevTools path.
-Use a Formula build with Darwin support in `std:net/socket`. The test executable needs no extra framework or library.
+It also tests subprotocol selection with fictitious offers. Use a Formula build with Darwin support in `std:net/socket`.
 Build and run the test executable on an Apple Silicon Mac:
 
 ```sh
-formula build --test --target darwin --emit obj --collection trame=src --collection vendor=vendor src/http -o build/http-tests.o
-clang -arch arm64 build/http-tests.o -o build/http-tests
+formula build --test --target darwin --os-minimum 13.0 --emit obj --collection trame=src --collection vendor=vendor src/http -o build/http-tests.o
+clang -arch arm64 -framework Network build/http-tests.o -o build/http-tests
 NO_PROXY=127.0.0.1,localhost no_proxy=127.0.0.1,localhost ./build/http-tests
 ```

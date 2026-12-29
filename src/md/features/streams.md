@@ -7,33 +7,22 @@ client now uses this package; opencode native can drop ureq and tungstenite for 
 
 ## Decisions
 
-- **The system's client does the connection.** libcurl on Linux, WinHTTP on Windows: the TCP, TLS and its
-  certificates, a proxy. On Windows WinHTTP also does the WebSocket (the upgrade, the frames, the pings).
+- **WinHTTP does the WebSocket on Windows.** It handles TCP, TLS, the proxy, the upgrade, frames and pings.
 - **A stream reads what has come, never a whole chunk.** On Windows `WinHttpQueryDataAvailable` first, then a read of
   that much: `WinHttpReadData` of a 64 KiB chunk returns when the chunk fills or the server closes, so a live server's
   first event (a hundred bytes) never came. A test server that closes after its body hid it; the test's `/open` keeps
   the connection open.
-- **On Linux the WebSocket is ours, over curl's raw connection.** `CURLOPT_CONNECT_ONLY` = 1, then `curl_easy_send` and
-  `curl_easy_recv` (libcurl 7.18.1): we write the upgrade, check `Sec-WebSocket-Accept` and speak the frames
-  (`frame.fm`). Distributions build libcurl without its WebSocket API (nixpkgs: `websocketSupport ? false`; before
-  8.11 it was off by default), and `trame:cdp` drives every program's automation through this socket: a dependency on that
-  API breaks them on such a machine.
-- **A `ws://` socket to this machine is a TCP connection of our own, with no libcurl (Linux).** The host is a loopback
-  address written as such (`127.x.x.x`, `::1`). Such a socket needs no TLS, and no proxy carries a connection to this
-  machine, so libcurl adds nothing to it. `trame:cdp` connects only there, and it must work wherever a program's tool
-  runs: a Nix shell has no libcurl unless it lists curl. 0.287.0 put the DevTools client on libcurl, and every program
-  whose shell did not list curl lost its live tests: `ws_connect` answered `.No_Client`. The connection is non-blocking,
-  bounded by `connect_bound`, with `TCP_NODELAY` as libcurl sets it (a call and its answer are small writes: Nagle's
-  wait and the delayed acknowledgement add 40 ms to each). `localhost` goes through libcurl: it is a name to look up.
+- **Linux uses Formula sockets and TLS.** Trame writes the HTTP/1.1 upgrade and checks the response.
+  The DevTools client works without libcurl, including in development shells that do not provide it.
+  `TCP_NODELAY` avoids a delay between the small writes of DevTools calls and answers.
 - **One codec in the toolkit.** `frame.fm` is the codec `trame:cdp` had, moved here and made private; its tests came with
   it. `trame:cdp` uses `ws_*`. The devtools server (`src/devtools/server.fm`) speaks the server's side and keeps its own.
-- **Darwin opens the CDP socket directly.** It accepts only `ws://127.0.0.1`, which needs no DNS, proxy or TLS.
+- **Darwin opens the CDP socket directly.** Plain `ws://` accepts only `127.0.0.1`, which needs no DNS, proxy or TLS.
+  For `wss://`, Network.framework provides secure TCP with system trust.
   Formula's socket module provides non-blocking I/O and suppresses `SIGPIPE`. The Darwin binding provides bounded
   connect and write readiness, which the socket module does not expose. The transport shares the upgrade helpers and
   frame codec with Linux. A shutdown wakes the reader on stop without freeing its descriptor. An incomplete frame
   stays buffered after a receive timeout. A failed frame write ends the connection because the peer can have part of it.
-- **TLS asks for HTTP/1.1.** `CURL_HTTP_VERSION_1_1` keeps ALPN from agreeing on HTTP/2, where an upgrade does not
-  exist. A proxy is a tunnel (`HTTPPROXYTUNNEL`): it carries the bytes and answers nothing for the server.
 - **Every call blocks, on a worker.** As `request`. A stream or a socket lives on a thread of its own, never the
   interface's.
 - **An event stream is a callback, not a handle.** `events(url, req, on_event, user, stop)` runs until the stream ends.
@@ -70,6 +59,13 @@ client now uses this package; opencode native can drop ureq and tungstenite for 
   is larger than `max_bytes` is refused before its bytes come: `.Too_Large`.
 - **A refused upgrade is `Refused`.** A server that answers but not with 101 (401, 404), or with a wrong
   `Sec-WebSocket-Accept`, is told apart from one that cannot be reached.
+- **A subprotocol belongs to one connection.** Keep `Sec-WebSocket-Protocol` in `Request.headers` so clients such
+  as Rex can select a protocol for each connection. Check one offer field with distinct HTTP tokens before sending.
+  At the 101 response, require one selection with the exact spelling of an offered token. A missing selection
+  fails if the client offered a protocol. Without an offer, a 101 without a selection remains valid.
+  Reject extra selection fields or multiple values before opening the frame transport.
+- **The subprotocol check is the same over TCP and TLS.** Linux and Darwin check the HTTP upgrade before using the
+  frame codec. Windows reads the raw WinHTTP response headers before completing the native upgrade.
 - **The connection has a bound of its own (`Request.connect_timeout`), for a request, a stream and a socket.** A
   program that probes a server (opencode native, at its start) must learn in a second that nothing answers, while the
   request, once connected, may take minutes. 0 keeps `timeout` as the bound (libcurl's own is 300 s, WinHTTP's 60 s with
@@ -94,12 +90,6 @@ client now uses this package; opencode native can drop ureq and tungstenite for 
 
 ## Subtle points
 
-- `curl_easy_recv` never blocks: `CURLE_AGAIN` means "poll the socket". It is asked before any poll: TLS may hold
-  decrypted bytes that the socket no longer shows, and a poll first would wait for bytes already there. A recv of 0
-  bytes with no error is the server's end of the connection.
-- `curl_easy_send` can send part of a frame: the rest goes in the next call, the lock held, so that two senders' frames
-  never mix.
-- The socket comes from `CURLINFO_ACTIVESOCKET` (7.45), else `CURLINFO_LASTSOCKET` (a long, before it).
 - A client frame's mask is random (`crypto.rand_bytes`), as RFC 6455 asks: a proxy must not read a request in it.
 - WinHTTP's callbacks run on its threads and can come after a handle is closed, until its `HANDLE_CLOSING`. The job that
   holds the buffers is freed after the last one; if it never comes (bounded wait), the job is leaked, not freed under
