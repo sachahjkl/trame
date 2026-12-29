@@ -1,0 +1,84 @@
+#+build linux
+#module platform
+
+endian :: #import "std:bytes"
+#import "std:os"
+#import "std:sync"
+#import "std:sys/posix"
+#import "std:testing"
+
+// Run on a private Xvfb display. Drive the selection exchange without moving the pointer.
+@(test)
+x11_prepared_drag_aborts_an_unfinished_incr :: proc(t: ^testing.T) {
+	display := os.get_env("TRAME_TEST_PREPARED_X11", context.temp_allocator)
+	if display == "" do return
+	sync.mutex_lock(&env_lock)
+	defer sync.mutex_unlock(&env_lock)
+	old_x11     := os.get_env("DISPLAY", context.temp_allocator)
+	old_wayland := os.get_env("WAYLAND_DISPLAY", context.temp_allocator)
+	_ = os.set_env("DISPLAY", display)
+	_ = os.unset_env("WAYLAND_DISPLAY")
+	defer {
+		if old_x11 == "" { _ = os.unset_env("DISPLAY") } else { _ = os.set_env("DISPLAY", old_x11) }
+		if old_wayland != "" { _ = os.set_env("WAYLAND_DISPLAY", old_wayland) }
+	}
+	ctx := context; ctx.allocator = os.heap_allocator(); context = ctx
+	w := open_window("Prepared X11 drag", {32, 32})
+	if !testing.expect(t, w != nil && w.backend == .X11) do return
+	defer destroy_window(w)
+
+	paths: [8192]string
+
+	for &path in paths { path = "/source/a b.%é" }
+
+	p, ok := drag_prepare_files(paths)
+	if !testing.expect(t, ok) do return
+	defer drag_prepared_destroy(&p)
+	w.buttons_down = {.Left}
+	dnd_state(w).silence_ms = 1000
+	Transfer :: struct {
+		window:   Xcb_Window,
+		property: Xcb_Atom,
+		bytes:    []u8,
+		started, borrowed, chunk: bool,
+	}
+	transfer := Transfer {
+		window   = x11_state(w).id,
+		property = x11_atom("TRAME_PREPARED_DRAG_TEST"),
+		bytes    = p.native.uris.bytes,
+	}
+	_, started := drag_start_prepared(w, &p, {.Copy}, carry = {
+			user = &transfer,
+			frame = proc(user: rawptr) {
+				tx := (^Transfer)(user)
+				if !tx.started {
+					tx.started = true
+					req: [X11_EVENT_BYTES]u8
+					endian.unchecked_put_u32_le(req[12:], u32(tx.window))
+					endian.unchecked_put_u32_le(req[16:], u32(x11c.xdnd_selection))
+					endian.unchecked_put_u32_le(req[20:], u32(x11c.mime_uri_list))
+					endian.unchecked_put_u32_le(req[24:], u32(tx.property))
+					x11_dnd_serve_source_request(raw_data(req[:]))
+					if x11c.incr_sends.count != 1 { x11c.dnd_source.phase = .Abandoned; return }
+					active     := &x11c.incr_sends.data[0]
+					tx.borrowed = active.borrowed && raw_data(active.data) == raw_data(tx.bytes)
+					xcb.delete_property(x11c.c, tx.window, tx.property)
+					xcb.flush(x11c.c)
+					return
+				}
+				if x11c.incr_sends.count != 1 || x11c.incr_sends.data[0].offset < X11_INCR_THRESHOLD do return
+				cookie := xcb.get_property(x11c.c, 0, tx.window, tx.property, x11c.mime_uri_list, 0, X11_INCR_THRESHOLD / 4)
+				if reply := xcb.get_property_reply(x11c.c, cookie, nil); reply != nil {
+					n       := int(xcb.get_property_value_length(reply))
+					bytes   := ([^]u8)(xcb.get_property_value(reply))
+					tx.chunk = n == X11_INCR_THRESHOLD && string(bytes[:n]) == string(tx.bytes[:n])
+					posix.free(reply)
+				}
+				x11c.dnd_source.phase = .Abandoned
+			},
+		})
+	drag_prepared_destroy(&p)
+	testing.expect(t, started && transfer.borrowed && transfer.chunk)
+	testing.expect_value(t, x11c.incr_sends.count, 0)
+	testing.expect(t, x11c.dnd_source.prepared == nil)
+}

@@ -26,6 +26,19 @@ On Linux and macOS, `poll_events` publishes the content. On Windows, one worker 
 rich copies and serves widget pastes in submission order, even across windows.
 The return value reports admission, not publication. A stopped or full queue refuses the request.
 
+## Copy a large file selection
+
+On a worker, resolve the selected paths. Build the optional text representation there.
+Call `clipboard_prepare_files(paths, cut, text, source)` with absolute paths. The last three arguments are optional.
+The result is a `Prepared_Clipboard` and a success flag. The batch owns the paths and text.
+
+On the window thread, check the selection version. Call `clipboard_set_prepared(w, &batch)`.
+True means the queue owns the batch. The call clears the caller's batch.
+On macOS, an empty source uses the window source at queue admission.
+If the call returns false, the caller still owns the batch.
+Retry the submission or call `clipboard_prepared_destroy(&batch)` on a worker.
+Destroy stale batches the same way. Never copy a live batch into two owners.
+
 ## Reading without waiting
 
 Another program owns what it copied: a read asks it, and it may be slow or hung. `get_clipboard` and the

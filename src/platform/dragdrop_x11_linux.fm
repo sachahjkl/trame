@@ -112,7 +112,12 @@ x11_dnd_client_message :: proc(w: ^Window, mtype: Xcb_Atom, b: [^]u8) {
 		// request the selection for the accepted type; the data arrives as a SelectionNotify we read synchronously
 		if x11c.dnd_target.accepted != 0 {
 			_ctx_1 := context; _ctx_1.allocator = d.allocator; context = _ctx_1
-			drop_replace_data(d, x11_dnd_read_all(w))
+			source := &x11c.dnd_source
+			if source.prepared != nil && source.window == x11c.dnd_target.source && source.phase == .Dropped {
+				drop_replace_data(d, drag_take_local(source.prepared))
+			} else {
+				drop_replace_data(d, x11_dnd_read_all(w))
+			}
 		}
 		deliver_drop(w, .Drop, x11c.dnd_target.pos)
 		e := dnd_answer(w)
@@ -248,6 +253,7 @@ x11_send_xdnd_finished :: proc(w: ^Window, source: Xcb_Window, effect: Maybe(Dro
 @(private)
 X11_Dnd_Source :: struct {
 	data:     Drag_Data,
+	prepared: ^Prepared_Drag_Native,
 	allowed:  Drop_Effects,
 	targets:  collections.Array(Xcb_Atom),
 	phase:    Drag_Phase,
@@ -264,20 +270,24 @@ X11_Dnd_Source :: struct {
 // Runs an XDND drag from `w`. Owns XdndSelection and follows the pointer sending XdndEnter /
 // Position to the target under it, until the button is released (XdndDrop) or the drag is cancelled (XdndLeave).
 @(private)
-x11_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image), carry: Drag_Carry) -> (effect: Maybe(Drop_Effect), ok: bool) {
+x11_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image), carry: Drag_Carry, prepared: ^Prepared_Drag_Native) -> (effect: Maybe(Drop_Effect), ok: bool) {
 	st := x11_state(w)
 	if st == nil do return nil, false
+	if prepared != nil && u64(len(prepared.uris.bytes)) > u64(max(u32)) do return nil, false
 	// the drag follows the press that began it: a press already released has nothing to end it
 	button := x11_core_button(w.buttons_down)
 	if button == 0 do return nil, false
 	x11c.dnd_source         = {}
-	x11c.dnd_source.data    = drag_data_clone(data)
 	x11c.dnd_source.allowed = allowed
 	x11c.dnd_source.window  = st.id
 	x11c.dnd_source.phase   = .Tracking
 	x11c.dnd_source.button  = button
 	x11c.dnd_source.action  = x11_action_atom(drop_effect_for(allowed, {}))
-	x11_dnd_build_targets(data)
+	x11c.dnd_source.prepared = prepared
+	if prepared == nil {
+		x11c.dnd_source.data = drag_data_clone(data)
+		x11_dnd_build_targets(data)
+	}
 	if img, has := image.?; has { x11_drag_image_make(w, img) }
 	// own XdndSelection so the target can read our data (served by the same SelectionRequest handler)
 	x11_dnd_own_selection(st.id)
@@ -296,9 +306,15 @@ x11_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image
 	x11_set_selection_owner(x11c.xdnd_selection, 0) // (what asks for it now is told there is nothing)
 	xcb.delete_property(x11c.c, st.id, x11c.xdnd_action_list)
 	x11_drag_image_free()
+	if prepared != nil {
+		// A target can send XdndFinished before all its pending selection requests finish.
+		for i := x11c.incr_sends.count - 1; i >= 0; i -= 1 {
+			if x11c.incr_sends.data[i].borrowed { collections.unordered_remove(&x11c.incr_sends, i) }
+		}
+	}
 	drag_data_destroy(&x11c.dnd_source.data)
 	collections.destroy(&x11c.dnd_source.targets)
-	x11c.dnd_source.phase = .Idle
+	x11c.dnd_source = {}
 	return result, true
 }
 
@@ -456,7 +472,7 @@ x11_dnd_serve_source_request :: proc(b: [^]u8) {
 	ok   := data != nil
 	if ok {
 		if len(data) > X11_INCR_THRESHOLD {
-			x11_start_incr(requestor, property, target, data)
+			ok = x11_start_incr(requestor, property, target, data, borrowed = x11c.dnd_source.prepared != nil)
 		} else {
 			xcb.change_property(x11c.c, XCB_PROP_MODE_REPLACE, requestor, property, target, X11_FORMAT_8, u32(len(data)), len(data) > 0 ?raw_data(data): nil)
 		}
@@ -473,6 +489,9 @@ x11_dnd_serve_source_request :: proc(b: [^]u8) {
 
 @(private)
 x11_dnd_src_bytes :: proc(target: Xcb_Atom) -> []u8 {
+	if prepared := x11c.dnd_source.prepared; prepared != nil {
+		return target == x11c.mime_uri_list ?prepared.uris.bytes: nil
+	}
 	d := &x11c.dnd_source.data
 	switch target {
 	case x11c.utf8_string, XCB_ATOM_STRING, x11c.atom_text:
@@ -498,13 +517,16 @@ x11_dnd_src_bytes :: proc(target: Xcb_Atom) -> []u8 {
 @(private)
 x11_send_source_enter :: proc(target: Xcb_Window) {
 	flags: u32 = u32(XDND_VERSION) << XDND_VERSION_SHIFT
-	t         := x11c.dnd_source.targets
-	if t.count > XDND_INLINE_TYPES { flags |= 1 }
+	source    := &x11c.dnd_source
+	targets   := source.targets
+	if targets.count > XDND_INLINE_TYPES { flags |= 1 }
+	first := targets.count > 0 ?u32(targets.data[0]): 0
+	if source.prepared != nil { first = u32(x11c.mime_uri_list) }
 	data := [X11_CLIENT_MESSAGE_WORDS]u32 {
-		u32(x11c.dnd_source.window), flags,
-		t.count > 0 ?u32(t.data[0]): 0, t.count > 1 ?u32(t.data[1]): 0, t.count > 2 ?u32(t.data[2]): 0,
+		u32(source.window), flags, first,
+		targets.count > 1 ?u32(targets.data[1]): 0, targets.count > 2 ?u32(targets.data[2]): 0,
 	}
-	x11_send_client_message(x11c.dnd_source.dest, x11c.xdnd_enter, data, target)
+	x11_send_client_message(source.dest, x11c.xdnd_enter, data, target)
 }
 
 @(private)

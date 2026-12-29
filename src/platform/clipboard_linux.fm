@@ -383,22 +383,111 @@ clipboard_set :: proc(w: ^Window, c: Clipboard_Content) -> bool {
 }
 
 @(private)
+Prepared_Clipboard_Native :: struct {
+	uris, gnome: string,
+	text:        string,
+	offer:       ^Clipboard_Linux_Offer,
+}
+
+// Each active send retains its bytes even if another write replaces the store.
+@(private)
+Clipboard_Linux_Offer :: struct {
+	refs: Atomic(i32),
+	uris, gnome, text: string,
+	native_text:       rawptr, // identity of the X11 text cache; the backend owns its bytes
+}
+
+@(private)
+prepared_clipboard_build :: proc(p: ^Prepared_Clipboard) -> (ok: bool) {
+	heap := os.heap_allocator()
+	defer if !ok { prepared_clipboard_release(p) }
+	uris         := prepared_file_uris(p.content.files, heap) or { return false }
+	p.native.uris = string(uris)
+	if len(uris) != 0 {
+		prefix := p.content.files_cut ?"cut\n": "copy\n"
+		// URI paths contain no literal CR. GNOME uses LF between entries and has no final LF.
+		size := len(uris) - len(p.content.files) - 1
+		if size > max(int) - len(prefix) do return false
+		gnome := memory.make_slice(u8, size + len(prefix), heap) or { return false }
+		at    := copy(gnome, transmute([]u8) prefix)
+
+		for byte in uris[:len(uris) - 2] {
+			if byte == '\r' do continue
+			gnome[at] = byte
+			at       += 1
+		}
+
+		p.native.gnome = string(gnome)
+	}
+	p.native.text  = strings.clone(p.content.text, heap) or { return false }
+	p.native.offer = memory.new(Clipboard_Linux_Offer, heap) or { return false }
+	p.native.offer.refs.store(1, .Relaxed)
+	return true
+}
+
+@(private)
+prepared_clipboard_release :: proc(p: ^Prepared_Clipboard) {
+	heap := os.heap_allocator()
+	memory.free(p.native.uris, heap)
+	memory.free(p.native.gnome, heap)
+	memory.free(p.native.text, heap)
+	clipboard_linux_offer_release(p.native.offer)
+	p.native = {}
+}
+
+@(private)
+clipboard_linux_offer_retain :: proc(offer: ^Clipboard_Linux_Offer) {
+	if offer != nil { _ = offer.refs.add(1, .Relaxed) }
+}
+
+@(private)
+clipboard_linux_offer_release :: proc(offer: ^Clipboard_Linux_Offer) {
+	if offer == nil || offer.refs.sub(1, .Acq_Rel) != 1 do return
+	heap := os.heap_allocator()
+	memory.free(offer.uris, heap)
+	memory.free(offer.gnome, heap)
+	memory.free(offer.text, heap)
+	memory.free(offer, heap)
+}
+
+@(private)
+clipboard_linux_store_offer_locked :: proc(p: ^Prepared_Clipboard) {
+	offer := p.native.offer
+	offer.uris, offer.gnome, offer.text = clip.uris, clip.gnome, clip.text
+	offer.native_text = raw_data(p.native.text)
+	clip.linux_offer, p.native.offer = offer, nil
+}
+
+@(private)
+prepared_clipboard_publish :: proc(w: ^Window, p: ^Prepared_Clipboard) -> bool {
+	clip_store_take(p)
+	clip_publish(w, &p.native.text, confirm = false)
+	return true
+}
+
+@(private)
 clip_set :: proc(w: ^Window, c: Clipboard_Content, confirm: bool) -> bool {
 	clip_store_put(c)
-	txt := (strings.clone(c.text, context.temp_allocator) or_else "")
-	// own the selection and offer every flavour the store holds (text, HTML, PNG, files)
-	if w != nil && !w.offscreen {
-		switch w.backend {
-		case .Wayland:
-			memory.free(wlc.clip_text, os.heap_allocator())
-			wlc.clip_text = (strings.clone(txt, os.heap_allocator()) or_else "") // (outlives whatever allocator the app calls under)
-			wl_clipboard_publish()
-		case .X11:
-			x11_clipboard_own_rich(w, txt, confirm)
-		case .None:
-		}
+	if w != nil && !w.offscreen && w.backend != .None {
+		text := strings.clone(c.text, os.heap_allocator()) or_else ""
+		clip_publish(w, &text, confirm)
+		memory.free(text, os.heap_allocator())
 	}
 	return true
+}
+
+@(private = "file")
+clip_publish :: proc(w: ^Window, text: ^string, confirm: bool) {
+	if w == nil || w.offscreen do return
+	switch w.backend {
+	case .Wayland:
+		memory.free(wlc.clip_text, os.heap_allocator())
+		wlc.clip_text, text^ = text^, ""
+		wl_clipboard_publish()
+	case .X11:
+		x11_clipboard_own_rich(w, text, confirm)
+	case .None:
+	}
 }
 
 clipboard_set_html :: proc(w: ^Window, html: string, text: string = "", source_url: string = "") -> bool {
@@ -436,17 +525,17 @@ clipboard_changed :: proc(w: ^Window) -> bool {
 
 @(private) clip_files_cut_locked :: proc() -> bool { return clip.files_cut }
 
-// The clipboard files as GNOME Files' list (gnome_copied_files_encode), on the temp allocator while the lock is held.
+// The prepared bytes borrow the store. A classic write has no prepared bytes.
 @(private)
 clip_gnome_files_locked :: proc() -> string {
+	if clip.linux_offer != nil do return clip.gnome
 	if len(clip.files) == 0 do return ""
 	return gnome_copied_files_encode(clip.files, clip.files_cut)
 }
 
-// The clipboard files as a text/uri-list (RFC 2483: one percent-encoded file:// URI per line, CRLF). Built on the temp allocator while
-// the lock is held; the send callback writes it straight out.
 @(private)
 clip_uris_locked :: proc() -> string {
+	if clip.linux_offer != nil do return clip.uris
 	if len(clip.files) == 0 do return ""
 	b := strings.builder_make(0, context.temp_allocator)
 

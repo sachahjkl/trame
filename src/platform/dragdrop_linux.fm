@@ -10,7 +10,9 @@
 
 time :: #import "std:temporal"
 #import "std:collections"
+#import "base:intrinsics"
 #import "std:memory"
+#import "std:os"
 #import "std:strings"
 
 @(private) DND_SOURCE_WAIT_MS :: 60000 // a drag from the window gives up after this long without a sign of the user
@@ -31,6 +33,101 @@ time :: #import "std:temporal"
 @(private)
 drag_limit_ms :: proc(p: Drag_Phase, w: ^Window) -> f64 { return p == .Dropped ?min(DND_FINISH_WAIT_MS, dnd_silence_ms(w)): dnd_silence_ms(w) }
 @(private) DRAG_IMAGE_MAX_PX :: 512
+
+@(private)
+Prepared_Drag_Native :: struct {
+	uris:  ^Drag_Uris,
+	local: Drag_Data,
+}
+
+// Pipe writers retain only the encoded bytes, independent of the drag session and its file data.
+@(private)
+Drag_Uris :: struct {
+	bytes: []u8,
+	refs:  int,
+}
+
+@(private)
+drag_uris_release :: proc(uris: ^Drag_Uris) {
+	if uris == nil || intrinsics.atomic_sub(&uris.refs, 1) != 1 do return
+	allocator := os.heap_allocator()
+	memory.free(uris.bytes, allocator)
+	memory.free(uris, allocator)
+}
+
+@(private)
+prepared_file_uris :: proc(paths: []string, allocator: Allocator) -> (uris: []u8, ok: bool) {
+	if len(paths) == 0 do return nil, true
+	PREFIX :: "file://"
+	LINE_END :: "\r\n"
+	unreserved :: proc(c: u8) -> bool {
+		return c == '/' || c == '-' || c == '_' || c == '.' || c == '~' ||
+		(c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+	}
+	size := 0
+
+	for path in paths {
+		if len(path) == 0 || path[0] != '/' || strings.index_byte(path, 0) >= 0 do return nil, false
+		if len(path) > (max(int) - size - len(PREFIX) - len(LINE_END)) / 3 do return nil, false
+		size += len(PREFIX) + len(LINE_END)
+
+		for i in 0..<len(path) { size += unreserved(path[i]) ?1: 3 }
+	}
+
+	bytes, err := drag_file_bytes(size, allocator)
+	if err != .None do return nil, false
+	HEX :: "0123456789ABCDEF"
+	at := 0
+
+	for path in paths {
+		at += copy(bytes[at:], PREFIX)
+
+		for i in 0..<len(path) {
+			c := path[i]
+			if unreserved(c) {
+				bytes[at] = c
+				at       += 1
+			} else {
+				bytes[at], bytes[at + 1], bytes[at + 2] = '%', HEX[c >> 4], HEX[c & 0xF]
+				at += 3
+			}
+		}
+
+		at += copy(bytes[at:], LINE_END)
+	}
+
+	return bytes, true
+}
+
+@(private)
+prepared_drag_build :: proc(p: ^Prepared_Drag) -> bool {
+	paths     := collections.to_slice(&p.data.files)
+	allocator := os.heap_allocator()
+	uris, ok  := prepared_file_uris(paths, allocator)
+	if !ok || len(uris) == 0 do return false
+	owner, err := memory.new(Drag_Uris, allocator)
+	if err != .None {
+		memory.free(uris, allocator)
+		return false
+	}
+	owner^        = {bytes = uris, refs = 1}
+	p.native.uris = owner
+	// A local drop can outlive the session and its source. Give it its own file data.
+	p.native.local, ok = prepared_file_data(paths)
+	return ok
+}
+
+@(private)
+prepared_drag_release :: proc(p: ^Prepared_Drag) {
+	drag_uris_release(p.native.uris)
+	drop_destroy_data(&p.native.local, os.heap_allocator())
+	p.native = {}
+}
+
+@(private)
+prepared_drag_start :: proc(w: ^Window, p: ^Prepared_Drag, allowed: Drop_Effects, image: Maybe(Drag_Image), carry: Drag_Carry) -> (effect: Maybe(Drop_Effect), ok: bool) {
+	return linux_drag_start(w, p.data, allowed, image, carry, &p.native)
+}
 
 // What a window keeps for drag and drop (Native_Window.dnd, made on first use). Mirrors the Win32 Dnd_State fields the
 // shared logic uses; the backend-specific handles live in the per-backend conn state (wlc / x11 dnd fields).
@@ -91,8 +188,14 @@ drag_threshold :: proc(_: ^Window) -> [2]f32 { return { DRAG_THRESHOLD_PX, DRAG_
 // it (no data, no serial). `carry` (Drag_Carry): on Wayland, a window the compositor moves with the pointer when
 // drag_carry_supported; on both, its `frame` is called on each turn of the drag's loop.
 drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image) = nil, carry: Drag_Carry = Drag_Carry {}) -> (effect: Maybe(Drop_Effect), ok: bool) {
+	return linux_drag_start(w, data, allowed, image, carry, nil)
+}
+
+@(private = "file")
+linux_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image), carry: Drag_Carry, prepared: ^Prepared_Drag_Native) -> (effect: Maybe(Drop_Effect), ok: bool) {
 	if w == nil do return nil, false
-	d       := dnd_state(w)
+	d := dnd_state(w)
+	if d.sending || own_drag_runs() do return nil, false
 	steps   := d.script // (this drag's, however it ends)
 	d.script = {}
 	defer collections.destroy(&steps)
@@ -106,11 +209,11 @@ drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Ma
 			d.image_size, d.image_offset = drag_image_fit_geometry(img.size, img.offset, {DRAG_IMAGE_MAX_PX, DRAG_IMAGE_MAX_PX})
 			d.image_held = true
 		}
-		return drag_run_script(w, data, allowed, collections.to_slice(&steps)), true
+		return drag_run_script(w, data, allowed, collections.to_slice(&steps), prepared), true
 	}
 	switch w.backend {
-	case .Wayland: return wl_drag_start(w, data, allowed, image, carry)
-	case .X11: return x11_drag_start(w, data, allowed, image, carry)
+	case .Wayland: return wl_drag_start(w, data, allowed, image, carry, prepared)
+	case .X11: return x11_drag_start(w, data, allowed, image, carry, prepared)
 	case .None:
 	}
 	return nil, false
@@ -219,7 +322,7 @@ dnd_answer :: proc(w: ^Window) -> Maybe(Drop_Effect) {
 
 // A scripted drag (drag_script): feed the window's own drop target along the steps, as a drag that came back over it.
 @(private)
-drag_run_script :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, steps: []Drag_Step) -> Maybe(Drop_Effect) {
+drag_run_script :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, steps: []Drag_Step, prepared: ^Prepared_Drag_Native) -> Maybe(Drop_Effect) {
 	d        := dnd_state(w)
 	d.allowed = allowed
 	inside   := false
@@ -233,12 +336,14 @@ drag_run_script :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, step
 			switch call {
 			case .None, .Cancel:
 			case .Enter:
-				drop_begin(d, drag_data_copy(data, d.allocator, true))
+				drop_begin(d, prepared == nil ?drag_data_copy(data, d.allocator, true): Drag_Data {})
 				d.effect = nil
 				deliver_drop(w, .Drop_Enter, s.pos, s.mods)
 			case .Over: deliver_drop(w, .Drop_Over, s.pos, s.mods)
 			case .Leave: deliver_drop(w, .Drop_Leave, s.pos, s.mods)
-			case .Drop: result = deliver_drop(w, .Drop, s.pos, s.mods)
+			case .Drop:
+				if prepared != nil { drop_replace_data(d, drag_take_local(prepared)) }
+				result = deliver_drop(w, .Drop, s.pos, s.mods)
 			}
 		}
 
@@ -246,6 +351,13 @@ drag_run_script :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, step
 	}
 
 	return result
+}
+
+@(private)
+drag_take_local :: proc(prepared: ^Prepared_Drag_Native) -> Drag_Data {
+	data := prepared.local
+	prepared.local = {}
+	return data
 }
 
 @(private)

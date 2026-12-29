@@ -16,6 +16,7 @@ base :: #import "../base"
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
+#import "std:strings"
 #import "std:text/utf16"
 
 @(private) POINTL :: struct { x, y: i32 }
@@ -271,7 +272,7 @@ dnd_context :: proc "contextless" (t: ^Drop_Target) -> Context {
 @(private)
 client_point :: proc(w: ^Window, pt: POINTL) -> [2]f32 {
 	p := win.POINT {pt.x, pt.y}
-	win.ScreenToClient(w.hwnd, &p)
+	if !w.offscreen { win.ScreenToClient(w.hwnd, &p) }
 	return {f32(p.x), f32(p.y)}
 }
 
@@ -465,6 +466,50 @@ read_data_object :: proc(obj: ^IDataObject, have_files: bool = false) -> (out: D
 // Writing a data object
 
 @(private)
+Prepared_Drag_Native :: struct {
+	files: win.HGLOBAL,
+}
+
+@(private)
+prepared_drag_build :: proc(p: ^Prepared_Drag) -> bool {
+	paths := collections.to_slice(&p.data.files)
+	if len(paths) == 0 || p.native.files != nil do return false
+	// Each byte requires at most one UTF-16 code unit. Reserve one NUL after the last path.
+	units := 1
+	limit := (max(int) - DROPFILES_BYTES) / 2
+
+	for path in paths {
+		if path == "" || strings.contains_byte(path, 0) || len(path) >= limit - units do return false
+		units += len(path) + 1
+	}
+
+	// Zero any unused units: OLE can give the target the entire allocation.
+	mem := win.HGLOBAL(win.GlobalAlloc(win.GMEM_MOVEABLE | win.GMEM_ZEROINIT, uint(DROPFILES_BYTES + units * 2)))
+	if mem == nil do return false
+	defer if p.native.files != mem { win.GlobalFree(mem) }
+	bytes := cast([^]u8) win.GlobalLock(mem)
+	if bytes == nil do return false
+	defer win.GlobalUnlock(mem)
+	header := [5]u32 {DROPFILES_BYTES, 0, 0, 0, 1} // pFiles, pt.x, pt.y, fNC, fWide
+	copy(bytes[:DROPFILES_BYTES], ([^]u8)(&header)[:DROPFILES_BYTES])
+	wide := ([^]u16)(&bytes[DROPFILES_BYTES])[:units]
+
+	for path in paths {
+		count := utf16.encode_terminated(wide, path) or_return
+		wide   = wide[count:]
+	}
+
+	p.native.files = mem
+	return true
+}
+
+@(private)
+prepared_drag_release :: proc(p: ^Prepared_Drag) {
+	if p.native.files != nil { win.GlobalFree(p.native.files) }
+	p.native = {}
+}
+
+@(private)
 global_of :: proc(bytes: []u8, extra_zeros: int = 0) -> win.HGLOBAL {
 	total := len(bytes) + extra_zeros
 	mem   := win.GlobalAlloc(win.GMEM_MOVEABLE, uint(total))
@@ -480,12 +525,21 @@ global_of :: proc(bytes: []u8, extra_zeros: int = 0) -> win.HGLOBAL {
 }
 
 @(private)
-set_global :: proc(obj: ^IDataObject, cf: u16, mem: win.HGLOBAL) -> bool {
-	if cf == 0 || mem == nil { if mem != nil { win.GlobalFree(mem) }; return false }
+transfer_global :: proc(obj: ^IDataObject, cf: u16, mem: ^win.HGLOBAL) -> bool {
+	if cf == 0 || mem^ == nil do return false
 	f := FORMATETC {cfFormat = cf, dwAspect = DVASPECT_CONTENT, lindex = -1, tymed = TYMED_HGLOBAL}
-	m := STGMEDIUM {tymed = TYMED_HGLOBAL, hGlobal = mem}
-	if obj.vt.SetData(obj, &f, &m, true) < 0 { win.GlobalFree(mem); return false } // on success the object owns it
+	m := STGMEDIUM {tymed = TYMED_HGLOBAL, hGlobal = mem^}
+	if obj.vt.SetData(obj, &f, &m, true) < 0 do return false
+	mem^ = nil // The object can outlive the drag if the target retains a COM reference.
 	return true
+}
+
+@(private)
+set_global :: proc(obj: ^IDataObject, cf: u16, mem: win.HGLOBAL) -> bool {
+	owned := mem
+	if transfer_global(obj, cf, &owned) do return true
+	if owned != nil { win.GlobalFree(owned) }
+	return false
 }
 
 @(private)
@@ -496,10 +550,12 @@ wide_global :: proc(s: string) -> win.HGLOBAL {
 
 // A shell data object holding `data` in every format the API writes; nil when the system refused.
 @(private)
-make_data_object :: proc(data: Drag_Data) -> ^IDataObject {
+make_data_object :: proc(data: Drag_Data, prepared_files: ^win.HGLOBAL = nil) -> ^IDataObject {
 	obj: ^IDataObject
 	if SHCreateDataObject(nil, 0, nil, nil, &IID_IDataObject, cast(^rawptr) & obj) < 0 || obj == nil { return nil }
-	if data.files.count > 0 {
+	if prepared_files != nil {
+		if !transfer_global(obj, CF_HDROP, prepared_files) { obj.vt.Release(obj); return nil }
+	} else if data.files.count > 0 {
 		// DROPFILES (20 bytes: offset of the list, a point, two BOOLs) then the paths, each NUL-terminated, then a NUL
 		list := collections.array_make(u16, 0, context.temp_allocator)
 
@@ -565,17 +621,28 @@ dragdrop_thread_init :: proc() -> bool { return ole_ready() }
 // default picture of the data). The Shell moves the image. `carry.local_drop_frame` draws after synchronous local drop
 // events when no frame is in progress. Keep the source and targets alive until the drag returns.
 drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image) = nil, carry: Drag_Carry = Drag_Carry {}) -> (effect: Maybe(Drop_Effect), ok: bool) {
+	return drag_start_windows(w, data, nil, allowed, image, carry)
+}
+
+@(private)
+prepared_drag_start :: proc(w: ^Window, p: ^Prepared_Drag, allowed: Drop_Effects, image: Maybe(Drag_Image), carry: Drag_Carry) -> (effect: Maybe(Drop_Effect), ok: bool) {
+	if p == nil do return nil, false
+	return drag_start_windows(w, {}, &p.native.files, allowed, image, carry)
+}
+
+@(private)
+drag_start_windows :: proc(w: ^Window, data: Drag_Data, prepared_files: ^win.HGLOBAL, allowed: Drop_Effects, image: Maybe(Drag_Image), carry: Drag_Carry) -> (effect: Maybe(Drop_Effect), ok: bool) {
 	if w == nil || (dnd_thread.frame != nil && dnd_thread.frame.running) do return nil, false
 	d       := dnd_state(w)
 	steps   := d.script // (this drag's, however it ends)
 	d.script = {}
 	defer collections.destroy(&steps)
-	if drag_data_empty(data) || allowed == {} do return nil, false
+	if allowed == {} || (prepared_files == nil ?drag_data_empty(data): prepared_files^ == nil) do return nil, false
 	// (an offscreen window has no HWND: the system's loop would run a real drag with the real mouse, on whatever is
 	// under it; without a script it cannot drag, as on Linux, and ui.Drag_Out records the drag instead)
 	if w.offscreen && steps.count == 0 do return nil, false
 	if !ole_ready() do return nil, false
-	obj := make_data_object(data)
+	obj := make_data_object(data, prepared_files)
 	if obj == nil do return nil, false
 	defer obj.vt.Release(obj)
 	d.image_held, d.image_size, d.image_offset = false, {}, {}
@@ -654,10 +721,10 @@ run_script :: proc(w: ^Window, obj: ^IDataObject, steps: []Drag_Step, allowed: D
 	defer pumping -= 1
 
 	for s, i in steps {
-		if i > 0 { drag_script_pump(w) }
+		if i > 0 && !w.offscreen { drag_script_pump(w) }
 		now := s.pos.x >= 0 && s.pos.y >= 0 && s.pos.x < f32(w.size.x) && s.pos.y < f32(w.size.y)
 		sp  := win.POINT {i32(s.pos.x), i32(s.pos.y)}
-		win.ClientToScreen(w.hwnd, &sp)
+		if !w.offscreen { win.ClientToScreen(w.hwnd, &sp) }
 		pt   := POINTL {sp.x, sp.y}
 		keys := keys_from_mods(s.mods) | MK_LBUTTON
 		first, second := drag_script_calls(inside, now, i == len(steps) - 1)

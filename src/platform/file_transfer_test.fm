@@ -1,0 +1,94 @@
+#+build windows, linux, darwin
+#module platform
+
+#import "base:target"
+#import "std:collections"
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:testing"
+#import "std:threads"
+@(require) time :: #import "std:temporal"
+
+@(private = "file")
+prepare_test_clipboard :: proc(batch: ^Prepared_Clipboard) -> bool {
+	worker := threads.create_and_start_with_data(batch, proc(raw: rawptr) {
+			prefix := target.OS == .Windows ?`C:\batch\`: "/batch/"
+			data   := drop_test_paths(prefix, 1200, os.heap_allocator())
+			defer drop_destroy_data(&data, os.heap_allocator())
+			out := (^Prepared_Clipboard)(raw)
+			out^ = clipboard_prepare_files(collections.to_slice(&data.files), true, "file list") or { return }
+		})
+	if worker == nil do return false
+	threads.join(worker)
+	_ = threads.destroy(worker)
+	return batch.data.file_bytes != nil
+}
+
+#if target.OS != .Windows {
+	@(test)
+	drop_batch_prepared_clipboard_close_before_pump :: proc(t: ^testing.T) {
+		batch: Prepared_Clipboard
+		defer clipboard_prepared_destroy(&batch)
+		if !testing.expect(t, prepare_test_clipboard(&batch)) do return
+		window := open_window_offscreen("Close before publication", {32, 32}, 1)
+		if !testing.expect(t, window != nil) do return
+		before := clip.seq.load()
+		testing.expect(t, clipboard_set_prepared(window, &batch))
+		destroy_window(window)
+		testing.expect_value(t, clip.seq.load(), before)
+		testing.expect(t, batch.data.file_bytes == nil)
+	}
+}
+
+@(test)
+drop_batch_prepared_clipboard_moves_after_admission :: proc(t: ^testing.T) {
+	window := open_window_offscreen("Prepared files", {32, 32}, 1)
+	if !testing.expect(t, window != nil) do return
+	defer destroy_window(window)
+	batch: Prepared_Clipboard
+	defer clipboard_prepared_destroy(&batch)
+	if !testing.expect(t, prepare_test_clipboard(&batch)) do return
+	if !testing.expect_value(t, len(batch.content.files), 1200) do return
+	paths := raw_data(batch.content.files)
+	testing.expect(t, !clipboard_set_prepared(nil, &batch))
+	testing.expect(t, raw_data(batch.content.files) == paths)
+	#if target.OS == .Darwin { testing.expect(t, set_clipboard_source(window, "software.froment.test")) }
+	if !testing.expect(t, clipboard_set_prepared(window, &batch)) do return
+	testing.expect(t, batch.data.file_bytes == nil && batch.content.files == nil)
+	testing.expect(t, !clipboard_set_prepared(window, &batch))
+	#if target.OS == .Windows {
+		if !testing.expect(t, clipboard_worker_wait(5 * time.Second)) do return
+	} else {
+		cmd := &window.clip_commands.data[window.clip_commands.count - 1]
+		testing.expect(t, raw_data(cmd.prepared.content.files) == paths)
+		#if target.OS == .Darwin {
+			testing.expect(t, set_clipboard_source(window, "software.froment.other"))
+			testing.expect_value(t, cmd.prepared.content.source, "software.froment.test")
+		}
+		_ = poll_events(window, false)
+		testing.expect(t, raw_data(clip.files) == paths)
+	}
+	testing.expect_value(t, get_clipboard(window, context.temp_allocator), "file list")
+	testing.expect(t, clipboard_files_cut(window))
+	files, ok := clipboard_get_files(window, context.temp_allocator)
+	if testing.expect(t, ok && len(files) == 1200) {
+		prefix := target.OS == .Windows ?`C:\batch\`: "/batch/"
+		testing.expect_value(t, files[0], fmt.temp("{}file 0 % é 😀.txt", prefix))
+		testing.expect_value(t, files[1199], fmt.temp("{}file 1199 % é 😀.txt", prefix))
+	}
+	set_clipboard(window, "replacement")
+	testing.expect(t, !clipboard_files_cut(window))
+}
+
+@(test)
+drop_batch_prepared_files_reject_incomplete_lists :: proc(t: ^testing.T) {
+	paths := []string {"/first", "/bad\x00path"}
+	clip_batch, copied := clipboard_prepare_files(paths)
+	defer clipboard_prepared_destroy(&clip_batch)
+	testing.expect(t, !copied && clip_batch.data.file_bytes == nil)
+	drag, ready := drag_prepare_files(paths)
+	defer drag_prepared_destroy(&drag)
+	testing.expect(t, !ready && drag.data.file_bytes == nil)
+	_, started := drag_start_prepared(nil, &drag, {.Copy})
+	testing.expect(t, !started)
+}

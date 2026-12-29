@@ -17,6 +17,8 @@ time :: #import "std:temporal"
 #import "std:memory"
 #import "std:os"
 #import "std:sys/posix"
+#import "base:intrinsics"
+thread :: #import "std:threads"
 
 @(private = "file") WL_DND_ACTIONS_SINCE :: 3 // the version of the data device that has actions
 @(private = "file") WL_DND_POLL_MS :: 100 // between two checks of the limit of a drag
@@ -28,6 +30,7 @@ time :: #import "std:temporal"
 @(private)
 Wl_Drag_Store :: struct {
 	data:      Drag_Data,
+	prepared:  ^Prepared_Drag_Native,
 	phase:     Drag_Phase,
 	cancelled: bool,
 	sequence:  u64,
@@ -228,7 +231,14 @@ wl_dnd_drop :: proc() {
 	}
 	d := dnd_state(w)
 	// (the app's own drag: this thread would have to serve the pipe it reads)
-	data := wlc.dnd_local ?drag_data_copy(wlc.drag.data, d.allocator, true): wl_read_drag_data(offer, collections.to_slice(&wlc.dnd_mimes), d.allocator)
+	data: Drag_Data
+	if !wlc.dnd_local {
+		data = wl_read_drag_data(offer, collections.to_slice(&wlc.dnd_mimes), d.allocator)
+	} else if prepared := wlc.drag.prepared; prepared != nil {
+		data = drag_take_local(prepared)
+	} else {
+		data = drag_data_copy(wlc.drag.data, d.allocator, true)
+	}
 	drop_replace_data(d, data)
 	deliver_drop(w, .Drop, {wlc.dnd_x, wlc.dnd_y}, wl_mods())
 	if dnd_answer(w) != nil && wl.proxy_get_version(offer) >= WL_DND_ACTIONS_SINCE {
@@ -280,6 +290,14 @@ wl_read_drag_data :: proc(offer: Wl_Proxy, mimes: []string, allocator: Allocator
 // Writes one flavour of the active drag to the pipe fd (the data-source send callback routes here for wlc.dnd_source).
 @(private)
 wl_write_drag_flavour :: proc(fd: i32, mime: string) {
+	if prepared := wlc.drag.prepared; prepared != nil {
+		if mime == WL_MIME_URIS {
+			wl_send_drag_uris(fd, prepared.uris)
+		} else {
+			posix.close(posix.FD(fd))
+		}
+		return
+	}
 	d := &wlc.drag.data
 	data: []u8
 	switch mime {
@@ -291,6 +309,36 @@ wl_write_drag_flavour :: proc(fd: i32, mime: string) {
 		for e in collections.to_slice(&d.custom) { if e.mime == mime { data = transmute([]u8) e.data; break } }
 	}
 	wl_fd_send(fd, data) // (it closes the pipe)
+}
+
+@(private = "file")
+wl_send_drag_uris :: proc(fd: i32, uris: ^Drag_Uris) {
+	_ = intrinsics.atomic_add(&uris.refs, 1)
+	if thread.create_and_start_with_poly_data2(fd, uris, proc(fd: i32, uris: ^Drag_Uris) {
+			defer drag_uris_release(uris)
+			defer posix.close(posix.FD(fd))
+			flags := posix.fcntl(posix.FD(fd), posix.F_GETFL)
+			if flags < 0 || posix.fcntl(posix.FD(fd), posix.F_SETFL, int(flags | WL_O_NONBLOCK)) < 0 do return
+			WRITABLE :: i16(0x0004)
+
+			for at := 0; at < len(uris.bytes); {
+				n := sys_write(fd, &uris.bytes[at], uint(len(uris.bytes) - at))
+				if n > 0 { at += n; continue }
+				if n == 0 do return
+				switch posix.errno() {
+				case .EINTR: continue
+				case .EAGAIN:
+					// A reader that stops draining must not retain this buffer indefinitely.
+					pfd := Pollfd {.fd, events = WRITABLE}
+					if poll(&pfd, 1, DND_FINISH_WAIT_MS) > 0 && pfd.revents & WRITABLE != 0 do continue
+				case:
+				}
+				return
+			}
+		}, self_cleanup = true) == nil {
+		posix.close(posix.FD(fd))
+		drag_uris_release(uris)
+	}
 }
 
 @(private)
@@ -355,20 +403,26 @@ wl_toplevel_drag_destroy :: proc "contextless" () {
 // With `carry` and the compositor's xdg-toplevel-drag-v1: the window is attached to the drag before it starts (shown
 // first when hidden: attach needs its toplevel), and the compositor moves it with the pointer.
 @(private)
-wl_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image), carry: Drag_Carry) -> (effect: Maybe(Drop_Effect), ok: bool) {
+wl_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image), carry: Drag_Carry, prepared: ^Prepared_Drag_Native) -> (effect: Maybe(Drop_Effect), ok: bool) {
 	if carry.cancelled != nil { carry.cancelled^ = false }
 	st := wl_state(w)
 	if st == nil || wlc.data_device == nil || wlc.data_device_manager == nil { return nil, false }
+	if prepared != nil && (wlc.button_serial == 0 || w.buttons_down == {}) { return nil, false }
 	src := wl.proxy_marshal_flags(wlc.data_device_manager, WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE,
 		wl.data_source_interface, wl.proxy_get_version(wlc.data_device_manager), 0, nil)
 	if src == nil do return nil, false
-	; {
+	if prepared != nil {
+		wlc.drag.prepared, wlc.drag.data = prepared, data
+	} else {
 		_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0 // (the store outlives whatever allocator this drag is called under)
 		wlc.drag.data = drag_data_clone(data)
 	}
 	defer {
-		_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-		drag_data_destroy(&wlc.drag.data)
+		if prepared != nil {
+			wlc.drag.prepared, wlc.drag.data = nil, {}
+		} else {
+			drop_destroy_data(&wlc.drag.data, os.heap_allocator())
+		}
 	}
 	wlc.drag.cancelled    = false
 	wlc.dnd_source_action = 0
@@ -376,7 +430,11 @@ wl_drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image:
 	wlc.dnd_toplevel_drag = nil
 	wl.proxy_add_listener(src, &data_source_listener, nil)
 
-	for m in drag_data_mimes(data) { wl_source_offer(src, m) }
+	if prepared != nil {
+		wl_source_offer(src, WL_MIME_URIS)
+	} else {
+		for m in drag_data_mimes(data) { wl_source_offer(src, m) }
+	}
 
 	drag := &wlc.drag
 	if drag.mime_prefix_len == 0 {

@@ -1,0 +1,14 @@
+# Large file transfers
+
+The worker owns the selection snapshot. Resolve paths there, while the source generation is alive.
+Pack the paths into one byte buffer and one directory of strings. The interface must never clone the paths,
+join the text, encode each file or free each file separately. Prepare native representations before publication.
+
+The clipboard outlives the initiating gesture. Transfer ownership only when the queue accepts the write.
+A rejected write stays with the caller. A queued write must remain valid after the source selection disappears.
+Preserve the order of writes and reads and the source identity at submission.
+
+The drag borrows the prepared batch through the native session. The source must retain the batch across
+nested frames even when the window closes. A deferred start needs the same live gesture and selection.
+The application discards stale work. Release native representations on a worker after the session returns.
+Never turn a failed preparation into a partial file list.

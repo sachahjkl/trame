@@ -112,15 +112,19 @@ wl_write_clip_flavour :: proc(fd: i32, mime: string) {
 	sync_lock_clip()
 	defer sync_unlock_clip()
 	data: []u8
+	offer: ^Clipboard_Linux_Offer
 	switch mime {
-	case WL_MIME_TEXT, WL_MIME_TEXT2: data = transmute([]u8) clip_text_locked()
+	case WL_MIME_TEXT, WL_MIME_TEXT2:
+		data, offer = transmute([]u8) clip_text_locked(), clip.linux_offer
 	case WL_MIME_HTML: data = transmute([]u8) clip_html_locked()
 	case WL_MIME_PNG: data = clip_png_locked()
-	case WL_MIME_URIS: data = transmute([]u8) clip_uris_locked()
-	case WL_MIME_GNOME_FILES: data = transmute([]u8) clip_gnome_files_locked()
+	case WL_MIME_URIS:
+		data, offer = transmute([]u8) clip_uris_locked(), clip.linux_offer
+	case WL_MIME_GNOME_FILES:
+		data, offer = transmute([]u8) clip_gnome_files_locked(), clip.linux_offer
 	case WL_MIME_KDE_CUT: if clip_files_cut_locked() { data = transmute([]u8) string("1") }
 	}
-	wl_fd_send(fd, data)
+	wl_fd_send(fd, data, offer)
 }
 
 // All of `data` to the pipe `fd` a reader gave, on a thread of its own, then the pipe closed. The pipe may be the reader's
@@ -128,16 +132,27 @@ wl_write_clip_flavour :: proc(fd: i32, mime: string) {
 // gave a large picture cut at what the pipe held (64 KiB, a screenshot "unreadable"). On a thread: a reader slow to drain it,
 // or gone, holds no window.
 @(private)
-wl_fd_send :: proc(fd: i32, data: []u8) {
-	Send :: struct { fd: i32, data: []u8 }
-	s, _ := memory.new(Send, os.heap_allocator())
-	s^    = {fd, (slice.clone(data, os.heap_allocator()) or_else nil)}
-	thread.create_and_start_with_poly_data(s, proc(s: ^Send) {
-			defer {
-				posix.close(posix.FD(s.fd))
-				memory.free(s.data, os.heap_allocator())
-				memory.free(s, os.heap_allocator())
-			}
+wl_fd_send :: proc(fd: i32, data: []u8, offer: ^Clipboard_Linux_Offer = nil) {
+	Send :: struct { fd: i32, data: []u8, offer: ^Clipboard_Linux_Offer }
+	s := Send {.fd, .data, .offer}
+	if offer != nil {
+		clipboard_linux_offer_retain(offer)
+	} else {
+		s.data = slice.clone(data, os.heap_allocator()) or {
+			posix.close(posix.FD(fd))
+			return
+		}
+	}
+	release :: proc(s: Send) {
+		posix.close(posix.FD(s.fd))
+		if s.offer != nil {
+			clipboard_linux_offer_release(s.offer)
+		} else {
+			memory.free(s.data, os.heap_allocator())
+		}
+	}
+	worker := thread.create_and_start_with_poly_data(s, proc(s: Send) {
+			defer release(s)
 			if flags := posix.fcntl(posix.FD(s.fd), posix.F_GETFL); flags >= 0 && flags & WL_O_NONBLOCK != 0 {
 				posix.fcntl(posix.FD(s.fd), posix.F_SETFL, int(flags &~ WL_O_NONBLOCK))
 			}
@@ -150,6 +165,7 @@ wl_fd_send :: proc(fd: i32, data: []u8) {
 				off += n
 			}
 		}, self_cleanup = true)
+	if worker == nil { release(s) }
 }
 
 // Protocol tables for ext-data-control-v1 (0) and zwlr-data-control-unstable-v1 (1): identical opcodes & signatures,

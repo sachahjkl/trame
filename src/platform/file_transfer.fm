@@ -1,0 +1,117 @@
+#module platform
+
+#import "base:target"
+base :: #import "../base"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+filepath :: #import "std:path"
+#import "std:strings"
+
+Prepared_Drag :: struct {
+	data:   Drag_Data,
+	native: Prepared_Drag_Native,
+	used:   bool,
+}
+
+Prepared_Clipboard :: struct {
+	data:    Drag_Data,
+	content: Clipboard_Content,
+	native:  Prepared_Clipboard_Native,
+}
+
+@(private)
+prepared_file_data :: proc(paths: []string) -> (data: Drag_Data, ok: bool) {
+	if base.on_interface_thread() || len(paths) == 0 do return
+
+	for path in paths {
+		if !filepath.is_absolute(path) || strings.contains(path, "\x00") do return
+	}
+
+	return packed_file_data(paths)
+}
+
+@(private)
+packed_file_data :: proc(paths: []string) -> (data: Drag_Data, ok: bool) {
+	heap      := os.heap_allocator()
+	data.files = collections.array_make(string, len(paths), heap)
+	if data.files.capacity < len(paths) || collections.append_slice(&data.files, paths) != nil {
+		collections.destroy(&data.files)
+		return {}, false
+	}
+	drag_pack_paths(&data, heap)
+	if data.file_bytes == nil do return {}, false
+	data.file_allocator = heap
+	return data, true
+}
+
+drag_prepare_files :: proc(paths: []string) -> (batch: Prepared_Drag, ok: bool) {
+	batch.data = prepared_file_data(paths) or_return
+	#if target.OS == .Darwin || target.OS == .Linux || target.OS == .Windows {
+		if prepared_drag_build(&batch) do return batch, true
+	}
+	drag_prepared_destroy(&batch)
+	return
+}
+
+drag_prepared_destroy :: proc(batch: ^Prepared_Drag) {
+	if batch == nil || batch.data.file_bytes == nil do return
+	ctx := context; ctx.allocator = os.heap_allocator(); context = ctx
+	#if target.OS == .Darwin || target.OS == .Linux || target.OS == .Windows { prepared_drag_release(batch) }
+	drag_data_destroy(&batch.data)
+	batch^ = {}
+}
+
+drag_start_prepared :: proc(w: ^Window, batch: ^Prepared_Drag, allowed: Drop_Effects, image: Maybe(Drag_Image) = nil, carry: Drag_Carry = Drag_Carry {}) -> (effect: Maybe(Drop_Effect), ok: bool) {
+	if w == nil || batch == nil || batch.data.file_bytes == nil || batch.used || allowed == {} do return
+	batch.used = true
+	#if target.OS == .Darwin || target.OS == .Linux || target.OS == .Windows {
+		return prepared_drag_start(w, batch, allowed, image, carry)
+	} else { return }
+}
+
+clipboard_prepare_files :: proc(paths: []string, cut: bool = false, text: string = "", source: string = "") -> (batch: Prepared_Clipboard, ok: bool) {
+	batch.data = prepared_file_data(paths) or_return
+	defer if !ok { clipboard_prepared_destroy(&batch) }
+	heap := os.heap_allocator()
+	batch.data.text      = strings.clone(text, heap) or { return }
+	batch.content        = {files = collections.to_slice(&batch.data.files), files_cut = cut, text = batch.data.text}
+	batch.content.source = strings.clone(source, heap) or { return }
+	#if target.OS == .Darwin || target.OS == .Linux {
+		ok = prepared_clipboard_build(&batch)
+	} else #if target.OS == .Windows { ok = true }
+	return
+}
+
+clipboard_prepared_destroy :: proc(batch: ^Prepared_Clipboard) {
+	if batch == nil do return
+	ctx := context; ctx.allocator = os.heap_allocator(); context = ctx
+	#if target.OS == .Darwin || target.OS == .Linux { prepared_clipboard_release(batch) }
+	memory.free(batch.content.source, context.allocator)
+	drag_data_destroy(&batch.data)
+	batch^ = {}
+}
+
+@(nonblocking)
+clipboard_set_prepared :: proc(w: ^Window, batch: ^Prepared_Clipboard) -> bool {
+	if w == nil || batch == nil || batch.data.file_bytes == nil do return false
+	#if target.OS == .Windows {
+		if !clipboard_submit_prepared(w.offscreen, batch) do return false
+	} else #if target.OS == .Linux || target.OS == .Darwin {
+		write := batch^
+		#if target.OS == .Darwin {
+			if write.content.source == "" {
+				write.content.source = strings.clone(w.clip_source, os.heap_allocator()) or { return false }
+			}
+		}
+		if !clip_command_add(w, { prepared = write }) {
+			if batch.content.source == "" { memory.free(write.content.source, os.heap_allocator()) }
+			return false
+		}
+	} else { return false }
+	batch^ = {}
+	return true
+}
+
+#if target.OS != .Linux && target.OS != .Darwin { @(private) Prepared_Clipboard_Native :: struct {} }
+#if target.OS != .Linux && target.OS != .Darwin && target.OS != .Windows { @(private) Prepared_Drag_Native :: struct {} }

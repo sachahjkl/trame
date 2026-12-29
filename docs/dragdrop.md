@@ -89,6 +89,16 @@ AppKit shows a document icon. Outgoing drags can carry multiple files, UTF-8 tex
 Custom MIME entries use the private pasteboard type `software.froment.trame.drag-entries` and the shared drag codec.
 Give AppKit prepared data. The drag does not read files, write temporary files or change the general clipboard.
 
+### Large file selections
+
+Prepare the paths on a worker with `batch, ok := platform.drag_prepare_files(paths)`.
+The `Prepared_Drag` owns the paths in `batch.data.files`. Keep the batch alive across nested frames.
+Before starting the drag, check the window, the selection version and the original pointer gesture.
+On the window thread, call `platform.drag_start_prepared(win, &batch, allowed, image, carry)` once.
+The last two arguments are optional. The result has the same meaning as `drag_start`.
+After the call returns, release the batch on a worker with `platform.drag_prepared_destroy(&batch)`.
+Also release unused batches when the gesture ends early or the selection changes.
+
 ### A box dragged out (`ui.Drag_Out`)
 
 A cell, a card or a row whose file (or text) goes to another program by a drag: the press past the threshold, one drag

@@ -40,6 +40,7 @@ Fake_Drag_Reply :: enum u8 {
 	Cancel,
 	Drop_Move,
 	Local_Escape,
+	Local_Prepared,
 }
 
 @(private = "file")
@@ -66,6 +67,7 @@ Fake_Wl_Server :: struct {
 	offer_destroys:         int,
 	foreign_receives:       int,
 	early_toplevel_destroy: bool,
+	offered_uris: bool,
 }
 
 @(private = "file")
@@ -256,6 +258,11 @@ fake_wl_server_proc :: proc(data: rawptr) {
 			case .Cancel, .Drop_Move:
 				icon_wait = icon != 0
 				if !icon_wait { fake_drag_reply(c, data_source_id, s.reply) }
+			case .Local_Prepared:
+				drag_surface = endian.unchecked_get_u32_le(body[4:])
+				fake_local_offer(c, dd_id, drag_surface, &next_offer, string(drag_mime[:drag_mime_len]), mime = WL_MIME_URIS)
+				fake_send_msg(c, dd_id, 4, {})
+				fake_drag_reply(c, data_source_id, .Drop_Move)
 			case .Local_Escape:
 				drag_count  += 1
 				drag_surface = endian.unchecked_get_u32_le(body[4:])
@@ -277,10 +284,11 @@ fake_wl_server_proc :: proc(data: rawptr) {
 					fake_send_msg(c, data_source_id, 4, {})
 				}
 			}
-		case s.reply == .Local_Escape && data_source_id != 0 && obj == data_source_id && opcode == 0:
+		case data_source_id != 0 && obj == data_source_id && opcode == 0:
 			length := int(endian.unchecked_get_u32_le(body)) - 1
 			if length <= 0 || length > len(drag_mime) do continue
 			mime := string(body[4:4 + length])
+			if mime == WL_MIME_URIS { s.offered_uris = true }
 			if strings.has_prefix(mime, "application/x-trame-wayland-drag-") {
 				copy(drag_mime[:], mime)
 				drag_mime_len = length
@@ -309,7 +317,7 @@ fake_wl_server_proc :: proc(data: rawptr) {
 				first_offer_ended = true
 				if data_source_id != 0 { fake_send_msg(c, data_source_id, 2, {}) }
 			}
-		case s.reply == .Local_Escape && obj >= 0xff000000 && obj < next_offer && opcode == 3:
+		case obj >= 0xff000000 && obj < next_offer && opcode == 3:
 			s.offer_finishes += 1
 		case:
 			// Check xdg_surface.get_toplevel and wl_surface.commit for role configuration.
@@ -340,11 +348,11 @@ fake_drag_reply :: proc(fd: posix.FD, source: u32, reply: Fake_Drag_Reply) {
 }
 
 @(private = "file")
-fake_local_offer :: proc(fd: posix.FD, device, surface: u32, next: ^u32, tag: string, x: u32 = 10) {
+fake_local_offer :: proc(fd: posix.FD, device, surface: u32, next: ^u32, tag: string, x: u32 = 10, mime: string = WL_MIME_TEXT2) {
 	offer := next^
 	next^ += 1
 	fake_send_msg(fd, device, 0, {offer})
-	fake_send_string_msg(fd, offer, 0, {}, "text/plain")
+	fake_send_string_msg(fd, offer, 0, {}, mime)
 	if tag != "" { fake_send_string_msg(fd, offer, 0, {}, tag) }
 	fake_send_msg(fd, offer, 1, {WL_DND_ACTION_COPY | WL_DND_ACTION_MOVE})
 	fake_send_msg(fd, offer, 2, {WL_DND_ACTION_COPY})
@@ -372,6 +380,8 @@ Fake_Client_Run :: struct {
 	late_events:  int,
 	foreign_drop: bool,
 	received_local_data: bool,
+	prepared, prepared_store_cleared: bool,
+	batch: Drop_Batch,
 }
 
 @(private = "file")
@@ -408,7 +418,7 @@ run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Dr
 		}
 	}
 
-	cli = Fake_Client_Run {.carry_self, .dpi_scale, .grab, .image, local = reply == .Local_Escape}
+	cli = Fake_Client_Run {.carry_self, .dpi_scale, .grab, .image, local = reply == .Local_Escape, prepared = reply == .Local_Prepared}
 	client := thread.create_and_start_with_data(rawptr(&cli), proc(data: rawptr) {
 			_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 			c   := (^Fake_Client_Run)(data)
@@ -426,6 +436,8 @@ run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Dr
 				k := xkb_lib()
 				wlc.xkb_keymap = k.keymap_new_from_names(wlc.xkb_ctx, nil, XKB_KEYMAP_COMPILE_NO_FLAGS)
 				wlc.xkb_state  = k.state_new(wlc.xkb_keymap)
+			}
+			if c.local || c.prepared {
 				drop_target_enable(src, true)
 				drop_sync_set(src, proc(user: rawptr, w: ^Window, ev: Event) -> Maybe(Drop_Effect) {
 						c := (^Fake_Client_Run)(user)
@@ -434,6 +446,10 @@ run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Dr
 							c.kind_count += 1
 						}
 						if ev.kind == .Drop {
+							if c.prepared {
+								c.batch = drop_data_take(w, ev.drop_offer)
+								return .Move
+							}
 							c.received_local_data = drop_data(w).text == "tab"
 							return .Copy if .Ctrl in ev.mods else .Move
 						}
@@ -455,7 +471,18 @@ run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Dr
 				user      = c,
 				cancelled = &c.cancelled,
 			}
-			c.drag_effect, c.drag_ok = drag_start(src, d, {.Move}, c.image, carry)
+			if c.prepared {
+				p, ok := drag_prepare_files({"/source/a b.%", "/source/é"})
+				if ok {
+					src.buttons_down         = {.Left}
+					wlc.button_serial        = 1
+					c.drag_effect, c.drag_ok = drag_start_prepared(src, &p, {.Copy, .Move}, c.image, carry)
+					drag_prepared_destroy(&p)
+					c.prepared_store_cleared = wlc.drag.prepared == nil && wlc.drag.data.files.count == 0
+				}
+			} else {
+				c.drag_effect, c.drag_ok = drag_start(src, d, {.Move}, c.image, carry)
+			}
 			if c.local {
 				// A stale local offer and an independent foreign offer can follow the source's destruction.
 				start := time.monotonic_now()
@@ -507,6 +534,70 @@ run_fake_wayland_drag :: proc(t: ^testing.T, advertise_tdm: bool, reply: Fake_Dr
 	thread.join(server)
 	thread.destroy(server)
 	return srv, cli
+}
+
+@(test)
+wayland_prepared_drop_outlives_the_drag :: proc(t: ^testing.T) {
+	if !wayland_lib().ok do return
+	srv, cli := run_fake_wayland_drag(t, false, .Local_Prepared, true, 1, {})
+	defer drop_batch_destroy(&cli.batch)
+	testing.expect(t, srv.offered_uris)
+	testing.expect_value(t, srv.offer_finishes, 1)
+	testing.expect(t, cli.drag_ok && cli.prepared_store_cleared)
+	if !testing.expect_value(t, cli.batch.data.files.count, 2) do return
+	testing.expect_value(t, cli.batch.data.files.data[0], "/source/a b.%")
+	testing.expect_value(t, cli.batch.data.files.data[1], "/source/é")
+}
+
+@(test)
+wayland_prepared_pipe_outlives_the_drag :: proc(t: ^testing.T) {
+	PATH :: "/source/a b.%é"
+	LINE :: "file:///source/a%20b.%25%C3%A9\r\n"
+	paths: [8192]string
+
+	for &path in paths { path = PATH }
+
+	p, ok := drag_prepare_files(paths)
+	if !testing.expect(t, ok) do return
+	defer drag_prepared_destroy(&p)
+	fds: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&fds) == 0) do return
+	defer posix.close(fds[0])
+
+	wlc.drag.prepared = &p.native
+	wl_write_drag_flavour(i32(fds[1]), WL_MIME_URIS)
+	wlc.drag.prepared = nil
+	drag_prepared_destroy(&p)
+
+	part: [8192]u8
+	total := 0
+	start := time.monotonic_now()
+	eof   := false
+
+	for time.duration_seconds(time.monotonic_since(start)) < 5 {
+		if poll_fd_wait(i32(fds[0]), 100) <= 0 do continue
+		n := posix.read(fds[0], raw_data(part[:]), len(part))
+		if n == 0 { eof = true; break }
+		if !testing.expect(t, n > 0) do return
+
+		for b, i in part[:n] {
+			if b != LINE[(total + i) % len(LINE)] { testing.expect(t, false, "URI bytes have changed"); return }
+		}
+
+		total += n
+	}
+
+	testing.expect(t, eof)
+	testing.expect_value(t, total, len(paths) * len(LINE))
+}
+
+@(test)
+prepared_uris_reject_invalid_paths :: proc(t: ^testing.T) {
+	for invalid in ([]string { "", "relative/path", "/bad\x00path" }) {
+		p, ok := drag_prepare_files({"/valid", invalid})
+		drag_prepared_destroy(&p)
+		testing.expect(t, !ok)
+	}
 }
 
 @(test)

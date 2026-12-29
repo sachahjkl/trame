@@ -1,0 +1,93 @@
+#+build windows
+#module platform
+
+#import "std:collections"
+#import "std:sys/windows"
+#import "std:testing"
+#import "std:text/utf16"
+#import "std:threads"
+
+@(test)
+windows_prepared_file_drag_runs_offscreen :: proc(t: ^testing.T) {
+	paths := []string {"C:\\Archives\\2026.txt", "C:\\dossier é\\fusée 🚀.txt", "\\\\serveur\\partage\\fin.txt"}
+	Preparation :: struct { paths: []string, batch: Prepared_Drag, ok: bool }
+	work := Preparation {.paths}
+	worker := threads.create_and_start_with_poly_data(&work, proc(work: ^Preparation) {
+			work.batch, work.ok = drag_prepare_files(work.paths)
+		})
+	threads.join(worker)
+	threads.destroy(worker)
+	p := &work.batch
+	defer drag_prepared_destroy(p)
+	if !testing.expect(t, work.ok) do return
+
+	w := open_window_offscreen("prepared file drag", {200, 150})
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	_, unplanned := prepared_drag_start(w, p, {.Copy}, nil, {})
+	testing.expect(t, !unplanned)
+	testing.expect(t, p.native.files != nil)
+
+	drop_sync_set(w, proc(_: rawptr, _: ^Window, _: Event) -> Maybe(Drop_Effect) { return .Copy }, nil)
+	_ = drag_script(w, []Drag_Step {{pos = {30, 30}}, {pos = {40, 40}}})
+	effect, ok := drag_start_prepared(w, p, {.Copy, .Move})
+	testing.expect(t, ok)
+	testing.expect_value(t, effect, Drop_Effect.Copy)
+	testing.expect(t, p.native.files == nil)
+	data := drop_data(w)
+	if !testing.expect(t, data != nil) do return
+	if testing.expect_value(t, data.files.count, len(paths)) {
+		for path, i in paths { testing.expect_value(t, data.files.data[i], path) }
+	}
+}
+
+@(test)
+windows_prepared_file_drag_encodes_one_complete_medium :: proc(t: ^testing.T) {
+	expected := utf16.literal("\\\\serveur\\Archives\\deuxième 🚀.txt")
+	p: Prepared_Drag
+	p.data.files = collections.array_make(string, 2, context.temp_allocator)
+	defer collections.destroy(&p.data.files)
+	defer prepared_drag_release(&p)
+	_ = collections.append(&p.data.files, "C:\\Archives\\premier.txt")
+	_ = collections.append(&p.data.files, "C:\\Archives\\avant\x00après.txt")
+	testing.expect(t, !prepared_drag_build(&p))
+	testing.expect(t, p.native.files == nil)
+	p.data.files.data[1] = "\\\\serveur\\Archives\\deuxième 🚀.txt"
+	if !testing.expect(t, prepared_drag_build(&p)) do return
+	hdrop := windows.HDROP(p.native.files)
+	testing.expect_value(t, windows.DragQueryFileW(hdrop, DRAG_QUERY_FILE_COUNT, nil, 0), u32(2))
+	got: [len(expected)]u16
+	n := windows.DragQueryFileW(hdrop, 1, windows.wstring(raw_data(got[:])), u32(len(got)))
+	testing.expect_value(t, n, u32(len(expected) - 1))
+	testing.expect_value(t, got, expected)
+}
+
+@(test)
+windows_prepared_file_drag_transfers_one_complete_medium :: proc(t: ^testing.T) {
+	paths := []string {"C:\\Archives\\premier.txt", "C:\\Archives\\deuxième.txt"}
+	p: Prepared_Drag
+	p.data.files = collections.array_make(string, len(paths), context.temp_allocator)
+	defer collections.destroy(&p.data.files)
+	defer prepared_drag_release(&p)
+	_ = collections.append_slice(&p.data.files, paths)
+	if !testing.expect(t, prepared_drag_build(&p)) do return
+	if !testing.expect(t, dragdrop_thread_init()) do return
+	obj := make_data_object({}, &p.native.files)
+	if !testing.expect(t, obj != nil) do return
+	defer obj.vt.Release(obj)
+
+	// A target can read from the COM object after the source has disposed of its preparation.
+	obj.vt.AddRef(obj)
+	obj.vt.Release(obj)
+	prepared_drag_release(&p)
+
+	for _ in 0..<2 {
+		data: Drag_Data
+		read_files(obj, &data)
+		defer drag_data_destroy(&data)
+		if testing.expect_value(t, data.files.count, 2) {
+			testing.expect_value(t, data.files.data[0], p.data.files.data[0])
+			testing.expect_value(t, data.files.data[1], p.data.files.data[1])
+		}
+	}
+}

@@ -7,6 +7,7 @@ time :: #import "std:temporal"
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
+#import "std:strings"
 #import "std:threads"
 
 // A pipe for a read of the clipboard: ours does not wait, the owner's end is a pipe as it is (blocking). Both ends non-blocking,
@@ -50,4 +51,54 @@ a_large_flavour_is_sent_whole_through_a_non_blocking_pipe :: proc(t: ^testing.T)
 
 	testing.expect_value(t, got.count, len(data))
 	testing.expect(t, string(collections.to_slice(&got)) == string(data), "as it was")
+}
+
+@(test)
+prepared_clipboard_publishes_offscreen_in_queue_order :: proc(t: ^testing.T) {
+	w := open_window_offscreen("Prepared clipboard", {1, 1})
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	defer clip_store_put({})
+	path      := [8]u8 {'/', 't', 'm', 'p', '/', 'a', ' ', '#'}
+	batch, ok := clipboard_prepare_files({string(path[:]), "/tmp/é"}, cut = true, text = "files")
+	if !testing.expect(t, ok) do return
+	defer clipboard_prepared_destroy(&batch)
+	uris, gnome := batch.native.uris, batch.native.gnome
+	if !testing.expect(t, clipboard_set_prepared(w, &batch)) do return
+	first  := clipboard_request(w, .Text)
+	path[5] = 'b'
+	events := poll_events(w, false)
+	if !testing.expect_value(t, len(events), 1) do return
+	testing.expect_value(t, events[0].clipboard.id, first)
+	testing.expect_value(t, events[0].clipboard.text, "files")
+	testing.expect(t, clipboard_files_cut(w))
+	sync_lock_clip()
+	defer sync_unlock_clip()
+	testing.expect_value(t, clip.files[0], "/tmp/a #")
+	testing.expect(t, raw_data(clip_uris_locked()) == raw_data(uris))
+	testing.expect(t, raw_data(clip_gnome_files_locked()) == raw_data(gnome))
+	testing.expect_value(t, clip_uris_locked(), "file:///tmp/a%20%23\r\nfile:///tmp/%C3%A9\r\n")
+	testing.expect_value(t, clip_gnome_files_locked(), "cut\nfile:///tmp/a%20%23\nfile:///tmp/%C3%A9")
+}
+
+@(test)
+prepared_wayland_send_survives_clipboard_replacement :: proc(t: ^testing.T) {
+	w := open_window_offscreen("Prepared clipboard send", {1, 1})
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	defer clip_store_put({})
+	text      := strings.repeat("old text\n", 1 << 17, context.temp_allocator) or { testing.expect(t, false, "allocate text"); return }
+	batch, ok := clipboard_prepare_files({"/tmp/file"}, text = text)
+	if !testing.expect(t, ok) do return
+	defer clipboard_prepared_destroy(&batch)
+	if !testing.expect(t, clipboard_set_prepared(w, &batch)) do return
+	_ = poll_events(w, false)
+	fds: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&fds) == 0) do return
+	wl_write_clip_flavour(i32(fds[1]), WL_MIME_TEXT)
+	set_clipboard(w, "new text")
+	data := wl_pipe_read_all(fds[0], context.temp_allocator)
+	testing.expect_value(t, len(data), len(text))
+	testing.expect(t, string(data) == text)
+	testing.expect_value(t, get_clipboard(w, context.temp_allocator), "new text")
 }

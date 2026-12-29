@@ -27,6 +27,12 @@ drag_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
 }
 
 @(private)
+Prepared_Drag_Native :: struct {
+	items, icon: rawptr,
+	script_data: Drag_Data,
+}
+
+@(private)
 Dnd_State :: struct {
 	using offers:   Dnd_Offers,
 	allowed:        Drop_Effects,
@@ -328,19 +334,29 @@ darwin_drag_item_bytes :: proc(item: rawptr, kind: string, bytes: []u8) -> bool 
 }
 
 @(private = "file")
-darwin_drag_items :: proc(w: ^Window, event, writers: rawptr) -> rawptr {
-	items    := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
+darwin_drag_frame :: proc(w: ^Window, event: rawptr) -> Darwin_Rect {
 	location := darwin_point(event, darwin_sel("locationInWindow"))
 	at       := darwin_point_object(w.native.view, darwin_sel("convertPoint:fromView:"), location, nil)
-	icon     := darwin_with_object(darwin_class("NSImage"), darwin_sel("imageNamed:"), darwin_string("NSMultipleDocuments"))
-	frame := Darwin_Rect {origin = {at.x - DARWIN_DRAG_ICON_POINTS / 2, at.y - DARWIN_DRAG_ICON_POINTS / 2},
+	return {origin = {at.x - DARWIN_DRAG_ICON_POINTS / 2, at.y - DARWIN_DRAG_ICON_POINTS / 2},
 		size = {DARWIN_DRAG_ICON_POINTS, DARWIN_DRAG_ICON_POINTS}}
+}
+
+@(private = "file")
+darwin_drag_icon :: proc() -> rawptr {
+	return darwin_with_object(darwin_class("NSImage"), darwin_sel("imageNamed:"), darwin_string("NSMultipleDocuments"))
+}
+
+@(private = "file")
+darwin_drag_items :: proc(writers: rawptr, frame: Maybe(Darwin_Rect), icon: rawptr) -> rawptr {
+	items := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
 
 	for i in 0..<darwin_unsigned(writers, darwin_sel("count")) {
 		writer := darwin_at_index(writers, darwin_sel("objectAtIndex:"), i)
 		item   := darwin_with_object(darwin_object(darwin_class("NSDraggingItem"), darwin_sel("alloc")), darwin_sel("initWithPasteboardWriter:"), writer)
 		if item == nil do return nil
-		darwin_set_drag_frame(item, darwin_sel("setDraggingFrame:contents:"), frame, icon)
+		if rect, present := frame.?; present {
+			darwin_set_drag_frame(item, darwin_sel("setDraggingFrame:contents:"), rect, icon)
+		}
 		darwin_set_object(items, darwin_sel("addObject:"), item)
 		darwin_release(item)
 	}
@@ -348,37 +364,83 @@ darwin_drag_items :: proc(w: ^Window, event, writers: rawptr) -> rawptr {
 	return items
 }
 
-drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image) = nil, carry: Drag_Carry = Drag_Carry {}) -> (effect: Maybe(Drop_Effect), ok: bool) {
-	if w == nil || drag_sending(w) || allowed == {} do return nil, false
-	d       := dnd_state(w)
-	steps   := d.script
-	d.script = {}
-	defer collections.destroy(&steps)
-	d.image_held = false
-	if steps.count > 0 {
-		if drag_data_empty(data) do return nil, false
-		if preview, has := image.?; has && drag_image_valid(preview) {
-			d.image_held, d.image_size, d.image_offset = true, preview.size, preview.offset
-		}
-		d.sending = true
-		defer d.sending = false
-		return darwin_script_drag(w, data, allowed, collections.to_slice(&steps)), true
-	}
-	if w.native.view == nil || drag_data_empty(data) do return nil, false
+@(private)
+prepared_drag_build :: proc(p: ^Prepared_Drag) -> bool {
+	if p.data.files.count == 0 do return false
 	pool := darwin_pool_push()
 	defer darwin_pool_pop(pool)
-	event := darwin_retain(w.drag_event)
-	defer darwin_release(event)
+	writers := darwin_drag_writers(p.data)
+	if writers == nil do return false
+	items := darwin_drag_items(writers, nil, nil)
+	if darwin_unsigned(items, darwin_sel("count")) < uint(p.data.files.count) do return false
+	script_data := packed_file_data(collections.to_slice(&p.data.files)) or_return
+	p.native     = {darwin_retain(items), darwin_retain(darwin_drag_icon()), script_data}
+	return true
+}
+
+@(private)
+prepared_drag_release :: proc(p: ^Prepared_Drag) {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_release(p.native.items)
+	darwin_release(p.native.icon)
+	drop_destroy_data(&p.native.script_data, os.heap_allocator())
+	p.native = {}
+}
+
+@(private)
+darwin_live_drag_event :: proc(w: ^Window) -> rawptr {
+	event   := w.drag_event
 	kind    := darwin_unsigned(event, darwin_sel("type"))
 	buttons := darwin_unsigned(darwin_class("NSEvent"), darwin_sel("pressedMouseButtons"))
 	if (kind != DARWIN_LEFT_MOUSE_DOWN && kind != DARWIN_LEFT_MOUSE_DRAGGED) ||
-	buttons & DARWIN_LEFT_MOUSE_MASK == 0 || darwin_object(event, darwin_sel("window")) != w.native.window do return nil, false
+	buttons & DARWIN_LEFT_MOUSE_MASK == 0 || darwin_object(event, darwin_sel("window")) != w.native.window do return nil
+	return darwin_retain(event)
+}
+
+@(private)
+prepared_drag_start :: proc(w: ^Window, p: ^Prepared_Drag, allowed: Drop_Effects, image: Maybe(Drag_Image), carry: Drag_Carry) -> (effect: Maybe(Drop_Effect), ok: bool) {
+	if w == nil || p == nil || allowed == {} || p.native.items == nil || !dragdrop_thread_init() do return nil, false
+	if drag_sending(w) do return nil, false
+	if w.dnd != nil && w.dnd.script.count > 0 {
+		return darwin_start_script(w, p.data, allowed, image, &p.native.script_data)
+	}
+	if w.native.view == nil || .Left not_in w.buttons_down do return nil, false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	event := darwin_live_drag_event(w)
+	if event == nil do return nil, false
+	defer darwin_release(event)
+	// AppKit can draw one image for the batch while keeping each file addressable in the pasteboard.
+	first := darwin_object(p.native.items, darwin_sel("firstObject"))
+	darwin_set_drag_frame(first, darwin_sel("setDraggingFrame:contents:"), darwin_drag_frame(w, event), p.native.icon)
+	return darwin_run_drag(w, p.native.items, event, allowed, carry)
+}
+
+drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image) = nil, carry: Drag_Carry = Drag_Carry {}) -> (effect: Maybe(Drop_Effect), ok: bool) {
+	if w == nil || drag_sending(w) || allowed == {} do return nil, false
+	d := dnd_state(w)
+	d.image_held = false
+	if d.script.count > 0 do return darwin_start_script(w, data, allowed, image, nil)
+	if w.native.view == nil || drag_data_empty(data) do return nil, false
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	event := darwin_live_drag_event(w)
+	if event == nil do return nil, false
+	defer darwin_release(event)
 	writers := darwin_drag_writers(data)
 	if writers == nil do return nil, false
-	items := darwin_drag_items(w, event, writers)
+	items := darwin_drag_items(writers, darwin_drag_frame(w, event), darwin_drag_icon())
 	if darwin_unsigned(items, darwin_sel("count")) == 0 do return nil, false
+	return darwin_run_drag(w, items, event, allowed, carry)
+}
+
+@(private = "file")
+darwin_run_drag :: proc(w: ^Window, items, event: rawptr, allowed: Drop_Effects, carry: Drag_Carry) -> (Maybe(Drop_Effect), bool) {
+	d := dnd_state(w)
 	d.sending, d.finished, d.source_allowed, d.source_effect = true, false, allowed, nil
 	d.local_frame_pending = false
+	d.image_held = false
 	defer d.sending = false
 	was_pumping       := darwin_app.pumping
 	darwin_app.pumping = true
@@ -400,7 +462,23 @@ drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Ma
 }
 
 @(private = "file")
-darwin_script_drag :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, steps: []Drag_Step) -> Maybe(Drop_Effect) {
+darwin_start_script :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Maybe(Drag_Image), prepared: ^Drag_Data) -> (Maybe(Drop_Effect), bool) {
+	d       := w.dnd
+	steps   := d.script
+	d.script = {}
+	defer collections.destroy(&steps)
+	d.image_held = false
+	if drag_data_empty(data) do return nil, false
+	if preview, has := image.?; has && drag_image_valid(preview) {
+		d.image_held, d.image_size, d.image_offset = true, preview.size, preview.offset
+	}
+	d.sending = true
+	defer d.sending = false
+	return darwin_script_drag(w, data, allowed, collections.to_slice(&steps), prepared), true
+}
+
+@(private = "file")
+darwin_script_drag :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, steps: []Drag_Step, prepared: ^Drag_Data) -> Maybe(Drop_Effect) {
 	d := w.dnd
 	if d.over { _ = darwin_dispatch_drop(w, w, .Drop_Leave) }
 
@@ -411,7 +489,7 @@ darwin_script_drag :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, s
 		first, second := drag_script_calls(d.over, inside, i == len(steps) - 1)
 		switch first {
 		case .Enter:
-			drop_begin(d, drag_data_copy(data, d.allocator, true))
+			drop_begin(d, prepared == nil ?drag_data_copy(data, d.allocator, true): Drag_Data {})
 			d.effect = drop_effect_for(d.allowed, step.mods)
 			_        = darwin_dispatch_drop(w, w, .Drop_Enter)
 		case .Over: _ = darwin_dispatch_drop(w, w, .Drop_Over)
@@ -420,6 +498,12 @@ darwin_script_drag :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, s
 		}
 		if second == .Drop {
 			if darwin_drop_mask(d.effect, d.allowed) != 0 {
+				if prepared != nil {
+					offer := d.data.offer
+					drop_destroy_data(&d.data, d.allocator)
+					d.data, prepared^ = prepared^, {}
+					d.data.offer      = offer
+				}
 				effect := darwin_dispatch_drop(w, w, .Drop)
 				if darwin_drop_mask(effect, d.allowed) != 0 do return effect
 				return nil
