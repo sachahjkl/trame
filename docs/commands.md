@@ -1,5 +1,9 @@
 # Commands: keys, palette and the sheet of the keys
 
+Before selecting an interface state, pass the editor's views to `ui.palette_is_open(&palette, &views)` and
+`ui.shortcuts_sheet_is_open(&sheet, &views)`. This also lets a menu query another editor without changing the selected state.
+During a build, omit the second argument to query the current views.
+
 A program names each of its commands once, in a table of `ui.Command`: its id, its label, its group and its keys. The
 same table gives the key handling, the shortcut of a menu's line, a tooltip's text, the command palette and the sheet of
 the keys: they cannot disagree. The person sets keys and aliases of their own from the palette (`ui.Keymap`, below):
