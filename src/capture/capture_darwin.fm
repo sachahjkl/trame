@@ -1,0 +1,252 @@
+#+build darwin
+#module capture
+
+#import "std:collections"
+#import "std:memory"
+fmt :: #import "std:format"
+time :: #import "std:temporal"
+
+@(private = "file") capture_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+@(private = "file") capture_cg :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+@(private = "file") capture_cf :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") capture_cm :: #foreign "/System/Library/Frameworks/CoreMedia.framework/Versions/A/CoreMedia"
+@(private = "file") capture_cv :: #foreign "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo"
+
+@(private = "file") Darwin_Capture_Bounds :: struct { x, y, width, height: f64 }
+
+#foreign capture_objc {
+	@(private = "file", link_name = "objc_getClass") capture_class :: proc "c" (name: cstring) -> rawptr ---
+	@(private = "file", link_name = "object_getClass") capture_metaclass :: proc "c" (object: rawptr) -> rawptr ---
+	@(private = "file", link_name = "class_respondsToSelector") capture_responds :: proc "c" (class, selector: rawptr) -> bool ---
+	@(private = "file", link_name = "sel_registerName") capture_sel :: proc "c" (name: cstring) -> rawptr ---
+	@(private = "file", link_name = "objc_autoreleasePoolPush") capture_pool_push :: proc "c" () -> rawptr ---
+	@(private = "file", link_name = "objc_autoreleasePoolPop") capture_pool_pop :: proc "c" (pool: rawptr) ---
+	@(private = "file", link_name = "objc_retain") capture_object_retain :: proc "c" (object: rawptr) -> rawptr ---
+	@(private = "file", link_name = "objc_release") capture_object_release :: proc "c" (object: rawptr) ---
+	@(private = "file", link_name = "objc_msgSend") capture_object :: proc "c" (receiver, selector: rawptr) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") capture_object_pair :: proc "c" (receiver, selector, first, second: rawptr) -> rawptr ---
+	@(private = "file", link_name = "objc_msgSend") capture_display_id :: proc "c" (receiver, selector: rawptr) -> u32 ---
+	@(private = "file", link_name = "objc_msgSend") capture_float :: proc "c" (receiver, selector: rawptr) -> f32 ---
+	@(private = "file", link_name = "objc_msgSend") capture_set_uint :: proc "c" (receiver, selector: rawptr, value: uint) ---
+	@(private = "file", link_name = "objc_msgSend") capture_set_u32 :: proc "c" (receiver, selector: rawptr, value: u32) ---
+	@(private = "file", link_name = "objc_msgSend") capture_set_bool :: proc "c" (receiver, selector: rawptr, value: bool) ---
+	@(private = "file", link_name = "objc_msgSend") capture_set_object :: proc "c" (receiver, selector, value: rawptr) ---
+	@(private = "file", link_name = "objc_msgSend") capture_shareable :: proc "c" (receiver, selector: rawptr, exclude_desktop, onscreen_only: bool, completion: rawptr) ---
+	@(private = "file", link_name = "objc_msgSend") capture_sample :: proc "c" (receiver, selector, filter, configuration, completion: rawptr) ---
+}
+
+#foreign capture_cg {
+	@(private = "file") CGPreflightScreenCaptureAccess :: proc "c" () -> bool ---
+	@(private = "file") CGGetActiveDisplayList :: proc "c" (capacity: u32, ids: ^u32, count: ^u32) -> i32 ---
+	@(private = "file") CGDisplayIsActive :: proc "c" (id: u32) -> u32 ---
+	@(private = "file") CGDisplayBounds :: proc "c" (id: u32) -> Darwin_Capture_Bounds ---
+	@(private = "file") CGDisplayCopyDisplayMode :: proc "c" (id: u32) -> rawptr ---
+	@(private = "file") CGDisplayModeGetWidth :: proc "c" (mode: rawptr) -> uint ---
+	@(private = "file") CGDisplayModeGetPixelWidth :: proc "c" (mode: rawptr) -> uint ---
+	@(private = "file") kCGColorSpaceSRGB: rawptr
+}
+
+#foreign capture_cf {
+	@(private = "file") CFArrayGetCount :: proc "c" (array: rawptr) -> int ---
+	@(private = "file") CFArrayGetValueAtIndex :: proc "c" (array: rawptr, index: int) -> rawptr ---
+}
+
+#foreign capture_cm {
+	@(private = "file") CMSampleBufferGetImageBuffer :: proc "c" (sample: rawptr) -> rawptr ---
+}
+
+#foreign capture_cv {
+	@(private = "file") CVPixelBufferGetPixelFormatType :: proc "c" (image: rawptr) -> u32 ---
+	@(private = "file") CVPixelBufferGetWidth :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file") CVPixelBufferGetHeight :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file") CVPixelBufferGetBytesPerRow :: proc "c" (image: rawptr) -> uint ---
+	@(private = "file") CVPixelBufferGetBaseAddress :: proc "c" (image: rawptr) -> [^]u8 ---
+	@(private = "file") CVPixelBufferLockBaseAddress :: proc "c" (image: rawptr, flags: u64) -> i32 ---
+	@(private = "file") CVPixelBufferUnlockBaseAddress :: proc "c" (image: rawptr, flags: u64) -> i32 ---
+}
+
+@(private) DARWIN_CAPTURE_BGRA :: u32(0x42475241)
+@(private = "file") DARWIN_CAPTURE_READ_ONLY :: u64(1)
+@(private = "file") DARWIN_CAPTURE_TIMEOUT_NS :: i64(5_000_000_000)
+@(private = "file") DARWIN_CAPTURE_SAMPLE_SELECTOR :: cstring("captureSampleBufferWithFilter:configuration:completionHandler:")
+
+@(private)
+darwin_capture_open :: proc(s: ^Session, manager: rawptr, preflight: proc "c" () -> bool) -> Error {
+	if manager == nil do return .Unsupported
+	if !preflight() do return .Denied
+	s.backend = .ScreenCaptureKit
+	s.impl    = manager
+	return .None
+}
+
+@(private)
+platform_open :: proc(s: ^Session) -> Error {
+	manager := capture_class("SCScreenshotManager")
+	if manager != nil && !capture_responds(capture_metaclass(manager), capture_sel(DARWIN_CAPTURE_SAMPLE_SELECTOR)) {
+		manager = nil
+	}
+	return darwin_capture_open(s, manager, CGPreflightScreenCaptureAccess)
+}
+
+@(private)
+platform_close :: proc(s: ^Session) { s.impl = nil }
+
+@(private) platform_broken :: proc(_: ^Session) -> bool { return false }
+
+@(private)
+platform_outputs :: proc(s: ^Session) {
+	count: u32
+	if CGGetActiveDisplayList(0, nil, &count) != 0 || count == 0 do return
+	ids := memory.make_slice(u32, int(count), context.temp_allocator) or_else nil
+	if ids == nil do return
+	defer memory.free(ids, context.temp_allocator)
+	if CGGetActiveDisplayList(u32(len(ids)), raw_data(ids), &count) != 0 do return
+
+	for id in ids[:count] {
+		rect := darwin_capture_rect(id)
+		if rect.w <= 0 || rect.h <= 0 do continue
+		scale := darwin_capture_display_scale(id)
+		if scale <= 0 do continue
+		name := fmt.to_string("Display {}", id, allocator = s.allocator)
+		if collections.append(&s.outputs, Output { id = u64(id), .name, .rect, .scale }) != .None {
+			memory.free(name, s.allocator)
+			return
+		}
+	}
+}
+
+@(private = "file")
+darwin_capture_rect :: proc(id: u32) -> Rect {
+	bounds := CGDisplayBounds(id)
+	return {i32(bounds.x), i32(bounds.y), i32(bounds.width), i32(bounds.height)}
+}
+
+@(private = "file")
+darwin_capture_display_scale :: proc(id: u32) -> f32 {
+	mode := CGDisplayCopyDisplayMode(id)
+	if mode == nil do return 0
+	defer capture_cf_release(mode)
+	points := CGDisplayModeGetWidth(mode)
+	if points == 0 do return 0
+	return f32(CGDisplayModeGetPixelWidth(mode)) / f32(points)
+}
+
+@(private)
+platform_output :: proc(s: ^Session, id: u64, allocator: Allocator) -> (Frame, Error) {
+	if !CGPreflightScreenCaptureAccess() do return {}, .Denied
+	if id == 0 || id > u64(max(u32)) || CGDisplayIsActive(u32(id)) == 0 do return {}, .Gone
+
+	pool := capture_pool_push()
+	defer capture_pool_pop(pool)
+	deadline     := capture_deadline(0, DARWIN_CAPTURE_TIMEOUT_NS)
+	display, err := darwin_capture_find_display(u32(id), deadline)
+	if err != .None do return {}, darwin_capture_failure(u32(id), err)
+	defer capture_object_release(display)
+
+	filter := capture_object_pair(capture_object(capture_class("SCContentFilter"), capture_sel("alloc")),
+		capture_sel("initWithDisplay:excludingWindows:"), display, capture_object(capture_class("NSArray"), capture_sel("array")))
+	if filter == nil do return {}, darwin_capture_failure(u32(id), .Failed)
+	defer capture_object_release(filter)
+
+	config := capture_object(capture_class("SCStreamConfiguration"), capture_sel("new"))
+	if config == nil do return {}, .Failed
+	defer capture_object_release(config)
+	rect  := darwin_capture_rect(u32(id))
+	scale := capture_float(filter, capture_sel("pointPixelScale"))
+	width, height := f64(rect.w) * f64(scale), f64(rect.h) * f64(scale)
+	if !(width >= 1 && height >= 1 && width <= f64(max(i32) / 4) && height <= f64(max(i32))) {
+		return {}, darwin_capture_failure(u32(id), .Failed)
+	}
+	capture_set_uint(config, capture_sel("setWidth:"), uint(width + 0.5))
+	capture_set_uint(config, capture_sel("setHeight:"), uint(height + 0.5))
+	capture_set_u32(config, capture_sel("setPixelFormat:"), DARWIN_CAPTURE_BGRA)
+	capture_set_bool(config, capture_sel("setShowsCursor:"), s.cursor)
+	capture_set_object(config, capture_sel("setColorSpaceName:"), kCGColorSpaceSRGB)
+
+	completion := darwin_capture_completion_new(darwin_capture_sample_ready, sample = true)
+	if completion == nil do return {}, .Failed
+	defer capture_block_release(completion)
+	if !CGPreflightScreenCaptureAccess() do return {}, .Denied
+	if CGDisplayIsActive(u32(id)) == 0 do return {}, .Gone
+	capture_sample(s.impl, capture_sel(DARWIN_CAPTURE_SAMPLE_SELECTOR), filter, config, completion)
+	image := darwin_capture_completion_wait(completion, deadline)
+	if image == nil do return {}, darwin_capture_failure(u32(id), .Failed)
+	if CGDisplayIsActive(u32(id)) == 0 do return {}, .Gone
+	return darwin_capture_copy_frame(image, rect, scale, allocator)
+}
+
+@(private = "file")
+darwin_capture_failure :: proc(id: u32, otherwise: Error) -> Error {
+	if !CGPreflightScreenCaptureAccess() do return .Denied
+	if CGDisplayIsActive(id) == 0 do return .Gone
+	return otherwise
+}
+
+@(private = "file")
+darwin_capture_find_display :: proc(id: u32, deadline: u64) -> (rawptr, Error) {
+	completion := darwin_capture_completion_new(darwin_capture_displays_ready)
+	if completion == nil do return nil, .Failed
+	defer capture_block_release(completion)
+	capture_shareable(capture_class("SCShareableContent"), capture_sel("getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:"),
+		true, true, completion)
+	displays := darwin_capture_completion_wait(completion, deadline)
+	if displays == nil do return nil, .Failed
+
+	for index in 0..<CFArrayGetCount(displays) {
+		display := CFArrayGetValueAtIndex(displays, index)
+		if capture_display_id(display, capture_sel("displayID")) == id do return capture_object_retain(display)
+	}
+
+	return nil, .Gone
+}
+
+@(private = "file")
+darwin_capture_displays_ready :: proc "c" (block: ^Darwin_Capture_Block, content, error: rawptr) {
+	pool := capture_pool_push()
+	defer capture_pool_pop(pool)
+	displays := rawptr(nil)
+	if error == nil && content != nil do displays = capture_object(content, capture_sel("displays"))
+	darwin_capture_completion_publish(block, displays)
+}
+
+@(private = "file")
+darwin_capture_sample_ready :: proc "c" (block: ^Darwin_Capture_Block, sample, error: rawptr) {
+	image := rawptr(nil)
+	if error == nil && sample != nil do image = CMSampleBufferGetImageBuffer(sample)
+	darwin_capture_completion_publish(block, image)
+}
+
+@(private)
+darwin_capture_copy_frame :: proc(image: rawptr, rect: Rect, scale: f32, allocator: Allocator) -> (Frame, Error) {
+	if CVPixelBufferGetPixelFormatType(image) != DARWIN_CAPTURE_BGRA do return {}, .Failed
+	width, height := CVPixelBufferGetWidth(image), CVPixelBufferGetHeight(image)
+	if width == 0 || height == 0 || width > uint(max(i32) / 4) || height > uint(max(i32)) do return {}, .Failed
+	row, source_row := width * 4, CVPixelBufferGetBytesPerRow(image)
+	if source_row < row || source_row > uint(max(i32)) / height do return {}, .Failed
+	if CVPixelBufferLockBaseAddress(image, DARWIN_CAPTURE_READ_ONLY) != 0 do return {}, .Failed
+	defer _ = CVPixelBufferUnlockBaseAddress(image, DARWIN_CAPTURE_READ_ONLY)
+	source := CVPixelBufferGetBaseAddress(image)
+	if source == nil do return {}, .Failed
+	pixels := memory.make_slice(u8, int(row * height), allocator) or_else nil
+	if pixels == nil do return {}, .Failed
+	frame := frame_from_buffer_into(pixels, source[:int(source_row * height)], i32(width), i32(height), i32(source_row),
+		.BGRA, .Normal, false, true)
+	frame.scale, frame.origin, frame.allocator = scale, {rect.x, rect.y}, allocator
+	return frame
+}
+
+@(private) platform_windows :: proc(_: ^Session) {}
+
+@(private) platform_windows_have_rects :: proc(_: ^Session) -> bool { return false }
+
+@(private) platform_window :: proc(_: ^Session, _: u64, _: Allocator) -> (Frame, Error) { return {}, .Unsupported }
+
+@(private) platform_desktop :: proc(_: ^Session, _: Allocator) -> (Frame, Error) { return {}, .Unsupported }
+
+@(private) platform_stream_open :: proc(_: ^Session, _: ^Stream) -> Error { return .Unsupported }
+
+@(private) platform_stream_next :: proc(_: ^Stream, _: time.Duration) -> (Stream_Frame, bool, Error) { return {}, false, .Unsupported }
+
+@(private) platform_stream_close :: proc(_: ^Stream) {}
+
+@(private) platform_pointer :: proc(_: ^Session) -> ([2]i32, u64, bool) { return {}, 0, false }

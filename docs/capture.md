@@ -28,6 +28,21 @@ Every procedure may block: a round trip to the compositor, a portal's dialog, a 
 never on the interface's thread, and post the result back (`ui.post`). On Windows, a session belongs to the thread that
 opened it.
 
+## Capture one Mac display
+
+On macOS 14 or later, `capture.open()` checks Screen Recording access without requesting it.
+If access is absent, the call returns `.Denied`. If the screenshot API is unavailable, the call returns `.Unsupported`.
+
+1. On a worker, open the session. Call `capture.outputs(s)` to get the display list.
+2. Copy the display IDs and names before refreshing the list. Let the user choose a display.
+3. After the user requests a screenshot, send the chosen ID to the worker.
+4. For RGBA pixels, call `capture.set_pixel_order(s, .RGBA)`. To include the cursor, call `capture.set_cursor(s, true)`.
+5. Call `frame, err := capture.output(s, id)`. If the display disappeared, `.Gone` requires a new selection.
+6. After use, call `capture.frame_destroy(&frame)`. Close the session with `capture.close(s)`.
+
+The `.ScreenCaptureKit` backend supports still images of one display. Window, desktop and stream capture return `.Unsupported`.
+The automated tests use synthetic pixels. They never request access or take a screenshot of a display.
+
 ## Coordinates
 
 The desktop's, in logical pixels (what a window's size is given in), the outputs side by side as the system places them.
@@ -76,6 +91,7 @@ d, _ := capture.desktop(s)           // the pointer is in it where cursor_suppor
 | `ext_image_copy_capture_v1` (Wayland) | yes: the compositor draws it (`create_session`'s `paint_cursors`) |
 | `zwlr_screencopy_v1` (Wayland) | yes: the compositor draws it (`capture_output`'s `overlay_cursor`) |
 | Portal `org.freedesktop.portal.Screenshot` | no: the portal has no option for it (`cursor_mode` is the ScreenCast portal's, for a stream) |
+| macOS, one display | yes: ScreenCaptureKit uses the session's cursor setting |
 | X11 | no: the root window's picture has no pointer, and XFixes' cursor image is not read |
 | Windows, an output or the desktop | yes: drawn over the picture (`GetCursorInfo`, then `DrawIconEx` on a copy of the pixels under it, so a cursor that inverts what is under it shows as on the screen) |
 | Windows, a window | yes: Windows.Graphics.Capture's `IsCursorCaptureEnabled` (Windows 10 2004 and later; before, the system always draws it) |

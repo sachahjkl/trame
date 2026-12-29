@@ -1,0 +1,82 @@
+#+build darwin
+#module capture
+
+#import "std:testing"
+
+@(private = "file") capture_test_cv :: #foreign "/System/Library/Frameworks/CoreVideo.framework/Versions/A/CoreVideo"
+
+#foreign capture_test_cv {
+	@(private = "file")
+	CVPixelBufferCreateWithBytes :: proc "c" (allocator: rawptr, width, height: uint, format: u32, base: rawptr, stride: uint,
+		release: proc "c" (state, base: rawptr), state, attributes: rawptr, image: ^rawptr) -> i32 ---
+}
+
+@(test)
+darwin_capture_refuses_without_api_or_access :: proc(t: ^testing.T) {
+	session: Session
+	testing.expect_value(t, darwin_capture_open(&session, nil, nil), Error.Unsupported)
+	deny :: proc "c" () -> bool { return false }
+	testing.expect_value(t, darwin_capture_open(&session, &session, deny), Error.Denied)
+	testing.expect_value(t, session.backend, Backend.None)
+	testing.expect(t, session.impl == nil, "A refusal leaves no open capture session.")
+}
+
+@(test)
+darwin_capture_copies_opaque_bgra :: proc(t: ^testing.T) {
+	bytes := [6]u32 {0x00112233, 0x10445566, 0xffffffff, 0x20778899, 0x30aabbcc, 0xffffffff}
+	image: rawptr
+	result := CVPixelBufferCreateWithBytes(nil, 2, 2, DARWIN_CAPTURE_BGRA, &bytes, 12, nil, nil, nil, &image)
+	if !testing.expect(t, result == 0 && image != nil, "Create a synthetic image with padded rows.") do return
+	frame, err := darwin_capture_copy_frame(image, {-8, 15, 1, 1}, 2, context.allocator)
+	capture_cf_release(image)
+	bytes = {}
+	if !testing.expect_value(t, err, Error.None) do return
+	defer frame_destroy(&frame)
+
+	testing.expect_value(t, frame.order, Pixel_Order.BGRA)
+	testing.expect_value(t, [3]i32 {frame.width, frame.height, frame.stride}, [3]i32 {2, 2, 8})
+	testing.expect_value(t, frame.origin, [2]i32 {-8, 15})
+	testing.expect_value(t, frame.scale, f32(2))
+	expected := [16]u8 {0x33, 0x22, 0x11, 0xff, 0x66, 0x55, 0x44, 0xff, 0x99, 0x88, 0x77, 0xff, 0xcc, 0xbb, 0xaa, 0xff}
+	if !testing.expect_value(t, len(frame.pixels), len(expected)) do return
+
+	for value, i in expected { testing.expect_value(t, frame.pixels[i], value) }
+
+	frame_order_set(&frame, .RGBA)
+	testing.expect_value(t, frame.order, Pixel_Order.RGBA)
+	testing.expect_value(t, frame.pixels[0], u8(0x11))
+	testing.expect_value(t, frame.pixels[2], u8(0x33))
+}
+
+@(test)
+darwin_capture_late_completion_releases_image :: proc(t: ^testing.T) {
+	callback :: proc "c" (block: ^Darwin_Capture_Block, value, _: rawptr) {
+		darwin_capture_completion_publish(block, value)
+	}
+
+	mark_release :: proc "c" (state, _: rawptr) { (^bool)(state)^ = true }
+	released := false
+	pixel    := u32(0)
+	image: rawptr
+	result := CVPixelBufferCreateWithBytes(nil, 1, 1, DARWIN_CAPTURE_BGRA, &pixel, 4, mark_release, &released, nil, &image)
+	if !testing.expect(t, result == 0 && image != nil, "Create a synthetic image with a release callback.") do return
+	worker := darwin_capture_completion_new(callback)
+	if !testing.expect(t, worker != nil, "Create the worker's completion block.") {
+		capture_cf_release(image)
+		return
+	}
+	framework := capture_block_copy(worker)
+	testing.expect(t, darwin_capture_completion_wait(worker, 0) == nil, "The wait ends when its deadline expires.")
+	capture_block_release(worker)
+	if !testing.expect(t, framework != nil, "Keep the framework's reference after the worker leaves.") {
+		capture_cf_release(image)
+		return
+	}
+
+	framework.invoke(framework, image, nil)
+	capture_cf_release(image)
+	testing.expect(t, !released, "The completion owns the result.")
+	testing.expect(t, darwin_capture_completion_wait(framework, 0) == image, "The late callback publishes the result.")
+	capture_block_release(framework)
+	testing.expect(t, released, "The final block release frees the result.")
+}

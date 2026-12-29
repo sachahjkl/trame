@@ -1,0 +1,100 @@
+#+build darwin
+#module capture
+
+@(private = "file") capture_system :: #foreign "/usr/lib/libSystem.B.dylib"
+@(private = "file") capture_completion_cf :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+
+#foreign capture_system {
+	@(private = "file", link_name = "_NSConcreteStackBlock") capture_stack_block: u8
+	@(private, link_name = "_Block_copy") capture_block_copy :: proc "c" (block: rawptr) -> ^Darwin_Capture_Block ---
+	@(private, link_name = "_Block_release") capture_block_release :: proc "c" (block: rawptr) ---
+	@(private, link_name = "dispatch_time") capture_deadline :: proc "c" (start: u64, interval_ns: i64) -> u64 ---
+	@(private = "file", link_name = "dispatch_semaphore_create") capture_semaphore :: proc "c" (value: int) -> rawptr ---
+	@(private = "file", link_name = "dispatch_semaphore_wait") capture_wait :: proc "c" (semaphore: rawptr, deadline: u64) -> int ---
+	@(private = "file", link_name = "dispatch_semaphore_signal") capture_signal :: proc "c" (semaphore: rawptr) -> int ---
+	@(private = "file", link_name = "dispatch_release") capture_dispatch_release :: proc "c" (object: rawptr) ---
+}
+
+#foreign capture_completion_cf {
+	@(private, link_name = "CFRetain") capture_cf_retain :: proc "c" (object: rawptr) -> rawptr ---
+	@(private, link_name = "CFRelease") capture_cf_release :: proc "c" (object: rawptr) ---
+}
+
+@(private = "file") DARWIN_CAPTURE_BLOCK_HAS_COPY_DISPOSE :: i32(1 << 25)
+@(private = "file") DARWIN_CAPTURE_BLOCK_HAS_SIGNATURE :: i32(1 << 30)
+
+@(private)
+Darwin_Capture_Invoke :: proc "c" (block: ^Darwin_Capture_Block, value, error: rawptr)
+
+@(private = "file")
+Darwin_Capture_Block_Descriptor :: struct {
+	reserved, size: uint,
+	copy:      proc "c" (destination, source: ^Darwin_Capture_Block),
+	dispose:   proc "c" (block: ^Darwin_Capture_Block),
+	signature: cstring,
+	layout:    cstring,
+}
+
+@(private)
+Darwin_Capture_Block :: struct {
+	isa: rawptr,
+	flags, reserved: i32,
+	invoke:     Darwin_Capture_Invoke,
+	descriptor: ^Darwin_Capture_Block_Descriptor,
+	semaphore:  rawptr,
+	result:     rawptr,
+}
+#assert(size_of(Darwin_Capture_Block) == 48)
+
+// The worker and ScreenCaptureKit share a heap block, including its semaphore and retained result.
+// The final release disposes both, even if the worker has already timed out and closed its session.
+@(private)
+darwin_capture_completion_new :: proc(invoke: Darwin_Capture_Invoke, sample: bool = false) -> ^Darwin_Capture_Block {
+	@(static, rodata) displays_descriptor := Darwin_Capture_Block_Descriptor {
+		size      = size_of(Darwin_Capture_Block),
+		copy      = darwin_capture_completion_copy,
+		dispose   = darwin_capture_completion_dispose,
+		signature = "v24@?0@8@16",
+	}
+	@(static, rodata) sample_descriptor := Darwin_Capture_Block_Descriptor {
+		size      = size_of(Darwin_Capture_Block),
+		copy      = darwin_capture_completion_copy,
+		dispose   = darwin_capture_completion_dispose,
+		signature = "v24@?0^{opaqueCMSampleBuffer=}8@16",
+	}
+	stack_block := Darwin_Capture_Block {
+		isa   = &capture_stack_block,
+		flags = DARWIN_CAPTURE_BLOCK_HAS_COPY_DISPOSE | DARWIN_CAPTURE_BLOCK_HAS_SIGNATURE,
+		.invoke,
+		descriptor = sample ? & sample_descriptor: &displays_descriptor,
+	}
+	block := capture_block_copy(&stack_block)
+	if block == nil do return nil
+	block.semaphore = capture_semaphore(0)
+	if block.semaphore != nil do return block
+	capture_block_release(block)
+	return nil
+}
+
+// The stack block has no resources. A copy of the heap block only increments its reference count.
+@(private = "file")
+darwin_capture_completion_copy :: proc "c" (_: ^Darwin_Capture_Block, _: ^Darwin_Capture_Block) {}
+
+@(private = "file")
+darwin_capture_completion_dispose :: proc "c" (block: ^Darwin_Capture_Block) {
+	if block.result != nil do capture_cf_release(block.result)
+	if block.semaphore != nil do capture_dispatch_release(block.semaphore)
+}
+
+@(private)
+darwin_capture_completion_publish :: proc "contextless" (block: ^Darwin_Capture_Block, result: rawptr) {
+	if result != nil do block.result = capture_cf_retain(result)
+	_ = capture_signal(block.semaphore)
+}
+
+// Read the result only after the semaphore publishes it. The caller must still own the block.
+@(private)
+darwin_capture_completion_wait :: proc(block: ^Darwin_Capture_Block, deadline: u64) -> rawptr {
+	if capture_wait(block.semaphore, deadline) != 0 do return nil
+	return block.result
+}

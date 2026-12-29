@@ -23,6 +23,9 @@
 
 ## Next
 
+- **Forward Linux launches with long runtime paths.** Keep the per-user instance socket within the Unix socket path limit.
+  Check a 78-byte `XDG_RUNTIME_DIR` with an Inspecteur test name. A first launch must be able to start its server.
+
 - **Password-protected ZIP files.** Use Formula's cryptographic primitives to read and write WinZip AES-256 archives in Classeur.
   Verify each entry before releasing its contents and test interoperability with 7-Zip.
 
