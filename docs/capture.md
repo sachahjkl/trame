@@ -31,6 +31,8 @@ opened it.
 ## Capture one Mac display or window
 
 On macOS 13 or later, `capture.open()` checks Screen Recording access without requesting it.
+If a list is empty, call `capture.access_status()` on the worker. It returns `.None` for existing access,
+`.Denied` for missing permission, or `.Unsupported` without ScreenCaptureKit. It never requests access or reads pixels.
 If access is absent, the call returns `.Denied`.
 
 1. After a user action, open the session on a worker. Get the display list with `capture.outputs(s)` or the window list with `capture.windows(s)`.
@@ -43,9 +45,20 @@ If access is absent, the call returns `.Denied`.
 The window list gives visible application windows from front to back with their logical rectangles.
 If the system withholds a title, use the owner name in `Window.app_id`. A window screenshot includes only the selected window.
 If Screen Recording access is revoked, the list becomes empty, `pointer` returns `ok = false`, and capture returns `.Denied`.
-Desktop capture returns `.Unsupported`.
+`capture.desktop(s)` returns `.Unsupported` on macOS.
 For recordings, see [Capture streams on macOS](capture-stream-macos.md).
 The automated tests use synthetic metadata, coordinates and pixels.
+
+### Compose selected Mac displays
+
+After the user chooses the displays and requests a screenshot, pass the full selection to `capture.selected_desktop(s, ids)` on the worker.
+Each ID must identify a different active display. An empty selection or overlapping display rectangles returns `.Failed`.
+If any selected display disappears or changes, the call returns `.Gone` and discards all captured frames.
+If access is absent, the call returns `.Denied`.
+
+The frame uses the highest selected display scale. It leaves space between displays transparent.
+Pass the frame to `capture.crop` to keep a region. A crop that extends past the frame keeps only their intersection.
+Call `capture.frame_destroy(&frame)` after use.
 
 ## Coordinates
 

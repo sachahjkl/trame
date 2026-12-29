@@ -1,0 +1,111 @@
+#+build darwin
+#module capture
+
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+@(private = "file")
+Darwin_Capture_Desktop_Fixture :: struct {
+	captured:       [2]u64,
+	capture_count:  int,
+	snapshot_count: int,
+	deny_second:    bool,
+	changed:        bool,
+}
+
+@(private = "file")
+darwin_capture_desktop_fixture :: proc(fixture: ^Darwin_Capture_Desktop_Fixture) -> Darwin_Capture_Desktop_Source {
+	return {state = fixture, snapshot = darwin_capture_fake_snapshot, capture = darwin_capture_fake_output}
+}
+
+@(private = "file")
+darwin_capture_fake_display :: proc(id: u64) -> (Darwin_Capture_Display, Error) {
+	switch id {
+	case 7: return {.id, rect = {-2, -1, 2, 1}, scale = 2, size = {4, 2}}
+	case 11: return {.id, rect = {0, 0, 2, 1}, scale = 2, size = {4, 2}}
+	}
+	return {}, .Gone
+}
+
+@(private = "file")
+darwin_capture_fake_snapshot :: proc(state: rawptr, id: u64) -> (Darwin_Capture_Display, Error) {
+	fixture := (^Darwin_Capture_Desktop_Fixture)(state)
+	fixture.snapshot_count += 1
+	display, err := darwin_capture_fake_display(id)
+	if fixture.changed && fixture.snapshot_count == 5 { display.size.x += 2 }
+	return display, err
+}
+
+@(private = "file")
+darwin_capture_fake_output :: proc(state: rawptr, id: u64, allocator: Allocator) -> (Frame, Error) {
+	fixture := (^Darwin_Capture_Desktop_Fixture)(state)
+	if fixture.capture_count >= len(fixture.captured) do return {}, .Failed
+	fixture.captured[fixture.capture_count] = id
+	fixture.capture_count += 1
+	display, err := darwin_capture_fake_display(id)
+	if err != .None do return {}, err
+	pixels := memory.make_slice(u8, 32, allocator) or { return {}, .Failed }
+
+	for i := 0; i < len(pixels); i += 4 { pixels[i], pixels[i + 3] = u8(id), 255 }
+
+	frame := Frame {.pixels, width = 4, height = 2, stride = 16, scale = 2, origin = {display.rect.x, display.rect.y}, .allocator}
+	if fixture.deny_second && fixture.capture_count == 2 do return frame, .Denied
+	return frame
+}
+
+@(test)
+darwin_capture_composes_two_selected_retina_displays :: proc(t: ^testing.T) {
+	fixture: Darwin_Capture_Desktop_Fixture
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	scratch  := memory.tracking_allocator(&tracker)
+	out, err := darwin_capture_compose_selected({11, 7}, darwin_capture_desktop_fixture(&fixture), scratch, context.allocator)
+	if !testing.expect_value(t, err, Error.None) do return
+	defer frame_destroy(&out)
+	testing.expect_value(t, fixture.captured, [2]u64 {11, 7})
+	testing.expect_value(t, tracker.live_count, 0)
+	testing.expect_value(t, out.origin, [2]i32 {-2, -1})
+	testing.expect_value(t, [3]i32 {out.width, out.height, out.stride}, [3]i32 {8, 4, 32})
+	testing.expect_value(t, out.scale, f32(2))
+	if !testing.expect_value(t, len(out.pixels), 128) do return
+	testing.expect_value(t, out.pixels[0], u8(7))
+	testing.expect_value(t, out.pixels[4 * 4 + 3], u8(0))
+	testing.expect_value(t, out.pixels[2 * 32 + 3], u8(0))
+	testing.expect_value(t, out.pixels[2 * 32 + 4 * 4], u8(11))
+}
+
+@(test)
+darwin_capture_discards_partial_desktop_on_denial_or_change :: proc(t: ^testing.T) {
+	heap    := os.heap_allocator()
+	tracker := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&tracker)
+	allocator := memory.tracking_allocator(&tracker)
+	fixtures  := [2]Darwin_Capture_Desktop_Fixture {{deny_second = true}, {changed = true}}
+	errors    := [2]Error {.Denied, .Gone}
+
+	for &fixture, i in fixtures {
+		out, err := darwin_capture_compose_selected({7, 11}, darwin_capture_desktop_fixture(&fixture), allocator, allocator)
+		testing.expect_value(t, err, errors[i])
+		testing.expect_value(t, fixture.capture_count, 2)
+		testing.expect(t, out.pixels == nil, "Return no partial capture.")
+		testing.expect_value(t, tracker.live_count, 0)
+		testing.expect_value(t, tracker.bad_free_count, 0)
+		frame_destroy(&out)
+	}
+}
+
+@(test)
+darwin_capture_rejects_empty_duplicate_or_missing_display_selection :: proc(t: ^testing.T) {
+	fixture: Darwin_Capture_Desktop_Fixture
+	source    := darwin_capture_desktop_fixture(&fixture)
+	allocator := context.allocator
+	_, err    := darwin_capture_compose_selected(nil, source, allocator, allocator)
+	testing.expect_value(t, err, Error.Failed)
+	_, err = darwin_capture_compose_selected({7, 7}, source, allocator, allocator)
+	testing.expect_value(t, err, Error.Failed)
+	_, err = darwin_capture_compose_selected({7, 19}, source, allocator, allocator)
+	testing.expect_value(t, err, Error.Gone)
+	testing.expect_value(t, fixture.capture_count, 0)
+}

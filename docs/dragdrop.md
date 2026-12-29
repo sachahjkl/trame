@@ -85,7 +85,9 @@ in-window drags without the system's loop handles those itself and calls `drag_s
 window. `drag_threshold(win)` is the distance the system uses before a press becomes a drag.
 
 On macOS, supply absolute paths in `Drag_Data.files` and start the drag while the left button is still held.
-AppKit shows a document icon. Native macOS drags support file URLs. The scripted test path can carry other data.
+AppKit shows a document icon. Outgoing drags can carry multiple files, UTF-8 text, HTML, a URL with a title, and PNG bytes.
+Custom MIME entries use the private pasteboard type `software.froment.trame.drag-entries` and the shared drag codec.
+Give AppKit prepared data. The drag does not read files, write temporary files or change the general clipboard.
 
 ### A box dragged out (`ui.Drag_Out`)
 

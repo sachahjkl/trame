@@ -20,6 +20,8 @@ If the host cancels closure, register a new owner identity. Queued requests and 
 
 For clipboard history, inspect declared types before requesting content. A confidential, transient or generated item excludes the whole change.
 Check the pasteboard generation again before returning content. Mark restored items so a history tool can ignore its own writes.
+The host can also mark copies from shared text controls. Resolve the window's default source before queuing
+the write. A subsequent change of source cannot change the identity of an earlier copy.
 
 Copy application resources into the staged bundle before signing. Keep the application icon and other generated files intact.
 Reject ambiguous paths and links that can point outside the bundle.
@@ -39,9 +41,14 @@ Show Command, Option and Shift symbols in shortcut labels. Keep the portable spe
 ## Selected display capture
 
 Opening a capture session must never prompt for permission. Check existing access on a worker.
+When an enumeration returns no items, the caller can recheck permission without selecting another source.
 List active displays using CoreGraphics metadata only. Never start a stream or enumerate window contents on startup.
-Only a caller acting on an explicit selection can ask for one display by ID. Recheck access before using ScreenCaptureKit.
+Only a caller acting on an explicit selection can ask for displays by ID. Recheck access before using ScreenCaptureKit.
 Refuse a missing display. Never substitute the main display or the desktop.
+For a composition, require the full list of selected display IDs. Do not infer the list from the desktop layout.
+Read selected display identities and geometry before capture. Check them again as the captures finish and before returning the composition.
+Discard every frame if access is revoked or a selected display changes. Reject overlapping display rectangles to avoid losing pixels from either display.
+Compose at the highest selected scale and leave uncovered pixels transparent. Clip a crop at both endpoints before deriving its size.
 Copy the result into the caller's allocator on the worker. A late completion cannot refer to a closed session or the caller's stack.
 Keep the macOS 13 deployment target. Share the exact display filter between the screenshot API and the one-frame stream on macOS 13.
 See [Selected window capture on macOS](../features/capture-windows-darwin.md) for shared selection and geometry.
@@ -105,6 +112,7 @@ so the compositor receives layer changes even when the application has no more i
 A worker posts one application-defined wake event per pending window wake.
 Closing a native window and quitting from the application menu request closure from the host.
 On a Dock reopen, unhide the application first. If no window is visible, restore one minimized document.
+An explicit hide removes a minimized window from the Dock candidates until the host shows it again.
 Resident applications can name one hidden owner. If no document can reopen, the owner decides what to show.
 With no key window the owner supplies menu commands. A native panel keeps control while it is key.
 Quit wakes the owner and leaves every editor intact until the application confirms and saves its work.

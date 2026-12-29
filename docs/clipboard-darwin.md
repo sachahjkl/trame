@@ -1,5 +1,9 @@
 # Clipboard history on macOS
 
+Call `platform.set_clipboard_source(w, bundle_id)` on the window thread to mark copies from shared text controls.
+The window copies the identifier. A write with its own `source` takes precedence. Pass `""` to clear the default.
+If allocation fails, the call returns `false` and keeps the previous identifier. Queued writes keep their initial source.
+
 Run `platform.clipboard_inspect` and `platform.clipboard_history_read` outside the interface thread. Both call AppKit synchronously. The pasteboard owner can provide data on demand.
 
 For automatic history, prefer the main thread of a dedicated helper process. AppKit does not document a thread-safe pasteboard API. The helper needs no Trame window or UI initialization. If the app calls these APIs in its own process, use one worker to serialize history reads.

@@ -7,6 +7,9 @@
 time :: #import "std:temporal"
 
 @(private) DARWIN_FILE_URL_TYPE :: "public.file-url"
+@(private) DARWIN_DRAG_URL_TYPE :: "public.url"
+@(private) DARWIN_DRAG_URL_TITLE_TYPE :: "public.url-name"
+@(private) DARWIN_DRAG_CUSTOM_TYPE :: "software.froment.trame.drag-entries"
 @(private = "file") DARWIN_DRAG_COPY :: 1 // NSDragOperationCopy.
 @(private = "file") DARWIN_DRAG_LINK :: 2 // NSDragOperationLink.
 @(private = "file") DARWIN_DRAG_MOVE :: 16 // NSDragOperationMove.
@@ -276,8 +279,56 @@ darwin_register_drag_methods :: proc(view_class: rawptr) -> bool {
 	darwin_method(view_class, "draggingSession:endedAtPoint:operation:", cast(rawptr) darwin_source_ended, "v@:@{CGPoint=dd}Q")
 }
 
+// A drag owns its writers. The clipboard item builder does not touch any pasteboard.
+@(private)
+darwin_drag_writers :: proc(data: Drag_Data) -> rawptr {
+	if drag_data_empty(data) do return nil
+	text    := data.text != "" ?data.text: data.url
+	writers := darwin_clip_items({files = collections.to_slice(&data.files), .text, html = data.html})
+	if writers == nil do return nil
+	if data.url == "" && len(data.image) == 0 && data.custom.count == 0 do return writers
+
+	add_first := darwin_unsigned(writers, darwin_sel("count")) == 0
+	first     := darwin_object(darwin_class("NSPasteboardItem"), darwin_sel("new")) if add_first else
+	darwin_object(writers, darwin_sel("firstObject"))
+	if first == nil do return nil
+	defer if add_first do darwin_release(first)
+
+	if data.url != "" {
+		link := first
+		if data.files.count > 0 {
+			// A URL reader must see the file and web URLs as different items.
+			link = darwin_object(darwin_class("NSPasteboardItem"), darwin_sel("new"))
+			if link == nil do return nil
+			darwin_set_object(writers, darwin_sel("addObject:"), link)
+			darwin_release(link)
+		}
+		kinds  := [DARWIN_DRAG_URL_TYPE, DARWIN_DRAG_URL_TITLE_TYPE]
+		values := [2]string {data.url, data.url_title}
+
+		for value, i in values {
+			if value == "" do continue
+			string_value := darwin_string(value)
+			if string_value == nil || !darwin_clip_bool_pair(link, darwin_sel("setString:forType:"), string_value, darwin_string(kinds[i])) do return nil
+		}
+	}
+	if len(data.image) > 0 && !darwin_drag_item_bytes(first, DARWIN_PNG_TYPE, data.image) do return nil
+	if data.custom.count > 0 {
+		bytes := drag_custom_encode(collections.to_slice(&data.custom), context.temp_allocator)
+		if !darwin_drag_item_bytes(first, DARWIN_DRAG_CUSTOM_TYPE, bytes) do return nil
+	}
+	if add_first do darwin_set_object(writers, darwin_sel("addObject:"), first)
+	return writers
+}
+
 @(private = "file")
-darwin_drag_items :: proc(w: ^Window, event: rawptr, paths: []string) -> rawptr {
+darwin_drag_item_bytes :: proc(item: rawptr, kind: string, bytes: []u8) -> bool {
+	data := darwin_clip_data(darwin_class("NSData"), darwin_sel("dataWithBytes:length:"), raw_data(bytes), uint(len(bytes)))
+	return data != nil && darwin_clip_bool_pair(item, darwin_sel("setData:forType:"), data, darwin_string(kind))
+}
+
+@(private = "file")
+darwin_drag_items :: proc(w: ^Window, event, writers: rawptr) -> rawptr {
 	items    := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
 	location := darwin_point(event, darwin_sel("locationInWindow"))
 	at       := darwin_point_object(w.native.view, darwin_sel("convertPoint:fromView:"), location, nil)
@@ -285,10 +336,9 @@ darwin_drag_items :: proc(w: ^Window, event: rawptr, paths: []string) -> rawptr 
 	frame := Darwin_Rect {origin = {at.x - DARWIN_DRAG_ICON_POINTS / 2, at.y - DARWIN_DRAG_ICON_POINTS / 2},
 		size = {DARWIN_DRAG_ICON_POINTS, DARWIN_DRAG_ICON_POINTS}}
 
-	for path in paths {
-		url := darwin_file_url(path)
-		if url == nil do return nil
-		item := darwin_with_object(darwin_object(darwin_class("NSDraggingItem"), darwin_sel("alloc")), darwin_sel("initWithPasteboardWriter:"), url)
+	for i in 0..<darwin_unsigned(writers, darwin_sel("count")) {
+		writer := darwin_at_index(writers, darwin_sel("objectAtIndex:"), i)
+		item   := darwin_with_object(darwin_object(darwin_class("NSDraggingItem"), darwin_sel("alloc")), darwin_sel("initWithPasteboardWriter:"), writer)
 		if item == nil do return nil
 		darwin_set_drag_frame(item, darwin_sel("setDraggingFrame:contents:"), frame, icon)
 		darwin_set_object(items, darwin_sel("addObject:"), item)
@@ -314,7 +364,7 @@ drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Ma
 		defer d.sending = false
 		return darwin_script_drag(w, data, allowed, collections.to_slice(&steps)), true
 	}
-	if w.native.view == nil || data.files.count == 0 do return nil, false
+	if w.native.view == nil || drag_data_empty(data) do return nil, false
 	pool := darwin_pool_push()
 	defer darwin_pool_pop(pool)
 	event := darwin_retain(w.drag_event)
@@ -323,7 +373,9 @@ drag_start :: proc(w: ^Window, data: Drag_Data, allowed: Drop_Effects, image: Ma
 	buttons := darwin_unsigned(darwin_class("NSEvent"), darwin_sel("pressedMouseButtons"))
 	if (kind != DARWIN_LEFT_MOUSE_DOWN && kind != DARWIN_LEFT_MOUSE_DRAGGED) ||
 	buttons & DARWIN_LEFT_MOUSE_MASK == 0 || darwin_object(event, darwin_sel("window")) != w.native.window do return nil, false
-	items := darwin_drag_items(w, event, collections.to_slice(&data.files))
+	writers := darwin_drag_writers(data)
+	if writers == nil do return nil, false
+	items := darwin_drag_items(w, event, writers)
 	if darwin_unsigned(items, darwin_sel("count")) == 0 do return nil, false
 	d.sending, d.finished, d.source_allowed, d.source_effect = true, false, allowed, nil
 	d.local_frame_pending = false

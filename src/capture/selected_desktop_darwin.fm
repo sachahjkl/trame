@@ -1,0 +1,106 @@
+#+build darwin
+#module capture
+
+#import "std:memory"
+#import "std:os"
+
+@(private)
+Darwin_Capture_Display :: struct {
+	id:    u64,
+	rect:  Rect,
+	scale: f32,
+	size:  [2]i32,
+	mode_pixels: [2]uint,
+	rotation:    f64,
+	hardware:    [3]u32,
+}
+
+@(private)
+Darwin_Capture_Desktop_Source :: struct {
+	state:    rawptr,
+	snapshot: proc(state: rawptr, id: u64) -> (Darwin_Capture_Display, Error),
+	capture:  proc(state: rawptr, id: u64, allocator: Allocator) -> (Frame, Error),
+}
+
+@(private)
+darwin_capture_selected_desktop :: proc(s: ^Session, ids: []u64, allocator: Allocator) -> (Frame, Error) {
+	if s == nil do return {}, .Failed
+	if s.backend != .ScreenCaptureKit do return {}, .Unsupported
+	source := Darwin_Capture_Desktop_Source {
+		state    = s,
+		snapshot = darwin_capture_display_snapshot,
+		capture = proc(state: rawptr, id: u64, allocator: Allocator) -> (Frame, Error) {
+			return platform_output((^Session)(state), id, allocator)
+		},
+	}
+	out, err := darwin_capture_compose_selected(ids, source, os.heap_allocator(), allocator)
+	if err != .None do return {}, err
+	frame_order_set(&out, s.order)
+	return out
+}
+
+@(private)
+darwin_capture_compose_selected :: proc(ids: []u64, source: Darwin_Capture_Desktop_Source, scratch, allocator: Allocator) -> (Frame, Error) {
+	if len(ids) == 0 do return {}, .Failed
+	displays := memory.make_slice(Darwin_Capture_Display, len(ids), scratch) or { return {}, .Failed }
+	defer memory.free(displays, scratch)
+
+	for id, i in ids {
+		for earlier in displays[:i] {
+			if earlier.id == id do return {}, .Failed
+		}
+
+		display, err := source.snapshot(source.state, id)
+		if err != .None do return {}, err
+		if display.id != id do return {}, .Gone
+
+		for earlier in displays[:i] {
+			if darwin_capture_overlap(display.rect, earlier.rect) != 0 do return {}, .Failed
+		}
+
+		displays[i] = display
+	}
+
+	parts := memory.make_slice(Frame, len(ids), scratch) or { return {}, .Failed }
+	defer memory.free(parts, scratch)
+	defer for &part in parts { frame_destroy(&part) }
+
+	for display, i in displays {
+		status := darwin_capture_verify_display(source, display)
+		if status != .None do return {}, status
+		part, err := source.capture(source.state, display.id, scratch)
+		parts[i]   = part
+		if err != .None do return {}, err
+		if !darwin_capture_frame_matches(part, display) do return {}, .Gone
+	}
+
+	out, ok := compose(parts, allocator)
+	if !ok do return {}, .Failed
+
+	for display in displays {
+		status := darwin_capture_verify_display(source, display)
+		if status != .None {
+			frame_destroy(&out)
+			return {}, status
+		}
+	}
+
+	return out
+}
+
+@(private = "file")
+darwin_capture_verify_display :: proc(source: Darwin_Capture_Desktop_Source, expected: Darwin_Capture_Display) -> Error {
+	display, err := source.snapshot(source.state, expected.id)
+	if err != .None do return err
+	if display != expected do return .Gone
+	return .None
+}
+
+@(private = "file")
+darwin_capture_frame_matches :: proc(frame: Frame, display: Darwin_Capture_Display) -> bool {
+	if frame.width != display.size.x || frame.height != display.size.y || frame.order != .BGRA do return false
+	if frame.scale != display.scale || frame_rect(frame) != display.rect do return false
+	row := int(frame.width) * 4
+	return frame.width > 0 && frame.height > 0 && int(frame.stride) >= row &&
+	len(frame.pixels) >= (int(frame.height) - 1) * int(frame.stride) + row
+}
