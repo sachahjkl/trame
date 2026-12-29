@@ -36,6 +36,10 @@ Every `ui.State` has a `Views`. Nothing is called to make it:
   `ui.views_destroy(&app.views)` writes which views were open and frees it after the last build.
   To close without waiting for the disk on the interface thread, use `ui.views_destroy_begin(&app.views, &close)`.
   This closes its windows and detaches its store. Pass the `ui.Storage_Close` list to `ui.storage_close_finish` on a worker.
+
+To apply a temporary layout, call `previous := ui.views_set_persistence(&app.views, false)`.
+Restore the previous setting with `defer _ = ui.views_set_persistence(&app.views, previous)`.
+The shared cache still receives changes. Resuming writes does not save temporary changes retroactively.
   Keep the list if submission fails. The worker must finish before the process exits.
   Reopening a path with a pending close uses the same cached state and writer. Finish every detached list.
 - **A zero `Views` works.** `views_init` is only for a file and for the header's words.

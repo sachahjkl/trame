@@ -7,5 +7,8 @@ A persistent file has one stable owner while a close is pending. Reopening the p
 the same writer. The close can retire the owner only after its writes stop and the last release still matches.
 Registry locks cover ownership changes only. They never cover disk I/O or a join.
 
+When a window receives a layout from another window, applying it must not overwrite the saved layout.
+Pause publication for this view owner only. Keep the cache attached and do not replay temporary edits on resume.
+
 The palette's startup read and a pre-read close share the original file contents. A pre-read close saves a snapshot
 of local choices merged with that baseline. Reopening must not add those same choices again from the just-written file.
