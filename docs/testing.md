@@ -16,6 +16,7 @@ The debug `scenarios` step also runs this file as part of the full package.
 
 On an isolated `macos-26` GitHub runner, run `./build/trame desktop_tests appkit`.
 The command checks AppKit, Metal pixels, package metadata and HTTP over loopback.
+It checks task replies with a full queue, file picker writes after window destruction and selection across prepared table updates.
 `offscreen_annotation_tiles` reads three tiles in reverse order. It checks the source image, annotation, alpha and a shadow crossing a tile edge.
 The archive tests check that the caller can synchronize and close a borrowed file after `zip_end` succeeds or fails.
 Headless Host and Testkit sessions use the Mac's Metal device without opening a window. Metal has no software adapter.

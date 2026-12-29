@@ -14,6 +14,17 @@ Classeur owns card selection. Its grid uses the first item's identity as each ro
 gives an item position; division by the new column count gives the row after a resize. Never materialize
 a second index for a particular width. Inspecteur uses the same prepared data with one item per row.
 
+Details and List can use a worker's prepared generation, including an empty one. The caller publishes
+the data, row mapping and ordered identities together, then installs the fixed rows. The table uses
+the same list box and replaces measured heights with the fixed row height. Publishing or drawing
+the generation does not scan its rows. Identity lookup uses the worker's index. The list preserves
+explicit selection and cursor identities that remain selectable.
+
+Applying ordinary rows retires the prepared generation and clears the list's borrows before disposal.
+The cursor follows its identity under the ordinary filter rules. Explicit selection follows identities;
+positional multi-selection follows the prepared list's reset and projection rules.
+The prepared and ordinary generation counters have separate meanings even when their values match.
+
 What a program sees and the API are in [docs/data-views.md](../../../docs/data-views.md) (section "A table's views"). This
 file keeps the reasons. Classeur showed the views first (its `View_Mode`, its grid of cards, its rubber band); the
 toolkit's table now has them, so the file browser and classeur share one implementation.

@@ -4,9 +4,11 @@
 //   ./build/run_tests data_views
 #module data_views_test
 
+#import "std:collections"
 fmt :: #import "std:format"
 #import "std:strings"
 #import "std:testing"
+#import "trame:testkit"
 #import "trame:testkit/session"
 #import "trame:ui"
 
@@ -68,6 +70,127 @@ item :: proc(s: ^session.Session, i: int, loc := #caller_location) -> ^ui.Box {
 
 @(private = "file")
 selected :: proc(app: ^Views_App) -> []u64 { return ui.list_selected_ids(&app.t.vl) }
+
+@(private = "file")
+publish_prepared_view_rows :: proc(t: ^testing.T, app: ^Views_App, order: []int, mask: []bool, allocator: Allocator, virtual_selection: bool = false) -> bool {
+	Preparation :: struct {
+		ids:       []u64,
+		mask:      []bool,
+		allocator: Allocator,
+		fixed:     ui.Fixed_Rows,
+		ready:     bool,
+		virtual_selection: bool,
+	}
+	rows := collections.array_make(int, len(order))
+	ids  := collections.array_make(u64, len(order))
+	defer {
+		collections.destroy(&ids)
+		collections.destroy(&rows)
+	}
+
+	for row in order {
+		_ = collections.append(&rows, row)
+		_ = collections.append(&ids, app.d.ids.data[row])
+	}
+
+	work := Preparation {ids = collections.to_slice(&ids), .mask, .allocator, .virtual_selection}
+	testkit.run_worker(t, proc(data: rawptr) {
+			job := (^Preparation)(data)
+			job.fixed, job.ready = ui.fixed_rows_prepare(job.ids, job.mask, job.allocator, virtual_selection = job.virtual_selection)
+		}, &work)
+	if !testing.expect(t, work.ready) do return false
+
+	// Keep the previous arrays alive until the list resolves its cursor in the new generation.
+	app.t.rows, rows = rows, app.t.rows
+	app.t.ids, ids   = ids, app.t.ids
+	old := ui.vlist_replace_fixed(&app.t.vl, &work.fixed)
+	ui.fixed_rows_destroy(&old)
+	return true
+}
+
+@(test)
+prepared_table_rows_keep_selection_in_details_and_list :: proc(t: ^testing.T) {
+	app: Views_App
+	views_init(&app, 6, 0)
+	defer views_destroy(&app)
+	s := session.start(t, {build = views_build, user = &app, no_renderer = true})
+	session.wait_idle(s)
+	placed := app.t.vl.offsets_made
+	session.click(s, "lrow_0")
+	ui.item_selection_click(&app.t.vl.selection, ui.list_rows(&app.t.vl), 1, {.Ctrl})
+
+	if !publish_prepared_view_rows(t, &app, []int { 1, 2, 0, 3, 4, 5 }, []bool { true, false, false, true, true, true }, context.allocator) do return
+	testing.expect_value(t, app.t.ids_version, app.t.vl.prepared_revision)
+	session.wait_idle(s)
+	testing.expect(t, app.t.vl.fixed_rows)
+	testing.expect_value(t, app.t.vl.offsets_made, placed)
+	testing.expect_value(t, ui.table_selected(&app.t), 1)
+	testing.expect_value(t, ui.list_selected_count(&app.t.vl), 1)
+	testing.expect(t, !ui.table_select_id(&app.t, 102))
+	testing.expect(t, !ui.table_select_id(&app.t, 999))
+	session.key(s, .Down)
+	testing.expect_value(t, ui.table_selected(&app.t), 3)
+
+	ui.table_set_view(&app.t, .List)
+	if !publish_prepared_view_rows(t, &app, []int { 3, 1, 2, 0, 4, 5 }, []bool { false, true, true, true, true, true }, context.allocator) do return
+	testing.expect(t, app.t.ids_version != app.t.vl.prepared_revision)
+	session.wait_idle(s)
+	testing.expect(t, app.t.vl.fixed_rows)
+	testing.expect(t, !app.t.vl.prepared_open)
+	testing.expect_value(t, app.t.vl.offsets_made, placed)
+	testing.expect_value(t, ui.table_selected(&app.t), -1)
+	testing.expect_value(t, ui.list_selected_count(&app.t.vl), 0)
+	testing.expect(t, ui.table_select_id(&app.t, 100))
+	session.wait_idle(s)
+	testing.expect_value(t, ui.table_selected(&app.t), 0)
+
+	ui.table_apply(&app.t, &app.d, "")
+	testing.expect_value(t, app.t.ids_version, app.t.vl.ids_version)
+	testing.expect_value(t, ui.table_selected(&app.t), 0)
+	session.wait_idle(s)
+	testing.expect(t, !app.t.vl.fixed_rows)
+	testing.expect_value(t, ui.list_selected_count(&app.t.vl), 1)
+	testing.expect(t, ui.list_is_selected(&app.t.vl, 0))
+}
+
+@(test)
+prepared_table_rows_release_their_storage_on_apply_and_destroy :: proc(t: ^testing.T) {
+	track: testkit.Tracking_Allocator
+	testkit.tracking_allocator_init(&track, context.allocator)
+	defer testkit.tracking_allocator_destroy(&track)
+	allocator := testkit.tracking_allocator(&track)
+	app: Views_App
+	views_init(&app, 6, 0)
+	defer {
+		views_destroy(&app)
+		testing.expect_value(t, track.current_memory_allocated, i64(0))
+		testing.expect_value(t, track.bad_free_array.count, 0)
+	}
+
+	if !publish_prepared_view_rows(t, &app, nil, nil, allocator) do return
+	s := session.start(t, {build = views_build, user = &app, no_renderer = true})
+	session.wait_idle(s)
+	testing.expect(t, app.t.vl.fixed_rows)
+	testing.expect_value(t, app.t.vl.count, 0)
+	_ = session.get(s, "empty")
+
+	ui.table_apply(&app.t, &app.d, "")
+	if !publish_prepared_view_rows(t, &app, []int { 1, 0, 2, 3, 4, 5 }, nil, allocator, virtual_selection = true) do return
+	testing.expect(t, track.current_memory_allocated > 0)
+	testing.expect(t, ui.table_select_id(&app.t, 101))
+	session.wait_idle(s)
+	testing.expect_value(t, ui.list_selected_count(&app.t.vl), 1)
+	ui.table_apply(&app.t, &app.d, "")
+	testing.expect_value(t, track.current_memory_allocated, i64(0))
+	testing.expect(t, ui.list_rows(&app.t.vl).index == nil)
+	testing.expect_value(t, ui.table_selected(&app.t), 1)
+	testing.expect_value(t, ui.list_selected_count(&app.t.vl), 0)
+	session.wait_idle(s)
+	testing.expect(t, !app.t.vl.fixed_rows)
+	testing.expect_value(t, app.t.vl.count, 6)
+	if !publish_prepared_view_rows(t, &app, []int { 0, 1, 2, 3, 4, 5 }, nil, allocator) do return
+	testing.expect(t, track.current_memory_allocated > 0)
+}
 
 @(test)
 a_grid_lays_its_cards_in_rows_and_the_arrows_move_by_card_and_row :: proc(t: ^testing.T) {

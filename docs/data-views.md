@@ -309,6 +309,24 @@ A name edited in place (a rename): while `Table.editing`, the row of identity `T
 cell's text (or its card's name, in every view), what `Table.edit(t, row)` builds: a `line_edit` the caller owns, which
 takes the keyboard and reads Enter itself. The caller ends it (`editing = false`); the file browser's Rename does so.
 
+#### Publish table rows from a worker
+
+Use prepared rows in Details or List. On the worker, build the data, the filtered and sorted data-row indices,
+and their ordered identities. Pass these identities and any selection flags to `fixed_rows_prepare`.
+Use an allocator that survives the worker. Use ungrouped fixed rows.
+
+On the interface thread, exchange the data, `Table.rows`, and `Table.ids` together between builds.
+If the filter changed, update the owned `Table.query` and set `Table.highlight` to it.
+Keep the previous arrays alive until `old := ui.vlist_replace_fixed(&table.vl, &next)` returns.
+Then release the retired arrays and call `ui.fixed_rows_destroy(&old)` on the disposal thread.
+Pass a successfully prepared empty generation to show an empty table.
+
+`table_build` draws only the visible rows and their overscan. It does not rebuild the height index.
+`table_select_id` uses the worker's identity index. The cursor and explicit selection follow surviving selectable identities.
+For virtual multi-selection, use the fixed list's projection API to preserve membership across generations.
+Call `table_apply` to replace the prepared generation with ordinary rows. It releases the prepared generation.
+`table_destroy` releases any prepared generation still installed.
+
 ### A table's views (`src/ui/table_views.fm`)
 
 The same rows show in four views: `Details` (the header and the columns), `List` (the first column alone), `Columns`

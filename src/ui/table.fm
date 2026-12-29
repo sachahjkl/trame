@@ -779,9 +779,16 @@ table_selected :: proc(t: ^Table) -> int {
 // case ignored, and lit in the cells (Table_Layout.highlight). The same row stays selected when it is shown, where the
 // list is scrolled (a cleared filter brings it into view); a new filter selects its first row.
 table_apply :: proc(t: ^Table, d: ^Table_Data, query: string) {
+	before := table_item_rows(t)
 	keep: u64
-	has_keep := t.vl.sel >= 0 && t.vl.sel < t.ids.count
-	if has_keep { keep = t.ids.data[t.vl.sel] }
+	has_keep := item_rows_selectable(before, t.vl.sel)
+	if has_keep { keep = item_rows_id(before, t.vl.sel) }
+	if table_has_prepared_rows(t) {
+		item_selection_replace_rows(&t.vl.selection, before, {})
+		empty: Fixed_Rows
+		old := vlist_install_fixed(&t.vl, &empty)
+		fixed_rows_destroy(&old)
+	}
 	q       := (strings.to_lower(query, context.temp_allocator) or_else "")
 	cleared := false
 	if q != t.query {
@@ -835,6 +842,7 @@ table_apply :: proc(t: ^Table, d: ^Table_Data, query: string) {
 	vlist_invalidate(&t.vl)
 	t.vl.sel = -1
 	rows    := table_item_rows(t)
+	t.vl.row_ids, t.vl.count = rows.ids, rows.count
 	if has_keep {
 		for id, i in collections.to_slice(&t.ids) {
 			if id == keep && item_rows_selectable(rows, i) {
@@ -852,7 +860,14 @@ table_apply :: proc(t: ^Table, d: ^Table_Data, query: string) {
 // A table applies the new ids before the virtual list takes its own copy.
 @(private)
 table_item_rows :: proc(t: ^Table) -> Item_Rows {
+	if table_has_prepared_rows(t) do return fixed_rows_items(&t.vl.prepared)
 	return {count = t.ids.count, ids = collections.to_slice(&t.ids), selectable = collections.to_slice(&t.vl.selectable)}
+}
+
+@(private = "file")
+table_has_prepared_rows :: proc(t: ^Table) -> bool {
+	// A successful preparation has an allocator even when the result contains no rows.
+	return t.vl.prepared.allocator.procedure != nil
 }
 
 @(private)
@@ -897,15 +912,11 @@ table_sort_rows :: proc(t: ^Table, d: ^Table_Data) {
 
 // Selects the row of `id` and brings it into view, when it is shown.
 table_select_id :: proc(t: ^Table, id: u64) -> bool {
-	for v, i in collections.to_slice(&t.ids) {
-		if v == id {
-			if !item_rows_selectable(table_item_rows(t), i) do return false
-			list_select(&t.vl, i)
-			return true
-		}
-	}
-
-	return false
+	rows := table_item_rows(t)
+	i    := (collections.get(&t.vl.prepared.positions, id) or_else -1) if table_has_prepared_rows(t) else item_rows_find(rows, id)
+	if !item_rows_selectable(rows, i) do return false
+	list_select(&t.vl, i)
+	return true
 }
 
 // What happened to the rows in a build.
@@ -924,10 +935,10 @@ Table_Events :: struct {
 // The keys of the table while the keyboard is elsewhere in the window (a filter field): call it when no menu or dialog
 // is open. A focused table's own list takes these keys itself.
 table_keys :: proc(t: ^Table) -> (ev: Table_Events) {
-	n := t.ids.count
-	if n == 0 do return
 	// (this build's rows: a table_apply since the last build changed them, the list's copy is still the old one)
 	rows := table_item_rows(t)
+	n    := rows.count
+	if n == 0 do return
 	// (by the view: a row of cards in Grid, a name of its column in Columns; Left and Right stay the field's)
 	per, flow, page := table_item_flow(t)
 
@@ -978,7 +989,9 @@ table_build :: proc(id: string, t: ^Table, d: ^Table_Data, empty: string) -> (ev
 	}
 	next(m)
 	if column(id = id) {
-		switch table_view(t) {
+		view := table_view(t)
+		assert(!table_has_prepared_rows(t) || view == .Details || view == .List)
+		switch view {
 		case .Details: table_rows_build(t, d, empty, em, lead_em, false, &ev)
 		case .List: table_rows_build(t, d, empty, em, lead_em, true, &ev)
 		case .Columns: table_columns_build(s, t, d, empty, em, lead_em, &ev)
@@ -1009,7 +1022,15 @@ table_rows_build :: proc(t: ^Table, d: ^Table_Data, empty: string, em, lead_em: 
 	// Keep half a row of empty space below the last row in multi-select band lists so full lists stay band-selectable.
 	t.vl.end_space         = band_on ?math.round(row_h * 0.5): 0
 	t.vl.defer_empty_press = band_on
-	if rows, ok := vlist_open("###rows", &t.vl, collections.to_slice(&t.ids), ids_version = t.ids_version, selectable_prepared = true); ok {
+	rows: Vlist_Rows
+	ok: bool
+	if table_has_prepared_rows(t) {
+		assert(t.rows.count == t.ids.count && t.ids.count == len(t.vl.prepared.ids) && t.vl.prepared.prefix == nil)
+		rows, ok = vlist_prepared_open("###rows", &t.vl, 0, row_h)
+	} else {
+		rows, ok = vlist_open("###rows", &t.vl, collections.to_slice(&t.ids), ids_version = t.ids_version, selectable_prepared = true)
+	}
+	if ok {
 		defer vlist_end(rows, ok)
 		// (vlist says whether the list has the keyboard; the line below makes `focused` the selection's look)
 		list_keys := t.vl.focused
