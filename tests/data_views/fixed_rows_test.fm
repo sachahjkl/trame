@@ -1,0 +1,210 @@
+// Fixed rows prepared off the interface thread, with one list for both presentations.
+//   ./build/run_tests data_views
+#module data_views_test
+
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:testing"
+thread :: #import "std:threads"
+#import "trame:testkit/session"
+#import "trame:ui"
+
+@(private = "file") FIXED_ROW_PX :: 16
+@(private = "file") FIXED_VIEW_PX :: 120
+
+@(private = "file")
+Fixed_Rows_App :: struct {
+	vl: ui.Virtual_List,
+	first, last:    int,
+	columns:        int,
+	cell_ids:       []u64,
+	cell_selection: u64,
+}
+
+@(private = "file")
+build_fixed_rows :: proc(s: ^session.Session) {
+	app := (^Fixed_Rows_App)(s.user)
+	app.first, app.last = 0, 0
+	ui.next({width = ui.px(240), height = ui.px(FIXED_VIEW_PX)})
+	if app.columns > 0 {
+		if rows, ok := ui.vlist_grid("###fixed_rows", &app.vl, app.columns, FIXED_ROW_PX); ok {
+			app.first, app.last = rows.first, rows.last
+
+			for row in rows.first..<rows.last {
+				ui.next({height = ui.px(FIXED_ROW_PX)})
+				if ui.row() {
+					for i in row * app.columns..<min((row + 1) * app.columns, len(app.cell_ids)) {
+						id := app.cell_ids[i]
+						ui.next({width = ui.px(48), height = ui.px(FIXED_ROW_PX)})
+						if ui.button(fmt.temp("###fixed_cell_{}", id)).clicked { app.cell_selection = id }
+					}
+				}
+			}
+		}
+	} else if rows, ok := ui.vlist_fixed("###fixed_rows", &app.vl, FIXED_ROW_PX); ok {
+		app.first, app.last = rows.first, rows.last
+		items := ui.list_rows(&app.vl.list)
+
+		for i in rows.first..<rows.last {
+			ui.next({height = ui.px(FIXED_ROW_PX)})
+			ui.list_row(&app.vl, i, "", selectable = ui.item_rows_selectable(items, i))
+		}
+	}
+}
+
+@(test)
+fixed_rows_require_unique_ids_and_a_matching_mask :: proc(t: ^testing.T) {
+	duplicates := [3]u64 {7, 42, 7}
+	ids        := [u64(0), 42, 7]
+	mask       := [true, false, true, true]
+
+	bad, accepted := ui.fixed_rows_prepare(duplicates)
+	testing.expect(t, !accepted, "reject nonadjacent duplicate identities")
+	if accepted { ui.fixed_rows_destroy(&bad) }
+
+	bad_lengths := [2, 4]
+
+	for length in bad_lengths {
+		bad, accepted = ui.fixed_rows_prepare(ids, mask[:length])
+		testing.expectf(t, !accepted, "reject a mask of length {} for three identities", length)
+		if accepted { ui.fixed_rows_destroy(&bad) }
+	}
+
+	good, ok := ui.fixed_rows_prepare(ids, mask[:0])
+	if testing.expect(t, ok, "accept a zero-length mask and a unique zero identity") { ui.fixed_rows_destroy(&good) }
+	empty, empty_ok := ui.fixed_rows_prepare(nil)
+	if testing.expect(t, empty_ok, "accept an empty source") { ui.fixed_rows_destroy(&empty) }
+}
+
+@(test)
+fixed_rows_outlive_worker_sources_at_a_million_rows :: proc(t: ^testing.T) {
+	COUNT :: 1_000_000
+	PROBE :: 750_000
+	Job :: struct { rows: ui.Fixed_Rows, allocator: Allocator, ok: bool }
+	job := Job {allocator = context.allocator}
+	worker := thread.create_and_start_with_poly_data(&job, proc(job: ^Job) {
+			ids  := memory.make_slice(u64, int(COUNT)) or_else nil
+			mask := memory.make_slice(bool, int(COUNT)) or_else nil
+			defer { memory.free(mask); memory.free(ids) }
+			if ids == nil || mask == nil do return
+
+			for &id, i in ids { id = u64(i) * 3 + 101 }
+
+			for &enabled in mask { enabled = true }
+
+			mask[PROBE]      = false
+			job.rows, job.ok = ui.fixed_rows_prepare(ids, mask, job.allocator)
+			ids[PROBE], mask[PROBE] = 0, true
+		})
+	if !testing.expect(t, worker != nil, "start the preparation worker") do return
+	thread.join(worker)
+	thread.destroy(worker)
+	if !testing.expect(t, job.ok, "prepare the million rows on the worker") do return
+
+	app: Fixed_Rows_App
+	defer ui.vlist_destroy(&app.vl)
+	old := ui.vlist_replace_fixed(&app.vl, &job.rows)
+	ui.fixed_rows_destroy(&old)
+	s := session.start(t, {build = build_fixed_rows, user = &app, no_renderer = true})
+	session.wait_idle(s)
+	placed := app.vl.offsets_made
+	ui.vlist_scroll_to(&app.vl, f32(PROBE * FIXED_ROW_PX) + 5)
+	session.wait_idle(s)
+
+	testing.expect_value(t, app.vl.count, COUNT)
+	testing.expect(t, app.first <= PROBE && PROBE < app.last, "build the requested row")
+	testing.expect(t, app.last - app.first < 50, "build only the viewport and its overscan")
+	testing.expect_value(t, ui.vlist_total(&app.vl), f32(COUNT * FIXED_ROW_PX))
+	top, height := ui.vlist_row_extent(&app.vl, PROBE)
+	testing.expect_value(t, top, f32(PROBE * FIXED_ROW_PX))
+	testing.expect_value(t, height, f32(FIXED_ROW_PX))
+	testing.expect_value(t, ui.vlist_row_at(&app.vl, top + 5), PROBE)
+	testing.expect_value(t, app.vl.offsets_made, placed)
+	testing.expect_value(t, ui.list_row_id(&app.vl.list, PROBE), u64(PROBE * 3 + 101))
+	testing.expect(t, !ui.item_rows_selectable(ui.list_rows(&app.vl.list), PROBE), "keep the worker's mask")
+	testing.expect(t, ui.item_rows_selectable(ui.list_rows(&app.vl.list), PROBE + 1), "keep the neighbouring row selectable")
+}
+
+@(test)
+replacing_fixed_rows_keeps_the_visible_anchor_and_surviving_selection :: proc(t: ^testing.T) {
+	ANCHOR :: 60
+	KEEP :: 61
+	DROP :: 62
+	MOVE_TO :: 81
+	ids: [200]u64
+
+	for &id, i in ids { id = u64(1000 + i) }
+
+	initial, ok := ui.fixed_rows_prepare(ids)
+	if !testing.expect(t, ok) do return
+	app: Fixed_Rows_App
+	app.vl.multi = true
+	defer ui.vlist_destroy(&app.vl)
+	old := ui.vlist_replace_fixed(&app.vl, &initial)
+	ui.fixed_rows_destroy(&old)
+	s := session.start(t, {build = build_fixed_rows, user = &app, no_renderer = true})
+	session.wait_idle(s)
+	ui.vlist_scroll_to(&app.vl, f32(ANCHOR * FIXED_ROW_PX) + 5)
+	session.wait_idle(s)
+	anchor_id, selected_id := ids[ANCHOR], ids[KEEP]
+	testing.expect_value(t, app.vl.anchor_id, anchor_id)
+	items := ui.list_rows(&app.vl.list)
+	ui.item_selection_click(&app.vl.selection, items, KEEP, {})
+	ui.item_selection_click(&app.vl.selection, items, DROP, {.Ctrl})
+	testing.expect_value(t, ui.list_selected_count(&app.vl.list), 2)
+
+	reordered: [201]u64
+	reordered[0] = 5000
+	copy(reordered[1:], ids[:])
+	reordered[KEEP + 1], reordered[MOVE_TO] = reordered[MOVE_TO], reordered[KEEP + 1]
+	reordered[DROP + 1] = 5001
+	next, ready        := ui.fixed_rows_prepare(reordered)
+	if !testing.expect(t, ready) do return
+	old = ui.vlist_replace_fixed(&app.vl, &next)
+	testing.expect_value(t, len(next.ids), 0)
+	if testing.expect_value(t, len(old.ids), len(ids)) { testing.expect_value(t, old.ids[ANCHOR], anchor_id) }
+	ui.fixed_rows_destroy(&old)
+	session.wait_idle(s)
+
+	view := session.get(s, "fixed_rows")
+	testing.expect_value(t, app.vl.count, len(reordered))
+	testing.expect_value(t, app.vl.anchor_id, anchor_id)
+	testing.expect_value(t, ui.list_row_id(&app.vl.list, ANCHOR + 1), anchor_id)
+	testing.expect(t, abs(view.view_off.y - ui.vlist_row_top(&app.vl, ANCHOR + 1) - 5) < 0.01, "keep five pixels of the anchor above the viewport")
+	testing.expect_value(t, ui.list_row_id(&app.vl.list, MOVE_TO), selected_id)
+	testing.expect(t, ui.list_is_selected(&app.vl.list, MOVE_TO), "selection follows the surviving identity")
+	testing.expect(t, !ui.list_is_selected(&app.vl.list, KEEP + 1), "the row at the former index is not selected")
+	testing.expect_value(t, ui.list_selected_count(&app.vl.list), 1)
+}
+
+@(test)
+fixed_rows_switch_to_a_grid_and_back_without_replacement :: proc(t: ^testing.T) {
+	ids: [19]u64
+
+	for &id, i in ids { id = u64(100 + i) }
+
+	next, ok := ui.fixed_rows_prepare(ids)
+	if !testing.expect(t, ok) do return
+	app := Fixed_Rows_App {cell_ids = ids[:]}
+	defer ui.vlist_destroy(&app.vl)
+	old := ui.vlist_replace_fixed(&app.vl, &next)
+	ui.fixed_rows_destroy(&old)
+	s := session.start(t, {build = build_fixed_rows, user = &app, no_renderer = true})
+	session.wait_idle(s)
+	testing.expect_value(t, app.vl.count, len(ids))
+
+	app.columns = 4
+	session.wait_idle(s)
+	testing.expect_value(t, app.vl.count, 5)
+	testing.expect_value(t, ui.vlist_total(&app.vl), f32(5 * FIXED_ROW_PX))
+	testing.expect_value(t, app.last, 5)
+	session.click(s, "fixed_cell_118")
+	testing.expect_value(t, app.cell_selection, u64(118))
+
+	app.columns = 0
+	session.wait_idle(s)
+	testing.expect_value(t, app.vl.count, len(ids))
+	testing.expect_value(t, ui.vlist_total(&app.vl), f32(len(ids) * FIXED_ROW_PX))
+	testing.expect_value(t, ui.list_row_id(&app.vl.list, len(ids) - 1), u64(118))
+	testing.expect_value(t, app.cell_selection, u64(118))
+}

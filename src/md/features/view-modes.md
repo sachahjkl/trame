@@ -1,5 +1,16 @@
 # A table's views: intent
 
+## Prepared rows
+
+The worker owns the new identifiers, selection flags and inverse index until the entire generation succeeds.
+Replacement moves those three together. The old generation goes back to the caller for disposal. Only the
+visible anchor identifiers survive independently. No frame copies the full input or builds a height tree.
+Selection reconciliation visits selected identities and the range base, independently of unselected rows.
+
+Classeur owns card selection. Its grid uses the first item's identity as each row anchor. The inverse lookup
+gives an item position; division by the new column count gives the row after a resize. Never materialize
+a second index for a particular width. Inspecteur uses the same prepared data with one item per row.
+
 What a program sees and the API are in [docs/data-views.md](../../../docs/data-views.md) (section "A table's views"). This
 file keeps the reasons. Classeur showed the views first (its `View_Mode`, its grid of cards, its rubber band); the
 toolkit's table now has them, so the file browser and classeur share one implementation.

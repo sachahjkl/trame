@@ -149,6 +149,21 @@ A program that builds its own grid or list (a grid of thumbnails, where Up goes 
 
 ### A long list's cost (`src/ui/vlist.fm`)
 
+For equal heights, prepare one generation on a worker. `ui.fixed_rows_prepare(ids, selectable, allocator)`
+copies unique identifiers and optional selection flags. It returns `(ui.Fixed_Rows, bool)`.
+Use an allocator that survives the worker and accepts frees from the disposal thread.
+If preparation fails, keep the current generation. Pass only successful results to the interface.
+
+Outside a list block, call `old := ui.vlist_replace_fixed(&vl, &next)`. This consumes `next`.
+Release `old` with `ui.fixed_rows_destroy(&old)`. `ui.vlist_destroy` releases the installed generation.
+Replacement reconciles selected identities and the range base through the prepared index.
+
+Use `rows, ok := ui.vlist_fixed(id, &vl, row_height)` like `ui.vlist`. Supply a positive height in pixels.
+Build only `[rows.first, rows.last)`. Use `ui.list_row` for each visible row. Keep its selectability consistent with the flags.
+For a grid, use `ui.vlist_grid(id, &vl, columns, row_height)` with the same generation. Include the gap in the height.
+Keep card selection in the application. The first card in row `r` has index `r * columns`.
+Read `vl.count` for the number of rows. Changing the column count needs no new index.
+
 A `vlist` builds the rows in view only. The rows' heights are in a Fenwick tree, so a build does no pass over the rows
 unless the ids change. With n rows:
 
