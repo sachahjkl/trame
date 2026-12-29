@@ -5,6 +5,65 @@
 #import "../render"
 #import "std:memory"
 #import "std:os"
+#import "std:collections"
+time :: #import "std:temporal"
+
+@(test)
+encoder_refusal_keeps_screenshots_and_allows_stop :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 5 * time.Second)
+	srv := start_local(nil)
+	defer stop(srv)
+	client := local_connect(srv)
+
+	for id in 1..=3 {
+		rect := [4]int {0, 0, id == 2 ?2: 1, 1}
+		_     = collections.append(&srv.captures, Capture_Ask {hold({conn = client.conn, id = i64(id), session = "one"}), rect})
+	}
+
+	picture :: proc() -> render.Capture_Raw {
+		return {size = {1, 1}, pixels = (memory.make_slice(u8, 4, os.heap_allocator()) or_else nil)}
+	}
+	empty := memory.arena_make(nil)
+	encode_screenshot(srv, picture(), proc(_: Encode_Job) -> bool { assert(false); return false }, memory.fixed_arena_allocator(&empty))
+	testing.expect_value(t, srv.encoding.load(.Acquire), 0)
+	testing.expect_value(t, srv.captures.count, 3)
+	refuse :: proc(j: Encode_Job) -> bool {
+		assert(j.srv.encoding.load(.Acquire) == 1)
+		assert(len(j.replies) == 2 && j.replies[0].id == 1 && j.replies[1].id == 3)
+		return false
+	}
+	encode_screenshot(srv, picture(), refuse)
+	testing.expect_value(t, srv.encoding.load(.Acquire), 0)
+	testing.expect_value(t, srv.captures.count, 3)
+	testing.expect_value(t, srv.shots, 0)
+	// A fast worker can release the selected sessions before its launcher returns.
+	encode_screenshot(srv, picture(), proc(j: Encode_Job) -> bool { encode_run(j); return true })
+	testing.expect_value(t, srv.encoding.load(.Acquire), 0)
+	if !testing.expect_value(t, srv.captures.count, 1) do return
+	testing.expect_value(t, srv.captures.data[0].to.id, i64(2))
+	testing.expect_value(t, srv.captures.data[0].to.session, "one")
+	testing.expect_value(t, len(local_take(client, context.temp_allocator)), 2)
+}
+
+@(test)
+encoder_refusal_never_waits_for_a_screencast_ack :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, 5 * time.Second)
+	srv := start_local(nil)
+	defer stop(srv)
+	client := local_connect(srv)
+	c      := &srv.screencast
+	c.to    = hold({conn = client.conn, session = "cast"})
+	heap   := os.heap_allocator()
+
+	for text in ["", "metadata"] {
+		c.phase, c.id, c.owed, c.last_build = .Sent, 1, false, 32
+		raw := render.Capture_Raw {size = {1, 1}, pixels = (memory.make_slice(u8, 4, heap) or_else nil)}
+		cast_encode(srv, raw, strings.clone(text, heap) or_else "", proc(_: Encode_Job) -> bool { return false })
+		testing.expect_value(t, srv.encoding.load(.Acquire), 0)
+		testing.expect(t, c.phase == .Ready && c.owed && c.id == 0 && c.last_build == 0)
+		testing.expect_value(t, c.to.session, "cast")
+	}
+}
 
 // A frame still with its encoder when its cast ended: what it finds is no news of the cast that took its place.
 @(test)
@@ -20,7 +79,7 @@ a_frame_of_a_cast_that_ended_says_nothing :: proc(t: ^testing.T) {
 	h   := os.heap_allocator()
 	raw := render.Capture_Raw {size = {1, 1}, pixels = (memory.make_slice(u8, 4, h) or_else nil)}
 	srv.encoding.store(1, .Release)
-	encode_run(encode_job_new(h, Encode_Job {.srv, .raw, frame = true, session = OLD, meta = (strings.clone("", h) or_else "")}))
+	encode_run({.srv, .raw, frame = true, session = OLD, meta = (strings.clone("", h) or_else "")})
 	testing.expect_value(t, srv.cast_same.load(.Acquire), u64(0))
 	testing.expect_value(t, srv.cast_hash.load(.Acquire), u64(1234))
 	testing.expect_value(t, srv.screencast.phase, Cast_Phase.Sent)

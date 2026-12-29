@@ -1082,7 +1082,12 @@ screenshot_ask :: proc(srv: ^Server, r: ^render.Renderer, to: Reply_To, p: json.
 		if srv.screencast.phase == .Capturing { render.capture_cancel(r); srv.screencast.phase = .Ready }
 		if !render.capture_request(r, rect) do return false
 	}
-	_ = collections.append(&srv.captures, Capture_Ask {hold(to), rect})
+	held := hold(to)
+	if held.session != to.session || collections.append(&srv.captures, Capture_Ask { held, rect }) != .None {
+		release(held)
+		if srv.captures.count == 0 { render.capture_cancel(r) }
+		return false
+	}
 	return true
 }
 
@@ -1102,21 +1107,8 @@ screenshots_poll :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 	case .Pending:
 		return
 	case .Ready:
-		srv.shots += 1
-		// those who asked for this part of the window; the others get their own capture next
-		done    := srv.captures.data[0].rect
-		replies := collections.array_make(Reply_To, 0, context.temp_allocator)
-		left    := 0
-
-		for w in collections.to_slice(&srv.captures) {
-			if w.rect == done { _ = collections.append(&replies, w.to); continue }
-			srv.captures.data[left] = w
-			left += 1
-		}
-
-		_ = collections.resize(&srv.captures, left)
-		encode_start(Encode_Job {.srv, .raw, replies = (slice.clone(collections.to_slice(&replies), os.heap_allocator()) or_else nil)})
-		if left == 0 || render.capture_request(r, srv.captures.data[0].rect) do return
+		encode_screenshot(srv, raw)
+		if srv.captures.count == 0 || render.capture_request(r, srv.captures.data[0].rect) do return
 	case .None, .Failed:
 	}
 
@@ -1159,6 +1151,7 @@ Encode_Job :: struct {
 	srv:     ^Server,
 	raw:     render.Capture_Raw, // (the heap's: the job's now; made a picture on the job's thread)
 	replies: []Reply_To, // (held: the job's now)
+	reply_allocator: Allocator,
 	frame:   bool, // a frame of the screencast: an event to `to`, with this text after its data
 	first:   bool, // the screencast's first: it goes out, whatever the picture
 	session: u64, // the screencast's number: when it is over, the frame is nobody's
@@ -1167,21 +1160,55 @@ Encode_Job :: struct {
 }
 
 @(private)
-encode_job_new :: proc(allocator: Allocator, val: Encode_Job) -> ^Encode_Job {
-	p := (memory.new(Encode_Job, allocator) or_else nil)
-	if p != nil { p^ = val }
-	return p
+encode_screenshot :: proc(srv: ^Server, raw: render.Capture_Raw, launch: proc(Encode_Job) -> bool = encode_launch, allocator: Allocator = os.heap_allocator()) {
+	rect  := srv.captures.data[0].rect
+	count := 0
+
+	for w in collections.to_slice(&srv.captures) { if w.rect == rect { count += 1 } }
+
+	replies := memory.make_slice(Reply_To, count, allocator) or {
+		memory.free(raw.pixels, os.heap_allocator())
+		return
+	}
+	index := 0
+
+	for w in collections.to_slice(&srv.captures) {
+		if w.rect == rect { replies[index] = w.to; index += 1 }
+	}
+
+	if !encode_start({ .srv, .raw, .replies, reply_allocator = allocator }, launch) {
+		memory.free(replies, allocator)
+		memory.free(raw.pixels, os.heap_allocator())
+		return
+	}
+	// The encoder can already have released the sessions for this rectangle.
+	srv.shots += 1
+	left      := 0
+
+	for w in collections.to_slice(&srv.captures) {
+		if w.rect == rect do continue
+		srv.captures.data[left] = w
+		left += 1
+	}
+
+	_ = collections.resize(&srv.captures, left)
 }
 
 @(private)
-encode_start :: proc(j: Encode_Job) {
-	job := encode_job_new(os.heap_allocator(), j)
+encode_launch :: proc(j: Encode_Job) -> bool {
+	return thread.create_and_start_with_poly_data(j, encode_run, self_cleanup = true) != nil
+}
+
+@(private)
+encode_start :: proc(j: Encode_Job, launch: proc(Encode_Job) -> bool) -> bool {
 	j.srv.encoding.add(1, .Acq_Rel)
-	thread.create_and_start_with_poly_data(job, encode_run, self_cleanup = true)
+	if launch(j) do return true
+	j.srv.encoding.sub(1, .Acq_Rel)
+	return false
 }
 
 @(private)
-encode_run :: proc(j: ^Encode_Job) {
+encode_run :: proc(j: Encode_Job) {
 	h   := os.heap_allocator()
 	srv := j.srv
 	same, stale := false, false
@@ -1218,9 +1245,8 @@ encode_run :: proc(j: ^Encode_Job) {
 		memory.free(data, h)
 		memory.free(file, h)
 	}
-	memory.free(j.replies, h)
+	if j.replies != nil { memory.free(j.replies, j.reply_allocator) }
 	memory.free(j.raw.pixels, h)
-	memory.free(j, h)
 	memory.free_all(context.temp_allocator)
 	srv.encoding.sub(1, .Acq_Rel)
 }
