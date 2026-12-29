@@ -1,0 +1,325 @@
+#+build darwin
+#module platform
+
+base :: #import "../base"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+
+@(private)
+DARWIN_PANEL_EVENT :: 0x5450 // "TP": Trame panel work in the application event queue.
+
+Darwin_Panel_Request :: struct {
+	next:    ^Darwin_Panel_Request,
+	kind:    File_Dialog_Kind,
+	options: File_Dialog,
+	panel, filter_menu: rawptr,
+	filter:    int,
+	cancelled: bool,
+	waiter:    ^Darwin_Panel_Waiter,
+	callback:  proc(data: rawptr, result: Dialog_Result),
+	data:      rawptr,
+}
+
+@(private = "file")
+Darwin_Panel_Waiter :: struct {
+	result: Dialog_Result,
+	done:   sync.Futex,
+}
+
+@(private = "file")
+Darwin_Panels :: struct {
+	lock:    sync.Mutex,
+	app:     rawptr, // AppKit lives for the process; this reference is published under the lock.
+	owners:  ^Window,
+	next_id: u64,
+	worker_first, worker_last: ^Darwin_Panel_Request,
+	// Only the main thread accesses these requests.
+	ui_first, ui_last, active: ^Darwin_Panel_Request,
+}
+
+@(private)
+darwin_panels: Darwin_Panels
+
+@(private)
+darwin_panel_active :: proc() -> ^Darwin_Panel_Request { return darwin_panels.active }
+
+@(private)
+darwin_panel_register_owner :: proc(w: ^Window) {
+	sync.mutex_lock(&darwin_panels.lock)
+	defer sync.mutex_unlock(&darwin_panels.lock)
+	darwin_panels.app      = darwin_app.object
+	darwin_panels.next_id += 1
+	w.panel_id         = darwin_panels.next_id
+	w.panel_owner_next = darwin_panels.owners
+	darwin_panels.owners = w
+}
+
+@(private = "file")
+darwin_panel_owner_find :: proc(w: ^Window, id: u64) -> bool {
+	for owner := darwin_panels.owners; owner != nil; owner = owner.panel_owner_next {
+		if owner == w do return id == 0 || owner.panel_id == id
+	}
+
+	return false
+}
+
+// Capture the owner's identity on the main thread. Zero means no native owner is registered.
+darwin_file_panel_owner :: proc(w: ^Window) -> u64 {
+	for owner in collections.to_slice(&darwin_app.windows) {
+		if owner == w do return owner.panel_id
+	}
+
+	return 0
+}
+
+// Check again at callback delivery because the owner can close after AppKit returned its result.
+darwin_file_panel_owner_live :: proc(w: ^Window, id: u64) -> bool {
+	return id != 0 && darwin_file_panel_owner(w) == id
+}
+
+@(private = "file")
+darwin_panel_wake :: proc(app: rawptr) {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	event := darwin_other_event(darwin_class("NSEvent"), darwin_sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
+		DARWIN_APP_DEFINED_EVENT, {}, 0, 0, 0, nil, DARWIN_PANEL_EVENT, 0, 0)
+	darwin_post_event(app, darwin_sel("postEvent:atStart:"), event, false)
+}
+
+// Call from a worker while the main thread pumps AppKit.
+@(private)
+darwin_file_panel_wait :: proc(kind: File_Dialog_Kind, options: File_Dialog, allocator: Allocator = context.allocator, loc := #caller_location) -> Dialog_Result {
+	if darwin_bool(darwin_class("NSThread"), darwin_sel("isMainThread")) do return { status = .Failed }
+	base.blocking("platform.file_dialog", loc)
+	owner_id: u64
+	if options.owner != nil {
+		sync.mutex_lock(&darwin_panels.lock)
+		if darwin_panel_owner_find(options.owner, 0) { owner_id = options.owner.panel_id }
+		sync.mutex_unlock(&darwin_panels.lock)
+		if owner_id == 0 do return { status = .Cancelled }
+	}
+	heap := os.heap_allocator()
+	waiter: Darwin_Panel_Waiter
+	request := memory.new(Darwin_Panel_Request, heap) or { return { status = .Failed } }
+	request^ = {.kind, options = file_dialog_clone(options, heap), waiter = &waiter}
+	if status := darwin_panel_submit(request, owner_id); status != .Chosen {
+		darwin_panel_deliver(request, {.status})
+	}
+
+	for waiter.done.load(.Acquire) == 0 { sync.futex_wait(&waiter.done, 0) }
+
+	// The publisher holds this lock until it no longer touches the waiter, which lives on our stack.
+	sync.mutex_lock(&darwin_panels.lock)
+	sync.mutex_unlock(&darwin_panels.lock)
+	if waiter.result.status != .Chosen do return waiter.result
+	defer dialog_result_destroy(&waiter.result, heap)
+	return dialog_result_clone(waiter.result, allocator)
+}
+
+// Submit from the main thread. A successful request delivers once from the AppKit pump or at owner closure.
+// The callback owns its heap-allocated result. Discarding the request suppresses delivery.
+darwin_file_panel_request :: proc(kind: File_Dialog_Kind, options: File_Dialog, callback: proc(data: rawptr, result: Dialog_Result), data: rawptr) -> (^Darwin_Panel_Request, Dialog_Status) {
+	if options.owner != nil && darwin_file_panel_owner(options.owner) == 0 do return nil, .Cancelled
+	available := false
+
+	for w in collections.to_slice(&darwin_app.windows) {
+		if w.panel_id != 0 { available = true; break }
+	}
+
+	if !available do return nil, .Failed
+	heap    := os.heap_allocator()
+	request := memory.new(Darwin_Panel_Request, heap) or { return nil, .Failed }
+	request^ = {.kind, options = file_dialog_clone(options, heap), .callback, .data}
+	darwin_panel_enqueue(&darwin_panels.ui_first, &darwin_panels.ui_last, request)
+	darwin_panel_wake(darwin_app.object)
+	return request, .Chosen
+}
+
+@(private = "file")
+darwin_panel_submit :: proc(request: ^Darwin_Panel_Request, owner_id: u64) -> Dialog_Status {
+	sync.mutex_lock(&darwin_panels.lock)
+	app   := darwin_panels.app
+	owner := request.options.owner
+	if owner != nil && !darwin_panel_owner_find(owner, owner_id) {
+		sync.mutex_unlock(&darwin_panels.lock)
+		return .Cancelled
+	}
+	if darwin_panels.owners == nil {
+		sync.mutex_unlock(&darwin_panels.lock)
+		return .Failed
+	}
+	darwin_panel_enqueue(&darwin_panels.worker_first, &darwin_panels.worker_last, request)
+	sync.mutex_unlock(&darwin_panels.lock)
+	darwin_panel_wake(app)
+
+	return .Chosen
+}
+
+@(private = "file")
+darwin_panel_enqueue :: proc(first, last: ^^Darwin_Panel_Request, request: ^Darwin_Panel_Request) {
+	if last^ != nil {
+		last^.next = request
+	} else {
+		first^ = request
+	}
+	last^ = request
+}
+
+@(private = "file")
+darwin_panel_dequeue :: proc(first, last: ^^Darwin_Panel_Request) -> ^Darwin_Panel_Request {
+	request := first^
+	if request == nil do return nil
+	first^ = request.next
+	if first^ == nil { last^ = nil }
+	return request
+}
+
+@(private = "file")
+darwin_panel_publish :: proc(request: ^Darwin_Panel_Request, result: Dialog_Result) {
+	waiter        := request.waiter
+	request.waiter = nil
+	sync.mutex_lock(&darwin_panels.lock)
+	waiter.result = result
+	waiter.done.store(1, .Release)
+	sync.futex_signal(&waiter.done)
+	sync.mutex_unlock(&darwin_panels.lock)
+}
+
+@(private = "file")
+darwin_panel_deliver :: proc(request: ^Darwin_Panel_Request, result: Dialog_Result) {
+	heap := os.heap_allocator()
+	if request.waiter != nil {
+		darwin_panel_publish(request, result)
+	} else if request.callback != nil {
+		request.callback(request.data, result)
+	} else {
+		unused := result
+		dialog_result_destroy(&unused, heap)
+	}
+	file_dialog_free(&request.options, heap)
+	memory.free(request, heap)
+}
+
+// Discard on the main thread, before the callback runs. The native completion still releases an active panel.
+darwin_file_panel_discard :: proc(request: ^Darwin_Panel_Request) {
+	request.callback = nil
+	if request == darwin_panels.active {
+		darwin_panel_cancel(request)
+		return
+	}
+	link := &darwin_panels.ui_first
+	previous: ^Darwin_Panel_Request
+
+	for link^ != nil && link^ != request {
+		previous = link^
+		link     = &link^.next
+	}
+
+	if link^ != request do return
+	link^ = request.next
+	if request == darwin_panels.ui_last { darwin_panels.ui_last = previous }
+	darwin_panel_deliver(request, {status = .Cancelled})
+}
+
+@(private = "file")
+darwin_panel_remove_owner :: proc(first, last: ^^Darwin_Panel_Request, w: ^Window) -> ^Darwin_Panel_Request {
+	last^ = nil
+	cancelled: ^Darwin_Panel_Request
+	pending := first
+
+	for pending^ != nil {
+		request := pending^
+		if w == nil || request.options.owner == w {
+			pending^     = request.next
+			request.next = cancelled
+			cancelled    = request
+		} else {
+			last^   = request
+			pending = &request.next
+		}
+	}
+
+	return cancelled
+}
+
+@(private)
+darwin_panel_close_owner :: proc(w: ^Window) {
+	if w.panel_id == 0 do return
+	sync.mutex_lock(&darwin_panels.lock)
+	link := &darwin_panels.owners
+
+	for link^ != nil && link^ != w { link = &link^.panel_owner_next }
+
+	if link^ == w { link^ = w.panel_owner_next }
+	w.panel_owner_next = nil
+	w.panel_id         = 0
+	match := darwin_panels.owners == nil ? nil: w
+	worker_cancelled := darwin_panel_remove_owner(&darwin_panels.worker_first, &darwin_panels.worker_last, match)
+	sync.mutex_unlock(&darwin_panels.lock)
+
+	ui_cancelled := darwin_panel_remove_owner(&darwin_panels.ui_first, &darwin_panels.ui_last, match)
+
+	for first in [worker_cancelled, ui_cancelled] {
+		for request := first; request != nil; {
+			next := request.next
+			darwin_panel_deliver(request, {status = .Cancelled})
+			request = next
+		}
+	}
+
+	request := darwin_panels.active
+	if request != nil && (request.options.owner == w || match == nil) do darwin_panel_cancel(request)
+}
+
+@(private = "file")
+darwin_panel_cancel :: proc(request: ^Darwin_Panel_Request) {
+	if request.cancelled do return
+	request.cancelled = true
+	// The last window can stop pumping before AppKit invokes completion. Keep the request for AppKit.
+	if request.waiter != nil {
+		darwin_panel_publish(request, {status = .Cancelled, filter = request.filter})
+	}
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	panel := darwin_retain(request.panel)
+	darwin_set_object(panel, darwin_sel("cancel:"), nil)
+	darwin_release(panel)
+}
+
+@(private)
+darwin_panel_pump :: proc() {
+	if darwin_panels.active != nil do return
+	request := darwin_panel_dequeue(&darwin_panels.ui_first, &darwin_panels.ui_last)
+	if request == nil {
+		sync.mutex_lock(&darwin_panels.lock)
+		request = darwin_panel_dequeue(&darwin_panels.worker_first, &darwin_panels.worker_last)
+		sync.mutex_unlock(&darwin_panels.lock)
+	}
+	if request == nil do return
+
+	darwin_panels.active = request
+	owner := request.options.owner
+	if owner != nil && darwin_object(owner.window, darwin_sel("attachedSheet")) != nil {
+		darwin_panel_finish(request, {status = .Failed})
+		return
+	}
+	darwin_panel_configure(request)
+	if request.panel == nil {
+		darwin_panel_finish(request, {status = .Failed})
+		return
+	}
+	darwin_panel_begin(request, owner != nil ?owner.window: nil)
+}
+
+@(private)
+darwin_panel_finish :: proc(request: ^Darwin_Panel_Request, result: Dialog_Result) {
+	darwin_panels.active = nil
+	darwin_release(request.panel)
+	darwin_panel_deliver(request, result)
+	sync.mutex_lock(&darwin_panels.lock)
+	pending := darwin_panels.worker_first != nil
+	sync.mutex_unlock(&darwin_panels.lock)
+	if pending || darwin_panels.ui_first != nil do darwin_panel_wake(darwin_app.object)
+}

@@ -35,6 +35,11 @@ Use `-documents:<path>` to supply a plist whose root is the array for `CFBundleD
 For each document type, give its name, its role, and its content type identifiers.
 See [the test plist](../tests/macos_package/documents.plist) for a viewer of plain text.
 
+Use `-resources:<directory>` or the `resources` input of `package-darwin` to include additional files.
+The packager copies the directory contents into `Contents/Resources` before signing each bundle.
+For example, `-resources:assets` puts `assets/data/catalogue.json` at `Contents/Resources/data/catalogue.json`.
+Use regular files and directories only. Keep the output outside that directory. Reserve `AppIcon.icns` for the application icon.
+
 ## Installation test
 
 On an isolated `macos-26` runner, add `-install-test` to verify and mount the image read-only.
@@ -53,7 +58,7 @@ formula build tests/macos_package -o build/macos-package-fixture
 ./build/trame macos build/macos-package-fixture \
   '-name:Package & Install Test' -id:house.sacha.trame-package-test -version:1.0.0 \
   -icon:.project/image.png -documents:tests/macos_package/documents.plist \
-  -out:build/macos-package-test -launch-test:--check-install
+  -resources:tests/macos_package/resources -out:build/macos-package-test -launch-test:--check-install
 ```
 
 The fixture checks the installed path, the bundle files and the absence of the mounted app.

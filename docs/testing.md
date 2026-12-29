@@ -19,6 +19,8 @@ The command checks AppKit, Metal pixels, package metadata and HTTP over loopback
 `offscreen_annotation_tiles` reads three tiles in reverse order. It checks the source image, annotation, alpha and a shadow crossing a tile edge.
 The archive tests check that the caller can synchronize and close a borrowed file after `zip_end` succeeds or fails.
 Headless Host and Testkit sessions use the Mac's Metal device without opening a window. Metal has no software adapter.
+The instance tests check message delivery between processes. The Host test forwards a launch to the window thread and then sends a quit request.
+The native panel tests run on the isolated desktop. The clipboard history tests use a private pasteboard.
 `darwin_file_drop_destination_selectors` sends drag messages to the native view with a private pasteboard.
 It checks that a copy-only destination accepts Copy or Move as a copy and rejects Move alone.
 This test needs no gestures or Accessibility permission. A separate test drives a drag between two windows.

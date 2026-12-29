@@ -1,5 +1,23 @@
 # Trame on Apple Silicon
 
+## Shared application services
+
+Keep the instance protocol independent of AppKit. A per-user owner receives the existing launch messages on its service thread.
+Validate the peer and the optional application identity before delivery. Bound all waits, including shutdown with a partial message.
+
+Use AppKit completion handlers for native file panels. Only the main event loop presents a panel.
+Deliver the result through the existing `ui.file_dialog` callback. Closing the owner must invalidate pending callbacks.
+Applications request panels inside a nonblocking build. Keep the interface queue independent of worker locks and the chore pool.
+Even an immediate failure must reach the next callback drain, within its budget.
+
+For clipboard history, inspect declared types before requesting content. A confidential, transient or generated item excludes the whole change.
+Check the pasteboard generation again before returning content. Mark restored items so a history tool can ignore its own writes.
+
+Copy application resources into the staged bundle before signing. Keep the application icon and other generated files intact.
+Reject ambiguous paths and links that can point outside the bundle.
+
+## Rendering and packaging
+
 The first boundary test is the same `examples/hello` that runs on Linux and Windows.
 It exercises a real host, glyphs, editable text and a button. An offscreen quad alone cannot test
 AppKit ownership, presentation or text input.

@@ -1,0 +1,259 @@
+#+build darwin
+#module instance
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:sys/darwin"
+#import "std:testing"
+time :: #import "std:temporal"
+#import "std:threads"
+
+@(private = "file") CHILD_NAME_ENV :: "TRAME_INSTANCE_DARWIN_CHILD_NAME"
+@(private = "file") TEST_IDENTITY :: "trame.instance.test"
+@(private = "file") CHILD_LIMIT :: 8 * time.Second
+
+@(private = "file")
+fixture_name :: proc(label: string) -> string {
+	nonce: u64
+	darwin.arc4random_buf(&nonce, size_of(nonce))
+	return fmt.temp("trame.instance.test.{}.{}.{}", label, os.pid(), nonce)
+}
+
+@(private = "file")
+remove_fixture_lock :: proc(name: string) {
+	path := lock_path(runtime_dir(false), name)
+	if path != nil do darwin.unlink(path)
+}
+
+@(private = "file")
+spawn_fixture :: proc(t: ^testing.T, filter, name: string, dir: string = "", args: []string = {}) -> bool {
+	exe, err := os.executable_path(context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return false
+	command: [4]string
+	command[0] = exe
+	copy(command[1:], args)
+	env := []string {fmt.temp("FORMULA_TEST_FILTER={}", filter), fmt.temp("{}={}", CHILD_NAME_ENV, name)}
+	child, start_err := os.process_start({
+			command     = command[:1 + len(args)],
+			working_dir = dir,
+			.env,
+			kill_tree = true,
+		})
+	if !testing.expect_value(t, start_err, os.Error.None) do return false
+	defer _ = os.process_close(&child)
+	state, wait_err := os.process_wait(&child, CHILD_LIMIT)
+	if !testing.expect_value(t, wait_err, os.Error.None) do return false
+	return testing.expect_value(t, state.exit_code, 0)
+}
+
+@(private = "file")
+Launch_Fixture :: struct {
+	path:         string,
+	launch_count: Atomic(int),
+	launch_ok:    Atomic(bool),
+	quit_seen:    Atomic(bool),
+}
+
+@(private = "file")
+handle_launch_fixture :: proc(user: rawptr, message: []u8) {
+	got := (^Launch_Fixture)(user)
+	switch string(message) {
+	case MESSAGE_PING: return
+	case MESSAGE_QUIT:
+		got.quit_seen.store(true, .Release)
+		return
+	}
+	launch, ok := launch_decode(message)
+	ok = ok && launch.token == "launch-token" && len(launch.args) == 3 &&
+	launch.args[0] == got.path && launch.args[1] == "--flag" && launch.args[2] == "first\nsecond"
+	got.launch_ok.store(ok, .Release)
+	got.launch_count.store(got.launch_count.load(.Relaxed) + 1, .Release)
+}
+
+@(test)
+darwin_launch_roundtrip :: proc(t: ^testing.T) {
+	if name := os.get_env(CHILD_NAME_ENV, context.temp_allocator); name != "" {
+		if !testing.expect_value(t, len(os.args), 4) do return
+		path, err := os.absolute_path(os.args[1], context.temp_allocator)
+		if !testing.expect_value(t, err, os.Error.None) do return
+		paths       := []string {path, os.args[2], os.args[3]}
+		message     := launch_encode({token = "launch-token", args = paths})
+		rejected, _ := acquire({.name, identity = "different-copy"}, message)
+		testing.expect_value(t, rejected, Outcome.Other_Instance)
+		forwarded, _ := acquire({.name, identity = TEST_IDENTITY}, message)
+		testing.expect_value(t, forwarded, Outcome.Forwarded)
+		return
+	}
+
+	name := fixture_name("launch")
+	defer remove_fixture_lock(name)
+	dir, err := os.make_directory_temp("", "trame-instance-test-*", context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return
+	defer _ = os.remove(dir)
+	cwd, resolve_err := os.canonical_path(dir, context.temp_allocator)
+	if !testing.expect_value(t, resolve_err, os.Error.None) do return
+
+	options        := Instance_Options {.name, identity = TEST_IDENTITY}
+	outcome, owner := acquire(options, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	got    := Launch_Fixture {path = fmt.temp("{}/relative doc.txt", cwd)}
+	server := serve_start(owner, handle_launch_fixture, &got)
+	if !testing.expect(t, server != nil, "owner serves") do return
+	defer { serve_stop(server) }
+
+	testing.expect(t, running(options))
+	testing.expect(t, !running({.name, identity = "different-copy"}))
+	spawn_fixture(t, "darwin_launch_roundtrip", name, cwd, []string {"relative doc.txt", "--flag", "first\nsecond"})
+	testing.expect_value(t, got.launch_count.load(.Acquire), 1)
+	testing.expect(t, got.launch_ok.load(.Acquire), "the owner received the arguments and the path resolved in the child's cwd")
+	testing.expect(t, quit(options))
+	testing.expect(t, got.quit_seen.load(.Acquire))
+	address := server.owner.address
+	serve_stop(server)
+	server = nil
+	testing.expect(t, !running(options))
+	status: darwin.File_Status
+	testing.expect(t, darwin.lstat(socket_path(&address), &status) != 0 && darwin.__error()^ == darwin.ENOENT)
+
+	again, next := acquire(options, nil)
+	if !testing.expect_value(t, again, Outcome.First) do return
+	restarted := serve_start(next, handle_launch_fixture, &got)
+	if !testing.expect(t, restarted != nil) do return
+	defer serve_stop(restarted)
+	testing.expect(t, running(options), "the new owner answers on the same name")
+}
+
+@(test)
+darwin_recovers_after_owner_exit :: proc(t: ^testing.T) {
+	if name := os.get_env(CHILD_NAME_ENV, context.temp_allocator); name != "" {
+		outcome, owner := acquire({.name}, nil)
+		if !testing.expect_value(t, outcome, Outcome.First) do return
+		if !testing.expect(t, owner_start(&owner, proc(_: rawptr, _: []byte) {}, nil)) {
+			owner_stop(&owner)
+			return
+		}
+		// Leave the socket and the endpoint record as an abrupt exit does.
+		darwin._exit(0)
+		return
+	}
+
+	name := fixture_name("crash")
+	defer remove_fixture_lock(name)
+	if !spawn_fixture(t, "darwin_recovers_after_owner_exit", name) do return
+	testing.expect(t, !running({.name}))
+
+	outcome, owner := acquire({.name}, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	defer owner_stop(&owner)
+	record, found := published_endpoint(owner.lock)
+	if !testing.expect(t, found, "the previous owner published its socket") do return
+	old := address_of(owner.lock_entry, record.nonce)
+	status: darwin.File_Status
+	testing.expect(t, socket_entry(socket_path(&old), &status))
+	if !testing.expect(t, owner_start(&owner, proc(_: rawptr, _: []byte) {}, nil)) do return
+	testing.expect(t, darwin.lstat(socket_path(&old), &status) != 0 && darwin.__error()^ == darwin.ENOENT)
+}
+
+@(test)
+darwin_stop_with_partial_client :: proc(t: ^testing.T) {
+	name := fixture_name("partial")
+	defer remove_fixture_lock(name)
+	options        := Instance_Options {.name, wait_ms = 2500}
+	outcome, owner := acquire(options, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	received: Atomic(int)
+	server := serve_start(owner, proc(user: rawptr, _: []byte) {
+			count := (^Atomic(int))(user)
+			count.store(count.load(.Relaxed) + 1, .Release)
+		}, &received)
+	if !testing.expect(t, server != nil) do return
+	defer { serve_stop(server) }
+	address := server.owner.address
+	first   := unix_socket()
+	if !testing.expect(t, first >= 0) do return
+	defer darwin.close(first)
+	testing.expect_value(t, connect_socket(first, &address, deadline_after(500)), Reply.Accepted)
+	partial := [1]u8 {32}
+	testing.expect_value(t, transfer(first, partial, deadline_after(500), true), Reply.Accepted)
+	testing.expect(t, running(options), "a partial request expires while its client stays connected")
+	testing.expect_value(t, received.load(.Acquire), 1)
+
+	second := unix_socket()
+	if !testing.expect(t, second >= 0) do return
+	defer darwin.close(second)
+	testing.expect_value(t, connect_socket(second, &address, deadline_after(500)), Reply.Accepted)
+	testing.expect_value(t, transfer(second, partial, deadline_after(500), true), Reply.Accepted)
+	deadline := deadline_after(500)
+	accepted := false
+
+	for remaining(deadline) > 0 {
+		pending := darwin.Poll_Descriptor {descriptor = server.owner.listen, events = darwin.POLLIN}
+		if darwin.poll(&pending, 1, 0) == 0 {
+			accepted = true
+			break
+		}
+		threads.sleep(time.Millisecond)
+	}
+
+	testing.expect(t, accepted, "the service accepted the partial client before shutdown")
+	// The open partial client cannot hold the service thread until it closes.
+	start := time.monotonic_now()
+	serve_stop(server)
+	server = nil
+	testing.expect(t, time.monotonic_since(start) < READ_LIMIT, "the wake descriptor interrupted the partial read")
+	testing.expect_value(t, received.load(.Acquire), 1)
+}
+
+@(test)
+darwin_distinct_names_and_replaced_socket :: proc(t: ^testing.T) {
+	name       := fixture_name("names")
+	other_name := fmt.temp("{}X", name)
+	name        = fmt.temp("{}x", name)
+	defer remove_fixture_lock(name)
+	defer remove_fixture_lock(other_name)
+	first, owner := acquire({.name}, nil)
+	if !testing.expect_value(t, first, Outcome.First) do return
+	defer owner_stop(&owner)
+	second, other := acquire({name = other_name}, nil)
+	if !testing.expect_value(t, second, Outcome.First) do return
+	defer owner_stop(&other)
+	if !testing.expect(t, owner_start(&owner, proc(_: rawptr, _: []byte) {}, nil)) do return
+	if !testing.expect(t, owner_start(&other, proc(_: rawptr, _: []byte) {}, nil)) do return
+	testing.expect(t, !same_entry(owner.entry, other.entry), "case variants own distinct sockets")
+	address := owner.address
+	path    := socket_path(&address)
+	// Replace one endpoint with a socket this Owner never created.
+	if !testing.expect_value(t, darwin.unlink(path), 0) do return
+	replacement := unix_socket()
+	if !testing.expect(t, replacement >= 0) do return
+	defer darwin.close(replacement)
+	defer darwin.unlink(path)
+	if !testing.expect_value(t, darwin.bind(replacement, &address, u32(address.length)), 0) do return
+	owner_stop(&owner)
+	status: darwin.File_Status
+	testing.expect(t, socket_entry(path, &status), "shutdown preserves the replacement")
+	testing.expect(t, socket_entry(socket_path(&other.address), &status), "shutdown preserves the other name")
+}
+
+@(test)
+darwin_refuses_a_link_at_the_lock_path :: proc(t: ^testing.T) {
+	target_name := fixture_name("target")
+	defer remove_fixture_lock(target_name)
+	outcome, owner := acquire({name = target_name}, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	defer owner_stop(&owner)
+
+	name := fixture_name("link")
+	defer remove_fixture_lock(name)
+	dir    := runtime_dir(false)
+	target := lock_path(dir, target_name)
+	link   := lock_path(dir, name)
+	if !testing.expect_value(t, darwin.symlink(target, link), 0) do return
+	refused, _ := acquire({.name, wait_ms = -1}, nil)
+	testing.expect_value(t, refused, Outcome.Unresponsive)
+	status: darwin.File_Status
+	testing.expect_value(t, darwin.lstat(link, &status), 0)
+	testing.expect_value(t, transmute(u16) status.st_mode & darwin.S_IFMT, darwin.S_IFLNK)
+	testing.expect_value(t, darwin.lstat(target, &status), 0)
+	testing.expect(t, same_entry(status, owner.lock_entry))
+}

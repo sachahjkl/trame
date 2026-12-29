@@ -1,0 +1,221 @@
+#+build darwin
+#module platform
+
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+
+@(require) darwin_panel_types :: #foreign "/System/Library/Frameworks/UniformTypeIdentifiers.framework/Versions/A/UniformTypeIdentifiers"
+@(private = "file") darwin_panel_objc :: #foreign "/usr/lib/libobjc.A.dylib"
+@(private = "file") darwin_panel_blocks :: #foreign "/usr/lib/libSystem.B.dylib"
+
+#foreign darwin_panel_objc {
+	@(link_name = "objc_msgSend")
+	darwin_begin_panel_sheet :: proc "c" (receiver, selector, owner, completion: rawptr) ---
+	@(link_name = "objc_msgSend")
+	darwin_panel_menu_init :: proc "c" (receiver, selector: rawptr, frame: Darwin_Rect, pulls_down: bool) -> rawptr ---
+}
+
+#foreign darwin_panel_blocks {
+	@(link_name = "_NSConcreteStackBlock") darwin_panel_stack_block: u8
+}
+
+@(private = "file")
+Darwin_Panel_Block_Descriptor :: struct {
+	reserved, size: uint,
+	signature:      cstring,
+}
+
+@(private = "file")
+Darwin_Panel_Block :: struct {
+	isa: rawptr,
+	flags, reserved: i32,
+	invoke:     proc "c" (block: ^Darwin_Panel_Block, response: int),
+	descriptor: ^Darwin_Panel_Block_Descriptor,
+	request:    ^Darwin_Panel_Request,
+}
+
+@(private)
+darwin_panel_begin :: proc(request: ^Darwin_Panel_Request, owner: rawptr) {
+	// AppKit copies the completion block. Its request stays alive until completion, even if the owner closes.
+	@(static, rodata) descriptor := Darwin_Panel_Block_Descriptor {
+		size      = size_of(Darwin_Panel_Block),
+		signature = "v16@?0q8", // void block; block pointer and NSInteger on arm64.
+	}
+	block := Darwin_Panel_Block {
+		isa        = &darwin_panel_stack_block,
+		flags      = 1 << 30, // BLOCK_HAS_SIGNATURE.
+		invoke     = darwin_panel_completed,
+		descriptor = &descriptor,
+		.request,
+	}
+	if owner != nil {
+		darwin_begin_panel_sheet(request.panel, darwin_sel("beginSheetModalForWindow:completionHandler:"), owner, &block)
+	} else {
+		darwin_set_object(request.panel, darwin_sel("beginWithCompletionHandler:"), &block)
+	}
+}
+
+@(private = "file")
+darwin_panel_completed :: proc "c" (block: ^Darwin_Panel_Block, response: int) {
+	context  = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	request := block.request
+	pool    := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	OK :: 1 // NSModalResponseOK.
+	CANCEL :: 0 // NSModalResponseCancel.
+	result := Dialog_Result {status = .Failed, filter = request.filter}
+	if response == CANCEL || request.cancelled {
+		result.status = .Cancelled
+	} else if response == OK {
+		result = darwin_panel_result(request)
+	}
+	darwin_panel_finish(request, result)
+}
+
+@(private = "file")
+darwin_panel_result :: proc(request: ^Darwin_Panel_Request) -> Dialog_Result {
+	result := Dialog_Result {status = .Failed, filter = request.filter}
+	panel  := request.panel
+	urls: rawptr
+	count := 1
+	if request.kind != .Save {
+		urls  = darwin_object(panel, darwin_sel("URLs"))
+		count = int(darwin_unsigned(urls, darwin_sel("count")))
+	}
+	if count == 0 do return result
+	heap        := os.heap_allocator()
+	result.paths = memory.make_slice(string, count, heap) or { return result }
+
+	for i in 0..<count {
+		url := request.kind == .Save ?darwin_object(panel, darwin_sel("URL")): darwin_at_index(urls, darwin_sel("objectAtIndex:"), uint(i))
+		result.paths[i] = darwin_clone_file_url_path(url, heap)
+		if result.paths[i] == "" {
+			dialog_result_destroy(&result, heap)
+			return {status = .Failed, filter = request.filter}
+		}
+	}
+
+	result.status = .Chosen
+	return result
+}
+
+@(private)
+darwin_panel_configure :: proc(request: ^Darwin_Panel_Request) {
+	options := request.options
+	panel: rawptr
+	if request.kind == .Save {
+		panel = darwin_object(darwin_class("NSSavePanel"), darwin_sel("savePanel"))
+	} else {
+		panel = darwin_object(darwin_class("NSOpenPanel"), darwin_sel("openPanel"))
+		darwin_set_bool(panel, darwin_sel("setCanChooseFiles:"), request.kind == .Open)
+		darwin_set_bool(panel, darwin_sel("setCanChooseDirectories:"), request.kind == .Folder)
+		darwin_set_bool(panel, darwin_sel("setAllowsMultipleSelection:"), request.kind == .Open && options.multiple)
+	}
+	request.panel = darwin_retain(panel)
+	if panel == nil do return
+	if options.title != "" {
+		title    := darwin_string(options.title)
+		selector := options.owner != nil ?darwin_sel("setMessage:"): darwin_sel("setTitle:")
+		darwin_set_object(panel, selector, title)
+	}
+	directory := options.start_dir != "" ?darwin_local_file_url(options.start_dir): darwin_known_folder_url(options.start_known)
+	if directory != nil {
+		darwin_set_object(panel, darwin_sel("setDirectoryURL:"), directory)
+	}
+	if request.kind == .Save && options.suggested_name != "" {
+		darwin_set_object(panel, darwin_sel("setNameFieldStringValue:"), darwin_string(options.suggested_name))
+	}
+	if request.kind != .Folder { darwin_panel_add_filters(request) }
+}
+
+@(private = "file")
+darwin_panel_add_filters :: proc(request: ^Darwin_Panel_Request) {
+	options := request.options
+	count   := len(options.filters) + int(options.all_files)
+	if count > 1 {
+		menu := darwin_object(darwin_class("NSPopUpButton"), darwin_sel("alloc"))
+		menu  = darwin_panel_menu_init(menu, darwin_sel("initWithFrame:pullsDown:"), {size = {240, 26}}, false)
+		defer darwin_release(menu)
+		if menu != nil {
+			for filter in options.filters {
+				darwin_panel_add_filter_item(menu, filter.name == "" ?"Files": filter.name)
+			}
+
+			if options.all_files { darwin_panel_add_filter_item(menu, "All files") }
+			darwin_set_object(menu, darwin_sel("setTarget:"), darwin_app.delegate)
+			darwin_set_object(menu, darwin_sel("setAction:"), darwin_sel("tramePanelFilterChanged:"))
+			darwin_set_object(request.panel, darwin_sel("setAccessoryView:"), menu)
+			if request.kind == .Open { darwin_set_bool(request.panel, darwin_sel("setAccessoryViewDisclosed:"), true) }
+			request.filter_menu = menu
+		}
+	}
+	request.filter = clamp(options.filter_index, 0, max(count - 1, 0))
+	darwin_set_unsigned(request.filter_menu, darwin_sel("selectItemAtIndex:"), uint(request.filter))
+	darwin_panel_apply_filter(request)
+}
+
+@(private = "file")
+darwin_panel_add_filter_item :: proc(menu: rawptr, title: string) {
+	// Insert with a placeholder so duplicate captions do not replace an earlier menu item.
+	index := darwin_unsigned(menu, darwin_sel("numberOfItems"))
+	darwin_set_object(menu, darwin_sel("addItemWithTitle:"), darwin_string(""))
+	item := darwin_at_index(menu, darwin_sel("itemAtIndex:"), index)
+	darwin_set_object(item, darwin_sel("setTitle:"), darwin_string(title))
+}
+
+@(private)
+darwin_panel_filter_changed :: proc "c" (_: rawptr, _: rawptr, menu: rawptr) {
+	context  = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	request := darwin_panel_active()
+	if request == nil || request.filter_menu != menu do return
+	index := int(darwin_unsigned(menu, darwin_sel("indexOfSelectedItem")))
+	if index < 0 || index > len(request.options.filters) do return
+	request.filter = index
+	darwin_panel_apply_filter(request)
+}
+
+@(private = "file")
+darwin_panel_apply_filter :: proc(request: ^Darwin_Panel_Request) {
+	options  := request.options
+	panel    := request.panel
+	types    := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
+	any_file := true
+	if request.filter < len(options.filters) {
+		filter := options.filters[request.filter]
+		// Prefer the default extension within the selected type line. AppKit uses the first type for Save.
+		extensions := filter_patterns(filter, os.heap_allocator())
+		defer memory.free(extensions, os.heap_allocator())
+		default_extension := strings.trim_prefix(options.default_ext, ".")
+		if request.kind == .Save && default_extension != "" {
+			tail := extensions
+
+			for pattern in strings.split_iterator(&tail, ";") {
+				if strings.equal_fold(strings.trim_prefix(pattern, "*."), default_extension) {
+					darwin_panel_add_type(types, default_extension)
+					break
+				}
+			}
+		}
+
+		for pattern in strings.split_iterator(&extensions, ";") {
+			if pattern == "*.*" { darwin_send(types, darwin_sel("removeAllObjects")); break }
+			darwin_panel_add_type(types, strings.trim_prefix(pattern, "*."))
+		}
+
+		any_file = darwin_unsigned(types, darwin_sel("count")) == 0
+	} else if request.kind == .Save && len(options.filters) == 0 {
+		darwin_panel_add_type(types, strings.trim_prefix(options.default_ext, "."))
+	}
+	darwin_set_object(panel, darwin_sel("setAllowedContentTypes:"), types)
+	darwin_set_bool(panel, darwin_sel("setAllowsOtherFileTypes:"), any_file)
+}
+
+@(private = "file")
+darwin_panel_add_type :: proc(types: rawptr, extension: string) {
+	if extension == "" || strings.index_byte(extension, '*') >= 0 || strings.index_byte(extension, '?') >= 0 do return
+	type := darwin_with_object(darwin_class("UTType"), darwin_sel("typeWithFilenameExtension:"), darwin_string(extension))
+	if type != nil && !darwin_bool_object(types, darwin_sel("containsObject:"), type) {
+		darwin_set_object(types, darwin_sel("addObject:"), type)
+	}
+}

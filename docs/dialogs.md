@@ -6,7 +6,8 @@ The system's Open, Save and folder dialogs, and handing a URL or a file to the s
 own. A program asks `ui.file_dialog`, which shows the toolkit's own browser ([file-browser.md](file-browser.md)) unless
 the person chose the system's (`general.file_dialog`); these are what it calls then. `File_Dialog.places` is the
 browser's: the system's dialogs do not show them. Windows: the Common Item Dialog (`IFileOpenDialog`, `IFileSaveDialog`) and `ShellExecuteExW`
-(`src/platform/dialogs_win32.fm`). Linux: the XDG portal, then zenity or kdialog (`dialogs_linux.fm`). Other systems: every call answers "not supported" (`dialogs_stub.fm`).
+(`src/platform/dialogs_win32.fm`). Linux: the XDG portal, then zenity or kdialog (`dialogs_linux.fm`).
+macOS: `NSOpenPanel` and `NSSavePanel`. Other systems use the unsupported stubs (`dialogs_stub.fm`).
 
 ```formula
 r := platform.open_file_dialog({
@@ -40,8 +41,18 @@ and reads `places`, `find_deep`, `act`, `row_actions` (a program's acts in a row
 dialogs ignore ([file-browser.md](file-browser.md)). `Dialog_Result`: `status` (`Chosen`, `Cancelled`,
 `Unsupported`, `Failed`), `paths`, `filter` (the type line selected).
 
-**Threads.** The dialogs are modal and return when the user closed them: call them from a thread that may block (a
-worker of the app's blocking pool), not from the frame loop.
+**Threads.** Call the `platform` dialog procedures on a worker. On macOS, open a native Trame window
+and keep polling native events on the main thread while the worker waits. An ownerless request requires
+at least one such window. Without `dialog_test_hook`, a direct call on the main thread returns `.Failed`.
+Closing the owner returns `.Cancelled` to the worker. Use a live window when you submit a request.
+
+On macOS, `ui.file_dialog` presents through the main event loop and gives the result to the next build.
+If `owner` is nil, it uses the State's native window when available. It discards the callback if the owner
+closes or the State is destroyed before delivery. Paths retain the spelling supplied by Foundation.
+
+**macOS options.** `start_dir` takes precedence over `start_known`. AppKit manages its own directory history
+and does not use `remember_id`. Save panels use the system's overwrite confirmation. For Save, `default_ext`
+takes priority when it is one of the selected filter's extensions. AppKit converts extension filters to content types.
 
 **The person's folders.** `known_folder_path(k)` asks the system, so call it from a task. On Windows it asks
 `SHGetKnownFolderPath`. On Linux it reads xdg-user-dirs' `$XDG_CONFIG_HOME/user-dirs.dirs` (`XDG_DESKTOP_DIR="$HOME/Bureau"`

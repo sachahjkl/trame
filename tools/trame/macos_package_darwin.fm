@@ -30,6 +30,7 @@ MacOS_Package :: struct {
 	version:    string,
 	icon:       string,
 	documents:  string,
+	resources:  string,
 	out:        string,
 	install_test:    bool,
 	launch_argument: string,
@@ -114,6 +115,13 @@ run_macos :: proc(args: []string) -> string {
 		documents  := toolbox.flag_value(args, "documents")
 		p.documents = macos_absolute_file(documents) or { return "-documents must name an existing plist file" }
 	}
+	if toolbox.has_flag(args, "resources") {
+		dir := toolbox.flag_value(args, "resources")
+		if dir == "" do return "-resources requires a directory"
+		info := os.lstat(dir, Allocator {}) or { return fmt.temp("cannot inspect {}", dir) }
+		if info.type != .Directory do return "-resources requires a directory without a symbolic link"
+		p.resources = os.canonical_path(dir, context.temp_allocator) or { return fmt.temp("cannot resolve {}", dir) }
+	}
 	out := toolbox.flag_value(args, "out", join({toolkit_root(), MACOS_OUT}))
 	if out == "" do return "-out requires a directory"
 	p.out = os.absolute_path(out, context.temp_allocator) or { return fmt.temp("invalid output directory {}", out) }
@@ -133,6 +141,12 @@ macos_package :: proc(p: MacOS_Package) -> string {
 	}
 
 	if err := os.make_directory_all(p.out); err != .None do return fmt.temp("cannot create {}", p.out)
+	if p.resources != "" {
+		out := os.canonical_path(p.out, context.temp_allocator) or { return "cannot resolve the output directory" }
+		if p.resources == "/" || out == p.resources || strings.has_prefix(out, fmt.temp("{}/", p.resources)) {
+			return "keep the output directory outside the resources directory"
+		}
+	}
 	// Stage on the output filesystem so that both final renames can refuse existing paths.
 	stage := os.make_directory_temp(p.out, ".trame-macos-*", context.temp_allocator) or { return fmt.temp("cannot stage in {}", p.out) }
 	defer _ = os.remove_all(stage)
@@ -201,9 +215,38 @@ macos_make_app :: proc(p: MacOS_Package, app, stage: string) -> string {
 	}
 	_ = os.write_standard_output(fmt.temp("Verified {}: arm64 macOS minos {}\n", p.executable, toolbox.DARWIN_MINIMUM_VERSION))
 	if why := macos_make_icon(p.icon, join({ resources, MACOS_ICON }), stage); why != "" do return why
+	if p.resources != "" {
+		if why := macos_copy_resources(p.resources, resources); why != "" do return why
+	}
 	if why := macos_write_plist(p, join({ app, MACOS_INFO })); why != "" do return why
 	if !toolbox.run({ "/usr/bin/codesign", "--force", "--sign", "-", app }) do return "ad hoc codesign failed"
 	return macos_verify_signature(app)
+}
+
+// Never merge input directories with files that the packager already created.
+macos_copy_resources :: proc(source, dest: string) -> string {
+	entries := os.read_directory(source, context.temp_allocator) or { return fmt.temp("cannot list {}", source) }
+
+	for entry in entries {
+		if !macos_component_valid(entry.name) do return fmt.temp("invalid resource name in {}", source)
+		input  := join({source, entry.name})
+		output := join({dest, entry.name})
+		if _, err := os.lstat(output, Allocator {}); err != .Not_Found {
+			return fmt.temp("resource already exists or cannot be checked: {}", output)
+		}
+		info := os.lstat(input, Allocator {}) or { return fmt.temp("cannot inspect {}", input) }
+		switch info.type {
+		case .Regular:
+			if os.copy_file(input, output) != .None do return fmt.temp("cannot copy resource {}", input)
+		case .Directory:
+			if os.make_directory(output) != .None do return fmt.temp("cannot create {}", output)
+			if why := macos_copy_resources(input, output); why != "" do return why
+		case .Symlink, .Other:
+			return fmt.temp("expected a regular file or directory: {}", input)
+		}
+	}
+
+	return ""
 }
 
 macos_deployment_target :: proc(build: string) -> bool {

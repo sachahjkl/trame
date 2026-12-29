@@ -12,7 +12,7 @@ They do not require a Trame window.
   A successful move with an empty result has no undo path. The function never deletes an item on failure.
 - `platform.put_back` restores the item to its original path. It returns `false` if that path is already occupied.
 
-The native open, save and folder panels return `.Unsupported`. Use the Trame file browser for file selection.
+For asynchronous native Open, Save and Folder panels, see [File dialogs](dialogs.md).
 
 On a Mac with a writable Trash, enable `TRAME_TEST_NATIVE_TRASH=true` when building the `src/platform` tests.
 The round-trip test uses temporary files. It does not open Finder or another app.

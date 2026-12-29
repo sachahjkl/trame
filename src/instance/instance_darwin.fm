@@ -1,0 +1,461 @@
+#+build darwin
+#module instance
+
+endian :: #import "std:bytes"
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:strings"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+#import "std:threads"
+
+@(private) PATHS_FOLD_CASE :: false
+
+// XNU sys/un.h, sys/socket.h, sys/stat.h and sys/errno.h.
+@(private = "file") AF_UNIX :: 1
+@(private = "file") S_IFSOCK :: 0o140000
+@(private = "file") EINPROGRESS :: 36
+@(private = "file") LOCK_SH :: 1
+@(private = "file") MSG_PEEK :: 0x02
+@(private) READ_LIMIT :: time.Second
+@(private = "file") LISTEN_BACKLOG :: 16
+@(private = "file") RUNTIME_ROOT :: "/private/tmp/trame-instance-"
+@(private = "file") UNIX_PATH_CAPACITY :: 104
+
+// Two u32 values and two u64 values in decimal, with "/s", two dots and the terminating NUL.
+#assert(len(RUNTIME_ROOT) + 2 * 10 + 2 * 20 + 5 <= UNIX_PATH_CAPACITY)
+
+@(private = "file")
+Unix_Address :: struct {
+	length: u8,
+	family: u8,
+	path:   [UNIX_PATH_CAPACITY]u8,
+}
+
+@(private = "file")
+Endpoint :: struct {
+	nonce:      u64,
+	inode:      u64,
+	device:     i32,
+	generation: u32,
+	birth:      darwin.Timespec,
+}
+
+@(private = "file")
+libSystem_instance :: #foreign "/usr/lib/libSystem.B.dylib"
+
+@(private = "file")
+#foreign libSystem_instance {
+	getpeereid :: proc "c" (descriptor: i32, user, group: ^u32) -> i32 ---
+}
+
+Owner :: struct {
+	state:      Owner_State,
+	lock:       i32,
+	listen:     i32,
+	address:    Unix_Address,
+	entry:      darwin.File_Status,
+	lock_entry: darwin.File_Status,
+	identity:   string,
+	allocator:  Allocator,
+	handler:    Handler,
+	user:       rawptr,
+	next:       ^Owner,
+	server:     ^Server,
+}
+
+// Only the thread that starts an owner can pump or remove it.
+@(private = "file", thread_local)
+darwin_owners: ^Owner
+
+@(private = "file")
+private_entry :: proc(status: darwin.File_Status, kind: u16) -> bool {
+	return transmute(u16) status.st_mode & darwin.S_IFMT == kind &&
+	status.st_uid == darwin.geteuid() &&
+	transmute(u16) status.st_mode & 0o077 == 0
+}
+
+@(private)
+runtime_dir :: proc(create: bool) -> string {
+	// Use the system's sticky directory and a short path independent of the launch environment.
+	dir  := fmt.temp("{}{}", RUNTIME_ROOT, darwin.geteuid())
+	cdir := strings.clone_to_cstring(dir, context.temp_allocator) or_else nil
+	if cdir == nil do return ""
+	if create do darwin.mkdir(cdir, 0o700)
+	status: darwin.File_Status
+	if darwin.lstat(cdir, &status) != 0 || !private_entry(status, darwin.S_IFDIR) do return ""
+	return dir
+}
+
+@(private)
+lock_path :: proc(dir, name: string) -> cstring {
+	// Hex preserves exact names on case-insensitive volumes without interpreting path characters.
+	if dir == "" || len(name) == 0 || len(name) > darwin.NAME_MAX / 2 do return nil
+	hex := "0123456789abcdef"
+	leaf: [darwin.NAME_MAX]u8
+
+	for b, i in transmute([]u8) name {
+		leaf[i * 2]     = hex[b >> 4]
+		leaf[i * 2 + 1] = hex[b & 15]
+	}
+
+	return strings.clone_to_cstring(fmt.temp("{}/{}", dir, string(leaf[:len(name) * 2])), context.temp_allocator) or_else nil
+}
+
+@(private = "file")
+open_lock :: proc(path: cstring, create: bool) -> (fd: i32, status: darwin.File_Status, ok: bool) {
+	if path == nil do return -1, {}, false
+	flags := darwin.O_CLOEXEC | darwin.O_NOFOLLOW_ANY | darwin.O_NONBLOCK
+	if create do flags |= darwin.O_RDWR | darwin.O_CREAT
+	fd = darwin.open(path, flags, i32(0o600))
+	if fd < 0 do return
+	if darwin.fstat(fd, &status) == 0 && private_entry(status, darwin.S_IFREG) && status.st_nlink == 1 do return fd, status, true
+	darwin.close(fd)
+	return -1, {}, false
+}
+
+@(private)
+address_of :: proc(lock: darwin.File_Status, nonce: u64) -> Unix_Address {
+	// Lock inodes separate names. Each owner gets its own socket generation.
+	path    := fmt.temp("{}{}/s{}.{}.{}", RUNTIME_ROOT, darwin.geteuid(), u32(lock.st_dev), lock.st_ino, nonce)
+	address := Unix_Address {length = u8(2 + len(path)), family = AF_UNIX}
+	copy(address.path[:], path)
+	return address
+}
+
+@(private)
+published_endpoint :: proc(fd: i32) -> (entry: Endpoint, ok: bool) {
+	n := darwin.pread(fd, &entry, size_of(Endpoint), 0)
+	return entry, n == size_of(Endpoint)
+}
+
+@(private = "file")
+matches_endpoint :: proc(entry: darwin.File_Status, endpoint: Endpoint) -> bool {
+	return entry.st_ino == endpoint.inode && entry.st_dev == endpoint.device &&
+	entry.st_gen == endpoint.generation && entry.st_birthtimespec == endpoint.birth
+}
+
+@(private = "file")
+clean_published :: proc(fd: i32, lock_entry: darwin.File_Status) {
+	endpoint := published_endpoint(fd) or { return }
+	address  := address_of(lock_entry, endpoint.nonce)
+	path     := socket_path(&address)
+	status: darwin.File_Status
+	if socket_entry(path, &status) && matches_endpoint(status, endpoint) do remove_socket(path, status)
+}
+
+@(private)
+socket_path :: proc(address: ^Unix_Address) -> cstring {
+	return cstring(&address.path[0])
+}
+
+@(private)
+same_entry :: proc(a, b: darwin.File_Status) -> bool {
+	return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_gen == b.st_gen &&
+	a.st_birthtimespec == b.st_birthtimespec
+}
+
+@(private)
+socket_entry :: proc(path: cstring, status: ^darwin.File_Status) -> bool {
+	return darwin.lstat(path, status) == 0 &&
+	transmute(u16) status.st_mode & darwin.S_IFMT == S_IFSOCK &&
+	status.st_uid == darwin.geteuid()
+}
+
+@(private = "file")
+remove_socket :: proc(path: cstring, entry: darwin.File_Status) -> bool {
+	current: darwin.File_Status
+	return socket_entry(path, &current) && same_entry(entry, current) && darwin.unlink(path) == 0
+}
+
+@(private)
+darwin_nonblocking :: proc(fd: i32) -> bool {
+	flags := darwin.fcntl(fd, darwin.F_GETFL)
+	return flags >= 0 &&
+	darwin.fcntl(fd, darwin.F_SETFL, flags | darwin.O_NONBLOCK) == 0 &&
+	darwin.fcntl(fd, darwin.F_SETFD, darwin.FD_CLOEXEC) == 0
+}
+
+@(private = "file")
+prepare_socket :: proc(fd: i32) -> bool {
+	on: i32 = 1
+	return darwin_nonblocking(fd) &&
+	darwin.setsockopt(fd, darwin.SOL_SOCKET, darwin.SO_NOSIGPIPE, &on, size_of(i32)) == 0
+}
+
+@(private)
+unix_socket :: proc() -> i32 {
+	fd := darwin.socket(AF_UNIX, darwin.SOCK_STREAM, 0)
+	if fd >= 0 && !prepare_socket(fd) {
+		darwin.close(fd)
+		return -1
+	}
+	return fd
+}
+
+@(private = "file")
+peer_is_ours :: proc(fd: i32) -> bool {
+	uid, gid: u32
+	return getpeereid(fd, &uid, &gid) == 0 && uid == darwin.geteuid()
+}
+
+@(private)
+deadline_after :: proc(milliseconds: int) -> time.Monotonic_Instant {
+	return time.monotonic_advance(time.monotonic_now(), time.Duration(min(milliseconds, int(max(i32)))) * time.Millisecond)
+}
+
+@(private)
+remaining :: proc(deadline: time.Monotonic_Instant) -> time.Duration {
+	return time.monotonic_diff(time.monotonic_now(), deadline)
+}
+
+@(private = "file")
+stopping :: proc(server: ^Server) -> bool {
+	return server != nil && server.stop.load(.Acquire)
+}
+
+@(private = "file")
+wait_ready :: proc(fd: i32, events: i16, deadline: time.Monotonic_Instant, server: ^Server) -> Reply {
+	fds       := [2]darwin.Poll_Descriptor {{descriptor = fd, .events}}
+	count: u32 = 1
+	if server != nil {
+		fds[1] = {descriptor = server.wake.read_fd, events = darwin.POLLIN}
+		count  = 2
+	}
+
+	for !stopping(server) {
+		left := remaining(deadline)
+		if left <= 0 do return .Timeout
+		ms := i32(min(time.duration_milliseconds(left) + 1, f64(max(i32))))
+		n  := darwin.poll(raw_data(fds[:]), count, ms)
+		if n < 0 && darwin.__error()^ == darwin.EINTR do continue
+		if n < 0 || fds[0].returned_events & darwin.POLLNVAL != 0 do return .No_Window
+		if fds[1].returned_events != 0 || stopping(server) do return .Refused
+		if n > 0 do return .Accepted
+	}
+
+	return .Refused
+}
+
+@(private)
+connect_socket :: proc(fd: i32, address: ^Unix_Address, deadline: time.Monotonic_Instant) -> Reply {
+	if darwin.connect(fd, address, u32(address.length)) == 0 do return .Accepted
+	err := darwin.__error()^
+	if err != EINPROGRESS && err != darwin.EINTR do return .No_Window
+	ready := wait_ready(fd, darwin.POLLOUT, deadline, nil)
+	if ready != .Accepted do return ready
+	length := darwin.Socklen(size_of(i32))
+	if darwin.getsockopt(fd, darwin.SOL_SOCKET, darwin.SO_ERROR, &err, &length) != 0 || err != 0 do return .No_Window
+	return .Accepted
+}
+
+@(private)
+transfer :: proc(fd: i32, data: []u8, deadline: time.Monotonic_Instant, writing: bool, server: ^Server = nil) -> Reply {
+	rest := data
+
+	for len(rest) > 0 {
+		if stopping(server) do return .Refused
+		if remaining(deadline) <= 0 do return .Timeout
+		n := darwin.sendto(fd, raw_data(rest), uint(len(rest)), 0, nil, 0) if writing else
+		darwin.recvfrom(fd, raw_data(rest), uint(len(rest)), 0, nil, nil)
+		if n < 0 {
+			err := darwin.__error()^
+			if err == darwin.EINTR do continue
+			if err == darwin.EAGAIN {
+				ready := wait_ready(fd, writing ?darwin.POLLOUT: darwin.POLLIN, deadline, server)
+				if ready != .Accepted do return ready
+				continue
+			}
+		}
+		if n <= 0 do return .No_Window
+		rest = rest[n:]
+	}
+
+	return .Accepted
+}
+
+@(private)
+forward_once :: proc(name, identity: string, message: []byte, timeout_ms: int) -> Reply {
+	deadline := deadline_after(timeout_ms)
+	if len(identity) > ENVELOPE_MAX - LENGTH_PREFIX_BYTES ||
+	len(message) > ENVELOPE_MAX - LENGTH_PREFIX_BYTES - len(identity) do return .Timeout
+	dir := runtime_dir(false)
+	lock, status, ok := open_lock(lock_path(dir, name), false)
+	if !ok do return .No_Window
+	defer darwin.close(lock)
+	// A crashed or closing owner must never leave a usable rendezvous behind.
+	if darwin.flock(lock, LOCK_SH | darwin.LOCK_NB) == 0 do return .No_Window
+	if darwin.__error()^ != darwin.EAGAIN do return .Refused
+	endpoint := published_endpoint(lock) or { return .No_Window }
+	address  := address_of(status, endpoint.nonce)
+	entry: darwin.File_Status
+	if !socket_entry(socket_path(&address), &entry) || !matches_endpoint(entry, endpoint) do return .No_Window
+	fd := unix_socket()
+	if fd < 0 do return .No_Window
+	defer darwin.close(fd)
+	connected := connect_socket(fd, &address, deadline)
+	if connected != .Accepted do return connected
+	if !peer_is_ours(fd) do return .Refused
+	header: [2 * LENGTH_PREFIX_BYTES]u8
+	endian.put_u32(header[:LENGTH_PREFIX_BYTES], u32(LENGTH_PREFIX_BYTES + len(identity) + len(message)), .Little)
+	endian.put_u32(header[LENGTH_PREFIX_BYTES:], u32(len(identity)), .Little)
+	parts := [3][]u8 {header[:], transmute([]u8) identity, message}
+
+	for part in parts {
+		sent := transfer(fd, part, deadline, true)
+		if sent != .Accepted do return sent
+	}
+
+	answer: [1]u8
+	// After sending the full request, a lost reply must not cause another delivery.
+	if transfer(fd, answer, deadline, false) != .Accepted do return .Timeout
+	switch answer[0] {
+	case 1: return .Accepted
+	case 2: return .Other_Instance
+	}
+	return .Refused
+}
+
+acquire :: proc(o: Instance_Options, message: []byte) -> (Outcome, Owner) {
+	deadline := deadline_after(wait_of(o))
+	dir      := runtime_dir(true)
+	path     := lock_path(dir, o.name)
+	fd, status, ok := open_lock(path, true)
+	if !ok do return .Unresponsive, {}
+	defer if fd >= 0 { darwin.close(fd) }
+
+	for {
+		if darwin.flock(fd, darwin.LOCK_EX | darwin.LOCK_NB) == 0 {
+			identity := strings.clone(o.identity, context.allocator) or { return .Unresponsive, {} }
+			owner    := Owner {state = .Claimed, lock = fd, lock_entry = status, .identity, allocator = context.allocator}
+			fd        = -1
+			return .First, owner
+		}
+		err := darwin.__error()^
+		if err != darwin.EAGAIN && err != darwin.EINTR do return .Unresponsive, {}
+		left := int(time.duration_milliseconds(remaining(deadline)))
+		switch forward_once(o.name, o.identity, message, max(left, FORWARD_MIN_MS)) {
+		case .Accepted: return .Forwarded, {}
+		case .Other_Instance: return .Other_Instance, {}
+		case .Timeout: return .Unresponsive, {}
+		case .No_Window, .Refused:
+		}
+		left_ns := remaining(deadline)
+		if left_ns <= 0 do return .Unresponsive, {}
+		threads.sleep(min(left_ns, ACQUIRE_RETRY_MS * time.Millisecond))
+	}
+}
+
+owner_start :: proc(o: ^Owner, handler: Handler, user: rawptr) -> bool {
+	if o.state != .Claimed do return false
+	clean_published(o.lock, o.lock_entry)
+	nonce: u64
+	darwin.arc4random_buf(&nonce, size_of(nonce))
+	o.address = address_of(o.lock_entry, nonce)
+	path     := socket_path(&o.address)
+	fd       := unix_socket()
+	if fd < 0 do return false
+	if darwin.bind(fd, &o.address, u32(o.address.length)) != 0 {
+		darwin.close(fd)
+		return false
+	}
+	if !socket_entry(path, &o.entry) || darwin.chmod(path, 0o600) != 0 || darwin.listen(fd, LISTEN_BACKLOG) != 0 {
+		remove_socket(path, o.entry)
+		darwin.close(fd)
+		return false
+	}
+	endpoint := Endpoint {
+		.nonce,
+		inode      = o.entry.st_ino,
+		device     = o.entry.st_dev,
+		generation = o.entry.st_gen,
+		birth      = o.entry.st_birthtimespec,
+	}
+	if darwin.pwrite(o.lock, &endpoint, size_of(Endpoint), 0) != size_of(Endpoint) {
+		remove_socket(path, o.entry)
+		darwin.close(fd)
+		return false
+	}
+	o.listen, o.handler, o.user, o.state = fd, handler, user, .Serving
+	o.next        = darwin_owners
+	darwin_owners = o
+	return true
+}
+
+owner_closing :: proc(o: ^Owner) {
+	if o.state == .Serving {
+		link := &darwin_owners
+
+		for link^ != nil {
+			if link^ == o {
+				link^ = o.next
+				break
+			}
+			link = &link^^.next
+		}
+
+		remove_socket(socket_path(&o.address), o.entry)
+		darwin.close(o.listen)
+	}
+	if o.state != .None do o.state = .Closing
+}
+
+owner_stop :: proc(o: ^Owner) {
+	if o.state == .None do return
+	owner_closing(o)
+	darwin.close(o.lock)
+	memory.free(o.identity, o.allocator)
+	o^ = {}
+}
+
+is_elevated :: proc() -> bool { return darwin.geteuid() == 0 }
+
+raise_window :: proc(_: rawptr) {}
+
+@(private = "file")
+peer_waiting :: proc(fd: i32) -> bool {
+	// After the full request, a pending byte or EOF is not part of this one-request exchange.
+	peek: u8
+	return darwin.recvfrom(fd, &peek, 1, MSG_PEEK, nil, nil) < 0 && darwin.__error()^ == darwin.EAGAIN
+}
+
+@(private = "file")
+take_request :: proc(o: ^Owner, fd: i32, deadline: time.Monotonic_Instant) -> u8 {
+	head: [LENGTH_PREFIX_BYTES]u8
+	if transfer(fd, head, deadline, false, o.server) != .Accepted do return 0
+	n := int(endian.unchecked_get_u32_le(head))
+	if n < LENGTH_PREFIX_BYTES || n > ENVELOPE_MAX do return 0
+	data := memory.make_slice(u8, n, context.temp_allocator) or_else nil
+	if len(data) != n do return 0
+	defer memory.free(data, context.temp_allocator)
+	if transfer(fd, data, deadline, false, o.server) != .Accepted do return 0
+	identity, message, ok := decode(data)
+	if !ok do return 0
+	if !same_identity(o.identity, identity) do return 2
+	if remaining(deadline) <= 0 || stopping(o.server) || !peer_waiting(fd) do return 0
+	o.handler(o.user, message)
+	return 1
+}
+
+@(private = "file")
+pump_owner :: proc(o: ^Owner) {
+	if stopping(o.server) do return
+	fd := darwin.accept(o.listen, nil, nil)
+	if fd < 0 do return
+	defer darwin.close(fd)
+	if o.handler == nil || !prepare_socket(fd) || !peer_is_ours(fd) do return
+	deadline := time.monotonic_advance(time.monotonic_now(), READ_LIMIT)
+	answer   := [1]u8 {take_request(o, fd, deadline)}
+	// A single reply byte on a nonblocking socket never needs to hold up shutdown.
+	darwin.sendto(fd, &answer[0], 1, 0, nil, 0)
+}
+
+pump_messages :: proc() {
+	o := darwin_owners
+
+	for o != nil {
+		next := o.next
+		pump_owner(o)
+		o = next
+	}
+}

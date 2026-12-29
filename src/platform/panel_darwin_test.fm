@@ -1,0 +1,224 @@
+#+build darwin
+#module platform
+
+#import "std:os"
+filepath :: #import "std:path"
+#import "std:sync"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private = "file") DARWIN_PANEL_TEST_LIMIT :: 5 * time.Second
+
+	@(private = "file")
+	Darwin_Panel_Test :: struct {
+		kind:    File_Dialog_Kind,
+		options: File_Dialog,
+		result:  Dialog_Result,
+		done:    sync.Futex,
+	}
+
+	@(private = "file")
+	darwin_test_panel_worker :: proc(data: rawptr) {
+		test := (^Darwin_Panel_Test)(data)
+		switch test.kind {
+		case .Open: test.result = open_file_dialog(test.options, os.heap_allocator())
+		case .Save: test.result = save_file_dialog(test.options, os.heap_allocator())
+		case .Folder: test.result = pick_folder_dialog(test.options, os.heap_allocator())
+		}
+		test.done.store(1, .Release)
+	}
+
+	@(private = "file")
+	darwin_test_panel_visible :: proc(w: ^Window, test: ^Darwin_Panel_Test) -> rawptr {
+		start := time.monotonic_now()
+
+		for time.monotonic_since(start) < DARWIN_PANEL_TEST_LIMIT && test.done.load(.Acquire) == 0 {
+			_ = poll_events(w, true, 25)
+			if request := darwin_panel_active(); request != nil && darwin_bool(request.panel, darwin_sel("isVisible")) {
+				return request.panel
+			}
+		}
+
+		return nil
+	}
+
+	@(private = "file")
+	darwin_test_panel_join :: proc(test: ^Darwin_Panel_Test, worker: ^threads.Thread, pump: ^Window) {
+		start := time.monotonic_now()
+
+		for time.monotonic_since(start) < DARWIN_PANEL_TEST_LIMIT && test.done.load(.Acquire) == 0 {
+			if pump != nil { _ = poll_events(pump, true, 25) } else { threads.yield() }
+		}
+
+		if test.done.load(.Acquire) == 0 {
+			_ = os.write_standard_error("darwin_desktop_file_panel: file panel did not finish within the test deadline\n")
+			darwin._exit(1)
+		}
+		_ = threads.destroy(worker)
+	}
+
+	@(test)
+	darwin_desktop_file_panel_open_save_folder :: proc(t: ^testing.T) {
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		w := open_window("Trame file panels", {320, 240})
+		if !testing.expect(t, w != nil, "open a window on the isolated desktop") do return
+		defer destroy_window(w)
+		show_window(w)
+		testing.expect_value(t, open_file_dialog({owner = w}).status, Dialog_Status.Failed)
+		directory, err := os.make_directory_temp("", "trame-panels-*", context.temp_allocator)
+		if !testing.expect(t, err == .None, "create a temporary directory") do return
+		defer _ = os.remove(directory)
+		root, root_error := os.canonical_path(directory, context.temp_allocator)
+		if !testing.expect(t, root_error == .None, "resolve the temporary directory path") do return
+
+		for kind in [File_Dialog_Kind.Open, .Save, .Folder] {
+			filters := [2]File_Filter {
+				{name = "Text", patterns = {"*.txt"}},
+				{name = "Images", patterns = {"*.png", "*.jpg"}},
+			}
+			// Cover an unowned panel as well as native sheets.
+			owner := kind == .Folder ? nil: w
+			test := Darwin_Panel_Test {
+				.kind,
+				options = {.owner, start_dir = root, title = "Trame file panel", suggested_name = "Draft # é.txt",
+					filters = filters[:], filter_index = kind == .Open ?1: 0, all_files = true, multiple = true},
+			}
+			worker := threads.create_and_start_with_data(&test, darwin_test_panel_worker)
+			if !testing.expect(t, worker != nil, "start the file dialog worker") do return
+			panel := darwin_test_panel_visible(w, &test)
+			if !testing.expect(t, panel != nil, "AppKit displays the panel while the worker waits") {
+				request_close(w)
+				darwin_test_panel_join(&test, worker, w)
+				dialog_result_destroy(&test.result, os.heap_allocator())
+				return
+			}
+			testing.expect(t, test.done.load(.Acquire) == 0, "the native panel has not completed")
+			testing.expect_value(t, darwin_object(w.window, darwin_sel("attachedSheet")), owner != nil ?panel: nil)
+			testing.expect_value(t, darwin_file_path(darwin_object(panel, darwin_sel("directoryURL"))), root)
+			if kind == .Save {
+				testing.expect_value(t, darwin_utf8(darwin_object(panel, darwin_sel("nameFieldStringValue"))), test.options.suggested_name)
+			} else {
+				testing.expect_value(t, darwin_bool(panel, darwin_sel("canChooseDirectories")), kind == .Folder)
+				testing.expect_value(t, darwin_bool(panel, darwin_sel("canChooseFiles")), kind == .Open)
+				testing.expect_value(t, darwin_bool(panel, darwin_sel("allowsMultipleSelection")), kind == .Open)
+			}
+			if kind != .Folder {
+				types := darwin_object(panel, darwin_sel("allowedContentTypes"))
+				testing.expect_value(t, darwin_unsigned(types, darwin_sel("count")), kind == .Open ?uint(2): uint(1))
+				menu := darwin_object(panel, darwin_sel("accessoryView"))
+				testing.expect_value(t, darwin_unsigned(menu, darwin_sel("numberOfItems")), uint(3))
+				testing.expect_value(t, darwin_unsigned(menu, darwin_sel("indexOfSelectedItem")), uint(test.options.filter_index))
+			}
+			if kind == .Save {
+				// The panel chooses the name. Trame never creates the file.
+				_ = darwin_retain(panel)
+				darwin_set_object(panel, darwin_sel("ok:"), nil)
+				darwin_test_panel_join(&test, worker, w)
+				testing.expect_value(t, test.result.status, Dialog_Status.Chosen)
+				if testing.expect_value(t, len(test.result.paths), 1) {
+					expected := darwin_file_path(darwin_object(panel, darwin_sel("URL")))
+					testing.expect_value(t, test.result.paths[0], expected)
+					_ = darwin_test_expect_path(t, test.result.paths[0], filepath.join(root, test.options.suggested_name, allocator = context.temp_allocator))
+					testing.expect(t, !os.exists(test.result.paths[0]), "the save panel does not create the file")
+				}
+				darwin_release(panel)
+				dialog_result_destroy(&test.result, os.heap_allocator())
+				continue
+			}
+			darwin_set_object(panel, darwin_sel("cancel:"), nil)
+			darwin_test_panel_join(&test, worker, w)
+			testing.expect_value(t, test.result.status, Dialog_Status.Cancelled)
+			testing.expect_value(t, test.result.filter, test.options.filter_index)
+			testing.expect_value(t, len(test.result.paths), 0)
+			dialog_result_destroy(&test.result, os.heap_allocator())
+		}
+	}
+
+	@(test)
+	darwin_desktop_file_panel_close_owner :: proc(t: ^testing.T) {
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		pump := open_window("Trame panel test pump", {320, 240})
+		if !testing.expect(t, pump != nil, "open a second window to keep pumping after the owner closes") do return
+		defer destroy_window(pump)
+
+		for phase in ["queued", "visible"] {
+			owner := open_window("Trame panel owner", {320, 240})
+			if !testing.expect(t, owner != nil, "open the panel's owner") do return
+			id := darwin_file_panel_owner(owner)
+			show_window(owner)
+			test   := Darwin_Panel_Test {kind = .Open, options = {.owner}}
+			worker := threads.create_and_start_with_data(&test, darwin_test_panel_worker)
+			if !testing.expect(t, worker != nil, "start the file dialog worker") { destroy_window(owner); return }
+			if phase == "queued" {
+				start  := time.monotonic_now()
+				queued := false
+
+				// Leave the AppKit event unread so destruction must cancel a request that never presented.
+				for time.monotonic_since(start) < DARWIN_PANEL_TEST_LIMIT {
+					sync.mutex_lock(&darwin_panels.lock)
+					queued = darwin_panels.worker_first != nil && darwin_panels.worker_first.options.owner == owner
+					sync.mutex_unlock(&darwin_panels.lock)
+					if queued do break
+					threads.yield()
+				}
+
+				testing.expect(t, queued && darwin_panel_active() == nil, "the worker queues a panel before the owner closes")
+			} else {
+				testing.expect(t, darwin_test_panel_visible(owner, &test) != nil, "AppKit displays the owner's sheet")
+			}
+			destroy_window(owner)
+			testing.expect(t, !darwin_file_panel_owner_live(owner, id), "the closed owner cannot receive a callback")
+			darwin_test_panel_join(&test, worker, nil)
+			testing.expect_value(t, test.result.status, Dialog_Status.Cancelled)
+			testing.expect_value(t, len(test.result.paths), 0)
+			dialog_result_destroy(&test.result, os.heap_allocator())
+			start := time.monotonic_now()
+
+			for darwin_panel_active() != nil && time.monotonic_since(start) < DARWIN_PANEL_TEST_LIMIT {
+				_ = poll_events(pump, true, 25)
+			}
+
+			testing.expect(t, darwin_panel_active() == nil, "the closed owner leaves no active panel")
+		}
+	}
+
+	@(test)
+	darwin_desktop_file_panel_discard_request :: proc(t: ^testing.T) {
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		owner := open_window("Trame panel callback owner", {320, 240})
+		if !testing.expect(t, owner != nil, "open a window on the isolated desktop") do return
+		defer destroy_window(owner)
+		show_window(owner)
+		test := Darwin_Panel_Test {}
+		completed :: proc(data: rawptr, result: Dialog_Result) {
+			test       := (^Darwin_Panel_Test)(data)
+			test.result = result
+			test.done.store(1, .Release)
+		}
+		request, _ := darwin_file_panel_request(.Open, {.owner}, completed, &test)
+		if !testing.expect(t, request != nil, "queue the panel without a worker") do return
+		testing.expect(t, darwin_panel_active() == nil, "submission does not enter AppKit presentation")
+		panel := darwin_test_panel_visible(owner, &test)
+		testing.expect(t, panel != nil, "the event pump presents the panel")
+		if test.done.load(.Acquire) != 0 {
+			dialog_result_destroy(&test.result, os.heap_allocator())
+			return
+		}
+		darwin_file_panel_discard(request)
+		start := time.monotonic_now()
+
+		for darwin_panel_active() != nil && time.monotonic_since(start) < DARWIN_PANEL_TEST_LIMIT {
+			_ = poll_events(owner, true, 25)
+		}
+
+		testing.expect(t, darwin_panel_active() == nil, "AppKit completed the discarded panel")
+		testing.expect_value(t, test.done.load(.Acquire), u32(0))
+		dialog_result_destroy(&test.result, os.heap_allocator())
+	}
+}

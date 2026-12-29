@@ -7,9 +7,9 @@ second copy on the same state: it hands an opaque message to the first one, whic
 
 The interface is platform-neutral: a name, an optional identity, an opaque message (`[]byte`: the package never looks inside
 it), and a handler the owner runs on the thread that pumps its messages. No window handle, no executable semantics and no
-Windows type cross the boundary. Under it: on Windows a named mutex and a message-only window with WM_COPYDATA; on Linux a
-`flock` lock file and a Unix socket in `$XDG_RUNTIME_DIR` (`instance_windows.fm`, `instance_linux.fm`); other platforms
-let every start own its name (`instance_other.fm`).
+Windows type cross the boundary. Windows uses a named mutex and a message-only window with WM_COPYDATA.
+Linux uses a `flock` lock file and a Unix socket in `$XDG_RUNTIME_DIR`.
+[macOS](#macos) uses a per-user `flock` lock file and Unix socket. On other platforms, every start owns its name.
 
 ## At the start
 
@@ -173,6 +173,28 @@ app_message :: proc(user: rawptr, message: []byte) {
 ```
 
 Both start with the byte 0x02, which no path, no launcher's token and no word of a command line starts with.
+
+## macOS
+
+- The owner name is scoped to the effective user ID. Supply a name from 1 to 127 bytes.
+  Names compare byte for byte, even on a case-insensitive volume.
+- Trame uses `/private/tmp/trame-instance-<uid>` independently of the working directory or environment.
+  The directory and lock file must belong to that user and allow no group or other access.
+  Trame refuses links and lock files with multiple hard links. Each side checks the peer's effective user ID.
+  The optional identity is an exact byte match. An empty owner identity accepts any identity from that user.
+  This protocol does not authenticate one application against another process of the same user.
+- `wait_ms` covers the client exchange, with the shared minimum allowance of 200 ms.
+  The service gives each connection one second to deliver its entire request.
+  The identity and message, including the 4-byte identity length, fit in a 1 MiB envelope.
+- `serve_stop` interrupts a partial connection and joins the service thread. Call it from outside the handler.
+  It waits for a handler that already started. Keep the handler short and post interface work to its own thread.
+  A handler can run before a reply is lost. After a complete request without a reply, `acquire` returns `Unresponsive`
+  and does not send the request again.
+- The lock stays in place after stop to keep its inode available to all contenders.
+  Normal stop removes the owner's socket. After a crash, the next owner removes a published socket that still matches its record.
+  If a process stops between binding and publishing, an unused socket can remain. It does not prevent the next owner from serving.
+- `Launch` carries a token and arguments. Resolve relative document paths in the launching process before encoding.
+  The protocol does not transfer or change the owner's working directory.
 
 ## Elevation (Windows)
 
