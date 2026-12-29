@@ -2,6 +2,7 @@
 #module platform
 
 #import "std:collections"
+#import "std:memory"
 #import "std:os"
 filepath :: #import "std:path"
 #import "std:sync"
@@ -43,7 +44,8 @@ time :: #import "std:temporal"
 		source_point, target_point: Darwin_Point,
 		directory, path: string,
 		target: ^Window,
-		entered, dropped: bool,
+		entered, dropped:      bool,
+		enter_path, drop_path: string,
 	}
 
 	@(private = "file")
@@ -64,9 +66,10 @@ time :: #import "std:temporal"
 	// Only the WindowServer receives the mouse input. The destination callback tells the worker when it can release.
 	@(private = "file")
 	darwin_test_drive_drag :: proc(user: rawptr) {
-		test := (^Darwin_Test_Drag)(user)
+		test     := (^Darwin_Test_Drag)(user)
 		released := false
 		phase: Darwin_Test_Drag_Phase
+
 		for {
 			phase = Darwin_Test_Drag_Phase(test.phase.load(.Acquire))
 			if phase == .Done do return
@@ -75,7 +78,7 @@ time :: #import "std:temporal"
 			switch phase {
 			case .Setup, .Pressed, .Done:
 			case .Tracking:
-				_ = darwin_test_mouse(.Drag, test.target_point)
+				_    = darwin_test_mouse(.Drag, test.target_point)
 				left = min(left, DARWIN_TEST_PUMP_MS * time.Millisecond)
 			case .Entered:
 				if !released { released = darwin_test_mouse(.Release, test.target_point) }
@@ -94,16 +97,21 @@ time :: #import "std:temporal"
 
 	@(private = "file")
 	darwin_test_receive_file :: proc(user: rawptr, w: ^Window, event: Event) -> Maybe(Drop_Effect) {
-		test := (^Darwin_Test_Drag)(user)
-		data := drop_data(w)
-		valid := w == test.target && !event.injected && .Copy in event.drop_allowed &&
-			data != nil && data.files.count == 1 && data.files.data[0] == test.path
+		test  := (^Darwin_Test_Drag)(user)
+		data  := drop_data(w)
+		valid := w == test.target && !event.injected && event.drop_allowed == {.Copy} &&
+		data != nil && data.files.count == 1
+		heap := os.heap_allocator()
 		#partial switch event.kind {
 		case .Drop_Enter:
 			test.entered = valid
+			memory.free(test.enter_path, heap)
+			test.enter_path = valid ?clone_string(data.files.data[0], heap): ""
 			darwin_test_drag_phase(test, .Entered)
 		case .Drop:
 			test.dropped = valid
+			memory.free(test.drop_path, heap)
+			test.drop_path = valid ?clone_string(data.files.data[0], heap): ""
 		}
 		return .Copy
 	}
@@ -118,9 +126,14 @@ time :: #import "std:temporal"
 		if !testing.expect(t, root_error == .None, "resolve the temporary directory path") do return
 		path := filepath.join(root, "drag # é%.txt", allocator = context.temp_allocator)
 		defer _ = os.remove(path)
-		if !testing.expect(t, os.write_entire_file(path, transmute([]u8) string("Trame native drag")) == .None, "create the drag source file") do return
+		content :: "Trame native drag"
+		if !testing.expect(t, os.write_entire_file(path, transmute([]u8) string(content)) == .None, "create the drag source file") do return
 
 		test := Darwin_Test_Drag {start = time.monotonic_now(), .directory, .path}
+		defer {
+			memory.free(test.enter_path, os.heap_allocator())
+			memory.free(test.drop_path, os.heap_allocator())
+		}
 		worker := threads.create_and_start_with_data(&test, darwin_test_drive_drag)
 		if !testing.expect(t, worker != nil, "start the native gesture driver") do return
 		defer {
@@ -138,6 +151,7 @@ time :: #import "std:temporal"
 		defer destroy_window(target)
 		test.target = target
 		if !testing.expect(t, drop_target_enable(target, true), "register the destination view with AppKit") do return
+		drop_target_effects(target, {.Copy})
 		drop_sync_set(target, darwin_test_receive_file, &test)
 
 		visible := darwin_rect(darwin_primary_screen(), darwin_sel("visibleFrame"))
@@ -146,16 +160,19 @@ time :: #import "std:temporal"
 		y := int(darwin_desktop_top() - visible.origin.y - visible.size.height) + 32
 		move_window(source, x, y)
 		move_window(target, x + 250, y)
-		darwin_set_object(source.window, darwin_sel("makeKeyAndOrderFront:"), nil)
+		show_window(target)
+		show_window(source)
+
 		for time.monotonic_since(test.start) < DARWIN_TEST_INPUT_LIMIT {
 			if darwin_object(darwin_app.object, darwin_sel("keyWindow")) == source.window &&
-				darwin_bool(darwin_app.object, darwin_sel("isActive")) do break
+			darwin_bool(darwin_app.object, darwin_sel("isActive")) do break
 			_ = darwin_pump_one(darwin_poll_until(true, DARWIN_TEST_PUMP_MS))
 		}
+
 		if !testing.expect(t, darwin_object(darwin_app.object, darwin_sel("keyWindow")) == source.window &&
 			darwin_bool(darwin_app.object, darwin_sel("isActive")), "activate the source window in the runner's desktop session") do return
 
-		origin := client_origin(source)
+		origin      := client_origin(source)
 		destination := client_origin(target)
 		test.source_point = {f64(origin.x) + 48, f64(origin.y) + 48}
 		test.target_point = {f64(destination.x) + 48, f64(destination.y) + 48}
@@ -168,10 +185,12 @@ time :: #import "std:temporal"
 		moved := Darwin_Point {test.source_point.x + 12, test.source_point.y}
 		if !testing.expect(t, darwin_test_mouse(.Drag, moved), "post a drag event inside the source view") do return
 		input_start := time.monotonic_now()
+
 		for time.monotonic_since(input_start) < DARWIN_TEST_INPUT_LIMIT {
 			if darwin_unsigned(source.drag_event, darwin_sel("type")) == DARWIN_TEST_NS_DRAG_EVENT do break
 			_ = darwin_pump_one(darwin_poll_until(true, DARWIN_TEST_PUMP_MS))
 		}
+
 		if !testing.expect(t, .Left in source.buttons_down &&
 			darwin_unsigned(source.drag_event, darwin_sel("type")) == DARWIN_TEST_NS_DRAG_EVENT,
 			"BLOCKED: posted mouse events did not reach the source AppKit view") do return
@@ -180,12 +199,18 @@ time :: #import "std:temporal"
 		defer drag_data_destroy(&data)
 		_ = collections.append(&data.files, clone_string(path))
 		darwin_test_drag_phase(&test, .Tracking)
-		effect, started := drag_start(source, data, {.Copy})
+		effect, started := drag_start(source, data, {.Copy, .Move})
 		testing.expect(t, started, "AppKit started the session from the posted gesture")
 		if chosen, valid := effect.?; testing.expect(t, valid, "the native drag returned a drop effect") {
 			testing.expect_value(t, chosen, Drop_Effect.Copy)
 		}
-		testing.expect(t, test.entered, "NSDraggingDestination received the temporary path on enter")
-		testing.expect(t, test.dropped, "NSDraggingDestination received the same path on drop")
+		testing.expect(t, test.entered, "NSDraggingDestination received one path and only Copy on enter")
+		testing.expect(t, test.dropped, "NSDraggingDestination received one path and only Copy on drop")
+
+		for received in [test.enter_path, test.drop_path] {
+			if !darwin_test_expect_path(t, received, path) do continue
+			bytes, read_error := os.read_entire_file(received, context.temp_allocator)
+			testing.expect(t, read_error == .None && string(bytes) == content, "the native path opens the temporary file")
+		}
 	}
 }

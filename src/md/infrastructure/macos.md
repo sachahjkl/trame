@@ -10,12 +10,16 @@ Cargo names the arm64 target explicitly. Its output and stamp live under `build/
 A Linux source stamp cannot qualify an archive for this cache.
 
 AppKit owns the application event queue. A window owns its view and its CAMetalLayer.
+Opening a window prepares its layer without ordering it on screen. Applications can initialize
+the renderer before showing the window. A hidden startup must never take focus.
 The renderer borrows the layer through `Surface_Handles.surface` with backend `.Metal`.
 Destroy the rendering surface before the window. Convert points to backing pixels at the view boundary.
 Update the drawable size when the window changes screens, even if its size in points stays constant.
 
 The main thread owns NSApplication, the native windows and their event queues.
 Each platform poll drains AppKit events for all windows, then returns only the caller's events.
+Trame drives the event loop itself. Flush implicit Core Animation transactions before waiting
+so the compositor receives layer changes even when the application has no more input.
 A worker posts one application-defined wake event per pending window wake.
 Closing a native window and quitting from the application menu request closure from the host.
 AppKit keeps each window open until the host decides to destroy it.
@@ -26,6 +30,8 @@ The view implements NSTextInputClient and converts marked-text offsets from UTF-
 The app draws the preedit. AppKit uses the caret rectangle to place its candidate window.
 Copy paths from file URLs before the autorelease pool drains. Finder can open a document before the
 first window exists. Queue the request until a window can receive it. A drop retains its destination.
+Keep the path spelling that Foundation supplies. Its Unicode encoding can differ from the input.
+Rewriting a path to a fixed normalization can change its meaning on a mounted volume.
 
 Keep Finder document requests separate from drag events. Deliver each Finder batch to the key window.
 AppKit asks for a drag effect before the next frame, so give it the last answer from the destination.

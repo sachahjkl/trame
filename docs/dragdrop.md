@@ -31,6 +31,9 @@ for e in platform.poll_events(win, false) {
   drop by.
 - On macOS, `drop_data(win).files` holds the paths from `Drop_Enter` onward. AppKit uses a provisional effect until the
   app calls `drop_set_effect`. If the app refuses the drop, it gets `Drop_Leave`.
+- On macOS, call `drop_target_effects(win, effects)` after `drop_target_enable` to restrict the effects the window accepts.
+  AppKit uses the intersection of this set and the source's offers, which appear in `Event.drop_allowed`.
+  The default accepts every offered effect. Pass an empty set to refuse drops.
 - The system asks synchronously what a drop would do; the app answers in its next frame with `drop_set_effect`. The
   window gives the system the app's last answer (nil = refused). This is what browsers do with their renderer.
   On Wayland, a changed answer goes to the active offer immediately, even if the pointer stops after entering the window.

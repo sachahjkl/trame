@@ -1,6 +1,7 @@
 # AppKit windows
 
 Open native windows from the main thread. Each poll runs the application event queue.
+Call `platform.show_window` after the renderer is ready. `platform.open_window` leaves the window hidden.
 Read the returned events for the window passed to `platform.poll_events`.
 
 Use `platform.native_surface_handles` to get the window's Metal surface. The `surface` field

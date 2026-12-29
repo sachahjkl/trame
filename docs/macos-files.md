@@ -10,6 +10,10 @@ Each call returns one batch in Finder order. The caller owns the paths and the s
 Free each path with `memory.free(path, allocator)`. Then free the slice with the same allocator.
 Finder opens do not enter the drag event queue.
 
+Finder, drops, the clipboard and workspace operations return absolute file paths in the form supplied by Foundation.
+Foundation can decompose Unicode characters. Pass these paths to file operations as returned.
+A path can refer to the same file even when its UTF-8 bytes differ from the original spelling.
+
 ## Drag and clipboard
 
 Use the [drop target and drag source API](dragdrop.md) on the AppKit thread. Incoming drags deliver absolute paths and positions in client pixels.
@@ -39,7 +43,7 @@ The unique pasteboard test does not write to the general clipboard.
 
 The `macos-26` job runs `darwin_desktop_file_drag_between_windows` through `trame desktop_tests appkit`.
 The test posts mouse events to WindowServer in the runner's desktop session.
-The source calls `drag_start`. The destination checks the same temporary path on enter and drop.
+The source calls `drag_start`. The test checks the path received on enter and drop and reads the temporary file through it.
 The source must report `.Copy`. A 12-second deadline bounds the test even if AppKit stops returning events.
 
 Run this test only on an isolated Apple Silicon desktop:
