@@ -26,6 +26,13 @@ Free the pixels with the same allocator. Use other allocators only on a worker.
 `render.acquire_readback_target` reserves a target for this operation. Metal uses the CPU rasterizer for these targets.
 The visible frame and the exported tiles have separate contents. If a tile requires an unsupported effect, discard the export.
 
+For an annotation with a drop shadow, wrap the drawing in `draw.push_effects` and `draw.pop_layer`.
+Use one `draw.filter_drop_shadow` filter directly inside the tile. Keep normal blending, inherited color space and caching off.
+The maximum screen-space sigma is 8 pixels. The offset can reach 64 pixels in either direction on each axis.
+Include the shape in each tile that its shadow reaches.
+The export worker draws the shadow behind the shape and clips the result to the tile.
+`render.acquire_readback_shadow` reserves the group inside the active export target. Unsupported groups make the tile fail.
+
 Metal currently redraws the whole frame. It draws atlas and Slug text with grayscale antialiasing.
 It does not support GPU layers, filters, retained pictures or custom shaders yet.
 When the CPU rasterizer skips an unsupported command, Metal still presents the clear and the commands that ran.

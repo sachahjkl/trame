@@ -305,7 +305,21 @@ open_layer :: proc(c: ^Context, bounds: Rect, fx: Layer_Effects, kind: Layer_Kin
 	w, h   := int(x1 - x0), int(y1 - y0)
 	tex: render.Texture
 	// a picture holds no offscreen layer (its screen place is not known): the alpha alone, as without a target
-	if w > 0 && h > 0 && fx.alpha > 0 && !rect_empty(visible) && c.rec == nil { tex = render.acquire_target(c.renderer, w, h) }
+	if w > 0 && h > 0 && fx.alpha > 0 && !rect_empty(visible) && c.rec == nil {
+		#if render.HAS_METAL {
+			if c.target > 0 && kind == .Plain && fx.space == .Inherit && fx.blend == .Normal && fx.cache_id == 0 &&
+			ol.filters[1] == first + 1 {
+				filter := c.filter_store.data[first]
+				if filter.kind == .Drop_Shadow {
+					sigma  := readback_shadow_sigma(filter, m)
+					offset := affine_apply_vector(m, filter.offset)
+					tex     = render.acquire_readback_shadow(c.renderer, c.layers.data[c.target - 1].tex, {w, h}, sigma, offset)
+					ol.readback_shadow = tex != 0
+				}
+			}
+		}
+		if tex == 0 { tex = render.acquire_target(c.renderer, w, h) }
+	}
 	if tex == 0 {
 		_ = collections.resize(&c.filter_store, first)
 		ol.filters = {first, first}
@@ -381,7 +395,21 @@ pop_layer :: proc(c: ^Context) {
 	(collections.pop(&c.clips) or_else {}) // the layer's own clip root
 	c.target = ol.parent
 	start_batch(c)
-	ly         := c.layers.data[ol.id - 1]
+	ly := c.layers.data[ol.id - 1]
+	#if render.HAS_METAL {
+		if ol.readback_shadow {
+			filter := c.filter_store.data[ol.filters[0]]
+			clip   := c.clips.data[c.clips.count - 1]
+			add_op(c, render.Op {kind = .Readback_Shadow, source = ol.id, shadow = {
+						sigma = readback_shadow_sigma(filter, ol.xform), offset = affine_apply_vector(ol.xform, filter.offset),
+						color = filter.color, opacity = ol.alpha * c.alphas.data[c.alphas.count - 1],
+						clip = {clip.rect.min.x, clip.rect.min.y, clip.rect.max.x, clip.rect.max.y}, shape = clip.shape,
+					}})
+			_ = collections.resize(&c.filter_store, ol.filters[0])
+			render.release_target(c.renderer, ly.tex)
+			return
+		}
+	}
 	img        := render.Image_Ref {tex = ly.tex, origin = ly.origin, scale = 1, size = ly.size, space = ly.space}
 	filters    := collections.to_slice(&c.filter_store)[ol.filters[0]:ol.filters[1]]
 	core, tail := split_tail(filters)
@@ -583,6 +611,14 @@ set_tail :: proc(f: ^Filtered, tail: []Filter) {
 @(private) BLUR_MIN_VARIANCE_TEXELS :: 0.09
 // A drop shadow blurred less than this (screen pixels) uses the input's alpha as it is.
 @(private) DROP_SHADOW_MIN_BLUR_PX :: 0.1
+
+#if render.HAS_METAL {
+	@(private)
+	readback_shadow_sigma :: proc(filter: Filter, transform: Affine) -> f32 {
+		sigma := filter.sigma * affine_scale_factor(transform)
+		return sigma if sigma > DROP_SHADOW_MIN_BLUR_PX else 0
+	}
+}
 
 @(private)
 Chain :: struct {

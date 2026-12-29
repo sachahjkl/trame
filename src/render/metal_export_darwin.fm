@@ -33,14 +33,26 @@ Metal_Export_Job :: struct {
 // An export target needs a recording handle, not a Metal texture. Never reuse that handle in the same frame.
 @(private)
 metal_export_open :: proc(r: ^Renderer, size: [2]int) -> Texture {
+	return metal_export_target_make(r, size, false)
+}
+
+@(private)
+metal_export_shadow_open :: proc(r: ^Renderer, parent: Texture, size: [2]int, sigma: f32, offset: [2]f32) -> Texture {
+	index := r.metal.export_open
+	if index == 0 || r.metal.exports.data[index - 1].tex != parent || !cr_shadow_supported(sigma, offset) do return 0
+	return metal_export_target_make(r, size, true)
+}
+
+@(private)
+metal_export_target_make :: proc(r: ^Renderer, size: [2]int, shadow: bool) -> Texture {
 	if !has_device(r) || r.lost || !metal_size_valid(size) do return 0
 	m     := &r.metal
 	index := m.exports.count + 1
 	if collections.array_reserve(&m.exports, index) != .None do return 0
 	if r.free_textures.count == 0 && collections.array_reserve(&r.textures, r.textures.count + 1) != .None do return 0
 	tex := add_texture(r, Texture_Data {w = size.x, h = size.y, size = max(size.x, size.y), kind = .Target, metal_export = index})
-	_    = collections.append(&m.exports, {tex, parent = m.export_open})
-	m.export_open = index
+	_    = collections.append(&m.exports, {tex, parent = m.export_open, .shadow})
+	if !shadow { m.export_open = index }
 	return tex
 }
 
@@ -106,7 +118,7 @@ metal_export_read :: proc(r: ^Renderer, job: ^Metal_Export_Job, f: Frame_Data, o
 	if op.source <= 0 || op.source > len(f.layers) do return
 	layer  := f.layers[op.source - 1]
 	target := metal_export_slot(r, layer.tex)
-	if target == nil || target.incomplete || target.first_batch == 0 do return
+	if target == nil || target.shadow || target.incomplete || target.first_batch == 0 do return
 	s := readback_slot(u32(op.readback))
 	if s == nil || s.renderer != r.id || s.phase != .Asked do return
 	td := &r.textures.data[int(layer.tex)]
@@ -134,6 +146,10 @@ metal_export_snapshot :: proc(r: ^Renderer, job: ^Metal_Export_Job, f: Frame_Dat
 	if fail != .None do return false
 	job.frame.batches, fail = slice.clone(f.batches, heap)
 	if fail != .None do return false
+	job.frame.layers, fail = slice.clone(f.layers, heap)
+	if fail != .None do return false
+	job.frame.ops, fail = slice.clone(f.ops, heap)
+	if fail != .None do return false
 	job.frame.xforms, fail = slice.clone(f.xforms, heap)
 	if fail != .None do return false
 	job.frame.clips, fail = slice.clone(f.clips, heap)
@@ -151,16 +167,38 @@ metal_export_snapshot :: proc(r: ^Renderer, job: ^Metal_Export_Job, f: Frame_Dat
 	job.globals[.Srgb]   = cr_globals(r, .Srgb, false)
 
 	for tile in collections.to_slice(&job.tiles) {
-		for b in f.batches[tile.first:tile.end] {
-			if b.op != 0 || b.target != tile.target do continue
-			metal_export_pin(job, r, b.tex)
-			metal_export_pin(job, r, b.image)
+		for i in tile.first..<tile.end {
+			b := f.batches[i]
+			if b.op > 0 && b.op <= len(f.ops) && b.target == tile.target && f.ops[b.op - 1].kind == .Readback_Shadow {
+				metal_export_shadow_snapshot(r, job, tile.target, b.op - 1, i)
+			} else if b.op == 0 && b.target == tile.target {
+				metal_export_pin(job, r, b.tex)
+				metal_export_pin(job, r, b.image)
+			}
 		}
 	}
 
 	metal_export_pin(job, r, f.slug_curves)
 	metal_export_pin(job, r, f.slug_bands)
 	return true
+}
+
+@(private)
+metal_export_shadow_snapshot :: proc(r: ^Renderer, job: ^Metal_Export_Job, parent, op_index, end: int) {
+	op := &job.frame.ops[op_index]
+	op.shadow.batches = {}
+	if op.source <= 0 || op.source > len(job.frame.layers) do return
+	layer := job.frame.layers[op.source - 1]
+	group := metal_export_slot(r, layer.tex)
+	if group == nil || !group.shadow || group.incomplete || group.first_batch == 0 || group.first_batch > end do return
+	if group.parent == 0 || r.metal.exports.data[group.parent - 1].tex != job.frame.layers[parent - 1].tex do return
+	op.shadow.batches = {group.first_batch, end}
+
+	for b in job.frame.batches[group.first_batch:end] {
+		if b.op != 0 || b.target != op.source do continue
+		metal_export_pin(job, r, b.tex)
+		metal_export_pin(job, r, b.image)
+	}
 }
 
 @(private)
@@ -188,9 +226,8 @@ metal_export_run :: proc "c" (data: rawptr) {
 				w, h        := tile.size.x, tile.size.y
 				pixels, err := memory.make_slice_non_zeroed([4]u8, w * h, heap)
 				if err == .None {
-					frame        := job.frame
-					frame.batches = frame.batches[tile.first:tile.end]
-					if cr_bands({ f = &frame, g = job.globals[tile.space], .w, .h, target = tile.target, textures = job.textures, rgba = pixels }, cores) {
+					if cr_bands({ f = &job.frame, g = job.globals[tile.space], .w, .h, target = tile.target,
+							batches = job.frame.batches[tile.first:tile.end], textures = job.textures, rgba = pixels}, cores) {
 						result.pixels = pixels
 					} else {
 						memory.free(pixels, heap)
@@ -221,6 +258,8 @@ metal_export_job_drop :: proc(job: ^Metal_Export_Job) {
 	memory.free(job.textures, heap)
 	memory.free(job.frame.insts, heap)
 	memory.free(job.frame.batches, heap)
+	memory.free(job.frame.layers, heap)
+	memory.free(job.frame.ops, heap)
 	memory.free(job.frame.xforms, heap)
 	memory.free(job.frame.clips, heap)
 	memory.free(job.frame.points, heap)

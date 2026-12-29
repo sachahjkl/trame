@@ -1,0 +1,130 @@
+#module render
+
+#import "std:math"
+#import "std:memory"
+#import "std:os"
+
+// Bound each scratch block even when the transform enlarges the filter.
+@(private) CR_SHADOW_MAX_SIGMA :: 8
+@(private) CR_SHADOW_MAX_OFFSET :: 64
+@(private) CR_SHADOW_MAX_RADIUS :: CR_SHADOW_MAX_SIGMA * GAUSSIAN_REACH_SIGMAS
+
+@(private)
+cr_shadow_supported :: proc(sigma: f32, offset: [2]f32) -> bool {
+	return sigma >= 0 && sigma <= CR_SHADOW_MAX_SIGMA &&
+	abs(offset.x) <= CR_SHADOW_MAX_OFFSET && abs(offset.y) <= CR_SHADOW_MAX_OFFSET
+}
+
+@(private)
+Cr_Shadow_Kernel :: struct {
+	start:   int,
+	count:   int,
+	weights: [2 * CR_SHADOW_MAX_RADIUS + 2]f32,
+}
+
+// Fold the fractional translation into the Gaussian weights. This gives the same alpha
+// as sampling the blurred image bilinearly at the translated position.
+@(private)
+cr_shadow_kernel :: proc(weights: []f32, offset: f32) -> Cr_Shadow_Kernel {
+	radius := len(weights) - 1
+	whole  := math.floor(-offset)
+	frac   := -offset - whole
+	result := Cr_Shadow_Kernel {start = int(whole) - radius, count = 2 * radius + 1}
+
+	for i in 0..<result.count {
+		weight := weights[abs(i - radius)]
+		result.weights[i]     += weight * (1 - frac)
+		result.weights[i + 1] += weight * frac
+	}
+
+	if frac != 0 { result.count += 1 }
+	return result
+}
+
+@(private)
+cr_readback_shadow :: proc(s: ^Cr, op: Op) -> bool {
+	fx := op.shadow
+	if !cr_shadow_supported(fx.sigma, fx.offset) || s.rgba == nil ||
+	op.source <= 0 || op.source > len(s.f.layers) ||
+	fx.batches.x <= 0 || fx.batches.x > fx.batches.y || fx.batches.y > len(s.f.batches) do return false
+	layer := s.f.layers[op.source - 1]
+	if u32(layer.space) != s.g.space do return false
+	layer_box := [4]f32 {layer.origin.x, layer.origin.y, layer.origin.x + f32(layer.size.x), layer.origin.y + f32(layer.size.y)}
+	clip      := cr_scissor(s, {max(fx.clip.x, layer_box.x), max(fx.clip.y, layer_box.y), min(fx.clip.z, layer_box.z), min(fx.clip.w, layer_box.w)})
+	x0, y0    := clip.x, max(clip.y, s.rows[0])
+	w, h      := clip.z - x0, min(clip.w, s.rows[1]) - y0
+	if w <= 0 || h <= 0 do return true
+
+	weights: [CR_SHADOW_MAX_RADIUS + 1]f32
+	weights[0] = 1
+	radius    := int(math.ceiling(GAUSSIAN_REACH_SIGMAS * fx.sigma))
+	if radius > 0 { gaussian_weights(max(fx.sigma, BLUR_TAPS_MIN_SIGMA), weights[:radius + 1]) }
+	kx := cr_shadow_kernel(weights[:radius + 1], fx.offset.x)
+	ky := cr_shadow_kernel(weights[:radius + 1], fx.offset.y)
+
+	// Paint both the visible group and all its shadow samples into one strip.
+	// Its origin can lie outside the tile; the group keeps its original clip.
+	sx, sy := min(0, kx.start), min(0, ky.start)
+	sw     := w + max(0, kx.start + kx.count - 1) - sx
+	sh     := h + max(0, ky.start + ky.count - 1) - sy
+	heap   := os.heap_allocator()
+	source, err := memory.make_slice([4]f32, sw * sh, heap)
+	if err != .None do return false
+	defer memory.free(source, heap)
+	group := Cr {
+		f = s.f, g = s.g, px = source, w = sw, h = sh, exact = true, rows = {0, sh},
+		target = op.source, origin = s.origin + [2]int {x0 + sx, y0 + sy},
+		batches = s.f.batches[fx.batches.x:fx.batches.y], textures = s.textures,
+	}
+	cr_paint_band(&group)
+	if !group.exact do return false
+
+	// The horizontal pass only needs columns that the vertical pass will read.
+	blur_h := h + ky.count - 1
+	horizontal, blur_err := memory.make_slice_non_zeroed(f32, w * blur_h, heap)
+	if blur_err != .None do return false
+	defer memory.free(horizontal, heap)
+
+	for y in 0..<blur_h {
+		row := source[(y + ky.start - sy) * sw + kx.start - sx:]
+
+		for x in 0..<w {
+			alpha: f32
+
+			for i in 0..<kx.count { alpha += row[x + i].a * kx.weights[i] }
+
+			horizontal[y * w + x] = alpha
+		}
+	}
+
+	tint       := cr_encode3({fx.color.r, fx.color.g, fx.color.b})
+	tint_alpha := clamp(fx.color.a, 0, 1)
+	group_opacity := clamp(fx.opacity, 0, 1)
+
+	for y in 0..<h {
+		dst := s.px[(y0 + y - s.pixel_row) * s.w + x0:]
+		src := source[(y - sy) * sw - sx:]
+
+		for x in 0..<w {
+			alpha: f32
+
+			for i in 0..<ky.count { alpha += horizontal[(y + i) * w + x] * ky.weights[i] }
+
+			pixel  := src[x]
+			rgb    := [3]f32 {pixel.r, pixel.g, pixel.b}
+			shadow := tint_alpha * alpha * (1 - pixel.a)
+			if pixel.a > 0 && shadow > 0 && s.g.space == CR_SPACE_LINEAR { rgb = cr_encode3(rgb / pixel.a) * pixel.a }
+			rgb += tint * shadow
+			a   := pixel.a + shadow
+			if shadow > 0 && s.g.space == CR_SPACE_LINEAR { rgb = cr_decode3(rgb / a) * a }
+			opacity := group_opacity
+			if fx.shape != 0 {
+				screen  := [2]f32 {f32(s.origin.x + x0 + x) + 0.5, f32(s.origin.y + y0 + y) + 0.5}
+				opacity *= cr_clip_coverage(s, screen, fx.shape)
+			}
+			dst[x] = [4]f32 {rgb.r, rgb.g, rgb.b, a} * opacity + dst[x] * (1 - a * opacity)
+		}
+	}
+
+	return true
+}

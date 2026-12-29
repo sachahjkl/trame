@@ -61,6 +61,8 @@ Cr :: struct {
 	exact: bool,
 	rows:  [2]int, // the band this state draws: [first, end)
 	target, pixel_row: int, // px starts at this row of the target
+	origin:   [2]int, // target's first pixel, in the coordinates of the recorded drawing
+	batches:  []Batch, // nil draws the frame's whole batch table
 	textures: []Cr_Texture, // owned texture snapshots for the export worker
 	rgba:     [][4]u8, // export destination, straight sRGB
 }
@@ -165,13 +167,26 @@ cr_export_band :: proc(s: ^Cr) {
 
 @(private)
 cr_paint_band :: proc(s: ^Cr) {
-	f := s.f
+	f       := s.f
+	batches := s.batches
+	if batches == nil { batches = f.batches }
 
-	for b in f.batches {
+	for b in batches {
 		if b.op > 0 {
-			if s.target > 0 do continue
+			if b.op > len(f.ops) { s.exact = false; continue }
 			op := f.ops[b.op - 1]
-			#if HAS_METAL { if op.kind == .Read && op.source > 0 do continue }
+			if s.target > 0 {
+				if b.target != s.target do continue
+				switch op.kind {
+				case .Clear, .Read:
+				case .Readback_Shadow:
+					if !cr_readback_shadow(s, op) { s.exact = false }
+				case .Copy, .Pass, .Mips:
+					s.exact = false
+				}
+				continue
+			}
+			#if HAS_METAL { if (op.kind == .Read || op.kind == .Readback_Shadow) && op.source > 0 do continue }
 			if op.kind != .Clear && op.kind != .Mips { s.exact = false }
 			continue
 		}
@@ -185,10 +200,7 @@ cr_paint_band :: proc(s: ^Cr) {
 			s.exact = false
 			continue
 		}
-		rc := [4]int {
-			int(clamp(b.clip.x, 0, f32(s.w))), int(clamp(b.clip.y, 0, f32(s.h))),
-			int(clamp(b.clip.z, 0, f32(s.w))), int(clamp(b.clip.w, 0, f32(s.h))),
-		}
+		rc := cr_scissor(s, b.clip)
 		rc[1], rc[3] = max(rc[1], s.rows[0]), min(rc[3], s.rows[1])
 		if rc[2] <= rc[0] || rc[3] <= rc[1] do continue
 		end := b.first + b.count
@@ -201,6 +213,15 @@ cr_paint_band :: proc(s: ^Cr) {
 				cr_inst(s, inst, b, rc)
 			}
 		}
+	}
+}
+
+@(private)
+cr_scissor :: proc(s: ^Cr, clip: [4]f32) -> [4]int {
+	ox, oy := f32(s.origin.x), f32(s.origin.y)
+	return {
+		int(clamp(clip.x - ox, 0, f32(s.w))), int(clamp(clip.y - oy, 0, f32(s.h))),
+		int(clamp(clip.z - ox, 0, f32(s.w))), int(clamp(clip.w - oy, 0, f32(s.h))),
 	}
 }
 
@@ -752,8 +773,8 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 		x0, x1  = int(math.ceiling(lx - 0.5)), int(math.ceiling(hx - 0.5))
 		y0, y1  = int(math.ceiling(ly - 0.5)), int(math.ceiling(hy - 0.5))
 	}
-	x0, y0 = max(x0, rc[0]), max(y0, rc[1])
-	x1, y1 = min(x1, rc[2]), min(y1, rc[3])
+	x0, y0 = max(x0 - s.origin.x, rc[0]), max(y0 - s.origin.y, rc[1])
+	x1, y1 = min(x1 - s.origin.x, rc[2]), min(y1 - s.origin.y, rc[3])
 	if x1 <= x0 || y1 <= y0 do return
 
 	// derivatives (constant per primitive): local units per screen pixel
@@ -801,7 +822,7 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 		row := s.px[(y - s.pixel_row) * s.w:]
 
 		for x in x0..<x1 {
-			screen := [2]f32 {f32(x) + 0.5, f32(y) + 0.5}
+			screen := [2]f32 {f32(x + s.origin.x) + 0.5, f32(y + s.origin.y) + 0.5}
 			t: [2]f32
 			if xf {
 				lp := cr_apply(inv, screen)
@@ -1151,8 +1172,8 @@ cr_slug :: proc(s: ^Cr, inst: ^Rect_Inst, rc: [4]int) {
 		x0, x1 = int(math.ceiling(lo.x - 0.5)), int(math.ceiling(hi.x - 0.5))
 		y0, y1 = int(math.ceiling(lo.y - 0.5)), int(math.ceiling(hi.y - 0.5))
 	}
-	x0, y0 = max(x0, rc[0]), max(y0, rc[1])
-	x1, y1 = min(x1, rc[2]), min(y1, rc[3])
+	x0, y0 = max(x0 - s.origin.x, rc[0]), max(y0 - s.origin.y, rc[1])
+	x1, y1 = min(x1 - s.origin.x, rc[2]), min(y1 - s.origin.y, rc[3])
 	if x1 <= x0 || y1 <= y0 do return
 	glyph    := [2]int {int(inst.aux & 0xFFFF), int(inst.aux >> 16)}
 	band_max := [2]int {int(inst.flags & 0xFF), int((inst.flags >> 8) & 0xFF)}
@@ -1168,7 +1189,7 @@ cr_slug :: proc(s: ^Cr, inst: ^Rect_Inst, rc: [4]int) {
 		row := s.px[(y - s.pixel_row) * s.w:]
 
 		for x in x0..<x1 {
-			screen := [2]f32 {f32(x) + 0.5, f32(y) + 0.5}
+			screen := [2]f32 {f32(x + s.origin.x) + 0.5, f32(y + s.origin.y) + 0.5}
 			lp     := cr_apply(inv, screen)
 			if lp.x < lo.x || lp.x > hi.x || lp.y < lo.y || lp.y > hi.y do continue
 			tex := [2]f32 {inst.src.x + (lp.x - dst.x) * jx, inst.src.w + (lp.y - dst.y) * jy}
