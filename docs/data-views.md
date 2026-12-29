@@ -159,6 +159,12 @@ Release `old` with `ui.fixed_rows_destroy(&old)`. `ui.vlist_destroy` releases th
 Replacement reconciles selected identities and the range base through the prepared index.
 
 Use `rows, ok := ui.vlist_fixed(id, &vl, row_height)` like `ui.vlist`. Supply a positive height in pixels.
+
+For grouped rows, pass `groups = groups` to `ui.fixed_rows_prepare`. Supply one `ui.Group_Row` per ID.
+Use `.Item` for an item, `.Header_Item` for a heading above an item and `.Header` for a folded heading alone.
+Mark folded headings as nonselectable in the selection mask. Use `ui.vlist_grouped(id, &vl, row_height, header_height)`.
+Draw each row at the height returned by `ui.vlist_row_extent`. Changing either height does not require new data.
+The grid and the ungrouped list ignore the heading counts.
 Build only `[rows.first, rows.last)`. Use `ui.list_row` for each visible row. Keep its selectability consistent with the flags.
 For a grid, use `ui.vlist_grid(id, &vl, columns, row_height)` with the same generation. Include the gap in the height.
 Keep card selection in the application. The first card in row `r` has index `r * columns`.

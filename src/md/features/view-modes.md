@@ -3,6 +3,9 @@
 ## Prepared rows
 
 The worker owns the new identifiers, selection flags and inverse index until the entire generation succeeds.
+For grouped lists, count headers and items separately before each row. A folded group has only a header.
+Keep counts instead of pixels so font and density changes need no new generation. Use binary search for hit testing.
+Keep the previous visible offsets with their identities so a removed anchor can yield to the next surviving row.
 Replacement moves those three together. The old generation goes back to the caller for disposal. Only the
 visible anchor identifiers survive independently. No frame copies the full input or builds a height tree.
 Selection reconciliation visits selected identities and the range base, independently of unselected rows.

@@ -54,6 +54,8 @@ Virtual_List :: struct {
 	prepared_open:     bool,
 	grid_columns:      int,
 	fixed_rows:        bool,
+	header_height:     f32,
+	prev_tops:         collections.Array(f32),
 	anchor_probes:     int,
 	measured:   collections.Map(u64, f32), // row identity -> height, at `layout_key`
 	layout_key: u64,
@@ -93,6 +95,7 @@ vlist_destroy :: proc(st: ^Virtual_List) {
 	collections.destroy(&st.ids)
 	fenwick_destroy(&st.heights)
 	collections.destroy(&st.prev_ids)
+	collections.destroy(&st.prev_tops)
 }
 
 // Forgets every measured height (the content of all rows changed in a way their identities do not tell).
@@ -115,6 +118,10 @@ vlist_scroll_to :: proc(st: ^Virtual_List, y: f32) {
 vlist_row_extent :: proc(st: ^Virtual_List, i: int) -> (top, height: f32) {
 	if st.fixed_rows {
 		if i < 0 || i >= st.count do return
+		if st.header_height > 0 {
+			span := st.prepared.prefix[i + 1] - st.prepared.prefix[i]
+			return vlist_row_top(st, i), f32(span[0]) * st.est + f32(span[1]) * st.header_height
+		}
 		return f32(i) * st.est, st.est
 	}
 	if i < 0 || i >= fenwick_len(&st.heights) do return
@@ -125,7 +132,14 @@ vlist_row_extent :: proc(st: ^Virtual_List, i: int) -> (top, height: f32) {
 // Top of row `i` in the content as of this build, in O(log n): the heights measured above it, and the estimate for
 // each row above it never measured. `i` = the row count: the content's height (vlist_total).
 vlist_row_top :: proc(st: ^Virtual_List, i: int) -> f32 {
-	if st.fixed_rows { return f32(clamp(i, 0, st.count)) * st.est }
+	if st.fixed_rows {
+		index := clamp(i, 0, st.count)
+		if st.header_height > 0 {
+			counts := st.prepared.prefix[index]
+			return f32(f64(counts[0]) * f64(st.est) + f64(counts[1]) * f64(st.header_height))
+		}
+		return f32(index) * st.est
+	}
 	rows := min(i, fenwick_len(&st.heights))
 	if rows <= 0 do return 0
 	above := fenwick_sum(&st.heights, rows)
@@ -134,12 +148,20 @@ vlist_row_top :: proc(st: ^Virtual_List, i: int) -> f32 {
 
 // The content's height as of this build: every row, measured or estimated.
 vlist_total :: proc(st: ^Virtual_List) -> f32 {
-	if st.fixed_rows do return f32(st.count) * st.est
+	if st.fixed_rows do return vlist_row_top(st, st.count)
 	return vlist_row_top(st, fenwick_len(&st.heights))
 }
 
 // Row index at content position `y` (the last row whose top is <= y), in O(log n): a descent of the tree.
 vlist_row_at :: proc(st: ^Virtual_List, y: f32) -> int {
+	if st.fixed_rows && st.header_height > 0 {
+		lo, hi := 0, st.count
+		for lo + 1 < hi {
+			mid := lo + (hi - lo) / 2
+			if vlist_row_top(st, mid) <= y { lo = mid } else { hi = mid }
+		}
+		return lo
+	}
 	if st.fixed_rows { return clamp(int(f64(y) / f64(st.est)), 0, max(0, st.count - 1)) }
 	n := fenwick_len(&st.heights)
 	if n <= 0 do return 0
@@ -198,7 +220,10 @@ vlist_row_name :: proc(i: int, buf: []u8 = nil) -> string {
 	return (fmt.to_buffer(buf, "###lrow_{}", i) or_else "")
 }
 
+Group_Row :: enum u8 { Item, Header_Item, Header }
+
 Fixed_Rows :: struct {
+	prefix:     [][2]int,
 	ids:        []u64,
 	selectable: []bool,
 	positions:  collections.Map(u64, int),
@@ -206,18 +231,28 @@ Fixed_Rows :: struct {
 }
 
 fixed_rows_destroy :: proc(data: ^Fixed_Rows) {
+	if data.prefix != nil { memory.free(data.prefix, data.allocator) }
 	if data.ids != nil { memory.free(data.ids, data.allocator) }
 	if data.selectable != nil { memory.free(data.selectable, data.allocator) }
 	collections.destroy(&data.positions)
 	data^ = {}
 }
 
-fixed_rows_prepare :: proc(ids: []u64, selectable: []bool = nil, allocator: Allocator = context.allocator) -> (data: Fixed_Rows, ok: bool) {
+fixed_rows_prepare :: proc(ids: []u64, selectable: []bool = nil, allocator: Allocator = context.allocator, groups: []Group_Row = nil) -> (data: Fixed_Rows, ok: bool) {
+	if len(groups) != 0 && len(groups) != len(ids) do return
 	if len(selectable) != 0 && len(selectable) != len(ids) do return
 	if len(ids) == 0 do return {}, true
 	defer { if !ok { fixed_rows_destroy(&data) } }
 	data.allocator = allocator
 	data.ids       = slice.clone(ids, allocator) or { return }
+	if len(groups) > 0 {
+		data.prefix = memory.make_slice([2]int, len(ids) + 1, allocator) or { return }
+		for kind, i in groups {
+			data.prefix[i + 1] = data.prefix[i]
+			if kind != .Header { data.prefix[i + 1][0] += 1 }
+			if kind != .Item { data.prefix[i + 1][1] += 1 }
+		}
+	}
 	if len(selectable) > 0 { data.selectable = slice.clone(selectable, allocator) or { return } }
 	data.positions = collections.map_make(u64, int, len(ids), allocator)
 	for id, i in ids {
@@ -231,7 +266,8 @@ fixed_rows_prepare :: proc(ids: []u64, selectable: []bool = nil, allocator: Allo
 vlist_replace_fixed :: proc(st: ^Virtual_List, next: ^Fixed_Rows) -> Fixed_Rows {
 	assert(!st.prepared_open && next != &st.prepared)
 	old := st.prepared
-	st.prepared, next^    = next^, {}
+	st.prepared, next^ = next^, {}
+	if st.prepared.prefix == nil { st.header_height = 0 }
 	st.prepared_revision += 1
 	if st.grid_columns == 0 && st.sel >= 0 && st.sel < len(old.ids) {
 		st.sel = collections.get(&st.prepared.positions, old.ids[st.sel]) or_else -1
@@ -250,6 +286,13 @@ vlist_fixed :: proc(id: string, st: ^Virtual_List, row_height: f32) -> (rows: Vl
 	return
 }
 
+vlist_grouped :: proc(id: string, st: ^Virtual_List, row_height, header_height: f32) -> (rows: Vlist_Rows, ok: bool) #expand {
+	assert(header_height > 0 || st.prepared.prefix == nil)
+	rows, ok = vlist_prepared_open(id, st, 0, row_height, header_height)
+	defer vlist_end(rows, ok)
+	return
+}
+
 vlist_grid :: proc(id: string, st: ^Virtual_List, columns: int, row_height: f32) -> (rows: Vlist_Rows, ok: bool) #expand {
 	rows, ok = vlist_prepared_open(id, st, max(columns, 1), row_height)
 	defer vlist_end(rows, ok)
@@ -257,8 +300,9 @@ vlist_grid :: proc(id: string, st: ^Virtual_List, columns: int, row_height: f32)
 }
 
 @(private = "file")
-vlist_prepared_open :: proc(id: string, st: ^Virtual_List, columns: int, row_height: f32) -> (Vlist_Rows, bool) {
+vlist_prepared_open :: proc(id: string, st: ^Virtual_List, columns: int, row_height: f32, header_height: f32 = 0) -> (Vlist_Rows, bool) {
 	assert(!st.prepared_open && row_height > 0)
+	st.header_height = st.prepared.prefix != nil ?header_height: 0
 	st.prepared_open = true
 	return vlist_open(id, st, st.prepared.ids, ids_version = st.prepared_revision, positions = &st.prepared.positions, row_height = row_height, columns = columns)
 }
@@ -362,6 +406,7 @@ vlist_open :: proc(id: string, st: ^Virtual_List, ids: []u64, labels: []string =
 
 	// 1. this build's rows (the comparison is the only pass over them, and only with no `ids_version`)
 	previous_height := st.est
+	if !st.prepared_open { st.header_height = 0 }
 	same := false
 	if positions != nil {
 		same = st.fixed_rows && ids_version == st.ids_version && st.count == n && columns == st.grid_columns
@@ -393,7 +438,11 @@ vlist_open :: proc(id: string, st: ^Virtual_List, ids: []u64, labels: []string =
 				st.anchor_probes += 1
 				if pos, found := collections.get(positions, pid); found {
 					at = pos / stride
-					st.anchor_top += f32(i - st.anchor_index) * previous_height
+					if k < st.prev_tops.count {
+						st.anchor_top = st.prev_tops.data[k]
+					} else {
+						st.anchor_top += f32(i - st.anchor_index) * previous_height
+					}
 					break
 				}
 			}
@@ -471,7 +520,10 @@ vlist_open :: proc(id: string, st: ^Virtual_List, ids: []u64, labels: []string =
 	st.first = n > 0 ?vlist_row_at(st, max(lo, 0)): 0
 	// (the rows built, each one step: O(log n) per row built, never per row there is)
 	first_top := vlist_row_top(st, st.first)
-	if st.fixed_rows {
+	if st.header_height > 0 {
+		st.last = max(st.first, vlist_row_at(st, hi))
+		if st.last < n && vlist_row_top(st, st.last) < hi { st.last += 1 }
+	} else if st.fixed_rows {
 		// Adding heights in f32 loses pixels far from the origin.
 		st.last = clamp(int(math.ceiling(f64(hi) / f64(st.est))), st.first, n)
 	} else {
@@ -519,6 +571,11 @@ vlist_end :: proc(_: Vlist_Rows, _: bool) {
 	list_selection_seen(&st.list)
 	// the rows built, measured at the start of the next build
 	_ = collections.resize(&st.prev_ids, st.last - st.first)
+	collections.clear(&st.prev_tops)
+	if st.header_height > 0 {
+		_ = collections.resize(&st.prev_tops, st.last - st.first)
+		for &top, i in collections.to_slice(&st.prev_tops) { top = vlist_row_top(st, st.first + i) }
+	}
 	if st.grid_columns > 0 {
 		for &id, i in collections.to_slice(&st.prev_ids) { id = st.prepared.ids[(st.first + i) * st.grid_columns] }
 	} else {
