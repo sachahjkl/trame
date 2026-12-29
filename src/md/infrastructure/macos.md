@@ -17,13 +17,31 @@ Check the pasteboard generation again before returning content. Mark restored it
 Copy application resources into the staged bundle before signing. Keep the application icon and other generated files intact.
 Reject ambiguous paths and links that can point outside the bundle.
 
+## Selected display capture
+
+Opening a capture session must never prompt for permission. Require the macOS 14 screenshot API and preflight access on a worker.
+List active displays using CoreGraphics metadata only. Never start a stream or enumerate window contents on startup.
+Only a caller acting on an explicit selection can ask for one display by ID. Recheck access before using ScreenCaptureKit.
+Refuse a missing display. Never substitute the main display or the desktop.
+Copy the result into the caller's allocator on the worker. A late completion cannot refer to a closed session or the caller's stack.
+Keep the macOS 13 deployment target. Unsupported systems and capture modes return `Unsupported`.
+Automated checks use synthetic images and callbacks. They never request permission or capture a display.
+
 ## Rendering and packaging
+
+Large decoded images must not cause another full image pass when a window first draws them.
+Prepare straight RGBA on the decoding worker in the chosen blend space. Keep the original pixels available for edits.
+Share the prepared storage with the Metal rasterizer and export snapshots. Each owner holds a reference.
+Binding a kept texture only installs the storage and metadata. No renderer or window pointer crosses to the decoding worker.
+Use copy-on-write for subsequent updates. Reject a different blend space rather than drawing incorrect colors.
 
 Test a document-free start on the installed, signed copy after detaching the image.
 LaunchServices starts a fresh instance with a private log and a one-use marker. No debugger or document is necessary.
 Enable capture only with the launch marker or an explicit display check in Hello.
 Compare samples from a submitted frame with its visible client area in WindowServer.
-Keep capture and logging on a worker. Never save the image. A uniform surface or a completion without visible content proves nothing.
+Keep capture and logging on a worker. A uniform surface or a completion without visible content proves nothing.
+Only an explicit screenshot request saves a PNG. Capture the verified window by number, including its native frame.
+Never include the desktop or other windows. Transfer the private image before requesting shutdown.
 Identify the running application by its bundle identifier and resolved private path. Refuse an existing instance.
 Request normal termination only after the marker arrives. A crash, timeout or forced cleanup fails the test.
 Keep the launcher's run loop active while checking the kernel exit event. A termination request can arrive

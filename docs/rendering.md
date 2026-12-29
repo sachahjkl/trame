@@ -240,6 +240,28 @@ The toolkit's own owners use it (the program's logo, a menu's icons, the setup's
 mark editor). An owner that frees its pixels once uploaded asks for them again at a new generation instead: the
 thumbnails and `trame:pictures` do. The glyph pages of `trame:draw` are reset at `draw.begin_frame`.
 
+### Prepare a large image for Metal
+
+On macOS, prepare the image on the worker that decodes it. Pass the worker the value of `render.blend_space(r)`.
+Keep the renderer on the interface thread.
+
+```formula
+prepared := render.metal_prepare_rgba(pixels, width, height, space)
+```
+
+The worker reads tightly packed straight RGBA8. It returns `nil` on failure.
+After preparation, the caller can edit or release the original pixels.
+Transfer the `^render.Metal_Prepared_Texture` to the interface with the decoded image.
+
+```formula
+texture := render.metal_kept_texture(r, &kept, prepared)
+```
+
+Use one `render.Kept_Texture` per image. The first draw shares the prepared storage without copying the pixels.
+If the renderer uses another blend space, the call returns zero. Prepare the image again with the current space.
+Keep `prepared` for subsequent draws. When you discard the image, call `render.metal_prepared_release(prepared)` and `render.kept_release(&kept)` in either order.
+If you discard a worker result before drawing, release only the prepared image.
+
 ## The device at rest
 
 A program whose windows are all hidden lets its graphics device go: NVIDIA's Linux driver keeps a thread that wakes

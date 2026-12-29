@@ -4,6 +4,74 @@
 #import "std:memory"
 #import "std:os"
 
+// Holds a worker's copy of the image in the texture's blend space.
+Metal_Prepared_Texture :: struct {
+	backing: ^Metal_Export_Texels,
+	w, h:    int,
+	space:   Blend_Space,
+}
+
+// Prepare tightly packed straight RGBA8 on a worker. The caller keeps its source pixels.
+metal_prepare_rgba :: proc(pixels: []u8, w, h: int, space: Blend_Space) -> ^Metal_Prepared_Texture {
+	if !metal_size_valid({ w, h }) || len(pixels) < w * h * 4 do return nil
+	if space != .Linear && space != .Srgb do return nil
+	heap     := os.heap_allocator()
+	prepared := memory.new(Metal_Prepared_Texture, heap) or { return nil }
+	backing  := metal_export_texels_make(w * h * 4, false)
+	if backing == nil {
+		memory.free(prepared, heap)
+		return nil
+	}
+	if space == .Linear { srgb_tables_init() }
+	premultiply_rgba(backing.pixels, pixels, w, h, w * 4, space)
+	prepared^ = {.backing, .w, .h, .space}
+	return prepared
+}
+
+// Release the caller's reference. A bound texture or export can still use the texels.
+metal_prepared_release :: proc(prepared: ^Metal_Prepared_Texture) {
+	if prepared == nil do return
+	metal_export_texels_drop(prepared.backing)
+	memory.free(prepared, os.heap_allocator())
+}
+
+// Bind prepared texels with a separate reference. A refusal leaves the existing texture in place.
+metal_kept_texture :: proc(r: ^Renderer, k: ^Kept_Texture, prepared: ^Metal_Prepared_Texture) -> Texture {
+	if r == nil || k == nil || prepared == nil || prepared.space != r.space do return 0
+	if r.kept_textures == nil || !cpu_texture_storage(r) do return 0
+	w, h := prepared.w, prepared.h
+	if k.texture != 0 && k.id == r.id && k.w == w && k.h == h {
+		index := int(k.texture)
+		if !metal_export_mirror_slots(r, index) do return 0
+		if r.metal.texels.data[index] != prepared.backing || k.generation != r.device_generation || r.textures.data[index].space != prepared.space {
+			metal_export_texels_retain(prepared.backing)
+			metal_export_mirror_set(r, index, prepared.backing)
+			r.textures.data[index].space = prepared.space
+			k.generation = r.device_generation
+			texture_written(r, k.texture)
+		}
+		return k.texture
+	}
+
+	lease := memory.new(Kept_Texture_Lease, os.heap_allocator()) or { return 0 }
+	if r.free_textures.count == 0 && collections.array_reserve(&r.textures, r.textures.count + 1) != .None {
+		memory.free(lease, os.heap_allocator())
+		return 0
+	}
+	texture := add_texture(r, {.w, .h, size = max(w, h), kind = .RGBA, space = prepared.space})
+	if !metal_export_mirror_slots(r, int(texture)) {
+		destroy_texture(r, texture)
+		memory.free(lease, os.heap_allocator())
+		return 0
+	}
+	metal_export_texels_retain(prepared.backing)
+	metal_export_mirror_set(r, int(texture), prepared.backing)
+	kept_release(k)
+	kept_lease_set(r, k, lease, texture, w, h)
+	k.generation = r.device_generation
+	return texture
+}
+
 @(private)
 metal_export_texels_make :: proc(bytes: int, clear: bool) -> ^Metal_Export_Texels {
 	heap   := os.heap_allocator()
@@ -20,6 +88,11 @@ metal_export_texels_make :: proc(bytes: int, clear: bool) -> ^Metal_Export_Texel
 }
 
 @(private)
+metal_export_texels_retain :: proc(t: ^Metal_Export_Texels) {
+	_ = t.references.add(1, .Relaxed)
+}
+
+@(private)
 metal_export_texels_drop :: proc(t: ^Metal_Export_Texels) {
 	if t == nil || t.references.add(-1, .Acq_Rel) != 1 do return
 	heap := os.heap_allocator()
@@ -30,19 +103,30 @@ metal_export_texels_drop :: proc(t: ^Metal_Export_Texels) {
 @(private)
 metal_export_mirror_make :: proc(r: ^Renderer, t: Texture, bytes: int) {
 	index := int(t)
-	if index >= r.metal.texels.count && collections.resize(&r.metal.texels, index + 1) != .None do return
-	metal_export_mirror_gone(r, t)
-	backing := metal_export_texels_make(bytes, true)
-	if backing == nil do return
-	r.metal.texels.data[index], r.cpu.texels.data[index] = backing, backing.pixels
+	if !metal_export_mirror_slots(r, index) do return
+	metal_export_mirror_set(r, index, metal_export_texels_make(bytes, true))
+}
+
+@(private = "file")
+metal_export_mirror_slots :: proc(r: ^Renderer, index: int) -> bool {
+	if index >= r.cpu.texels.count && collections.resize(&r.cpu.texels, index + 1) != .None do return false
+	if index >= r.metal.texels.count && collections.resize(&r.metal.texels, index + 1) != .None do return false
+	return true
+}
+
+@(private = "file")
+metal_export_mirror_set :: proc(r: ^Renderer, index: int, backing: ^Metal_Export_Texels) {
+	old := r.metal.texels.data[index]
+	r.metal.texels.data[index] = backing
+	r.cpu.texels.data[index]   = backing != nil ?backing.pixels: nil
+	metal_export_texels_drop(old)
 }
 
 @(private)
 metal_export_mirror_gone :: proc(r: ^Renderer, t: Texture) {
 	index := int(t)
 	if index >= r.metal.texels.count do return
-	metal_export_texels_drop(r.metal.texels.data[index])
-	r.metal.texels.data[index], r.cpu.texels.data[index] = nil, nil
+	metal_export_mirror_set(r, index, nil)
 }
 
 // Full uploads can replace shared texels without cloning their old contents.
@@ -55,8 +139,6 @@ metal_export_mirror_write :: proc(r: ^Renderer, t: Texture, bytes: int, complete
 	if old == nil && !complete do return false
 	backing := metal_export_texels_make(bytes, false)
 	if backing != nil && !complete { copy(backing.pixels, old.pixels) }
-	metal_export_mirror_gone(r, t)
-	if backing == nil do return false
-	r.metal.texels.data[index], r.cpu.texels.data[index] = backing, backing.pixels
-	return true
+	metal_export_mirror_set(r, index, backing)
+	return backing != nil
 }

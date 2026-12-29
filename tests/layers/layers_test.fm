@@ -210,11 +210,44 @@ offscreen_annotation_tiles :: proc(t: ^testing.T) {
 	defer render.destroy(&f.r)
 	draw.init(&f.dc, &f.r, &f.fonts)
 	defer draw.destroy(&f.dc)
-	tex := render.create_texture_rgba(&f.r, 2, 2, mips = false)
-	if !testing.expect(t, tex != 0, "create the source image") do return
-	defer render.destroy_texture(&f.r, tex)
 	source := []u8 {0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255}
-	render.update_texture_rgba(&f.r, tex, 0, 0, 2, 2, source)
+	tex: render.Texture
+	kept: render.Kept_Texture
+	#if render.HAS_METAL {
+		// The decoder and its input can disappear before the annotation worker sees the image.
+		Job :: struct {
+			pixels:   []u8,
+			space:    render.Blend_Space,
+			prepared: ^render.Metal_Prepared_Texture,
+		}
+		job := Job {pixels = source, space = render.blend_space(&f.r)}
+		worker := thread.create_and_start_with_data(&job, proc(data: rawptr) {
+				j         := (^Job)(data)
+				j.prepared = render.metal_prepare_rgba(j.pixels, 2, 2, j.space)
+			})
+		if !testing.expect(t, worker != nil, "start the decoder worker") do return
+		prepare_start := time.monotonic_now()
+
+		for !thread.is_done(worker) {
+			// The worker borrows the stack job. Do not unwind while it can still access that memory.
+			if time.monotonic_since(prepare_start) >= READBACK_LIMIT {
+				_ = os.write_standard_error("offscreen_annotation_tiles: texture preparation timed out\n")
+				os.exit(1)
+			}
+			thread.yield()
+		}
+
+		if !testing.expect(t, thread.destroy(worker), "join the decoder worker") do return
+		if !testing.expect(t, job.prepared != nil, "prepare the source image") do return
+		tex = render.metal_kept_texture(&f.r, &kept, job.prepared)
+		render.metal_prepared_release(job.prepared)
+
+		for &channel in source { channel = 0 }
+	} else {
+		tex = render.kept_texture(&f.r, &kept, source, 2, 2, mips = false)
+	}
+	defer render.kept_release(&kept)
+	if !testing.expect(t, tex != 0, "create the source image") do return
 	draw.begin_frame(&f.dc, {f32(SIZE.x), f32(SIZE.y)})
 	render.frame_begin(&f.r, {1, 1, 1, 1})
 	ids: [3]render.Readback_Id

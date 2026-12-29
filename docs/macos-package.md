@@ -26,7 +26,9 @@ Use `-launch-test` to check the installed release after the disk image is detach
 For applications that open a window without a document, set `window-test: "true"` in `package-darwin`.
 The command-line equivalent is `-window-test`. Use an isolated `macos-26` runner.
 LaunchServices starts the installed copy after the disk image is detached. The application needs no test argument or CDP endpoint.
-Trame checks visible WindowServer pixels against a submitted Metal frame. It saves no screenshot.
+Trame checks visible WindowServer pixels against a submitted Metal frame.
+To save the verified window with its native title bar, also set `window-screenshot: "true"` (`-window-screenshot`).
+The action writes `build/macos/window.png` before requesting shutdown. The image excludes the desktop and other applications.
 The test requests a normal quit. A timeout or forced cleanup fails the test.
 If you also set `launch-test`, the direct executable check runs first.
 

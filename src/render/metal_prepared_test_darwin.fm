@@ -1,0 +1,123 @@
+#+build darwin
+#module render
+
+#import "std:slice"
+#import "std:testing"
+
+@(test)
+metal_prepared_rgba_matches_upload :: proc(t: ^testing.T) {
+	source := [16]u8 {183, 41, 98, 129, 25, 197, 200, 1, 21, 86, 142, 0, 64, 32, 16, 255}
+
+	for space in ([2]Blend_Space { .Linear, .Srgb }) {
+		pixels   := source
+		prepared := metal_prepare_rgba(pixels, 2, 2, space)
+		if !testing.expect(t, prepared != nil, "prepare before creating the renderer") do return
+		defer metal_prepared_release(prepared)
+		testing.expect_value(t, pixels, source)
+
+		r: Renderer
+		if !testing.expect(t, init_offscreen(&r, { 2, 2 }, space = space), init_failure_text(&r)) do return
+		defer destroy(&r)
+		normal := create_texture_rgba(&r, 2, 2)
+		if !testing.expect(t, normal != 0, "allocate a regular texture") do return
+		update_texture_rgba(&r, normal, 0, 0, 2, 2, source)
+		pixels = {}
+
+		k: Kept_Texture
+		defer kept_release(&k)
+		tex := metal_kept_texture(&r, &k, prepared)
+		if !testing.expect(t, tex != 0, "bind the prepared texture") do return
+		testing.expect_value(t, texture_size(&r, tex), [2]int {2, 2})
+		testing.expect_value(t, texture_space(&r, tex), space)
+		testing.expect(t, r.metal.texels.data[int(tex)] == prepared.backing, "bind installs the prepared backing")
+		bound := r.cpu.texels.data[int(tex)]
+		testing.expect(t, raw_data(bound) == raw_data(prepared.backing.pixels), "rasterizer sees the same pixel pointer")
+		testing.expect(t, raw_data(bound) != raw_data(pixels), "the caller can overwrite its source pixels")
+		regular := r.cpu.texels.data[int(normal)]
+		testing.expect_value(t, len(bound), len(source))
+		testing.expect(t, slice.equal(bound, regular), "normal and prepared pixels match")
+		version := texture_version(&r, tex)
+		testing.expect_value(t, metal_kept_texture(&r, &k, prepared), tex)
+		testing.expect_value(t, texture_version(&r, tex), version)
+	}
+}
+
+@(test)
+metal_prepared_kept_replaces_and_restores_texels :: proc(t: ^testing.T) {
+	first := metal_prepare_rgba([]u8 {255, 0, 0, 255, 0, 0, 255, 255}, 2, 1, .Srgb)
+	defer metal_prepared_release(first)
+	second := metal_prepare_rgba([]u8 {0, 255, 0, 255, 0, 0, 255, 255}, 2, 1, .Srgb)
+	defer metal_prepared_release(second)
+	if !testing.expect(t, first != nil && second != nil, "prepare two images of the same size") do return
+
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { 2, 1 }), init_failure_text(&r)) do return
+	defer destroy(&r)
+	k: Kept_Texture
+	defer kept_release(&k)
+	testing.expect_value(t, metal_kept_texture(&r, &k, first), Texture(0))
+	set_blend_space(&r, .Srgb)
+	tex := metal_kept_texture(&r, &k, first)
+	if !testing.expect(t, tex != 0, "retry after matching the blend space") do return
+	version := texture_version(&r, tex)
+	set_blend_space(&r, .Linear)
+	testing.expect_value(t, metal_kept_texture(&r, &k, second), Texture(0))
+	testing.expect_value(t, texture_version(&r, tex), version)
+	set_blend_space(&r, .Srgb)
+	testing.expect_value(t, metal_kept_texture(&r, &k, second), tex)
+	testing.expect(t, texture_version(&r, tex) != version, "replacement invalidates cached draws")
+	testing.expect_value(t, first.backing.references.load(.Acquire), i32(1))
+	testing.expect(t, r.metal.texels.data[int(tex)] == second.backing, "replacement installs the new backing")
+
+	update_texture_rgba(&r, tex, 0, 0, 1, 1, []u8 {255, 0, 0, 255})
+	testing.expect(t, r.metal.texels.data[int(tex)] != second.backing, "a partial upload cannot change prepared texels")
+	expect_metal_pixel(t, second.backing.pixels, 2, 0, 0, {0, 255, 0, 255})
+	expect_metal_pixel(t, r.cpu.texels.data[int(tex)], 2, 1, 0, {0, 0, 255, 255})
+
+	cpu_mirror_free(&r)
+	r.device_generation += 1
+	testing.expect_value(t, metal_kept_texture(&r, &k, second), tex)
+	testing.expect(t, r.metal.texels.data[int(tex)] == second.backing, "restore the shared backing on a new generation")
+	kept_release(&k)
+	renderer_kept_drain(&r)
+	testing.expect_value(t, second.backing.references.load(.Acquire), i32(1))
+	expect_metal_pixel(t, second.backing.pixels, 2, 0, 0, {0, 255, 0, 255})
+}
+
+@(test)
+metal_prepared_kept_rebinds_after_renderer_destroy :: proc(t: ^testing.T) {
+	prepared := metal_prepare_rgba([]u8 {255, 0, 0, 255}, 1, 1, .Srgb)
+	defer if prepared != nil { metal_prepared_release(prepared) }
+	if !testing.expect(t, prepared != nil, "prepare a red pixel") do return
+	k: Kept_Texture
+	defer kept_release(&k)
+
+	{
+		first: Renderer
+		if !testing.expect(t, init_offscreen(&first, { 1, 1 }, space = .Srgb), init_failure_text(&first)) do return
+		defer destroy(&first)
+		if !testing.expect(t, metal_kept_texture(&first, &k, prepared) != 0, "bind to the first renderer") do return
+	}
+	testing.expect_value(t, prepared.backing.references.load(.Acquire), i32(1))
+
+	second: Renderer
+	if !testing.expect(t, init_offscreen(&second, { 1, 1 }, space = .Srgb), init_failure_text(&second)) do return
+	defer destroy(&second)
+	tex := metal_kept_texture(&second, &k, prepared)
+	if !testing.expect(t, tex != 0, "bind to a different renderer") do return
+	backing := prepared.backing
+	metal_prepared_release(prepared)
+	prepared = nil
+	testing.expect_value(t, backing.references.load(.Acquire), i32(1))
+	expect_metal_pixel(t, second.cpu.texels.data[int(tex)], 1, 0, 0, {255, 0, 0, 255})
+	kept_release(&k)
+	renderer_kept_drain(&second)
+	testing.expect(t, second.metal.texels.data[int(tex)] == nil, "kept release drops the renderer's backing")
+}
+
+@(test)
+metal_prepared_rejects_bad_dimensions :: proc(t: ^testing.T) {
+	testing.expect(t, metal_prepare_rgba(nil, 1, 1, .Linear) == nil, "reject too few pixels")
+	testing.expect(t, metal_prepare_rgba(nil, 0, 1, .Linear) == nil, "reject an empty row")
+	testing.expect(t, metal_prepare_rgba(nil, METAL_TEXTURE_LIMIT + 1, 1, .Linear) == nil, "reject an oversized row")
+}
