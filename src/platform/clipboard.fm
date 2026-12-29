@@ -211,9 +211,22 @@ clipboard_set_later :: proc(w: ^Window, content: Clipboard_Content) -> bool {
 // clipboard last (so a get returns every flavour, and the selection owner answers other clients). The Windows worker
 // and the Wayland display dispatch can access this store from another thread.
 @(private)
+Clip_Files :: struct {
+	refs: Atomic(int),
+	data: Drag_Data,
+}
+
+@(private)
+clip_files_release :: proc(files: ^Clip_Files) {
+	if files == nil || files.refs.sub(1) != 1 do return
+	drag_data_destroy(&files.data)
+	memory.free(files, os.heap_allocator())
+}
+
+@(private)
 Clip_Store :: struct {
 	linux_offer: ^Clipboard_Linux_Offer,
-	packed:      Drag_Data,
+	packed:      ^Clip_Files,
 	uris, gnome: string,
 	mutex:       sync.Mutex,
 	seq:         Atomic(u32),
@@ -235,10 +248,12 @@ Clip_Store :: struct {
 		defer sync.mutex_unlock(&clip.mutex)
 		clip_clear_locked()
 		clip.files, clip.text = p.content.files, p.data.text
-		p.data.text         = ""
-		clip.packed, p.data = p.data, {}
-		clip.files_cut      = p.content.files_cut
-		clip.formats        = {.Files}
+		p.data.text = ""
+		clip.packed, p.storage   = p.storage, nil
+		clip.packed.data, p.data = p.data, {}
+		clip.packed.refs.store(1)
+		clip.files_cut = p.content.files_cut
+		clip.formats   = {.Files}
 		if clip.text != "" { clip.formats += { .Text } }
 		#if target.OS == .Linux {
 			clip.uris, clip.gnome         = p.native.uris, p.native.gnome
@@ -267,11 +282,15 @@ Clip_Store :: struct {
 			if len(clip.image_png) > 0 { clip.formats += { .Image } }
 		}
 		if len(c.files) > 0 {
-			if packed, ok := packed_file_data(c.files); ok {
-				clip.packed    = packed
-				clip.files     = collections.to_slice(&clip.packed.files)
-				clip.files_cut = c.files_cut
-				clip.formats  += {.Files}
+			if storage, err := memory.new(Clip_Files, context.allocator); err == .None {
+				if packed, ok := packed_file_data(c.files); ok {
+					storage.data = packed
+					storage.refs.store(1)
+					clip.packed    = storage
+					clip.files     = collections.to_slice(&storage.data.files)
+					clip.files_cut = c.files_cut
+					clip.formats  += {.Files}
+				} else { memory.free(storage, context.allocator) }
 			}
 		}
 		clip_note_changed()
@@ -290,7 +309,8 @@ clip_clear_locked :: proc() {
 	}
 	memory.free(clip.text, context.allocator); memory.free(clip.html, context.allocator); memory.free(clip.source_url, context.allocator); memory.free(clip.image_png, context.allocator)
 
-	drag_data_destroy(&clip.packed)
+	clip_files_release(clip.packed)
+	clip.packed = nil
 	memory.free(clip.uris, context.allocator)
 	memory.free(clip.gnome, context.allocator)
 	clip.uris, clip.gnome = "", ""
@@ -345,9 +365,14 @@ clip_store_files :: proc(allocator: Allocator = context.allocator) -> (paths: []
 	sync.mutex_lock(&clip.mutex)
 	defer sync.mutex_unlock(&clip.mutex)
 	if len(clip.files) == 0 do return
-	paths, _ = memory.make_slice(string, len(clip.files), allocator)
-
-	for p, i in clip.files { paths[i] = (strings.clone(p, allocator) or_else "") }
+	paths = memory.make_slice(string, len(clip.files), allocator) or { return }
+	for p, i in clip.files {
+		paths[i] = strings.clone(p, allocator) or {
+			for owned in paths[:i] { memory.free(owned, allocator) }
+			memory.free(paths, allocator)
+			return nil, false
+		}
+	}
 
 	return paths, true
 }
@@ -366,6 +391,9 @@ clip_store_files_cut :: proc() -> bool {
 // In a Clipboard_Data event, the window owns the reply until the next poll_events.
 // A reply from clipboard_history_read belongs to the caller.
 Clipboard_Reply :: struct {
+	storage:      ^Clip_Files, // Local pastes share immutable paths with the store.
+	event_number: u64, // Position in the window queue, including retired events.
+	event_owner:  ^Window,
 	id:     u64, // what clipboard_request returned
 	format: Clipboard_Format, // what was asked
 	ok:     bool, // it was there (false: something else, nothing, or an owner that did not answer in time)
@@ -387,8 +415,35 @@ Clipboard_Reply :: struct {
 	// Queues the answer for the window's next poll_events, and ends a wait of its loop. `r`'s strings are the heap's.
 	@(private)
 	clipboard_reply_queue :: proc(w: ^Window, r: Clipboard_Reply) {
-		_ = collections.append(&w.events, Event {kind = .Clipboard_Data, clipboard = r, stamp = time.monotonic_now()})
-		wake(w)
+		if clipboard_event_append(w, { kind = .Clipboard_Data, clipboard = r, stamp = time.monotonic_now() }) do wake(w)
+	}
+
+	@(private)
+	clipboard_event_append :: proc(w: ^Window, event: Event) -> bool {
+		e := event
+		e.clipboard.event_number = w.retired_events + u64(w.events.count)
+		e.clipboard.event_owner  = w
+		if collections.append(&w.events, e) == .None do return true
+		clipboard_reply_free(&e.clipboard)
+		return false
+	}
+
+	// A poll returns a shallow copy. Move the original so the next poll cannot free the worker's paths.
+	@(nonblocking)
+	clipboard_reply_take :: proc(w: ^Window, r: Clipboard_Reply) -> (owned: Clipboard_Reply, ok: bool) {
+		if w == nil || r.event_owner != w || !r.ok || r.format != .Files || len(r.files) == 0 || r.event_number < w.retired_events do return
+		index := r.event_number - w.retired_events
+		if index >= u64(w.returned) || index >= u64(w.events.count) || index >= u64(w.batch.count) do return
+		event := &w.events.data[index]
+		if event.kind != .Clipboard_Data do return
+		reply := &event.clipboard
+		if !reply.ok || reply.format != .Files || reply.id != r.id || reply.event_number != r.event_number ||
+		raw_data(reply.files) != raw_data(r.files) do return
+		owned = reply^
+		owned.event_owner = nil
+		reply^ = {id = r.id, format = .Files}
+		w.batch.data[index].clipboard = reply^
+		return owned, true
 	}
 
 	// The answer from the process's store (an offscreen window's clipboard, or what this process put on the system's), on the
@@ -401,8 +456,12 @@ Clipboard_Reply :: struct {
 			r.text = clip_store_text()
 			r.ok   = r.text != ""
 		case .Files:
-			r.files, r.ok = clip_store_files()
-			r.cut         = r.ok && clip_store_files_cut()
+			sync.mutex_lock(&clip.mutex)
+			defer sync.mutex_unlock(&clip.mutex)
+			if clip.packed != nil {
+				clip.packed.refs.add(1)
+				r.storage, r.files, r.cut, r.ok = clip.packed, clip.files, clip.files_cut, true
+			}
 		case .Image:
 			sync.mutex_lock(&clip.mutex)
 			defer sync.mutex_unlock(&clip.mutex)
@@ -411,17 +470,33 @@ Clipboard_Reply :: struct {
 	}
 }
 
+#if target.OS == .Darwin || target.OS == .Linux {
+	// Reuse the drop decoder's packed allocation even when the recipient ignores the event.
+	@(private)
+	clip_reply_files :: proc(reply: ^Clipboard_Reply, paths: Drag_Data) {
+		data := paths
+		heap := os.heap_allocator()
+		if data.files.count == 0 { drop_destroy_data(&data, heap); return }
+		storage     := memory.new(Clip_Files, heap) or { drop_destroy_data(&data, heap); return }
+		storage.data = data
+		storage.refs.store(1)
+		reply.storage, reply.files = storage, collections.to_slice(&storage.data.files)
+	}
+}
+
 @(private)
 clipboard_reply_clone :: proc(r: Clipboard_Reply) -> (out: Clipboard_Reply) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	out      = r
-	out.text = (strings.clone(r.text, context.allocator) or_else "")
+	out         = r
+	out.storage = nil
+	out.text    = (strings.clone(r.text, context.allocator) or_else "")
 	out.data, out.mime = (slice.clone(r.data, context.allocator) or_else nil), (strings.clone(r.mime, context.allocator) or_else "")
 	out.files = nil
 	if len(r.files) > 0 {
-		out.files, _ = memory.make_slice(string, len(r.files), context.allocator)
-
-		for p, i in r.files { out.files[i] = (strings.clone(p, context.allocator) or_else "") }
+		out.files = memory.make_slice(string, len(r.files), context.allocator) or { out.ok = false; return }
+		for p, i in r.files {
+			out.files[i] = strings.clone(p, context.allocator) or { clipboard_reply_free(&out); out.ok = false; return }
+		}
 	}
 	return
 }
@@ -431,9 +506,13 @@ clipboard_reply_free :: proc(r: ^Clipboard_Reply) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	memory.free(r.text, context.allocator)
 
-	for p in r.files { memory.free(p, context.allocator) }
-
-	memory.free(r.files, context.allocator)
+	if r.storage != nil {
+		clip_files_release(r.storage)
+		r.storage = nil
+	} else {
+		for p in r.files { memory.free(p, context.allocator) }
+		memory.free(r.files, context.allocator)
+	}
 	memory.free(r.data, context.allocator); memory.free(r.mime, context.allocator)
 	r.text, r.files, r.data, r.mime = "", nil, nil, ""
 }

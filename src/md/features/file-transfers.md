@@ -8,6 +8,13 @@ The clipboard outlives the initiating gesture. Transfer ownership only when the 
 A rejected write stays with the caller. A queued write must remain valid after the source selection disappears.
 Preserve the order of writes and reads and the source identity at submission.
 
+The event batch borrows clipboard results from the window queue. A file paste must survive another poll and
+window destruction. Number the queue entries relative to the retired prefix. A number remains valid when
+the queue moves or a nested pump appends more events. Transfer only the original file reply from the current
+batch. Detach it before returning so a repeated take cannot create a second owner. The worker releases the paths.
+Keep local clipboard paths immutable and counted. A paste and the store can use the same bytes. Replacing the
+clipboard while a paste runs drops only the store's reference. An external offer owns the decoded paths outright.
+
 The drag borrows the prepared batch through the native session. The source must retain the batch across
 nested frames even when the window closes. A deferred start needs the same live gesture and selection.
 The application discards stale work. Release native representations on a worker after the session returns.

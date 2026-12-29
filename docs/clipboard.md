@@ -77,6 +77,17 @@ for e in events {
 - Windows: the system keeps what was copied, the read is done in the call and its answer queued.
 - `inject_event` of a `Clipboard_Data` (a test playing another program's clipboard): its strings are copied.
 
+### Keep a file reply after the next poll
+
+During a `Clipboard_Data` event, call `owned, ok := platform.clipboard_reply_take(w, event.clipboard)`.
+Only a successful `.Files` reply from the current poll can transfer. The call moves the paths and the cut flag
+without copying the files. A second call fails. After success, stop using all borrowed copies of the event.
+
+Treat the paths and their order as read-only. A local paste can share their storage with the clipboard.
+Pass `owned` to the worker. After processing or cancellation, call `platform.clipboard_reply_free(&owned)` there.
+If the worker queue refuses the task, keep the reply until a worker can release it.
+On Windows, `clipboard_read_later` already passes an owned reply to its callback.
+
 ### A widget's paste: text, files or an image (`ui.paste_request`)
 
 A widget does not read the events itself: it asks with `ui.paste_request` and takes one answer with `ui.paste_answer`

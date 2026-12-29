@@ -81,6 +81,80 @@ drop_batch_prepared_clipboard_moves_after_admission :: proc(t: ^testing.T) {
 }
 
 @(test)
+drop_batch_clipboard_take_survives_another_poll_and_window_close :: proc(t: ^testing.T) {
+	window := open_window_offscreen("Paste", {32, 32}, 1)
+	if !testing.expect(t, window != nil) do return
+	defer if window != nil { destroy_window(window) }
+	other := open_window_offscreen("Other paste", {32, 32}, 1)
+	if !testing.expect(t, other != nil) do return
+	defer destroy_window(other)
+	batch: Prepared_Clipboard
+	defer clipboard_prepared_destroy(&batch)
+	if !testing.expect(t, prepare_test_clipboard(&batch)) do return
+	if !testing.expect(t, clipboard_set_prepared(window, &batch)) do return
+	#if target.OS == .Windows {
+		if !testing.expect(t, clipboard_worker_wait(5 * time.Second)) do return
+	}
+	id     := clipboard_request(window, .Files)
+	events := poll_events(window, false)
+	r: Clipboard_Reply
+
+	for e in events { if e.kind == .Clipboard_Data && e.clipboard.id == id { r = e.clipboard } }
+
+	if !testing.expect(t, r.ok && r.cut && len(r.files) == 1200 && raw_data(r.files) == raw_data(clip.files)) do return
+	_         = clipboard_request(other, .Files)
+	_         = poll_events(other, false)
+	_, wrong := clipboard_reply_take(other, r)
+	testing.expect(t, !wrong)
+	// A nested native pump can move the backing array without invalidating the handed-out event.
+	testing.expect(t, collections.reserve(&window.events, window.events.capacity + 1) == .None)
+	owned, ok := clipboard_reply_take(window, r)
+	if !testing.expect(t, ok) do return
+	defer clipboard_reply_free(&owned)
+	testing.expect(t, owned.cut && raw_data(owned.files) == raw_data(r.files) && owned.event_owner == nil)
+	_, twice := clipboard_reply_take(window, r)
+	testing.expect(t, !twice)
+	_         = poll_events(window, false)
+	_         = poll_events(other, false)
+	_, stale := clipboard_reply_take(window, r)
+	testing.expect(t, !stale)
+	set_clipboard(window, "replaced")
+	destroy_window(window)
+	window = nil
+	if !testing.expect_value(t, len(owned.files), 1200) do return
+	prefix := target.OS == .Windows ?`C:\batch\`: "/batch/"
+	testing.expect_value(t, owned.files[1199], fmt.temp("{}file 1199 % é 😀.txt", prefix))
+	worker := threads.create_and_start_with_data(&owned, proc(raw: rawptr) {
+			clipboard_reply_free((^Clipboard_Reply)(raw))
+		})
+	if !testing.expect(t, worker != nil) do return
+	threads.join(worker)
+	_ = threads.destroy(worker)
+	testing.expect(t, owned.files == nil && owned.storage == nil)
+}
+
+@(test)
+drop_batch_clipboard_take_moves_external_paths :: proc(t: ^testing.T) {
+	w := open_window_offscreen("External clipboard", {32, 32}, 1)
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	inject_event(w, {kind = .Clipboard_Data, clipboard = {id = 32, format = .Files, ok = true, files = {"/one", "/two"}}})
+
+	for event in poll_events(w, false) {
+		if event.kind != .Clipboard_Data do continue
+		r         := event.clipboard
+		owned, ok := clipboard_reply_take(w, r)
+		defer clipboard_reply_free(&owned)
+		if !testing.expect(t, ok && owned.storage == nil && raw_data(owned.files) == raw_data(r.files)) do return
+		_ = poll_events(w, false)
+		testing.expect_value(t, owned.files[1], "/two")
+		return
+	}
+
+	testing.expect(t, false, "missing clipboard event")
+}
+
+@(test)
 drop_batch_prepared_files_reject_incomplete_lists :: proc(t: ^testing.T) {
 	paths := []string {"/first", "/bad\x00path"}
 	clip_batch, copied := clipboard_prepare_files(paths)
