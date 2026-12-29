@@ -651,6 +651,9 @@ tables, its character map and a glyph's bytes.
 `lucide_subset(p)` writes the program's icons of the Lucide font at `LUCIDE_SUBSET_FILE` (`build/lucide_subset.ttf`, in
 the working directory) and returns its absolute path; `lucide_names_used(dirs)` and `lucide_codes(source, names)` are its
 steps ([lucide.md](lucide.md)).
+If `build_native` already generated the font, pass `lucide = toolbox.lucide_subset_path()` to `project_defines`.
+The function returns an absolute path with forward slashes in temporary memory. It returns `""` if the file is absent.
+
 - Every program with a window has a console launcher on Windows: `launcher_path(p)`, `<name>.com` beside `program`.
   `build_launcher(p)` (in `build_windows`) builds it from the toolkit's `tools/console_launcher`, with the mark
   `launcher_mark(p)` (`(<name> console launcher)`: installed launchers carry it) and the `Launcher`'s rules:

@@ -1,5 +1,9 @@
 # A program's build, test and check commands
 
+Application tools can assemble their own link commands after `build_native` generates the Lucide subset.
+They need the same absolute path as Trame's build commands. Keep path discovery separate from generation
+so reading the path never rescans sources or rewrites the font.
+
 Trame's Linux test jobs use prebuilt native archives. Their shell needs Formula, the C linker and
 the runtime libraries. Downloading the Rust and LLVM toolchains on each runner can cost more than
 the entire test run. Keep those tools and the commit hooks in the developer shell. Run the three
