@@ -6,6 +6,7 @@ If the owner is `nil`, Trame uses a registered window. If none exists, the call 
 
 The main thread presents the sheet and collects the printer settings. The calling worker draws and submits the job.
 If the user dismisses the sheet or closes its owner before submission, the call returns `.Cancelled`.
+If the owner closes while AppKit opens the sheet, Trame dismisses the sheet as soon as it attaches.
 `.Printed` means the print system accepted the job. A drawing or submission error returns `.Failed`.
 
 ## Pictures and documents
