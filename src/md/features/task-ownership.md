@@ -25,3 +25,8 @@ After publishing a node, the producer no longer owns it. The recipient can drain
 Keep the State alive until an active post finishes accessing its queue.
 Count active posts without holding the box lock while a post waits for space or invokes a callback.
 When the State closes, release producers waiting for space before waiting for active posts.
+Admission only means that the queue took ownership. Closing can still discard a queued reply before delivery.
+Discard on a worker while the State and its fonts still exist. Font preparation and text measurement release
+their wait counts from the loss callback. Moving the queue past State destruction can deadlock that destruction.
+Disconnect linked producers and wait for active publications before discarding. Leave shared read subscriptions
+and native window hooks for the interface thread.

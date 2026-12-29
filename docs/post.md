@@ -65,6 +65,18 @@ An ordinary post can fail if allocation of its spill node fails.
 - Shutting down: `post_close`, join the threads that post, then `ui.destroy` (the calls left go to `on_drop`). Destroy
   the State before the window (the window forgets the State then).
 
+If queued cleanup can block, use this shutdown sequence:
+
+1. After the last build, call `ui.post_close(s)` on the interface thread.
+2. On a worker, stop and join all direct producers that use `post_state` or `post_window`.
+3. Give the worker exclusive access to the State. Keep its fonts and callback data alive.
+4. Call `ui.post_discard_closed(s)` on the worker. A nil or open State returns `false` without changes.
+5. After the worker returns, call `ui.destroy(s)` on the interface thread.
+
+The worker disconnects linked producers and waits for active posts. It runs `lost` and `on_drop` for queued calls.
+It never runs `done`. Use this sequence only if the callbacks and the spill allocator support the worker thread.
+Repeated calls on the closed State discard each message once. Native hooks stay attached until `ui.destroy`.
+
 The queue itself is `ui.Post_Queue` (`post_queue_init`, `post_queue_push`, `post_queue_drain`...), usable without a
 State by a loop of its own. Tests: `tests/post`.
 
