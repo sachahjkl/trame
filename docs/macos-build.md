@@ -1,4 +1,6 @@
-# Build the Apple Silicon example
+# Build for Apple Silicon
+
+## Build the example locally
 
 Use an Apple Silicon Mac with the Xcode Command Line Tools, a Formula compiler
 with Darwin arm64 object support, and Rust with the `aarch64-apple-darwin` target.
@@ -24,6 +26,18 @@ stamp identifies the Rust target, requested features, and Cargo profile.
 Darwin builds use this local cache. They do not download release archives or
 read `TRAME_NATIVE_PREBUILT`.
 
+For a program with `toolbox.Feature.Vt`, such as Plume, the project tool builds
+the terminal archive with Zig. To build both archives in Trame, run:
+
+```sh
+./build/trame build_native -features:text,vt
+```
+
+Trame checks the SHA-256 of the official Zig download before use. It installs
+`libghostty-vt.a` beside `libtrame_native.a` in `build/native/darwin-arm64`.
+The project tool writes the archives to the project's build directory.
+The final Clang command links the archives from that directory.
+
 To check the example's Formula code for Darwin without linking it:
 
 ```sh
@@ -33,3 +47,35 @@ formula check --target darwin --collection trame=src --collection vendor=vendor 
 Project tools use `check_darwin` to check a project's source with its Darwin
 feature defines. The cross-target check requires neither the macOS SDK nor the
 Rust archive.
+
+## Build an application in GitHub Actions
+
+Use the `build-formula-darwin` action in a Linux job to build Formula from the Trame lock file.
+Make the `macos-26` job depend on that job.
+Check out the application and its submodules before you run the macOS actions.
+
+Run these steps from the application repository:
+
+```yaml
+- uses: ./ext/trame/.github/actions/setup-formula-darwin
+- uses: ./ext/trame/.github/actions/build-app-darwin
+  id: app
+  with:
+    program: galerie
+- uses: ./ext/trame/.github/actions/package-darwin
+  with:
+    executable: build/galerie
+    name: Galerie
+    id: software.froment.galerie
+    version: ${{ steps.app.outputs.version }}
+    icon: .project/image.png
+```
+
+`build-app-darwin` builds and checks the signatures of `build/trame` and `build/<program>tool`.
+It builds the application with `./build/<program>tool build`, then checks its architecture and signature.
+The application must print `<program> x.y.z` to standard output and exit successfully when called with `--version`.
+The action returns `x.y.z` in its `version` output.
+
+If Trame is in another checkout directory, set `trame` to that directory in both the build and package actions.
+The default is `ext/trame`.
+See [Package a macOS application](macos-package.md) for the disk image and installation test.

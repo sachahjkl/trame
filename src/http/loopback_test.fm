@@ -1,0 +1,130 @@
+#module http
+
+net :: #import "std:net/address"
+#import "std:net/socket"
+#import "std:testing"
+thread :: #import "std:threads"
+time :: #import "std:temporal"
+
+// Leave time for the client's own timeout in the live-stream tests.
+@(private) HTTP_TEST_SILENCE :: 15 * time.Second
+// A readiness wait must return promptly when teardown has no peer to wake it.
+@(private) HTTP_TEST_STOP_INTERVAL :: 100 * time.Millisecond
+// Bound a blocked write, or a read after a spurious readiness result.
+@(private) HTTP_TEST_IO_LIMIT :: time.Second
+
+@(private)
+Http_Test_Server :: struct {
+	listener: socket.Tcp_Listener,
+	port:     int,
+	stopping: Atomic(bool),
+	worker:   ^thread.Thread,
+}
+
+@(private)
+http_test_listen :: proc(t: ^testing.T, s: ^Http_Test_Server) -> bool {
+	listener, err := socket.tcp_listen(net.Socket_Address {address = net.IP4_LOOPBACK})
+	if !testing.expect_value(t, err, socket.Socket_Error.None) do return false
+	address, address_err := socket.tcp_local_address(listener)
+	mode_err := socket.listener_set_nonblocking(&listener, true)
+	if !testing.expect_value(t, address_err, socket.Socket_Error.None) ||
+	!testing.expect_value(t, mode_err, socket.Socket_Error.None) {
+		socket.listener_close(&listener)
+		return false
+	}
+	s.listener = listener
+	s.port     = int(address.port)
+	return true
+}
+
+@(private)
+http_test_stop :: proc(s: ^Http_Test_Server) {
+	s.stopping.store(true, .Release)
+	thread.join(s.worker)
+	thread.destroy(s.worker)
+	socket.listener_close(&s.listener)
+}
+
+@(private)
+http_test_wait_readable :: proc(s: ^Http_Test_Server, handle: socket.Socket_Handle, start: time.Monotonic_Instant) -> bool {
+	for !s.stopping.load(.Acquire) {
+		left := HTTP_TEST_SILENCE - time.monotonic_since(start)
+		if left <= 0 do return false
+		ready, err := socket.poll_readable(handle, min(left, HTTP_TEST_STOP_INTERVAL))
+		if err != .None do return false
+		if ready do return !s.stopping.load(.Acquire)
+	}
+
+	return false
+}
+
+@(private)
+http_test_accept :: proc(s: ^Http_Test_Server) -> socket.Tcp_Stream {
+	start := time.monotonic_now()
+
+	for http_test_wait_readable(s, s.listener.handle, start) {
+		stream, _, err := socket.tcp_accept_nonblocking(s.listener)
+		if err == .Would_Block || err == .Timed_Out do continue
+		if err != .None do break
+		// Workers read after polling. A write must also end if a peer stops reading.
+		if socket.tcp_set_nonblocking(stream, false) == .None &&
+		socket.tcp_set_timeout(stream, HTTP_TEST_IO_LIMIT) == .None do return stream
+		socket.tcp_close(&stream)
+		break
+	}
+
+	return {}
+}
+
+@(private)
+http_test_read :: proc(s: ^Http_Test_Server, stream: socket.Tcp_Stream, buf: []u8) -> int {
+	if !http_test_wait_readable(s, stream.handle, time.monotonic_now()) do return 0
+	n, err := socket.tcp_read(stream, buf)
+	return n if err == .None else 0
+}
+
+@(private)
+http_test_write :: proc(s: ^Http_Test_Server, stream: socket.Tcp_Stream, bytes: []u8) -> bool {
+	start := time.monotonic_now()
+	left  := bytes
+
+	for len(left) > 0 {
+		if s.stopping.load(.Acquire) || time.monotonic_since(start) >= HTTP_TEST_SILENCE do return false
+		n, err := socket.tcp_write(stream, left)
+		if err != .None || n <= 0 do return false
+		left = left[n:]
+	}
+
+	return true
+}
+
+@(test)
+loopback_fixture_stops_with_an_idle_peer :: proc(t: ^testing.T) {
+	server: Http_Test_Server
+	if !http_test_listen(t, &server) do return
+	server.worker = thread.create_and_start_with_poly_data(&server, proc(s: ^Http_Test_Server) {
+			stream := http_test_accept(s)
+			if !stream.handle.open do return
+			defer socket.tcp_close(&stream)
+			if !http_test_write(s, stream, { 1 }) do return
+			buf: [1]u8
+			_ = http_test_read(s, stream, buf)
+		})
+	defer http_test_stop(&server)
+	if !testing.expect(t, server.worker != nil, "start the loopback worker") do return
+
+	peer, err := socket.tcp_connect(net.Socket_Address {address = net.IP4_LOOPBACK, port = u16(server.port)})
+	if !testing.expect_value(t, err, socket.Socket_Error.None) do return
+	defer socket.tcp_close(&peer)
+	if !testing.expect_value(t, socket.tcp_set_timeout(peer, HTTP_TEST_SILENCE), socket.Socket_Error.None) do return
+	byte: [1]u8
+	n, read_err := socket.tcp_read(peer, byte)
+	if !testing.expect(t, read_err == .None && n == 1 && byte[0] == 1, "the worker accepted the idle peer") do return
+
+	server.stopping.store(true, .Release)
+	// Require the stop to close the connection before the fixture's silence limit.
+	ready, poll_err := socket.poll_readable(peer, 5 * time.Second)
+	if !testing.expect(t, poll_err == .None && ready, "the idle peer sees the stop") do return
+	_, read_err = socket.tcp_read(peer, byte)
+	testing.expect_value(t, read_err, socket.Socket_Error.Closed)
+}

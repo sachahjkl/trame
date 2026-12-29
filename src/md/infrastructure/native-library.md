@@ -37,8 +37,13 @@ Because `trame_native` is a static archive, an archive compiled with all OS defa
 
 ## The part vt: libghostty-vt
 
-`trame:vt`'s emulation is Ghostty's, a Zig library: `tk build_native -features:vt` makes `libghostty-vt.a`
-(`ghostty-vt-static.lib`) beside `trame_native` in `build/native` (tools/trame/native_vt.fm).
+`trame:vt` uses Ghostty for terminal emulation. `tk build_native -features:vt` builds the Zig archive beside
+`trame_native`. It uses `build/native` on Linux and Windows, and `build/native/darwin-arm64` on macOS.
+
+- **Darwin arm64 builds locally.** Zig targets `aarch64-macos.13.0` to match the executable's deployment target.
+  The local `VT_STAMP` records this target. Darwin skips both `TRAME_NATIVE_PREBUILT` and GitHub release archives.
+  Linux uses the same archive name, so Darwin keeps its Mach-O archive in a separate directory.
+  The project tool passes its own root as `-output-root`. Trame installs the archive there and the Clang command links it.
 
 - **Its own library, not a part of trame_native.** Zig builds it, not cargo: one archive would tie a change of a crate to a
   rebuild of Ghostty, and the reverse. A program links both: Zig's `compiler_rt` and Rust's `compiler_builtins` define the
@@ -89,7 +94,7 @@ Because `trame_native` is a static archive, an archive compiled with all OS defa
     and make link.exe warn that the image may not run (LNK4088). `Link.force_multiple` stays for a program that wants it.
 - **Its stamp is its pin** (`VT_STAMP`: `ghostty <commit> zig <version> <target> ReleaseFast`): no source of it is in this
   repository to hash. A new commit or Zig is a new stamp.
-- **The same four tiers**, with its own files: `TRAME_NATIVE_PREBUILT`'s `lib/libghostty-vt.a` and `lib/VT_STAMP`, then
+- **Four tiers on Linux and Windows**, with separate files: `TRAME_NATIVE_PREBUILT`'s `lib/libghostty-vt.a` and `lib/VT_STAMP`, then
   `build/native`, then the release archive `trame-vt-<os>-x64` (its `.sha256`, its `VT_STAMP`), then Zig in `build/vt`. A
   separate archive: a program that needs only one of the libraries downloads only that one, and each is checked by its
   own stamp.

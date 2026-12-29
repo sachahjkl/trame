@@ -27,8 +27,8 @@ vt.feed(t, bytes_read)   // on the interface's thread: what a reader thread post
 A program declares `toolbox.Feature.Vt` in its `Project` ([toolbox.md](toolbox.md#features)):
 
 - the define `-define:TRAME_VT=true`;
-- the native part `vt`: `trame build_native -features:vt` puts `libghostty-vt.a` (Windows: `ghostty-vt-static.lib`) in the
-  toolkit's `build/native`, beside `libtrame_native.a`;
+- the native part `vt`: `trame build_native -features:vt` installs the archive in `build/native` on Linux and Windows.
+  On macOS arm64, it installs `libghostty-vt.a` in `build/native/darwin-arm64`;
 - on Windows, `toolbox.vt_dedup`: Zig's `compiler_rt` in libghostty-vt and Rust's `compiler_builtins` in the native library
   define the same builtins, weak in COFF, which the linkers refuse twice; the program links a copy of the Rust library
   without the members that define them, `build/vt_dedup/<name>.lib`, and the original is not written (Linux allows
@@ -86,8 +86,11 @@ the binding itself (`vt.ghostty_terminal_get`, ...) for what `Terminal` does not
 ## The build
 
 libghostty-vt is a static library of its own, made by Zig, not cargo
-([src/md/infrastructure/native-library.md](../src/md/infrastructure/native-library.md)). `trame build_native -features:vt`
-takes the first that works:
+([src/md/infrastructure/native-library.md](../src/md/infrastructure/native-library.md)).
+On macOS arm64, `trame build_native -features:vt` uses the local archive if its `VT_STAMP` matches.
+Otherwise, it builds the archive with the pinned Zig toolchain for macOS arm64.
+
+On Linux and Windows, `trame build_native -features:vt` takes the first that works:
 
 1. `TRAME_NATIVE_PREBUILT` (the Nix package `.#native` holds `lib/libghostty-vt.a` and `lib/VT_STAMP`);
 2. `build/native`, when its `VT_STAMP` is the pin;
@@ -96,8 +99,8 @@ takes the first that works:
 4. Zig 0.17.0 (pinned by SHA-256) fetched into `build/vt`, Ghostty's source at the commit of its tag `vt-1.1.0` fetched
    into `build/vt/ghostty`, then `zig build -Demit-lib-vt=true -Doptimize=ReleaseFast`. About four minutes.
 
-`VT_STAMP` is the pin itself: `ghostty <commit> zig <version> <target> ReleaseFast`. `trame vt_package` packs the archive a
-release publishes.
+`VT_STAMP` is the pin itself: `ghostty <commit> zig <version> <target> ReleaseFast`.
+`trame vt_package` packs release archives for Linux and Windows.
 
 ## Tests
 

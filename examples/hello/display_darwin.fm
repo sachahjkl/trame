@@ -1,0 +1,112 @@
+#module hello
+
+#import "std:threads"
+#import "std:memory"
+#import "trame:platform"
+
+graphics :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+#foreign graphics {
+	CGWindowListCreateImage :: proc "c" (bounds: platform.Darwin_Rect, options, window, image_options: u32) -> rawptr ---
+	CGImageRelease :: proc "c" (image: rawptr) ---
+	CGImageGetWidth :: proc "c" (image: rawptr) -> uint ---
+	CGImageGetHeight :: proc "c" (image: rawptr) -> uint ---
+	CGColorSpaceCreateDeviceRGB :: proc "c" () -> rawptr ---
+	CGColorSpaceRelease :: proc "c" (space: rawptr) ---
+	CGBitmapContextCreate :: proc "c" (data: rawptr, width, height, bits, stride: uint, space: rawptr, flags: u32) -> rawptr ---
+	CGContextDrawImage :: proc "c" (ctx: rawptr, rect: platform.Darwin_Rect, image: rawptr) ---
+	CGContextRelease :: proc "c" (ctx: rawptr) ---
+}
+
+// A fixed grid bounds work on the event thread independently of the backing scale.
+GRID :: [128, 80]
+Pixel :: [4]u8
+Display_Probe :: struct {
+	worker:   ^threads.Thread,
+	window:   u32,
+	bounds:   platform.Darwin_Rect,
+	frame:    u64,
+	expected: [GRID.x * GRID.y]Pixel,
+	matched:  int,
+	ok:       bool,
+}
+
+sample_offset :: proc(i, width, height: int) -> int {
+	x := (2 * (i % GRID.x) + 1) * width / (2 * GRID.x)
+	y := (2 * (i / GRID.x) + 1) * height / (2 * GRID.y)
+	return y * width + x
+}
+
+window_matches :: proc(p: ^Display_Probe, app: ^App, submitted: u64, capture: bool) -> bool {
+	if p.worker != nil {
+		if !threads.is_done(p.worker) do return false
+		_        = threads.destroy(p.worker)
+		p.worker = nil
+		if p.ok do return true
+	}
+	if !capture || submitted == p.frame do return false
+	w    := app.main.win
+	size := w.size
+	data := app.shared.r.cpu.bgra
+	if data.count != size.x * size.y * size_of(Pixel) || size.x <= 0 || size.y <= 0 do return false
+	origin  := platform.client_origin(w)
+	p.window = u32(platform.darwin_unsigned(w.native.window, platform.darwin_sel("windowNumber")))
+	p.bounds = {{f64(origin.x), f64(origin.y)}, {f64(size.x) / f64(w.dpi_scale), f64(size.y) / f64(w.dpi_scale)}}
+	p.frame  = submitted
+
+	for &value, i in p.expected {
+		value = ([^]Pixel)(data.data)[sample_offset(i, size.x, size.y)]
+	}
+
+	p.worker = threads.create_and_start_with_data(p, check_window_image)
+	return false
+}
+
+check_window_image :: proc(user: rawptr) {
+	p := (^Display_Probe)(user)
+	// kCGWindowListOptionIncludingWindow excludes other applications. Ignore the window shadow.
+	INCLUDE_WINDOW :: 1 << 3
+	IGNORE_FRAMING :: 1
+	image := CGWindowListCreateImage(p.bounds, INCLUDE_WINDOW, p.window, IGNORE_FRAMING)
+	if image == nil do return
+	defer CGImageRelease(image)
+	width, height := CGImageGetWidth(image), CGImageGetHeight(image)
+	if width == 0 || height == 0 do return
+	space := CGColorSpaceCreateDeviceRGB()
+	if space == nil do return
+	defer CGColorSpaceRelease(space)
+	pixels := memory.make_slice(Pixel, int(width * height), context.temp_allocator) or { return }
+	// kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst gives the upload's BGRA order.
+	BGRA :: (2 << 12) | 2
+	ctx := CGBitmapContextCreate(&pixels[0], width, height, 8, width * size_of(Pixel), space, BGRA)
+	if ctx == nil do return
+	defer CGContextRelease(ctx)
+	CGContextDrawImage(ctx, {{}, {f64(width), f64(height)}}, image)
+	// Match foreground and background separately. An empty surface has no foreground.
+	background := p.expected[len(p.expected) - 1]
+	p.matched   = 0
+	foreground, matched := 0, 0
+
+	for expected, i in p.expected {
+		got := pixels[sample_offset(i, int(width), int(height))]
+		contrast, delta := 0, 0
+
+		for channel in 0..<3 {
+			contrast = max(contrast, abs(int(expected[channel]) - int(background[channel])))
+			delta    = max(delta, abs(int(expected[channel]) - int(got[channel])))
+		}
+
+		// Allow color management to shift channel values, but require twice that contrast for detail.
+		TOLERANCE :: 24
+		if contrast > 2 * TOLERANCE {
+			foreground += 1
+			if delta <= TOLERANCE { p.matched += 1 }
+		}
+		if delta <= TOLERANCE { matched += 1 }
+	}
+
+	// The caret and button hover can change between submission and capture.
+	MIN_DETAIL :: 32
+	DETAIL_PERCENT :: 90
+	FRAME_PERCENT :: 98
+	p.ok = p.matched >= MIN_DETAIL && p.matched * 100 >= foreground * DETAIL_PERCENT && matched * 100 >= len(p.expected) * FRAME_PERCENT
+}

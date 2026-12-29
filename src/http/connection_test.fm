@@ -4,9 +4,7 @@
 // the sockets it accepts.
 
 fmt :: #import "std:format"
-net :: #import "std:net/address"
 #import "std:strings"
-#import "std:sync"
 #import "std:testing"
 thread :: #import "std:threads"
 #import "std:collections"
@@ -17,35 +15,30 @@ thread :: #import "std:threads"
 // "ok" on the connection it came on, until the client closes it. `accepted` counts the connections.
 @(private = "file")
 Keep_Server :: struct {
-	socket:   socket.Socket_Handle,
-	port:     int,
+	server:   Http_Test_Server,
 	accepted: Atomic(int), // atomic
 	served:   Atomic(int), // atomic
-	lock:     sync.Mutex,
-	clients:  collections.Array(socket.Socket_Handle),
-	threads:  collections.Array(^thread.Thread),
-	acceptor: ^thread.Thread,
+	threads:  collections.Array(^thread.Thread), // read after joining the acceptor
 }
 
 @(private = "file") KEEP_ANSWER :: "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok"
 
 @(private = "file")
 keep_start :: proc(t: ^testing.T) -> ^Keep_Server {
-	s         := (memory.new(Keep_Server, context.allocator) or_else nil)
-	sock, err := (proc(_ep: struct { address: net.Ip_Address, port: int }, _bl: i32 = 128) -> (socket.Socket_Handle, socket.Socket_Error) { _l, _err := socket.tcp_listen(net.Socket_Address { address = _ep.address, port = u16(_ep.port) }, _bl); return _l.handle, _err })({ net.IP4_LOOPBACK, 0 })
-	testing.expect(t, err == .None, "listen")
-	s.socket = sock
-	ep, _   := (proc(_h: socket.Socket_Handle) -> (struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _a, _err := socket.tcp_local_address(socket.Tcp_Listener { handle = _h }); return { address = _a.address, port = int(_a.port) }, _err })(sock)
-	s.port   = ep.port
-	s.acceptor = thread.create_and_start_with_poly_data(s, proc(s: ^Keep_Server) {
+	s := (memory.new(Keep_Server, context.allocator) or_else nil)
+	if !http_test_listen(t, &s.server) {
+		memory.free(s, context.allocator)
+		return nil
+	}
+	s.server.worker = thread.create_and_start_with_poly_data(s, proc(s: ^Keep_Server) {
 			for {
-				client, _, err := (proc(_h: socket.Socket_Handle) -> (socket.Socket_Handle, struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _s, _p, _err := socket.tcp_accept(socket.Tcp_Listener { handle = _h }); return _s.handle, { address = _p.address, port = int(_p.port) }, _err })(s.socket)
-				if err != .None do return // (keep_end shut the listener)
+				client := http_test_accept(&s.server)
+				if !client.handle.open do return
 				_ = s.accepted.add(1, .Acq_Rel)
-				Conn :: struct { s: ^Keep_Server, client: socket.Socket_Handle }
-				sync.mutex_lock(&s.lock)
-				_ = collections.append(&s.clients, client)
+				Conn :: struct { s: ^Keep_Server, client: socket.Tcp_Stream }
 				_ = collections.append(&s.threads, thread.create_and_start_with_poly_data(Conn { s, client }, proc(c: Conn) {
+							stream := c.client
+							defer socket.tcp_close(&stream)
 							data := collections.array_make(u8, 0, context.allocator)
 							defer collections.destroy(&data)
 							buf: [4096]u8
@@ -54,48 +47,43 @@ keep_start :: proc(t: ^testing.T) -> ^Keep_Server {
 								// (a GET has no body: a request ends at its blank line)
 								end := strings.index_string(string(collections.to_slice(&data)), "\r\n\r\n")
 								if end < 0 {
-									n, err := socket.tcp_read(socket.Tcp_Stream {handle = c.client}, buf)
-									if err != .None || n <= 0 do return // (the client closed it, or keep_end shut it)
+									n := http_test_read(&c.s.server, stream, buf)
+									if n <= 0 do return
 									_ = collections.append_slice(&data, buf[:n])
 									continue
 								}
 								collections.remove_range(&data, 0, end + 4)
 								_ = c.s.served.add(1, .Acq_Rel)
-								if _, err := socket.tcp_write(socket.Tcp_Stream { handle = c.client }, transmute([]u8) string(KEEP_ANSWER)); err != .None { return }
+								if !http_test_write(&c.s.server, stream, transmute([]u8) string(KEEP_ANSWER)) do return
 							}
 						}))
-				sync.mutex_unlock(&s.lock)
 			}
 		})
+	if !testing.expect(t, s.server.worker != nil, "start the keep-alive worker") {
+		keep_end(s)
+		return nil
+	}
 	return s
 }
 
 @(private = "file")
 keep_end :: proc(s: ^Keep_Server) {
-	// (a shut listener wakes the accept that waits; a shut connection wakes its reader: the pool keeps the client's open)
-	_ = socket.shutdown(socket.Tcp_Stream {handle = s.socket}, .Both)
-	(proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream { handle = _h }; socket.tcp_close(&_s) })(s.socket)
-	thread.join(s.acceptor)
-	thread.destroy(s.acceptor)
-
-	for c in collections.to_slice(&s.clients) { _ = socket.shutdown(socket.Tcp_Stream { handle = c }, .Both) }
+	http_test_stop(&s.server)
 
 	for th in collections.to_slice(&s.threads) { thread.join(th); thread.destroy(th) }
 
-	for c in collections.to_slice(&s.clients) { (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream { handle = _h }; socket.tcp_close(&_s) })(c) }
-
-	collections.destroy(&s.clients)
 	collections.destroy(&s.threads)
 	memory.free(s, context.allocator)
 }
 
 @(private = "file")
-keep_url :: proc(s: ^Keep_Server) -> string { return fmt.temp("http://127.0.0.1:{}/n", s.port) }
+keep_url :: proc(s: ^Keep_Server) -> string { return fmt.temp("http://127.0.0.1:{}/n", s.server.port) }
 
 // Five requests in a row to one server: one connection.
 @(test)
 requests_in_a_row_share_one_connection :: proc(t: ^testing.T) {
 	s := keep_start(t)
+	if s == nil do return
 	defer keep_end(s)
 
 	for i in 0..<5 {
@@ -115,6 +103,7 @@ requests_from_several_threads_share_connections :: proc(t: ^testing.T) {
 	THREADS :: 4
 	EACH :: 5
 	s := keep_start(t)
+	if s == nil do return
 	defer keep_end(s)
 	Worker :: struct { url: string, ok: int }
 	workers: [THREADS]Worker

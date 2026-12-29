@@ -36,10 +36,22 @@ The expected result is `PASS 1 FAIL 0 TOTAL 1`.
 
 On an isolated macOS desktop, use `render.present_totals` on the window's renderer to check presentation.
 Its first result counts submitted presentations.
-Its second result counts observed drawables with a nonzero Metal presentation time.
-Trame retains up to three in-flight drawables, including frames older than the latest submission.
-Trame releases each drawable after display, command failure or one second without display after submission and with the command complete.
-No new drawable is requested while all three slots remain in use.
+Its second result counts callbacks whose drawable reports a positive, finite `presentedTime`.
+Metal's timestamp is host time in seconds. Zero means the drawable has not reached the display or Metal dropped it.
+A callback or a completed GPU command alone does not count as a displayed frame.
+
+Trame registers the same heap block for each drawable on a surface before it schedules presentation.
+Metal holds its own block reference. The block owns the counters and does not access the surface or hold a drawable.
+If the surface closes before Metal calls the block, each late callback updates only the block's counters.
+`CAMetalLayer` controls the drawable pool. Trame does not retain drawables to poll their timestamps.
+Build with a Formula compiler that supports Mach-O foreign data imports for the Blocks runtime's `_NSConcreteStackBlock`.
+
+Run the same test executable with `FORMULA_TEST_FILTER=metal_present_handler_requires_display_time`.
+This test checks the block's lifetime and verifies that a zero timestamp does not increment the display count.
+It does not ask WindowServer to display a frame.
+
+Set `TOOLKIT_RENDER_TRACE=1` to log callbacks with and without a display timestamp.
+If no callback arrives, submitted frames alone do not establish that WindowServer displayed them.
 
 ## Verify the Bento path
 

@@ -9,6 +9,10 @@ Rust text archive. This uses the SDK's framework stubs and the system C runtime.
 Cargo names the arm64 target explicitly. Its output and stamp live under `build/native/darwin-arm64`.
 A Linux source stamp cannot qualify an archive for this cache.
 
+Hello can draw bundled fonts even if CoreText cannot resolve a system font file.
+Check the file and face selected by CoreText separately. The native text library must
+read the same PostScript name, including when several faces share a collection.
+
 AppKit owns the application event queue. A window owns its view and its CAMetalLayer.
 Opening a window prepares its layer without ordering it on screen. Applications can initialize
 the renderer before showing the window. A hidden startup must never take focus.
@@ -52,6 +56,9 @@ Copy the path before releasing the autorelease pool. A failed Trash operation ne
 to deletion. Undo must leave an occupied destination intact.
 
 Use Metal directly. A Vulkan translation layer adds a second runtime and another surface lifetime.
+The virtual display can leave `presentedTime` at zero. Hello can also confirm the image by
+comparing the submitted pixels with the visible window's client area from WindowServer.
+Capture only Hello's own window. A blank image or GPU completion alone cannot pass.
 Keep Bento as the shader source. Check actual output pixels as well as command completion.
 
 Package one signed application. Test a copy from the mounted disk image after detaching it.

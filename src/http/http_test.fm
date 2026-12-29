@@ -19,10 +19,8 @@ time :: #import "std:temporal"
 // requests, then stops.
 @(private = "file")
 Server :: struct {
-	socket: socket.Socket_Handle,
-	port:   int,
+	server: Http_Test_Server,
 	count:  int,
-	thread: ^thread.Thread,
 }
 
 @(private = "file") FILE_BODY :: "the file's bytes"
@@ -46,14 +44,14 @@ zipped_text :: proc() -> string { return (strings.repeat("compressed ", 200, con
 
 // One request read whole: its head, then as many body bytes as its Content-Length says (they may come in several reads).
 @(private = "file")
-read_request :: proc(client: socket.Socket_Handle) -> (head: string, body: string) {
+read_request :: proc(s: ^Http_Test_Server, client: socket.Tcp_Stream) -> (head: string, body: string) {
 	data := collections.array_make(u8, 0, context.temp_allocator)
 	buf: [4096]u8
 	head_end := -1
 
 	for {
-		n, err := socket.tcp_read(socket.Tcp_Stream {handle = client}, buf)
-		if err != .None || n <= 0 do break
+		n := http_test_read(s, client, buf)
+		if n <= 0 do break
 		_ = collections.append_slice(&data, buf[:n])
 		if head_end < 0 { head_end = strings.index_string(string(collections.to_slice(&data)), "\r\n\r\n") }
 		if head_end < 0 do continue
@@ -68,30 +66,32 @@ read_request :: proc(client: socket.Socket_Handle) -> (head: string, body: strin
 		if data.count >= head_end + 4 + length { return string(collections.to_slice(&data)[:head_end]), string(collections.to_slice(&data)[head_end + 4:head_end + 4 + length]) }
 	}
 
-	return string(collections.to_slice(&data)), ""
+	return "", ""
 }
 
 @(private = "file")
 serve_start :: proc(t: ^testing.T, count: int) -> ^Server {
-	s         := (memory.new(Server, context.allocator) or_else nil)
-	s.count    = count
-	sock, err := (proc(_ep: struct { address: net.Ip_Address, port: int }, _bl: i32 = 128) -> (socket.Socket_Handle, socket.Socket_Error) { _l, _err := socket.tcp_listen(net.Socket_Address { address = _ep.address, port = u16(_ep.port) }, _bl); return _l.handle, _err })({ net.IP4_LOOPBACK, 0 })
-	testing.expect(t, err == .None, "listen")
-	s.socket = sock
-	ep, _   := (proc(_h: socket.Socket_Handle) -> (struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _a, _err := socket.tcp_local_address(socket.Tcp_Listener { handle = _h }); return { address = _a.address, port = int(_a.port) }, _err })(sock)
-	s.port   = ep.port
-	s.thread = thread.create_and_start_with_poly_data(s, proc(s: ^Server) {
+	s := (memory.new(Server, context.allocator) or_else nil)
+	if !http_test_listen(t, &s.server) {
+		memory.free(s, context.allocator)
+		return nil
+	}
+	s.count = count
+	s.server.worker = thread.create_and_start_with_poly_data(s, proc(s: ^Server) {
 			for _ in 0..<s.count {
-				client, _, err := (proc(_h: socket.Socket_Handle) -> (socket.Socket_Handle, struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _s, _p, _err := socket.tcp_accept(socket.Tcp_Listener { handle = _h }); return _s.handle, { address = _p.address, port = int(_p.port) }, _err })(s.socket)
-				if err != .None do return
-				head, body   := read_request(client)
+				client := http_test_accept(&s.server)
+				if !client.handle.open do return
+				defer socket.tcp_close(&client)
+				defer memory.free_all(context.temp_allocator)
+				head, body := read_request(&s.server, client)
+				if head == "" do continue
 				lines        := (strings.split_lines(head, context.temp_allocator) or_else nil)
 				method, path := "", ""
 				if parts := (strings.split(lines[0], " ", context.temp_allocator) or_else nil); len(parts) >= 2 { method, path = parts[0], parts[1] }
 				answer: string
 				switch path {
 				case "/file": answer = fmt.temp("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", len(FILE_BODY), FILE_BODY)
-				case "/moved": answer = fmt.temp("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", s.port)
+				case "/moved": answer = fmt.temp("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/file\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", s.server.port)
 				case "/see-other": answer = "HTTP/1.1 303 See Other\r\nLocation: echo\r\nContent-Length: 16\r\nConnection: close\r\n\r\nredirect payload"
 				case "/wrong-scheme": answer = "HTTP/1.1 302 Found\r\nLocation: file:///nonexistent\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 				case "/truncated": answer = "HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\npartial"
@@ -130,50 +130,38 @@ serve_start :: proc(t: ^testing.T, count: int) -> ^Server {
 				case "/trickle":
 					// (a head that promises more than comes: the rest waits until the client goes, which only a stop does)
 					partial := "HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\nConnection: close\r\n\r\nfirst bytes"
-					_, _     = socket.tcp_write(socket.Tcp_Stream {handle = client}, transmute([]u8) partial)
+					if !http_test_write(&s.server, client, transmute([]u8) partial) do continue
 					buf: [256]u8
 
-					for {
-						n, recv_err := socket.tcp_read(socket.Tcp_Stream {handle = client}, buf)
-						if recv_err != .None || n <= 0 do break
-					}
+					for http_test_read(&s.server, client, buf) > 0 {}
 
-					(proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream { handle = _h }; socket.tcp_close(&_s) })(client)
-					memory.free_all(context.temp_allocator)
 					continue
 				case: answer = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 				}
-				_, _ = socket.tcp_write(socket.Tcp_Stream {handle = client}, transmute([]u8) answer)
-				(proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream { handle = _h }; socket.tcp_close(&_s) })(client)
-				memory.free_all(context.temp_allocator)
+				_ = http_test_write(&s.server, client, transmute([]u8) answer)
 			}
 		})
+	if !testing.expect(t, s.server.worker != nil, "start the HTTP worker") {
+		serve_end(s)
+		return nil
+	}
 	return s
 }
 
 @(private = "file")
 serve_end :: proc(s: ^Server) {
-	http_test_close_listener(s.socket, s.thread)
+	http_test_stop(&s.server)
 	memory.free(s, context.allocator)
 }
 
-// On Linux, closing a listener alone does not wake the accept waiting on it.
-@(private)
-http_test_close_listener :: proc(handle: socket.Socket_Handle, worker: ^thread.Thread) {
-	stream := socket.Tcp_Stream {.handle}
-	_       = socket.shutdown(stream, .Both)
-	socket.tcp_close(&stream)
-	thread.join(worker)
-	thread.destroy(worker)
-}
-
 @(private = "file")
-at :: proc(s: ^Server, path: string) -> string { return fmt.temp("http://127.0.0.1:{}{}", s.port, path) }
+at :: proc(s: ^Server, path: string) -> string { return fmt.temp("http://127.0.0.1:{}{}", s.server.port, path) }
 
 // A redirect not followed (Request.no_redirects): its status and its Location are the answer.
 @(test)
 a_redirect_not_followed :: proc(t: ^testing.T) {
 	s := serve_start(t, 1)
+	if s == nil do return
 	defer serve_end(s)
 	res, err := request("GET", at(s, "/moved"), {no_redirects = true})
 	defer response_destroy(&res)
@@ -187,6 +175,7 @@ a_redirect_not_followed :: proc(t: ^testing.T) {
 @(test)
 a_get_over_http :: proc(t: ^testing.T) {
 	s := serve_start(t, 5) // (the redirect is two requests)
+	if s == nil do return
 	defer serve_end(s)
 
 	status, body, err := get(at(s, "/file"))
@@ -219,6 +208,7 @@ a_get_over_http :: proc(t: ^testing.T) {
 @(test)
 a_compressed_answer :: proc(t: ^testing.T) {
 	s := serve_start(t, 3)
+	if s == nil do return
 	defer serve_end(s)
 	text := zipped_text()
 
@@ -277,6 +267,7 @@ a_connection_bounded_on_its_own :: proc(t: ^testing.T) {
 @(test)
 a_request_with_a_body :: proc(t: ^testing.T) {
 	s := serve_start(t, 5)
+	if s == nil do return
 	defer serve_end(s)
 
 	form, content_type := multipart({form_text("a", "1"), form_file("f", "x.png", "image/png", transmute([]u8) string("PNG"))}, context.temp_allocator)
@@ -413,6 +404,7 @@ received_make :: proc() -> Received { return { in_order = true, text = collectio
 @(test)
 a_body_received_in_chunks :: proc(t: ^testing.T) {
 	s := serve_start(t, 8) // (the redirect is two requests)
+	if s == nil do return
 	defer serve_end(s)
 
 	r        := received_make()
@@ -494,6 +486,7 @@ a_url_in_parts :: proc(t: ^testing.T) {
 	@(test)
 	a_custom_method_follows_a_relative_303 :: proc(t: ^testing.T) {
 		s := serve_start(t, 3)
+		if s == nil do return
 		defer serve_end(s)
 		res, err := request("PUT", at(s, "/see-other"), {
 				headers   = {{"Content-Length", "4"}},
@@ -516,6 +509,7 @@ a_url_in_parts :: proc(t: ^testing.T) {
 	@(test)
 	a_truncated_body_is_a_transport_failure :: proc(t: ^testing.T) {
 		s := serve_start(t, 2)
+		if s == nil do return
 		defer serve_end(s)
 		req := Request {timeout = 5 * time.Second}
 		_, body, err := get(at(s, "/truncated"), req)

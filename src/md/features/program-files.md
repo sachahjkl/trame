@@ -1,5 +1,9 @@
 # A program's standard files and its preferences' start
 
+The settings page abbreviates paths against the home directory at process startup.
+An environment lookup can lock on Darwin. The page and its transfer callbacks use the
+same immutable string, so drawing a path never waits for an environment change.
+
 Every program keeps the same files: its preferences (`prefs`) and its own themes (`themes.txt`) in its config folder;
 the views' memory (`views.txt`), the palette's memory (`palette_choices.txt`) and the file dialogs' memory
 (`file_dialogs.txt`) in its state folder. Six programs wrote these paths, and the same start of the preferences:

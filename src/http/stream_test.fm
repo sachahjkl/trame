@@ -149,10 +149,8 @@ an_event_stream_stops_when_asked_or_too_large :: proc(t: ^testing.T) {
 // "pong <its data>", "bye" with a close (1000, "done") and a close with a close.
 @(private = "file")
 Loop :: struct {
-	socket: socket.Socket_Handle,
-	port:   int,
+	server: Http_Test_Server,
 	count:  int,
-	thread: ^thread.Thread,
 }
 
 @(private = "file") STREAM_BODY :: ": hello\n\nevent: greet\ndata: one\ndata: two\nid: 7\n\ndata: three\r\n\r\nretry: 1500\ndata:four\n\n"
@@ -161,16 +159,17 @@ Loop :: struct {
 
 @(private = "file")
 Conn :: struct {
-	sock: socket.Socket_Handle,
-	buf:  collections.Array(u8),
+	server: ^Http_Test_Server,
+	stream: socket.Tcp_Stream,
+	buf:    collections.Array(u8),
 }
 
 @(private = "file")
 fill :: proc(c: ^Conn, n: int) -> bool {
 	for c.buf.count < n {
 		chunk: [4096]u8
-		got, err := socket.tcp_read(socket.Tcp_Stream {handle = c.sock}, chunk)
-		if err != .None || got <= 0 do return false
+		got := http_test_read(c.server, c.stream, chunk)
+		if got <= 0 do return false
 		_ = collections.append_slice(&c.buf, chunk[:got])
 	}
 
@@ -225,8 +224,8 @@ frame_write :: proc(c: ^Conn, opcode: u8, payload: []u8, fin: bool = true) {
 
 		for shift := 56; shift >= 0; shift -= 8 { _ = collections.append(&out, u8(u64(n) >> uint(shift))) }
 	}
-	_    = collections.append_slice(&out, payload)
-	_, _ = socket.tcp_write(socket.Tcp_Stream {handle = c.sock}, collections.to_slice(&out))
+	_ = collections.append_slice(&out, payload)
+	_ = http_test_write(c.server, c.stream, collections.to_slice(&out))
 }
 
 @(private = "file")
@@ -246,7 +245,7 @@ serve_socket :: proc(c: ^Conn, head: string) {
 	_digest_0 := sha1.final(&ctx); _ = memory.bytes_copy(digest, _digest_0)
 	accept, _ := base64.base64_encode(digest, true, context.temp_allocator)
 	answer    := fmt.temp("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {}\r\n\r\n", accept)
-	_, _       = socket.tcp_write(socket.Tcp_Stream {handle = c.sock}, transmute([]u8) answer)
+	if !http_test_write(c.server, c.stream, transmute([]u8) answer) do return
 
 	for {
 		opcode, payload, ok := frame_read(c)
@@ -276,18 +275,19 @@ serve_socket :: proc(c: ^Conn, head: string) {
 
 @(private = "file")
 loop_start :: proc(t: ^testing.T, count: int) -> ^Loop {
-	s         := (memory.new(Loop, context.allocator) or_else nil)
-	s.count    = count
-	sock, err := (proc(_ep: struct { address: net.Ip_Address, port: int }, _bl: i32 = 128) -> (socket.Socket_Handle, socket.Socket_Error) { _l, _err := socket.tcp_listen(net.Socket_Address { address = _ep.address, port = u16(_ep.port) }, _bl); return _l.handle, _err })({ net.IP4_LOOPBACK, 0 })
-	testing.expect(t, err == .None, "listen")
-	s.socket = sock
-	ep, _   := (proc(_h: socket.Socket_Handle) -> (struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _a, _err := socket.tcp_local_address(socket.Tcp_Listener { handle = _h }); return { address = _a.address, port = int(_a.port) }, _err })(sock)
-	s.port   = ep.port
-	s.thread = thread.create_and_start_with_poly_data(s, proc(s: ^Loop) {
+	s := (memory.new(Loop, context.allocator) or_else nil)
+	if !http_test_listen(t, &s.server) {
+		memory.free(s, context.allocator)
+		return nil
+	}
+	s.count = count
+	s.server.worker = thread.create_and_start_with_poly_data(s, proc(s: ^Loop) {
 			for _ in 0..<s.count {
-				client, _, err := (proc(_h: socket.Socket_Handle) -> (socket.Socket_Handle, struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _s, _p, _err := socket.tcp_accept(socket.Tcp_Listener { handle = _h }); return _s.handle, { address = _p.address, port = int(_p.port) }, _err })(s.socket)
-				if err != .None do return
-				c   := Conn {sock = client, buf = collections.array_make(u8, 0, context.temp_allocator)}
+				client := http_test_accept(&s.server)
+				if !client.handle.open do return
+				defer socket.tcp_close(&client)
+				defer memory.free_all(context.temp_allocator)
+				c   := Conn {server = &s.server, stream = client, buf = collections.array_make(u8, 0, context.temp_allocator)}
 				end := -1
 
 				for end < 0 {
@@ -300,28 +300,30 @@ loop_start :: proc(t: ^testing.T, count: int) -> ^Loop {
 					path := ""
 					if parts := (strings.split(head[:max(strings.index_string(head, "\r\n"), 0)], " ", context.temp_allocator) or_else nil); len(parts) >= 2 { path = parts[1] }
 					switch path {
-					case "/events": _, _ = socket.tcp_write(socket.Tcp_Stream {handle = client}, transmute([]u8) fmt.temp("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}", STREAM_BODY))
-					case "/two": _, _ = socket.tcp_write(socket.Tcp_Stream {handle = client}, transmute([]u8) string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: 1\n\ndata: 2\n\n"))
+					case "/events": _ = http_test_write(&s.server, client, transmute([]u8) fmt.temp("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n{}", STREAM_BODY))
+					case "/two": _ = http_test_write(&s.server, client, transmute([]u8) string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\ndata: 1\n\ndata: 2\n\n"))
 					case "/socket": serve_socket(&c, head)
 					case "/open":
 						// (one small event, the connection kept open as a live server's: the client must see it before
 						// any close, and before a whole read chunk fills)
-						_, _ = socket.tcp_write(socket.Tcp_Stream {handle = client}, transmute([]u8) string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: hello\n\n"))
+						if !http_test_write(&s.server, client, transmute([]u8) string("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: hello\n\n")) do continue
 
 						for fill(&c, c.buf.count + 1) {} // (until the client goes)
-					case: _, _ = socket.tcp_write(socket.Tcp_Stream {handle = client}, transmute([]u8) string("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"))
+					case: _ = http_test_write(&s.server, client, transmute([]u8) string("HTTP/1.1 404 Not Found\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndata"))
 					}
 				}
-				(proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream { handle = _h }; socket.tcp_close(&_s) })(client)
-				memory.free_all(context.temp_allocator)
 			}
 		})
+	if !testing.expect(t, s.server.worker != nil, "start the stream worker") {
+		loop_end(s)
+		return nil
+	}
 	return s
 }
 
 @(private = "file")
 loop_end :: proc(s: ^Loop) {
-	http_test_close_listener(s.socket, s.thread)
+	http_test_stop(&s.server)
 	memory.free(s, context.allocator)
 }
 
@@ -329,10 +331,11 @@ loop_end :: proc(s: ^Loop) {
 @(test)
 an_event_stream_over_http :: proc(t: ^testing.T) {
 	s := loop_start(t, 3)
+	if s == nil do return
 	defer loop_end(s)
 
 	seen        := Seen {events = collections.array_make(Event, 0, context.temp_allocator)}
-	status, err := events(fmt.temp("http://127.0.0.1:{}/events", s.port), {}, collect, &seen)
+	status, err := events(fmt.temp("http://127.0.0.1:{}/events", s.server.port), {}, collect, &seen)
 	if err == .No_Client { log.info("no HTTP client on this system: the stream is not tested"); return }
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, status, 200)
@@ -343,12 +346,12 @@ an_event_stream_over_http :: proc(t: ^testing.T) {
 	}
 
 	seen   = Seen {events = collections.array_make(Event, 0, context.temp_allocator), stop_after = 1}
-	_, err = events(fmt.temp("http://127.0.0.1:{}/two", s.port), {}, collect, &seen)
+	_, err = events(fmt.temp("http://127.0.0.1:{}/two", s.server.port), {}, collect, &seen)
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, seen.events.count, 1)
 
 	seen        = Seen {events = collections.array_make(Event, 0, context.temp_allocator)}
-	status, err = events(fmt.temp("http://127.0.0.1:{}/missing", s.port), {}, collect, &seen)
+	status, err = events(fmt.temp("http://127.0.0.1:{}/missing", s.server.port), {}, collect, &seen)
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, status, 404)
 	testing.expect_value(t, seen.events.count, 0) // (the body of a 404 is not parsed)
@@ -362,9 +365,10 @@ an_event_stream_over_http :: proc(t: ^testing.T) {
 @(test)
 an_open_stream_s_first_event_comes_at_once :: proc(t: ^testing.T) {
 	s := loop_start(t, 1)
+	if s == nil do return
 	defer loop_end(s)
 	seen   := Seen {events = collections.array_make(Event, 0, context.temp_allocator), stop_after = 1}
-	_, err := events(fmt.temp("http://127.0.0.1:{}/open", s.port), {timeout = 5 * time.Second}, collect, &seen)
+	_, err := events(fmt.temp("http://127.0.0.1:{}/open", s.server.port), {timeout = 5 * time.Second}, collect, &seen)
 	if err == .No_Client { log.info("no HTTP client on this system: the stream is not tested"); return }
 	testing.expect_value(t, err, Error.None)
 	testing.expect_value(t, seen.events.count, 1)
@@ -375,16 +379,18 @@ an_open_stream_s_first_event_comes_at_once :: proc(t: ^testing.T) {
 a_web_socket_over_the_loopback :: proc(t: ^testing.T) {
 	#if target.OS == .Darwin { return }
 	s := loop_start(t, 2)
+	if s == nil do return
 	defer loop_end(s)
-	socket_conversation(t, fmt.temp("ws://127.0.0.1:{}/socket", s.port))
+	socket_conversation(t, fmt.temp("ws://127.0.0.1:{}/socket", s.server.port))
 }
 
 @(test)
 a_web_socket_to_localhost :: proc(t: ^testing.T) {
 	#if target.OS == .Darwin { return }
 	s := loop_start(t, 2)
+	if s == nil do return
 	defer loop_end(s)
-	socket_conversation(t, fmt.temp("ws://localhost:{}/socket", s.port))
+	socket_conversation(t, fmt.temp("ws://localhost:{}/socket", s.server.port))
 }
 
 #if target.OS == .Darwin {
@@ -465,14 +471,15 @@ socket_conversation :: proc(t: ^testing.T, url: string) {
 	@(test)
 	a_web_socket_to_this_machine_needs_no_libcurl :: proc(t: ^testing.T) {
 		s := loop_start(t, 2)
+		if s == nil do return
 		defer loop_end(s)
-		sock, err := ws_connect(fmt.temp("ws://127.0.0.1:{}/socket", s.port), {timeout = 10 * time.Second})
+		sock, err := ws_connect(fmt.temp("ws://127.0.0.1:{}/socket", s.server.port), {timeout = 10 * time.Second})
 		testing.expect_value(t, err, Error.None)
 		if sock != nil {
 			testing.expect(t, sock.conn != nil, "pure-Formula connection for loopback literal")
 			ws_close(sock)
 		}
-		sock, err = ws_connect(fmt.temp("ws://localhost:{}/socket", s.port), {timeout = 10 * time.Second})
+		sock, err = ws_connect(fmt.temp("ws://localhost:{}/socket", s.server.port), {timeout = 10 * time.Second})
 		testing.expect_value(t, err, Error.None)
 		if sock != nil {
 			testing.expect(t, sock.conn != nil, "pure-Formula connection for hostname")
@@ -514,8 +521,9 @@ a_web_socket_that_cannot_be :: proc(t: ^testing.T) {
 @(test)
 a_web_socket_refused :: proc(t: ^testing.T) {
 	s := loop_start(t, 1)
+	if s == nil do return
 	defer loop_end(s)
-	_, err := ws_connect(fmt.temp("ws://127.0.0.1:{}/missing", s.port), {timeout = 10 * time.Second})
+	_, err := ws_connect(fmt.temp("ws://127.0.0.1:{}/missing", s.server.port), {timeout = 10 * time.Second})
 	if err == .No_Client do return
 	testing.expect_value(t, err, Error.Refused)
 }

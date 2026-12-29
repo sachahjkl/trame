@@ -5,7 +5,6 @@ api :: #import "std:sys/darwin/metal"
 #import "std:collections"
 #import "std:memory"
 #import "../platform"
-time :: #import "std:temporal"
 
 @(private) metal_selector :: api.sel_registerName
 
@@ -102,11 +101,7 @@ metal_init :: proc(r: ^Renderer, handles: platform.Surface_Handles, size: [2]int
 
 @(private)
 metal_target_drop :: proc(target: ^Metal_Target) {
-	for slot in target.pending[:target.pending_count] {
-		api.objc_release(slot.drawable)
-		api.objc_release(slot.command)
-	}
-
+	if target.present_handler != nil { metal_block_release(target.present_handler) }
 	api.objc_release(target.command)
 	api.objc_release(target.texture)
 	target^ = {}
@@ -126,35 +121,6 @@ metal_destroy :: proc(r: ^Renderer) {
 	collections.destroy(&r.free_textures)
 	collections.destroy(&r.scratch)
 	r.textures, r.free_textures, r.scratch = {}, {}, {}
-}
-
-// Query the drawable itself. A completed command does not prove that the window displayed its drawable.
-@(private)
-metal_observe_present :: proc(r: ^Renderer) {
-	target := &r.metal_target
-	if target.pending_count == 0 do return
-	// A covered or hidden window can skip presentation after the GPU completes.
-	skipped_after :: time.Second
-	now       := time.monotonic_now()
-	remaining := 0
-
-	for slot in target.pending[:target.pending_count] {
-		shown   := metal_seconds(slot.drawable, metal_selector("presentedTime")) > 0
-		state   := api.status(slot.command, metal_selector("status"))
-		expired := state == api.MTLCommandBufferStatusCompleted && time.monotonic_diff(slot.submitted, now) >= skipped_after
-		if !shown && !expired && state != api.MTLCommandBufferStatusError {
-			target.pending[remaining] = slot
-			remaining += 1
-			continue
-		}
-		if shown { r.present.displayed += 1 }
-		api.objc_release(slot.drawable)
-		api.objc_release(slot.command)
-	}
-
-	for &slot in target.pending[remaining:target.pending_count] { slot = {} }
-
-	target.pending_count = remaining
 }
 
 @(private)
@@ -182,7 +148,7 @@ metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 	target    := &r.metal_target
 	layer     := r.surface_handles.surface
 	offscreen := is_offscreen(r)
-	if !offscreen && (layer == nil || target.pending_count == len(target.pending)) do return
+	if !offscreen && layer == nil do return
 	if !cpu_encode_bgra(r) do return
 	pool := api.objc_autoreleasePoolPush()
 	defer api.objc_autoreleasePoolPop(pool)
@@ -212,12 +178,13 @@ metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 		metal_copy_texture(encoder, metal_selector("copyFromTexture:toTexture:"), staging, texture)
 		api.send(encoder, metal_selector("endEncoding"))
 	}
-	if drawable != nil { api.set_object(command, metal_selector("presentDrawable:"), drawable) }
+	if drawable != nil {
+		metal_register_present(target, drawable)
+		api.set_object(command, metal_selector("presentDrawable:"), drawable)
+	}
 	api.send(command, metal_selector("commit"))
 	r.stats.upload_bytes = len(collections.to_slice(&r.cpu.bgra))
 	if drawable != nil {
-		target.pending[target.pending_count] = {metal_retain(drawable), metal_retain(command), time.monotonic_now()}
-		target.pending_count    += 1
 		r.present.presents      += 1
 		r.present.presented_full = true
 	} else {

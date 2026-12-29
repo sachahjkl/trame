@@ -15,9 +15,15 @@ The debug `scenarios` step also runs this file as part of the full package.
 ## Check AppKit and Metal (Apple Silicon)
 
 On an isolated `macos-26` GitHub runner, run `./build/trame desktop_tests appkit`.
-The command builds Hello and checks the platform, Metal pixels and package metadata.
-Hello must display a frame with interface content within ten seconds.
+The command checks AppKit, Metal pixels, package metadata and HTTP over loopback.
+It runs Hello with a Metal blit and again with the Bento shaders.
+The CoreText test opens the regular and bold Helvetica faces and compares their PostScript names with the native library.
+Each run must display a frame with interface content within ten seconds.
+If Metal gives no presentation time, Hello compares the submitted frame with its own window in WindowServer.
+It checks foreground detail separately so a solid background cannot pass. It never saves the image.
 The [installation test](macos-package.md) repeats this check after ejecting the disk image.
+After building the native text library, run `./build/trame desktop_tests vt` on the same runner.
+It builds the arm64 Ghostty archive and runs the terminal emulation tests against it.
 
 ## Find copied procedures
 

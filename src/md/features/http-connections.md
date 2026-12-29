@@ -57,3 +57,11 @@ connection and a TLS handshake per request, dozens of requests per screen.
 
 `connection_test.fm`: a server on the loopback that keeps its connections open and counts the sockets it accepts.
 Five requests in a row open one connection. Four threads that make five requests each open four connections at most.
+
+The HTTP fixtures share a loopback listener with a stop flag. Readiness waits recheck the flag within a bounded interval.
+The listener is nonblocking because readiness does not guarantee that an accept will succeed. Join the acceptor before
+closing the listener. Closing it from another thread does not reliably wake a waiting operation on Darwin.
+
+The worker that handles a connection closes it. Bound reads and writes so a stalled peer cannot prevent teardown.
+Keep the fixture's silence limit above the live-stream test's client timeout. The fixture must not close early and hide
+a client that waits for the server to end the stream.

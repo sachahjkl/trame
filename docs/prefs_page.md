@@ -3,6 +3,9 @@
 `#import "trame:prefs_page"`. It builds a program's settings from its
 preference registry ([config.md](config.md)), with no code per preference, in the look of Tower's settings.
 
+The page displays `~` for the home directory in file paths. It reads `HOME` (`USERPROFILE` on Windows)
+once at startup. Later environment changes do not affect the displayed paths.
+
 ```formula
 page: prefs_page.Page                         // kept between frames; prefs_page.destroy(&page) at the end
 
