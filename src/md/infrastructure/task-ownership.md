@@ -1,0 +1,20 @@
+# Task ownership in a pool
+
+Each accepted `add` or `submit` carries its own discard callback with its work and data. A pool can hold tasks from
+unrelated producers. A pool-wide callback cannot know the type of every payload. A refusal transfers no ownership.
+
+`try_submit` separates ring saturation from closure, disabled submission and invalid arguments. Only saturation
+means the caller can retry the same request on the same pool when space becomes available. `submit` uses the same
+admission path and reports only whether ownership transferred.
+
+A task keeps its callback as it moves between the submission ring, the timer list and the ready queue. Taking it
+directly on allocation failure has the same effect as taking it from the ready queue: work owns the data.
+
+A stop with a fallback discards unstarted tasks. It uses the callback on the task if present and the fallback otherwise.
+It also discards published ring entries without waiting for a busy worker. A producer that reserved a slot before
+closure can still publish it. The workers retain the discard policy for that slot even if the bounded stop returns
+and a later stop joins them. Without a fallback, stop drains the work. Neither mode interrupts work already taken.
+
+`job_ask` coalesces requests for a caller-owned `Job`. It does not accept a per-task discard callback: the scheduled
+item contains the job record, and a merged request has no item or payload of its own. Discard clears the queued flag
+before it passes the job record to the fallback. The caller can then reuse the job.

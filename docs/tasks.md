@@ -178,9 +178,9 @@ dark (`platform.dark_mode_preferred`, read by `host_open`, then told by the port
 
 ## trame:tasks: pools and jobs
 
-After `submit` or `add` returns true, the pool owns the work. If the ready queue cannot grow, a worker can take
-the work directly from the submission ring or the timer list. The work runs once unless `stop` hands it to `lost`.
-If the pool is `nil` or no requested worker starts, `add` and `submit` return false. If the ring allocation fails, `submit` returns false.
+After `add` or `submit` returns true, or `try_submit` returns `.Accepted`, the pool owns the work. If the ready queue cannot grow, a worker can take
+the work directly from the submission ring or the timer list. The work runs once unless `stop` discards it.
+If the pool refuses the work, the caller keeps the data and no callback runs.
 Always call `stop` to release the pool.
 
 `#import "trame:tasks"`. A `tasks.Pool` is a few threads; `ui.chores()` is one. A program makes its own for work of its
@@ -189,16 +189,31 @@ own order (a pool per connection; the pictures last asked for first).
 | Procedure | |
 |---|---|
 | `start(p, Pool_Options)` | `threads` started now (0: none, see below), `grow` more while all are held for `stuck` (1 s), an added one ending after `extra_idle` (5 s) with nothing to do; `newest_first`; `clock` a test's clock |
-| `add(p, work, data, Add_Options{after_ms, urgent, priority})` | Queue work in arrival order or newest first. Give urgent work priority. Delay a job with `after_ms`. If the pool stops or cannot allocate the queue entry, the caller keeps the data and the call returns false. |
-| `submit(p, work, data, Add_Options{urgent, priority})` | Submit immediate work without locking or waking a worker on the caller's thread. Set `Pool_Options.submission_capacity` to enable it. False leaves ownership of `data` with the caller. |
+| `add(p, work, data, Add_Options{after_ms, urgent, priority, on_drop})` | Queue work in arrival order or newest first. Give urgent work priority. Delay work with `after_ms`. If the pool stops or cannot allocate the queue entry, the call returns false. |
+| `try_submit(p, work, data, Add_Options{urgent, priority, on_drop})` | Submit immediate work without locking or waking a worker on the caller's thread. Set `Pool_Options.submission_capacity` to enable it. Returns a `Submit_Result`. |
+| `submit(p, work, data, options)` | Calls the same admission path as `try_submit`. Returns true only for `.Accepted`. |
 | `Pool_Options.submission_capacity` | Maximum pending submissions. One idle worker checks the ring every 4 ms. A busy pool admits work when a worker becomes available. |
-| `stop(p, lost = nil, bound = 0)` | without `lost`, what waits runs first (timed work too); with it, what waits does not run and `lost` gets its data (as `ui.task`'s `lost`). The threads are joined: work that hangs holds the stop, unless `bound` > 0: then it returns false after that long and leaves the pool to the process's end (a later `stop` joins it) |
+| `stop(p, lost = nil, bound = 0)` | Close the pool and join its workers. With `lost`, discard waiting work. Without `lost`, drain waiting work, including timers. If the worker wait exceeds a positive `bound`, return false. A later call can join the workers. |
 | `job_ask(p, &job, Add_Options{})` | a run of a `Job{work, data}`: asked while one waits, nothing more; asked while it runs, one more run after it |
 | `job_busy(p, &job)` | a run waits or goes on |
 | `counts(p) -> Counts`, `wait_rest(p, bound)` | for tests: how much waits and runs, how many threads; until it rests |
 
+`try_submit` returns one of these results:
+
+- `.Accepted`: the pool owns the work.
+- `.Invalid`: the pool or the work is nil, or `after_ms` is nonzero.
+- `.Closed`: the pool stopped accepting work, including when no requested worker starts.
+- `.Disabled`: the pool has no submission ring or no configured workers.
+- `.Full`: the ring has no space for another submission. Retry when a slot is available.
+
+When stop discards accepted work, the pool calls `on_drop(data)` if supplied and `lost(data)` otherwise.
+Exactly one runs. Work already taken by a worker still calls `work(data)`. With a drain, `work(data)` also runs for waiting work.
+The first non-nil `lost` also applies to ring slots published after closure, even after a bounded stop returns false.
+The stopping thread or a worker calls the discard callback under the pool lock. Do not call back into the pool from it.
+
 A reader asked again and again (a folder read again each time it changes, a scan of every process) is a `Job`: its work
 reads into a result of its own, then posts it (`ui.post`) or swaps it in under a lock of its own.
+`job_ask` ignores `on_drop`. If stop discards a queued `Job`, it clears the queued flag and passes `^Job` to `lost`.
 
 **A pool of no thread** (`threads = 0`) runs work at once on the thread that adds it, and timed work when `pump(p)` says,
 by `Pool_Options.clock` (`poke(p)` after the test moves it): a test drives it in its own order and by its own clock.

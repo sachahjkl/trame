@@ -55,14 +55,24 @@ Add_Options :: struct {
 	after_ms: int, // runs this long from now (0: as soon as a thread is free)
 	urgent:   bool,
 	priority: ^Priority, // borrowed until the job starts or is discarded
+	on_drop:  Work, // replaces stop's fallback for an accepted add or submit
 }
 
 Priority :: struct { urgent: int }
 
 promote :: proc(priority: ^Priority) { intrinsics.atomic_store(&priority.urgent, 1) }
 
+Submit_Result :: enum { Accepted, Full, Closed, Disabled, Invalid }
+
 @(private)
-Item :: struct { work: Work, data: rawptr, due_ms: i64, priority: ^Priority }
+Item :: struct { work: Work, data: rawptr, due_ms: i64, priority: ^Priority, on_drop: Work, is_job: bool }
+
+@(private)
+drop_item :: proc(item: Item, lost: Work) {
+	if item.is_job { (^Job)(item.data).queued = false }
+	if item.on_drop != nil { item.on_drop(item.data) }
+	else { lost(item.data) }
+}
 
 @(private)
 Submission :: struct {
@@ -142,28 +152,35 @@ start_worker :: proc(p: ^Pool, run: proc(p: ^Pool)) -> bool {
 }
 
 // Submits immediate work without locking or waking a worker on the caller's thread.
-// False leaves ownership with the caller: the ring is full, disabled or closed.
+// False leaves ownership with the caller. Use try_submit to inspect the reason.
 @(nonblocking)
 submit :: proc(p: ^Pool, work: Work, data: rawptr, o: Add_Options = {}) -> bool {
-	assert(o.after_ms == 0, "tasks.submit: work must be immediate")
-	if p == nil || work == nil || p.o.threads == 0 || p.o.submission_capacity <= 0 do return false
+	return try_submit(p, work, data, o) == .Accepted
+}
+
+// Submits immediate work without locking and reports why the pool did not accept it.
+@(nonblocking)
+try_submit :: proc(p: ^Pool, work: Work, data: rawptr, o: Add_Options = {}) -> Submit_Result {
+	if p == nil || work == nil || o.after_ms != 0 do return .Invalid
+	head := intrinsics.atomic_load(&p.submission_head)
+	if head & SUBMISSION_CLOSED != 0 do return .Closed
+	if p.o.threads <= 0 || p.o.submission_capacity <= 0 do return .Disabled
 	capacity := u64(p.o.submission_capacity)
-	head     := intrinsics.atomic_load(&p.submission_head)
 
 	for {
-		if head & SUBMISSION_CLOSED != 0 do return false
+		if head & SUBMISSION_CLOSED != 0 do return .Closed
 		tail := intrinsics.atomic_load(&p.submission_tail)
 		if tail > head { head = intrinsics.atomic_load(&p.submission_head); continue }
-		if head - tail >= capacity do return false
+		if head - tail >= capacity do return .Full
 		previous, claimed := intrinsics.atomic_compare_exchange_strong(&p.submission_head, head, head + 1)
 		if claimed do break
 		head = previous
 	}
 
 	slot     := &p.submissions[head % capacity]
-	slot.item = {work, data, o.urgent ? - 1: 0, o.priority}
+	slot.item = {.work, .data, due_ms = o.urgent ? - 1: 0, priority = o.priority, on_drop = o.on_drop}
 	intrinsics.atomic_store(&slot.ready, true)
-	return true
+	return .Accepted
 }
 
 @(private)
@@ -181,7 +198,7 @@ submissions_admit :: proc(p: ^Pool, direct: ^Item = nil) {
 		if !intrinsics.atomic_load(&slot.ready) do break
 		item := slot.item
 		if p.submission_lost != nil {
-			p.submission_lost(item.data)
+			drop_item(item, p.submission_lost)
 		} else if !queue(p, item, item.due_ms < 0) {
 			// A watcher cannot run work. A worker first drains any older ready items.
 			if direct == nil || p.ready.count != 0 do break
@@ -200,12 +217,13 @@ add :: proc(p: ^Pool, work: Work, data: rawptr, o: Add_Options = Add_Options {})
 	sync.mutex_lock(&p.lock)
 	defer sync.mutex_unlock(&p.lock)
 	if p.stopping do return false
-	return add_locked(p, work, data, o)
+	return add_locked(p, {.work, .data, on_drop = o.on_drop}, o)
 }
 
 @(private)
-add_locked :: proc(p: ^Pool, work: Work, data: rawptr, o: Add_Options) -> bool {
-	it := Item {work, data, 0, o.priority}
+add_locked :: proc(p: ^Pool, item: Item, o: Add_Options) -> bool {
+	it         := item
+	it.priority = o.priority
 	if o.after_ms > 0 {
 		it.due_ms = now(p) + i64(o.after_ms)
 		if collections.append(&p.timed, it) != .None do return false
@@ -237,24 +255,23 @@ pump :: proc(p: ^Pool, all_timed: bool = false) -> (ran: int) {
 	}
 }
 
-// Ends the pool. Without `lost`, every work waiting runs first (timed work too, its time not waited for); with `lost`,
-// the work waiting does not run and `lost` gets its data (to free it). `bound` 0: the threads are joined, a work that hangs holds the
-// stop. `bound` > 0 (a program that quits): the stop waits that long at most; when a work still runs (a disk asleep), it
-// returns false and leaves the pool as it is, its threads and memory to the process's end (a later stop, bound 0,
-// joins them).
+// Without `lost`, drain waiting work, including timers. With `lost`, discard waiting work using its own callback or
+// this fallback. The first non-nil fallback also applies to ring slots published after closure. `bound` limits the
+// wait for workers. If the wait expires, a later stop can join them.
 stop :: proc(p: ^Pool, lost: Work = nil, bound: time.Duration = 0) -> (all: bool) {
 	sync.mutex_lock(&p.lock)
 	intrinsics.atomic_or(&p.submission_head, SUBMISSION_CLOSED)
-	p.submission_lost = lost
-	p.stopping        = true
-	if lost != nil {
-		for it in collections.to_slice(&p.ready) { lost(it.data) }
+	if p.submission_lost == nil { p.submission_lost = lost }
+	p.stopping = true
+	if p.submission_lost != nil {
+		for it in collections.to_slice(&p.ready) { drop_item(it, p.submission_lost) }
 
-		for it in collections.to_slice(&p.timed) { lost(it.data) }
+		for it in collections.to_slice(&p.timed) { drop_item(it, p.submission_lost) }
 
 		collections.clear(&p.ready)
 		collections.clear(&p.timed)
 		p.promotable = 0
+		submissions_admit(p)
 	}
 	sync.cond_broadcast(&p.changed)
 	sync.cond_broadcast(&p.watch_wake)
@@ -328,7 +345,7 @@ Job :: struct {
 }
 
 // A run of the job is wanted: queued unless one waits; asked during a run, one more run follows it. False once the
-// pool stops.
+// pool stops. `on_drop` only applies to add and submit.
 job_ask :: proc(p: ^Pool, j: ^Job, o: Add_Options = Add_Options {}) -> bool {
 	sync.mutex_lock(&p.lock)
 	if p.stopping { sync.mutex_unlock(&p.lock); return false }
@@ -336,7 +353,7 @@ job_ask :: proc(p: ^Pool, j: ^Job, o: Add_Options = Add_Options {}) -> bool {
 	if j.running { j.again = true; sync.mutex_unlock(&p.lock); return true }
 	// A concurrent ask must not merge with a job whose insertion can still fail.
 	inline := p.o.threads == 0 && o.after_ms <= 0
-	if !inline && !add_locked(p, job_run, j, o) {
+	if !inline && !add_locked(p, { work = job_run, data = j, is_job = true }, o) {
 		sync.mutex_unlock(&p.lock)
 		return false
 	}
