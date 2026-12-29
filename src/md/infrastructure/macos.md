@@ -9,6 +9,7 @@ Use AppKit completion handlers for native file panels. Only the main event loop 
 Deliver the result through the existing `ui.file_dialog` callback. Closing the owner must invalidate pending callbacks.
 Applications request panels inside a nonblocking build. Keep the interface queue independent of worker locks and the chore pool.
 Even an immediate failure must reach the next callback drain, within its budget.
+Resolve the starting folder on a worker before presentation. Closing the owner during lookup must suppress presentation and release any waiting caller.
 
 For clipboard history, inspect declared types before requesting content. A confidential, transient or generated item excludes the whole change.
 Check the pasteboard generation again before returning content. Mark restored items so a history tool can ignore its own writes.
@@ -17,6 +18,14 @@ Copy application resources into the staged bundle before signing. Keep the appli
 Reject ambiguous paths and links that can point outside the bundle.
 
 ## Rendering and packaging
+
+Test a document-free start on the installed, signed copy after detaching the image.
+LaunchServices starts a fresh instance with a private log and a one-use marker. No debugger or document is necessary.
+Enable capture only with the launch marker or an explicit display check in Hello.
+Compare samples from a submitted frame with its visible client area in WindowServer.
+Keep capture and logging on a worker. Never save the image. A uniform surface or a completion without visible content proves nothing.
+Identify the running application by its bundle identifier and resolved private path. Refuse an existing instance.
+Request normal termination only after the marker arrives. A crash, timeout or forced cleanup fails the test.
 
 The first boundary test is the same `examples/hello` that runs on Linux and Windows.
 It exercises a real host, glyphs, editable text and a button. An offscreen quad alone cannot test
@@ -79,8 +88,6 @@ does not enter AppKit. Compare pasteboard change counts because AppKit sends no 
 Known folders, file opening, Finder reveal and Trash are worker operations. Foundation supplies
 the current user's folders without creating them. NSWorkspace selects the item itself in Finder
 and returns the result of that request. These calls do not depend on a Trame window or the AppKit pump.
-Keep the native dialog stubs until their panels can run on the AppKit thread and report completion
-to the worker without blocking the pump.
 
 Let Foundation choose the Trash and resolve name collisions. Use its returned URL for undo.
 Copy the path before releasing the autorelease pool. A failed Trash operation never falls back

@@ -1,0 +1,140 @@
+#+build darwin
+#module platform
+
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+
+@(test)
+darwin_panel_explicit_directory_needs_no_lookup :: proc(t: ^testing.T) {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	path    := "/tmp/trame-panel # %/missing"
+	request := Darwin_Panel_Request {options = {start_dir = path, start_known = .Home}}
+	testing.expect(t, !darwin_panel_resolve_start(&request, nil, nil), "an explicit start directory skips lookup")
+	url := darwin_panel_directory_url(path)
+	testing.expect(t, darwin_bool(url, darwin_sel("hasDirectoryPath")), "a missing directory still has a directory URL")
+	testing.expect_value(t, darwin_file_path(url), path)
+	request.options = {}
+	testing.expect(t, !darwin_panel_resolve_start(&request, nil, nil), "no start directory skips lookup")
+	testing.expect(t, darwin_panel_directory_url("") == nil, "AppKit gets no directory to set")
+}
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private = "file") LOOKUP_TEST_LIMIT :: 5 * time.Second
+
+	@(private = "file")
+	Darwin_Panel_Lookup_Test :: struct {
+		path:        string,
+		folder:      Known_Folder,
+		main_thread: bool,
+		started, resume: sync.Futex,
+	}
+
+	@(private = "file")
+	darwin_test_panel_lookup :: proc(folder: Known_Folder, data: rawptr) -> string {
+		probe       := (^Darwin_Panel_Lookup_Test)(data)
+		probe.folder = folder
+		probe.main_thread = darwin_bool(darwin_class("NSThread"), darwin_sel("isMainThread"))
+		probe.started.store(1, .Release)
+		if probe.main_thread do return ""
+		start := time.monotonic_now()
+
+		for probe.resume.load(.Acquire) == 0 {
+			left := 3 * LOOKUP_TEST_LIMIT - time.monotonic_since(start)
+			if left <= 0 do return ""
+			_ = sync.futex_wait_with_timeout(&probe.resume, 0, left)
+		}
+
+		return strings.clone(probe.path, os.heap_allocator()) or_else ""
+	}
+
+	@(test)
+	darwin_desktop_file_panel_known_folder_lookup :: proc(t: ^testing.T) {
+		pump := open_window("Trame panel lookup pump", {320, 240})
+		if !testing.expect(t, pump != nil, "open a second window to pump after the owner closes") do return
+		defer destroy_window(pump)
+		directory, err := os.make_directory_temp("", "trame-known-panel-*", context.temp_allocator)
+		if !testing.expect(t, err == .None, "create a temporary directory") do return
+		defer _ = os.remove(directory)
+		root, root_error := os.canonical_path(directory, context.temp_allocator)
+		if !testing.expect(t, root_error == .None, "resolve the temporary directory path") do return
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+
+		for close_during_lookup in [false, true] {
+			owner := open_window("Trame panel lookup owner", {320, 240})
+			if !testing.expect(t, owner != nil, "open the panel's owner") do return
+			show_window(owner)
+			defer if owner != nil do destroy_window(owner)
+			probe  := Darwin_Panel_Lookup_Test {path = root}
+			test   := Darwin_Panel_Test {kind = .Open, options = {.owner, start_known = .Home}}
+			worker := threads.create_and_start_with_data(&test, darwin_test_panel_worker)
+			if !testing.expect(t, worker != nil, "start the panel caller") do return
+			defer {
+				if owner != nil { destroy_window(owner); owner = nil }
+				if worker != nil do darwin_test_panel_join(&test, worker, nil)
+				dialog_result_destroy(&test.result, os.heap_allocator())
+			}
+			if !testing.expect(t, darwin_test_panel_queued(owner), "the caller queued the panel") do return
+			darwin_panel_pump(darwin_test_panel_lookup, &probe)
+			request := darwin_panel_active()
+			if !testing.expect(t, request != nil && request.resolution != nil, "AppKit awaits the known folder") do return
+			resolution := request.resolution
+			_ = resolution.refs.add(1, .Relaxed)
+			defer {
+				probe.resume.store(1, .Release)
+				sync.futex_signal(&probe.resume)
+				start := time.monotonic_now()
+
+				for !resolution.done.load(.Acquire) && time.monotonic_since(start) < LOOKUP_TEST_LIMIT { threads.yield() }
+
+				if !resolution.done.load(.Acquire) {
+					_ = os.write_standard_error("darwin_desktop_file_panel: known folder lookup did not finish within the test deadline\n")
+					darwin._exit(1)
+				}
+				darwin_panel_resolution_release(resolution)
+			}
+			testing.expect(t, request.panel == nil, "AppKit has no panel while the known folder is unresolved")
+			start := time.monotonic_now()
+
+			for probe.started.load(.Acquire) == 0 && time.monotonic_since(start) < LOOKUP_TEST_LIMIT { threads.yield() }
+
+			if !testing.expect(t, probe.started.load(.Acquire) != 0, "the lookup worker started") do return
+			testing.expect(t, !probe.main_thread, "the lookup runs off the main thread")
+			testing.expect_value(t, probe.folder, Known_Folder.Home)
+
+			if close_during_lookup {
+				destroy_window(owner)
+				owner = nil
+				darwin_test_panel_join(&test, worker, nil)
+				worker = nil
+				testing.expect(t, !resolution.done.load(.Acquire), "the caller returned before the lookup finished")
+			}
+			probe.resume.store(1, .Release)
+			sync.futex_signal(&probe.resume)
+			if !close_during_lookup {
+				panel := darwin_test_panel_visible(owner, &test)
+				if !testing.expect(t, panel != nil, "AppKit presents after the lookup") do return
+				url := darwin_object(panel, darwin_sel("directoryURL"))
+				testing.expect_value(t, darwin_file_path(url), root)
+				darwin_set_object(panel, darwin_sel("cancel:"), nil)
+				darwin_test_panel_join(&test, worker, owner)
+				worker = nil
+			} else {
+				start = time.monotonic_now()
+
+				for resolution.refs.load(.Acquire) != 1 && time.monotonic_since(start) < LOOKUP_TEST_LIMIT { _ = poll_events(pump, true, 25) }
+
+				testing.expect_value(t, resolution.refs.load(.Acquire), u32(1))
+				_ = poll_events(pump, false)
+				testing.expect(t, darwin_panel_active() == nil, "the late result cannot present a panel")
+			}
+			testing.expect_value(t, test.result.status, Dialog_Status.Cancelled)
+		}
+	}
+}

@@ -12,7 +12,7 @@ time :: #import "std:temporal"
 #if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
 	@(private = "file") DARWIN_PANEL_TEST_LIMIT :: 5 * time.Second
 
-	@(private = "file")
+	@(private)
 	Darwin_Panel_Test :: struct {
 		kind:    File_Dialog_Kind,
 		options: File_Dialog,
@@ -20,7 +20,7 @@ time :: #import "std:temporal"
 		done:    sync.Futex,
 	}
 
-	@(private = "file")
+	@(private)
 	darwin_test_panel_worker :: proc(data: rawptr) {
 		test := (^Darwin_Panel_Test)(data)
 		switch test.kind {
@@ -31,7 +31,7 @@ time :: #import "std:temporal"
 		test.done.store(1, .Release)
 	}
 
-	@(private = "file")
+	@(private)
 	darwin_test_panel_visible :: proc(w: ^Window, test: ^Darwin_Panel_Test) -> rawptr {
 		start := time.monotonic_now()
 
@@ -45,7 +45,7 @@ time :: #import "std:temporal"
 		return nil
 	}
 
-	@(private = "file")
+	@(private)
 	darwin_test_panel_join :: proc(test: ^Darwin_Panel_Test, worker: ^threads.Thread, pump: ^Window) {
 		start := time.monotonic_now()
 
@@ -58,6 +58,21 @@ time :: #import "std:temporal"
 			darwin._exit(1)
 		}
 		_ = threads.destroy(worker)
+	}
+
+	@(private)
+	darwin_test_panel_queued :: proc(owner: ^Window) -> bool {
+		start := time.monotonic_now()
+
+		for time.monotonic_since(start) < DARWIN_PANEL_TEST_LIMIT {
+			sync.mutex_lock(&darwin_panels.lock)
+			queued := darwin_panels.worker_first != nil && darwin_panels.worker_first.options.owner == owner
+			sync.mutex_unlock(&darwin_panels.lock)
+			if queued do return true
+			threads.yield()
+		}
+
+		return false
 	}
 
 	@(test)
@@ -114,20 +129,17 @@ time :: #import "std:temporal"
 				testing.expect_value(t, darwin_unsigned(menu, darwin_sel("indexOfSelectedItem")), uint(test.options.filter_index))
 			}
 			if kind == .Save {
-				// The panel chooses the name. Trame never creates the file.
-				_ = darwin_retain(panel)
-				darwin_set_object(panel, darwin_sel("ok:"), nil)
-				darwin_test_panel_join(&test, worker, w)
-				testing.expect_value(t, test.result.status, Dialog_Status.Chosen)
-				if testing.expect_value(t, len(test.result.paths), 1) {
-					expected := darwin_file_path(darwin_object(panel, darwin_sel("URL")))
-					testing.expect_value(t, test.result.paths[0], expected)
-					_ = darwin_test_expect_path(t, test.result.paths[0], filepath.join(root, test.options.suggested_name, allocator = context.temp_allocator))
-					testing.expect(t, !os.exists(test.result.paths[0]), "the save panel does not create the file")
+				// macOS 26 raises NSGenericException for ok:. Check URL conversion independently of native cancellation.
+				name   := darwin_object(panel, darwin_sel("nameFieldStringValue"))
+				url    := darwin_with_object(darwin_object(panel, darwin_sel("directoryURL")), darwin_sel("URLByAppendingPathComponent:"), name)
+				chosen := darwin_panel_paths(darwin_panel_active(), url, nil)
+				testing.expect_value(t, chosen.status, Dialog_Status.Chosen)
+				if testing.expect_value(t, len(chosen.paths), 1) {
+					testing.expect_value(t, chosen.paths[0], darwin_file_path(url))
+					_ = darwin_test_expect_path(t, chosen.paths[0], filepath.join(root, test.options.suggested_name, allocator = context.temp_allocator))
+					testing.expect(t, !os.exists(chosen.paths[0]), "reading a save URL does not create the file")
 				}
-				darwin_release(panel)
-				dialog_result_destroy(&test.result, os.heap_allocator())
-				continue
+				dialog_result_destroy(&chosen, os.heap_allocator())
 			}
 			darwin_set_object(panel, darwin_sel("cancel:"), nil)
 			darwin_test_panel_join(&test, worker, w)
@@ -155,19 +167,8 @@ time :: #import "std:temporal"
 			worker := threads.create_and_start_with_data(&test, darwin_test_panel_worker)
 			if !testing.expect(t, worker != nil, "start the file dialog worker") { destroy_window(owner); return }
 			if phase == "queued" {
-				start  := time.monotonic_now()
-				queued := false
-
 				// Leave the AppKit event unread so destruction must cancel a request that never presented.
-				for time.monotonic_since(start) < DARWIN_PANEL_TEST_LIMIT {
-					sync.mutex_lock(&darwin_panels.lock)
-					queued = darwin_panels.worker_first != nil && darwin_panels.worker_first.options.owner == owner
-					sync.mutex_unlock(&darwin_panels.lock)
-					if queued do break
-					threads.yield()
-				}
-
-				testing.expect(t, queued && darwin_panel_active() == nil, "the worker queues a panel before the owner closes")
+				testing.expect(t, darwin_test_panel_queued(owner) && darwin_panel_active() == nil, "the worker queues a panel before the owner closes")
 			} else {
 				testing.expect(t, darwin_test_panel_visible(owner, &test) != nil, "AppKit displays the owner's sheet")
 			}

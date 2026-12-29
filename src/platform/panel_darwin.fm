@@ -15,11 +15,12 @@ Darwin_Panel_Request :: struct {
 	kind:    File_Dialog_Kind,
 	options: File_Dialog,
 	panel, filter_menu: rawptr,
-	filter:    int,
-	cancelled: bool,
-	waiter:    ^Darwin_Panel_Waiter,
-	callback:  proc(data: rawptr, result: Dialog_Result),
-	data:      rawptr,
+	filter:     int,
+	cancelled:  bool,
+	waiter:     ^Darwin_Panel_Waiter,
+	callback:   proc(data: rawptr, result: Dialog_Result),
+	data:       rawptr,
+	resolution: ^Darwin_Panel_Resolution,
 }
 
 @(private = "file")
@@ -79,7 +80,7 @@ darwin_file_panel_owner_live :: proc(w: ^Window, id: u64) -> bool {
 	return id != 0 && darwin_file_panel_owner(w) == id
 }
 
-@(private = "file")
+@(private)
 darwin_panel_wake :: proc(app: rawptr) {
 	pool := darwin_pool_push()
 	defer darwin_pool_pop(pool)
@@ -277,6 +278,10 @@ darwin_panel_close_owner :: proc(w: ^Window) {
 darwin_panel_cancel :: proc(request: ^Darwin_Panel_Request) {
 	if request.cancelled do return
 	request.cancelled = true
+	if request.resolution != nil {
+		darwin_panel_finish(request, {status = .Cancelled})
+		return
+	}
 	// The last window can stop pumping before AppKit invokes completion. Keep the request for AppKit.
 	if request.waiter != nil {
 		darwin_panel_publish(request, {status = .Cancelled, filter = request.filter})
@@ -288,18 +293,34 @@ darwin_panel_cancel :: proc(request: ^Darwin_Panel_Request) {
 	darwin_release(panel)
 }
 
-@(private)
-darwin_panel_pump :: proc() {
-	if darwin_panels.active != nil do return
+@(private = "file")
+darwin_panel_take :: proc() -> ^Darwin_Panel_Request {
 	request := darwin_panel_dequeue(&darwin_panels.ui_first, &darwin_panels.ui_last)
 	if request == nil {
 		sync.mutex_lock(&darwin_panels.lock)
 		request = darwin_panel_dequeue(&darwin_panels.worker_first, &darwin_panels.worker_last)
 		sync.mutex_unlock(&darwin_panels.lock)
 	}
-	if request == nil do return
+	return request
+}
 
-	darwin_panels.active = request
+@(private)
+darwin_panel_pump :: proc(lookup: Darwin_Panel_Lookup = darwin_panel_known_path, data: rawptr = nil) {
+	request := darwin_panels.active
+	if request == nil {
+		request = darwin_panel_take()
+		if request == nil do return
+		darwin_panels.active = request
+		if darwin_panel_resolve_start(request, lookup, data) do return
+	} else {
+		resolution := request.resolution
+		if resolution == nil || !resolution.done.load(.Acquire) do return
+		request.options.start_dir = resolution.path
+		resolution.path    = ""
+		request.resolution = nil
+		darwin_panel_resolution_release(resolution)
+	}
+
 	owner := request.options.owner
 	if owner != nil && darwin_object(owner.window, darwin_sel("attachedSheet")) != nil {
 		darwin_panel_finish(request, {status = .Failed})
@@ -316,6 +337,7 @@ darwin_panel_pump :: proc() {
 @(private)
 darwin_panel_finish :: proc(request: ^Darwin_Panel_Request, result: Dialog_Result) {
 	darwin_panels.active = nil
+	darwin_panel_resolution_release(request.resolution)
 	darwin_release(request.panel)
 	darwin_panel_deliver(request, result)
 	sync.mutex_lock(&darwin_panels.lock)

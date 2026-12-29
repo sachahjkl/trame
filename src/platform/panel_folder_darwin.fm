@@ -1,0 +1,63 @@
+#+build darwin
+#module platform
+
+#import "std:memory"
+#import "std:os"
+
+@(private = "file") darwin_panel_dispatch :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign darwin_panel_dispatch {
+	@(link_name = "dispatch_get_global_queue") darwin_panel_background_queue :: proc "c" (priority: int, flags: uint) -> rawptr ---
+	@(link_name = "dispatch_async_f") darwin_panel_dispatch_async :: proc "c" (queue, data: rawptr, work: proc "c" (rawptr)) ---
+}
+
+@(private)
+Darwin_Panel_Lookup :: #type proc(folder: Known_Folder, data: rawptr) -> string
+
+// The request and the worker own separate references. The worker never reads the request or the owner.
+@(private)
+Darwin_Panel_Resolution :: struct {
+	refs:   Atomic(u32),
+	done:   Atomic(bool),
+	app:    rawptr,
+	folder: Known_Folder,
+	lookup: Darwin_Panel_Lookup,
+	data:   rawptr,
+	path:   string,
+}
+
+@(private)
+darwin_panel_known_path :: proc(folder: Known_Folder, _: rawptr) -> string {
+	return known_folder_path(folder, os.heap_allocator())
+}
+
+@(private)
+darwin_panel_resolve_start :: proc(request: ^Darwin_Panel_Request, lookup: Darwin_Panel_Lookup, data: rawptr) -> bool {
+	if request.options.start_dir != "" || request.options.start_known == .None do return false
+	queue := darwin_panel_background_queue(0, 0) // The default global dispatch queue.
+	if queue == nil do return false
+	resolution := memory.new(Darwin_Panel_Resolution, os.heap_allocator()) or { return false }
+	resolution^ = {app = darwin_app.object, folder = request.options.start_known, .lookup, .data}
+	resolution.refs.store(2, .Relaxed)
+	request.resolution = resolution
+	darwin_panel_dispatch_async(queue, resolution, darwin_panel_resolve)
+	return true
+}
+
+@(private = "file")
+darwin_panel_resolve :: proc "c" (data: rawptr) {
+	heap       := os.heap_allocator()
+	context     = Context {allocator = heap, temp_allocator = heap}
+	resolution := (^Darwin_Panel_Resolution)(data)
+	resolution.path = resolution.lookup(resolution.folder, resolution.data)
+	resolution.done.store(true, .Release)
+	if resolution.app != nil do darwin_panel_wake(resolution.app)
+	darwin_panel_resolution_release(resolution)
+}
+
+@(private)
+darwin_panel_resolution_release :: proc(resolution: ^Darwin_Panel_Resolution) {
+	if resolution == nil || resolution.refs.sub(1, .Acq_Rel) != 1 do return
+	heap := os.heap_allocator()
+	memory.free(resolution.path, heap)
+	memory.free(resolution, heap)
+}

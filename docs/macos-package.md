@@ -23,6 +23,19 @@ If the test passes, it runs `build/galerietool build release` and checks the new
 An unchanged executable fails the check. Only the release bundle enters the disk image.
 Use `-launch-test` to check the installed release after the disk image is detached.
 
+For applications that open a window without a document, set `window-test: "true"` in `package-darwin`.
+The command-line equivalent is `-window-test`. Use an isolated `macos-26` runner.
+LaunchServices starts the installed copy after the disk image is detached. The application needs no test argument or CDP endpoint.
+Trame checks visible WindowServer pixels against a submitted Metal frame. It saves no screenshot.
+The test requests a normal quit. A timeout or forced cleanup fails the test.
+If you also set `launch-test`, the direct executable check runs first.
+
+`toolbox.window_test(bundle)` runs this check on a private install. It returns an empty string on success.
+It refuses an existing instance. It waits up to 60 seconds for visible content and 8 seconds for a normal exit.
+For a direct display check, call `render.metal_window_check(&renderer)` before the first frame and after each frame.
+It returns zero until WindowServer matches the submitted frame, then returns the number of matching foreground samples.
+This result is independent of Metal presentation timestamps.
+
 Use an ICNS file or a square PNG. For a PNG, `sips` and `iconutil` produce the standard icon sizes.
 A 1024 × 1024 PNG provides the largest size at its native resolution.
 The disk image contains the signed app and a symbolic link to `/Applications`.

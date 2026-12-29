@@ -1,0 +1,318 @@
+#module render
+
+api :: #import "std:sys/darwin/metal"
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:sys/darwin"
+#import "../platform"
+
+@(private) window_graphics :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+@(private) window_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+
+#foreign window_graphics {
+	@(private) CGWindowListCopyWindowInfo :: proc "c" (options, window: u32) -> rawptr ---
+	@(private) CGWindowListCreateImage :: proc "c" (bounds: platform.Darwin_Rect, options, window, image_options: u32) -> rawptr ---
+	@(private) CGImageRelease :: proc "c" (image: rawptr) ---
+	@(private) CGImageGetWidth :: proc "c" (image: rawptr) -> uint ---
+	@(private) CGImageGetHeight :: proc "c" (image: rawptr) -> uint ---
+	@(private) CGColorSpaceCreateDeviceRGB :: proc "c" () -> rawptr ---
+	@(private) CGColorSpaceRelease :: proc "c" (space: rawptr) ---
+	@(private) CGBitmapContextCreate :: proc "c" (data: rawptr, width, height, bits, stride: uint, space: rawptr, flags: u32) -> rawptr ---
+	@(private) CGBitmapContextGetData :: proc "c" (ctx: rawptr) -> rawptr ---
+	@(private) CGContextDrawImage :: proc "c" (ctx: rawptr, rect: platform.Darwin_Rect, image: rawptr) ---
+	@(private) CGContextRelease :: proc "c" (ctx: rawptr) ---
+	@(private) kCGWindowOwnerPID: rawptr
+	@(private) kCGWindowIsOnscreen: rawptr
+}
+
+#foreign window_foundation {
+	@(private) CFRelease :: proc "c" (value: rawptr) ---
+	@(private) CFArrayGetCount :: proc "c" (array: rawptr) -> int ---
+	@(private) CFArrayGetValueAtIndex :: proc "c" (array: rawptr, index: int) -> rawptr ---
+	@(private) CFDictionaryGetValue :: proc "c" (dict, key: rawptr) -> rawptr ---
+	@(private) CFBooleanGetValue :: proc "c" (value: rawptr) -> bool ---
+	@(private) CFNumberGetValue :: proc "c" (number: rawptr, kind: int, value: rawptr) -> bool ---
+}
+
+@(private) METAL_WINDOW_GRID :: [128, 80]
+@(private) METAL_WINDOW_SAMPLES :: METAL_WINDOW_GRID.x * METAL_WINDOW_GRID.y
+@(private) Metal_Window_Pixel :: [4]u8
+@(private) Metal_Window_Nonce :: [32]u8
+
+@(private)
+Metal_Window_Frame :: struct {
+	number:  u32,
+	bounds:  platform.Darwin_Rect,
+	command: rawptr,
+	nonce:   Metal_Window_Nonce,
+	log:     bool,
+	samples: [METAL_WINDOW_SAMPLES]Metal_Window_Pixel,
+}
+
+@(private)
+Metal_Window_Proof :: struct {
+	references:      Atomic(i32),
+	canceled:        Atomic(bool),
+	matched:         Atomic(int),
+	check_requested: bool, // AppKit thread only
+	nonce: Metal_Window_Nonce, // AppKit thread only
+	// nil: idle. The proof's own address: active with no pending frame. Otherwise: the latest pending frame.
+	pending: Atomic(rawptr),
+}
+
+@(private) metal_window_proved: Atomic(bool)
+
+// Enable the check on the current Metal surface. Call before submitting a visible frame.
+// Return the number of matching foreground samples, or zero until a frame passes.
+metal_window_check :: proc(r: ^Renderer) -> (matched: int) {
+	if is_offscreen(r) || r.surface_handles.backend != .Metal do return 0
+	proof := metal_window_proof_get(&r.metal_target)
+	if proof == nil do return 0
+	proof.check_requested = true
+	return proof.matched.load(.Acquire)
+}
+
+@(private)
+metal_window_proof_get :: proc(target: ^Metal_Target) -> ^Metal_Window_Proof {
+	proof := (^Metal_Window_Proof)(target.window_proof)
+	if proof == nil {
+		proof, _ = memory.new(Metal_Window_Proof, os.heap_allocator())
+		if proof == nil do return nil
+		proof.references.store(1, .Relaxed)
+		target.window_proof = proof
+	}
+	return proof
+}
+
+@(private)
+metal_window_nonce :: proc(value: cstring) -> (nonce: Metal_Window_Nonce, ok: bool) {
+	if value == nil do return
+	bytes := ([^]u8)(value)
+
+	for &byte, i in nonce {
+		ch := bytes[i]
+		if !(ch >= '0' && ch <= '9') && !(ch >= 'a' && ch <= 'f') do return
+		byte = ch
+	}
+
+	return nonce, bytes[len(nonce)] == 0
+}
+
+@(private)
+metal_window_sample_offset :: proc(i, width, height: int) -> int {
+	x := (2 * (i % METAL_WINDOW_GRID.x) + 1) * width / (2 * METAL_WINDOW_GRID.x)
+	y := (2 * (i / METAL_WINDOW_GRID.x) + 1) * height / (2 * METAL_WINDOW_GRID.y)
+	return y * width + x
+}
+
+@(private)
+metal_window_proof_submit :: proc(r: ^Renderer, command: rawptr) {
+	target := &r.metal_target
+	if !target.window_test_checked {
+		target.window_test_checked = true
+		if nonce, ok := metal_window_nonce(darwin.getenv("TRAME_WINDOW_TEST")); ok {
+			if proof := metal_window_proof_get(target); proof != nil { proof.nonce = nonce }
+		}
+	}
+	proof := (^Metal_Window_Proof)(target.window_proof)
+	if proof == nil do return
+	log   := proof.nonce[0] != 0 && !metal_window_proved.load(.Acquire)
+	check := proof.check_requested && proof.matched.load(.Acquire) == 0
+	if !log && !check do return
+	if r.cpu.bgra.count != r.size.x * r.size.y * size_of(Metal_Window_Pixel) do return
+	number, bounds, visible := platform.darwin_window_capture_area(r.surface_handles, r.size)
+	if !visible do return
+	queue := metal_global_queue(METAL_DISPATCH_DEFAULT, 0)
+	if queue == nil do return
+
+	frame, _ := memory.new(Metal_Window_Frame, os.heap_allocator())
+	if frame == nil do return
+	frame.number, frame.bounds, frame.nonce = number, bounds, proof.nonce
+	frame.log     = log
+	frame.command = metal_retain(command)
+	pixels       := ([^]Metal_Window_Pixel)(r.cpu.bgra.data)
+
+	for &sample, i in frame.samples {
+		sample = pixels[metal_window_sample_offset(i, r.size.x, r.size.y)]
+	}
+
+	old := proof.pending.exchange(frame, .Acq_Rel)
+	if old == nil {
+		_ = proof.references.add(1, .Relaxed)
+		metal_dispatch(queue, proof, metal_window_proof_run)
+	} else if old != rawptr(proof) {
+		metal_window_frame_free((^Metal_Window_Frame)(old))
+	}
+}
+
+@(private)
+metal_window_frame_free :: proc(frame: ^Metal_Window_Frame) {
+	api.objc_release(frame.command)
+	memory.free(frame, os.heap_allocator())
+}
+
+@(private)
+metal_window_proof_drop :: proc(proof: ^Metal_Window_Proof) {
+	if proof.references.add(-1, .Acq_Rel) == 1 { memory.free(proof, os.heap_allocator()) }
+}
+
+@(private)
+metal_window_proof_cancel :: proc(target: ^Metal_Target) {
+	proof := (^Metal_Window_Proof)(target.window_proof)
+	if proof == nil do return
+	proof.canceled.store(true, .Release)
+	metal_window_proof_drop(proof)
+}
+
+@(private)
+metal_window_proof_run :: proc "c" (data: rawptr) {
+	push_context () {
+		proof := (^Metal_Window_Proof)(data)
+		defer metal_window_proof_drop(proof)
+		pid := darwin.getpid()
+
+		for {
+			frame := (^Metal_Window_Frame)(proof.pending.exchange(proof, .Acq_Rel))
+			metal_window_proof_poll(proof, frame, pid)
+			metal_window_frame_free(frame)
+			// A publish concurrent with the idle transition leaves a frame for this worker to drain.
+			if _, idle := proof.pending.compare_exchange(proof, nil, .Acq_Rel, .Acquire); idle do break
+		}
+	}
+}
+
+@(private)
+metal_window_proof_poll :: proc(proof: ^Metal_Window_Proof, frame: ^Metal_Window_Frame, pid: i32) {
+	RETRY_US :: 50_000
+	MAX_ATTEMPTS :: 40
+	DEADLINE_NS :: u64(RETRY_US * MAX_ATTEMPTS) * 1_000
+	start := darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC)
+
+	for _ in 0..<MAX_ATTEMPTS {
+		if proof.canceled.load(.Acquire) do return
+		if proof.matched.load(.Acquire) > 0 && (!frame.log || metal_window_proved.load(.Acquire)) do return
+		if darwin.clock_gettime_nsec_np(darwin.CLOCK_MONOTONIC) - start >= DEADLINE_NS do return
+		state := api.status(frame.command, metal_selector("status"))
+		if state == api.MTLCommandBufferStatusError do return
+		if state == api.MTLCommandBufferStatusCompleted {
+			pool    := api.objc_autoreleasePoolPush()
+			matched := 0
+			if metal_window_visible(frame, pid) { matched = metal_window_capture_matches(frame) }
+			api.objc_autoreleasePoolPop(pool)
+			if matched > 0 && !proof.canceled.load(.Acquire) {
+				proof.matched.store(matched, .Release)
+				if frame.log {
+					buffer: [64]u8
+					line, err := fmt.to_buffer(buffer, "trame-window {} {}\n", string(frame.nonce[:]), pid)
+					if err == .None && !metal_window_proved.exchange(true, .Acq_Rel) {
+						_ = os.write_standard_error(line)
+					}
+				}
+				return
+			}
+			// A newer frame can replace the visible content before WindowServer supplies this one.
+			if proof.pending.load(.Acquire) != rawptr(proof) do return
+		}
+		_ = api.usleep(RETRY_US)
+	}
+}
+
+@(private) METAL_WINDOW_INCLUDE :: 1 << 3
+
+@(private)
+metal_window_visible :: proc(frame: ^Metal_Window_Frame, pid: i32) -> bool {
+	list := CGWindowListCopyWindowInfo(METAL_WINDOW_INCLUDE, frame.number)
+	if list == nil do return false
+	defer CFRelease(list)
+	if CFArrayGetCount(list) != 1 do return false
+	info     := CFArrayGetValueAtIndex(list, 0)
+	onscreen := CFDictionaryGetValue(info, kCGWindowIsOnscreen)
+	owner    := CFDictionaryGetValue(info, kCGWindowOwnerPID)
+	actual_pid: i32
+	CF_NUMBER_SINT32 :: 3
+	return onscreen != nil && CFBooleanGetValue(onscreen) && owner != nil &&
+	CFNumberGetValue(owner, CF_NUMBER_SINT32, &actual_pid) && actual_pid == pid
+}
+
+@(private)
+metal_window_capture_matches :: proc(frame: ^Metal_Window_Frame) -> int {
+	// Capture the client rectangle of the selected window only. The shadow has no submitted pixels.
+	IGNORE_FRAMING :: 1
+	image := CGWindowListCreateImage(frame.bounds, METAL_WINDOW_INCLUDE, frame.number, IGNORE_FRAMING)
+	if image == nil do return 0
+	defer CGImageRelease(image)
+	width, height := CGImageGetWidth(image), CGImageGetHeight(image)
+	if width == 0 || height == 0 || width > METAL_TEXTURE_LIMIT || height > METAL_TEXTURE_LIMIT do return 0
+	space := CGColorSpaceCreateDeviceRGB()
+	if space == nil do return 0
+	defer CGColorSpaceRelease(space)
+	// kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst matches the upload's BGRA order.
+	BGRA :: (2 << 12) | 2
+	ctx := CGBitmapContextCreate(nil, width, height, 8, width * size_of(Metal_Window_Pixel), space, BGRA)
+	if ctx == nil do return 0
+	defer CGContextRelease(ctx)
+	CGContextDrawImage(ctx, {{}, {f64(width), f64(height)}}, image)
+	pixels := ([^]Metal_Window_Pixel)(CGBitmapContextGetData(ctx))
+	if pixels == nil do return 0
+	actual: [METAL_WINDOW_SAMPLES]Metal_Window_Pixel
+
+	for &sample, i in actual {
+		sample = pixels[metal_window_sample_offset(i, int(width), int(height))]
+	}
+
+	return metal_window_samples_match(frame.samples, actual)
+}
+
+@(private)
+metal_window_samples_match :: proc(expected, actual: []Metal_Window_Pixel) -> int {
+	TOLERANCE :: 24
+	MIN_DETAIL :: 32
+	DETAIL_PERCENT :: 90
+	FRAME_PERCENT :: 98
+	if len(expected) != len(actual) || len(expected) < MIN_DETAIL do return 0
+	background := expected[len(expected) - 1]
+	levels: [3][256]int
+	foreground, matched_detail, matched := 0, 0, 0
+
+	for want, i in expected {
+		got := actual[i]
+		contrast, delta := 0, 0
+
+		for channel in 0..<3 {
+			contrast = max(contrast, abs(int(want[channel]) - int(background[channel])))
+			delta    = max(delta, abs(int(want[channel]) - int(got[channel])))
+		}
+
+		if contrast > 2 * TOLERANCE { foreground += 1 }
+		if delta > TOLERANCE do continue
+		matched += 1
+		if contrast > 2 * TOLERANCE { matched_detail += 1 }
+
+		for channel in 0..<3 {
+			levels[channel][got[channel]] += 1
+		}
+	}
+
+	if matched_detail < MIN_DETAIL || matched_detail * 100 < foreground * DETAIL_PERCENT ||
+	matched * 100 < len(expected) * FRAME_PERCENT do return 0
+
+	// Require contrast among the matching captured pixels. A single bright pixel cannot prove a frame.
+	for &counts in levels {
+		low, dark := 0, 0
+
+		for count, level in counts {
+			dark += count
+			if dark >= MIN_DETAIL { low = level; break }
+		}
+
+		light := 0
+
+		for level := len(counts) - 1; level > low + 2 * TOLERANCE; level -= 1 {
+			light += counts[level]
+			if light >= MIN_DETAIL do return matched_detail
+		}
+	}
+
+	return 0
+}

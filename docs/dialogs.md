@@ -50,9 +50,12 @@ On macOS, `ui.file_dialog` presents through the main event loop and gives the re
 If `owner` is nil, it uses the State's native window when available. It discards the callback if the owner
 closes or the State is destroyed before delivery. Paths retain the spelling supplied by Foundation.
 
-**macOS options.** `start_dir` takes precedence over `start_known`. AppKit manages its own directory history
-and does not use `remember_id`. Save panels use the system's overwrite confirmation. For Save, `default_ext`
-takes priority when it is one of the selected filter's extensions. AppKit converts extension filters to content types.
+**macOS options.** `start_dir` takes precedence over `start_known`. Trame marks the explicit path as a directory
+without inspecting it. If you request a known folder, a worker looks it up before the panel opens.
+Closing the owner cancels the request without waiting for the lookup. If neither option is set, AppKit chooses the starting directory.
+AppKit manages its own directory history and does not use `remember_id`. Save panels use the system's overwrite
+confirmation. For Save, `default_ext` takes priority when it is one of the selected filter's extensions.
+AppKit converts extension filters to content types.
 
 **The person's folders.** `known_folder_path(k)` asks the system, so call it from a task. On Windows it asks
 `SHGetKnownFolderPath`. On Linux it reads xdg-user-dirs' `$XDG_CONFIG_HOME/user-dirs.dirs` (`XDG_DESKTOP_DIR="$HOME/Bureau"`

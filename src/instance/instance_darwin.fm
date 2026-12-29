@@ -12,25 +12,15 @@ time :: #import "std:temporal"
 @(private) PATHS_FOLD_CASE :: false
 
 // XNU sys/un.h, sys/socket.h, sys/stat.h and sys/errno.h.
-@(private = "file") AF_UNIX :: 1
 @(private = "file") S_IFSOCK :: 0o140000
-@(private = "file") EINPROGRESS :: 36
 @(private = "file") LOCK_SH :: 1
 @(private = "file") MSG_PEEK :: 0x02
 @(private) READ_LIMIT :: time.Second
 @(private = "file") LISTEN_BACKLOG :: 16
 @(private = "file") RUNTIME_ROOT :: "/private/tmp/trame-instance-"
-@(private = "file") UNIX_PATH_CAPACITY :: 104
 
 // Two u32 values and two u64 values in decimal, with "/s", two dots and the terminating NUL.
-#assert(len(RUNTIME_ROOT) + 2 * 10 + 2 * 20 + 5 <= UNIX_PATH_CAPACITY)
-
-@(private = "file")
-Unix_Address :: struct {
-	length: u8,
-	family: u8,
-	path:   [UNIX_PATH_CAPACITY]u8,
-}
+#assert(len(RUNTIME_ROOT) + 2 * 10 + 2 * 20 + 5 <= darwin.SOCKADDR_UN_PATH_BYTES)
 
 @(private = "file")
 Endpoint :: struct {
@@ -41,19 +31,11 @@ Endpoint :: struct {
 	birth:      darwin.Timespec,
 }
 
-@(private = "file")
-libSystem_instance :: #foreign "/usr/lib/libSystem.B.dylib"
-
-@(private = "file")
-#foreign libSystem_instance {
-	getpeereid :: proc "c" (descriptor: i32, user, group: ^u32) -> i32 ---
-}
-
 Owner :: struct {
 	state:      Owner_State,
 	lock:       i32,
 	listen:     i32,
-	address:    Unix_Address,
+	address:    darwin.Sockaddr_Un,
 	entry:      darwin.File_Status,
 	lock_entry: darwin.File_Status,
 	identity:   string,
@@ -115,11 +97,11 @@ open_lock :: proc(path: cstring, create: bool) -> (fd: i32, status: darwin.File_
 }
 
 @(private)
-address_of :: proc(lock: darwin.File_Status, nonce: u64) -> Unix_Address {
+address_of :: proc(lock: darwin.File_Status, nonce: u64) -> darwin.Sockaddr_Un {
 	// Lock inodes separate names. Each owner gets its own socket generation.
-	path    := fmt.temp("{}{}/s{}.{}.{}", RUNTIME_ROOT, darwin.geteuid(), u32(lock.st_dev), lock.st_ino, nonce)
-	address := Unix_Address {length = u8(2 + len(path)), family = AF_UNIX}
-	copy(address.path[:], path)
+	path        := fmt.temp("{}{}/s{}.{}.{}", RUNTIME_ROOT, darwin.geteuid(), u32(lock.st_dev), lock.st_ino, nonce)
+	address, ok := darwin.unix_socket_address(path)
+	assert(ok)
 	return address
 }
 
@@ -145,8 +127,8 @@ clean_published :: proc(fd: i32, lock_entry: darwin.File_Status) {
 }
 
 @(private)
-socket_path :: proc(address: ^Unix_Address) -> cstring {
-	return cstring(&address.path[0])
+socket_path :: proc(address: ^darwin.Sockaddr_Un) -> cstring {
+	return cstring(&address.sun_path[0])
 }
 
 @(private)
@@ -185,7 +167,7 @@ prepare_socket :: proc(fd: i32) -> bool {
 
 @(private)
 unix_socket :: proc() -> i32 {
-	fd := darwin.socket(AF_UNIX, darwin.SOCK_STREAM, 0)
+	fd := darwin.socket(darwin.AF_UNIX, darwin.SOCK_STREAM, 0)
 	if fd >= 0 && !prepare_socket(fd) {
 		darwin.close(fd)
 		return -1
@@ -196,7 +178,7 @@ unix_socket :: proc() -> i32 {
 @(private = "file")
 peer_is_ours :: proc(fd: i32) -> bool {
 	uid, gid: u32
-	return getpeereid(fd, &uid, &gid) == 0 && uid == darwin.geteuid()
+	return darwin.getpeereid(fd, &uid, &gid) == 0 && uid == darwin.geteuid()
 }
 
 @(private)
@@ -238,10 +220,10 @@ wait_ready :: proc(fd: i32, events: i16, deadline: time.Monotonic_Instant, serve
 }
 
 @(private)
-connect_socket :: proc(fd: i32, address: ^Unix_Address, deadline: time.Monotonic_Instant) -> Reply {
-	if darwin.connect(fd, address, u32(address.length)) == 0 do return .Accepted
+connect_socket :: proc(fd: i32, address: ^darwin.Sockaddr_Un, deadline: time.Monotonic_Instant) -> Reply {
+	if darwin.connect(fd, address, u32(address.sun_len)) == 0 do return .Accepted
 	err := darwin.__error()^
-	if err != EINPROGRESS && err != darwin.EINTR do return .No_Window
+	if err != darwin.EINPROGRESS && err != darwin.EINTR do return .No_Window
 	ready := wait_ready(fd, darwin.POLLOUT, deadline, nil)
 	if ready != .Accepted do return ready
 	length := darwin.Socklen(size_of(i32))
@@ -355,7 +337,7 @@ owner_start :: proc(o: ^Owner, handler: Handler, user: rawptr) -> bool {
 	path     := socket_path(&o.address)
 	fd       := unix_socket()
 	if fd < 0 do return false
-	if darwin.bind(fd, &o.address, u32(o.address.length)) != 0 {
+	if darwin.bind(fd, &o.address, u32(o.address.sun_len)) != 0 {
 		darwin.close(fd)
 		return false
 	}

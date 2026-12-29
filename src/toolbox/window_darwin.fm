@@ -1,0 +1,218 @@
+#module toolbox
+
+p :: #import "../platform"
+hex :: #import "std:encoding/base"
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+
+@(private = "file") window_graphics :: #foreign "/System/Library/Frameworks/CoreGraphics.framework/Versions/A/CoreGraphics"
+@(private = "file") window_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") window_system :: #foreign "/usr/lib/libSystem.B.dylib"
+
+@(default_calling_convention = "c", private)
+#foreign window_graphics {
+	kCGWindowOwnerPID: rawptr
+	kCGWindowLayer: rawptr
+	kCGWindowAlpha: rawptr
+	kCGWindowBounds: rawptr
+	CGWindowListCopyWindowInfo :: proc(options, relative_to: u32) -> rawptr ---
+	CGRectMakeWithDictionaryRepresentation :: proc(dictionary: rawptr, bounds: ^p.Darwin_Rect) -> b8 ---
+}
+
+@(default_calling_convention = "c", private)
+#foreign window_foundation {
+	CFRelease :: proc(object: rawptr) ---
+	CFArrayGetCount :: proc(array: rawptr) -> int ---
+	CFArrayGetValueAtIndex :: proc(array: rawptr, index: int) -> rawptr ---
+	CFDictionaryGetValue :: proc(dictionary, key: rawptr) -> rawptr ---
+	CFNumberGetValue :: proc(number: rawptr, number_type: int, value: rawptr) -> b8 ---
+}
+
+@(default_calling_convention = "c", private)
+#foreign window_system {
+	kqueue :: proc() -> i32 ---
+	kevent64 :: proc(queue: i32, changes: ^Window_Event, change_count: i32, events: ^Window_Event, event_count: i32, flags: u32, timeout: ^darwin.Timespec) -> i32 ---
+}
+
+@(private) WINDOW_FILTER_PROCESS :: i16(-5) // EVFILT_PROC.
+@(private) WINDOW_EVENT_ADD :: u16(1) // EV_ADD.
+@(private) WINDOW_EVENT_ERROR :: u16(0x4000) // EV_ERROR.
+@(private) WINDOW_NOTE_EXIT :: u32(0x80000000)
+@(private) WINDOW_NOTE_EXIT_STATUS :: u32(0x04000000)
+@(private) WINDOW_LIST_ONSCREEN :: u32(1)
+@(private) WINDOW_LIST_EXCLUDE_DESKTOP :: u32(16)
+@(private) WINDOW_NUMBER_SINT32 :: 3
+@(private) WINDOW_NUMBER_FLOAT64 :: 6
+@(private) WINDOW_LOG_LIMIT :: 64 * 1024
+
+// The kevent64_s ABI avoids the layout differences of struct kevent.
+@(private)
+Window_Event :: struct {
+	ident:  u64,
+	filter: i16,
+	flags:  u16,
+	fflags: u32,
+	data:   i64,
+	udata:  u64,
+	ext:    [2]u64,
+}
+
+// A partial write cannot count as a complete marker.
+@(private)
+window_test_marker :: proc(log, expected: string) -> bool {
+	rest := log
+
+	for {
+		end := strings.index_byte(rest, '\n')
+		if end < 0 do return false
+		if rest[:end] == expected do return true
+		rest = rest[end + 1:]
+	}
+}
+
+@(private)
+window_test_read_marker :: proc(log, expected: string) -> (found: bool, why: string) {
+	file, failure := os.open(log)
+	if failure == .Not_Found do return false, ""
+	if failure != .None do return false, "cannot open the window test log"
+	defer _ = os.close(file)
+	bytes: [WINDOW_LOG_LIMIT]byte
+	length, err := os.read(file, bytes)
+	if err != .None && err != .EOF do return false, "cannot read the window test log"
+	if window_test_marker(string(bytes[:length]), expected) do return true, ""
+	if length == len(bytes) do return false, "the window test log exceeds the marker search limit"
+	return false, ""
+}
+
+// WindowServer exposes the owner, layer, alpha and bounds without screen capture permission.
+@(private)
+window_test_visible :: proc(pid: i32) -> bool {
+	windows := CGWindowListCopyWindowInfo(WINDOW_LIST_ONSCREEN | WINDOW_LIST_EXCLUDE_DESKTOP, 0)
+	if windows == nil do return false
+	defer CFRelease(windows)
+
+	for i in 0..<CFArrayGetCount(windows) {
+		window := CFArrayGetValueAtIndex(windows, i)
+		owner, layer: i32
+		alpha: f64
+		bounds: p.Darwin_Rect
+		owner_value := CFDictionaryGetValue(window, kCGWindowOwnerPID)
+		if owner_value == nil || !CFNumberGetValue(owner_value, WINDOW_NUMBER_SINT32, &owner) || owner != pid do continue
+		layer_value := CFDictionaryGetValue(window, kCGWindowLayer)
+		if layer_value == nil || !CFNumberGetValue(layer_value, WINDOW_NUMBER_SINT32, &layer) || layer != 0 do continue
+		alpha_value := CFDictionaryGetValue(window, kCGWindowAlpha)
+		if alpha_value == nil || !CFNumberGetValue(alpha_value, WINDOW_NUMBER_FLOAT64, &alpha) || alpha <= 0 do continue
+		rectangle := CFDictionaryGetValue(window, kCGWindowBounds)
+		if rectangle == nil || !CGRectMakeWithDictionaryRepresentation(rectangle, &bounds) do continue
+		if bounds.size.width > 0 && bounds.size.height > 0 do return true
+	}
+
+	return false
+}
+
+// Launch Services owns the child. A process event supplies the wait status that AppKit omits.
+@(private)
+window_test_watch_exit :: proc(queue, pid: i32) -> bool {
+	change := Window_Event {ident = u64(pid), filter = WINDOW_FILTER_PROCESS, flags = WINDOW_EVENT_ADD,
+		fflags = WINDOW_NOTE_EXIT | WINDOW_NOTE_EXIT_STATUS}
+	timeout: darwin.Timespec
+	return kevent64(queue, &change, 1, nil, 0, 0, &timeout) == 0
+}
+
+@(private)
+window_test_exit_status :: proc(event: Window_Event, pid: i32) -> (status: i64, valid: bool) {
+	if event.ident != u64(pid) || event.filter != WINDOW_FILTER_PROCESS || event.flags & WINDOW_EVENT_ERROR != 0 do return 0, false
+	flags := WINDOW_NOTE_EXIT | WINDOW_NOTE_EXIT_STATUS
+	return event.data, event.fflags & flags == flags
+}
+
+// Only the isolated runner has the desktop and private installed copy that this test needs.
+window_test :: proc(bundle: string) -> (why: string) {
+	a := context.temp_allocator
+	if os.get_env("GITHUB_ACTIONS", a) != "true" || os.get_env("RUNNER_OS", a) != "macOS" do return "the window test requires a GitHub macOS runner"
+	if !strings.has_prefix(bundle, "/") || !strings.has_suffix(bundle, ".app") || strings.contains(bundle, "\x00") do return "expected an absolute application bundle path"
+	bundle_path := os.canonical_path(bundle, a) or { return "cannot resolve the window test bundle" }
+	dir         := os.make_directory_temp("", "trame-window-*", a) or { return "cannot reserve the window test directory" }
+	defer _ = os.remove_all(dir)
+	version := fmt.temp("{}/version", dir)
+	if !run({ "/usr/bin/sw_vers", "-productVersion" }, { log = version, limit = FINDER_OPEN_LIMIT }) do return "cannot identify the macOS runner"
+	text := os.read_entire_file(version, a) or { return "cannot read the macOS version" }
+	if !strings.has_prefix(string(text), "26.") do return "the window test requires macOS 26"
+
+	pool := p.darwin_pool_push()
+	defer p.darwin_pool_pop(pool)
+	path       := p.darwin_object(p.darwin_string(bundle_path), p.darwin_sel("stringByResolvingSymlinksInPath"))
+	info       := p.darwin_with_object(p.darwin_class("NSBundle"), p.darwin_sel("bundleWithPath:"), path)
+	identifier := p.darwin_object(info, p.darwin_sel("bundleIdentifier"))
+	if identifier == nil || p.darwin_utf8(identifier) == "" do return "the window test bundle has no identifier"
+	if p.darwin_unsigned(finder_instances(identifier), p.darwin_sel("count")) != 0 do return "an instance of the window test application already runs"
+
+	random: [16]byte
+	darwin.arc4random_buf(&random, size_of(random))
+	nonce  := hex.hex_encode(random, false, a) or { return "cannot encode the window test nonce" }
+	log    := fmt.temp("{}/application.log", dir)
+	opened := run({"/usr/bin/open", "-n", "-a", bundle_path, "--env", fmt.temp("TRAME_WINDOW_TEST={}", string(nonce)), "--stderr", log}, {limit = FINDER_OPEN_LIMIT})
+	// Launch Services can start the application even if open returns an error.
+	start := time.monotonic_now()
+	app   := finder_instance(identifier, path)
+
+	for app == nil && time.monotonic_since(start) < FINDER_OPEN_LIMIT {
+		finder_pump()
+		app = finder_instance(identifier, path)
+	}
+
+	if app == nil do return "cannot identify the private window test instance"
+	_ = p.darwin_retain(app)
+	defer p.darwin_release(app)
+	exited := false
+	defer {
+		if why != "" && !exited && !p.darwin_bool(app, p.darwin_sel("isTerminated")) {
+			_ = p.darwin_bool(app, p.darwin_sel("forceTerminate"))
+			if finder_wait_terminated(app) {
+				why = fmt.temp("{}; forced the window test instance to terminate", why)
+			} else {
+				why = fmt.temp("{}; cannot stop the window test instance", why)
+			}
+		}
+	}
+	if !opened do return "Launch Services could not open the window test bundle"
+	pid := i32(p.darwin_unsigned(app, p.darwin_sel("processIdentifier")))
+	if pid <= 0 do return "the window test instance has no process ID"
+	queue := kqueue()
+	if queue < 0 do return "cannot create the window test exit queue"
+	defer _ = darwin.close(queue)
+	if !window_test_watch_exit(queue, pid) do return "cannot watch the window test process exit status"
+	expected := fmt.temp("trame-window {} {}", string(nonce), pid)
+	marked   := false
+
+	for {
+		if p.darwin_bool(app, p.darwin_sel("isTerminated")) do return "the window test application exited before presenting its window"
+		if !marked {
+			failure: string
+			marked, failure = window_test_read_marker(log, expected)
+			if failure != "" do return failure
+		}
+		if marked && window_test_visible(pid) do break
+		if time.monotonic_since(start) >= PROGRAM_START_WAIT {
+			if !marked do return "the window test application did not report its marker"
+			return "WindowServer did not report a visible application window"
+		}
+		finder_pump()
+	}
+
+	if !p.darwin_bool(app, p.darwin_sel("terminate")) do return "the window test instance refused termination"
+	event: Window_Event
+	timeout := darwin.Timespec {tv_sec = i64(PROGRAM_END_WAIT / time.Second)}
+	count   := kevent64(queue, nil, 0, &event, 1, 0, &timeout)
+	if count == 0 do return "the window test application did not terminate in time"
+	if count < 0 do return "cannot read the window test exit status"
+	status, valid := window_test_exit_status(event, pid)
+	if !valid do return "the window test process did not report its exit status"
+	exited = true
+	if status != 0 do return fmt.temp("the window test process ended with wait status {}", status)
+	_ = os.write_standard_output(fmt.temp("Verified {}: LaunchServices, visible Metal content and exit status 0 (PID {})\n", p.darwin_utf8(identifier), pid))
+	return ""
+}
