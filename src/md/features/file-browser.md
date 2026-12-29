@@ -185,6 +185,10 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
 - Closing a dialog copies its changed entry to the save worker. The worker keeps the file's other entries and applies
   changes in order before it formats the file. This also preserves entries from disk if a dialog closes before its
   initial read arrives.
+- Before native teardown, the interface thread detaches file-picker persistence into `Storage_Close`.
+  The read task owns its path and result until delivery or refusal. After detachment, its reply cannot reach the UI memory.
+  The save worker and the writer keep the same heap address across detachment. The close worker waits for accepted saves,
+  drains updates left by a refused submission, then closes the writer. `ui.destroy` still frees the UI memory.
 
 ## Refused
 

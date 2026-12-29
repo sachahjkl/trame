@@ -3,8 +3,12 @@
 fmt :: #import "std:format"
 #import "std:os"
 #import "std:strings"
+#import "std:sync"
 #import "std:testing"
+#import "std:threads"
+time :: #import "std:temporal"
 #import "../fsx"
+#import "../store"
 
 @(test)
 file_dialog_memory_keeps_ordered_updates_before_the_first_read :: proc(t: ^testing.T) {
@@ -28,8 +32,15 @@ file_dialog_memory_keeps_ordered_updates_before_the_first_read :: proc(t: ^testi
 	}
 	picker.switchable, picker.result_source, picker.folder = true, .Remote, "/remote"
 	file_memory_remember(&picker, picker.folder)
-	// No frame drains the read reply. Destruction must still save the last update and preserve disk entries.
+	// Deliver the initial reply after detachment, while the UI memory is still available.
+	testing.expect(t, chores_stop())
+	close: Storage_Close
+	file_pickers_destroy_begin(&state, &close)
+	testing.expect_value(t, drain_posts(&state, -1), 1)
+	picker.switchable, picker.d.remember_id = false, "untouched"
+	testing.expect(t, file_picker_memory(&picker) == nil, "the late read cannot repopulate UI memory")
 	destroy(&state)
+	storage_close_finish(&close)
 
 	data, found := fsx.read_all(path, context.temp_allocator)
 	if !testing.expect(t, found, "the writer flushed on close") do return
@@ -38,4 +49,103 @@ file_dialog_memory_keeps_ordered_updates_before_the_first_read :: proc(t: ^testi
 	testing.expect(t, strings.contains(text, "open\t/second\t"), "the last local update wins")
 	testing.expect(t, !strings.contains(text, "open\t/first\t"), "the first local update was replaced")
 	testing.expect(t, strings.contains(text, "open\t/remote\t") && strings.contains(text, "\tremote\n"), "the remote entry stays separate")
+}
+
+@(test)
+file_picker_close_drains_refused_writes_after_state_destruction :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-file-memory-close", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/dialogs.txt", root)
+	state: State
+	init(&state, nil, nil)
+	// A stopped pool refuses both the initial read and the save.
+	if !testing.expect(t, chores_stop()) {
+		destroy(&state)
+		return
+	}
+	file_dialog_memory(&state, path)
+	picker := File_Picker {state = &state, d = {remember_id = "open"}, size = {10, 10}, folder = "/retained"}
+	file_memory_remember(&picker, picker.folder)
+	persistence := state.files.memory.persistence
+	testing.expect(t, state.files.memory.read == nil)
+	testing.expect(t, persistence.pending.load(.Acquire) != nil && !persistence.running.load(.Acquire))
+
+	close, repeated: Storage_Close
+	file_pickers_destroy_begin(&state, &close)
+	file_pickers_destroy_begin(&state, &repeated)
+	testing.expect(t, state.files.memory.persistence == nil && repeated.head == nil)
+	testing.expect(t, close.head == &persistence.close && close.head.data == persistence, "the writer keeps its address")
+	destroy(&state)
+	_, found_before := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, !found_before, "only the close worker writes the refused save")
+	storage_close_finish(&close)
+	storage_close_finish(&close)
+	file_pickers_destroy_begin(&state, &close)
+	testing.expect(t, close.head == nil)
+	data, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found && strings.contains(string(data), "open\t/retained\t"))
+}
+
+@(test)
+file_picker_close_keeps_an_in_flight_writer :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-file-memory-writer", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/dialogs.txt", root)
+	state: State
+	init(&state, nil, nil)
+	file_dialog_memory(&state, path)
+	p := state.files.memory.persistence
+	Gate :: struct { entered, proceed: sync.Futex, released: bool }
+	gate: Gate
+	signal :: proc(flag: ^sync.Futex) {
+		flag.store(1, .Release)
+		sync.futex_signal(flag)
+	}
+
+	wait :: proc(flag: ^sync.Futex) -> bool {
+		start := time.monotonic_now()
+
+		for flag.load(.Acquire) == 0 {
+			left := 5 * time.Second - time.monotonic_since(start)
+			if left <= 0 do return false
+			_ = sync.futex_wait_with_timeout(flag, 0, left)
+		}
+
+		return true
+	}
+
+	hold_write :: proc(user: rawptr, _: []byte, data: []byte, out: ^strings.Builder) {
+		g := (^Gate)(user)
+		signal(&g.entered)
+		g.released = wait(&g.proceed)
+		_, _       = strings.builder_write_bytes(out, data)
+	}
+	store.writer_open(&p.writer, path, allocator = os.heap_allocator())
+	p.writer_opened = true
+	initial        := FILE_MEMORY_HEADER + "\n"
+	store.writer_put_merged(&p.writer, transmute([]byte) initial, hold_write, &gate)
+	if !testing.expect(t, wait(&gate.entered), "the writer is in flight") {
+		signal(&gate.proceed)
+		destroy(&state)
+		return
+	}
+	picker := File_Picker {state = &state, d = {remember_id = "open"}, size = {10, 10}, folder = "/latest"}
+	file_memory_remember(&picker, picker.folder)
+	close: Storage_Close
+	file_pickers_destroy_begin(&state, &close)
+	destroy(&state)
+	finish :: proc(data: rawptr) { storage_close_finish((^Storage_Close)(data)) }
+	worker := threads.create_and_start_with_data(&close, finish)
+	signal(&gate.proceed)
+	if !testing.expect(t, worker != nil) {
+		storage_close_finish(&close)
+		return
+	}
+	threads.join(worker)
+	_ = threads.destroy(worker)
+	testing.expect(t, gate.released, "preparation and State destruction did not wait for the writer")
+	data, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found && strings.contains(string(data), "open\t/latest\t"))
 }

@@ -42,14 +42,21 @@ File_Memory :: struct {
 
 @(private)
 File_Memories :: struct {
-	by_source: File_Memory_Entries,
-	path:      string,
-	read:      ^File_Memory_Read,
-	pending:   Atomic(^File_Memory_Update),
-	running:   Atomic(bool),
-	writes:    sync.Wait_Group,
-	written:   File_Memory_Entries, // the save worker's copy
-	writer:    store.Writer, // the save worker opens it on the first write
+	by_source:   File_Memory_Entries,
+	read:        ^File_Memory_Read,
+	persistence: ^File_Memory_Persistence,
+}
+
+@(private = "file")
+File_Memory_Persistence :: struct {
+	close:   Storage_Close_Node,
+	path:    string,
+	pending: Atomic(^File_Memory_Update),
+	running: Atomic(bool),
+	writes:  sync.Wait_Group,
+	refs:    int, // Atomic. The owner and each accepted save hold one reference.
+	written: File_Memory_Entries, // the save worker's copy
+	writer:  store.Writer, // the save worker opens it on the first write
 	writer_opened: bool,
 }
 
@@ -65,9 +72,9 @@ File_Memory_Update :: struct {
 }
 
 // The reading of the file, shared by its task and the memories: the last of the two to let go frees it.
-@(private)
+@(private = "file")
 File_Memory_Read :: struct {
-	state: ^State, // nil once the memories closed
+	owner: ^File_Memories, // Only the interface thread accesses this pointer.
 	path:  string,
 	data:  []byte,
 	found: bool,
@@ -78,13 +85,17 @@ File_Memory_Read :: struct {
 // it holds is read on the chores and merged at a next build (what a picker remembered meanwhile wins). Call it once, on
 // the interface's thread.
 file_dialog_memory :: proc(s: ^State, path: string) {
+	if path == "" do return
 	m := &file_pickers_of(s).memory
-	if m.path != "" || path == "" do return
+	if m.persistence != nil do return
 	a     := os.heap_allocator()
-	m.path = strings.clone(path, a) or { return }
-	r     := (memory.new(File_Memory_Read, a) or_else nil)
-	r^     = {state = s, path = (strings.clone(path, a) or_else ""), refs = 2}
-	m.read = r
+	p     := memory.new(File_Memory_Persistence, a) or { return }
+	p.path = strings.clone(path, a) or { memory.free(p, a); return }
+	p.refs = 1
+	m.persistence = p
+	r     := memory.new(File_Memory_Read, a) or { return }
+	r.path = strings.clone(path, a) or { memory.free(r, a); return }
+	r.owner, r.refs = m, 2
 	work :: proc(d: rawptr) {
 		r := (^File_Memory_Read)(d)
 		r.data, r.found = fsx.read_all(r.path, os.heap_allocator())
@@ -92,8 +103,7 @@ file_dialog_memory :: proc(s: ^State, path: string) {
 
 	done :: proc(d: rawptr, _: u64) {
 		r := (^File_Memory_Read)(d)
-		if r.state != nil && r.state.files != nil {
-			m     := &r.state.files.memory
+		if m := r.owner; m != nil {
 			m.read = nil
 			if r.found { file_memories_merge(&m.by_source, string(r.data)) }
 			file_memory_read_release(r) // (the memories' share)
@@ -102,7 +112,11 @@ file_dialog_memory :: proc(s: ^State, path: string) {
 	}
 
 	lost :: proc(d: rawptr) { file_memory_read_release((^File_Memory_Read)(d)) }
-	task(s, work, done, r, lost)
+	if task(s, work, done, r, lost) {
+		m.read = r
+	} else {
+		file_memory_read_release(r) // Refusal already released the task's share.
+	}
 }
 
 @(private = "file")
@@ -114,23 +128,39 @@ file_memory_read_release :: proc(r: ^File_Memory_Read) {
 	memory.free(r, a)
 }
 
-// The program's end (ui.destroy): what changed is written (it waits for the disk), the memories freed.
-@(private)
-file_memories_close :: proc(m: ^File_Memories) {
-	if m.read != nil {
-		m.read.state = nil
-		file_memory_read_release(m.read)
+// Detaches file-picker persistence on the interface thread before native teardown.
+// Call storage_close_finish on a worker after native teardown. ui.destroy still releases the pickers.
+file_pickers_destroy_begin :: proc(s: ^State, close: ^Storage_Close) {
+	if s.files == nil do return
+	m := &s.files.memory
+	if r := m.read; r != nil {
+		m.read  = nil
+		r.owner = nil
+		file_memory_read_release(r)
 	}
-	sync.wait_group_wait(&m.writes)
-	file_memory_save_drain(m)
-	if m.writer_opened { store.writer_close(&m.writer) }
-	file_memory_entries_free(&m.by_source)
-	file_memory_entries_free(&m.written)
-	memory.free(m.path, os.heap_allocator())
-	m^ = {}
+	if p := m.persistence; p != nil {
+		m.persistence = nil
+		storage_close_add(close, &p.close, file_memory_save_finish, p)
+	}
 }
 
 @(private = "file")
+file_memory_save_finish :: proc(data: rawptr) {
+	p := (^File_Memory_Persistence)(data)
+	sync.wait_group_wait(&p.writes)
+	file_memory_save_drain(p)
+	if p.writer_opened { store.writer_close(&p.writer) }
+	file_memory_entries_free(&p.written)
+	memory.free(p.path, os.heap_allocator())
+	file_memory_persistence_release(p)
+}
+
+@(private = "file")
+file_memory_persistence_release :: proc(p: ^File_Memory_Persistence) {
+	if intrinsics.atomic_sub(&p.refs, 1) == 1 { memory.free(p, os.heap_allocator()) }
+}
+
+@(private)
 file_memory_entries_free :: proc(entries: ^File_Memory_Entries) {
 	for &by_id in entries^ {
 		for slot in by_id.entries {
@@ -198,15 +228,15 @@ file_memory_remember :: proc(fp: ^File_Picker, chosen: string) {
 
 		for e.recent.count > FILE_PICKER_RECENT { memory.free((collections.pop(&e.recent) or_else {}), a) }
 	}
-	if m.path != "" {
-		file_memory_publish(m, file_picker_memory_side(fp), id, e)
+	if p := m.persistence; p != nil {
+		file_memory_publish(p, file_picker_memory_side(fp), id, e)
 		file_memory_retry(fp.state)
 	}
 }
 
 // The frame copies only the entry it changed. The worker applies deltas in publication order.
 @(private = "file")
-file_memory_publish :: proc(m: ^File_Memories, side: platform.Dialog_Source, id: string, entry: ^File_Memory) {
+file_memory_publish :: proc(m: ^File_Memory_Persistence, side: platform.Dialog_Source, id: string, entry: ^File_Memory) {
 	a        := os.heap_allocator()
 	update   := memory.new(File_Memory_Update, a) or { return }
 	update.id = strings.clone(id, a) or { memory.free(update, a); return }
@@ -230,20 +260,26 @@ file_memory_publish :: proc(m: ^File_Memories, side: platform.Dialog_Source, id:
 @(private)
 file_memory_retry :: proc(s: ^State) {
 	if s.files == nil do return
-	m := &s.files.memory
-	if m.pending.load(.Acquire) == nil || m.running.exchange(true, .Acq_Rel) do return
+	m := s.files.memory.persistence
+	if m == nil || m.pending.load(.Acquire) == nil || m.running.exchange(true, .Acq_Rel) do return
+	intrinsics.atomic_add(&m.refs, 1)
 	sync.wait_group_add(&m.writes, 1)
 	if !chore_submit(file_memory_save_work, m) {
 		m.running.store(false, .Release)
 		sync.wait_group_done(&m.writes)
+		file_memory_persistence_release(m)
 		s.anim_busy = true
 	}
 }
 
 @(private = "file")
 file_memory_save_work :: proc(data: rawptr) {
-	m := (^File_Memories)(data)
-	defer sync.wait_group_done(&m.writes)
+	m := (^File_Memory_Persistence)(data)
+	defer {
+		// The close worker can observe zero while the last save still needs the wake address.
+		sync.wait_group_done(&m.writes)
+		file_memory_persistence_release(m)
+	}
 
 	for {
 		file_memory_save_drain(m)
@@ -253,7 +289,7 @@ file_memory_save_work :: proc(data: rawptr) {
 }
 
 @(private = "file")
-file_memory_save_drain :: proc(m: ^File_Memories) {
+file_memory_save_drain :: proc(m: ^File_Memory_Persistence) {
 	pending := m.pending.exchange(nil, .Acq_Rel)
 	if pending == nil do return
 	a := os.heap_allocator()
