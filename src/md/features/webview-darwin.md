@@ -14,6 +14,9 @@ Keep the key release with the recipient of the press where AppKit exposes it.
 
 Forward a new-window request through the UI delegate. The host gets the requested URL and decides how to open it.
 Do not create a child WKWebView or load the request in the source view. A popup does not inherit local file access.
+Disable automatic JavaScript windows because macOS permits them by default. A main-frame request identifies
+the source context. Neither its navigation type nor a modifier flag proves user activation. A host that needs
+user consent must obtain it itself.
 
 Each navigation gets an ID. Observe URL and title changes separately because an in-page change can occur without a new navigation.
 Report native errors to the caller. Serialize valid script results as JSON and encode a view snapshot as PNG.

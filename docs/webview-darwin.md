@@ -29,6 +29,10 @@ Keep callback work short. Queue updates for the next application step.
 - `Script` and `Capture` carry the caller's request ID. A script without a value returns JSON `null`.
 - `New_Window` carries the requested URL as UTF-8 bytes. If there is no URL, the data is empty.
   The host decides whether to open it. WebKit creates no child view and keeps the source page.
+  `source_main_frame` is true only when WebKit identifies the main frame of the sending view.
+  An iframe or an unknown source gives false. This flag does not compare the source and destination origins.
+  Trame disables automatic JavaScript windows. Neither `ok` nor `source_main_frame` proves user activation.
+  If you require a user gesture, ask for confirmation in the originating view before opening the URL.
 - If an operation fails, check `error`, `error_domain` and `error_code`. If WebKit gave no error, only `error` is set.
 - A new navigation can invalidate an outstanding request. Its reply keeps the original ID and reports an error.
 - `Failed` reports loss of the WebKit content process. Close the view or replace it. Closing or losing the view discards pending replies.
