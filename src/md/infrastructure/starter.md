@@ -7,6 +7,9 @@ Present pixels directly so the first window needs no font engine,
 GPU renderer or native archive. The smoke check must reach presentation, not just create a handle.
 Keep the full application template separate: it also sets up Nix, release tools and project policy.
 
+The command palette publishes search results asynchronously. The starter test waits for the selected command
+before pressing Return. An idle frame alone does not guarantee that the search has finished.
+
 The local template carries application policy. The toolkit comes from one committed Git tree, never the working
 directory. This excludes build outputs, local edits and the destination itself. Resolve HEAD once. Formula owns
 the manifest, full commit and tree digest. Nix uses the same source and its compiler lock.
