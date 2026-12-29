@@ -17,29 +17,90 @@ Virtual_Screen :: struct {
 
 VIRTUAL_SCREEN_DEFAULT :: Virtual_Screen {size = {1920, 1080}, hz = DISPLAY_FALLBACK_HZ}
 
-// The machine the offscreen windows of the process share (a process has one screen, as a machine has its monitors). The windows
-// of any thread read it: locked.
+Offscreen_State :: enum u8 { Normal, Minimized, Maximized, Fullscreen }
+
+// Native windows change on the next pump. Offscreen callers can read the new bounds immediately.
+@(nonblocking)
+set_fullscreen :: proc(w: ^Window, on: bool) {
+	if w.offscreen {
+		if on || is_fullscreen(w) { _ = set_offscreen_state(w, on ? .Fullscreen: .Normal) }
+		return
+	}
+	#if target.OS != .Modus {
+		_ = window_command_queue(w, on ? .Fullscreen: .Exit_Fullscreen)
+	}
+}
+
+// Applies the state and geometry together without a native window command.
+@(nonblocking)
+set_offscreen_state :: proc(w: ^Window, state: Offscreen_State) -> bool {
+	if w == nil || !w.offscreen do return false
+	switch state {
+	case .Maximized, .Fullscreen:
+		if w.offscreen_restore == nil { w.offscreen_restore = w.off_place }
+		size := virtual_screen_size()
+		offscreen_apply_rect(w, {0, 0, size.x, size.y})
+	case .Normal, .Minimized:
+		if rect, saved := w.offscreen_restore.?; saved {
+			offscreen_apply_rect(w, rect)
+			w.offscreen_restore = nil
+		}
+	}
+	w.offscreen_state = state
+	return true
+}
+
+@(private = "file")
+offscreen_apply_rect :: proc(w: ^Window, rect: [4]int) {
+	w.size      = {max(rect[2], 1), max(rect[3], 1)}
+	w.off_place = {rect[0], rect[1], w.size.x, w.size.y}
+}
+
+@(private)
+offscreen_placement :: proc(w: ^Window) -> Placement {
+	return {w.offscreen_restore.? or_else w.off_place, w.offscreen_state == .Maximized}
+}
+
+@(private)
+offscreen_set_placement :: proc(w: ^Window, placement: Placement) {
+	w.offscreen_restore = nil
+	offscreen_apply_rect(w, placement.rect)
+	_ = set_offscreen_state(w, placement.maximized ? .Maximized: .Normal)
+}
+
+// The machine shared by all offscreen windows in the process.
 @(private = "file")
 Virtual_Machine :: struct {
 	mutex:  sync.Mutex,
-	screen: Virtual_Screen,
+	size:   Atomic(u64), // two pixel dimensions in one load, even while the screen changes; zero selects the default
+	hz:     f64,
 	serial: u64, // how often the screen changed: an offscreen window's Display_Info.serial follows it
 	offscreen_windows: Atomic(int), // open: the calls that name no window (clipboard_formats) go to the process's store then (atomic)
 }
 
-@(private = "file") machine := Virtual_Machine {screen = VIRTUAL_SCREEN_DEFAULT, serial = 1}
+@(private = "file") machine := Virtual_Machine {hz = VIRTUAL_SCREEN_DEFAULT.hz, serial = 1}
 
 // The screen of the offscreen windows. Each window's display_info tells the change by its serial, as for a monitor whose mode
 // changed.
 virtual_screen_set :: proc(s: Virtual_Screen) {
 	sync.mutex_lock(&machine.mutex); defer sync.mutex_unlock(&machine.mutex)
-	machine.screen  = s
+	width  := u64(clamp(s.size.x, 1, 0xFFFF_FFFF))
+	height := u64(clamp(s.size.y, 1, 0xFFFF_FFFF))
+	machine.size.store(width << 32 | height)
+	machine.hz      = s.hz
 	machine.serial += 1
 }
 
 virtual_screen :: proc() -> Virtual_Screen {
 	sync.mutex_lock(&machine.mutex); defer sync.mutex_unlock(&machine.mutex)
-	return machine.screen
+	return {size = virtual_screen_size(), hz = machine.hz}
+}
+
+@(private = "file")
+virtual_screen_size :: proc() -> [2]int {
+	size := machine.size.load()
+	if size == 0 do return VIRTUAL_SCREEN_DEFAULT.size
+	return {int(size >> 32), int(u32(size))}
 }
 
 // The window becomes, or stops being, the one the user is in: `focused`, `active` and the Activate event, as a real window's
@@ -56,7 +117,7 @@ set_offscreen_active :: proc(w: ^Window, on: bool) {
 	offscreen_display :: proc(w: ^Window) -> Display_Info {
 		sync.mutex_lock(&machine.mutex); defer sync.mutex_unlock(&machine.mutex)
 		if w.display.serial != machine.serial {
-			w.display = {hz = machine.screen.hz, max_hz = machine.screen.hz, source = .Default, serial = machine.serial}
+			w.display = {hz = machine.hz, max_hz = machine.hz, source = .Default, serial = machine.serial}
 		}
 		return w.display
 	}

@@ -75,7 +75,14 @@ the rule both derive the id with: each in PascalCase of ASCII letters and digits
 `is_fullscreen`, `is_window_visible`, `is_window_occluded`, `set_integrated_title` / `is_integrated_title`, `system_title_available`, `set_chrome_regions`, `show_system_menu`,
 `set_caption_menu_app`, `system_menu_available`,
 `needs_top_border`, `needs_frame_outline`, `resize_border`, `set_backdrop`, `set_square_corners`, `set_border_color`, `set_dark_title`,
-`set_offscreen_dpi`, `set_offscreen_active`.
+`set_offscreen_dpi`, `set_offscreen_active`, `set_offscreen_state`.
+
+`set_offscreen_state(w, state)` applies an `Offscreen_State` immediately. It returns false for a native window or nil.
+The states are `.Normal`, `.Minimized`, `.Maximized`, and `.Fullscreen`.
+Maximized and fullscreen windows fill the virtual screen at `{0, 0}`, in pixels. Both states preserve the same restore rectangle.
+Normal and minimized windows use that restore rectangle. `outer_rect` reports the current rectangle; `get_placement` reports the restore rectangle.
+If the client size changes, resize the offscreen renderer to `w.size` before drawing.
+
 On Windows, `is_window_occluded` detects hidden, minimized, DWM-cloaked, and z-order-covered windows via
 `SetWinEventHook` and an opaque rectangle-union walk (`Occlusion_Rect`, `occlusion_rect_covered`,
 `occlusion_rect_empty`, `occlusion_rect_contains`, `occlusion_rect_intersects`, `occlusion_rect_inset`,

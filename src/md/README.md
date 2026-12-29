@@ -56,6 +56,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [infrastructure/offscreen-state.md](infrastructure/offscreen-state.md): immediate window state and restoration without a window server.
+
 - [infrastructure/macos.md](infrastructure/macos.md): AppKit events, Metal surfaces and the installed application test.
 
 - [features/rich-paint.md](features/rich-paint.md): bounded reuse of positioned glyphs for visible rich text.

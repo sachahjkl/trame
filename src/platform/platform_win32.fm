@@ -71,7 +71,6 @@ Native_Window :: struct {
 	// on (wait_event) and that wake / inject_event signal, in place of the message queue a real window has.
 	offscreen:  bool,
 	off_event:  win.HANDLE,
-	off_state:  Off_State, // emulated window state (normal / minimized / maximized / fullscreen)
 	off_place:  [4]int, // emulated outer rectangle (left, top, width, height): what getBounds reports
 	altgr:      AltGr_State, // filters synthetic Left Ctrl + Right Alt on AltGr layouts
 	shown_once: bool, // true after first show_window/hide_window/open_overlay (unshown first-frame windows are not occluded)
@@ -79,9 +78,6 @@ Native_Window :: struct {
 	occluded:   bool, // cached result of z-order / visibility / cloak check
 	occlusion_dirty: bool, // true until is_window_occluded re-evaluates z-order
 }
-
-// The emulated state of an offscreen window.
-Off_State :: enum u8 { Normal, Minimized, Maximized, Fullscreen }
 
 // Windows of this thread inside poll_events / wait_handle: while a window pumps the thread's messages, a repaint of
 // another window of the thread is left to the app's own loop (see WM_PAINT).
@@ -243,7 +239,6 @@ open_window_offscreen :: proc(title: string, size: [2]int, dpi_scale: f32 = 1, u
 	w.focused   = true
 	w.active    = true
 	w.size      = {max(size.x, 1), max(size.y, 1)}
-	w.off_state = .Normal
 	w.drag_distance = read_drag_threshold()
 	// an emulated place: a sensible top-left and the client size (getBounds reports it; a remote client reads it)
 	w.off_place = {0, 0, w.size.x, w.size.y}
@@ -333,39 +328,32 @@ is_integrated_title :: proc(w: ^Window) -> bool { return w.title_pending.? or_el
 // Whether the system can draw this window's title bar (set_integrated_title false): on Windows, always.
 system_title_available :: proc(_: ^Window) -> bool { return true }
 
-is_maximized :: proc(w: ^Window) -> bool { return w.offscreen ?w.off_state == .Maximized: w.maximized }
+is_maximized :: proc(w: ^Window) -> bool { return w.offscreen ?w.offscreen_state == .Maximized: w.maximized }
 
-is_minimized :: proc(w: ^Window) -> bool { return w.offscreen ?w.off_state == .Minimized: bool(win.IsIconic(w.hwnd)) }
+is_minimized :: proc(w: ^Window) -> bool { return w.offscreen ?w.offscreen_state == .Minimized: bool(win.IsIconic(w.hwnd)) }
 
-is_fullscreen :: proc(w: ^Window) -> bool { return w.offscreen ?w.off_state == .Fullscreen: w.fullscreen }
+is_fullscreen :: proc(w: ^Window) -> bool { return w.offscreen ?w.offscreen_state == .Fullscreen: w.fullscreen }
 
 // The event pump applies the request outside the build.
 @(nonblocking)
 minimize :: proc(w: ^Window) {
-	if w.offscreen { w.off_state = .Minimized; return }
+	if set_offscreen_state(w, .Minimized) do return
 	window_command_queue(w, .Minimize)
 }
 
 // Maximizes, or restores a maximized window (the maximize / restore caption button, a double click on the title bar).
 @(nonblocking)
 toggle_maximize :: proc(w: ^Window) {
-	if w.offscreen { w.off_state = w.off_state == .Maximized ? .Normal: .Maximized; return }
+	if w.offscreen {
+		_ = set_offscreen_state(w, is_maximized(w) ? .Normal: .Maximized)
+		return
+	}
 	window_command_queue(w, .Toggle_Maximize)
 }
 
 // Asks the window to close as the close button of the system does (the app sees a .Close event).
 @(nonblocking)
 request_close :: proc(w: ^Window) { window_command_queue(w, .Close) }
-
-// The event pump covers the monitor or restores the previous window placement.
-@(nonblocking)
-set_fullscreen :: proc(w: ^Window, on: bool) {
-	if w.offscreen {
-		if on { w.off_state = .Fullscreen } else if w.off_state == .Fullscreen { w.off_state = .Normal }
-		return
-	}
-	window_command_queue(w, on ? .Fullscreen: .Exit_Fullscreen)
-}
 
 @(private = "file")
 fullscreen_pump :: proc(w: ^Window, on: bool) {
@@ -493,11 +481,7 @@ resize_border :: proc(w: ^Window) -> int {
 }
 
 show_window :: proc(w: ^Window) {
-	if w.offscreen {
-		// nothing to show: a headless window is only ever seen through a remote capture
-		if w.want_maximized { w.off_state = .Maximized; w.want_maximized = false }
-		return
-	}
+	if w.offscreen do return
 	if w.hidden {
 		w.hidden       = false
 		w.shown_again += 1
