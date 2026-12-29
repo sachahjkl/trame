@@ -4,6 +4,11 @@ Pass `os.args[1:]` to `cli.launch_arguments` before parsing options. On macOS, i
 argument of the form `-psn_123_456`. Each number must contain at least one ASCII digit and no other character.
 The returned slice borrows the original arguments. On other systems the slice stays unchanged.
 
+For document applications, call `arguments, paths := cli.launch_documents(os.args[1:])` directly.
+On macOS this calls `launch_arguments` once, then splits at the first `--`. Parse only `arguments`.
+Open each entry in `paths` literally, including `--setup`, `-psn_0_1`, `--` and `path:12`.
+Both slices borrow the input. Other systems return the original arguments and `nil`.
+
 `#import "trame:cli"`. A program's options in one table: `cli.check` answers `--help`
 (also `-h`) with the help made from the table, `--version` with the version, and refuses an option the table does not
 have, a switch given a value or an option without the value it needs: it prints why, then the help, and the program ends

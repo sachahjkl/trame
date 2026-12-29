@@ -3,6 +3,8 @@
 ## Shared application services
 
 Strip a LaunchServices process serial number only at the start of the arguments after the executable.
+For document applications, the first `--` ends option parsing on Mac. Keep every following word literal.
+This keeps a file named `--setup` from changing the application mode.
 Require the exact decimal pair. Leave later arguments and malformed values for the application's own parser.
 
 Keep the instance protocol independent of AppKit. A per-user owner receives the existing launch messages on its service thread.
