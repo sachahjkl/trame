@@ -107,15 +107,16 @@ file_tree_find_start :: proc(t: ^File_Tree) { file_tree_find_set(t, strings.trim
 file_tree_find_set :: proc(t: ^File_Tree, query: string) {
 	a := os.heap_allocator()
 	if query == t.query && (query == "" || t.searching || t.matches.count > 0) { return }
+	owned := strings.clone(query, a) or { return }
 	memory.free(t.query, a)
-	t.query = (strings.clone(query, a) or_else "")
+	t.query = owned
 	if t.link != nil { t.found_serial = u64(intrinsics.atomic_add(&t.link.find_serial, 1)) + 1 }
 	file_tree_matches_clear(t)
 	file_tree_found_clear(t)
 	collections.clear(&t.found_opened)
 	t.searching, t.found_more = false, false
 	t.stale = true
-	if query == "" {
+	if t.query == "" {
 		t.highlight, t.fuzzy = "", false
 		if t.open_swapped {
 			t.open, t.saved_open = t.saved_open, t.open
@@ -133,11 +134,12 @@ file_tree_find_set :: proc(t: ^File_Tree, query: string) {
 	}
 	t.highlight, t.fuzzy = t.query, true
 	if t.root == "" || t.link == nil || current == nil do return
-	t.searching = true
-	j := (memory.new(File_Tree_Find_Job, a) or_else nil)
-	j^ = {link = t.link, serial = t.found_serial, generation = t.generation, root = (strings.clone(t.root, a) or_else ""), query = (strings.clone(query, a) or_else ""), hidden = t.hidden, gitignored = t.gitignored, final = true}
+	j := memory.new(File_Tree_Find_Job, a) or { return }
+	j^ = {link = t.link, serial = t.found_serial, generation = t.generation, hidden = t.hidden, gitignored = t.gitignored, final = true}
 	intrinsics.atomic_add(&t.link.refs, 1)
-	task(gs(), file_tree_find_work, file_tree_found_done, j, file_tree_find_lost)
+	j.root      = strings.clone(t.root, a) or { file_tree_find_free(j); return }
+	j.query     = strings.clone(t.query, a) or { file_tree_find_free(j); return }
+	t.searching = task(gs(), file_tree_find_work, file_tree_found_done, j, file_tree_find_lost)
 }
 
 // The filter's row: its field, and what it found ("Searching…" while it walks).
@@ -311,12 +313,14 @@ file_tree_find_work :: proc(d: rawptr) {
 		if visited >= FILE_TREE_FIND_MAX_VISITS { j.more = stack.count > 0; break }
 		// (a batch on its way: what was found shows while the walk goes on)
 		if j.matches.count > 0 && time.duration_milliseconds(time.monotonic_since(last)) >= FILE_TREE_FIND_BATCH_MS {
-			last      = time.monotonic_now()
-			b        := (memory.new(File_Tree_Find_Job, context.allocator) or_else nil)
+			last   = time.monotonic_now()
+			b     := memory.new(File_Tree_Find_Job, context.allocator) or { continue }
+			reply := task_reply_reserve(j.link.box)
+			if reply == nil { memory.free(b, context.allocator); continue }
 			b^        = {link = j.link, serial = j.serial, generation = j.generation, matches = j.matches}
 			j.matches = {}
 			intrinsics.atomic_add(&j.link.refs, 1)
-			task_post(j.link.box, file_tree_found_done, b, file_tree_find_lost)
+			task_reply_post(reply, file_tree_found_done, b, file_tree_find_lost)
 		}
 	}
 

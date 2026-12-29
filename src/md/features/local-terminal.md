@@ -75,7 +75,9 @@ worker. A paste requested after a copy reads the new selection.
   `ui.task`: it posts through the State's task box, counted, which outlives `ui.destroy`. A post whose State is gone
   is lost, and its loss releases its reference. A raw `ui.post` with a pointer to the State would write into a State
   freed. If the link or the startup task is unavailable, report failure immediately. A child without a delivery
-  path cannot report its exit and leaves the terminal in `Starting`.
+  path cannot report its exit and leaves the terminal in `Starting`. Reserve the exit reply before starting
+  the child. The reader transfers its own reference to this reply after the final wait. If startup fails,
+  the core releases the unused reservation.
 - **Three threads per child, and a chore for the start.** The reader waits in `read`; the writer waits in `write` while
   the child does not read; the keeper takes the size, `stop` and the end. The keeper is apart from the writer because a
   write that waits must still be ended: its `pty.stop` kills the child, the write fails, the reader sees the end. The

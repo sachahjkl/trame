@@ -53,6 +53,9 @@ chore, and ends the question from there or from its `done`: an end made on anoth
 a worker) is posted to the palette's interface thread. A source that built an answer and does not give it frees it
 with `palette_answer_free`.
 
+Keep the complete `Palette_Question` until you answer or drop it. Each question owns one reserved reply.
+An immediate answer releases the reservation. A worker uses it to return the result to the palette.
+
 ## The prefixes
 
 A prefix is the first character of the query, after leading spaces. The table is the toolkit's and is closed: a program

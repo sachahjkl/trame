@@ -33,7 +33,7 @@ The program declares `toolbox.Feature.Vt` ([vt.md](vt.md#the-program)). Without 
 
 | Procedure | |
 |---|---|
-| `start(s, options) -> ^Terminal` | Call on the interface thread. The child starts on a worker. If Trame cannot create the output link or queue the work, the terminal returns in `Failed` and no child starts. |
+| `start(s, options) -> ^Terminal` | Call on the interface thread. The child starts on a worker. If Trame cannot reserve the exit reply or queue the work, the terminal returns in `Failed` and no child starts. |
 | `build(t, style, take_focus, zoom_key) -> (box, signal)` | the grid (`term.build`). What the child wrote is fed before the build, when the posts run |
 | `event(t, e) -> term.Outcome` | keys and the pointer to the grid (`term.event`) |
 | `write(t, bytes)` | bytes for the child, as they are |

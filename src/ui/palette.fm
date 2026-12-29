@@ -148,11 +148,12 @@ palette_item_clone :: proc(it: Palette_Item, allocator: Allocator) -> Palette_It
 // palette's interface thread the end is posted there (a chore's `done` or its `lost`, a worker). After palette_destroy,
 // or once its window is gone, an end finds no palette and only lets go of the handle and frees the answer.
 Palette_Question :: struct {
-	link:   ^Palette_Link,
-	source: ^Palette_Source,
-	serial: u64,
-	prefix: Palette_Prefix, // the prefix typed (None: the plain search): a source of two places tells them apart
-	query:  string, // the query after the prefix; valid during `read`: a source that answers later copies it
+	response: ^Palette_End,
+	link:     ^Palette_Link,
+	source:   ^Palette_Source,
+	serial:   u64,
+	prefix:   Palette_Prefix, // the prefix typed (None: the plain search): a source of two places tells them apart
+	query:    string, // the query after the prefix; valid during `read`: a source that answers later copies it
 }
 
 // The meaning of Ctrl+Enter and Alt+Enter for a source's items ("Open in a new tab"; "": what Enter does). Shift+Enter
@@ -405,9 +406,15 @@ palette_answer_here :: proc(q: Palette_Question, a: ^Palette_Answer) -> bool {
 		a^ = {}
 		return false
 	}
-	st := &p.states.data[i]
+	st   := &p.states.data[i]
+	snap := palette_snapshot_take(q.source, a, st.version, st.language, st.query, st.place)
+	if snap == nil {
+		palette_answer_free(a)
+		st.asked, st.reading, st.failed = 0, false, true
+		return false
+	}
 	if st.snap != nil { palette_snapshot_release(st.snap) }
-	st.snap = palette_snapshot_take(q.source, a, st.version, st.language, st.query, st.place)
+	st.snap = snap
 	st.asked, st.reading, st.failed = 0, false, false
 	fm_memory.free(st.error, os.heap_allocator())
 	st.error      = ""
@@ -760,29 +767,28 @@ Palette_End_Kind :: enum u8 { Answer, Error, Drop }
 
 @(private = "file")
 Palette_End :: struct {
-	q:       Palette_Question,
-	kind:    Palette_End_Kind,
-	answer:  Palette_Answer,
-	message: string, // (heap)
+	delivery: ^Task_Reply,
+	q:        Palette_Question,
+	kind:     Palette_End_Kind,
+	answer:   Palette_Answer,
+	message:  string, // (heap)
 }
 
 // Posts the end to the link's window. A window gone (its box shut, its queue closed) refuses it: the handle is let go
 // of and the answer freed here, so nothing is left behind at a program's end.
 @(private = "file")
 palette_end_post :: proc(q: Palette_Question, kind: Palette_End_Kind, a: ^Palette_Answer, message: string) {
-	heap := os.heap_allocator()
-	e := fm_memory.new(Palette_End, heap) or {
-		if a != nil { palette_answer_free(a) }
-		palette_link_release(q.link)
-		return
-	}
+	heap     := os.heap_allocator()
+	e        := q.response
+	delivery := e.delivery
 	e^        = {.q, .kind, message = (strings.clone(message, heap) or_else "")}
-	e.q.query = "" // (the palette's string: it can be gone by then)
+	e.q.response = nil
+	e.q.query    = "" // (the palette's string: it can be gone by then)
 	if a != nil {
 		e.answer = a^
 		a^       = {}
 	}
-	task_link_post(q.link.box, palette_end_run, e, proc(d: rawptr) {
+	task_reply_post(delivery, palette_end_run, e, proc(d: rawptr) {
 			e := (^Palette_End)(d)
 			palette_link_release(e.q.link)
 			palette_end_free(e)
@@ -814,6 +820,10 @@ palette_end_free :: proc(e: ^Palette_End) {
 @(private = "file")
 palette_question_end :: proc(q: Palette_Question) -> (p: ^Command_Palette, state: int, ok: bool) {
 	if q.link == nil do return nil, -1, false
+	if q.response != nil {
+		task_reply_release(q.response.delivery)
+		fm_memory.free(q.response, os.heap_allocator())
+	}
 	p = q.link.p
 	palette_link_release(q.link)
 	if p == nil do return nil, -1, false
@@ -914,20 +924,30 @@ palette_ask :: proc(p: ^Command_Palette) {
 		place := src.searches ?p.prefix: .None
 		if s := st.snap; s != nil && s.version == src.version && s.language == language && s.query == query && s.place == place { continue }
 		if (st.asked != 0 || st.failed) && st.version == src.version && st.language == language && st.query == query && st.place == place { continue }
+		heap     := os.heap_allocator()
+		response := fm_memory.new(Palette_End, heap) or { gs().anim_busy = true; return }
+		response.delivery = task_reply_reserve(link.box)
+		if response.delivery == nil { fm_memory.free(response, heap); gs().anim_busy = true; return }
+		owned := strings.clone(query, heap) or {
+			task_reply_release(response.delivery)
+			fm_memory.free(response, heap)
+			gs().anim_busy = true
+			return
+		}
 		p.serial += 1
 		st.asked, st.reading, st.failed, st.version, st.language, st.place = p.serial, true, false, src.version, language, place
-		fm_memory.free(st.query, os.heap_allocator())
-		st.query = (strings.clone(query, os.heap_allocator()) or_else "")
+		fm_memory.free(st.query, heap)
+		st.query = owned
 		p.asks  += 1
 		intrinsics.atomic_add(&link.refs, 1) // (the question's handle)
-		src.read(p, src, {.link, source = src, serial = st.asked, prefix = p.prefix, query = st.query})
+		src.read(p, src, {.link, .response, source = src, serial = st.asked, prefix = p.prefix, query = st.query})
 	}
 }
 
 // An answer taken as a snapshot: its arena and items moved in, the source's flags copied beside them (a few strings).
 @(private = "file")
 palette_snapshot_take :: proc(src: ^Palette_Source, a: ^Palette_Answer, version: u64, language: u32, query: string, place: Palette_Prefix) -> ^Palette_Snapshot {
-	snap := (fm_memory.new(Palette_Snapshot, os.heap_allocator()) or_else nil)
+	snap := fm_memory.new(Palette_Snapshot, os.heap_allocator()) or { return nil }
 	snap.arena, snap.items = a.arena, a.items
 	a^  = {}
 	al := ui_arena_allocator(&snap.arena)
