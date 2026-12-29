@@ -2,6 +2,9 @@
 // window needed), in both blend spaces.   ./build/run_tests layers
 #module layers_test
 
+#import "base:target"
+#import "std:memory"
+#import "std:os"
 #import "std:testing"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
@@ -197,6 +200,71 @@ empty_layer_falls_back :: proc(t: ^testing.T) {
 		testing.expect(t, f.dc.layers.count == 0)
 		p := px(img, 5, 5)
 		testing.expectf(t, p[0] == 255 && abs(p[1] - half_over_white(space)) <= 2, "{}: faded with push_alpha: {}", (proc "contextless" (_v: render.Blend_Space) -> string { #partial switch _v { case .Linear: return "Linear"; case .Srgb: return "Srgb"; }; return "" })(space), fmt.to_string("[{}, {}, {}, {}]", p[0], p[1], p[2], p[3]))
+	}
+}
+
+// An export can finish several tiles in one frame and consume them in a different order.
+@(test)
+offscreen_annotation_tiles :: proc(t: ^testing.T) {
+	f: Fx
+	if !testing.expect(t, render.init_offscreen(&f.r, SIZE, software = target.OS != .Darwin), "create the renderer") do return
+	defer render.destroy(&f.r)
+	draw.init(&f.dc, &f.r, &f.fonts)
+	defer draw.destroy(&f.dc)
+	tex := render.create_texture_rgba(&f.r, 2, 2, mips = false)
+	if !testing.expect(t, tex != 0, "create the source image") do return
+	defer render.destroy_texture(&f.r, tex)
+	source := []u8 {0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255, 0, 255}
+	render.update_texture_rgba(&f.r, tex, 0, 0, 2, 2, source)
+	draw.begin_frame(&f.dc, {f32(SIZE.x), f32(SIZE.y)})
+	render.frame_begin(&f.r, {1, 1, 1, 1})
+	ids: [2]render.Readback_Id
+
+	for i in 0..<len(ids) {
+		if !draw.offscreen_begin(&f.dc, SIZE) do break
+		if i == 0 {
+			draw.image(&f.dc, tex, {{0, 0}, {64, 64}})
+			draw.rect(&f.dc, {{16, 16}, {48, 48}}, RED)
+		} else {
+			draw.rect(&f.dc, {{16, 16}, {48, 48}}, {0, 0, 1, 0.5})
+		}
+		ids[i] = draw.offscreen_end(&f.dc)
+	}
+
+	draw.end_frame(&f.dc)
+	render.frame_end(&f.r)
+	// A later edit must leave the submitted image unchanged.
+	replacement: [16]u8
+	render.update_texture_rgba(&f.r, tex, 0, 0, 2, 2, replacement)
+	scene := render.read_pixels(&f.r, context.temp_allocator)
+	if testing.expect(t, len(scene) == SIZE.x * SIZE.y * 4, "read the visible frame") {
+		testing.expect(t, close_px(px(scene, 32, 32), {255, 255, 255, 255}), "tiles stay outside the visible frame")
+	}
+
+	for id, i in [ids[1], ids[0]] {
+		if !testing.expect(t, id != 0, "record the tile") do continue
+		defer render.readback_release(&f.r, id)
+		start := time.monotonic_now()
+
+		for {
+			pixels, size, status := render.readback_poll(&f.r, id, os.heap_allocator())
+			defer if pixels != nil { memory.free_slice(pixels, os.heap_allocator()) }
+			if status == .Pending && time.monotonic_since(start) < READBACK_LIMIT {
+				thread.yield()
+				continue
+			}
+			testing.expect_value(t, status, render.Capture_Status.Ready)
+			testing.expect_value(t, size, [2]int {SIZE.x, SIZE.y})
+			if !testing.expect(t, len(pixels) == SIZE.x * SIZE.y * 4) do break
+			if i == 0 {
+				testing.expect(t, close_px(px(pixels, 8, 8), {0, 0, 0, 0}), "transparent background")
+				testing.expect(t, close_px(px(pixels, 32, 32), {0, 0, 255, 128}), "straight blue and half alpha")
+			} else {
+				testing.expect(t, close_px(px(pixels, 8, 8), {0, 255, 0, 255}), "source image")
+				testing.expect(t, close_px(px(pixels, 32, 32), {255, 0, 0, 255}), "annotation over image")
+			}
+			break
+		}
 	}
 }
 

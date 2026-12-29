@@ -15,6 +15,17 @@ Use `render.init_offscreen` for a BGRA8 framebuffer. Keep the `software` and `ha
 Use `render.read_pixels` to read RGBA8 bytes from the Metal texture after the copy completes.
 Run readback on the renderer's worker thread. Readback waits up to five seconds for the command.
 
+## Export an annotated image
+
+Call `draw.offscreen_begin` for each tile. Draw the image and its annotations, then save the ID from `draw.offscreen_end`.
+After the frame, call `render.readback_poll` with each ID. If it returns `.Pending`, try again on a later frame.
+On `.Ready`, the caller owns straight RGBA8 pixels in sRGB, including alpha. Release unused IDs with `render.readback_release`.
+Pass `os.heap_allocator()` to `render.readback_poll` on the interface thread to take ownership without copying the tile.
+Free the pixels with the same allocator. Use other allocators only on a worker.
+
+`render.acquire_readback_target` reserves a target for this operation. Metal uses the CPU rasterizer for these targets.
+The visible frame and the exported tiles have separate contents. If a tile requires an unsupported effect, discard the export.
+
 Metal currently redraws the whole frame. It draws atlas and Slug text with grayscale antialiasing.
 It does not support GPU layers, filters, retained pictures or custom shaders yet.
 When the CPU rasterizer skips an unsupported command, Metal still presents the clear and the commands that ran.

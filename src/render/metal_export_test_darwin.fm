@@ -1,0 +1,95 @@
+#+build darwin
+#module render
+
+api :: #import "std:sys/darwin/metal"
+time :: #import "std:temporal"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+@(test)
+metal_export_pinned_texels_survive_partial_upload :: proc(t: ^testing.T) {
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { 2, 1 }, space = .Srgb), init_failure_text(&r)) do return
+	defer destroy(&r)
+	tex := create_texture_rgba(&r, 2, 1)
+	if !testing.expect(t, tex != 0, "allocate a CPU texture") do return
+	update_texture_rgba(&r, tex, 0, 0, 2, 1, []u8 {255, 0, 0, 255, 0, 0, 255, 255})
+	old := r.metal.texels.data[int(tex)]
+	_    = old.references.add(1, .Relaxed)
+	defer metal_export_texels_drop(old)
+
+	update_texture_rgba(&r, tex, 0, 0, 1, 1, []u8 {0, 255, 0, 255})
+	new := r.metal.texels.data[int(tex)]
+	if !testing.expect(t, new != nil && new != old, "an export retains the old allocation") do return
+	expect_metal_pixel(t, new.pixels, 2, 0, 0, {0, 255, 0, 255})
+	expect_metal_pixel(t, new.pixels, 2, 1, 0, {0, 0, 255, 255})
+	destroy_texture(&r, tex)
+	expect_metal_pixel(t, old.pixels, 2, 0, 0, {255, 0, 0, 255})
+}
+
+@(test)
+metal_export_failed_and_abandoned_tiles_are_independent :: proc(t: ^testing.T) {
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { 4, 3 }), init_failure_text(&r)) do return
+	defer destroy(&r)
+	frame_begin(&r, {0, 0, 0, 1})
+	ids: [4]Readback_Id
+	layers: [4]Layer
+	ops: [8]Op
+	batches: [12]Batch
+
+	for &id, i in ids {
+		tex := acquire_readback_target(&r, 4, 3)
+		if !testing.expect(t, tex != 0, "allocate a CPU tile") do return
+		if i == 1 { testing.expect_value(t, acquire_target(&r, 2, 2), Texture(0)) }
+		layers[i] = {tex, size = {4, 3}, space = .Linear}
+		id        = readback_new(&r)
+		if !testing.expect(t, id != 0, "allocate a readback id") do return
+		ops[2 * i]         = {kind = .Clear, dst = tex}
+		ops[2 * i + 1]     = {kind = .Read, source = i + 1, box = {0, 0, 4, 3}, readback = id}
+		batches[3 * i]     = {op = 2 * i + 1}
+		batches[3 * i + 1] = {target = i + 1, clip = {0, 0, 4, 3}, count = 1}
+		batches[3 * i + 2] = {op = 2 * i + 2}
+		release_target(&r, tex)
+	}
+
+	_, _, status_before := readback_poll(&r, ids[2], os.heap_allocator())
+	testing.expect_value(t, status_before, Capture_Status.Pending)
+	readback_release(&r, ids[0])
+
+	green :: [4]f32 {0, 1, 0, 0.5}
+	instances := [1]Rect_Inst {{dst = {1, 0, 3, 2}, colors = {green, green, green, green}, flags = FLAG_PLAIN}}
+	frame_submit(&r, {insts = instances[:], batches = batches[:], ops = ops[:], layers = layers[:]})
+	readback_release(&r, ids[3])
+
+	for id in ([3]Readback_Id { ids[0], ids[1], ids[3] }) {
+		pixels, _, status := readback_poll(&r, id, os.heap_allocator())
+		defer memory.free(pixels, os.heap_allocator())
+		testing.expect_value(t, status, Capture_Status.Failed)
+	}
+
+	pixels, size, status := metal_export_test_wait(&r, ids[2])
+	defer memory.free(pixels, os.heap_allocator())
+	if !testing.expect_value(t, status, Capture_Status.Ready) do return
+	if !testing.expect_value(t, size, [2]int { 4, 3 }) do return
+	expect_metal_pixel(t, pixels, 4, 0, 0, {})
+	expect_metal_pixel(t, pixels, 4, 1, 1, {0, 255, 0, 128})
+	_, _, consumed := readback_poll(&r, ids[2], os.heap_allocator())
+	testing.expect_value(t, consumed, Capture_Status.Failed)
+}
+
+@(private)
+metal_export_test_wait :: proc(r: ^Renderer, id: Readback_Id) -> ([]u8, [2]int, Capture_Status) {
+	timeout :: 5 * time.Second
+	start := time.monotonic_now()
+
+	for _ in 0..<5000 {
+		pixels, size, status := readback_poll(r, id, os.heap_allocator())
+		if status != .Pending do return pixels, size, status
+		if time.monotonic_since(start) >= timeout do break
+		_ = api.usleep(1000)
+	}
+
+	return nil, {}, .Pending
+}

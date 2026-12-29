@@ -5,6 +5,7 @@
 thread :: #import "std:threads"
 turn :: #import "../turn"
 #import "std:collections"
+#import "std:memory"
 #import "../slug"
 
 // The CPU rasteriser of Cpu_Stage (src/md/infrastructure/cpu-first-frames.md): a frame's instances
@@ -45,6 +46,12 @@ Cr_Globals :: struct {
 }
 
 @(private)
+Cr_Texture :: struct {
+	pixels: []u8,
+	data:   Texture_Data,
+}
+
+@(private)
 Cr :: struct {
 	r:     ^Renderer,
 	f:     ^Frame_Data,
@@ -53,13 +60,13 @@ Cr :: struct {
 	w, h:  int,
 	exact: bool,
 	rows:  [2]int, // the band this state draws: [first, end)
+	target, pixel_row: int, // px starts at this row of the target
+	textures: []Cr_Texture, // owned texture snapshots for the export worker
+	rgba:     [][4]u8, // export destination, straight sRGB
 }
 
-// Draws `f` into the CPU frame (cpu_frame_begin cleared it). The frame's own target only: false when something was
-// left out.
 @(private)
-cpu_raster_frame :: proc(r: ^Renderer, f: Frame_Data) -> (exact: bool) {
-	f  := f
+cr_globals :: proc(r: ^Renderer, space: Blend_Space, subpixel: bool) -> Cr_Globals {
 	sm := clamp(r.corner_smoothing, 0, 1)
 	tg: f32
 	switch r.text.curve {
@@ -67,24 +74,37 @@ cpu_raster_frame :: proc(r: ^Renderer, f: Frame_Data) -> (exact: bool) {
 	case .Srgb: tg = -1
 	case .Power: tg = max(r.text.gamma, TEXT_GAMMA_MIN)
 	}
-	g := Cr_Globals {
+	return {
 		corner_n = 2 + CORNER_N_SMOOTHING * sm, corner_boost = 1 + CORNER_BOOST_SMOOTHING * sm,
-		space = u32(r.space), text_gamma = tg, text_contrast = r.text.contrast,
+		space = u32(space), text_gamma = tg, text_contrast = r.text.contrast,
 		text_exponent = max(r.text.coverage_exponent, TEXT_COVERAGE_EXPONENT_MIN),
-		dual       = f.subpixel,
-		dual_atlas = f.subpixel,
+		dual = subpixel, dual_atlas = subpixel,
 	}
+}
+
+// Draws the window target into the CPU frame. cpu_frame_begin cleared it.
+@(private)
+cpu_raster_frame :: proc(r: ^Renderer, f: Frame_Data) -> bool {
+	f    := f
 	w, h := r.size.x, r.size.y
 	if r.cpu.frame.count < w * h || w <= 0 || h <= 0 do return false
+	if r.cpu.cores == 0 { r.cpu.cores = os.processor_count() }
+	return cr_bands({.r, f = &f, g = cr_globals(r, r.space, f.subpixel), px = collections.to_slice(&r.cpu.frame), .w, .h}, r.cpu.cores)
+}
+
+@(private)
+cr_bands :: proc(target: Cr, cores: int) -> (exact: bool) {
+	h := target.h
 	// Bands of rows, one thread each: every band draws every instance clipped to its rows, so each pixel gets its
 	// instances in their order. A frame of a few hundred thousand pixels takes milliseconds a band.
-	if r.cpu.cores == 0 { r.cpu.cores = os.processor_count() } // (once: the stage's first frame, or the shadow's)
-	bands := clamp(min(r.cpu.cores, CR_BANDS_MAX), 1, max(h / CR_BAND_MIN_ROWS, 1))
+	bands := clamp(min(cores, CR_BANDS_MAX), 1, max(h / CR_BAND_MIN_ROWS, 1))
 	states: [CR_BANDS_MAX]Cr
 	threads: [CR_BANDS_MAX]^thread.Thread
 
 	for i in 0..<bands {
-		states[i] = Cr {.r, f = &f, .g, px = collections.to_slice(&r.cpu.frame), .w, .h, exact = true, rows = {h * i / bands, h * (i + 1) / bands}}
+		states[i]       = target
+		states[i].exact = true
+		states[i].rows  = {h * i / bands, h * (i + 1) / bands}
 		if i > 0 { threads[i] = thread.create_and_start_with_poly_data(&states[i], cr_band_run) }
 	}
 
@@ -103,26 +123,75 @@ cpu_raster_frame :: proc(r: ^Renderer, f: Frame_Data) -> (exact: bool) {
 @(private) CR_BANDS_MAX :: 8
 @(private) CR_BAND_MIN_ROWS :: 32
 
-// One band's rows of the frame (Cr.rows): every batch of the frame target, in order.
 @(private)
 cr_band_run :: proc(s: ^Cr) {
+	if s.rgba == nil { cr_paint_band(s) } else { cr_export_band(s) }
+}
+
+// Write straight RGBA from bounded scratch rows. A 4096² tile needs no full-size float buffer.
+@(private)
+cr_export_band :: proc(s: ^Cr) {
+	heap         := os.heap_allocator()
+	last         := s.rows[1]
+	scratch, err := memory.make_slice_non_zeroed([4]f32, min(last - s.rows[0], CR_BAND_MIN_ROWS) * s.w, heap)
+	if err != .None { s.exact = false; return }
+	defer memory.free(scratch, heap)
+	s.px   = scratch
+	space := Blend_Space(s.g.space)
+	prev: [4]f32
+	color: [4]u8
+
+	for y := s.rows[0]; y < last; y += CR_BAND_MIN_ROWS {
+		end := min(y + CR_BAND_MIN_ROWS, last)
+		n   := (end - y) * s.w
+
+		for &pixel in scratch[:n] { pixel = {} }
+
+		s.rows      = {y, end}
+		s.pixel_row = y
+		cr_paint_band(s)
+		if !s.exact do return
+		out := s.rgba[y * s.w:][:n]
+
+		for pixel, i in scratch[:n] {
+			if pixel != prev {
+				color[0], color[1], color[2], color[3] = straight_srgb(pixel, space)
+				prev = pixel
+			}
+			out[i] = color
+		}
+	}
+}
+
+@(private)
+cr_paint_band :: proc(s: ^Cr) {
 	f := s.f
 
 	for b in f.batches {
 		if b.op > 0 {
+			if s.target > 0 do continue
 			op := f.ops[b.op - 1]
+			#if HAS_METAL { if op.kind == .Read && op.source > 0 do continue }
 			if op.kind != .Clear && op.kind != .Mips { s.exact = false }
 			continue
 		}
 		if b.count == 0 do continue
-		if b.target != 0 || b.replay > 0 || b.app > 0 || b.backdrop != 0 { s.exact = false; continue }
+		if b.target != s.target {
+			#if !HAS_METAL { s.exact = false }
+			continue
+		}
+		if b.replay > 0 || b.app > 0 || b.backdrop != 0 { s.exact = false; continue }
+		if b.first < 0 || b.count < 0 || b.first > len(f.insts) || b.count > len(f.insts) - b.first {
+			s.exact = false
+			continue
+		}
 		rc := [4]int {
 			int(clamp(b.clip.x, 0, f32(s.w))), int(clamp(b.clip.y, 0, f32(s.h))),
 			int(clamp(b.clip.z, 0, f32(s.w))), int(clamp(b.clip.w, 0, f32(s.h))),
 		}
 		rc[1], rc[3] = max(rc[1], s.rows[0]), min(rc[3], s.rows[1])
 		if rc[2] <= rc[0] || rc[3] <= rc[1] do continue
-		end := min(b.first + b.count, len(f.insts))
+		end := b.first + b.count
 
 		for i in b.first..<end {
 			inst := &f.insts[i]
@@ -574,6 +643,11 @@ cr_rrect_coverage :: proc "contextless" (p: [2]f32, rect, radii: [4]f32, dpx, dp
 @(private)
 cr_texels :: proc "contextless" (s: ^Cr, t: Texture) -> (texels: []u8, td: ^Texture_Data) {
 	r := s.r
+	if r == nil {
+		if int(t) <= 0 || int(t) >= len(s.textures) do return nil, nil
+		texture := &s.textures[int(t)]
+		return texture.pixels, &texture.data
+	}
 	if int(t) <= 0 || int(t) >= r.textures.count || int(t) >= r.cpu.texels.count { return nil, nil }
 	return r.cpu.texels.data[int(t)], &r.textures.data[int(t)]
 }
@@ -639,6 +713,7 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 	kind  := u32(inst.use_tex + 0.5)
 	flags := inst.flags
 	if flags & (FLAG_PROJECT | FLAG_BLEND | FLAG_LAYER | FLAG_SCREEN) != 0 { s.exact = false; return }
+	if s.target > 0 && (flags & (FLAG_MATRIX | FLAG_SCALED) != 0 || kind > KIND_SLUG) { s.exact = false; return }
 	dst  := inst.dst
 	size := ([2]f32 {dst[2], dst[3]}) - ([2]f32 {dst[0], dst[1]})
 	if size.x == 0 || size.y == 0 do return
@@ -723,7 +798,7 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 	rin    := min(max(max(inst.radii.x, inst.radii.y, inst.radii.z, inst.radii.w) - inst.border, 0) * shape_boost, max(min(bx, by), 0))
 
 	for y in y0..<y1 {
-		row := s.px[y * s.w:]
+		row := s.px[(y - s.pixel_row) * s.w:]
 
 		for x in x0..<x1 {
 			screen := [2]f32 {f32(x) + 0.5, f32(y) + 0.5}
@@ -1090,7 +1165,7 @@ cr_slug :: proc(s: ^Cr, inst: ^Rect_Inst, rc: [4]int) {
 	dual := g.dual
 
 	for y in y0..<y1 {
-		row := s.px[y * s.w:]
+		row := s.px[(y - s.pixel_row) * s.w:]
 
 		for x in x0..<x1 {
 			screen := [2]f32 {f32(x) + 0.5, f32(y) + 0.5}

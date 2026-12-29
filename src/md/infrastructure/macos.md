@@ -70,6 +70,10 @@ comparing the submitted pixels with the visible window's client area from Window
 Capture only Hello's own window. A blank image or GPU completion alone cannot pass.
 Keep Bento as the shader source. Check actual output pixels as well as command completion.
 
+An offscreen export needs straight RGBA with alpha, independent of the visible window and its opaque screenshot.
+Keep each tile separate until `readback_poll` consumes it. Reject incomplete tiles to prevent missing annotations in an export.
+Reserve targets for readback separately. Advertising general layer support also enables visible effects that the CPU rasterizer cannot draw.
+
 Capture the final Metal texture in the same command buffer as the draw. A screenshot must include
 the Bento pass and must never wait for the GPU on the interface thread. An abandoned ticket can
 outlive a surface switch. Keep its GPU resources alive independently of the caller.

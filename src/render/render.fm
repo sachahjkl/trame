@@ -395,13 +395,32 @@ Texture_Data :: struct {
 	mip_count: int,
 	canvas:    u8, // RGBA, 2D canvas: 0 not a canvas texture, else a CANVAS_TEX_* (see canvas_texture_objects)
 	version:   u64, // texture_version: a stamp of the renderer's, new at creation and at each write of its texels
+	metal_export: int, // one-based slot of a Metal readback target in the current recording
 }
 
 @(private)
 Metal_Device :: struct {
 	gpu, queue, pipeline: rawptr,
-	name:     [256]u8,
-	name_len: int,
+	name:        [256]u8,
+	name_len:    int,
+	exports:     collections.Array(Metal_Export_Target),
+	export_open: int, // one-based index of the open export target
+	texels:      collections.Array(^Metal_Export_Texels),
+}
+
+@(private)
+Metal_Export_Target :: struct {
+	tex:         Texture,
+	parent:      int,
+	first_batch: int, // zero until the Clear has run
+	incomplete:  bool,
+}
+
+// The renderer and each export job hold references to the texels they use.
+@(private)
+Metal_Export_Texels :: struct {
+	references: Atomic(i32),
+	pixels:     []u8,
 }
 
 // CAMetalLayer supports at most three drawables on macOS.
@@ -787,6 +806,11 @@ Target_Format :: enum u8 {
 // is out of range or the device refuses (draw then falls back to per-primitive alpha).
 acquire_target :: proc(r: ^Renderer, w, h: int) -> Texture { return acquire_pooled(r, w, h, false) }
 
+// Acquires a target for a transparent offscreen render followed by a readback.
+acquire_readback_target :: proc(r: ^Renderer, w, h: int) -> Texture {
+	#if HAS_METAL { return metal_export_open(r, { w, h }) } else { return acquire_target(r, w, h) }
+}
+
 // acquire_target with a full mip chain (fp16): drawn into at level 0, then filled by an Op_Kind.Mips recorded after the last
 // draw into it. 0 also when the device cannot generate mips for the format: the caller falls back to acquire_target.
 acquire_target_mips :: proc(r: ^Renderer, w, h: int) -> Texture { return acquire_pooled(r, w, h, false, false, true) }
@@ -813,6 +837,7 @@ acquire_snapshot :: proc(r: ^Renderer, w, h: int, target: int) -> Texture {
 // texture is not affected (unkeep_target hands it back).
 release_target :: proc(r: ^Renderer, t: Texture) {
 	if t == 0 do return
+	#if HAS_METAL { if metal_export_close(r, t) do return }
 
 	for &p in collections.to_slice(&r.targets) { if p.tex == t { if !p.kept { p.used = false }; return } }
 }
@@ -844,7 +869,12 @@ targets_generation :: proc(r: ^Renderer) -> u64 { return r.targets_gen }
 @(private)
 acquire_pooled :: proc(r: ^Renderer, w, h: int, snapshot: bool, unorm: bool = false, mips: bool = false) -> Texture {
 	// (the CPU stage has no layers: trame:draw draws a layer's content plainly, with its alpha, when it gets none)
-	#if HAS_METAL { return 0 }
+	#if HAS_METAL {
+		if r.metal.export_open != 0 && w > 0 && h > 0 {
+			r.metal.exports.data[r.metal.export_open - 1].incomplete = true
+		}
+		return 0
+	}
 	if cpu_stage_active(r) do return 0
 	if w <= 0 || h <= 0 || w > max_texture_size(r) || h > max_texture_size(r) { return 0 }
 	if mips && (snapshot || unorm || (w <= 1 && h <= 1)) do return 0

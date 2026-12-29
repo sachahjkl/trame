@@ -1,0 +1,257 @@
+#module render
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+
+@(private)
+Metal_Export_Result :: struct {
+	references: Atomic(i32), // the readback slot and the export job
+	ready:      Atomic(bool),
+	pixels:     [][4]u8,
+}
+
+@(private)
+Metal_Export_Tile :: struct {
+	result:     ^Metal_Export_Result,
+	size:       [2]int,
+	space:      Blend_Space,
+	target:     int,
+	first, end: int,
+}
+
+@(private)
+Metal_Export_Job :: struct {
+	frame:    Frame_Data,
+	globals:  [Blend_Space]Cr_Globals,
+	tiles:    collections.Array(Metal_Export_Tile),
+	textures: []Cr_Texture,
+	retained: []^Metal_Export_Texels,
+}
+
+// An export target needs a recording handle, not a Metal texture. Never reuse that handle in the same frame.
+@(private)
+metal_export_open :: proc(r: ^Renderer, size: [2]int) -> Texture {
+	if !has_device(r) || r.lost || !metal_size_valid(size) do return 0
+	m     := &r.metal
+	index := m.exports.count + 1
+	if collections.array_reserve(&m.exports, index) != .None do return 0
+	if r.free_textures.count == 0 && collections.array_reserve(&r.textures, r.textures.count + 1) != .None do return 0
+	tex := add_texture(r, Texture_Data {w = size.x, h = size.y, size = max(size.x, size.y), kind = .Target, metal_export = index})
+	_    = collections.append(&m.exports, {tex, parent = m.export_open})
+	m.export_open = index
+	return tex
+}
+
+@(private)
+metal_export_slot :: proc(r: ^Renderer, tex: Texture) -> ^Metal_Export_Target {
+	if int(tex) <= 0 || int(tex) >= r.textures.count do return nil
+	index := r.textures.data[int(tex)].metal_export
+	if index == 0 do return nil
+	return &r.metal.exports.data[index - 1]
+}
+
+@(private)
+metal_export_close :: proc(r: ^Renderer, tex: Texture) -> bool {
+	slot := metal_export_slot(r, tex)
+	if slot == nil do return false
+	if index := r.metal.export_open; index > 0 && r.metal.exports.data[index - 1].tex == tex {
+		r.metal.export_open = slot.parent
+	}
+	return true
+}
+
+@(private)
+metal_export_submit :: proc(r: ^Renderer, f: Frame_Data) {
+	m := &r.metal
+	if m.exports.count == 0 do return
+	defer {
+		for slot in collections.to_slice(&m.exports) { destroy_texture(r, slot.tex) }
+
+		collections.clear(&m.exports)
+		m.export_open = 0
+	}
+	if r.lost do return
+	heap   := os.heap_allocator()
+	job, _ := memory.new(Metal_Export_Job, heap)
+	if job == nil do return
+	job.tiles = collections.array_make(Metal_Export_Tile, 0, heap)
+	queued   := false
+	defer if !queued { metal_export_job_drop(job) }
+
+	for batch, index in f.batches {
+		if batch.op <= 0 || batch.op > len(f.ops) do continue
+		op := f.ops[batch.op - 1]
+		if op.kind == .Read {
+			metal_export_read(r, job, f, op, index)
+		} else if slot := metal_export_slot(r, op.dst); slot != nil {
+			if op.kind == .Clear {
+				slot.first_batch = index + 1
+			} else {
+				slot.incomplete = true
+			}
+		}
+	}
+
+	if job.tiles.count == 0 do return
+	queue := metal_global_queue(METAL_DISPATCH_DEFAULT, 0)
+	if queue == nil || !metal_export_snapshot(r, job, f) do return
+	queued = true
+	metal_dispatch(queue, job, metal_export_run)
+}
+
+@(private)
+metal_export_read :: proc(r: ^Renderer, job: ^Metal_Export_Job, f: Frame_Data, op: Op, end: int) {
+	if op.source <= 0 || op.source > len(f.layers) do return
+	layer  := f.layers[op.source - 1]
+	target := metal_export_slot(r, layer.tex)
+	if target == nil || target.incomplete || target.first_batch == 0 do return
+	s := readback_slot(u32(op.readback))
+	if s == nil || s.renderer != r.id || s.phase != .Asked do return
+	td := &r.textures.data[int(layer.tex)]
+	if layer.size != ([2]int { td.w, td.h }) || layer.origin != ([2]f32 {}) do return
+	// draw.offscreen_end reads the full tile, whose origin is always zero.
+	if op.box != ([4]i32 { 0, 0, i32(td.w), i32(td.h) }) do return
+	heap        := os.heap_allocator()
+	result, err := memory.new(Metal_Export_Result, heap)
+	if err != .None do return
+	tile := Metal_Export_Tile {.result, size = layer.size, space = layer.space, target = op.source, first = target.first_batch, .end}
+	if collections.append(&job.tiles, tile) != .None {
+		memory.free(result, heap)
+		return
+	}
+	result.references.store(2, .Relaxed)
+	s.size, s.metal_result, s.phase = layer.size, result, .Copied
+}
+
+// Draw owns these tables until the next frame. The worker must only use its copies and the pinned texture bytes.
+@(private)
+metal_export_snapshot :: proc(r: ^Renderer, job: ^Metal_Export_Job, f: Frame_Data) -> bool {
+	heap := os.heap_allocator()
+	fail: memory.Allocator_Error
+	job.frame.insts, fail = slice.clone(f.insts, heap)
+	if fail != .None do return false
+	job.frame.batches, fail = slice.clone(f.batches, heap)
+	if fail != .None do return false
+	job.frame.xforms, fail = slice.clone(f.xforms, heap)
+	if fail != .None do return false
+	job.frame.clips, fail = slice.clone(f.clips, heap)
+	if fail != .None do return false
+	job.frame.points, fail = slice.clone(f.points, heap)
+	if fail != .None do return false
+	job.frame.grads, fail = slice.clone(f.grads, heap)
+	if fail != .None do return false
+	job.frame.slug_curves, job.frame.slug_bands = f.slug_curves, f.slug_bands
+	job.textures, fail = memory.make_slice(Cr_Texture, r.textures.count, heap)
+	if fail != .None do return false
+	job.retained, fail = memory.make_slice(^Metal_Export_Texels, r.textures.count, heap)
+	if fail != .None do return false
+	job.globals[.Linear] = cr_globals(r, .Linear, false)
+	job.globals[.Srgb]   = cr_globals(r, .Srgb, false)
+
+	for tile in collections.to_slice(&job.tiles) {
+		for b in f.batches[tile.first:tile.end] {
+			if b.op != 0 || b.target != tile.target do continue
+			metal_export_pin(job, r, b.tex)
+			metal_export_pin(job, r, b.image)
+		}
+	}
+
+	metal_export_pin(job, r, f.slug_curves)
+	metal_export_pin(job, r, f.slug_bands)
+	return true
+}
+
+@(private)
+metal_export_pin :: proc(job: ^Metal_Export_Job, r: ^Renderer, tex: Texture) {
+	index := int(tex)
+	if index <= 0 || index >= r.metal.texels.count || index >= len(job.retained) || job.retained[index] != nil do return
+	backing := r.metal.texels.data[index]
+	if backing == nil do return
+	_ = backing.references.add(1, .Relaxed)
+	job.retained[index] = backing
+	job.textures[index] = {backing.pixels, r.textures.data[index]}
+}
+
+@(private)
+metal_export_run :: proc "c" (data: rawptr) {
+	push_context () {
+		job := (^Metal_Export_Job)(data)
+		defer metal_export_job_drop(job)
+		heap  := os.heap_allocator()
+		cores := os.processor_count()
+
+		for &tile in collections.to_slice(&job.tiles) {
+			result := tile.result
+			if result.references.load(.Acquire) > 1 {
+				w, h        := tile.size.x, tile.size.y
+				pixels, err := memory.make_slice_non_zeroed([4]u8, w * h, heap)
+				if err == .None {
+					frame        := job.frame
+					frame.batches = frame.batches[tile.first:tile.end]
+					if cr_bands({ f = &frame, g = job.globals[tile.space], .w, .h, target = tile.target, textures = job.textures, rgba = pixels }, cores) {
+						result.pixels = pixels
+					} else {
+						memory.free(pixels, heap)
+					}
+				}
+			}
+			result.ready.store(true, .Release)
+			metal_export_result_drop(result)
+			tile.result = nil
+		}
+	}
+}
+
+@(private)
+metal_export_job_drop :: proc(job: ^Metal_Export_Job) {
+	heap := os.heap_allocator()
+
+	for tile in collections.to_slice(&job.tiles) {
+		if tile.result == nil do continue
+		tile.result.ready.store(true, .Release)
+		metal_export_result_drop(tile.result)
+	}
+
+	for backing in job.retained { metal_export_texels_drop(backing) }
+
+	collections.destroy(&job.tiles)
+	memory.free(job.retained, heap)
+	memory.free(job.textures, heap)
+	memory.free(job.frame.insts, heap)
+	memory.free(job.frame.batches, heap)
+	memory.free(job.frame.xforms, heap)
+	memory.free(job.frame.clips, heap)
+	memory.free(job.frame.points, heap)
+	memory.free(job.frame.grads, heap)
+	memory.free(job, heap)
+}
+
+@(private)
+metal_export_result_drop :: proc(result: ^Metal_Export_Result) {
+	if result == nil || result.references.add(-1, .Acq_Rel) != 1 do return
+	heap := os.heap_allocator()
+	memory.free(result.pixels, heap)
+	memory.free(result, heap)
+}
+
+@(private)
+metal_export_poll :: proc(r: ^Renderer, s: ^Readback_Slot, allocator: Allocator) -> (pixels: []u8, size: [2]int, status: Capture_Status) {
+	result := (^Metal_Export_Result)(s.metal_result)
+	if !r.lost && result != nil && !result.ready.load(.Acquire) do return nil, {}, .Pending
+	defer readback_release(r, Readback_Id(s.id))
+	if r.lost || result == nil || result.pixels == nil do return nil, {}, .Failed
+	bytes := memory.slice_to_bytes(result.pixels)
+	heap  := os.heap_allocator()
+	if allocator.procedure == heap.procedure && allocator.data == heap.data {
+		pixels, result.pixels = bytes, nil
+	} else {
+		err: memory.Allocator_Error
+		pixels, err = memory.make_slice_non_zeroed(u8, len(bytes), allocator)
+		if err == .Mode_Not_Implemented { pixels, err = memory.make_slice(u8, len(bytes), allocator) }
+		if err != .None do return nil, {}, .Failed
+		copy(pixels, bytes)
+	}
+	return pixels, s.size, .Ready
+}

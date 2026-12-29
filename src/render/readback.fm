@@ -2,9 +2,8 @@
 
 // Reading back what was drawn into an offscreen target (draw.offscreen_begin / offscreen_end): the frame's steps copy
 // the target into a read-back buffer (Direct3D 12) or a host buffer (Vulkan) where they record it (an Op_Kind.Read),
-// and readback_poll maps the copy once the GPU is done with it. The picture is straight RGBA8 with sRGB values and its
-// alpha: what was drawn over nothing (an element painted alone for a drag image, a capture of one element). Nothing
-// waits: poll after the frame, again later while it says Pending. Both backends give the same picture.
+// and readback_poll maps the copy once the GPU is done with it. Metal rasterizes the offscreen target on the CPU.
+// The backends return straight RGBA8 with sRGB values and keep the alpha. Poll after the frame and again while it says Pending.
 
 #import "std:sync"
 #import "vendor:directx/dxgi"
@@ -29,9 +28,10 @@ Readback_Slot :: struct {
 	vserial: u64,
 	vformat: vk.Format,
 	// Direct3D 12: the READBACK buffer the target is copied into (rows of drow bytes), readable once the GPU ran serial dserial
-	dbuf:    D12_Buffer,
-	drow:    int,
-	dserial: u64,
+	dbuf:         D12_Buffer,
+	drow:         int,
+	dserial:      u64,
+	metal_result: rawptr, // reference to an independent CPU tile, even while the worker is drawing it
 }
 
 @(private)
@@ -59,28 +59,34 @@ readback_new :: proc(r: ^Renderer) -> Readback_Id {
 	// (the process's heap: the table is the process's, and outlives whoever writes in it first. A thread's allocator could be gone by the time the table empties)
 	if (readback_slots.entries == nil) { readback_slots = collections.map_make(u32, ^Readback_Slot, 0, os.heap_allocator()) }
 	s, _ := memory.new(Readback_Slot, os.heap_allocator())
+	if s == nil do return 0
 	s.id, s.renderer = readback_next, r.id
-	_ = collections.set(&readback_slots, s.id, s)
+	if collections.set(&readback_slots, s.id, s) != .None {
+		memory.free(s, os.heap_allocator())
+		return 0
+	}
 	return Readback_Id(s.id)
 }
 
 // After frame_submit: a Read its frame did not run (no target to draw on, a failure halfway) never will.
 @(private)
-readback_frame_done :: proc(f: Frame_Data) {
+readback_frame_done :: proc(r: ^Renderer, f: Frame_Data) {
 	for &op in f.ops {
 		if op.kind != .Read do continue
-		if s := readback_slot(u32(op.readback)); s != nil && s.phase == .Asked { s.phase = .Failed }
+		if s := readback_slot(u32(op.readback)); s != nil && s.renderer == r.id && s.phase == .Asked { s.phase = .Failed }
 	}
 }
 
-// The picture of a readback: straight RGBA8, sRGB values, alpha kept. Pending until the frame ran and the GPU copied;
+// The picture of a readback: straight RGBA8, sRGB values, alpha kept. Pending until the backend finishes the tile;
 // Ready once (the readback is then forgotten); Failed when its frame did not run, the device was lost, or the id is unknown or another
 // renderer's.
+// On Metal, use os.heap_allocator() to take ownership of the worker's pixels without a copy.
 readback_poll :: proc(r: ^Renderer, id: Readback_Id, allocator: Allocator = context.allocator) -> (pixels: []u8, size: [2]int, status: Capture_Status) {
 	s := readback_slot(u32(id))
 	if s == nil || s.renderer != r.id do return nil, {}, .Failed
 	if s.phase == .Failed { readback_release(r, id); return nil, {}, .Failed }
 	if s.phase == .Asked do return nil, {}, .Pending
+	#if HAS_METAL { return metal_export_poll(r, s, allocator) }
 	#if HAS_VULKAN {
 		if is_vulkan(r) {
 			defer vk_validation_flush()
@@ -144,6 +150,7 @@ straight_srgb :: proc(px: [4]f32, space: Blend_Space) -> (u8, u8, u8, u8) {
 readback_release :: proc(r: ^Renderer, id: Readback_Id) {
 	sync.mutex_lock(&readback_lock)
 	s, _ := collections.get(&readback_slots, u32(id))
+	if s != nil && r != nil && s.renderer != r.id { s = nil }
 	if s != nil {
 		_ = collections.remove(&readback_slots, u32(id))
 		if readback_slots.count == 0 { collections.destroy(&readback_slots); readback_slots = {} }
@@ -161,6 +168,7 @@ readback_release :: proc(r: ^Renderer, id: Readback_Id) {
 readback_free_objects :: proc(s: ^Readback_Slot) {
 	#if HAS_VULKAN { vk_buffer_free(&s.vbuf) }
 	#if HAS_D3D12 { d12_buffer_free(&s.dbuf) }
+	#if HAS_METAL { metal_export_result_drop((^Metal_Export_Result)(s.metal_result)) }
 }
 
 // The device of `r` is gone: its copies waiting to be read are lost (their poll says Failed).
@@ -174,6 +182,7 @@ readback_device_lost :: proc(r: ^Renderer) {
 		_ = collections.append(&gone, s^)
 		#if HAS_VULKAN { s.vbuf = {} }
 		#if HAS_D3D12 { s.dbuf = {} }
+		#if HAS_METAL { s.metal_result = nil }
 		s.phase = .Failed
 	}
 
