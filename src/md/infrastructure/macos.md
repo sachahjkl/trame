@@ -111,6 +111,8 @@ Keep the path spelling that Foundation supplies. Its Unicode encoding can differ
 Rewriting a path to a fixed normalization can change its meaning on a mounted volume.
 
 Keep Finder document requests separate from drag events. Deliver each Finder batch to the key window.
+Only Darwin program tests opt into the offscreen Finder injection hook. Keep the definition out of project
+defaults so ordinary builds, tool tests and disk images never acquire it through the test runner.
 Move the pending FIFO to that window by linking its endpoints. A frame consumes at most one batch before
 the occlusion check. Wake the next frame only when a handler and another batch remain after the close decision.
 An assigned batch follows its window when minimized. Unassigned requests wait for the next key window.

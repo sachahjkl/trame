@@ -676,6 +676,11 @@ tables, its character map and a glyph's bytes.
 the working directory) and returns its absolute path; `lucide_names_used(dirs)` and `lucide_codes(source, names)` are its
 steps ([lucide.md](lucide.md)).
 If `build_native` already generated the font, pass `lucide = toolbox.lucide_subset_path()` to `project_defines`.
+
+For program test executables, use `toolbox.program_test_defines(p, target.OS, lucide = lucide, blocking_check = true)`.
+This includes project definitions and enables offscreen Finder injection only on Darwin. Set `blocking_check = false`
+to omit the blocking check independently. `program_test` uses these definitions for filtered and full program tests.
+Keep tool tests and ordinary builds separate from this helper.
 The function returns an absolute path with forward slashes in temporary memory. It returns `""` if the file is absent.
 
 - Every program with a window has a console launcher on Windows: `launcher_path(p)`, `<name>.com` beside `program`.
