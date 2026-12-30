@@ -111,6 +111,7 @@ If a producer can outlive the window, call `target := wake_target_acquire(w)` on
 Check for `nil` before starting the producer. Call `wake_target_signal(target)` from the producer.
 After the last signal, call `wake_target_release(target)` once for each successful acquisition.
 The target retains only the wake resources. It gives the producer no access to the window.
+The window prepares its wake resources at creation. Acquiring a target only increments a reference count.
 
 **Placement** — `outer_rect`, `client_origin`, `move_window`, `get_placement`, `set_placement`. `positions_known(w)`:
 whether the system gives this window its place and the pointer's on the screen (Windows, X11, offscreen: yes; Wayland:
