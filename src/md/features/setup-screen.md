@@ -11,6 +11,11 @@ glance; the eye had nowhere to go first; the vendor was a line of small grey wor
 
 ## Decisions
 
+Registration preserves the user's menu and autostart choices. Only a completed follow check can expose them.
+Some applications never initialize Setup. A missing desktop backend also rules out the Installation page and dialog.
+Messages and language do not depend on installation. The palette must notice a change in visibility even when
+the registry keeps the same entries.
+
 - **A hero, without a frame.** The program's logo large (`HERO_LOGO_EM`, 4.5 em), its name (1.6 em), what it is
   (`Identity.description`), its state as a pill (`ui.pill`, the state's glyph and tone) beside the version, and what
   the state means in one weak sentence under it. A band of the accent's tint fading down carries it: each program's

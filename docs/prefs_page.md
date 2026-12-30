@@ -111,6 +111,10 @@ order among a program's own (theirs have the order 0): General, Appearance and W
 ### Applying them
 
 For native file panels, set `Standard_Defaults.file_dialogs = .System` before registering `.Session`.
+
+`.Session` registers the menu and autostart settings as hidden. `install_follow` shows them only for a managed installed copy.
+On macOS, the settings page and palette omit both switches and the Installation page. `install_open` does nothing.
+Messages and language stay available even when the program skips `install_init`.
 The default is `.Toolkit`. A saved `general.file_dialog` choice takes precedence. Reset restores the application's default.
 
 `standard_apply(prefs, state, targets)` gives every standard preference that is registered, at its default too (a program's own default is its
