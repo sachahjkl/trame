@@ -1,0 +1,80 @@
+#+build darwin
+#module fsx
+
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+time :: #import "std:temporal"
+#import "std:testing"
+
+@(test)
+darwin_watch_paths_include_only_the_root_and_direct_entries :: proc(t: ^testing.T) {
+	root :: "/private/var/folder"
+	testing.expect(t, darwin_watch_path_matches(root, root))
+	testing.expect(t, darwin_watch_path_matches(root, "/private/var/folder/entry"))
+	testing.expect(t, darwin_watch_path_matches(root, "/System/Volumes/Data/private/var/folder/entry"))
+	testing.expect(t, darwin_watch_path_matches("/System/Volumes/Data", "/System/Volumes/Data/entry"))
+	testing.expect(t, !darwin_watch_path_matches(root, "/private/var/folder/child/entry"))
+	testing.expect(t, !darwin_watch_path_matches(root, "/private/var/folder-other/entry"))
+	testing.expect(t, darwin_watch_path_matches("/", "/entry"))
+	testing.expect(t, !darwin_watch_path_matches("/", "/child/entry"))
+	testing.expect(t, darwin_watch_path_matches("/private/var/été", "/private/var/été/entry"))
+	testing.expect(t, !darwin_watch_path_matches("/private/var/été", "/private/var/été-other/entry"))
+}
+
+@(test)
+darwin_watch_batch_keeps_a_loss_marker_and_a_later_root_change :: proc(t: ^testing.T) {
+	root :: "/private/var/folder"
+	paths       := [3]cstring {"/private/var/folder/child/entry", nil, "/path-reported-by-the-system"}
+	flags       := [3]u32 {0x1000, DARWIN_WATCH_RESCAN, DARWIN_WATCH_ROOT_CHANGED}
+	dirty, lost := darwin_watch_classify(root, &paths[0], &flags[0], len(flags))
+	testing.expect(t, dirty && lost)
+
+	dirty, lost = darwin_watch_classify(root, nil, &flags[1], 1)
+	testing.expect(t, dirty && !lost)
+
+	flags[2]    = DARWIN_WATCH_HISTORY_DONE
+	dirty, lost = darwin_watch_classify(root, &paths[2], &flags[2], 1)
+	testing.expect(t, !dirty && !lost)
+
+	paths[2]    = "/private/var/folder"
+	flags[2]    = DARWIN_WATCH_RENAMED
+	dirty, lost = darwin_watch_classify(root, &paths[2], &flags[2], 1)
+	testing.expect(t, dirty && lost)
+
+	paths[0]    = "/private/var/folder/entry"
+	flags[0]    = 0x1000 // kFSEventStreamEventFlagItemModified
+	dirty, lost = darwin_watch_classify(root, &paths[0], &flags[0], 1)
+	testing.expect(t, dirty && !lost)
+}
+
+@(test)
+darwin_watch_batch_deadline_uses_both_quiet_and_max :: proc(t: ^testing.T) {
+	first := time.Monotonic_Instant(time.Second)
+	testing.expect(t, darwin_watch_batch_left(first, first, first) == WATCH_QUIET_MS * time.Millisecond)
+	late := time.Monotonic_Instant(time.Second + (WATCH_MAX_MS - 1) * time.Millisecond)
+	testing.expect(t, darwin_watch_batch_left(first, late, late) == time.Millisecond)
+}
+
+@(test)
+darwin_watch_retained_context_survives_watch_close :: proc(t: ^testing.T) {
+	w: Watch
+	if !testing.expect(t, watch_open(&w)) do return
+	defer watch_close(&w)
+
+	a    := os.heap_allocator()
+	root := memory.new(Darwin_Watch_Root, a) or { testing.expect(t, false); return }
+	root.mailbox = w.native.mailbox
+	root.refs.store(1, .Relaxed)
+	_ = root.mailbox.refs.add(1, .Relaxed)
+	root.resolved = strings.clone("/private/var/folder", a) or_else ""
+	info         := darwin_watch_retain_root(root)
+	defer darwin_watch_release_root(info)
+	darwin_watch_release_root(root)
+	watch_close(&w)
+
+	paths := [1]cstring {"/private/var/folder/entry"}
+	flags := [1]u32 {0x1000}
+	darwin_watch_receive(nil, info, 1, &paths[0], &flags[0], nil)
+	testing.expect(t, root.first > 0 && root.latest == root.first && !root.lost)
+}

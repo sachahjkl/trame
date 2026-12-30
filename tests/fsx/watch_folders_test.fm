@@ -1,0 +1,141 @@
+#module fsx_test
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:sync"
+#import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+#import "trame:fsx"
+
+@(private = "file") REPORT_LIMIT_MS :: i32(5000)
+
+@(private)
+watch_report :: proc(t: ^testing.T, w: ^fsx.Watch, folder, operation: string, loc := #caller_location) -> bool {
+	paths, closed := fsx.watch_wait(w, idle_timeout_ms = REPORT_LIMIT_MS)
+	return testing.expectf(t, !closed && len(paths) == 1 && paths[0] == folder,
+		"{}: expected one report for {}, got {} paths, closed={}", operation, folder, len(paths), closed, loc = loc)
+}
+
+@(test)
+watch_folders_reconcile_then_follow_single_edits :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-watch-*", context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return
+	defer _ = os.remove_all(root)
+	folder := fsx.path_join(root, "dossier été", allocator = context.temp_allocator)
+	if !testing.expect(t, fsx.make_dirs(folder)) do return
+	file        := fsx.path_join(folder, "card.txt", allocator = context.temp_allocator)
+	renamed     := fsx.path_join(folder, "moved.txt", allocator = context.temp_allocator)
+	replacement := fsx.path_join(root, "replacement.txt", allocator = context.temp_allocator)
+	if !testing.expect_value(t, os.write_entire_file(replacement, transmute([]u8) string("next")), os.Error.None) do return
+	w: fsx.Watch
+	defer fsx.watch_close(&w)
+	fsx.watch_set(&w, {folder})
+	// No observer exists between the first empty listing and this write.
+	if !testing.expect_value(t, os.write_entire_file(file, transmute([]u8) string("old")), os.Error.None) do return
+	if !testing.expect(t, fsx.watch_open(&w)) do return
+	defer fsx.watch_stop(&w)
+	if !watch_report(t, &w, folder, "activation") do return
+	data, read := fsx.read_all(file, context.temp_allocator)
+	if !testing.expect(t, read && string(data) == "old") do return
+
+	// Keep the inode, name and length. A directory-only vnode watch misses this write.
+	handle, opened := os.open(file, {.Write})
+	if !testing.expect_value(t, opened, os.Error.None) do return
+	n, written := os.write_at(handle, transmute([]u8) string("new"), 0)
+	if !testing.expect_value(t, os.close(handle), os.Error.None) do return
+	if !testing.expect(t, written == .None && n == 3) do return
+	if !watch_report(t, &w, folder, "in-place write") do return
+	if !testing.expect_value(t, os.rename(file, renamed), os.Error.None) do return
+	if !watch_report(t, &w, folder, "rename") do return
+	if !testing.expect(t, fsx.replace(replacement, renamed, false)) do return
+	if !watch_report(t, &w, folder, "replacement from outside") do return
+	if !testing.expect_value(t, os.remove(renamed), os.Error.None) do return
+	_ = watch_report(t, &w, folder, "removal")
+}
+
+@(test)
+watch_folders_replace_the_set_and_group_writes :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-watch-set-*", context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return
+	defer _ = os.remove_all(root)
+	a := fsx.path_join(root, "one", allocator = context.temp_allocator)
+	b := fsx.path_join(root, "two", allocator = context.temp_allocator)
+	if !testing.expect(t, fsx.make_dirs(a) && fsx.make_dirs(b)) do return
+	w: fsx.Watch
+	if !testing.expect(t, fsx.watch_open(&w)) do return
+	defer fsx.watch_close(&w)
+	fsx.watch_set(&w, {a})
+	if !watch_report(t, &w, a, "first folder") do return
+	fsx.watch_set(&w, {b})
+	if !watch_report(t, &w, b, "replacement folder") do return
+	if !testing.expect_value(t, os.write_entire_file(fsx.path_join(a, "ignored"), transmute([]u8) string("x")), os.Error.None) do return
+
+	for i in 0..<32 {
+		path := fsx.path_join(b, fmt.temp("file-{}", i), allocator = context.temp_allocator)
+		if !testing.expect_value(t, os.write_entire_file(path, transmute([]u8) string("x")), os.Error.None) do return
+	}
+
+	if !watch_report(t, &w, b, "grouped writes without removed folder") do return
+	fsx.watch_set(&w, {a})
+	if !watch_report(t, &w, a, "re-added folder") do return
+	fsx.watch_stop(&w)
+	paths, closed := fsx.watch_wait(&w, idle_timeout_ms = REPORT_LIMIT_MS)
+	testing.expect(t, closed && len(paths) == 0)
+}
+
+@(test)
+watch_folders_keep_active_paths_when_one_is_missing :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-watch-missing-*", context.temp_allocator)
+	if !testing.expect_value(t, err, os.Error.None) do return
+	defer _ = os.remove_all(root)
+	active  := fsx.path_join(root, "active")
+	missing := fsx.path_join(root, "missing")
+	if !testing.expect(t, fsx.make_dirs(active)) do return
+	w: fsx.Watch
+	if !testing.expect(t, fsx.watch_open(&w)) do return
+	defer fsx.watch_close(&w)
+	defer fsx.watch_stop(&w)
+	fsx.watch_set(&w, {missing, active})
+	if !watch_report(t, &w, active, "activation beside a missing folder") do return
+	if !testing.expect(t, fsx.make_dirs(missing)) do return
+	fsx.watch_set(&w, {active, missing})
+	if !watch_report(t, &w, missing, "only the newly available folder") do return
+	fsx.watch_set(&w, {missing, active, active})
+	if !testing.expect_value(t, os.write_entire_file(fsx.path_join(active, "kept"), transmute([]u8) string("x")), os.Error.None) do return
+	_ = watch_report(t, &w, active, "retained folder after reordering")
+}
+
+@(test)
+watch_folders_stop_from_another_thread :: proc(t: ^testing.T) {
+	Waiter :: struct {
+		watch:  fsx.Watch,
+		ready:  sync.Sema,
+		closed: bool,
+	}
+	wait :: proc(data: rawptr) {
+		waiter := (^Waiter)(data)
+		sync.sema_post(&waiter.ready)
+		_, waiter.closed = fsx.watch_wait(&waiter.watch, idle_timeout_ms = REPORT_LIMIT_MS)
+	}
+	waiter: Waiter
+	if !testing.expect(t, fsx.watch_open(&waiter.watch)) do return
+	defer fsx.watch_close(&waiter.watch)
+	worker := threads.create_and_start_with_data(rawptr(&waiter), wait)
+	if !testing.expect(t, worker != nil) do return
+	defer threads.destroy(worker)
+	ready := sync.sema_wait_with_timeout(&waiter.ready, 5 * temporal.Second)
+	fsx.watch_stop(&waiter.watch)
+	threads.join(worker)
+	testing.expect(t, ready && waiter.closed)
+}
+
+@(test)
+watch_folders_stop_before_activation :: proc(t: ^testing.T) {
+	w: fsx.Watch
+	fsx.watch_stop(&w)
+	if !testing.expect(t, fsx.watch_open(&w)) do return
+	defer fsx.watch_close(&w)
+	paths, closed := fsx.watch_wait(&w, idle_timeout_ms = REPORT_LIMIT_MS)
+	testing.expect(t, closed && len(paths) == 0)
+}

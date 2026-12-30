@@ -90,6 +90,9 @@ AppKit ownership, presentation or text input.
 
 Formula emits a Darwin arm64 Mach-O object. Apple Clang links the object against the SDK and the
 Rust text archive. This uses the SDK's framework stubs and the system C runtime.
+Link CoreServices for FSEvents in the toolkit and application link plans. The folder tests use real
+temporary directories. Separate the initial report from each later edit so the start notification
+cannot hide a missing event for an existing file.
 Link the SDK's iconv library after the native archives. The libgit2 archive needs its encoding conversion symbols.
 Cargo names the arm64 target explicitly. Its output and stamp live under `build/native/darwin-arm64`.
 A Linux source stamp cannot qualify an archive for this cache.

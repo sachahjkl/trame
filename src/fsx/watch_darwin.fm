@@ -1,0 +1,473 @@
+#+build darwin
+#module fsx
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+
+@(private = "file") watch_events :: #foreign "/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices"
+@(private = "file") watch_cf :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+@(private = "file") watch_system :: #foreign "/usr/lib/libSystem.B.dylib"
+
+@(private = "file", default_calling_convention = "c")
+#foreign watch_events {
+	FSEventStreamCreate :: proc(allocator: rawptr, callback: Darwin_Watch_Callback, state: ^Darwin_Watch_Context, paths: rawptr, since: u64, latency: f64, flags: u32) -> rawptr ---
+	FSEventStreamSetDispatchQueue :: proc(stream, queue: rawptr) ---
+	FSEventStreamStart :: proc(stream: rawptr) -> u8 ---
+	FSEventStreamStop :: proc(stream: rawptr) ---
+	FSEventStreamInvalidate :: proc(stream: rawptr) ---
+	FSEventStreamRelease :: proc(stream: rawptr) ---
+}
+
+@(private = "file", default_calling_convention = "c")
+#foreign watch_cf {
+	CFStringCreateWithFileSystemRepresentation :: proc(allocator: rawptr, path: cstring) -> rawptr ---
+	CFStringCreateWithBytes :: proc(allocator: rawptr, bytes: [^]u8, count: int, encoding: u32, external: u8) -> rawptr ---
+	CFStringCompare :: proc(left, right: rawptr, options: uint) -> int ---
+	CFArrayCreate :: proc(allocator: rawptr, values: ^rawptr, count: int, callbacks: rawptr) -> rawptr ---
+	CFRelease :: proc(value: rawptr) ---
+	kCFTypeArrayCallBacks: u8
+}
+
+@(private = "file", default_calling_convention = "c")
+#foreign watch_system {
+	dispatch_queue_create :: proc(label: cstring, attributes: rawptr) -> rawptr ---
+	dispatch_async_f :: proc(queue, data: rawptr, invoke: proc "c" (rawptr)) ---
+	dispatch_release :: proc(queue: rawptr) ---
+	fstatfs :: proc(fd: i32, status: ^Darwin_Watch_Volume) -> i32 ---
+}
+
+@(private = "file")
+Darwin_Watch_Context :: struct {
+	version: int,
+	info:    rawptr,
+	retain:  proc "c" (rawptr) -> rawptr,
+	release: proc "c" (rawptr),
+	copy_description: proc "c" (rawptr) -> rawptr,
+}
+
+@(private = "file")
+Darwin_Watch_Callback :: proc "c" (stream, info: rawptr, count: int, paths: [^]cstring, flags: [^]u32, ids: [^]u64)
+
+@(private = "file")
+Darwin_Watch_Volume :: struct {
+	// Darwin's LP64 statfs. Only the mount flags are needed.
+	before_flags: [8]u64,
+	flags:        u32,
+	after_flags:  [2100]u8,
+}
+
+#assert(size_of(Darwin_Watch_Context) == 40)
+#assert(size_of(Darwin_Watch_Volume) == 2168)
+#assert(offset_of(Darwin_Watch_Volume, flags) == 64)
+
+@(private = "file") DARWIN_WATCH_LOCAL :: u32(0x00001000)
+@(private = "file") DARWIN_WATCH_EVENT_ONLY :: i32(0x00008000)
+@(private = "file") DARWIN_WATCH_SINCE_NOW :: max(u64)
+@(private = "file") DARWIN_WATCH_CREATE_FLAGS :: u32(0x02 | 0x04 | 0x10) // NoDefer, WatchRoot, FileEvents
+@(private) DARWIN_WATCH_RESCAN :: u32(0x01 | 0x02 | 0x04 | 0x08) // MustScanSubDirs, UserDropped, KernelDropped, EventIdsWrapped
+@(private) DARWIN_WATCH_HISTORY_DONE :: u32(0x10)
+@(private) DARWIN_WATCH_ROOT_CHANGED :: u32(0x20)
+@(private) DARWIN_WATCH_UNMOUNT :: u32(0x80)
+@(private) DARWIN_WATCH_REMOVED :: u32(0x200)
+@(private) DARWIN_WATCH_RENAMED :: u32(0x800)
+
+@(private)
+Darwin_Watch_Mailbox :: struct {
+	refs:  Atomic(u32),
+	wake:  sync.Futex,
+	mutex: sync.Mutex, // guards each root's pending times and lost flag
+}
+
+@(private)
+Darwin_Watch_Root :: struct {
+	refs:    Atomic(u32),
+	mailbox: ^Darwin_Watch_Mailbox,
+	path, resolved: string, // immutable: caller's spelling and native spelling
+	volume:         i32,
+	inode:         u64,
+	stream:        rawptr, // waiting thread only
+	first, latest: time.Monotonic_Instant,
+	lost: bool,
+}
+
+@(private)
+Watch_Native :: struct {
+	queue:   rawptr,
+	mailbox: ^Darwin_Watch_Mailbox,
+	roots:   collections.Map(string, ^Darwin_Watch_Root), // waiting thread only
+	failed:  bool,
+}
+
+@(private)
+watch_open_native :: proc(w: ^Watch) -> bool {
+	a       := os.heap_allocator()
+	mailbox := memory.new(Darwin_Watch_Mailbox, a) or { return false }
+	queue   := dispatch_queue_create("software.froment.trame.fsx.watch", nil)
+	if queue == nil {
+		memory.free(mailbox, a)
+		return false
+	}
+	mailbox.refs.store(1, .Relaxed)
+	w.native = {
+		.queue, .mailbox,
+		roots = collections.map_make(string, ^Darwin_Watch_Root, 0, a),
+	}
+	return true
+}
+
+@(private)
+watch_close_native :: proc(w: ^Watch) {
+	n := &w.native
+
+	for entry in n.roots.entries {
+		if entry.state == .Occupied do darwin_watch_drop(n.queue, entry.value)
+	}
+
+	collections.destroy(&n.roots)
+	dispatch_release(n.queue)
+	darwin_watch_release_mailbox(n.mailbox)
+}
+
+@(private)
+watch_wake_native :: proc(w: ^Watch) { darwin_watch_signal(w.native.mailbox) }
+
+@(private = "file")
+darwin_watch_signal :: proc(mailbox: ^Darwin_Watch_Mailbox) {
+	_ = mailbox.wake.add(1, .Release)
+	sync.futex_signal(&mailbox.wake)
+}
+
+@(private = "file")
+darwin_watch_release_mailbox :: proc(mailbox: ^Darwin_Watch_Mailbox) {
+	if mailbox.refs.sub(1, .Acq_Rel) == 1 do memory.free(mailbox, os.heap_allocator())
+}
+
+@(private)
+darwin_watch_retain_root :: proc "c" (info: rawptr) -> rawptr {
+	root := (^Darwin_Watch_Root)(info)
+	_     = root.refs.add(1, .Relaxed)
+	return info
+}
+
+@(private)
+darwin_watch_release_root :: proc "c" (info: rawptr) {
+	context = {}
+	root   := (^Darwin_Watch_Root)(info)
+	if root.refs.sub(1, .Acq_Rel) != 1 do return
+	a := os.heap_allocator()
+	darwin_watch_release_mailbox(root.mailbox)
+	memory.free(root.path, a)
+	memory.free(root.resolved, a)
+	memory.free(root, a)
+}
+
+@(private = "file")
+darwin_watch_stop_root :: proc(queue: rawptr, root: ^Darwin_Watch_Root) {
+	if root.stream == nil do return
+	// Serialize disposal with callback delivery. Close never waits for the queue.
+	dispatch_async_f(queue, root.stream, darwin_watch_dispose_stream)
+	root.stream = nil
+}
+
+@(private = "file")
+darwin_watch_dispose_stream :: proc "c" (stream: rawptr) {
+	FSEventStreamStop(stream)
+	FSEventStreamInvalidate(stream)
+	FSEventStreamRelease(stream)
+}
+
+@(private = "file")
+darwin_watch_drop :: proc(queue: rawptr, root: ^Darwin_Watch_Root) {
+	darwin_watch_stop_root(queue, root)
+	darwin_watch_release_root(root)
+}
+
+@(private = "file")
+darwin_watch_data_alias :: proc(path: string) -> string {
+	DATA_PREFIX :: "/System/Volumes/Data"
+	if path == DATA_PREFIX do return "/"
+	if strings.has_prefix(path, DATA_PREFIX + "/") do return path[len(DATA_PREFIX):]
+	return path
+}
+
+@(private = "file")
+darwin_watch_ascii :: proc(path: string) -> bool {
+	for b in transmute([]u8) path { if b >= 0x80 do return false }
+
+	return true
+}
+
+@(private = "file")
+darwin_watch_paths_equal :: proc(left, right: string) -> bool {
+	// A firmlink can expose the same object through the System and Data volume paths.
+	a, b := darwin_watch_data_alias(left), darwin_watch_data_alias(right)
+	if a == b do return true
+	if darwin_watch_ascii(a) && darwin_watch_ascii(b) do return false
+	// Event paths and descriptor paths need not use the same Unicode form.
+	UTF8 :: u32(0x08000100)
+	CANONICAL_EQUIVALENCE :: uint(16) // kCFCompareNonliteral
+	x := CFStringCreateWithBytes(nil, raw_data(a), len(a), UTF8, 0)
+	if x == nil do return false
+	defer CFRelease(x)
+	y := CFStringCreateWithBytes(nil, raw_data(b), len(b), UTF8, 0)
+	if y == nil do return false
+	defer CFRelease(y)
+	return CFStringCompare(x, y, CANONICAL_EQUIVALENCE) == 0
+}
+
+@(private)
+darwin_watch_path_matches :: proc(root, path: string) -> bool {
+	if darwin_watch_paths_equal(root, path) do return true
+	separator := strings.last_index_byte(path, '/')
+	if separator < 0 || separator == len(path) - 1 do return false
+	return darwin_watch_paths_equal(root, path[:max(1, separator)])
+}
+
+@(private)
+darwin_watch_classify :: proc(root: string, paths: [^]cstring, flags: [^]u32, count: int) -> (dirty, lost: bool) {
+	for i in 0..<count {
+		mask := flags[i]
+		if mask & DARWIN_WATCH_ROOT_CHANGED != 0 do return true, true
+		if mask & DARWIN_WATCH_RESCAN != 0 do dirty = true
+		check_root := mask & (DARWIN_WATCH_UNMOUNT | DARWIN_WATCH_REMOVED | DARWIN_WATCH_RENAMED) != 0
+		if dirty && !check_root do continue
+		if mask & DARWIN_WATCH_HISTORY_DONE != 0 || paths == nil || paths[i] == nil do continue
+		path := string(paths[i])
+		if check_root && darwin_watch_paths_equal(root, path) do return true, true
+		if !dirty && darwin_watch_path_matches(root, path) do dirty = true
+	}
+
+	return dirty, false
+}
+
+@(private)
+darwin_watch_mark :: proc(root: ^Darwin_Watch_Root, lost: bool) {
+	m := root.mailbox
+	sync.mutex_lock(&m.mutex)
+	if root.lost {
+		sync.mutex_unlock(&m.mutex)
+		return
+	}
+	now := time.monotonic_now()
+	if root.first == 0 do root.first = now
+	root.latest = now
+	root.lost   = lost
+	sync.mutex_unlock(&m.mutex)
+	darwin_watch_signal(m)
+}
+
+@(private)
+darwin_watch_receive :: proc "c" (_: rawptr, info: rawptr, count: int, paths: [^]cstring, flags: [^]u32, _: [^]u64) {
+	context      = {}
+	root        := (^Darwin_Watch_Root)(info)
+	dirty, lost := darwin_watch_classify(root.resolved, paths, flags, count)
+	if dirty do darwin_watch_mark(root, lost)
+}
+
+@(private)
+Darwin_Watch_Start :: enum { Active, Gone, Failed }
+
+@(private = "file")
+darwin_watch_start :: proc(n: ^Watch_Native, path: string, name: cstring) -> (root: ^Darwin_Watch_Root, result: Darwin_Watch_Start) {
+	fd := darwin.open(name, DARWIN_WATCH_EVENT_ONLY | darwin.O_DIRECTORY | darwin.O_CLOEXEC)
+	if fd < 0 {
+		err := darwin.__error()^
+		return nil, .Gone if err == darwin.ENOENT || err == darwin.ENOTDIR else .Failed
+	}
+	defer darwin.close(fd)
+
+	volume: Darwin_Watch_Volume
+	if fstatfs(fd, &volume) != 0 || volume.flags & DARWIN_WATCH_LOCAL == 0 do return nil, .Failed
+	status: darwin.File_Status
+	if darwin.fstat(fd, &status) != 0 do return nil, .Failed
+	resolved: [darwin.PATH_MAX]u8
+	if darwin.fcntl(fd, darwin.F_GETPATH, &resolved[0]) != 0 do return nil, .Failed
+	resolved_name := cstring(&resolved[0])
+	value         := CFStringCreateWithFileSystemRepresentation(nil, resolved_name)
+	if value == nil do return nil, .Failed
+	defer CFRelease(value)
+	paths := CFArrayCreate(nil, &value, 1, &kCFTypeArrayCallBacks)
+	if paths == nil do return nil, .Failed
+	defer CFRelease(paths)
+
+	a    := os.heap_allocator()
+	item := memory.new(Darwin_Watch_Root, a) or { return nil, .Failed }
+	item.refs.store(1, .Relaxed)
+	item.mailbox = n.mailbox
+	_ = n.mailbox.refs.add(1, .Relaxed)
+	defer if result != .Active { darwin_watch_release_root(item) }
+	item.path     = strings.clone(path, a) or { return nil, .Failed }
+	item.resolved = strings.clone(string(resolved_name), a) or { return nil, .Failed }
+	item.volume, item.inode = status.st_dev, status.st_ino
+
+	stream_context := Darwin_Watch_Context {info = item, retain = darwin_watch_retain_root, release = darwin_watch_release_root}
+	stream         := FSEventStreamCreate(nil, darwin_watch_receive, &stream_context, paths, DARWIN_WATCH_SINCE_NOW, 0.02, DARWIN_WATCH_CREATE_FLAGS)
+	if stream == nil do return nil, .Failed
+	FSEventStreamSetDispatchQueue(stream, n.queue)
+	if FSEventStreamStart(stream) == 0 {
+		FSEventStreamInvalidate(stream)
+		FSEventStreamRelease(stream)
+		return nil, .Failed
+	}
+	item.stream = stream
+	// If the path changed as the stream started, the initial report must also retire this activation.
+	darwin_watch_mark(item, !darwin_watch_same(item, name))
+	return item, .Active
+}
+
+@(private = "file")
+darwin_watch_same :: proc(root: ^Darwin_Watch_Root, name: cstring) -> bool {
+	status: darwin.File_Status
+	return darwin.stat(name, &status) == 0 && status.st_dev == root.volume && status.st_ino == root.inode
+}
+
+@(private = "file")
+darwin_watch_apply :: proc(w: ^Watch, wanted: []string) -> bool {
+	n := &w.native
+	// Only the paths that leave the set discard their pending reports.
+	keep := collections.map_make(string, bool, len(wanted), context.temp_allocator)
+
+	for path in wanted {
+		if collections.set(&keep, path, true) != .None do return false
+	}
+
+	for entry in n.roots.entries {
+		if entry.state != .Occupied || collections.has(&keep, entry.key) do continue
+		collections.remove(&n.roots, entry.key)
+		darwin_watch_drop(n.queue, entry.value)
+	}
+
+	for entry in keep.entries {
+		if entry.state != .Occupied do continue
+		sync.mutex_lock(&w.mutex)
+		closing := w.closing
+		sync.mutex_unlock(&w.mutex)
+		if closing do return false
+
+		path := entry.key
+		if path == "" || strings.contains(path, "\x00") do return false
+		name := strings.clone_to_cstring(path, context.temp_allocator) or { return false }
+		old, retained := collections.get(&n.roots, path)
+		if retained {
+			sync.mutex_lock(&n.mailbox.mutex)
+			lost := old.lost
+			sync.mutex_unlock(&n.mailbox.mutex)
+			if !lost && darwin_watch_same(old, name) do continue
+		}
+
+		root, result := darwin_watch_start(n, path, name)
+		if result == .Gone {
+			if retained {
+				darwin_watch_mark(old, true)
+				darwin_watch_stop_root(n.queue, old)
+			}
+			continue
+		}
+		if result != .Active do return false
+		if retained {
+			sync.mutex_lock(&n.mailbox.mutex)
+			if old.first != 0 {
+				root.first  = min(root.first, old.first)
+				root.latest = max(root.latest, old.latest)
+			}
+			sync.mutex_unlock(&n.mailbox.mutex)
+			collections.remove(&n.roots, path)
+			darwin_watch_drop(n.queue, old)
+		}
+		if collections.set(&n.roots, root.path, root) != .None {
+			darwin_watch_drop(n.queue, root)
+			return false
+		}
+	}
+
+	return true
+}
+
+@(private)
+darwin_watch_batch_left :: proc(first, latest, now: time.Monotonic_Instant) -> time.Duration {
+	return min(WATCH_QUIET_MS * time.Millisecond - time.monotonic_elapsed(latest, now),
+		WATCH_MAX_MS * time.Millisecond - time.monotonic_elapsed(first, now))
+}
+
+@(private = "file")
+darwin_watch_batch :: proc(n: ^Watch_Native, allocator: Allocator) -> (paths: []string, left: time.Duration, failed: bool) {
+	sync.mutex_lock(&n.mailbox.mutex)
+	defer sync.mutex_unlock(&n.mailbox.mutex)
+	first, latest: time.Monotonic_Instant
+	count := 0
+
+	for entry in n.roots.entries {
+		if entry.state != .Occupied || entry.value.first == 0 do continue
+		root := entry.value
+		if first == 0 || root.first < first do first = root.first
+		latest = max(latest, root.latest)
+		count += 1
+	}
+
+	if count == 0 do return nil, 0, false
+	left = darwin_watch_batch_left(first, latest, time.monotonic_now())
+	if left > 0 do return nil, left, false
+
+	paths  = memory.make_slice(string, count, allocator) or { return nil, 0, true }
+	index := 0
+
+	for entry in n.roots.entries {
+		if entry.state != .Occupied || entry.value.first == 0 do continue
+		root := entry.value
+		paths[index] = strings.clone(root.path, allocator) or {
+			for path in paths[:index] { memory.free(path, allocator) }
+
+			memory.free(paths, allocator)
+			return nil, 0, true
+		}
+		root.first = 0
+		if root.lost do darwin_watch_stop_root(n.queue, root)
+		index += 1
+	}
+
+	return paths, 0, false
+}
+
+// A negative timeout waits indefinitely when no changes are pending.
+watch_wait :: proc(w: ^Watch, allocator: Allocator = context.temp_allocator, idle_timeout_ms: i32 = -1) -> (changed: []string, closed: bool) {
+	n := &w.native
+	if !w.opened || n.failed do return nil, true
+	start := time.monotonic_now()
+
+	for {
+		// Read before checking requests and events. A concurrent wake changes the word before the wait starts.
+		expected := n.mailbox.wake.load(.Acquire)
+		wanted, updated, closing := watch_take_wanted(w)
+		if closing do return nil, true
+		if updated {
+			if !darwin_watch_apply(w, wanted) {
+				n.failed = true
+				return nil, true
+			}
+			sync.mutex_lock(&w.mutex)
+			closing = w.closing
+			sync.mutex_unlock(&w.mutex)
+			if closing do return nil, true
+		}
+		paths, left, failed := darwin_watch_batch(n, allocator)
+		if failed {
+			n.failed = true
+			return nil, true
+		}
+		if len(paths) != 0 do return paths, false
+		if left > 0 {
+			_ = sync.futex_wait_with_timeout(&n.mailbox.wake, expected, left)
+		} else if idle_timeout_ms < 0 {
+			sync.futex_wait(&n.mailbox.wake, expected)
+		} else {
+			left = time.Duration(idle_timeout_ms) * time.Millisecond - time.monotonic_since(start)
+			if left <= 0 do return nil, false
+			_ = sync.futex_wait_with_timeout(&n.mailbox.wake, expected, left)
+		}
+	}
+}

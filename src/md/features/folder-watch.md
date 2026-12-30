@@ -23,6 +23,17 @@ files (themes.txt, the preferences) need the same thing. One watcher in `trame:f
   change in a folder already followed, in that gap, was lost. A notification of a folder that is gone (or waits to go
   while the notification holds it) is closed and forgotten, as inotify's `IGNORED`: a folder made again at its path is
   watched again at the next set.
+- **Darwin keeps one FSEvents stream per active path.** A stream's roots are fixed at creation. Rebuilding one stream
+  for the whole set would interrupt the watch on retained paths. File events include writes to existing files.
+  The backend filters them to the root and its immediate entries. It never walks the directory tree.
+- **The Darwin stream matches the resolved path and reports the caller's path.** This handles aliases such as
+  `/var` and `/private/var`. A root move or removal invalidates that activation. The report still names the old path.
+  The next set can activate the path again. An absent folder does not interrupt the other streams.
+  A stream that cannot start ends the wait, so a failed watch is visible.
+- **Darwin callbacks publish to a mailbox on one serial dispatch queue.** The waiting thread starts streams.
+  A callback records a change and wakes the waiting thread. It has no pointer to the caller's watch.
+  The stream retains its callback context. The same queue disposes of streams after their callbacks.
+  Closing the watch needs no flush or dispatch queue drain.
 - **Close changes are one change.** After the first event, the wait goes on until none came for `WATCH_QUIET_MS`
   (120), at most `WATCH_MAX_MS` (600) after the first. A copy of a thousand files reads the folder a few times. 120 ms
   is under what a person notices; 600 ms bounds the delay under a steady stream.
@@ -84,6 +95,5 @@ files (themes.txt, the preferences) need the same thing. One watcher in `trame:f
 - A report's paths are copies: a `watch_set` during the quiet time removes watches, and their paths, before the wait
   ends.
 - Windows waits on 64 handles at most: the first 63 folders are watched (the 64th handle is the wake).
-- macOS has no watcher yet: `watch_open` fails, and the picker reads a folder again only on F5.
-- A file made before the waiting thread applied the folder is not told. The picker's follow is asked before the
-  reading, so its listing sees such a file. A test makes files until one is told.
+- On macOS, a loss marker makes the root dirty even if the event has no usable path. A root change later in the same
+  batch still invalidates the activation. A path removed from the set cannot report again until a new activation.

@@ -177,7 +177,7 @@ Do not delete or replace the file while processes use it.
 ```formula
 w: fsx.Watch                                      // zero: not opened; its memory is the heap's
 fsx.watch_set(&w, folders)                         // the folders to follow from now on (any thread; kept before watch_open)
-ok := fsx.watch_open(&w)                           // false: no watcher on this system (macOS), or the system refused
+ok := fsx.watch_open(&w)                           // false: no watcher on this system, or the system refused
 changed, closed := fsx.watch_wait(&w)              // the waiting thread: the folders that changed, or closed
 fsx.watch_stop(&w)                                 // any thread: the wait returns closed = true
 fsx.watch_close(&w)                                // once the waiting thread ended
@@ -186,12 +186,20 @@ fsx.watch_close(&w)                                // once the waiting thread en
 One thread loops on `watch_wait` until it returns `closed`. Each return names the folders that changed, as
 `watch_set` gave them. Changes close together come as one: after the first, the wait goes on until none came for
 `WATCH_QUIET_MS` (120 ms), at most `WATCH_MAX_MS` (600 ms) after the first. `watch_open` can run on the waiting thread
-itself: the system is then never called from the interface's thread.
+itself: the system is then never called from the interface's thread. A negative `idle_timeout_ms` waits
+indefinitely. A nonnegative timeout returns no changes when the watch stays idle.
 
-A folder is followed, not its subfolders: its entries made, removed, renamed, written, and their attributes. To follow a
-file, follow its folder and compare the file's `stat`. Linux uses inotify; Windows a change notification per folder
-(63 folders at most). Elsewhere `watch_open` fails, and `watch_wait` returns `closed`. The file picker follows its
-folder with it ([file-browser.md](file-browser.md#sources)).
+The watch reports changes to the folder and its immediate entries. These include creation, removal, renaming, writes
+and attribute changes. To follow a file, follow its folder and compare the file's `stat`. Linux uses inotify.
+Windows uses a change notification per folder (63 folders at most). macOS uses FSEvents on local volumes.
+On other systems, `watch_open` fails and `watch_wait` returns `closed`.
+
+A new activation reports its path once so the caller can read the folder again. A folder that stays active keeps its
+watch when the set changes. On macOS, if a watched folder moves or disappears, the report names its original path.
+Call `watch_set` again to activate a replacement at that path. An absent folder does not interrupt the other streams.
+If macOS cannot start a stream for an available folder, `watch_wait` returns `closed`.
+
+The file picker follows its folder with this watch ([file-browser.md](file-browser.md#sources)).
 
 ## Names
 
