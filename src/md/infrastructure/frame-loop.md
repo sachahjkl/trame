@@ -65,10 +65,14 @@ immediately.
 
 ## Windows theme changes
 
-The window procedure queues a refresh when Windows broadcasts `ImmersiveColorSet`. A process-wide worker reads the
-registry. The queue holds one pending refresh because one read can cover several notifications, including broadcasts
-to multiple windows. A request advances the revision before admission. If the queue is full, an accepted refresh
-still covers the new revision. If the worker cannot start, the cache stays available and a later window open retries.
+Opening a window only adds its wake target. The optional startup read fills the cache without a notification.
+Otherwise a cold cache can signal an offscreen input wait after it consumes its last input, even with no theme change.
+The startup read stays on a worker and runs only on explicit request from outside the interface thread.
+
+The window procedure requests a refresh when Windows broadcasts `ImmersiveColorSet`. A process-wide work item uses
+the Windows thread pool. The idle item has no polling timer or dedicated thread. One scheduled callback covers several
+notifications. It checks for a newer revision before it returns. If work item creation fails, a later native window
+open retries and submits any pending refresh.
 
 A read claims its revision before it publishes. A newer request invalidates an older read that has not claimed its
 revision. Publication stores the theme, advances the public serial, then wakes the window loops. The publication

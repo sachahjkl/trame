@@ -480,6 +480,7 @@ are made on the window's thread.
 
 On Windows, call `dark_mode_preferred` before the first frame to prime the theme cache. On the interface thread,
 `dark_mode_preferred` and `dark_mode_cached` return the cached preference immediately. The default is light.
+Opening an offscreen window and priming the cache do not wake the window loop.
 When Windows reports an app theme change, a worker updates the cache and its serial, then wakes the window loops.
 
 `portal_linux.fm` adds the **XDG portals**: `org.freedesktop.portal.FileChooser` (OpenFile / SaveFile / a folder,

@@ -13,8 +13,9 @@ This step builds only `tests/scenarios/rounded_ends_test.fm` and runs it offscre
 The debug `scenarios` step also runs this file as part of the full package.
 
 On Windows, `./build/run_tests platform_pkg` checks theme changes with a substitute registry reader and native wake
-events. The theme tests need no windows or registry changes. They cover a refused request, a failed worker start,
-and a window that closes during a read.
+events. The theme tests need no windows or registry changes. They cover overlapping requests, failed work item
+creation, and a window that closes during a read. They also check that the first attachment and cache priming leave
+the wake event clear.
 
 ## Check AppKit and Metal (Apple Silicon)
 

@@ -3,7 +3,6 @@
 
 win :: #import "std:sys/windows"
 #import "std:collections"
-#import "std:memory"
 #import "std:os"
 #import "std:sync"
 #import "../base"
@@ -12,6 +11,21 @@ win :: #import "std:sys/windows"
 @(private) SCHEME_DARK :: i32(1)
 @(private) SCHEME_LIGHT :: i32(2)
 @(private) scheme_dark: Atomic(i32)
+
+@(private) THEME_RUNNING :: u64(1)
+@(private = "file") THEME_PENDING :: u64(2)
+@(private) THEME_REQUEST :: u64(4)
+
+@(private)
+Theme_Work_Callback :: proc "system" (instance, user, work: rawptr)
+
+theme_kernel32 :: #foreign "system:Kernel32.lib"
+@(default_calling_convention = "system", private)
+#foreign theme_kernel32 {
+	CreateThreadpoolWork :: proc(callback: Theme_Work_Callback, user, environment: rawptr) -> rawptr ---
+	SubmitThreadpoolWork :: proc(work: rawptr) ---
+	CloseThreadpoolWork :: proc(work: rawptr) ---
+}
 
 @(private)
 Theme_Wake :: struct {
@@ -25,9 +39,8 @@ Windows_Theme :: struct {
 	bump:      proc(user: rawptr),
 	read:      proc(user: rawptr) -> i32,
 	user:      rawptr,
-	pool:      Atomic(^tasks.Pool),
-	requested: Atomic(u64),
-	completed: Atomic(u64),
+	work:      Atomic(rawptr),
+	requested: Atomic(u64), // the revision and flags share one handoff between requester and callback
 	lock:      sync.Mutex,
 	targets:   collections.Array(Theme_Wake),
 }
@@ -63,24 +76,16 @@ windows_theme_prime :: proc(theme: ^Windows_Theme) {
 		}, theme)
 }
 
-// Check admission before exposing the pool. Leave it unavailable on failure so a later window open can retry.
+// The work item uses the system pool without owning a thread or polling between requests.
 @(private)
-windows_theme_start :: proc(theme: ^Windows_Theme, allocator: Allocator = os.heap_allocator()) {
-	if theme.pool.load() != nil do return
+windows_theme_start :: proc(theme: ^Windows_Theme, create: proc "system" (Theme_Work_Callback, rawptr, rawptr) -> rawptr = CreateThreadpoolWork) {
+	if theme.work.load() != nil do return
 	sync.mutex_lock(&theme.lock)
-	defer sync.mutex_unlock(&theme.lock)
-	if theme.pool.load() != nil do return
-	pool   := memory.new(tasks.Pool, allocator) or { return }
-	context = Context {.allocator, temp_allocator = os.heap_allocator()}
-	tasks.start(pool, {threads = 1, submission_capacity = 1})
-	if !tasks.submit(pool, windows_theme_refresh, theme) {
-		_ = tasks.stop(pool)
-		memory.free(pool, allocator)
-		return
+	if theme.work.load() == nil {
+		theme.work.store(create(windows_theme_refresh, theme, nil))
 	}
-	theme.pool.store(pool)
-	// A request can arrive after the probe starts but before the pool becomes visible.
-	_ = tasks.submit(pool, windows_theme_refresh, theme)
+	sync.mutex_unlock(&theme.lock)
+	windows_theme_schedule(theme)
 }
 
 @(private)
@@ -91,7 +96,6 @@ windows_theme_attach :: proc(theme: ^Windows_Theme, target: Theme_Wake) {
 	}
 	_ = collections.append(&theme.targets, target)
 	sync.mutex_unlock(&theme.lock)
-	if theme.cache.load() == 0 { windows_theme_request(theme) }
 }
 
 @(private)
@@ -119,20 +123,48 @@ windows_theme_setting_changed :: proc(theme: ^Windows_Theme, name: win.wstring) 
 	if name[len(SETTING)] == 0 { windows_theme_request(theme) }
 }
 
-// A full ring already holds a refresh. It reads the revision after the worker takes it out of the ring.
 @(private, nonblocking)
 windows_theme_request :: proc(theme: ^Windows_Theme) {
-	_ = theme.requested.add(1)
-	if pool := theme.pool.load(); pool != nil { _ = tasks.submit(pool, windows_theme_refresh, theme) }
+	request := theme.requested.load()
+
+	for {
+		next, added := theme.requested.compare_exchange(request, (request + THEME_REQUEST) | THEME_PENDING, .Acq_Rel, .Acquire)
+		if added do break
+		request = next
+	}
+
+	windows_theme_schedule(theme)
+}
+
+@(private = "file", nonblocking)
+windows_theme_schedule :: proc(theme: ^Windows_Theme) {
+	work := theme.work.load()
+	if work == nil do return
+	revision := theme.requested.load()
+
+	for revision & (THEME_RUNNING | THEME_PENDING) == THEME_PENDING {
+		latest, accepted := theme.requested.compare_exchange(revision, revision | THEME_RUNNING, .Acq_Rel, .Acquire)
+		if accepted {
+			SubmitThreadpoolWork(work)
+			return
+		}
+		revision = latest
+	}
 }
 
 @(private = "file")
-windows_theme_refresh :: proc(data: rawptr) {
-	theme    := (^Windows_Theme)(data)
-	revision := theme.requested.load()
-	if revision == theme.completed.load() do return
-	value := theme.read(theme.user)
-	windows_theme_publish(theme, revision, value)
+windows_theme_refresh :: proc "system" (_: rawptr, data: rawptr, _: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	theme  := (^Windows_Theme)(data)
+
+	for {
+		revision := theme.requested.load()
+		value    := theme.read(theme.user)
+		windows_theme_publish(theme, revision, value)
+		// If another request arrived, this callback owns it. Otherwise a later request submits new work.
+		_, idle := theme.requested.compare_exchange(revision, revision & ~(THEME_RUNNING | THEME_PENDING), .Acq_Rel, .Acquire)
+		if idle do return
+	}
 }
 
 @(private = "file")
@@ -143,10 +175,9 @@ windows_theme_publish :: proc(theme: ^Windows_Theme, revision: u64, value: i32, 
 	// Claim the result before updating the cache. A concurrent request either invalidates this read or follows it.
 	_, current := theme.requested.compare_exchange(revision, revision, .Acq_Rel, .Acquire)
 	if !current do return
-	if !initial { theme.completed.store(revision) }
 	if value == 0 do return
 	theme.cache.store(value)
-	if initial && theme.targets.count == 0 do return
+	if initial do return
 	theme.bump(theme.user)
 
 	// Teardown removes the handle under the same lock before closing it. No reader holds a Window pointer.
