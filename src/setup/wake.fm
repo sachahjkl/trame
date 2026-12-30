@@ -1,0 +1,81 @@
+#module setup
+
+#import "../ui"
+#import "std:memory"
+#import "std:os"
+
+// Workers keep this route, not a State. Only the interface thread changes its destination.
+Wake :: struct {
+	target:  Atomic(^Wake_Target),
+	readers: Atomic(int),
+	refs:    Atomic(int),
+	retired: ^Wake_Target,
+}
+
+@(private)
+Wake_Target :: struct {
+	link: ^ui.Task_Box,
+	next: ^Wake_Target,
+}
+
+@(private)
+wake_make :: proc(d: ^Dialog) -> ^Wake {
+	if wake := d.wake.load(.Relaxed); wake != nil do return wake
+	wake := memory.new(Wake, os.heap_allocator()) or { return nil }
+	wake.refs.store(1, .Relaxed)
+	d.wake.store(wake, .Release)
+	return wake
+}
+
+// Take the dialog's wake route on the interface thread. Release it after the last worker signal.
+wake_hold :: proc(d: ^Dialog) -> ^Wake {
+	wake := wake_make(d)
+	if wake != nil { _ = wake.refs.add(1, .Relaxed) }
+	return wake
+}
+
+// Publish the result before signalling. The route never queues a callback with a pointer to the work.
+wake_signal :: proc(wake: ^Wake) {
+	if wake == nil do return
+	_ = wake.readers.add(1, .Seq_Cst)
+	if at := wake.target.load(.Seq_Cst); at != nil { ui.task_link_wake(at.link) }
+	_ = wake.readers.sub(1, .Seq_Cst)
+}
+
+wake_release :: proc(wake: ^Wake) {
+	if wake == nil || wake.refs.sub(1, .Acq_Rel) != 1 do return
+	wake_retire(wake, nil)
+	memory.free(wake, os.heap_allocator())
+}
+
+@(private)
+wake_bind :: proc(d: ^Dialog, state: ^ui.State) -> bool {
+	if state == d.state.load(.Relaxed) do return true
+	wake := wake_make(d)
+	if wake == nil do return false
+	at     := memory.new(Wake_Target, os.heap_allocator()) or { return false }
+	at.link = ui.task_link(state)
+	if at.link == nil { memory.free(at, os.heap_allocator()); return false }
+	wake_retire(wake, at)
+	d.state.store(state, .Release)
+	return true
+}
+
+// A reader that sees the old target has already incremented readers. New readers only see the new target.
+@(private)
+wake_retire :: proc(wake: ^Wake, target: ^Wake_Target) {
+	if wake == nil do return
+	if old := wake.target.exchange(target, .Seq_Cst); old != nil {
+		old.next, wake.retired = wake.retired, old
+	}
+	if wake.readers.load(.Seq_Cst) != 0 do return
+
+	for at := wake.retired; at != nil; {
+		next := at.next
+		ui.task_link_release(at.link)
+		memory.free(at, os.heap_allocator())
+		at = next
+	}
+
+	wake.retired = nil
+}

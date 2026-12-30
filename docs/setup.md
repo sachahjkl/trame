@@ -61,6 +61,15 @@ what that object makes.
 If a worker cannot start, Setup releases the job and shows an error. It keeps the last known installation
 state. If the first read fails, reopen Setup to retry. Setup never runs the job on the interface thread.
 
+`rebind(d, state) -> bool` transfers the controller and its wake destination before the old State is destroyed.
+Call it on the interface thread, outside the Setup view's build. It closes the old view without reporting an event.
+If the modal was open, call `open` during the new State's next build to attach it. The controller keeps its work,
+including the result of a native folder picker already running. A caller that owns a `prefs_page.Install` uses
+`prefs_page.install_rebind` instead.
+
+`wake_hold(d)` gives a worker a counted wake route. Call `wake_signal` after publishing a result. Call `wake_release`
+after the last signal. The route follows the controller even if the worker starts before the transfer.
+
 `destroy_begin(d: ^Dialog)` closes the view and detaches its wake links. It does not wait for jobs or watches.
 `finish(d, cfg)` waits for an uninstall in progress and schedules removal of files that it left behind.
 `destroy_finish(d: ^Dialog)` waits for any remaining setup work and frees the dialog. Use the same allocator as when

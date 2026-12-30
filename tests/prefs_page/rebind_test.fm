@@ -1,0 +1,110 @@
+#module prefs_page_test
+
+config :: #import "trame:config"
+prefs_page :: #import "trame:prefs_page"
+setup :: #import "trame:setup"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:testing"
+#import "trame:testkit/session"
+#import "trame:ui"
+
+@(test)
+rebind_install_moves_the_modal_and_its_pending_answer :: proc(t: ^testing.T) {
+	p := config.prefs_make()
+	defer config.prefs_destroy(&p)
+	in_: prefs_page.Install
+	a: ui.Announcer
+	prefs_page.install_init(&in_, &p, {identity = {name = "Sample"}, version = "1.0"}, &a)
+	ev := setup.Event.None
+	Build :: struct { install: ^prefs_page.Install, event: ^setup.Event }
+	b := Build {install = &in_, event = &ev}
+	frame :: proc(s: ^session.Session) {
+		b       := (^Build)(s.user)
+		b.event^ = prefs_page.install_frame(b.install)
+	}
+	old  := session.start(t, {user = &b, build = frame, no_renderer = true})
+	next := session.start(t, {user = &b, build = frame, no_renderer = true})
+	defer end_install(t, &in_)
+	a.state, a.window = old.state, old.win
+	_ = prefs_page.install_rebind(&in_, old.state)
+	// Supplied facts avoid any system reads or watch startup.
+	in_.dialog.open, in_.dialog.known, in_.dialog.facts.state = true, true, .Not_Installed
+	session.frame(old)
+	old_views := in_.dialog.views
+	testing.expect(t, old_views != nil && ui.view_is_open(old_views, setup.VIEW))
+	in_.dialog.pending = .Kept_Standalone
+
+	testing.expect(t, !prefs_page.install_rebind(&in_, nil) && in_.state == old.state)
+	ui.post_close(old.state)
+	testing.expect(t, !prefs_page.install_rebind(&in_, old.state))
+	testing.expect(t, prefs_page.install_rebind(&in_, next.state))
+	testing.expect(t, prefs_page.install_rebind(&in_, next.state))
+	testing.expect(t, a.state == next.state && a.window == next.win)
+	testing.expect(t, !ui.view_is_open(old_views, setup.VIEW) && in_.dialog.views == nil)
+	testing.expect_value(t, prefs_page.install_frame(&in_), .None)
+	session.frame(old)
+	testing.expect_value(t, ev, .None)
+	testing.expect_value(t, prefs_page.install_choice(&in_), "")
+	session.frame(next)
+	testing.expect_value(t, ev, .Kept_Standalone)
+	testing.expect_value(t, prefs_page.install_choice(&in_), setup.CHOICE_STANDALONE)
+	testing.expect(t, in_.dialog.views != nil && ui.view_is_open(in_.dialog.views, setup.VIEW))
+	session.frame(next)
+	testing.expect_value(t, ev, .None)
+}
+
+@(test)
+rebind_install_collects_an_offer_and_follow_after_transfer :: proc(t: ^testing.T) {
+	p := config.prefs_make()
+	defer config.prefs_destroy(&p)
+	prefs_page.standard_register(&p, {.Session}, prefs_page.STANDARD_DEFAULTS, context.temp_allocator)
+	in_: prefs_page.Install
+	a := ui.Announcer {mode = .Window}
+	prefs_page.install_init(&in_, &p, {identity = {name = "Sample"}, version = "1.0"}, &a)
+	frame :: proc(s: ^session.Session) { _ = prefs_page.install_frame((^prefs_page.Install)(s.user)) }
+	old  := session.start(t, {user = &in_, build = frame, no_renderer = true})
+	next := session.start(t, {user = &in_, build = frame, no_renderer = true})
+	defer end_install(t, &in_)
+	_ = prefs_page.install_rebind(&in_, old.state)
+
+	// Both accepted jobs are driven by the test. No integration worker runs.
+	heap   := os.heap_allocator()
+	offer  := memory.new(type_of(in_.offer_task^), heap) or { return }
+	follow := memory.new(type_of(in_.follow_task^), heap) or { memory.free(offer, heap); return }
+	in_.offer_task, in_.reading    = offer, true
+	in_.follow_task, in_.following = follow, true
+	sync.wait_group_add(&offer.work.pending, 1)
+	sync.wait_group_add(&follow.work.pending, 1)
+	in_.dialog.open, in_.dialog.known, in_.dialog.in_page = true, true, true
+	offer.offer, offer.running_it = true, true
+	offer.running     = strings.clone("running-copy", heap) or_else ""
+	follow.integrated = true
+	follow.failed     = strings.clone("test follow failure", heap) or_else ""
+	a.state, a.window = old.state, old.win
+	testing.expect(t, prefs_page.install_rebind(&in_, next.state))
+	testing.expect(t, in_.offer_task == offer && in_.follow_task == follow)
+
+	sync.wait_group_done(&offer.work.pending)
+	session.frame(old)
+	testing.expect(t, in_.reading && !in_.known && in_.following)
+	session.frame(next)
+	testing.expect(t, !in_.reading && in_.known && in_.running_it && in_.following && in_.follow_again)
+	testing.expect_value(t, in_.running, "running-copy")
+	testing.expect(t, prefs_page.install_open_now(&in_))
+
+	sync.wait_group_done(&follow.work.pending)
+	// Refuse any repeat submission, including the deferred run requested by the offer.
+	ui.post_close(next.state)
+	session.frame(old)
+	testing.expect(t, in_.following)
+	session.frame(next)
+	testing.expect(t, !in_.following && !in_.follow_again && in_.follow_task == nil)
+	r := config.ref_of(&p, prefs_page.MENU_PREF)
+	testing.expect(t, !config.entry(&p, r).def.hidden)
+	testing.expect(t, next.state.toast_serial != 0 && old.state.toast_serial == 0)
+	prefs_page.install_end_begin(&in_)
+	testing.expect(t, !prefs_page.install_rebind(&in_, old.state))
+}

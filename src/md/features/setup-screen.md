@@ -54,6 +54,18 @@ can start the pool before it opens.
 A view can also take over a controller with supplied facts. Only a controller started by Setup requests a watch.
 If the pool refuses the watch, `update` retries while the controller is open. Closing cancels the retry.
 
+An application owns one installation across all its windows. Before the owner window closes, it transfers the
+installation to a live State on the same interface thread. The transfer closes the old modal without an answer.
+The next build of the new State attaches the modal again, or draws the Installation page if it is selected there.
+Facts, options, pending events, jobs, and the watch stay with the installation. A folder picker already running
+returns to the same controller. It does not open again.
+
+Offer and preference jobs publish results to their owner before waking the bound State. The State's post queue
+holds no result or callback that can act on the installation. Setup jobs and watch callbacks use the same wake
+binding. A wake that already took the old binding can finish through its counted link. Destroying the old State
+disconnects that link before the address can be reused. The transfer requests a frame on the new State so it also
+collects results published before the transfer.
+
 On shutdown, the interface thread first closes the post queue and stops building the window. It detaches the
 dialog's view and wake links, removes the preference observer, and releases the vendor mark before the renderer goes.
 Retiring a watch does not wait for startup or for a native callback. A callback already in flight keeps a counted

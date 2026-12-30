@@ -484,6 +484,16 @@ prefs_page.install_launch(&app.install)
   When `offer` and `setup.wanted` say so (no install, one to repair, an older one to upgrade) and the user did not answer
   for this version, the setup's modal opens. `Install.known` and `running_it` say what the reading found (an updater wants
   to know which copy runs).
+- `install_rebind(in, state) -> bool` transfers an initialized installation to another live State on the same
+  interface thread. Call it before destroying the previous State. Both windows must share the renderer that owns
+  the installation's textures. It returns false for an ending installation, a closed destination, or a failed
+  allocation. The previous binding stays in place on failure. If the destination already owns the installation,
+  the call succeeds without changing it.
+- The new State collects the pending offer, preference updates and Setup results. It shows an open modal at its
+  next build. If the Installation page is selected in the new State, it takes over the open controller. The
+  transfer does not answer the offer, restart a job, or start a new install. Call `install_frame` as usual:
+  calls outside a build or during another State's build do not collect results. An explicit `install_open` can
+  transfer the installation to the window being built.
 - `install_frame(in) -> setup.Event` collects the work and the answer of the setup's view (a view of the window's
   Views, built at the end of the build; `Install.logo` is its mark):
   the answer goes to `install.choice` (`INSTALL_CHOICE_PREF`, hidden: `installed`, `standalone`, `dismissed:<version>`;
@@ -498,11 +508,11 @@ prefs_page.install_launch(&app.install)
   reading, after an install or an uninstall, and when either setting changes; one at a time, the last change winning.
   `install_init`'s `announcer` says when the desktop refuses (nil: the log only). A program writes no code of its own
   for these two settings.
-- `install_end_begin(in: ^Install)` removes the preference observer, cancels offer and follow replies, and detaches the
+- `install_end_begin(in: ^Install)` removes the preference observer, cancels offer and follow delivery, and detaches the
   setup dialog from the State. It releases the vendor mark without waiting for active setup work.
-- `install_end_finish(in: ^Install)` waits for the setup job and watches. It schedules removal of any files left by
+- `install_end_finish(in: ^Install)` waits for the offer, follow, Setup job and watches. It schedules removal of any files left by
   uninstall and frees the dialog with the allocator captured by `install_init`. Keep that allocator alive through
-  `install_launch`. Keep the setup options and their user data alive until setup and the offer and follow tasks return.
+  `install_launch`. Keep data borrowed by the setup options alive and stable while workers use it.
 - After `install_end_begin`, stop using the installation on the interface thread. Pass its address to the worker without
   copying it. The shutdown phases can each be repeated in order.
 - `install_launch(in: ^Install)` starts the requested copy. Call it after `serve_stop` so the new copy acquires the single

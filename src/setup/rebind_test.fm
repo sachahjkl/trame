@@ -1,0 +1,88 @@
+#module setup
+
+#import "../ui"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:testing"
+
+@(test)
+rebind_install_jobs_and_watches_use_the_new_state :: proc(t: ^testing.T) {
+	old, next: ui.State
+	ui.init(&old, nil, nil)
+	defer ui.destroy(&old)
+	ui.init(&next, nil, nil)
+	defer ui.destroy(&next)
+	d := Dialog {open = true, known = true, in_page = true}
+	defer destroy(&d)
+	_ = rebind(&d, &old)
+
+	w     := memory.new(Watch_Task, os.heap_allocator()) or { return }
+	w.wake = wake_hold(&d)
+	w.phase.store(.Active, .Release)
+	d.watch = w
+	j      := memory.new(Job) or { return }
+	j.kind, j.wake, j.allocator = .Uninstall, wake_hold(&d), context.allocator
+	sync.wait_group_add(&j.pending, 1)
+	job_started(&d, j, true)
+	d.pending = .Kept_Standalone
+
+	// A wake borrowed before transfer must not reach a State recycled at the same address.
+	route    := w.wake
+	_         = route.readers.add(1, .Seq_Cst)
+	borrowed := route.target.load(.Seq_Cst)
+	if !testing.expect(t, rebind(&d, &next)) {
+		job_publish(j)
+		_ = route.readers.sub(1, .Seq_Cst)
+		return
+	}
+	testing.expect(t, d.watch == w && d.job == j && d.open && d.in_page)
+	testing.expect_value(t, d.pending, .Kept_Standalone)
+	testing.expect(t, ui.needs_frame(&next))
+	ui.destroy(&old)
+	old = {}
+	ui.init(&old, nil, nil)
+	ui.task_link_wake(borrowed.link)
+	_ = route.readers.sub(1, .Seq_Cst)
+	testing.expect(t, !ui.posts_pending(&old))
+
+	watch_wake(w)
+	testing.expect(t, w.changed.load(.Acquire) && ui.posts_pending(&next))
+	testing.expect(t, !ui.posts_pending(&old))
+	_ = ui.drain_posts(&next)
+	w.changed.store(false, .Release)
+
+	j.ok = true
+	_    = collections.append(&j.leftovers, strings.clone("late.exe") or_else "")
+	job_publish(j)
+	testing.expect(t, ui.posts_pending(&next) && !ui.posts_pending(&old))
+	testing.expect_value(t, update(&d, {}), .Uninstalled)
+	testing.expect(t, d.job == nil && d.removed && d.leftovers.count == 1)
+	testing.expect_value(t, update(&d, {}), .Kept_Standalone)
+	testing.expect_value(t, update(&d, {}), .None)
+}
+
+@(test)
+rebind_install_keeps_a_late_folder_result :: proc(t: ^testing.T) {
+	old, next: ui.State
+	ui.init(&old, nil, nil)
+	defer ui.destroy(&old)
+	ui.init(&next, nil, nil)
+	defer ui.destroy(&next)
+	d := Dialog {open = true, known = true, confirm = true}
+	defer destroy(&d)
+	_  = rebind(&d, &old)
+	j := memory.new(Job) or { return }
+	j.kind, j.wake, j.allocator = .Pick_Folder, wake_hold(&d), context.allocator
+	sync.wait_group_add(&j.pending, 1)
+	job_started(&d, j, true)
+	testing.expect(t, rebind(&d, &next) && d.job == j && busy(&d))
+	j.ok, j.text = true, strings.clone("chosen-folder") or_else ""
+	job_publish(j)
+	testing.expect(t, ui.posts_pending(&next) && !ui.posts_pending(&old))
+	testing.expect_value(t, update(&d, {}), .None)
+	testing.expect_value(t, ui.line_edit_string(&d.folder), "chosen-folder")
+	testing.expect(t, d.job == nil && d.open && !busy(&d))
+}

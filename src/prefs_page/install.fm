@@ -13,14 +13,17 @@
 //   if prefs_page.install_frame(&app.install) == .Launched { quit() }      each frame: the work that ended, the answer
 //   prefs_page.install_open(&app.install)                                 --setup: the setup's view now (during a build)
 //   opts.install = &app.install                                           the settings show the Installation page
+//   prefs_page.install_rebind(&app.install, next_state)                    before closing its window, if another stays
 //   prefs_page.install_end_begin(&app.install)                            after ui.post_close, before renderer destruction
 //   prefs_page.install_end_finish(&app.install)                           on a worker, with exclusive access
 //   prefs_page.install_launch(&app.install)                               last, its single instance released
 //
 // The command line (--install, --uninstall, --setup) is setup.command_of and setup.command_run.
 
+#import "base:intrinsics"
 #import "std:log"
 #import "std:strings"
+#import "std:sync"
 base :: #import "../base"
 config :: #import "../config"
 desktop :: #import "../desktop"
@@ -72,10 +75,50 @@ Install :: struct {
 	following:    bool,
 	follow_again: bool,
 	watch:        int,
-	offer_task:   ui.Task_Slot,
-	follow_task:  ui.Task_Slot,
+	offer_task:   ^Offer_Job,
+	follow_task:  ^Follow_Job,
 	allocator:    Allocator,
 	ending:       bool,
+}
+
+// Keep the options and results with the job. The worker does not borrow Install or a State.
+@(private = "file")
+Install_Work :: struct {
+	pending:   sync.Wait_Group,
+	wake:      ^setup.Wake,
+	cancelled: Atomic(bool),
+}
+
+@(private = "file")
+install_work_begin :: proc(work: ^Install_Work, in_: ^Install) {
+	work.wake = setup.wake_hold(&in_.dialog)
+	sync.wait_group_add(&work.pending, 1)
+}
+
+@(private = "file")
+install_work_publish :: proc(work: ^Install_Work) {
+	wake := work.wake
+	sync.wait_group_done(&work.pending)
+	setup.wake_signal(wake)
+	setup.wake_release(wake)
+}
+
+// Change the owner on the interface thread, before destroying the old State.
+@(nonblocking)
+install_rebind :: proc(in_: ^Install, state: ^ui.State) -> bool {
+	if in_.ending || in_.prefs == nil do return false
+	old := in_.state
+	if !setup.rebind(&in_.dialog, state) do return false
+	in_.state = state
+	if old != nil && old != state && in_.announcer != nil {
+		a := in_.announcer
+		if a.state == old {
+			a.state, a.window = state, state.window
+		} else if old.window != nil && a.window == old.window {
+			a.window = state.window
+		}
+	}
+	return true
 }
 
 // The program's declaration. Registers install.choice when the program did not (a value read from the file before
@@ -104,7 +147,7 @@ install_init :: proc(in_: ^Install, prefs: ^config.Prefs, o: setup.Setup_Options
 
 @(private = "file")
 Follow_Job :: struct {
-	in_:       ^Install,
+	work:      Install_Work,
 	o:         setup.Setup_Options,
 	menu:      bool,
 	autostart: bool,
@@ -121,14 +164,14 @@ Follow_Job :: struct {
 install_follow :: proc(in_: ^Install) {
 	if !desktop.supported() || in_.state == nil || in_.prefs == nil do return
 	if in_.following { in_.follow_again = true; return }
-	in_.following = true
-	// (the job in the heap: its work makes `failed` on the chores, and `lost` may free it there; the program's
-	// allocator, a test's tracker, would see a block it never gave)
-	j, _ := memory.new(Follow_Job, os.heap_allocator())
-	j^    = {.in_, o = in_.options, menu = config.bool_of(in_.prefs, MENU_PREF), autostart = config.bool_of(in_.prefs, AUTOSTART_PREF)}
-	ui.task_latest(in_.state, &in_.follow_task, proc(data: rawptr) {
+	if intrinsics.atomic_load(&in_.state.posts.closed) do return
+	j := memory.new(Follow_Job, os.heap_allocator()) or { return }
+	j.o, j.menu, j.autostart = in_.options, config.bool_of(in_.prefs, MENU_PREF), config.bool_of(in_.prefs, AUTOSTART_PREF)
+	install_work_begin(&j.work, in_)
+	if !ui.chore_submit(proc(data: rawptr) {
 			j := (^Follow_Job)(data)
-			defer memory.free_all(context.temp_allocator)
+			defer install_work_publish(&j.work)
+			if j.work.cancelled.load(.Acquire) do return
 			f := setup.facts(j.o)
 			j.integrated = f.running_it && f.exe_there && !f.from_nix
 			if !j.integrated do return
@@ -144,23 +187,39 @@ install_follow :: proc(in_: ^Install) {
 			o.default_documents = o.default_documents && .Default_Documents in f.parts
 			if r := desktop.apply(&o); r.error != .None {
 				j.failed, _ = strings.concatenate([]string {desktop.error_text(r.error), " ", r.detail}, os.heap_allocator())
-			}
-		}, proc(data: rawptr, _: u64) {
-			j := (^Follow_Job)(data)
-			defer follow_free(j)
-			in_ := j.in_
-			in_.following = false
-			follow_show(in_, j.integrated)
-			if j.failed != "" {
 				log.errorf("install: the desktop's launcher cannot be changed: {}", j.failed)
-				if in_.announcer != nil { ui.announce(in_.announcer, .Bad, i18n.tr("The desktop's launcher cannot be changed"), j.failed) }
 			}
-			if in_.follow_again {
-				in_.follow_again = false
-				install_follow(in_)
+		}, j, { on_drop = proc(data: rawptr) {
+				j := (^Follow_Job)(data)
+				j.work.cancelled.store(true, .Release)
+				install_work_publish(&j.work)
+			}}) {
+		setup.wake_release(j.work.wake)
+		follow_free(j)
+		return
+	}
+	in_.following, in_.follow_task = true, j
+}
+
+@(private = "file")
+follow_collect :: proc(in_: ^Install) {
+	j := in_.follow_task
+	if j == nil || sync.wait_group_count(&j.work.pending) != 0 do return
+	in_.following, in_.follow_task = false, nil
+	defer follow_free(j)
+	if !j.work.cancelled.load(.Acquire) {
+		follow_show(in_, j.integrated)
+		if j.failed != "" {
+			if a := in_.announcer; a != nil {
+				a.state, a.window = in_.state, in_.state.window
+				ui.announce(a, .Bad, i18n.tr("The desktop's launcher cannot be changed"), j.failed)
 			}
-		}, j, follow_free)
-	in_.following = ui.task_pending(&in_.follow_task)
+		}
+	}
+	if in_.follow_again {
+		in_.follow_again = false
+		install_follow(in_)
+	}
 }
 
 @(private = "file")
@@ -182,7 +241,7 @@ follow_show :: proc(in_: ^Install, on: bool) {
 
 @(private = "file")
 Offer_Job :: struct {
-	in_:    ^Install,
+	work:   Install_Work,
 	o:      setup.Setup_Options,
 	choice: string, // owned
 	offer:  bool, // in: the program lets the modal open; out: it opens
@@ -196,14 +255,16 @@ Offer_Job :: struct {
 // never the modal (a test, a demo, a disposable profile); the reading still says which copy runs (known, running_it).
 install_offer :: proc(in_: ^Install, state: ^ui.State, offer: bool) {
 	if in_.ending || !desktop.supported() || in_.reading do return
-	// (the job in the heap, as install_follow's: its work makes `running` on the chores, and `lost` may free it there)
-	j, _ := memory.new(Offer_Job, os.heap_allocator())
-	choice_copy, _ := strings.clone(install_choice(in_), os.heap_allocator())
-	j^ = {.in_, o = in_.options, choice = choice_copy, .offer}
-	in_.reading = true
-	in_.state   = state
-	ui.task_latest(state, &in_.offer_task, proc(data: rawptr) {
+	if state != in_.state && (in_.state != nil || !install_rebind(in_, state)) do return
+	if state == nil || intrinsics.atomic_load(&state.posts.closed) do return
+	j := memory.new(Offer_Job, os.heap_allocator()) or { return }
+	choice_copy, _        := strings.clone(install_choice(in_), os.heap_allocator())
+	j.o, j.choice, j.offer = in_.options, choice_copy, offer
+	install_work_begin(&j.work, in_)
+	if !ui.chore_submit(proc(data: rawptr) {
 			j := (^Offer_Job)(data)
+			defer install_work_publish(&j.work)
+			if j.work.cancelled.load(.Acquire) do return
 			f := setup.facts(j.o)
 			j.running_it = f.running_it
 			j.running, _ = strings.clone(f.running, os.heap_allocator())
@@ -212,18 +273,30 @@ install_offer :: proc(in_: ^Install, state: ^ui.State, offer: bool) {
 				desktop.clean_old(&integration, process.parent_dir(f.running))
 			}
 			j.offer = j.offer && setup.wanted(f, j.o.version, j.choice)
-			memory.free_all(context.temp_allocator)
-		}, proc(data: rawptr, _: u64) {
-			j := (^Offer_Job)(data)
-			defer offer_free(j)
-			in_ := j.in_
-			in_.reading, in_.known, in_.running_it = false, true, j.running_it
-			memory.free(in_.running, in_.allocator)
-			in_.running, _ = strings.clone(j.running, in_.allocator)
-			if j.offer { install_open(in_) }
-			install_follow(in_)
-		}, j, offer_free)
-	in_.reading = ui.task_pending(&in_.offer_task)
+		}, j, { on_drop = proc(data: rawptr) {
+				j := (^Offer_Job)(data)
+				j.work.cancelled.store(true, .Release)
+				install_work_publish(&j.work)
+			}}) {
+		setup.wake_release(j.work.wake)
+		offer_free(j)
+		return
+	}
+	in_.reading, in_.offer_task = true, j
+}
+
+@(private = "file")
+offer_collect :: proc(in_: ^Install) {
+	j := in_.offer_task
+	if j == nil || sync.wait_group_count(&j.work.pending) != 0 do return
+	in_.reading, in_.offer_task = false, nil
+	defer offer_free(j)
+	if j.work.cancelled.load(.Acquire) do return
+	in_.known, in_.running_it = true, j.running_it
+	memory.free(in_.running, in_.allocator)
+	in_.running, _ = strings.clone(j.running, in_.allocator)
+	if j.offer { install_open(in_) }
+	install_follow(in_)
 }
 
 @(private = "file")
@@ -253,7 +326,8 @@ install_open :: proc(in_: ^Install) {
 	if in_.ending do return
 	context = install_context(in_)
 	if in_.dialog.open && !in_.dialog.in_page do return
-	if in_.dialog.open { _ = setup.close(&in_.dialog, .Close) } // (the page's: the view takes it over)
+	state := ui.current_state()
+	if state == nil || (state != in_.state && !install_rebind(in_, state)) do return
 	setup.open(&in_.dialog, in_.options, in_.logo, in_.vendor_mark)
 }
 
@@ -263,7 +337,14 @@ install_open :: proc(in_: ^Install) {
 // desktop again, if it applies them.
 install_frame :: proc(in_: ^Install) -> (ev: setup.Event) {
 	if in_.ending do return
+	if in_.state != nil && ui.current_state() != in_.state do return
 	context = install_context(in_)
+	// Collect follow first so the offer can ask for the next run without merging with a finished one.
+	follow_collect(in_)
+	offer_collect(in_)
+	if in_.dialog.open && !in_.dialog.in_page && in_.dialog.views == nil && ui.building() {
+		setup.open(&in_.dialog, in_.options, in_.logo, in_.vendor_mark)
+	}
 	// A startup offer can open before the first frame supplies the program's texture.
 	if in_.dialog.open && in_.dialog.logo != in_.logo { setup.set_logo(&in_.dialog, in_.logo) }
 	ev = setup.update(&in_.dialog, in_.options)
@@ -283,8 +364,8 @@ install_end_begin :: proc(in_: ^Install) {
 	if in_.allocator.procedure == nil { in_.allocator = context.allocator }
 	if in_.watch != 0 && in_.prefs != nil { config.unwatch(in_.prefs, in_.watch) }
 	in_.watch, in_.state, in_.prefs, in_.announcer = 0, nil, nil, nil
-	ui.task_cancel(&in_.offer_task)
-	ui.task_cancel(&in_.follow_task)
+	if j := in_.offer_task; j != nil { j.work.cancelled.store(true, .Release) }
+	if j := in_.follow_task; j != nil { j.work.cancelled.store(true, .Release) }
 	in_.reading, in_.following, in_.follow_again = false, false, false
 	in_.pending = .None
 	setup.destroy_begin(&in_.dialog)
@@ -298,6 +379,16 @@ install_end_finish :: proc(in_: ^Install) {
 	assert(in_.ending, "install_end_finish: call install_end_begin first")
 	base.blocking("prefs_page.install_end_finish")
 	context = install_context(in_)
+	if j := in_.offer_task; j != nil {
+		sync.wait_group_wait(&j.work.pending)
+		offer_free(j)
+		in_.offer_task = nil
+	}
+	if j := in_.follow_task; j != nil {
+		sync.wait_group_wait(&j.work.pending)
+		follow_free(j)
+		in_.follow_task = nil
+	}
 	setup.finish(&in_.dialog, in_.options)
 	setup.destroy_finish(&in_.dialog)
 	memory.free(in_.running, in_.allocator)
@@ -378,6 +469,8 @@ install_page_info :: proc(in_: ^Install) -> Page_Info {
 install_page_build :: proc(user: rawptr, em: f32) {
 	in_ := (^Install)(user)
 	if in_.ending do return
+	state := ui.current_state()
+	if state != in_.state && (in_.state != nil || !install_rebind(in_, state)) do return
 	context = install_context(in_)
 	// (the modal open over the settings: the page waits for it rather than take its Dialog)
 	if in_.dialog.open && !in_.dialog.in_page do return
