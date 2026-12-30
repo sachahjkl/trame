@@ -37,7 +37,19 @@ The application menu provides native application, editing and window commands.
 On key presses and releases, `Event.super` reports Command and `Event.physical_ctrl` reports physical Control.
 Use these fields for web keyboard events. Either modifier sets the shared `.Ctrl` flag.
 
-To preserve their order, call `platform.next_menu_index(w)` after `platform.poll_events`.
+For a window managed by `host.Host`, assign `menu_command: proc(h: ^host.Host, token: string) -> bool`.
+Install the callback separately on each window that owns commands. Remove manual reads from its input and build hooks.
+Recheck the command against the current selection, focus and permissions. Return true to continue, even when ignoring a disabled command.
+After accepting a close request, return false to discard outstanding commands. Defer window destruction until the frame returns.
+The token lasts only for the callback.
+
+Host splits the original events before filtering. Each nonempty prefix finishes `input`, `builds` and `after_build` before the next command.
+Equal positions run in queue order outside the build. Host builds the final state even when the last command follows all events.
+Only the first build advances time. Host skips `still` for command batches and draws at most once.
+A minimized window handles its own commands without presenting. Nested polls on the same window return no events during delivery.
+Host blocks nested frames on the shared renderer. New commands wait for the next poll.
+
+For a manual loop, leave `menu_command` nil. Call `platform.next_menu_index(w)` after `platform.poll_events`.
 The index gives the number of events to process before the next menu command. Zero means before the first event.
 At that index, call `platform.take_menu_command(w, allocator)` and read the index again. Stop if the command is empty.
 Process all commands at the same index, including `len(events)`. A result of `-1` ends the commands for this poll.

@@ -1,5 +1,17 @@
 # The frame loop and the compositor's word
 
+## Menu commands between input events
+
+The window owns one poll result. Menu positions refer to the unfiltered events of that window.
+Finish each nonempty prefix through the application's input and build hooks before invoking a command.
+An arbitrary callback inside a UI build can invalidate the widget tree. Run it between complete builds instead.
+Revalidate each token in the application, since earlier input or another command can change its meaning.
+
+The first build consumes the frame time. Later builds receive zero elapsed time. Only the final tree can draw.
+Keep the poll result alive through nested system loops. Do not frame another host on the shared renderer during delivery.
+A minimized window still accepts input and commands. Closing invalidates unread commands even if the application cancels the close.
+With no callback, the application retains control of the menu queue.
+
 A program's loop (`host.hosts_wait`, then `host.host_frame`) sleeps until a frame is due: input, a timer, or something
 that moves or settles (`ui.needs_frame`, `Host.settle`). Docs: [docs/platform.md](../../../docs/platform.md), "A window
 not shown".

@@ -4,6 +4,140 @@
 #import "std:testing"
 #import "trame:platform"
 #import "trame:ui"
+host :: #import "trame:host"
+#import "std:collections"
+#import "std:memory"
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private)
+	menu_input :: proc(h: ^host.Host, events: []platform.Event) -> []platform.Event {
+		for e in events {
+			if e.kind == .Key_Press do note(h, e.key == .A ?"A": "B")
+		}
+
+		return nil
+	}
+
+	@(private)
+	menu_action :: proc(h: ^host.Host, token: string) -> bool {
+		if ui.building() do note(h, "inside build")
+		switch token {
+		case "start": note(h, "start")
+		case "middle":
+			note(h, "middle")
+			platform.inject_event(h.win, {kind = .Key_Press, key = .B})
+			if !platform.inject_menu_command(h.win, "next", 1) do note(h, "injection failed")
+			host.host_frame(h.shared.main, inner = true)
+			if len(platform.poll_events(h.win, false)) != 0 do note(h, "repolled")
+		case "tie": note(h, "tie")
+		case "end": note(h, "end")
+		case "next": note(h, "next")
+		case "close":
+			note(h, "close")
+			return !platform.request_close(h.win)
+		case: note(h, "stale")
+		}
+		return true
+	}
+
+	@(private)
+	menu_order :: proc(t: ^testing.T, p: ^Probe, expected: []string) {
+		defer collections.clear(&p.seen)
+		if !testing.expect_value(t, p.seen.count, len(expected)) do return
+
+		for name, i in expected { testing.expect_value(t, p.seen.data[i], name) }
+	}
+
+	@(test)
+	host_menu_boundaries_survive_filtering_and_reentry :: proc(t: ^testing.T) {
+		p: Probe
+		defer collections.destroy(&p.seen)
+		sh: host.Shared
+		h := memory.new(host.Host) or { testing.fail_now(t, "host allocation"); return }
+		defer memory.free(h)
+		open_main(t, &sh, h, &p)
+		defer host.host_close(h)
+		h.menu_command = menu_action
+		h.input        = menu_input
+		h.still        = proc(_: ^host.Host, _: []platform.Event) -> bool { return true }
+		h.after_build  = proc(h: ^host.Host) { note(h, "built") }
+		h.after_frame  = proc(h: ^host.Host) { note(h, "frame") }
+		platform.inject_event(h.win, {kind = .Key_Press, key = .A})
+		platform.inject_event(h.win, {kind = .Key_Press, key = .B})
+
+		for token, i in ["start", "middle", "tie", "end"] {
+			testing.expect(t, platform.inject_menu_command(h.win, token, ([4]int {0, 1, 1, 2})[i]))
+		}
+
+		step(h)
+		menu_order(t, &p, {"start", "A", "built", "middle", "tie", "B", "built", "end", "built", "frame"})
+		step(h)
+		menu_order(t, &p, {"B", "built", "next", "built", "frame"})
+		h.close_asked = proc(h: ^host.Host) { note(h, "cancel") }
+		testing.expect(t, platform.inject_menu_command(h.win, "close", 0))
+		testing.expect(t, platform.inject_menu_command(h.win, "stale", 0))
+		step(h)
+		menu_order(t, &p, {"close", "built", "frame"})
+		step(h)
+		menu_order(t, &p, {"cancel", "frame"})
+		testing.expect(t, !platform.is_closed(h.win) && platform.next_menu_index(h.win) == -1)
+		platform.inject_event(h.win, {kind = .Close})
+		testing.expect(t, platform.inject_menu_command(h.win, "stale", 0))
+		step(h)
+		menu_order(t, &p, {"cancel", "frame"})
+		testing.expect_value(t, platform.take_menu_command(h.win, context.temp_allocator), "")
+		h.menu_command = nil
+		testing.expect(t, platform.inject_menu_command(h.win, "manual", 0))
+		step(h)
+		testing.expect_value(t, platform.next_menu_index(h.win), 0)
+		testing.expect_value(t, platform.take_menu_command(h.win, context.temp_allocator), "manual")
+	}
+
+	@(test)
+	host_menu_wakes_only_its_minimized_window :: proc(t: ^testing.T) {
+		front, back: Probe
+		defer collections.destroy(&front.seen)
+		defer collections.destroy(&back.seen)
+		sh: host.Shared
+		a := memory.new(host.Host) or { testing.fail_now(t, "main allocation"); return }
+		defer memory.free(a)
+		b := memory.new(host.Host) or { testing.fail_now(t, "secondary allocation"); return }
+		defer memory.free(b)
+		open_main(t, &sh, a, &front)
+		defer host.host_close(a)
+		if !testing.expect(t, host.host_open(b, &sh, { title = "secondary", size = SIZE, headless = true }, probe_build, &back)) do return
+		defer host.host_close(b)
+		b.menu_command = menu_action
+		b.input        = menu_input
+		a.still        = proc(_: ^host.Host, _: []platform.Event) -> bool { return true }
+		a.after_frame  = proc(h: ^host.Host) { note(h, "front") }
+		platform.minimize(b.win)
+		step(b)
+		collections.clear(&back.seen)
+		b.settle = 0
+		testing.expect(t, platform.inject_menu_command(b.win, "start", 0))
+		due, _ := host.hosts_due({b})
+		testing.expect(t, due)
+		step(b)
+		menu_order(t, &back, {"start"})
+		platform.inject_event(b.win, {kind = .Key_Press, key = .A})
+		platform.inject_event(b.win, {kind = .Key_Press, key = .B})
+		testing.expect(t, platform.inject_menu_command(b.win, "middle", 1))
+		step(b)
+		menu_order(t, &back, {"A", "middle", "B"})
+		testing.expect(t, front.seen.count == 0 && front.builds == 0 && b.shown == {} && platform.is_minimized(b.win))
+		step(b)
+		menu_order(t, &back, {"B", "next"})
+
+		// The first window has a real render target. Minimization alone must suppress its picture.
+		a.menu_command = menu_action
+		platform.minimize(a.win)
+		testing.expect(t, platform.inject_menu_command(a.win, "start", 0))
+		step(a)
+		menu_order(t, &front, {"start", "front"})
+		testing.expect(t, front.builds > 0 && a.shown == {})
+	}
+}
 
 @(test)
 darwin_menu_key_respects_the_first_effective_binding :: proc(t: ^testing.T) {

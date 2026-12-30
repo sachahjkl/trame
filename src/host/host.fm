@@ -75,6 +75,7 @@ REST_AFTER_DEFAULT :: 30 * time.Second
 
 // What the windows of a program share. Filled by the first host_open, ended with the last host_close.
 Shared :: struct {
+	delivering: bool, // A nested frame cannot replace a borrowed input batch or change its UI state.
 	r:     render.Renderer,
 	dc:    draw.Context,
 	fonts: font.State,
@@ -135,6 +136,7 @@ Host :: struct {
 	still:        proc(h: ^Host, events: []platform.Event) -> bool, // nothing it shows changed: no build, no picture (the last one stays)
 	dragging:     proc(h: ^Host) -> bool, // the pacer paces as a drag. nil: a press is held
 	input:        proc(h: ^Host, events: []platform.Event) -> []platform.Event, // what is left of the input for the interface
+	menu_command: proc(h: ^Host, token: string) -> bool, // false retires the remaining commands for this window
 	// the system or the user asked the window to close (its title bar, the compositor, Alt+F4): the window stays, the
 	// program decides (hides it, asks first, closes it with platform.close_window). nil: the window closes
 	close_asked:    proc(h: ^Host),
@@ -437,7 +439,7 @@ host_sync_document_owner :: proc(h: ^Host) -> bool {
 
 // One frame of this window. `inner`: asked for from a loop of the system.
 host_frame :: proc(h: ^Host, inner: bool = false) {
-	if ui.building() do return // (a loop of the system entered from a build)
+	if ui.building() || h.shared.delivering do return
 	if h.tracer != nil { h.tracer.build = 0 }
 	base.trace_zone(h.tracer, "host.frame", "host")
 	base.trace_blocking(h.tracer)
@@ -475,7 +477,7 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 		platform.frame_shown_forget(h.win)
 		pending = false
 	}
-	was_occluded := platform.is_window_occluded(h.win)
+	was_occluded := host_occluded(h)
 	at_once      := !pending && !was_occluded ?host_pace(h, inner): false
 	if h.paced && !inner { host_steps(h) }
 	h.rested = h.slept
@@ -500,7 +502,10 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 		}
 	}
 
-	if platform.is_closed(h.win) { ui.file_tree_drag_cancel(&h.state) }
+	if platform.is_closed(h.win) {
+		ui.file_tree_drag_cancel(&h.state)
+		#if target.OS == .Darwin { if h.menu_command != nil do platform.discard_menu_commands(h.win) }
+	}
 	if h.close_asked != nil && platform.is_closed(h.win) {
 		platform.cancel_close(h.win)
 		kept := collections.array_make(platform.Event, len(events), context.temp_allocator)
@@ -525,11 +530,11 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 			pending = false
 		}
 	}
-	occluded := platform.is_window_occluded(h.win)
+	occluded := host_occluded(h)
 	shown    := !pending && !occluded
 	// Another window moving over us fires a WinEvent that wakes WaitMessage: if we stayed fully occluded
 	// with no input, explicit wake, paint request, or pending capture, skip building and drawing to stay at ~0% CPU.
-	if was_occluded && occluded && !inner && len(events) == 0 && !woken && !paint_req && !render.capture_pending(&h.shared.r) {
+	if was_occluded && occluded && !inner && len(events) == 0 && !host_menu_pending(h) && !woken && !paint_req && !render.capture_pending(&h.shared.r) {
 		memory.free_all(context.temp_allocator)
 		return
 	}
@@ -710,6 +715,25 @@ host_input_stamp :: proc(events: []platform.Event) -> (earliest: time.Monotonic_
 	return
 }
 
+@(private)
+host_occluded :: proc(h: ^Host) -> bool {
+	#if target.OS == .Darwin { if h.menu_command != nil && platform.is_minimized(h.win) do return true }
+	return platform.is_window_occluded(h.win)
+}
+
+@(private)
+host_menu_pending :: proc(h: ^Host) -> bool {
+	#if target.OS == .Darwin { return h.menu_command != nil && platform.next_menu_index(h.win) >= 0 }
+	else { return false }
+}
+
+@(private)
+host_event_build :: proc(h: ^Host, size: Vec2, events: []platform.Event, dt: f32) {
+	if h.builds != nil { h.builds(h, size, events, dt) } else { host_build(h, size, events, dt) }
+	platform.set_cursor(h.win, ui.cursor(&h.state))
+	if h.after_build != nil { h.after_build(h) }
+}
+
 @(private = "file")
 // `shown`: the last picture was shown (else this frame reads and builds, and draws nothing).
 host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_Instant, at_once, shown: bool) {
@@ -720,10 +744,10 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	blocked := r.capture.blocked
 	r.capture.blocked = h.no_picture
 	defer r.capture.blocked = blocked
-	events := read
-	if len(events) > 0 { host_settle(h) }
+	ordered := host_menu_pending(h)
+	if ordered || len(read) > 0 { host_settle(h) }
 	ending_composition := h.composition_draw != nil && h.composite == nil
-	if !ending_composition && h.still != nil && h.still(h, events) do return
+	if !ordered && !ending_composition && h.still != nil && h.still(h, read) do return
 	if first := host_input_stamp(read); first != 0 {
 		// Preserve the earliest stamp if a prior frame was held waiting for the compositor's word.
 		if r.present.input == 0 || first < r.present.input { render.set_frame_input(r, first) }
@@ -732,10 +756,10 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 		render.set_frame_read(r, read_at)
 	}
 	render.set_frame_continuous(r, h.paced && !h.rested)
-	if h.input != nil { events = h.input(h, events) }
-	size := Vec2 {f32(h.win.size.x), f32(h.win.size.y)}
-	now  := ui.now_ms()
-	dt   := clamp(f32((now - h.last_ms) / 1000), DT_MIN_S, DT_MAX_S)
+	events := !ordered && h.input != nil ?h.input(h, read): read
+	size   := Vec2 {f32(h.win.size.x), f32(h.win.size.y)}
+	now    := ui.now_ms()
+	dt     := clamp(f32((now - h.last_ms) / 1000), DT_MIN_S, DT_MAX_S)
 	// After a rest (the loop slept: nothing moved) the dt is one refresh: the time slept is no animation's, and a switch
 	// clicked then would make most of its way in the first frame. The refresh measured, else the rate of the window's
 	// screen (Linux measures none; display_info is cached, and says 60 when the system says nothing). A virtual screen
@@ -747,9 +771,12 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 		dt = f32(1 / hz)
 	}
 	h.last_ms = now
-	if h.builds != nil { h.builds(h, size, events, dt) } else { host_build(h, size, events, dt) }
-	platform.set_cursor(h.win, ui.cursor(&h.state))
-	if h.after_build != nil { h.after_build(h) }
+	#if target.OS == .Darwin {
+		if ordered {
+			host_menu_build(h, size, read, dt)
+			if platform.is_closed(h.win) || platform.is_minimized(h.win) || h.hidden do return
+		} else { host_event_build(h, size, events, dt) }
+	} else { host_event_build(h, size, events, dt) }
 	can_native := !h.win.offscreen && !platform.is_overlay(h.win)
 	has_native := can_native && ui.has_native_children(&h.state)
 	if has_native { render.set_under_children(r, true) }
@@ -944,7 +971,7 @@ frame_stats :: proc(ring: ^Frame_Ring) -> (s: Frame_Stats) {
 // What the window calls from inside the system's loop (platform.Window.on_frame).
 host_paint :: proc(user: rawptr) {
 	h := (^Host)(user)
-	if ui.building() do return
+	if ui.building() || h.shared.delivering do return
 	if h.rest_frame != nil && h.win.size == h.shown {
 		h.rest_frame(h)
 	} else {
@@ -998,9 +1025,9 @@ hosts_due :: proc(hosts: []^Host) -> (now: bool, wake_ms: int) {
 	for h in all {
 		h.word_due = false // (as of this look: an early answer below leaves no stale one)
 		if host_done(h) do continue
-		if host_close_waits(h) || platform.events_waiting(h.win) do return true, 0
+		if host_close_waits(h) || platform.events_waiting(h.win) || host_menu_pending(h) do return true, 0
 		// Fully occluded, minimized, or hidden windows do not tick animations or timers until uncovered (unless a capture waits).
-		if platform.is_window_occluded(h.win) && !render.capture_pending(&h.shared.r) { continue }
+		if host_occluded(h) && !render.capture_pending(&h.shared.r) do continue
 		// (its last picture not shown yet: what moves or settles waits for the compositor's word, which wakes the loop; a
 		// timer still wakes it: the word may never come, on a hidden workspace or an output with nothing else to draw,
 		// and the program's own work (a sample) goes on, its picture held)
