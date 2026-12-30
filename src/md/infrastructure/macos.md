@@ -19,6 +19,8 @@ A close request invalidates the panel owner before the host decides whether to c
 If the host cancels closure, register a new owner identity. Queued requests and undelivered results from the old identity stay invalid.
 
 For clipboard history, inspect declared types before requesting content. A confidential, transient or generated item excludes the whole change.
+An application can reject additional types before any provider runs. Even the source identifier can be promised data.
+Keep type inspection separate from source inspection. Require the inspected generation when reading the selected format.
 Check the pasteboard generation again before returning content. Mark restored items so a history tool can ignore its own writes.
 The host can also mark copies from shared text controls. Resolve the window's default source before queuing
 the write. A subsequent change of source cannot change the identity of an earlier copy.

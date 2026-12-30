@@ -36,7 +36,15 @@ Call `platform.set_clipboard_source(w, bundle_id)` on the window thread to mark 
 The window copies the identifier. A write with its own `source` takes precedence. Pass `""` to clear the default.
 If allocation fails, the call returns `false` and keeps the previous identifier. Queued writes keep their initial source.
 
-Run `platform.clipboard_inspect` and `platform.clipboard_history_read` outside the interface thread. Both call AppKit synchronously. The pasteboard owner can provide data on demand.
+Run all inspection and history calls outside the interface thread. AppKit can ask the pasteboard owner for data on demand.
+
+If your application excludes additional types, call `platform.clipboard_inspect_types(allocator)` first.
+It returns `(info, ok)` with the declared types, formats, marker flags and sequence. It leaves `info.source` empty.
+Check `info.types` before requesting any data. If a type is excluded, discard the entire change.
+Otherwise call `clipboard_history_read(info.sequence, format, excluding_source)`. This checks the generation before reading the source.
+In both cases, free a successful inspection with `clipboard_inspection_destroy(&info, allocator)`.
+
+If you need the source during inspection, use the following sequence:
 
 For automatic history, prefer the main thread of a dedicated helper process. AppKit does not document a thread-safe pasteboard API. The helper needs no Trame window or UI initialization. If the app calls these APIs in its own process, use one worker to serialize history reads.
 
