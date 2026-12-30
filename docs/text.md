@@ -396,7 +396,9 @@ A match may span the runs of one rich paragraph, never two boxes.
 - Text per colour stripe (below) only in the frame's own target, and only for the renderer's own text: Direct3D 12 with the atlas,
   Vulkan with both (where the device blends that way). The other two pairs stay grayscale.
 - Color glyphs: on Windows 11 22H2 and later every format (COLR v0 and v1, bitmaps, SVG); from Windows 10 1607 no COLR v1
-  paint trees (their v0 layers, else the outline). Text-color layers take the text's color. Off Windows: COLR v0 and v1 through the interpreter, CBDT from its PNG images (`src/font/cbdt.fm`); no sbix or SVG.
+  paint trees (their v0 layers, else the outline). Text-color layers take the text's color.
+  Off Windows, the interpreter draws COLR v0 and v1. The bitmap renderer reads PNG images in CBDT and sbix fonts.
+  SVG glyphs remain unsupported off Windows.
 - No kerning or ligature across a space (words are shaped apart, as Blink does with its word cache).
 - Horizontal text only.
 - Before Windows 8.1 (no `IDWriteFactory2`): no system fallback, no color glyphs, ClearType analyses averaged to gray.

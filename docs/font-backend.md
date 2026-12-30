@@ -87,7 +87,7 @@ no COLR color glyphs yet.
 |---|---|---|---|---|
 | Windows | DirectWrite | system collection | IDWriteFontFallback | collection (the regular face's `IDWriteFont1::IsMonospacedFont`) |
 | Linux | fontconfig (`font_system_linux.fm`) | FcFontMatch after the configuration's substitutions (the family must match) | best match whose charset has the character | FcFontList (`spacing` dual, mono or charcell) |
-| macOS | CoreText (`font_system_darwin.fm`) | CTFontCreateWithName + symbolic traits (bold, italic) | CTFontCreateForString | CTFontManagerCopyAvailableFontFamilyNames (none marked) |
+| macOS | CoreText (`font_system_darwin.fm`) | CTFontCreateWithName + symbolic traits (bold, italic) | Apple Color Emoji for emoji presentation, then CTFontCreateForString | CTFontManagerCopyAvailableFontFamilyNames (none marked) |
 | others | none (`system_other.fm`) | fails | none | empty |
 
 The Linux service runs in the CI and on real desktops. The macOS one is written against the documented C API and has
@@ -122,4 +122,4 @@ font-feature-settings) replaced DirectWrite's default features, so kerning was l
 
 ## Not done yet
 
-- sbix and SVG color glyphs off Windows (COLR and CBDT are drawn).
+- SVG and non-PNG sbix color glyphs off Windows. The native backend supports COLR, CBDT and PNG images in sbix.

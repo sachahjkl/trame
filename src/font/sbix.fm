@@ -1,0 +1,89 @@
+#+build !windows
+#module font
+
+base :: #import "../base"
+
+// Each strike ends at the next strike. Its glyph offsets include a final sentinel.
+@(private)
+sbix_open :: proc(f: ^Font) -> (table: []u8, glyphs: int) {
+	data, _ := face_table_read(f, "sbix")
+	if len(data) < 12 do return
+	maxp, _ := face_table_read(f, "maxp")
+	count   := base.read_be16(maxp, 4) or_else 0
+	version := base.read_be16(data, 0) or_else 0
+	strikes := base.read_be32(data, 4) or_else 0
+	if version != 1 || count == 0 || strikes == 0 || strikes > 256 do return
+	end := len(data)
+
+	for i := strikes - 1; i >= 0; i -= 1 {
+		start := base.read_be32(data, 8 + 4 * i) or_else 0
+		if start < 8 + 4 * strikes || end - start < 4 + 4 * (count + 1) do return
+		end = start
+	}
+
+	return data, count
+}
+
+@(private)
+sbix_glyph :: proc(fc: ^Face_Colr, gid: u16, size: f32) -> (best: Bitmap_Glyph, found: bool) {
+	if int(gid) >= fc.sbix_glyphs do return
+	data    := fc.sbix
+	strikes := base.read_be32(data, 4) or_return
+	if strikes == 0 || strikes > 256 do return
+	end := len(data)
+
+	for i := strikes - 1; i >= 0; i -= 1 {
+		start := base.read_be32(data, 8 + 4 * i) or_return
+		// The mapped file can change after the face opens.
+		if start < 8 + 4 * strikes || end - start < 4 + 4 * (fc.sbix_glyphs + 1) do return {}, false
+		strike := data[start:end]
+		end     = start
+		ppem   := base.read_be16(strike, 0) or_return
+		if !better_strike(ppem, best.ppem, size) do continue
+		// A strike can omit the glyph or use an unsupported image format.
+		if g, ok := sbix_record(strike, fc.sbix_glyphs, int(gid)); ok {
+			best, found = g, true
+			best.ppem   = ppem
+		}
+	}
+
+	return
+}
+
+@(private = "file")
+sbix_record :: proc(strike: []u8, count, gid: int) -> (g: Bitmap_Glyph, ok: bool) {
+	// Limit work on cycles. A duplicate inherits only the image, never its placement.
+	id := gid
+
+	for depth in 0..<16 {
+		if id >= count do return
+		start := base.read_be32(strike, 4 + 4 * id) or_return
+		end   := base.read_be32(strike, 8 + 4 * id) or_return
+		if start < 4 + 4 * (count + 1) || end > len(strike) || end - start < 8 do return
+		record := strike[start:end]
+		if depth == 0 {
+			x        := base.read_be16(record, 0) or_return
+			y        := base.read_be16(record, 2) or_return
+			g.metrics = {int(i16(x)), int(i16(y))}
+		}
+		switch string(record[4:8]) {
+		case "dupe":
+			id = base.read_be16(record, 8) or_return
+		case "png ":
+			image := record[8:]
+			if len(image) < 33 || len(image) > BITMAP_PNG_MAX_BYTES do return
+			if string(image[:8]) != "\x89PNG\r\n\x1a\n" || string(image[12:16]) != "IHDR" do return
+			width  := base.read_be32(image, 16) or_return
+			height := base.read_be32(image, 20) or_return
+			if width == 0 || height == 0 || width > 4096 || height > 4096 do return
+			// sbix gives the bottom edge. The atlas needs the top edge.
+			g.metrics.by += height
+			g.png         = image
+			return g, true
+		case:
+			return
+		}
+	}
+
+	return
+}

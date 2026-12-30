@@ -111,6 +111,11 @@ Headless tests need no window. They still need a Metal device because Metal has 
 Select the same device for preload and initialization. Keep explicit software requests on the renderer API strict.
 
 Hello can draw bundled fonts even if CoreText cannot resolve a system font file.
+For emoji presentation, ask CoreText for Apple Color Emoji before trying the ordinary character cascade.
+The caller checks coverage and retries the cascade if the emoji face lacks the character.
+CoreText can select a face whose color glyphs use Apple bitmap strikes (`sbix`). Read the PNG strikes alongside CBDT.
+Share the scaling and atlas path. The vertical origin in `sbix` refers to the bottom of the bitmap.
+Test both a bundled strike and a system emoji. A direct draw and a replay can agree when both omit the same glyph.
 Check the file and face selected by CoreText separately. The native text library must
 read the same PostScript name, including when several faces share a collection.
 
