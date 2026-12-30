@@ -176,6 +176,8 @@ A frame consumes at most one batch before the occlusion check. Wake the next fra
 Give the owning handler priority. The borrowed handler uses the same storage until it returns.
 A transferred batch remains valid after its owner unregisters or closes. Its recipient releases it.
 Test Launch Services with two documents and one CDP connection. A fresh connection can hide a restart.
+Use Hello to exercise the asynchronous endpoint on the real event loop. Prepare before UI startup, submit
+once the window exists and keep pumping Finder events until the worker publishes the listener.
 Use `std:sys/darwin` for the process event ABI. Keep the Launch Services exit-status check separate from
 the RPC child watch: only the installed application test requires the status carried by the event.
 Use a private copy of the signed bundle. Refuse an existing instance with the same bundle identifier.

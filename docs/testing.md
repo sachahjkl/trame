@@ -28,6 +28,7 @@ The folder tests use temporary directories. They check activation, content edits
 changes to the watched set, grouped writes and shutdown. The UI tests also check ownership of queued reports.
 The `rebind_install_` tests transfer Setup to another window while results are pending.
 The `stop_split_` tests destroy the interface before a worker finishes stopping DevTools.
+The `start_async_` tests check startup refusal and shutdown during admission.
 The `the_local_source_lists_` tests select a real file and check folder links and literal POSIX names.
 Other UI tests check task replies with a full queue, file picker writes after window destruction and selection across prepared table updates.
 The process tests start isolated children without a terminal. They check independent sessions and group signals after the leader exits.
@@ -49,6 +50,7 @@ It checks foreground detail separately so a solid background cannot pass. It nev
 The [installation test](macos-package.md) repeats this check after ejecting the disk image.
 
 On the same runner, run `./build/trame desktop_tests finder` to check document delivery through Launch Services.
+Hello starts its DevTools listener through the worker pool. The test needs the same connection for both documents.
 The command builds a separate Hello bundle with DevTools and opens a text file while Hello is stopped.
 The first check deliberately fails. The next launch verifies that the test closed the previous instance.
 It opens a second text file while Hello is running and checks that the same process received both paths in order.
