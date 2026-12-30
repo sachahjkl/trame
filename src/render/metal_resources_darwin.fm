@@ -1,0 +1,149 @@
+#module render
+
+api :: #import "std:sys/darwin/metal"
+#import "std:collections"
+
+@(private)
+Metal_Resources :: struct {
+	samples: collections.Array(Metal_Sample),
+	dummy:   [Texture_Kind]rawptr,
+}
+
+@(private)
+Metal_Sample :: struct {
+	image: rawptr,
+	dirty: [4]int, // exclusive right and bottom; empty until the next mirror write
+}
+
+@(private)
+metal_resources_destroy :: proc(r: ^Renderer) {
+	res := &r.metal.resources
+
+	for sample in collections.to_slice(&res.samples) { api.objc_release(sample.image) }
+
+	for image in res.dummy { api.objc_release(image) }
+
+	collections.destroy(&res.samples)
+	res^ = {}
+}
+
+@(private)
+metal_sample_drop :: proc(r: ^Renderer, index: int) {
+	samples := &r.metal.resources.samples
+	if index >= samples.count do return
+	api.objc_release(samples.data[index].image)
+	samples.data[index] = {}
+}
+
+// Slug writes do not advance the public texture version. Track all writes at the mirror.
+@(private)
+metal_sample_dirty :: proc(r: ^Renderer, index, x, y, w, h: int) {
+	samples := &r.metal.resources.samples
+	if index >= samples.count || samples.data[index].image == nil do return
+	d := &samples.data[index].dirty
+	if d[2] == 0 {
+		d^ = {x, y, x + w, y + h}
+	} else {
+		d^ = {min(d[0], x), min(d[1], y), max(d[2], x + w), max(d[3], y + h)}
+	}
+}
+
+// Linear premultiplied components are stored with the sRGB transfer function.
+// Hardware decodes them before filtering. The sRGB blend space uses bytes directly.
+@(private)
+metal_sample_format :: proc(td: ^Texture_Data) -> uint {
+	#partial switch td.kind {
+	case .R8: return 10 // R8Unorm
+	case .RGBA: return td.space == .Linear ?71: 70 // RGBA8Unorm_sRGB or RGBA8Unorm
+	case .Data: return td.data_format == .R8 ?10: 70
+	case .Slug_Curves: return 115 // RGBA16Float
+	case .Slug_Bands: return 62 // RG16Uint
+	}
+	return 0
+}
+
+@(private)
+metal_frame_dummy :: proc(r: ^Renderer, kind: Texture_Kind = .RGBA) -> rawptr {
+	slot := &r.metal.resources.dummy[kind]
+	if slot^ != nil do return slot^
+	td     := Texture_Data {.kind, space = .Srgb}
+	format := metal_sample_format(&td)
+	if format == 0 do return nil
+	zero: u64
+	slot^ = metal_make_texture(r, {1, 1}, 1, format)
+	if slot^ != nil {
+		metal_replace_region(slot^, metal_selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+			{0, 0, 0, 1, 1, 1}, 0, &zero, uint(cpu_texel_bytes(&td)))
+	}
+	return slot^
+}
+
+// The frame encoder can already be open. Commit copies on the same queue before the
+// frame is committed. A regular command buffer retains the previous image and patch.
+@(private)
+metal_sample_copy :: proc(r: ^Renderer, sample: ^Metal_Sample, image, patch: rawptr, td: ^Texture_Data) -> bool {
+	command := api.object(r.metal.queue, metal_selector("commandBuffer"))
+	if command == nil do return false
+	encoder := api.object(command, metal_selector("blitCommandEncoder"))
+	if encoder == nil do return false
+	if patch != nil {
+		region := metal_selector("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+		metal_copy_region(encoder, region, sample.image, 0, 0, {}, {uint(td.w), uint(td.h), 1}, image, 0, 0, {})
+		d := sample.dirty
+		metal_copy_region(encoder, region, patch, 0, 0, {}, {uint(d[2] - d[0]), uint(d[3] - d[1]), 1},
+			image, 0, 0, {uint(d[0]), uint(d[1]), 0})
+	}
+	if td.mips { api.set_object(encoder, metal_selector("generateMipmapsForTexture:"), image) }
+	api.send(encoder, metal_selector("endEncoding"))
+	api.send(command, metal_selector("commit"))
+	return true
+}
+
+// Borrow until the next write or destruction. Never overwrite an earlier frame's image.
+@(private)
+metal_frame_texture :: proc(r: ^Renderer, t: Texture) -> rawptr {
+	index := int(t)
+	if index <= 0 || index >= r.textures.count do return nil
+	td := &r.textures.data[index]
+	if td.metal_video || td.kind == .Target || td.kind == .Snapshot {
+		return td.unfilled ? nil: td.metal_image
+	}
+	if index >= r.cpu.texels.count do return nil
+	pixels := r.cpu.texels.data[index]
+	if pixels == nil do return nil
+	samples := &r.metal.resources.samples
+	if index >= samples.count && collections.resize(samples, index + 1) != .None do return nil
+	sample := &samples.data[index]
+	if sample.image != nil && sample.dirty[2] == 0 do return sample.image
+
+	format := metal_sample_format(td)
+	if format == 0 || !metal_size_valid({ td.w, td.h }) do return nil
+	levels := uint(1)
+	if td.mips { for n := max(td.w, td.h); n > 1; n /= 2 { levels += 1 } }
+	image := metal_make_texture(r, {td.w, td.h}, 1, format, levels)
+	if image == nil do return nil
+
+	d := sample.dirty
+	if sample.image == nil { d = { 0, 0, td.w, td.h } }
+	w, h := d[2] - d[0], d[3] - d[1]
+	dst  := image
+	patch: rawptr
+	if w != td.w || h != td.h {
+		patch = metal_make_texture(r, {w, h}, 1, format)
+		if patch == nil { api.objc_release(image); return nil }
+		dst = patch
+	}
+	defer api.objc_release(patch)
+	bpp    := cpu_texel_bytes(td)
+	offset := (d[1] * td.w + d[0]) * bpp
+	metal_replace_region(dst, metal_selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
+		{0, 0, 0, uint(w), uint(h), 1}, 0, &pixels[offset], uint(td.w * bpp))
+	if (patch != nil || levels > 1) && !metal_sample_copy(r, sample, image, patch, td) {
+		api.objc_release(image)
+		return nil
+	}
+	r.stats.upload_bytes += w * h * bpp
+	api.objc_release(sample.image)
+	sample^ = {.image}
+	return image
+}

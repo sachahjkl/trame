@@ -1,18 +1,20 @@
 # Rendering backends (`render` package)
 
 `render` draws the toolkit's frames on the GPU. Most things are instanced quads of one shader (`rect.bento`); Slug text, filters,
-mips and video have shaders of their own. It has two backends behind one interface:
+mips and video have shaders of their own. The three backends share one interface:
 
 | Backend | `TOOLKIT_RENDER` | Systems | Files |
 |---|---|---|---|
 | Direct3D 12 + Vulkan fallback | `auto` (default on Windows) | Windows (Direct3D 12 when SM 6.9 is available, else Vulkan at runtime) | `d12_*.fm`, `dcomp.fm`, `vk_*.fm` |
 | Direct3D 12 only | `d3d12` (Windows override) | Windows | `d12_*.fm`, `dcomp.fm` |
-| Vulkan 1.3 only | `vulkan` (only backend off Windows; Windows override) | Linux (Wayland and X11 windows), Windows (Win32 windows, opaque), offscreen renderers | `vk_*.fm` |
+| Vulkan 1.3 only | `vulkan` (Linux default; Windows override) | Linux (Wayland and X11 windows), Windows (Win32 windows, opaque), offscreen renderers | `vk_*.fm` |
+| Metal | `metal` | macOS (AppKit windows and offscreen renderers) | `metal_*_darwin.fm` |
 
-On a non-Windows target `TOOLKIT_RENDER=d3d12` and `auto` are ignored and the Vulkan backend is used: the Direct3D files are
-built behind `when HAS_D3D12` (and `#+build windows`), so they contribute nothing to a Linux build. `HAS_VULKAN` and
-`HAS_D3D12` say which backends are compiled in; `render.renderer_backend(&r)` and `render.backend_name(&r)` say which backend
-a renderer uses.
+Use `render.renderer_backend(&r)` or `render.backend_name(&r)` to identify the active backend.
+On macOS, Metal draws supported batches of rectangles and glyphs directly into the frame or layer.
+The CPU rasterizer handles unsupported batches. No application changes are required.
+After a change to `frame.bento`, `rect.bento` or `slug.bento`, run `./build/shaders metal`.
+Run `./build/shaders metal -check` to verify the generated libraries.
 
 Direct3D 12 needs shader model 6.9. The program carries the Agility SDK's runtime compressed with `trame:flate`
 (`D3D12Core.dll.zlib`, embedded and pinned by the raw DLL's SHA-256): the first device of a process verifies an existing copy

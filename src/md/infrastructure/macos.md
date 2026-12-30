@@ -271,7 +271,11 @@ Visible planes use the same target pool. Invert their homography at screen pixel
 For a minified plane, copy the completed source into a filterable half-float mip chain before projection.
 Generating mipmaps directly from a full-float texture requires hardware filtering that some Metal devices lack.
 
-Metal rasterizes ordinary pictures from the CPU heaps. A replay batch indexes these heaps, even inside a filtered layer.
+Draw ordinary rectangles and text with the frame shaders on Metal. Retina doubles each dimension.
+Rasterizing on the host makes even a hover pay for four times as many pixels, plus a full upload.
+Keep the frame in the command buffer through layer composition, capture and presentation.
+Preserve batch order and the target blend space. Use the reference rasterizer for unsupported runs.
+A replay batch indexes the recorded heaps, even inside a filtered layer.
 Keep the recorded tables separate from the frame tables. Compose the replay transform with each slot at draw time.
 Apply picture clips in slot coordinates and outer clips in screen coordinates. A cached line can have a baseline of zero
 until replay positions it in the document. Culling it before translation removes the text after the first frame.

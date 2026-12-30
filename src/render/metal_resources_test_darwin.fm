@@ -1,0 +1,90 @@
+#+build darwin
+#module render
+
+api :: #import "std:sys/darwin/metal"
+#import "std:testing"
+#import "std:memory"
+#import "std:math"
+
+@(test)
+metal_sample_updates :: proc(t: ^testing.T) {
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { 2, 2 }), init_failure_text(&r)) do return
+	defer destroy(&r)
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+
+	kinds := []Texture_Kind {.R8, .RGBA, .Slug_Curves, .Slug_Bands}
+
+	for kind in kinds {
+		dummy := metal_frame_dummy(&r, kind)
+		testing.expect(t, dummy != nil && dummy == metal_frame_dummy(&r, kind), "reuse a typed dummy")
+	}
+
+	atlas := create_texture_r8(&r, 4)
+	update_texture_r8(&r, atlas, 0, 0, 1, 1, []u8 {21}, 1)
+	old := metal_frame_texture(&r, atlas)
+	if !testing.expect(t, old != nil, "upload the first atlas") do return
+	_ = metal_retain(old)
+	defer api.objc_release(old)
+	before := r.stats.upload_bytes
+	testing.expect(t, metal_frame_texture(&r, atlas) == old, "reuse the unchanged atlas")
+	testing.expect_value(t, r.stats.upload_bytes, before)
+	update_texture_r8(&r, atlas, 2, 1, 1, 1, []u8 {42}, 1)
+	update_texture_r8(&r, atlas, 2, 2, 1, 1, []u8 {63}, 1)
+	next := metal_frame_texture(&r, atlas)
+	if !testing.expect(t, next != nil && next != old, "preserve the earlier frame's atlas") do return
+	testing.expect_value(t, r.stats.upload_bytes - before, 2)
+
+	curves, bands := create_slug_textures(&r, 2)
+	if !testing.expect(t, metal_frame_texture(&r, curves) != nil && metal_frame_texture(&r, bands) != nil, "allocate Slug textures") do return
+	before = r.stats.upload_bytes
+	c: [1][4]math.Float16
+	b := [1][2]u16 {{257, 1025}}
+	update_slug_page(&r, curves, bands, 1, c, b)
+	if !testing.expect(t, metal_frame_texture(&r, curves) != nil, "upload one curve") do return
+	band_image := metal_frame_texture(&r, bands)
+	if !testing.expect(t, band_image != nil, "upload one band") do return
+	testing.expect_value(t, r.stats.upload_bytes - before, 12)
+
+	source   := [8]u8 {255, 0, 0, 255, 255, 0, 0, 255}
+	prepared := metal_prepare_rgba(source, 2, 1, r.space)
+	if !testing.expect(t, prepared != nil, "prepare a red image") do return
+	defer metal_prepared_release(prepared)
+	k: Kept_Texture
+	defer kept_release(&k)
+	texture := metal_kept_texture(&r, &k, prepared)
+	red     := metal_frame_texture(&r, texture)
+	if !testing.expect(t, red != nil, "sample the prepared image") do return
+	_ = metal_retain(red)
+	defer api.objc_release(red)
+	update_texture_rgba(&r, texture, 1, 0, 1, 1, []u8 {0, 0, 255, 255})
+	changed := metal_frame_texture(&r, texture)
+	if !testing.expect(t, changed != nil && changed != red, "copy the prepared image on write") do return
+	testing.expect_value(t, metal_kept_texture(&r, &k, prepared), texture)
+	testing.expect(t, r.metal.resources.samples.data[int(texture)].image == nil, "invalidate on rebind")
+
+	// Offscreen readback waits for the preceding copies on the same queue.
+	frame_begin(&r, {0, 0, 0, 1})
+	frame_submit(&r, {})
+	frame_end(&r)
+	pixels := read_pixels(&r)
+	if !testing.expect(t, pixels != nil, "finish queued copies") do return
+	defer memory.free(pixels, context.allocator)
+	get := metal_selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+	previous, current: [16]u8
+	api.get_bytes(old, get, &previous[0], 4, {0, 0, 0, 4, 4, 1}, 0)
+	api.get_bytes(next, get, &current[0], 4, {0, 0, 0, 4, 4, 1}, 0)
+	testing.expect_value(t, previous[6], u8(0))
+	testing.expect_value(t, current[0], u8(21))
+	testing.expect_value(t, current[6], u8(42))
+	testing.expect_value(t, current[10], u8(63))
+	band: [2]u16
+	api.get_bytes(band_image, get, &band[0], 4, {0, 1, 0, 1, 1, 1}, 0)
+	testing.expect_value(t, band, b[0])
+	mip: [4]u8
+	api.get_bytes(red, get, &mip[0], 4, {0, 0, 0, 1, 1, 1}, 1)
+	testing.expect_value(t, mip, [4]u8 {255, 0, 0, 255})
+	destroy_texture(&r, atlas)
+	testing.expect(t, r.metal.resources.samples.data[int(atlas)].image == nil, "release the destroyed slot")
+}

@@ -62,6 +62,7 @@ metal_device_open :: proc(r: ^Renderer) -> bool {
 	#if METAL_COMPOSE { metal_compose_pipeline(r) or_return }
 	metal_kernel_init(r) or_return
 	metal_video_init(r) or_return
+	metal_frame_init(r) or_return
 	name := api.object(r.metal.gpu, metal_selector("name"))
 	r.metal.name_len = copy(r.metal.name[:], string(metal_cstring(name, metal_selector("UTF8String"))))
 	return true
@@ -118,6 +119,14 @@ metal_target_drop :: proc(target: ^Metal_Target) {
 metal_destroy :: proc(r: ^Renderer) {
 	capture_destroy(r)
 	metal_effect_drop(r)
+	metal_resources_destroy(r)
+
+	for buffer in r.metal.frame_heaps { api.objc_release(buffer) }
+
+	for state in r.metal.frame_pipelines { api.objc_release(state) }
+
+	for state in r.metal.frame_samplers { api.objc_release(state) }
+
 	release_targets(r)
 	collections.destroy(&r.targets)
 
@@ -179,13 +188,12 @@ metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 	metal_observe_present(r)
 	defer metal_capture_unserved(&r.capture)
 	size := r.size
-	// An inexact frame can still contain the clear, quads and glyphs that the rasterizer drew.
-	if r.hidden || r.lost || !metal_size_valid(size) || r.cpu.drawn != size || r.cpu.frame.count != size.x * size.y do return
+	if r.hidden || r.lost || !metal_size_valid(size) || r.cpu.drawn != size do return
 	layer     := r.surface_handles.surface
 	offscreen := is_offscreen(r)
 	if !offscreen && layer == nil do return
+	if r.metal.frame_command == nil && !r.metal.effect_failed { metal_effect_submit(r, {}) }
 	if r.metal.effect_failed do return
-	if r.metal.frame_command == nil && !cpu_encode_bgra(r) do return
 	pool := api.objc_autoreleasePoolPush()
 	defer api.objc_autoreleasePoolPop(pool)
 	texture, drawable := target.texture, rawptr(nil)
@@ -197,23 +205,12 @@ metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 		if api.status(texture, metal_selector("width")) != uint(size.x) ||
 		api.status(texture, metal_selector("height")) != uint(size.y) do return
 	}
-	usage := METAL_UPLOAD_USAGE
-	if r.metal.frame_command != nil { usage |= 2 }
-	staging := metal_make_texture(r, size, usage)
+	staging := metal_make_texture(r, size, METAL_UPLOAD_USAGE | 2)
 	if staging == nil do return
 	defer api.objc_release(staging)
 	command := r.metal.frame_command
-	if command != nil {
-		params := Metal_Kernel {mode = 3, src_linear = u32(r.space == .Linear)}
-		if !metal_kernel_encode(&r.metal, r.metal.frame_image, staging, nil, nil, &params) do return
-	} else {
-		region := api.Region {0, 0, 0, uint(size.x), uint(size.y), 1}
-		metal_replace_region(staging, metal_selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),
-			region, 0, r.cpu.bgra.data, uint(size.x * api.BGRA8_BYTES_PER_PIXEL))
-		command = api.object(r.metal.queue, metal_selector("commandBuffer"))
-		if command == nil do return
-		r.stats.upload_bytes = len(collections.to_slice(&r.cpu.bgra))
-	}
+	params  := Metal_Kernel {mode = 3, src_linear = u32(r.space == .Linear)}
+	if !metal_kernel_encode(&r.metal, r.metal.frame_image, staging, nil, nil, &params) do return
 	// A regular command buffer retains the staging texture and its destination until the GPU is done.
 	#if METAL_COMPOSE {
 		if !metal_compose_encode(command, r.metal.pipeline, staging, texture) do return

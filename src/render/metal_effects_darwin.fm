@@ -1,7 +1,6 @@
 #module render
 
 api :: #import "std:sys/darwin/metal"
-#import "std:collections"
 #import "std:memory"
 #import "std:os"
 
@@ -66,23 +65,22 @@ metal_paint_run :: proc(s: Cr, slot: ^rawptr, batches: []Batch) -> bool {
 	r    := s.r
 	size := [2]int {s.w, s.h}
 	if !metal_size_valid(size) do return false
-	heap    := os.heap_allocator()
-	initial := s.target == 0 && slot^ == nil
-	if initial {
-		s.px = collections.to_slice(&r.cpu.frame)
-		if len(s.px) != s.w * s.h do return false
-	} else {
-		s.px = memory.make_slice([4]f32, s.w * s.h, heap) or { return false }
+	if len(batches) > 0 && metal_frame_run(&s, slot, batches) do return true
+	// Preserve the render attachment so later supported runs can resume on the GPU.
+	if slot^ == nil {
+		encoder := metal_frame_encoder(&s, slot)
+		if encoder == nil do return false
+		api.send(encoder, metal_selector("endEncoding"))
 	}
-	defer if !initial { memory.free(s.px, heap) }
-	if len(batches) > 0 {
-		s.batches, s.rows, s.exact = batches, {0, s.h}, true
-		cr_paint_band(&s)
-		if !s.exact { r.cpu.exact = false }
-	}
+	if len(batches) == 0 do return true
+	heap := os.heap_allocator()
+	s.px  = memory.make_slice([4]f32, s.w * s.h, heap) or { return false }
+	defer memory.free(s.px, heap)
+	s.batches, s.rows, s.exact = batches, {0, s.h}, true
+	cr_paint_band(&s)
+	if !s.exact { r.cpu.exact = false }
 	image := metal_upload(r, size, METAL_RGBA32_FLOAT, s.w * 16, raw_data(s.px))
 	if image == nil do return false
-	if slot^ == nil { slot^ = image; return true }
 	defer api.objc_release(image)
 	linear := u32(s.g.space == u32(Blend_Space.Linear))
 	params := Metal_Kernel {opacity = 1, src_linear = linear, dst_linear = linear, clip = {0, 0, i32(s.w), i32(s.h)}}
@@ -201,7 +199,8 @@ metal_backdrop_copy :: proc(r: ^Renderer, f: ^Frame_Data, op: ^Op) -> bool {
 	if !metal_size_valid(size) || box.x < 0 || box.y < 0 || int(box.z) > s.w || int(box.w) > s.h do return false
 	if !metal_paint_run(s, source, nil) do return false
 	metal_image_drop(slot)
-	slot^ = metal_make_texture(r, size, 3, METAL_RGBA32_FLOAT)
+	// A blit requires matching formats. Filters can leave a full-float source.
+	slot^ = metal_make_texture(r, size, 3, api.status(source^, metal_selector("pixelFormat")))
 	if slot^ == nil do return false
 	encoder := api.object(r.metal.frame_command, metal_selector("blitCommandEncoder"))
 	if encoder == nil do return false
@@ -276,6 +275,7 @@ metal_record_layers :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
 
 			for i < len(f.batches) {
 				next := f.batches[i]
+				if (next.app != 0 || next.backdrop != 0) != (b.app != 0 || b.backdrop != 0) do break
 				if next.op != 0 || next.target != b.target || metal_video_source(r, next.image) != nil ||
 				(next.replay == 0 && metal_layer_slot(r, next.image) != nil) do break
 				i += 1
@@ -313,22 +313,8 @@ metal_record_layers :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
 
 @(private)
 metal_effect_submit :: proc(r: ^Renderer, frame: Frame_Data) {
-	f      := frame
-	active := r.metal.frame_command != nil
-
-	for layer in f.layers {
-		if metal_layer_slot(r, layer.tex) != nil { active = true; break }
-	}
-
-	if !active {
-		for op in f.ops { if op.kind == .Copy { active = true; break } }
-	}
-	if !active {
-		for b in f.batches {
-			if metal_layer_slot(r, b.image) != nil || metal_video_source(r, b.image) != nil { active = true; break }
-		}
-	}
-	if !active { r.cpu.exact = r.cpu.exact && cpu_raster_frame(r, f); return }
+	f := frame
+	defer metal_image_drop(&r.metal.frame_buffer)
 	pool := api.objc_autoreleasePoolPush()
 	defer api.objc_autoreleasePoolPop(pool)
 	if !metal_record_layers(r, &f) { r.cpu.exact, r.metal.effect_failed = false, true }

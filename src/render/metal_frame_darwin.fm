@@ -1,0 +1,153 @@
+#module render
+
+api :: #import "std:sys/darwin/metal"
+#import "std:memory"
+#import "std:os"
+
+@(private) Metal_Scissor :: struct { x, y, width, height: uint }
+@(private) Metal_Clear :: struct { red, green, blue, alpha: f64 }
+
+@(private) metal_frame_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+
+#foreign metal_frame_runtime {
+	@(private, link_name = "objc_msgSend")
+	metal_frame_copy :: proc "c" (receiver, selector, data: rawptr, length, options: uint) -> rawptr ---
+	@(private, link_name = "objc_msgSend")
+	metal_frame_clear :: proc "c" (receiver, selector: rawptr, color: Metal_Clear) ---
+	@(private, link_name = "objc_msgSend")
+	metal_frame_scissor :: proc "c" (receiver, selector: rawptr, rect: Metal_Scissor) ---
+	@(private, link_name = "objc_msgSend")
+	metal_frame_instances :: proc "c" (receiver, selector: rawptr, primitive, start, vertices, instances: uint) ---
+}
+
+@(private)
+metal_frame_encoder :: proc(s: ^Cr, slot: ^rawptr) -> rawptr {
+	r     := s.r
+	pass  := api.object(api.objc_getClass("MTLRenderPassDescriptor"), metal_selector("renderPassDescriptor"))
+	color := api.at_index(api.object(pass, metal_selector("colorAttachments")), metal_selector("objectAtIndexedSubscript:"), 0)
+	if color == nil do return nil
+	initial := slot^ == nil
+	image   := slot^
+	if initial {
+		image = metal_make_texture(r, {s.w, s.h}, 3 | api.MTLTextureUsageRenderTarget, METAL_FRAME_FORMAT)
+		if image == nil do return nil
+		c: [4]f32
+		if s.target == 0 { c = r.cpu.clear }
+		metal_frame_clear(color, metal_selector("setClearColor:"), {f64(c.r), f64(c.g), f64(c.b), f64(c.a)})
+	} else if api.status(image, metal_selector("pixelFormat")) != METAL_FRAME_FORMAT ||
+	api.status(image, metal_selector("usage")) & api.MTLTextureUsageRenderTarget == 0 {
+		return nil
+	}
+	api.set_object(color, metal_selector("setTexture:"), image)
+	api.set_unsigned(color, metal_selector("setLoadAction:"), initial ?2: 1) // Clear or Load
+	api.set_unsigned(color, metal_selector("setStoreAction:"), api.MTLStoreActionStore)
+	encoder := api.with_object(r.metal.frame_command, metal_selector("renderCommandEncoderWithDescriptor:"), pass)
+	if encoder == nil {
+		if initial { api.objc_release(image) }
+		return nil
+	}
+	slot^ = image
+	return encoder
+}
+
+@(private)
+metal_frame_constants :: proc(encoder, data: rawptr, bytes, index: uint) {
+	api.bind(encoder, metal_selector("setVertexBytes:length:atIndex:"), data, bytes, index)
+	api.bind(encoder, metal_selector("setFragmentBytes:length:atIndex:"), data, bytes, index)
+}
+
+@(private)
+metal_frame_batch :: proc(s: ^Cr, encoder: rawptr, b: Batch, draw: ^Metal_Frame_Batch) {
+	rc := cr_scissor(s, b.clip)
+	if rc.z <= rc.x || rc.w <= rc.y do return
+	metal_frame_scissor(encoder, metal_selector("setScissorRect:"), {uint(rc.x), uint(rc.y), uint(rc.z - rc.x), uint(rc.w - rc.y)})
+	r  := s.r
+	m  := &r.metal
+	rp := replay_constants(draw.replay, b.replay > 0)
+	metal_frame_constants(encoder, &rp, size_of(Replay_Constants), 1)
+	bind := metal_selector("setFragmentTexture:atIndex:")
+	metal_fragment_texture(encoder, bind, draw.atlas, 0)
+	metal_fragment_texture(encoder, bind, draw.image, 1)
+	buffer, base := m.frame_buffer, m.frame_offsets[0]
+	if b.replay > 0 { buffer, base = m.frame_heaps[.Insts], 0 }
+
+	// Consecutive instances with the same shader share a draw, including inside a split replay.
+	for first := 0; first < b.count; {
+		slug := u32(draw.insts[first].use_tex + 0.5) == KIND_SLUG
+		end  := first + 1
+
+		for end < b.count && (u32(draw.insts[end].use_tex + 0.5) == KIND_SLUG) == slug { end += 1 }
+
+		api.set_object(encoder, metal_selector("setRenderPipelineState:"), m.frame_pipelines[slug ?1:0])
+		offset := base + uint((b.first + first) * size_of(Rect_Inst))
+		metal_kernel_buffer(encoder, metal_selector("setVertexBuffer:offset:atIndex:"), buffer, offset, METAL_INSTANCE_BUFFER)
+		triangle_strip :: 4
+		metal_frame_instances(encoder, metal_selector("drawPrimitives:vertexStart:vertexCount:instanceCount:"),
+			triangle_strip, 0, QUAD_VERTICES, uint(end - first))
+		m.frame_draws      += 1
+		r.stats.draw_calls += 1
+		if slug { r.stats.slug_insts += end - first }
+		first = end
+	}
+}
+
+// Finish all fallible work before the first draw. A failed run can then use the CPU without drawing twice.
+@(private)
+metal_frame_run :: proc(s: ^Cr, slot: ^rawptr, batches: []Batch) -> bool {
+	r     := s.r
+	m     := &r.metal
+	heap  := os.heap_allocator()
+	draws := memory.make_slice(Metal_Frame_Batch, len(batches), heap) or { return false }
+	defer memory.free(draws, heap)
+	slug := false
+
+	for b, i in batches {
+		if !metal_frame_prepare(s, b, &draws[i], &slug) do return false
+	}
+
+	if !metal_frame_upload(r, s.f) do return false
+	dummy := metal_frame_dummy(r)
+	if dummy == nil do return false
+	curves, bands: rawptr
+	if slug {
+		curves = metal_frame_texture(r, s.f.slug_curves)
+		bands  = metal_frame_texture(r, s.f.slug_bands)
+		if curves == nil || bands == nil do return false
+	}
+	encoder := metal_frame_encoder(s, slot)
+	if encoder == nil do return false
+	defer api.send(encoder, metal_selector("endEncoding"))
+	gl := target_globals(r, {s.w, s.h}, {f32(s.origin.x), f32(s.origin.y)}, Blend_Space(s.g.space))
+	metal_frame_constants(encoder, &gl, size_of(Globals), 0)
+	tables := [4]Heap_Kind {.Slots, .Clips, .Points, .Grads}
+
+	for i in 2..<10 {
+		buffer, offset := m.frame_buffer, uint(0)
+		if i < 6 {
+			offset = m.frame_offsets[i - 1]
+		} else if retained := m.frame_heaps[tables[i - 6]]; retained != nil {
+			buffer = retained
+		}
+		if i == 2 || i == 6 {
+			metal_kernel_buffer(encoder, metal_selector("setVertexBuffer:offset:atIndex:"), buffer, offset, uint(i))
+		}
+		if i != 2 {
+			metal_kernel_buffer(encoder, metal_selector("setFragmentBuffer:offset:atIndex:"), buffer, offset, uint(i))
+		}
+	}
+
+	for sampler, i in m.frame_samplers {
+		metal_fragment_texture(encoder, metal_selector("setFragmentSamplerState:atIndex:"), sampler, uint(i))
+	}
+
+	bind := metal_selector("setFragmentTexture:atIndex:")
+	metal_fragment_texture(encoder, bind, dummy, 2)
+	if slug {
+		metal_fragment_texture(encoder, bind, curves, 3)
+		metal_fragment_texture(encoder, bind, bands, 4)
+	}
+
+	for b, i in batches { metal_frame_batch(s, encoder, b, &draws[i]) }
+
+	return true
+}

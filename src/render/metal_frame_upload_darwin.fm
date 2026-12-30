@@ -1,0 +1,113 @@
+#module render
+
+api :: #import "std:sys/darwin/metal"
+#import "base:intrinsics"
+
+// A submitted command retains its own buffers. A heap write drops only the renderer's reference.
+@(private)
+metal_frame_heaps :: proc(r: ^Renderer) -> bool {
+	m := &r.metal
+
+	for &buffer, kind in m.frame_heaps {
+		h := &r.cpu.heaps[kind]
+		if h.count == 0 || buffer != nil do continue
+		buffer = metal_frame_copy(m.gpu, metal_selector("newBufferWithBytes:length:options:"), h.data, uint(h.count), api.MTLResourceStorageModeShared)
+		if buffer == nil do return false
+		if kind == .Insts { r.stats.inst_bytes += h.count } else { r.stats.table_bytes += h.count }
+		r.stats.upload_bytes += h.count
+	}
+
+	return true
+}
+
+// Pack the immediate stream and tables once, even when effects split the submission into many render passes.
+@(private)
+metal_frame_upload :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
+	m := &r.metal
+	if m.frame_buffer != nil do return true
+	if len(f.replays) != 0 && !metal_frame_heaps(r) do return false
+	parts := [5]struct { data: rawptr, bytes: int } {
+		{raw_data(f.insts), len(f.insts) * size_of(Rect_Inst)},
+		{raw_data(f.xforms), len(f.xforms) * size_of(Xform_Data)},
+		{raw_data(f.clips), len(f.clips) * size_of(Clip_Data)},
+		{raw_data(f.points), len(f.points) * 8},
+		{raw_data(f.grads), len(f.grads) * 16},
+	}
+	// Unused storage bindings still need an aligned address and room for one element.
+	total := 256
+
+	for p, i in parts {
+		m.frame_offsets[i] = p.bytes == 0 ?0: uint(total)
+		total += (p.bytes + 15) / 16 * 16
+	}
+
+	buffer := metal_make_buffer(m.gpu, metal_selector("newBufferWithLength:options:"), uint(total), api.MTLResourceStorageModeShared)
+	if buffer == nil do return false
+	dst := ([^]u8)(api.object(buffer, metal_selector("contents")))
+	if dst == nil { api.objc_release(buffer); return false }
+
+	for p, i in parts {
+		if p.bytes == 0 do continue
+		intrinsics.mem_copy(&dst[m.frame_offsets[i]], p.data, p.bytes)
+		if i == 0 { r.stats.inst_bytes += p.bytes } else { r.stats.table_bytes += p.bytes }
+		r.stats.upload_bytes += p.bytes
+	}
+
+	r.stats.insts_uploaded = len(f.insts)
+	m.frame_buffer         = buffer
+	return true
+}
+
+@(private)
+Metal_Frame_Batch :: struct {
+	insts:        []Rect_Inst,
+	replay:       ^Replay,
+	atlas, image: rawptr,
+}
+
+// Resolve uploads before opening the encoder. A dirty texture can require a blit on this command buffer.
+@(private)
+metal_frame_prepare :: proc(s: ^Cr, b: Batch, draw: ^Metal_Frame_Batch, slug: ^bool) -> bool {
+	r, f := s.r, s.f
+	if b.app != 0 || b.backdrop != 0 || b.replay < 0 || b.replay > len(f.replays) do return false
+	insts := f.insts
+	slots, clips, grads := len(f.xforms), len(f.clips), f.grads
+	if b.replay > 0 {
+		rp   := &f.replays[b.replay - 1]
+		h    := &r.cpu.heaps
+		insts = ([^]Rect_Inst)(h[.Insts].data)[:h[.Insts].count / size_of(Rect_Inst)]
+		if b.first < int(rp.insts) || int(rp.slots) > h[.Slots].count / size_of(Slot_Data) ||
+		int(rp.clips) > h[.Clips].count / size_of(Clip_Data) || int(rp.points) > h[.Points].count / 8 ||
+		int(rp.grads) > h[.Grads].count / 16 || (rp.outer != 0 && int(rp.outer) >= len(f.clips)) do return false
+		slots       = h[.Slots].count / size_of(Slot_Data) - int(rp.slots)
+		clips       = h[.Clips].count / size_of(Clip_Data) - int(rp.clips)
+		grads       = ([^][4]f32)(h[.Grads].data)[:h[.Grads].count / 16][rp.grads:]
+		draw.replay = rp
+	}
+	if b.first < 0 || b.count < 0 || b.first > len(insts) - b.count do return false
+	draw.insts = insts[b.first:][:b.count]
+	// A batch can retain a previous image binding after a layer or video draw was split out.
+	need_atlas, need_image := false, false
+
+	for &inst in draw.insts {
+		kind := u32(inst.use_tex + 0.5)
+		if kind > KIND_SLUG do return false
+		if kind == KIND_SLUG { slug^ = true }
+		if kind == KIND_GLYPH { need_atlas = true }
+		if kind == KIND_IMAGE { need_image = true }
+		clip := int(inst.clip & 0xFFFF)
+		if inst.xform != 0 && int(inst.xform) >= slots do return false
+		if clip != 0 && clip >= clips do return false
+		if kind == KIND_GRADIENT {
+			start := int(inst.aux)
+			if start + GRAD_HEADER > len(grads) do return false
+			header := transmute([4]u32) grads[start]
+			stops  := int(min(header.w, MAX_GRADIENT_STOPS))
+			if stops == 0 || start + GRAD_HEADER + 2 * stops > len(grads) do return false
+		}
+	}
+
+	draw.atlas = need_atlas ?metal_frame_texture(r, b.tex): metal_frame_dummy(r, .R8)
+	draw.image = need_image ?metal_frame_texture(r, b.image): metal_frame_dummy(r)
+	return draw.atlas != nil && draw.image != nil
+}
