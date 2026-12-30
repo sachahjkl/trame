@@ -2,16 +2,16 @@
 
 Open native windows from the main thread. Each poll runs the application event queue.
 Call `platform.show_window` after the renderer is ready. `platform.open_window` leaves the window hidden.
-To detach a tab, call `platform.darwin_show_without_activation(w)` on the new hidden normal window.
+To detach a tab, call `platform.show_without_activation(w)` on the new hidden normal window.
 The source keeps keyboard focus. A click or `platform.raise_window(w)` can activate the new window later.
 An integrated title bar follows the macOS double-click setting. Fill uses the visible screen area and restores the previous frame on a second double-click.
 
-On the AppKit thread, `platform.darwin_ordered_windows(nil)` counts visible normal Trame windows, including covered windows.
+On the AppKit thread, `platform.ordered_windows(nil)` counts visible normal Trame windows, including covered windows.
 Pass a `[]^platform.Window` to get the number written in front-to-back order. Panels and minimized windows are excluded.
 A zero-length slice of an existing buffer writes no entries and returns zero.
 Use the returned count. Window order can change between calls.
 
-On Darwin, `Event.darwin_screen` is a `Maybe([2]f64)` for native mouse presses, moves and releases.
+On Darwin, `Event.screen_point` is a `Maybe([2]f64)` for native mouse presses, moves and releases.
 It records global points at callback time. The origin is the upper left of the primary screen. Y increases downwards.
 Use it for tab drags across windows. `Event.pos` remains in client pixels.
 Injected events and releases caused by lost capture have no screen point.
@@ -37,12 +37,12 @@ The application menu provides native application, editing and window commands.
 On key presses and releases, `Event.super` reports Command and `Event.physical_ctrl` reports physical Control.
 Use these fields for web keyboard events. Either modifier sets the shared `.Ctrl` flag.
 
-To preserve their order, call `platform.darwin_next_menu_index(w)` after `platform.poll_events`.
+To preserve their order, call `platform.next_menu_index(w)` after `platform.poll_events`.
 The index gives the number of events to process before the next menu command. Zero means before the first event.
 At that index, call `platform.take_menu_command(w, allocator)` and read the index again. Stop if the command is empty.
 Process all commands at the same index, including `len(events)`. A result of `-1` ends the commands for this poll.
 Commands queued after the poll wait for the next poll. Unconsumed commands precede the next slice of new events.
-Use `platform.events_waiting(w) || platform.darwin_next_menu_index(w) >= 0` to include unconsumed commands.
+Use `platform.events_waiting(w) || platform.next_menu_index(w) >= 0` to include unconsumed commands.
 `platform.discard_menu_commands(w)` frees all unread commands, including those queued since the poll.
 It preserves the menu model, returned event slice and strings already taken by the caller.
 When `platform.request_close(w)` returns true, stop routing commands to the window. The next poll processes the close request.

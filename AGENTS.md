@@ -62,6 +62,8 @@ Apply these to every task, before you write code:
 
 - What more than one program needs goes here, generic and configurable; a program keeps its own words and layout.
 - Modules import each other by relative paths. Platform code goes in files with a system suffix (`*_windows.fm`, `*_linux.fm`).
+- Name public APIs by what they do. Never repeat the platform in a public function, type or field name.
+  The file suffix selects the platform. If backends share a contract, use the same API and share the implementation where possible.
 - Every new function has its documentation (`docs/`), its test and a changelog fragment (see Changelog).
 - A new global needs a class in `tools/globals_allowed.txt`. Names and protocols fold by ASCII (`ascii.lower`); a Unicode fold
   is listed in `tools/unicode_case_allowed.txt`. The tests `tests/globals` and `tests/unicode_case` check both.
