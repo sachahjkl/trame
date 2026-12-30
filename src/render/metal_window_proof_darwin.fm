@@ -46,6 +46,8 @@ Metal_Window_Frame :: struct {
 	number:  u32,
 	bounds:  platform.Darwin_Rect,
 	command: rawptr,
+	texture: rawptr,
+	size:    [2]int,
 	nonce:   Metal_Window_Nonce,
 	log:     bool,
 	require_ready: bool,
@@ -110,7 +112,7 @@ metal_window_sample_offset :: proc(i, width, height: int) -> int {
 }
 
 @(private)
-metal_window_proof_submit :: proc(r: ^Renderer, command: rawptr) {
+metal_window_proof_submit :: proc(r: ^Renderer, command, staging: rawptr) {
 	target := &r.metal_target
 	if !target.window_test_checked {
 		target.window_test_checked = true
@@ -126,7 +128,6 @@ metal_window_proof_submit :: proc(r: ^Renderer, command: rawptr) {
 	log   := proof.nonce[0] != 0 && !metal_window_proved.load(.Acquire)
 	check := proof.check_requested && proof.matched.load(.Acquire) == 0
 	if !log && !check do return
-	if r.cpu.bgra.count != r.size.x * r.size.y * size_of(Metal_Window_Pixel) do return
 	number, bounds, visible := platform.darwin_window_capture_area(r.surface_handles, r.size, proof.require_ready)
 	if !visible do return
 	queue := metal_global_queue(METAL_DISPATCH_DEFAULT, 0)
@@ -138,11 +139,8 @@ metal_window_proof_submit :: proc(r: ^Renderer, command: rawptr) {
 	frame.log = log
 	frame.require_ready = proof.require_ready
 	frame.command       = metal_retain(command)
-	pixels := ([^]Metal_Window_Pixel)(r.cpu.bgra.data)
-
-	for &sample, i in frame.samples {
-		sample = pixels[metal_window_sample_offset(i, r.size.x, r.size.y)]
-	}
+	frame.texture       = metal_retain(staging)
+	frame.size = r.size
 
 	old := proof.pending.exchange(frame, .Acq_Rel)
 	if old == nil {
@@ -155,6 +153,7 @@ metal_window_proof_submit :: proc(r: ^Renderer, command: rawptr) {
 
 @(private)
 metal_window_frame_free :: proc(frame: ^Metal_Window_Frame) {
+	api.objc_release(frame.texture)
 	api.objc_release(frame.command)
 	memory.free(frame, os.heap_allocator())
 }
@@ -189,6 +188,29 @@ metal_window_proof_run :: proc "c" (data: rawptr) {
 	}
 }
 
+// WindowServer can lag behind the GPU. Keep only the samples for capture retries.
+@(private)
+metal_window_sample_texture :: proc(frame: ^Metal_Window_Frame) {
+	width, height := frame.size.x, frame.size.y
+	row: [METAL_TEXTURE_LIMIT]Metal_Window_Pixel
+	get      := metal_selector("getBytes:bytesPerRow:fromRegion:mipmapLevel:")
+	previous := -1
+
+	for &sample, i in frame.samples {
+		offset := metal_window_sample_offset(i, width, height)
+		y      := offset / width
+		if y != previous {
+			region := api.Region {0, uint(y), 0, uint(width), 1, 1}
+			api.get_bytes(frame.texture, get, &row[0], uint(width * size_of(Metal_Window_Pixel)), region, 0)
+			previous = y
+		}
+		sample = row[offset % width]
+	}
+
+	api.objc_release(frame.texture)
+	frame.texture = nil
+}
+
 @(private)
 metal_window_proof_poll :: proc(proof: ^Metal_Window_Proof, frame: ^Metal_Window_Frame, pid: i32) {
 	RETRY_US :: 50_000
@@ -203,7 +225,8 @@ metal_window_proof_poll :: proc(proof: ^Metal_Window_Proof, frame: ^Metal_Window
 		state := api.status(frame.command, metal_selector("status"))
 		if state == api.MTLCommandBufferStatusError { metal_trace_failure(frame.command, "window"); return }
 		if state == api.MTLCommandBufferStatusCompleted {
-			pool    := api.objc_autoreleasePoolPush()
+			pool := api.objc_autoreleasePoolPush()
+			if frame.texture != nil { metal_window_sample_texture(frame) }
 			matched := 0
 			if metal_window_visible(frame, pid) { matched = metal_window_capture_matches(frame) }
 			api.objc_autoreleasePoolPop(pool)

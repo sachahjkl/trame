@@ -90,6 +90,8 @@ Pass only the requested fixture variables to `open` as separate `--env` argument
 Reject duplicate names and keep the window marker, screenshot path and readiness flag under the harness's control.
 Enable capture only with the launch marker or an explicit display check in Hello.
 Compare samples from a submitted frame with its visible client area in WindowServer.
+Keep the submitted BGRA texture until the comparison worker samples it after GPU completion.
+The host rasterizer has no copy of a frame drawn directly on Metal.
 An installed editor can show its tabs and caret while every cached line is missing. Count runs of rows with repeated
 contrast changes in the document area. The shared check uses any RGB channel so that colored syntax counts.
 Each application selects the crop and minimum number of bands. This check cannot identify the words.
