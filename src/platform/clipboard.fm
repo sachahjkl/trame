@@ -252,8 +252,8 @@ clipboard_set_later :: proc(w: ^Window, content: Clipboard_Content) -> bool {
 }
 
 // The process's own store: what an offscreen window's clipboard is, and on Linux what this process put on the
-// clipboard last (so a get returns every flavour, and the selection owner answers other clients). The Windows worker
-// and the Wayland display dispatch can access this store from another thread.
+// clipboard last (so a get returns every flavour, and the selection owner answers other clients).
+// Linux publishes immutable snapshots. The other systems guard the private store with a mutex.
 @(private)
 Clip_Files :: struct {
 	refs: Atomic(int),
@@ -269,6 +269,8 @@ clip_files_release :: proc(files: ^Clip_Files) {
 
 @(private)
 Clip_Store :: struct {
+	refs:        Atomic(int),
+	next:        ^Clip_Store,
 	linux_offer: ^Clipboard_Linux_Offer,
 	packed:      ^Clip_Files,
 	uris, gnome: string,
@@ -284,14 +286,38 @@ Clip_Store :: struct {
 	formats:     Clipboard_Formats,
 }
 @(private) clip: Clip_Store
+#if target.OS != .Linux {
+	@(private)
+	clip_read :: proc() -> ^Clip_Store {
+		sync.mutex_lock(&clip.mutex)
+		return &clip
+	}
+	@(private)
+	clip_read_end :: proc(value: ^Clip_Store) { sync.mutex_unlock(&value.mutex) }
+	@(private)
+	clip_replace :: proc() -> ^Clip_Store {
+		value := clip_read()
+		clip_clear_locked(value)
+		return value
+	}
+	@(private)
+	clip_commit :: proc(value: ^Clip_Store) {
+		clip_note_changed()
+		clip_read_end(value)
+	}
+}
 #if target.OS != .Linux { @(private) Clipboard_Linux_Offer :: struct {} }
 
 #if target.OS == .Linux || target.OS == .Darwin {
 	@(private)
-	clip_store_take :: proc(p: ^Prepared_Clipboard) {
-		sync.mutex_lock(&clip.mutex)
-		defer sync.mutex_unlock(&clip.mutex)
-		clip_clear_locked()
+	clip_store_take :: proc(p: ^Prepared_Clipboard) -> bool {
+		clip: ^Clip_Store
+		#if target.OS == .Linux {
+			clip, p.native.snapshot = p.native.snapshot, nil
+		} else {
+			clip = clip_replace()
+		}
+		if clip == nil do return false
 		clip.files, clip.text = p.content.files, p.data.text
 		p.data.text = ""
 		clip.packed, p.storage   = p.storage, nil
@@ -303,20 +329,20 @@ Clip_Store :: struct {
 		#if target.OS == .Linux {
 			clip.uris, clip.gnome         = p.native.uris, p.native.gnome
 			p.native.uris, p.native.gnome = "", ""
-			clipboard_linux_store_offer_locked(p)
+			clipboard_linux_store_offer(clip, p)
 		}
-		clip_note_changed()
+		clip_commit(clip)
+		return true
 	}
 }
 
 #if target.OS != .Modus {
 	// Replaces what the store holds by every flavour of `c`.
 	@(private)
-	clip_store_put :: proc(c: Clipboard_Content) {
+	clip_store_put :: proc(c: Clipboard_Content) -> bool {
 		_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0 // (it outlives whoever wrote it)
-		sync.mutex_lock(&clip.mutex)
-		defer sync.mutex_unlock(&clip.mutex)
-		clip_clear_locked()
+		clip := clip_replace()
+		if clip == nil do return false
 		clip.text       = (strings.clone(c.text, context.allocator) or_else "")
 		clip.html       = (strings.clone(c.html, context.allocator) or_else "")
 		clip.source_url = (strings.clone(c.source_url, context.allocator) or_else "")
@@ -338,12 +364,13 @@ Clip_Store :: struct {
 				} else { memory.free(storage, context.allocator) }
 			}
 		}
-		clip_note_changed()
+		clip_commit(clip)
+		return true
 	}
 }
 
 @(private)
-clip_clear_locked :: proc() {
+clip_clear_locked :: proc(clip: ^Clip_Store = &clip) {
 	#if target.OS == .Darwin { clip.publication += 1 }
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	#if target.OS == .Linux {
@@ -371,8 +398,8 @@ clip_clear_locked :: proc() {
 	// What the store offers (on Linux, the selection owner's answer to other clients).
 	@(private)
 	clip_store_formats :: proc() -> Clipboard_Formats {
-		sync.mutex_lock(&clip.mutex)
-		defer sync.mutex_unlock(&clip.mutex)
+		clip := clip_read()
+		defer clip_read_end(clip)
 		return clip.formats
 	}
 }
@@ -384,24 +411,24 @@ clip_note_changed :: proc() { _ = clip.seq.add(1) }
 // The store's text, HTML, image and files, each a copy for the caller.
 @(private)
 clip_store_text :: proc(allocator: Allocator = context.allocator) -> string {
-	sync.mutex_lock(&clip.mutex)
-	defer sync.mutex_unlock(&clip.mutex)
+	clip := clip_read()
+	defer clip_read_end(clip)
 	return (strings.clone(clip.text, allocator) or_else "")
 }
 
 #if target.OS != .Modus {
 	@(private)
 	clip_store_image :: proc(allocator: Allocator = context.allocator) -> (img: Clipboard_Image, ok: bool) {
-		sync.mutex_lock(&clip.mutex)
-		defer sync.mutex_unlock(&clip.mutex)
+		clip := clip_read()
+		defer clip_read_end(clip)
 		if len(clip.image_png) == 0 do return
 		return png_decode(clip.image_png, allocator)
 	}
 
 	@(private)
 	clip_store_html :: proc(allocator: Allocator = context.allocator) -> (html, source_url: string, ok: bool) {
-		sync.mutex_lock(&clip.mutex)
-		defer sync.mutex_unlock(&clip.mutex)
+		clip := clip_read()
+		defer clip_read_end(clip)
 		if clip.html == "" do return
 		return (strings.clone(clip.html, allocator) or_else ""), (strings.clone(clip.source_url, allocator) or_else ""), true
 	}
@@ -409,8 +436,8 @@ clip_store_text :: proc(allocator: Allocator = context.allocator) -> string {
 
 @(private)
 clip_store_files :: proc(allocator: Allocator = context.allocator) -> (paths: []string, ok: bool) {
-	sync.mutex_lock(&clip.mutex)
-	defer sync.mutex_unlock(&clip.mutex)
+	clip := clip_read()
+	defer clip_read_end(clip)
 	if len(clip.files) == 0 do return
 	paths = memory.make_slice(string, len(clip.files), allocator) or { return }
 	for p, i in clip.files {
@@ -426,8 +453,8 @@ clip_store_files :: proc(allocator: Allocator = context.allocator) -> (paths: []
 
 @(private)
 clip_store_files_cut :: proc() -> bool {
-	sync.mutex_lock(&clip.mutex)
-	defer sync.mutex_unlock(&clip.mutex)
+	clip := clip_read()
+	defer clip_read_end(clip)
 	return clip.files_cut
 }
 
@@ -522,8 +549,8 @@ Clipboard_Reply :: struct {
 		_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 		switch r.format {
 		case .Text:
-			sync.mutex_lock(&clip.mutex)
-			defer sync.mutex_unlock(&clip.mutex)
+			clip := clip_read()
+			defer clip_read_end(clip)
 			if .Text in clip.formats {
 				r.text = strings.clone(clip.text, context.allocator) or { return }
 				r.ok   = true
@@ -531,8 +558,8 @@ Clipboard_Reply :: struct {
 		case .Html:
 			r.text, r.source_url, r.ok = clip_store_html()
 		case .Files:
-			sync.mutex_lock(&clip.mutex)
-			defer sync.mutex_unlock(&clip.mutex)
+			clip := clip_read()
+			defer clip_read_end(clip)
 			if clip.packed != nil {
 				clip.packed.refs.add(1)
 				r.storage, r.files, r.cut, r.ok = clip.packed, clip.files, clip.files_cut, true
@@ -541,8 +568,8 @@ Clipboard_Reply :: struct {
 				}
 			}
 		case .Image:
-			sync.mutex_lock(&clip.mutex)
-			defer sync.mutex_unlock(&clip.mutex)
+			clip := clip_read()
+			defer clip_read_end(clip)
 			if len(clip.image_png) > 0 { r.data, r.mime, r.ok = (slice.clone(clip.image_png, context.allocator) or_else nil), (strings.clone("image/png", context.allocator) or_else ""), true }
 		}
 	}

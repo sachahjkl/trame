@@ -1,0 +1,122 @@
+#+build linux
+#module platform
+
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+#import "std:threads"
+time :: #import "std:temporal"
+
+@(test)
+clipboard_poll_publishes_while_reader_copies :: proc(t: ^testing.T) {
+	// Bound both sides so a regression reports a failed assertion instead of hanging the suite.
+	BOUND :: 3 * time.Second
+	Reader :: struct {
+		entered, resume, expired: Atomic(bool),
+		html, url: string,
+	}
+	pause :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+		r := (^Reader)(data)
+		if !r.entered.exchange(true) {
+			start := time.monotonic_now()
+
+			for !r.resume.load() {
+				if time.monotonic_since(start) >= BOUND { r.expired.store(true); break }
+				threads.yield()
+			}
+		}
+		heap := os.heap_allocator()
+		return (transmute(memory.Allocator_Proc) heap.procedure)(heap.data, mode, size, alignment, old, old_size, location)
+	}
+
+	read :: proc(data: rawptr) {
+		r := (^Reader)(data)
+		r.html, r.url, _ = clipboard_get_html(nil, {procedure = rawptr(pause), .data})
+	}
+	w := open_window_offscreen("Private reader", {32, 32})
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	defer clip_store_put({})
+	clip_store_put({html = "<b>old</b>", source_url = "https://old/"})
+	write := clipboard_write_prepare({text = "new", html = "<b>new</b>", source_url = "https://new/",
+			image = Clipboard_Image {size = {1, 1}, rgba = []u8 {31, 63, 127, 255}}})
+	if !testing.expect(t, write != nil) do return
+	id := clipboard_write_submit(w, write)
+	if !testing.expect(t, id != 0) { clipboard_write_destroy(write); return }
+	r: Reader
+	worker := threads.create_and_start_with_data(&r, read)
+	if !testing.expect(t, worker != nil) do return
+	defer threads.destroy(worker)
+	start := time.monotonic_now()
+
+	for !r.entered.load() && time.monotonic_since(start) < BOUND { threads.yield() }
+
+	entered := r.entered.load()
+	events  := poll_events(w, false)
+	r.resume.store(true)
+	threads.join(worker)
+	defer memory.free(r.html, os.heap_allocator())
+	defer memory.free(r.url, os.heap_allocator())
+	testing.expect(t, entered && !r.expired.load(), "poll must return before the paused reader resumes")
+	testing.expect(t, r.html == "<b>old</b>" && r.url == "https://old/")
+	if !testing.expect_value(t, len(events), 1) do return
+	ack := events[0].clipboard
+	testing.expect(t, ack.write && ack.ok && ack.id == id)
+	clip := clip_read()
+	defer clip_read_end(clip)
+	testing.expect(t, clip.text == "new" && clip.html == "<b>new</b>" && clip.source_url == "https://new/" && len(clip.image_png) > 0)
+}
+
+@(test)
+clipboard_retirement_protects_the_load_before_retain :: proc(t: ^testing.T) {
+	defer clip_store_put({})
+	clip_store_put({text = "first", html = "<b>first</b>"})
+	// Stop at the only point where the reader has a pointer without its own reference.
+	_      = snapshots.pinning.add(1, .Seq_Cst)
+	first := snapshots.current.load(.Seq_Cst)
+	clip_store_put({text = "second"})
+	clip_store_put({text = "third"})
+	_ = first.refs.add(1, .Relaxed)
+	defer clip_read_end(first)
+	_ = snapshots.pinning.sub(1, .Seq_Cst)
+	clip_collect()
+	testing.expect(t, snapshots.retired.load() == nil && first.refs.load() == 1)
+	testing.expect(t, first.text == "first" && first.html == "<b>first</b>")
+	last := clip_read()
+	defer clip_read_end(last)
+	testing.expect(t, last.text == "third" && last.html == "")
+}
+
+@(test)
+clipboard_concurrent_replacements_keep_each_publication_together :: proc(t: ^testing.T) {
+	// Reuse freed allocation sizes while two writers compete to retire the previous publication.
+	ROUNDS :: 1024
+	Peer :: struct {
+		value:  string,
+		failed: bool,
+	}
+	replace :: proc(data: rawptr) {
+		p := (^Peer)(data)
+
+		for _ in 0..<ROUNDS {
+			if !clip_store_put({ text = p.value, html = p.value, source_url = p.value }) { p.failed = true; return }
+			snapshot := clip_read()
+			defer clip_read_end(snapshot)
+			if snapshot.text != snapshot.html || snapshot.text != snapshot.source_url ||
+			(snapshot.text != "first" && snapshot.text != "other") {
+				p.failed = true
+				return
+			}
+		}
+	}
+	defer clip_store_put({})
+	first  := Peer {value = "first"}
+	other  := Peer {value = "other"}
+	worker := threads.create_and_start_with_data(&first, replace)
+	if !testing.expect(t, worker != nil) do return
+	defer threads.destroy(worker)
+	replace(&other)
+	threads.join(worker)
+	testing.expect(t, !first.failed && !other.failed)
+	testing.expect(t, snapshots.retired.load() == nil && snapshots.pinning.load() == 0 && snapshots.collectors.load() == 0)
+}

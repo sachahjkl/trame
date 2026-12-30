@@ -25,6 +25,11 @@ Windows stages all native formats before emptying the clipboard. A partial write
 Linux selection ownership confirms the offer. Keep the HTML and PNG alive for outstanding sends after replacement.
 Offscreen windows use the private store on every system. They never publish to the desktop.
 
+On Linux, readers can pause inside an allocator or an image decoder. Keep one immutable snapshot for all
+formats of a publication. Pin it before calling the reader's allocator. Publication must not wait for a reader.
+Only the short interval between loading the current snapshot and retaining it delays reclamation.
+An outstanding send or reader keeps its own reference after the next publication.
+
 A paste gives a widget what the clipboard holds: text, files or an image, as one answer. The widget says which kinds it
 takes; the toolkit asks the clipboard, decides which kind wins once the clipboard has answered, and decodes an image on
 the chores when the widget asks for its pixels. Before this, the toolkit's paste knew only text, and opencode native

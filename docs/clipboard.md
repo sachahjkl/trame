@@ -28,6 +28,8 @@ If submission returns zero, destroy the prepared write on a worker. See [ownersh
 
 On Windows, the clipboard worker stages `CF_UNICODETEXT`, `HTML Format`, `PNG`, `CF_DIBV5` and `CF_DIB` as applicable.
 On Linux, X11 and Wayland retain the offered bytes while another application reads them, even after a replacement.
+Each local read retains one publication until the copy or image decode finishes. A new publication can complete during that read.
+Separate reads can see different publications.
 
 Use `clipboard_set_later(w, content)` on the window's thread. It copies the content before queuing it.
 On Linux and macOS, `poll_events` publishes the content. On Windows, one worker per process publishes deferred text and

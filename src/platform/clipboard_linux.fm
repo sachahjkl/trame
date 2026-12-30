@@ -21,7 +21,6 @@
 
 #import "std:slice"
 #import "std:strings"
-#import "std:sync"
 time :: #import "std:temporal"
 #import "std:sys/posix"
 base :: #import "../base"
@@ -170,9 +169,9 @@ clip_publication_wait :: proc(p: ^Clip_Publication, timeout_ms: int) -> int {
 @(private)
 clip_publication_finish :: proc(p: ^Clip_Publication, ok: bool) {
 	if p.write == nil do return
-	sync_lock_clip()
-	current := clip.linux_offer == p.offer
-	sync_unlock_clip()
+	snapshot := clip_read()
+	current  := snapshot.linux_offer == p.offer
+	clip_read_end(snapshot)
 	write     := p.write
 	confirmed := ok && current && !p.window.closed && clip_publication_wait(p, -1) > 0
 	clipboard_linux_offer_release(p.offer)
@@ -184,8 +183,7 @@ clip_publication_finish :: proc(p: ^Clip_Publication, ok: bool) {
 clipboard_publish_write :: proc(w: ^Window, write: ^Clipboard_Write) {
 	if w.closed { clipboard_write_finish(write, false); return }
 	if w.offscreen {
-		_ = clipboard_store_write(&write.content, write.text_present)
-		clipboard_write_finish(write, true)
+		clipboard_write_finish(write, clipboard_store_write(&write.content, write.text_present) != 0)
 		return
 	}
 	switch w.backend {
@@ -207,13 +205,14 @@ clipboard_publish_write :: proc(w: ^Window, write: ^Clipboard_Write) {
 
 	// A send can outlive both the confirmation and the store. Retain the worker's bytes for INCR and pipes.
 	offer := memory.new(Clipboard_Linux_Offer, os.heap_allocator()) or { clipboard_write_finish(write, false); return }
-	sync_lock_clip()
-	clipboard_store_write_locked(&write.content, write.text_present)
+	clip  := clip_replace()
+	if clip == nil { memory.free(offer, os.heap_allocator()); clipboard_write_finish(write, false); return }
+	clipboard_store_move(clip, &write.content, write.text_present)
 	offer.text, offer.native_text = clip.text, raw_data(write.offer_text)
 	offer.html, offer.png         = clip.html, clip.image_png
 	offer.refs.store(2, .Relaxed)
 	clip.linux_offer = offer
-	sync_unlock_clip()
+	clip_commit(clip)
 	p := Clip_Publication {w, write, offer, time.monotonic_now()}
 	switch w.backend {
 	case .X11:
@@ -462,6 +461,7 @@ clipboard_set :: proc(w: ^Window, c: Clipboard_Content) -> bool {
 
 @(private)
 Prepared_Clipboard_Native :: struct {
+	snapshot:    ^Clip_Store,
 	uris, gnome: string,
 	text:        string,
 	offer:       ^Clipboard_Linux_Offer,
@@ -502,6 +502,9 @@ prepared_clipboard_build :: proc(p: ^Prepared_Clipboard) -> (ok: bool) {
 	p.native.text  = strings.clone(p.content.text, heap) or { return false }
 	p.native.offer = memory.new(Clipboard_Linux_Offer, heap) or { return false }
 	p.native.offer.refs.store(1, .Relaxed)
+	// A file batch has no failure reply after admission. Reserve its store before queuing it.
+	p.native.snapshot = clip_replace()
+	if p.native.snapshot == nil do return false
 	return true
 }
 
@@ -511,6 +514,7 @@ prepared_clipboard_release :: proc(p: ^Prepared_Clipboard) {
 	memory.free(p.native.uris, heap)
 	memory.free(p.native.gnome, heap)
 	memory.free(p.native.text, heap)
+	memory.free(p.native.snapshot, heap)
 	clipboard_linux_offer_release(p.native.offer)
 	p.native = {}
 }
@@ -533,7 +537,7 @@ clipboard_linux_offer_release :: proc(offer: ^Clipboard_Linux_Offer) {
 }
 
 @(private)
-clipboard_linux_store_offer_locked :: proc(p: ^Prepared_Clipboard) {
+clipboard_linux_store_offer :: proc(clip: ^Clip_Store, p: ^Prepared_Clipboard) {
 	offer := p.native.offer
 	offer.uris, offer.gnome, offer.text = clip.uris, clip.gnome, clip.text
 	offer.native_text = raw_data(p.native.text)
@@ -542,14 +546,14 @@ clipboard_linux_store_offer_locked :: proc(p: ^Prepared_Clipboard) {
 
 @(private)
 prepared_clipboard_publish :: proc(w: ^Window, p: ^Prepared_Clipboard) -> bool {
-	clip_store_take(p)
+	if !clip_store_take(p) do return false
 	clip_publish(w, &p.native.text, confirm = false)
 	return true
 }
 
 @(private)
 clip_set :: proc(w: ^Window, c: Clipboard_Content, confirm: bool) -> bool {
-	clip_store_put(c)
+	if !clip_store_put(c) do return false
 	if w != nil && !w.offscreen && w.backend != .None {
 		text := strings.clone(c.text, os.heap_allocator()) or_else ""
 		clip_publish(w, &text, confirm)
@@ -591,32 +595,16 @@ clipboard_changed :: proc(w: ^Window) -> bool {
 	return true
 }
 
-////////////////////////////////
-// Locked views of the clip store, for the Wayland data-source send callback, which runs
-// inside the display dispatch and must read the store under its mutex. The caller holds the lock across the read.
-
-@(private) sync_lock_clip :: proc() { sync.mutex_lock(&clip.mutex) }
-
-@(private) sync_unlock_clip :: proc() { sync.mutex_unlock(&clip.mutex) }
-
-@(private) clip_text_locked :: proc() -> string { return clip.text }
-
-@(private) clip_html_locked :: proc() -> string { return clip.html }
-
-@(private) clip_png_locked :: proc() -> []u8 { return clip.image_png }
-
-@(private) clip_files_cut_locked :: proc() -> bool { return clip.files_cut }
-
 // The prepared bytes borrow the store. A classic write has no prepared bytes.
 @(private)
-clip_gnome_files_locked :: proc() -> string {
+clip_gnome_files :: proc(clip: ^Clip_Store) -> string {
 	if clip.linux_offer != nil do return clip.gnome
 	if len(clip.files) == 0 do return ""
 	return gnome_copied_files_encode(clip.files, clip.files_cut)
 }
 
 @(private)
-clip_uris_locked :: proc() -> string {
+clip_uris :: proc(clip: ^Clip_Store) -> string {
 	if clip.linux_offer != nil do return clip.uris
 	if len(clip.files) == 0 do return ""
 	b := strings.builder_make(0, context.temp_allocator)

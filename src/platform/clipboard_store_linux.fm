@@ -1,0 +1,76 @@
+#module platform
+
+#import "std:memory"
+#import "std:os"
+
+@(private)
+Clip_Snapshots :: struct {
+	current, retired:    Atomic(^Clip_Store),
+	pinning, collectors: Atomic(int),
+}
+
+@(private) snapshots: Clip_Snapshots
+
+// Keep the load and retain in one grace period. A reader's allocator runs outside it.
+@(private)
+clip_read :: proc() -> ^Clip_Store {
+	_      = snapshots.pinning.add(1, .Seq_Cst)
+	value := snapshots.current.load(.Seq_Cst)
+	if value != nil { _ = value.refs.add(1, .Relaxed) }
+	if snapshots.pinning.sub(1, .Seq_Cst) == 1 && snapshots.retired.load(.Seq_Cst) != nil { clip_collect() }
+	return value != nil ?value: &clip
+}
+
+@(private)
+clip_read_end :: proc(value: ^Clip_Store) {
+	if value == &clip || value.refs.sub(1, .Acq_Rel) != 1 do return
+	clip_clear_locked(value)
+	memory.free(value, os.heap_allocator())
+}
+
+@(private)
+clip_replace :: proc() -> ^Clip_Store {
+	return memory.new(Clip_Store, os.heap_allocator()) or_else nil
+}
+
+@(private)
+clip_commit :: proc(value: ^Clip_Store) {
+	value.refs.store(1)
+	next := value
+	if value.formats == {} && value.linux_offer == nil {
+		clip_read_end(value)
+		next = nil
+	}
+	old := snapshots.current.exchange(next, .Seq_Cst)
+	clip_note_changed()
+	if old == nil do return
+
+	for {
+		old.next = snapshots.retired.load()
+		if _, pushed := snapshots.retired.compare_exchange(old.next, old); pushed do break
+	}
+
+	clip_collect()
+}
+
+// Only one collector can remove a list. A concurrent caller records another pass and returns.
+// Check pinning after loading the head: a newer retirement must force a fresh check.
+@(private)
+clip_collect :: proc() {
+	if snapshots.collectors.add(1) != 0 do return
+
+	for {
+		passes := snapshots.collectors.load()
+		head   := snapshots.retired.load()
+		if head != nil && snapshots.pinning.load(.Seq_Cst) == 0 {
+			if _, detached := snapshots.retired.compare_exchange(head, nil); detached {
+				for head != nil {
+					next := head.next
+					clip_read_end(head)
+					head = next
+				}
+			}
+		}
+		if snapshots.collectors.sub(passes) == passes do return
+	}
+}
