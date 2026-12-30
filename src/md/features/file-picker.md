@@ -68,6 +68,8 @@ with AppKit panels and still let the user choose the built-in browser. A saved p
 - **Local and remote folders use separate memory namespaces.** Even an identical remember ID cannot share
   recent folders. Keep the dialog's local places out of the remote request. Each source supplies its own
   path rules and starts its own reads.
+  Interpret separators according to the source. A POSIX component can contain a backslash or start with `C:`.
+  The selected path must name the same entry that the source listed.
 - **The request is `platform.File_Dialog` with a kind.** `File_Request` adds no field of its own: the options struct
   stays the one API for the options (file-browser.md, "Refused"). `File_Dialog_Kind` moved to `platform`: a value
   that a host outside the interface reads must not need `ui`. Choices joined `File_Dialog` (`File_Choice`) and

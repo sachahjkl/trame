@@ -26,7 +26,10 @@ Check the negotiated subprotocol and received frame. Check that the client rejec
 The clipboard test uses a private pasteboard. It changes the generation before and after queue admission.
 The folder tests use temporary directories. They check activation, content edits, renames, replacement,
 changes to the watched set, grouped writes and shutdown. The UI tests also check ownership of queued reports.
-It checks task replies with a full queue, file picker writes after window destruction and selection across prepared table updates.
+The `rebind_install_` tests transfer Setup to another window while results are pending.
+The `stop_split_` tests destroy the interface before a worker finishes stopping DevTools.
+The `the_local_source_lists_` tests select a real file and check folder links and literal POSIX names.
+Other UI tests check task replies with a full queue, file picker writes after window destruction and selection across prepared table updates.
 The process tests start isolated children without a terminal. They check independent sessions and group signals after the leader exits.
 The RPC tests check both framing formats, deadlines and cancellation when another process holds a pipe open.
 `offscreen_annotation_tiles` reads three tiles in reverse order. It checks the source image, annotation, alpha and a shadow crossing a tile edge.
