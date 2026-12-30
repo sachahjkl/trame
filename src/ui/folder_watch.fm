@@ -1,58 +1,78 @@
 #module ui
 
-// The interface publishes the latest folders. The waiting thread owns every native watch operation.
-
 #import "base:intrinsics"
-#import "std:strings"
-thread :: #import "std:threads"
-#import "../fsx"
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:threads"
+#import "../fsx"
 
 @(private = "file") FOLDER_WATCH_THREAD :: "trame folder watch"
 @(private = "file") FOLDER_WATCH_IDLE_MS :: 50
 
-@(private)
+// A folder watch owned by the interface thread. Release it with folder_watch_stop.
 Folder_Watch :: struct {
-	refs:     int, // the owner, the starter or waiting thread, and any report in flight
-	box:      ^Task_Box,
-	wanted:   ^Folder_Watch_Paths, // the latest immutable folder list, exchanged atomically
-	stopping: bool,
-	posted:   bool, // a report is in flight
-	changed:  proc(user: rawptr, paths: collections.Map(string, bool)),
-	user:     rawptr,
+	refs: int,
+	box:  ^Task_Box,
+	failure_reply: ^Task_Reply,
+	wanted:        ^Folder_Watch_Paths, // atomic mailbox; the interface retains its own reference
+	stopping:      bool,
+	finished:      bool,
+	posted:        bool,
+	current:       ^Folder_Watch_Paths, // interface only
+	sequence:      u64,
+	changed:       proc(user: rawptr, paths: collections.Map(string, bool)),
+	user: rawptr,
+}
+
+@(private = "file")
+Folder_Watch_Path :: struct {
+	generation: u64,
+	dirty:      bool, // worker only; shared readers access only generation
 }
 
 @(private = "file")
 Folder_Watch_Paths :: struct {
-	paths: collections.Array(string),
+	refs:      int,
+	allocator: Allocator,
+	paths:     []string,
+	count:     int,
+	kept:      []string, // worker scratch for applying a removal before a re-add
+	by_path:   collections.Map(string, Folder_Watch_Path),
+	dirty:     int,
 }
 
 @(private = "file")
 Folder_Watch_Report :: struct {
 	watch:   ^Folder_Watch,
+	active:  ^Folder_Watch_Paths,
 	changed: collections.Map(string, bool),
 }
 
-// The callback borrows the changed paths on the interface thread.
-@(private, nonblocking)
+// Start on the State's interface thread. Nil means the request was refused.
+// The callback borrows the changed paths. An empty report means the watch failed.
+@(nonblocking)
 folder_watch_start :: proc(s: ^State, changed: proc(user: rawptr, paths: collections.Map(string, bool)), user: rawptr) -> ^Folder_Watch {
+	return folder_watch_start_with(s, changed, user, folder_watch_launch)
+}
+
+@(private, nonblocking)
+folder_watch_start_with :: proc(s: ^State, changed: proc(user: rawptr, paths: collections.Map(string, bool)), user: rawptr, launch: proc(data: rawptr)) -> ^Folder_Watch {
+	if s == nil || changed == nil || s.posts.allocator.procedure == nil || intrinsics.atomic_load(&s.posts.closed) do return nil
 	heap  := os.heap_allocator()
 	watch := memory.new(Folder_Watch, heap) or { return nil }
 	box   := task_link(s)
-	if box == nil { memory.free(watch, heap); return nil }
-	watch^ = {refs = 2, .box, .changed, .user}
-	start :: proc(data: rawptr) {
-		watch := (^Folder_Watch)(data)
-		if intrinsics.atomic_load(&watch.stopping) { folder_watch_release(watch); return }
-		heap   := os.heap_allocator()
-		context = Context {allocator = heap, temp_allocator = heap}
-		if thread.create_and_start_with_data(data, folder_watch_run, self_cleanup = true, name = FOLDER_WATCH_THREAD) == nil {
-			folder_watch_release(watch)
-		}
+	reply := task_reply_reserve(box)
+	if reply == nil {
+		task_link_release(box)
+		memory.free(watch, heap)
+		return nil
 	}
-	if !chore_submit(start, watch) {
+	watch^ = {refs = 2, .box, failure_reply = reply, .changed, .user}
+	if !chore_submit(launch, watch, { on_drop = folder_watch_start_abandon }) {
+		task_reply_release(reply)
 		folder_watch_release(watch)
 		folder_watch_release(watch)
 		return nil
@@ -60,65 +80,212 @@ folder_watch_start :: proc(s: ^State, changed: proc(user: rawptr, paths: collect
 	return watch
 }
 
-// The waiting thread takes its own copy of the latest list.
-@(private, nonblocking)
-folder_watch_replace :: proc(watch: ^Folder_Watch, paths: []string) {
-	heap        := os.heap_allocator()
-	wanted      := memory.new(Folder_Watch_Paths, heap) or { return }
-	wanted.paths = collections.array_make(string, 0, heap)
+@(private)
+folder_watch_launch :: proc(data: rawptr) {
+	watch := (^Folder_Watch)(data)
+	if folder_watch_running(watch) {
+		heap   := os.heap_allocator()
+		context = Context {allocator = heap, temp_allocator = heap}
+		if threads.create_and_start_with_data(data, folder_watch_run, self_cleanup = true, name = FOLDER_WATCH_THREAD) != nil do return
+	}
+	folder_watch_start_abandon(watch)
+}
 
-	for path in paths {
-		folder := strings.clone(path, heap) or { folder_watch_paths_free(wanted); return }
-		if collections.append(&wanted.paths, folder) != nil {
-			memory.free(folder, heap)
-			folder_watch_paths_free(wanted)
-			return
+@(private)
+folder_watch_start_abandon :: proc(data: rawptr) {
+	watch := (^Folder_Watch)(data)
+	defer folder_watch_release(watch)
+	folder_watch_finish(watch, true)
+}
+
+@(private = "file")
+folder_watch_finish :: proc(watch: ^Folder_Watch, failed: bool) {
+	reply := watch.failure_reply
+	watch.failure_reply = nil
+	intrinsics.atomic_store(&watch.finished, true)
+	if !failed || !folder_watch_running(watch) {
+		task_reply_release(reply)
+		return
+	}
+	intrinsics.atomic_add(&watch.refs, 1)
+	task_reply_post(reply, folder_watch_failed, watch, folder_watch_failure_free)
+}
+
+@(private = "file")
+folder_watch_failed :: proc(data: rawptr, _: u64) {
+	watch := (^Folder_Watch)(data)
+	defer folder_watch_release(watch)
+	if !intrinsics.atomic_load(&watch.stopping) { watch.changed(watch.user, {}) }
+}
+
+@(private = "file")
+folder_watch_failure_free :: proc(data: rawptr) { folder_watch_release((^Folder_Watch)(data)) }
+
+// Replace the requested folders on the interface thread. False keeps the previous request.
+@(nonblocking)
+folder_watch_set :: proc(watch: ^Folder_Watch, paths: []string) -> bool {
+	return folder_watch_set_allocated(watch, paths, os.heap_allocator())
+}
+
+@(private, nonblocking)
+folder_watch_set_allocated :: proc(watch: ^Folder_Watch, paths: []string, allocator: Allocator) -> bool {
+	if watch == nil || intrinsics.atomic_load(&watch.stopping) || intrinsics.atomic_load(&watch.finished) do return false
+	current  := watch.current
+	sequence := watch.sequence + 1
+	wanted   := folder_watch_paths_make(paths, current, sequence, allocator)
+	if wanted == nil do return false
+	watch.sequence = sequence
+	watch.current  = wanted
+	intrinsics.atomic_add(&wanted.refs, 1)
+	folder_watch_paths_release(intrinsics.atomic_exchange(&watch.wanted, wanted))
+	folder_watch_paths_release(current)
+	return true
+}
+
+@(private = "file", nonblocking)
+folder_watch_paths_make :: proc(paths: []string, current: ^Folder_Watch_Paths, sequence: u64, allocator: Allocator) -> ^Folder_Watch_Paths {
+	wanted := memory.new(Folder_Watch_Paths, allocator) or { return nil }
+	wanted^ = {refs = 1, .allocator, by_path = collections.map_make(string, Folder_Watch_Path, 0, allocator)}
+	ok     := false
+	defer { if !ok { folder_watch_paths_release(wanted) } }
+	if len(paths) > 0 {
+		wanted.paths = memory.make_slice(string, len(paths), allocator) or { return nil }
+		wanted.kept  = memory.make_slice(string, len(paths), allocator) or { return nil }
+
+		for path in paths {
+			if collections.has(&wanted.by_path, path) do continue
+			generation := sequence
+			if current != nil {
+				if prior := collections.get_ptr(&current.by_path, path); prior != nil { generation = prior.generation }
+			}
+			cloned := strings.clone(path, allocator) or { return nil }
+			wanted.paths[wanted.count] = cloned
+			wanted.count += 1
+			if collections.set(&wanted.by_path, cloned, { .generation }) != nil do return nil
 		}
 	}
+	ok = true
+	return wanted
+}
 
-	folder_watch_paths_free(intrinsics.atomic_exchange(&watch.wanted, wanted))
+@(private = "file")
+folder_watch_running :: proc(watch: ^Folder_Watch) -> bool {
+	if intrinsics.atomic_load(&watch.stopping) do return false
+	box := watch.box
+	sync.mutex_lock(&box.lock)
+	defer sync.mutex_unlock(&box.lock)
+	return box.s != nil && !intrinsics.atomic_load(&box.s.posts.closed)
 }
 
 @(private = "file")
 folder_watch_run :: proc(data: rawptr) {
 	watch := (^Folder_Watch)(data)
 	defer folder_watch_release(watch)
+	failed := false
+	defer { folder_watch_finish(watch, failed) }
+	if !folder_watch_running(watch) do return
 	heap    := os.heap_allocator()
 	scratch := memory.growing_arena_make(os.page_allocator())
 	defer memory.growing_arena_destroy(&scratch)
 	context = Context {allocator = heap, temp_allocator = memory.growing_arena_allocator(&scratch)}
 	watch_thread_name_set(FOLDER_WATCH_THREAD)
 	native: fsx.Watch
-	if intrinsics.atomic_load(&watch.stopping) || !fsx.watch_open(&native) do return
+	if !fsx.watch_open(&native) { failed = true; return }
 	defer fsx.watch_close(&native)
-	told := collections.map_make(string, bool, 0, heap)
-	defer folder_watch_changes_free(&told)
+	active: ^Folder_Watch_Paths
+	defer { folder_watch_paths_release(active) }
 
-	for !intrinsics.atomic_load(&watch.stopping) {
+	for folder_watch_running(watch) {
 		if wanted := intrinsics.atomic_exchange(&watch.wanted, nil); wanted != nil {
-			fsx.watch_set(&native, collections.to_slice(&wanted.paths))
-			folder_watch_paths_free(wanted)
+			failed = !folder_watch_apply(&native, active, wanted)
+			folder_watch_paths_release(active)
+			active = wanted
+			if failed do return
 		}
 		changed, closed := fsx.watch_wait(&native, idle_timeout_ms = FOLDER_WATCH_IDLE_MS)
-		if closed || intrinsics.atomic_load(&watch.stopping) do return
-
-		for folder in changed {
-			if collections.has(&told, folder) do continue
-			path := strings.clone(folder, heap) or_continue
-			if collections.set(&told, path, true) != nil { memory.free(path, heap) }
-		}
-
-		if told.count > 0 && !intrinsics.atomic_load(&watch.posted) {
-			if report, err := memory.new(Folder_Watch_Report, heap); err == nil {
-				report^ = {.watch, changed = told}
-				told    = collections.map_make(string, bool, 0, heap)
-				intrinsics.atomic_add(&watch.refs, 1)
-				intrinsics.atomic_store(&watch.posted, true)
-				task_link_post(watch.box, folder_watch_told, report, folder_watch_report_free)
-			}
+		if closed { failed = true; return }
+		if intrinsics.atomic_load(&watch.stopping) do return
+		folder_watch_collect(active, changed)
+		if active != nil && active.dirty != 0 && !intrinsics.atomic_load(&watch.posted) {
+			if !folder_watch_publish(watch, active) do return
 		}
 		memory.free_all(context.temp_allocator)
 	}
+}
+
+@(private = "file")
+folder_watch_apply :: proc(native: ^fsx.Watch, active, wanted: ^Folder_Watch_Paths) -> bool {
+	readded := false
+	kept    := wanted.kept[:0]
+	if active != nil {
+		for path in wanted.paths[:wanted.count] {
+			prior := collections.get_ptr(&active.by_path, path)
+			if prior == nil do continue
+			next := collections.get_ptr(&wanted.by_path, path)
+			if prior.generation != next.generation {
+				readded = true
+				continue
+			}
+			wanted.kept[len(kept)] = path
+			kept = wanted.kept[:len(kept) + 1]
+			if prior.dirty {
+				next.dirty    = true
+				wanted.dirty += 1
+			}
+		}
+	}
+	if readded {
+		// Native set keeps a watch on a path still in the list. Apply the removal first.
+		fsx.watch_set(native, kept)
+		changed, closed := fsx.watch_wait(native, idle_timeout_ms = 0)
+		if closed do return false
+		folder_watch_collect(wanted, changed)
+	}
+	fsx.watch_set(native, wanted.paths[:wanted.count])
+	return true
+}
+
+@(private = "file")
+folder_watch_collect :: proc(active: ^Folder_Watch_Paths, changed: []string) {
+	if active == nil do return
+
+	for path in changed {
+		entry := collections.get_ptr(&active.by_path, path)
+		if entry == nil || entry.dirty do continue
+		entry.dirty   = true
+		active.dirty += 1
+	}
+}
+
+@(private = "file")
+folder_watch_publish :: proc(watch: ^Folder_Watch, active: ^Folder_Watch_Paths) -> bool {
+	reply := task_reply_reserve(watch.box)
+	if reply == nil do return true
+	report := memory.new(Folder_Watch_Report, os.heap_allocator()) or {
+		task_reply_release(reply)
+		return true
+	}
+	report^ = {.watch, .active, changed = collections.map_make(string, bool, 0, os.heap_allocator())}
+	intrinsics.atomic_add(&active.refs, 1)
+	intrinsics.atomic_add(&watch.refs, 1)
+	intrinsics.atomic_store(&watch.posted, true)
+
+	for path in active.paths[:active.count] {
+		entry := collections.get_ptr(&active.by_path, path)
+		if !entry.dirty do continue
+		if collections.set(&report.changed, path, true) != nil {
+			task_reply_release(reply)
+			folder_watch_report_free(report)
+			return true
+		}
+	}
+
+	for entry in report.changed.entries {
+		if entry.state == .Occupied { collections.get_ptr(&active.by_path, entry.key).dirty = false }
+	}
+
+	active.dirty = 0
+	return task_reply_post(reply, folder_watch_told, report, folder_watch_report_free)
 }
 
 @(private = "file")
@@ -127,52 +294,56 @@ folder_watch_told :: proc(data: rawptr, _: u64) {
 	defer folder_watch_report_free(report)
 	watch := report.watch
 	if intrinsics.atomic_load(&watch.stopping) do return
-	watch.changed(watch.user, report.changed)
+	current := watch.current
+
+	for entry in report.changed.entries {
+		if entry.state != .Occupied do continue
+		path  := entry.key
+		prior := collections.get_ptr(&report.active.by_path, path)
+		next  := collections.get_ptr(&current.by_path, path)
+		if next == nil || next.generation != prior.generation { collections.remove(&report.changed, path) }
+	}
+
+	if report.changed.count != 0 { watch.changed(watch.user, report.changed) }
 }
 
 @(private = "file")
 folder_watch_report_free :: proc(data: rawptr) {
 	report := (^Folder_Watch_Report)(data)
 	watch  := report.watch
-	folder_watch_changes_free(&report.changed)
+	collections.destroy(&report.changed)
+	folder_watch_paths_release(report.active)
 	memory.free(report, os.heap_allocator())
 	intrinsics.atomic_store(&watch.posted, false)
 	folder_watch_release(watch)
 }
 
-@(private = "file")
-folder_watch_changes_free :: proc(changed: ^collections.Map(string, bool)) {
-	heap := os.heap_allocator()
+@(private = "file", nonblocking)
+folder_watch_paths_release :: proc(wanted: ^Folder_Watch_Paths) {
+	if wanted == nil || intrinsics.atomic_sub(&wanted.refs, 1) != 1 do return
+	allocator := wanted.allocator
+	collections.destroy(&wanted.by_path)
 
-	for entry in changed.entries {
-		if entry.state == .Occupied { memory.free(entry.key, heap) }
-	}
+	for path in wanted.paths[:wanted.count] { memory.free(path, allocator) }
 
-	collections.destroy(changed)
-}
-
-@(private = "file")
-folder_watch_paths_free :: proc(wanted: ^Folder_Watch_Paths) {
-	if wanted == nil do return
-	heap := os.heap_allocator()
-
-	for path in collections.to_slice(&wanted.paths) { memory.free(path, heap) }
-
-	collections.destroy(&wanted.paths)
-	memory.free(wanted, heap)
+	memory.free(wanted.paths, allocator)
+	memory.free(wanted.kept, allocator)
+	memory.free(wanted, allocator)
 }
 
 // Detach the owner before freeing its callback data. Native close happens on the waiting thread.
-@(private, nonblocking)
-folder_watch_end :: proc(watch: ^Folder_Watch) {
+@(nonblocking)
+folder_watch_stop :: proc(watch: ^Folder_Watch) {
+	if watch == nil do return
 	intrinsics.atomic_store(&watch.stopping, true)
 	folder_watch_release(watch)
 }
 
-@(private)
+@(private, nonblocking)
 folder_watch_release :: proc(watch: ^Folder_Watch) {
 	if intrinsics.atomic_sub(&watch.refs, 1) != 1 do return
-	folder_watch_paths_free(watch.wanted)
+	folder_watch_paths_release(watch.wanted)
+	folder_watch_paths_release(watch.current)
 	task_link_release(watch.box)
 	memory.free(watch, os.heap_allocator())
 }

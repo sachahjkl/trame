@@ -4,13 +4,165 @@
 #import "base:target"
 #import "std:collections"
 fmt :: #import "std:format"
+#import "std:memory"
 #import "std:os"
 time :: #import "std:temporal"
 #import "std:testing"
 #import "std:threads"
 #import "../fsx"
 
-#if target.OS == .Linux || target.OS == .Windows {
+@(test)
+folder_watch_refuses_without_an_active_state_or_reply :: proc(t: ^testing.T) {
+	state: State
+	report :: proc(_: rawptr, _: collections.Map(string, bool)) {}
+	testing.expect(t, folder_watch_start(nil, report, nil) == nil)
+	testing.expect(t, folder_watch_start(&state, report, nil) == nil)
+	post_init(&state)
+	defer post_destroy(&state)
+	probe: Task_Alloc_Probe
+	box := task_box_of(&state, task_probe_allocator(&probe))
+	if !testing.expect(t, box != nil) do return
+	defer {
+		task_box_shut(&state)
+		testing.expect_value(t, probe.live, 0)
+	}
+	testing.expect(t, folder_watch_start(&state, nil, nil) == nil)
+	probe.fail_at = probe.attempts + 1
+	testing.expect(t, folder_watch_start(&state, report, nil) == nil)
+	testing.expect_value(t, box.refs, 1)
+	post_close(&state)
+	testing.expect(t, folder_watch_start(&state, report, nil) == nil)
+}
+
+#if target.OS == .Darwin {
+	@(test)
+	folder_watch_reports_a_native_wait_failure :: proc(t: ^testing.T) {
+		_     = chores()
+		path := fmt.temp("{}/trame_watch_failure_{}", fsx.temp_dir(context.temp_allocator), os.pid())
+		if !testing.expect(t, fsx.make_dirs(path)) do return
+		defer fsx.remove_tree(path)
+		state: State
+		post_init(&state)
+		defer {
+			task_box_shut(&state)
+			post_destroy(&state)
+		}
+		reported: [2]int
+		watch := folder_watch_start(&state, proc(user: rawptr, paths: collections.Map(string, bool)) {
+				counts := (^[2]int)(user)
+				counts[paths.count == 0 ?1:0] += 1
+			}, &reported)
+		if !testing.expect(t, watch != nil) do return
+		defer folder_watch_stop(watch)
+		if !testing.expect(t, folder_watch_set(watch, { path })) do return
+		began := time.monotonic_now()
+
+		for post_stats(&state).posted == 0 && time.monotonic_since(began) < 5 * time.Second { threads.sleep(time.Millisecond) }
+
+		_ = drain_posts(&state)
+		if !testing.expect(t, reported == ([2]int { 1, 0 })) do return
+		if !testing.expect(t, folder_watch_set(watch, { "invalid\x00path" })) do return
+		began = time.monotonic_now()
+
+		for post_stats(&state).posted < 2 && time.monotonic_since(began) < 5 * time.Second { threads.sleep(time.Millisecond) }
+
+		_ = drain_posts(&state)
+		testing.expect(t, reported == ([2]int {1, 1}))
+		testing.expect(t, !folder_watch_set(watch, {path}))
+	}
+}
+@(test)
+folder_watch_refused_set_keeps_the_request :: proc(t: ^testing.T) {
+	watch     := memory.new(Folder_Watch, os.heap_allocator()) or { testing.expect(t, false); return }
+	watch.refs = 1
+	defer folder_watch_stop(watch)
+	if !testing.expect(t, folder_watch_set(watch, { "kept" })) do return
+	previous := watch.current
+
+	for failure in 1..=5 {
+		probe := Task_Alloc_Probe {fail_at = failure}
+		testing.expect(t, !folder_watch_set_allocated(watch, {"one", "two"}, task_probe_allocator(&probe)))
+		testing.expect(t, watch.current == previous && intrinsics.atomic_load(&watch.wanted) == previous)
+		testing.expect_value(t, probe.live, 0)
+	}
+}
+
+@(test)
+folder_watch_failure_uses_a_reserved_reply_and_can_be_stopped :: proc(t: ^testing.T) {
+	_ = chores()
+
+	for deliver in ([2]bool { true, false }) {
+		state: State
+		post_queue_init(&state.posts, 2, .Fail)
+		defer {
+			task_box_shut(&state)
+			post_destroy(&state)
+		}
+		noop :: proc(_: rawptr, _: u64) {}
+		testing.expect(t, post_state(&state, noop))
+		testing.expect(t, post_state(&state, noop))
+		calls := 0
+		watch := folder_watch_start_with(&state, proc(user: rawptr, paths: collections.Map(string, bool)) {
+				(^int)(user)^ += paths.count == 0 ?1: 10
+			}, &calls, folder_watch_start_abandon)
+		if !testing.expect(t, watch != nil) do return
+		intrinsics.atomic_add(&watch.refs, 1)
+		defer folder_watch_release(watch)
+		began := time.monotonic_now()
+
+		for post_stats(&state).spilled == 0 && time.monotonic_since(began) < 5 * time.Second { threads.sleep(time.Millisecond) }
+
+		testing.expect_value(t, post_stats(&state).spilled, u64(1))
+		testing.expect(t, !folder_watch_set(watch, {"failed"}))
+		if !deliver { folder_watch_stop(watch) }
+		testing.expect_value(t, drain_posts(&state, 3), 3)
+		testing.expect_value(t, calls, deliver ?1: 0)
+		if deliver { folder_watch_stop(watch) }
+		folder_watch_wait_released(t, watch)
+		testing.expect_value(t, intrinsics.atomic_load(&watch.box.refs), 2)
+	}
+}
+
+@(test)
+folder_watch_cancels_the_starter_before_launch :: proc(t: ^testing.T) {
+	_ = chores()
+	state: State
+	post_init(&state)
+	defer {
+		task_box_shut(&state)
+		post_destroy(&state)
+	}
+	calls := 0
+	watch := folder_watch_start_with(&state, proc(user: rawptr, _: collections.Map(string, bool)) {
+			(^int)(user)^ += 1
+		}, &calls, proc(data: rawptr) {
+			w     := (^Folder_Watch)(data)
+			began := time.monotonic_now()
+
+			for !intrinsics.atomic_load(&w.stopping) && time.monotonic_since(began) < 5 * time.Second { threads.sleep(time.Millisecond) }
+
+			folder_watch_launch(data)
+		})
+	if !testing.expect(t, watch != nil) do return
+	intrinsics.atomic_add(&watch.refs, 1)
+	defer folder_watch_release(watch)
+	folder_watch_stop(watch)
+	folder_watch_wait_released(t, watch)
+	testing.expect(t, !posts_pending(&state))
+	testing.expect_value(t, calls, 0)
+	testing.expect_value(t, intrinsics.atomic_load(&watch.box.refs), 2)
+}
+
+@(private = "file")
+folder_watch_wait_released :: proc(t: ^testing.T, watch: ^Folder_Watch) {
+	began := time.monotonic_now()
+
+	for intrinsics.atomic_load(&watch.refs) != 1 && time.monotonic_since(began) < 5 * time.Second { threads.sleep(time.Millisecond) }
+
+	testing.expect_value(t, intrinsics.atomic_load(&watch.refs), 1)
+}
+
+#if target.OS == .Linux || target.OS == .Windows || target.OS == .Darwin {
 	@(test)
 	folder_watch_stops_when_idle_and_with_a_queued_report :: proc(t: ^testing.T) {
 		path := fmt.temp("{}/trame_watch_close_{}", fsx.temp_dir(context.temp_allocator), os.pid())
@@ -27,24 +179,108 @@ time :: #import "std:temporal"
 				}, &delivered)
 			if !testing.expect(t, watch != nil) { post_destroy(&state); return }
 			intrinsics.atomic_add(&watch.refs, 1)
-			folder_watch_replace(watch, {path})
+			testing.expect(t, folder_watch_set(watch, {path}))
 			start := time.monotonic_now()
 
-			for !posts_pending(&state) && time.monotonic_since(start) < 5 * time.Second { threads.sleep(time.Millisecond) }
+			for post_stats(&state).posted == 0 && time.monotonic_since(start) < 5 * time.Second { threads.sleep(time.Millisecond) }
 
 			testing.expect(t, posts_pending(&state), "the first report proves the folder was watched")
 			if !queued { _ = drain_posts(&state) }
 
-			folder_watch_end(watch)
+			folder_watch_stop(watch)
 			task_box_shut(&state)
 			post_destroy(&state)
-			start = time.monotonic_now()
-
-			for intrinsics.atomic_load(&watch.refs) != 1 && time.monotonic_since(start) < 5 * time.Second { threads.sleep(time.Millisecond) }
-
-			testing.expect_value(t, intrinsics.atomic_load(&watch.refs), 1)
+			folder_watch_wait_released(t, watch)
 			testing.expect_value(t, delivered, queued ?0: 1)
 			folder_watch_release(watch)
 		}
+	}
+
+	@(private = "file")
+	Folder_Watch_Test_Wake :: struct { entered, released: bool }
+
+	@(private = "file")
+	Folder_Watch_Test_Reports :: struct {
+		paths:    [4]string,
+		counts:   [4]int,
+		failures: int,
+	}
+
+	@(test)
+	folder_watch_reactivates_a_path_and_preserves_a_kept_report :: proc(t: ^testing.T) {
+		_     = chores()
+		root := fmt.temp("{}/trame_watch_reconcile_{}", fsx.temp_dir(context.temp_allocator), os.pid())
+		defer fsx.remove_tree(root)
+		reports := Folder_Watch_Test_Reports {paths = {
+				fmt.temp("{}/a", root), fmt.temp("{}/b", root), fmt.temp("{}/c", root), fmt.temp("{}/d", root),
+			}}
+
+		for path in reports.paths {
+			if !testing.expect(t, fsx.make_dirs(path)) do return
+		}
+
+		state: State
+		gate: Folder_Watch_Test_Wake
+		post_queue_init(&state.posts, 2, .Fail, proc(data: rawptr) {
+				g := (^Folder_Watch_Test_Wake)(data)
+				// Hold the worker at publication so both requests coalesce before it takes them.
+				if intrinsics.atomic_exchange(&g.entered, true) do return
+				began := time.monotonic_now()
+
+				for !intrinsics.atomic_load(&g.released) && time.monotonic_since(began) < 5 * time.Second { threads.sleep(time.Millisecond) }
+			}, &gate)
+		defer {
+			intrinsics.atomic_store(&gate.released, true)
+			task_box_shut(&state)
+			post_destroy(&state)
+		}
+		watch := folder_watch_start(&state, proc(user: rawptr, paths: collections.Map(string, bool)) {
+				r := (^Folder_Watch_Test_Reports)(user)
+				if paths.count == 0 { r.failures += 1 }
+
+				for p, i in r.paths {
+					if collections.has(&paths, p) { r.counts[i] += 1 }
+				}
+			}, &reports)
+		if !testing.expect(t, watch != nil) do return
+		intrinsics.atomic_add(&watch.refs, 1)
+		defer {
+			intrinsics.atomic_store(&gate.released, true)
+			folder_watch_stop(watch)
+			folder_watch_wait_released(t, watch)
+			folder_watch_release(watch)
+		}
+		if !testing.expect(t, folder_watch_set(watch, reports.paths[:2])) do return
+		began := time.monotonic_now()
+
+		for !intrinsics.atomic_load(&gate.entered) && time.monotonic_since(began) < 5 * time.Second { threads.sleep(time.Millisecond) }
+
+		if !testing.expect(t, intrinsics.atomic_load(&gate.entered)) do return
+		testing.expect(t, folder_watch_set(watch, reports.paths[1:2]))
+		testing.expect(t, folder_watch_set(watch, reports.paths[:3]))
+		testing.expect_value(t, drain_posts(&state, 1), 1)
+		testing.expect_value(t, reports.counts[0], 0)
+		testing.expect_value(t, reports.counts[1], 1)
+		noop :: proc(_: rawptr, _: u64) {}
+		testing.expect(t, post_state(&state, noop))
+		testing.expect(t, post_state(&state, noop))
+		intrinsics.atomic_store(&gate.released, true)
+		began = time.monotonic_now()
+
+		for post_stats(&state).spilled == 0 && time.monotonic_since(began) < 5 * time.Second { threads.sleep(time.Millisecond) }
+
+		testing.expect_value(t, post_stats(&state).spilled, u64(1))
+		testing.expect_value(t, drain_posts(&state, 3), 3)
+		testing.expect(t, reports.counts == ([4]int {1, 1, 1, 0}))
+		testing.expect(t, folder_watch_set(watch, reports.paths))
+		began = time.monotonic_now()
+
+		for reports.counts[3] == 0 && time.monotonic_since(began) < 5 * time.Second {
+			_ = drain_posts(&state, 3)
+			if reports.counts[3] == 0 { threads.sleep(time.Millisecond) }
+		}
+
+		testing.expect(t, reports.counts == ([4]int {1, 1, 1, 1}))
+		testing.expect_value(t, reports.failures, 0)
 	}
 }

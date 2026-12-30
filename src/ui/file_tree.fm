@@ -75,11 +75,12 @@ File_Tree :: struct {
 // Work that ends after the tree is destroyed finds `tree` nil.
 @(private)
 File_Tree_Link :: struct {
-	refs:        int, // (atomic)
-	tree:        ^File_Tree, // nil once destroyed (the interface's thread only)
-	box:         ^Task_Box, // (one reference of its own)
-	watch:       ^Folder_Watch,
-	find_serial: u64, // (atomic) the filter's search running: an older one stops
+	refs:  int, // (atomic)
+	tree:  ^File_Tree, // nil once destroyed (the interface's thread only)
+	box:   ^Task_Box, // (one reference of its own)
+	watch: ^Folder_Watch,
+	watch_failed: bool,
+	find_serial:  u64, // (atomic) the filter's search running: an older one stops
 }
 
 file_tree_destroy :: proc(t: ^File_Tree) {
@@ -92,7 +93,7 @@ file_tree_destroy :: proc(t: ^File_Tree) {
 		}
 		intrinsics.atomic_add(&l.find_serial, 1)
 		l.tree = nil
-		if l.watch != nil { folder_watch_end(l.watch) }
+		if l.watch != nil { folder_watch_stop(l.watch) }
 		file_tree_link_release(l)
 		t.link = nil
 	}
@@ -154,7 +155,10 @@ file_tree_set_root :: proc(t: ^File_Tree, path: string) {
 	file_tree_drag_forget(t)
 	file_tree_filter_close(t)
 	file_tree_forget(t)
-	if t.link != nil && t.link.watch != nil { folder_watch_replace(t.link.watch, nil) }
+	if t.link != nil {
+		t.link.watch_failed = false
+		if t.link.watch != nil { _ = folder_watch_set(t.link.watch, nil) }
+	}
 	memory.free(t.root, a)
 	t.root = (strings.clone(clean, a) or_else "")
 	collections.clear(&t.open)
@@ -190,6 +194,8 @@ file_tree_reveal :: proc(t: ^File_Tree, path: string) {
 
 // Every folder read again (F5).
 file_tree_refresh :: proc(t: ^File_Tree) {
+	if t.link != nil { t.link.watch_failed = false }
+
 	for _me0 in t.folders.entries { if _me0.state != .Occupied do continue; f := _me0.value; file_tree_mark_dirty(t, f) }
 }
 
@@ -257,7 +263,11 @@ __file_tree_impl :: proc(id: string, t: ^File_Tree) -> (shown: Vlist_Rows, ok: b
 	_ = collections.append(&s.file_tree_stack, t)
 	file_tree_keys(t)
 	if t.filter_open { file_tree_filter_row(t) }
-	if t.open_seen != t.open_version { t.stale = true; t.open_seen = t.open_version }
+	if t.open_seen != t.open_version {
+		t.stale     = true
+		t.open_seen = t.open_version
+		if t.link != nil { t.link.watch_failed = false }
+	}
 	if t.stale { file_tree_rows_make(t) }
 	next({width = fill(), height = fill()})
 	return tree_open(id, &t.tree, collections.to_slice(&t.file_rows), t.file_version)
@@ -579,17 +589,19 @@ file_tree_link_release :: proc(l: ^File_Tree_Link) {
 @(private = "file")
 file_tree_watch :: proc(t: ^File_Tree) {
 	l := t.link
-	if l == nil do return
+	if l == nil || l.watch_failed do return
 	shown := collections.map_make(^File_Tree_Folder, struct {}, 16, context.temp_allocator)
 
-	for f in collections.to_slice(&t.row_folder) { _ = collections.set(&shown, f, {}) }
+	for f in collections.to_slice(&t.row_folder) {
+		if collections.set(&shown, f, {}) != nil do return
+	}
 
 	paths := collections.array_make(string, 0, context.temp_allocator)
 
 	for _me0 in t.folders.entries { if _me0.state != .Occupied do continue; path := _me0.key; f := _me0.value;
 		if f.failed do continue
 		if path != t.root && !collections.has(&shown, f) do continue
-		_ = collections.append(&paths, path)
+		if collections.append(&paths, path) != nil do return
 	}
 
 	if l.watch == nil {
@@ -597,13 +609,20 @@ file_tree_watch :: proc(t: ^File_Tree) {
 		l.watch = folder_watch_start(l.box.s, file_tree_told, t)
 		if l.watch == nil do return
 	}
-	folder_watch_replace(l.watch, collections.to_slice(&paths))
+	_ = folder_watch_set(l.watch, collections.to_slice(&paths))
 }
 
 // On the interface's thread: each folder told is marked to be read again.
 @(private = "file")
 file_tree_told :: proc(user: rawptr, paths: collections.Map(string, bool)) {
 	t := (^File_Tree)(user)
+	if paths.count == 0 {
+		l := t.link
+		folder_watch_stop(l.watch)
+		l.watch        = nil
+		l.watch_failed = true
+		return
+	}
 
 	for entry in paths.entries {
 		if entry.state != .Occupied do continue

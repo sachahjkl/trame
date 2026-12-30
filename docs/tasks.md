@@ -62,6 +62,23 @@ Pass a non-nil `done` to `task_reply_post`. The post uses the reserved storage a
 An accepted `ui.task`, `ui.task_latest` or `ui.task_shared` reserves its reply as part of submission.
 Ring saturation and post allocation failures cannot discard a reserved reply.
 
+## Follow folders
+
+Keep a `^ui.Folder_Watch` on the State's interface thread. Call
+`ui.folder_watch_start(state, changed, user)` with an initialized State. If it returns nil, no callback runs.
+
+Call `ui.folder_watch_set(watch, paths)` to replace the list of folders. The call copies the path strings and returns
+without waiting for the file system. A false result leaves the previous request in place. Pass an empty list to follow
+no folders.
+
+`changed(user, paths)` borrows a `collections.Map(string, bool)` on the interface thread during post delivery.
+Read each reported folder again. A newly activated folder is reported once to cover changes before activation.
+Reports can group changes and omit folders removed from the request. An empty map reports once if the native watch
+cannot start or stops after an error. Call `ui.folder_watch_stop` on that handle before starting a replacement.
+
+Call `ui.folder_watch_stop(watch)` once before freeing `user` or destroying the State. No further callback runs after
+the call. The native watch closes on the worker, without a join on the interface thread.
+
 ## Replace a read without waiting
 
 Keep one zero-initialised `ui.Task_Slot` per purpose. Call `ui.task_latest` on the interface thread when the input changes.
