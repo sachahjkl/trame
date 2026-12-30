@@ -127,6 +127,9 @@ A Linux source stamp cannot qualify an archive for this cache.
 Headless tests need no window. They still need a Metal device because Metal has no software adapter.
 Select the same device for preload and initialization. Keep explicit software requests on the renderer API strict.
 
+Metal redraws the whole target. Resolve the requested damage region for diagnostics before submission.
+Keep the region inactive so a caller can distinguish a full redraw from a skipped frame with zero pixels.
+
 Hello can draw bundled fonts even if CoreText cannot resolve a system font file.
 For emoji presentation, ask CoreText for Apple Color Emoji before trying the ordinary character cascade.
 The caller checks coverage and retries the cascade if the emoji face lacks the character.

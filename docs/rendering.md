@@ -12,6 +12,7 @@ mips and video have shaders of their own. The three backends share one interface
 
 Use `render.renderer_backend(&r)` or `render.backend_name(&r)` to identify the active backend.
 On macOS, Metal draws supported batches of rectangles and glyphs directly into the frame or layer.
+Metal redraws the full target even when partial redraw is enabled. `render.damage_stats` reports the frame area and an inactive region.
 The CPU rasterizer handles unsupported batches. No application changes are required.
 After a change to `frame.bento`, `rect.bento` or `slug.bento`, run `./build/shaders metal`.
 Run `./build/shaders metal -check` to verify the generated libraries.
