@@ -234,6 +234,10 @@ Keep temporary files and each XDG folder under that profile. Keep it separate fr
 Pass the environment to Launch Services for this copy only. Direct toolbox callers keep control of their fixture environment.
 Keep the profile until the window check finishes its process cleanup.
 Keep the Finder debug bundle in its own temporary directory. Give that path only to the fixture command.
+Give every cold Finder launch a private home, even when it has no application arguments.
+The browser profile selected by `{profile}` stays separate from the system home. Put both in the test directory.
+Keep all environment entries before the first document and all application arguments after it.
+Send the second document to the same process without changing its environment or profile.
 Require a new release executable before staging the disk image. The default development build can include DevTools.
 Compare the release version to the package metadata. A program can print its display name or its executable name.
 Match the complete version before optional parenthesized build details. Later lines cannot replace the first line.

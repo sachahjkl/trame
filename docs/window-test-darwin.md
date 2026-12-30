@@ -16,8 +16,13 @@ An ordinary startup frame cannot satisfy this check. If no ready frame appears w
 
 ## Finder profiles
 
+The cold launch uses the same [private directory layout](macos-package.md) as the installed window check.
+`toolbox.macos_test_environment(root)` creates a fresh profile under `root` and returns eight environment entries and an error string.
+If the error string is empty, keep `root` until the application exits. Remove it after the test.
+The entries use temporary memory. The Finder test also sets `TRAME_DEVTOOLS` for its private connection.
+
 Pass `cold_args = {"--profile", "{profile}"}` to `toolbox.finder_test` or `toolbox.finder_command`.
-Keep command arguments alive for the lifetime of the command. Trame creates a temporary profile for the first launch.
+Keep command arguments alive for the lifetime of the command. Trame replaces `{profile}` with a separate application directory.
 The second document goes to the running application without arguments. Trame removes the profile after the test.
 
 ## Capture the second Finder document
