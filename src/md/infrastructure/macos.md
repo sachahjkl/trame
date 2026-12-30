@@ -226,6 +226,11 @@ Test a different foreground colour after each Finder event. A cached image canno
 The WindowServer test remains independent: the renderer can capture a frame without displaying it.
 
 Package one signed application. Test a copy from the mounted disk image after detaching it.
+Give the installed window check its own fresh profile, including when an argument selects Atelier's workspace.
+Set `HOME` and `CFFIXED_USER_HOME` to the same private directory so both POSIX and Foundation use the profile.
+Keep temporary files and each XDG folder under that profile. Keep it separate from the direct executable check's profile.
+Pass the environment to Launch Services for this copy only. Direct toolbox callers keep control of their fixture environment.
+Keep the profile until the window check finishes its process cleanup.
 Keep the Finder debug bundle in its own temporary directory. Give that path only to the fixture command.
 Require a new release executable before staging the disk image. The default development build can include DevTools.
 Compare the release version to the package metadata. A program can print its display name or its executable name.

@@ -29,6 +29,9 @@ Use `-launch-test` to check the installed release after the disk image is detach
 For applications that open a window without a document, set `window-test: "true"` in `package-darwin`.
 The command-line equivalent is `-window-test`. Use an isolated `macos-26` runner.
 LaunchServices starts the installed copy after the disk image is detached. The application needs no test argument or CDP endpoint.
+The installed window check sets `HOME` and `CFFIXED_USER_HOME` to the same fresh, private profile directory.
+It also sets `TMPDIR` and all five XDG directory variables listed below to separate directories inside the profile.
+Trame uses this profile even when an argument selects a workspace. It removes the profile after the window check finishes.
 Trame checks visible WindowServer pixels against a submitted Metal frame.
 To save the verified window with its native title bar, also set `window-screenshot: "true"` (`-window-screenshot`).
 The action writes `build/macos/window.png` before requesting shutdown. The image excludes the desktop and other applications.
@@ -37,11 +40,12 @@ If you also set `launch-test`, the direct executable check runs first.
 
 `toolbox.window_test(bundle)` runs this check on a private install. It returns an empty string on success.
 
+Direct calls to `toolbox.window_test` use the environment entries supplied by the caller.
 Use `environment = {"HOME=/private/test home", "NIX_CONFIG=key = value"}` to configure the installed copy.
 Each `NAME=value` becomes one `open --env` argument before the application arguments. Do not quote the value.
 The test rejects duplicate names, NUL bytes and names outside this list:
 
-- `PATH`, `HOME`, `TMPDIR`
+- `PATH`, `HOME`, `CFFIXED_USER_HOME`, `TMPDIR`
 - `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_CACHE_HOME`, `XDG_STATE_HOME`, `XDG_RUNTIME_DIR`
 - `NIX_CONF_DIR`, `NIX_USER_CONF_FILES`, `NIX_CONFIG`
 - `REX_SERVER`, `REX_BIN_DIR`
