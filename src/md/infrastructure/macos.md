@@ -32,6 +32,11 @@ the write. A subsequent change of source cannot change the identity of an earlie
 
 Copy application resources into the staged bundle before signing. Keep the application icon and other generated files intact.
 Reject ambiguous paths and links that can point outside the bundle.
+The action selects the application checkout explicitly. A direct invocation has no implicit source of licence files.
+Keep the bytes of `LICENSE` and `THIRD-PARTY-NOTICES` from that root for the whole run.
+A resource with the same name must already contain those bytes. Never replace it.
+Compare each signed bundle and the detached installation with the same bytes. This also detects a missing file
+when a signature is valid but the packager omitted the file before signing.
 
 ## Native menus
 

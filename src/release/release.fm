@@ -130,10 +130,27 @@ package_archive :: proc(o: Release_Options, args: []string) -> cli.Exit {
 	if !stage_launcher(o, stage) do return .Failed
 
 	for f in o.files {
-		if !copy_file(o.name, f[0], fmt.temp("{}/{}", stage, f[1])) do return .Failed
+		parts, _ := strings.split(f[1], "/", context.temp_allocator)
+		for part in parts {
+			if part == "" || part == "." || part == ".." || strings.contains(part, "\\") || strings.contains(part, ":") {
+				_ = os.write_standard_error(fmt.temp("{}: invalid archive path: {}\n", o.name, f[1]))
+				return .Failed
+			}
+		}
+		to := fmt.temp("{}/{}", stage, f[1])
+		if !fsx.make_dirs(path.parent(to)) {
+			_ = os.write_standard_error(fmt.temp("{}: cannot create the folder for {}\n", o.name, to))
+			return .Failed
+		}
+		if !copy_file(o.name, f[0], to) do return .Failed
 	}
 
 	if !pack(o, stage, name, exe, archive) do return .Failed
+	if why := verify_archive(o, name, archive); why != "" {
+		_ = fsx.remove_tree(stage)
+		_ = os.write_standard_error(fmt.temp("{}: {}: {}\n", o.name, archive, why))
+		return .Failed
+	}
 	// the program alone (stripped on Linux, as in the archive) and its signed manifest
 	program: []u8
 	if updates {
@@ -156,6 +173,29 @@ package_archive :: proc(o: Release_Options, args: []string) -> cli.Exit {
 	if os.write_entire_file(fmt.temp("{}/{}.sha256", o.dist, archive), transmute([]u8)(fmt.temp("{}  {}\n", sum, archive))) != .None { return .Failed }
 	_ = os.write_standard_output(fmt.temp("wrote {}/{} and {}/{}.sha256\n", o.dist, archive, o.dist, archive))
 	return .Done
+}
+
+@(private)
+verify_archive :: proc(o: Release_Options, name, archive: string) -> string {
+	if len(o.files) == 0 do return ""
+	dir := os.make_directory_temp(o.dist, "verify-*", context.temp_allocator) or { return "cannot create the archive verification folder" }
+	defer _ = fsx.remove_tree(dir)
+
+	// Both formats store the versioned folder. Select its files in one pass through the compressed stream.
+	command := collections.array_make(string, 0, context.temp_allocator)
+	_ = collections.append_slice(&command, []string {"tar", "-xf", fmt.temp("{}/{}", o.dist, archive), "-C", dir, "--"})
+	for f in o.files { _ = collections.append(&command, fmt.temp("{}/{}", name, f[1])) }
+	extracted := toolbox.run(collections.to_slice(&command))
+	for f in o.files {
+		member := fmt.temp("{}/{}", name, f[1])
+		path_in_archive := fmt.temp("{}/{}", dir, member)
+		if fsx.path_kind(path_in_archive) != .File do return fmt.temp("missing regular file: {}", member)
+		source := toolbox.sha256_file(f[0]) or { return fmt.temp("cannot read {} for {}", f[0], member) }
+		actual := toolbox.sha256_file(path_in_archive) or { return fmt.temp("cannot read {}", member) }
+		if source != actual do return fmt.temp("{} differs from {}", member, f[0])
+	}
+	if !extracted do return "tar failed to extract the declared files"
+	return ""
 }
 
 @(private)

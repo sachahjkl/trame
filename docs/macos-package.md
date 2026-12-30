@@ -78,6 +78,17 @@ The packager copies the directory contents into `Contents/Resources` before sign
 For example, `-resources:assets` puts `assets/data/catalogue.json` at `Contents/Resources/data/catalogue.json`.
 Use regular files and directories only. Keep the output outside that directory. Reserve `AppIcon.icns` for the application icon.
 
+## Licence files
+
+Pass `-application-root:<directory>` to include `LICENSE` and `THIRD-PARTY-NOTICES` from that directory.
+The `package-darwin` action sets `application-root` to `.` by default. This selects the project directory.
+For a project in a subdirectory, set `application-root` to that directory. The `trame` input only selects the toolkit.
+Without `-application-root`, a direct `trame macos` command skips this step.
+
+Trame skips absent files. It rejects symbolic links, unreadable files and non-regular files.
+Before signing, Trame adds each file to `Contents/Resources`. If a resource already has that name, its bytes must match.
+Trame checks the bytes after signing and again after installation when you use `-install-test`.
+
 ## Installation test
 
 On an isolated `macos-26` runner, add `-install-test` to verify and mount the image read-only.
@@ -96,6 +107,7 @@ formula build tests/macos_package -o build/macos-package-fixture
 ./build/trame macos build/macos-package-fixture \
   '-name:Package & Install Test' -id:house.sacha.trame-package-test -version:1.0.0 \
   -icon:.project/image.png -documents:tests/macos_package/documents.plist \
+  -application-root:tests/macos_package/project \
   -resources:tests/macos_package/resources -out:build/macos-package-test -launch-test:--check-install
 ```
 

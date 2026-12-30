@@ -95,6 +95,12 @@ The changelog is made of fragments ([changelog.md](changelog.md)): a change adds
 (`<repository>/releases/tag/v<version>`), the fragments deleted. A changelog that still has an `## [Unreleased]` section
 written by hand gets its entries in the version too, after the fragments', and loses the section.
 
+Each `Release_Options.files` pair gives a source file and a relative archive path such as `data/logo.png`.
+Use `/` between path components on both systems. `package_archive` creates the parent folders.
+After packing, `verify_archive` extracts these files from the versioned folder into an empty temporary folder.
+It compares each file's SHA-256 with the source file's SHA-256. If a file is missing or differs,
+packaging stops before signing the update or writing the archive checksum.
+
 A program that updates itself ([update.md](update.md)) gives its product in `Release_Options.update`: `package_archive` then writes, beside
 the archive, the program alone (`expected_file_name`, stripped on Linux as in the archive), what an installed copy downloads,
 and its manifest and `.sig` (`manifest_name`), signed by `$UPDATE_SIGNING_KEY` ([toolbox.md](toolbox.md)). A release (a
