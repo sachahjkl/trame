@@ -28,6 +28,12 @@ Use `-launch-test` to check the installed release after the disk image is detach
 
 For applications that open a window without a document, set `window-test: "true"` in `package-darwin`.
 The command-line equivalent is `-window-test`. Use an isolated `macos-26` runner.
+
+For a second launch with a document, also set `installed-document: build/wrentool` or pass `-installed-document:build/wrentool`.
+After the first window exits normally, Trame runs `build/wrentool installed-document <bundle> <root>`.
+Both paths are absolute. The copied bundle is inside the private installation root.
+Create a fresh fixture and profile below that root. Trame removes the root after the command finishes.
+A nonzero exit or a five-minute timeout fails the disk image check.
 LaunchServices starts the installed copy after the disk image is detached. The application needs no test argument or CDP endpoint.
 The installed window check sets `HOME` and `CFFIXED_USER_HOME` to the same fresh, private profile directory.
 It also sets `TMPDIR` and all five XDG directory variables listed below to separate directories inside the profile.

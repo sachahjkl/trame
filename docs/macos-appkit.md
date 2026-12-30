@@ -29,6 +29,9 @@ The drawable size and input positions use backing pixels. Window positions use A
 points with the vertical axis pointing down.
 
 The application menu provides native application, editing and window commands.
+On key presses and releases, `Event.super` reports Command and `Event.physical_ctrl` reports physical Control.
+Use these fields for web keyboard events. Either modifier sets the shared `.Ctrl` flag.
+
 To preserve their order, call `platform.darwin_next_menu_index(w)` after `platform.poll_events`.
 The index gives the number of events to process before the next menu command. Zero means before the first event.
 At that index, call `platform.take_menu_command(w, allocator)` and read the index again. Stop if the command is empty.

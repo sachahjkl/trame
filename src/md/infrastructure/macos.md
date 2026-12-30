@@ -77,6 +77,9 @@ Binding a kept texture only installs the storage and metadata. No renderer or wi
 Use copy-on-write for subsequent updates. Reject a different blend space rather than drawing incorrect colors.
 
 Test a document-free start on the installed, signed copy after detaching the image.
+Only after that window exits normally can an application test a document with the same installed copy.
+Pass the private installation root to the application tool. It owns a fresh fixture below that root.
+Keep the copy until the tool exits. A failed document check must stop packaging.
 LaunchServices starts a fresh instance with a private log and a one-use marker. No debugger or document is necessary.
 An installed application must see the test's private home, configuration and fixture services.
 Pass only the requested fixture variables to `open` as separate `--env` arguments before `--args`.
@@ -164,6 +167,8 @@ AppKit keeps each window open until the host decides to destroy it.
 
 Keep application shortcuts separate from committed text. AppKit interprets key events for the input method.
 Command invokes the shared Ctrl bindings. The native Edit menu uses the same bindings.
+Keep Command and physical Control separate on both key edges for web content. Use each event's current flags.
+The user can release a modifier before releasing the key.
 The view implements NSTextInputClient and converts marked-text offsets from UTF-16 to UTF-8.
 The app draws the preedit. AppKit uses the caret rectangle to place its candidate window.
 Copy paths from file URLs before the autorelease pool drains. Finder can open a document before the
