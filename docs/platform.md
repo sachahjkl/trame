@@ -153,6 +153,22 @@ The synchronous rich clipboard getters read the process store for an offscreen w
 system call. On Linux they also read that store when the window owns the selection. The blocking check still reports
 synchronous reads that can wait for the desktop clipboard.
 
+On macOS, use `clipboard_request(w, format)` for text, HTML, images or files. Zero means refusal.
+Match `.Clipboard_Data` by `clipboard.id`. For HTML, `text` contains the markup and `source_url` gives the optional base URL.
+Images arrive encoded in `data` with a `mime` type. Decode them on a worker.
+Before the next poll, use `clipboard_reply_take(w, reply)` to transfer a successful read once.
+Free the transferred reply with `clipboard_reply_free(&owned)` on a worker.
+
+For a confirmed macOS write, call `darwin_clipboard_prepare(content)` on a worker with text, HTML or an image.
+If preparation returns nil, stop. On the window thread, call `darwin_clipboard_submit(w, write)`.
+If the ID is zero, call `darwin_clipboard_destroy(write)` on a worker. Otherwise Trame owns the write.
+Match the ID in `.Clipboard_Data` with `clipboard.write` set. Only `clipboard.ok` confirms publication.
+Use `clipboard_copy_later` for plain text when you need no confirmation.
+
+Each poll submits deferred operations to a serial worker. Trame limits each window to 32 queued commands and the process to 32 native operations.
+After five seconds, an unanswered operation fails. A native write already in progress can still change the clipboard.
+Closing the window discards pending replies. Direct synchronous access and clipboard monitoring can still wait for the system.
+
 **Dialogs and shell** — `open_file_dialog`, `save_file_dialog`, `pick_folder_dialog`, `known_folder_path`, `open_url`,
 `open_path`, `reveal_in_folder`. `file_roots()` (a system call: off the interface's thread) is where the file system starts:
 the drives on Windows, `/` elsewhere (the file browser's places). `launch_detached(args)` (Linux) starts a program and does not wait for it, its output

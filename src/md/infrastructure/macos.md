@@ -215,6 +215,11 @@ Changing only the source mask isolates negotiation from mouse timing and Accessi
 Use file URLs for both the drag pasteboard and the general pasteboard. This preserves order and
 leaves URL escaping to Foundation. Keep clipboard requests in the window command queue so a build
 does not enter AppKit. Compare pasteboard change counts because AppKit sends no clipboard notification.
+Deferred reads and writes share a serial dispatch queue. The pasteboard owner can stall in a native call.
+Bound outstanding work and race completion against an independent deadline. A timeout means no confirmation.
+It cannot retract a write that AppKit already started. Skip expired work that has not started yet.
+Only the poll transfers replies to a live window. Workers retain a wake target and own their input, never a window pointer.
+Use a request ID for confirmed writes. Admission does not prove publication.
 
 Known folders, file opening, Finder reveal and Trash are worker operations. Foundation supplies
 the current user's folders without creating them. NSWorkspace selects the item itself in Finder

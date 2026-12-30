@@ -95,7 +95,7 @@ Clipboard_Content :: struct {
 	source:     string, // macOS: optional bundle identifier for org.nspasteboard.source
 }
 
-// Copy the content for publication by the window pump on Linux and macOS or the clipboard worker on Windows.
+// The window pump hands native macOS commands to a serial worker.
 // True means the request was queued.
 @(nonblocking)
 clipboard_set_later :: proc(w: ^Window, content: Clipboard_Content) -> bool {
@@ -128,18 +128,28 @@ clipboard_set_later :: proc(w: ^Window, content: Clipboard_Content) -> bool {
 	Clip_Command :: struct {
 		clear_cut: Clipboard_Cut_Token,
 		reply:     Clipboard_Reply, // id zero: publish content
+		write_id:  u64, // nonzero: acknowledge publication
 		content:   Clipboard_Content,
 		prepared:  Prepared_Clipboard,
 	}
 
 	@(private)
 	clip_command_add :: proc(w: ^Window, command: Clip_Command) -> bool {
+		#if target.OS == .Darwin {
+			if w.closed || w.clip_commands.count >= 32 || (!w.offscreen && darwin_app.clip_active.load(.Acquire) >= 32) do return false
+		}
 		if w.clip_commands.allocator.procedure == nil { w.clip_commands.allocator = os.heap_allocator() }
 		return collections.append(&w.clip_commands, command) == nil
 	}
 
 	@(private)
 	clip_commands_pump :: proc(w: ^Window) {
+		#if target.OS == .Darwin {
+			if !w.offscreen {
+				darwin_clip_pump(w)
+				return
+			}
+		}
 		if w.clip_commands.count == 0 do return
 		commands       := w.clip_commands
 		w.clip_commands = {}
@@ -160,8 +170,11 @@ clipboard_set_later :: proc(w: ^Window, content: Clipboard_Content) -> bool {
 				clip_request_start(w, command.reply)
 				continue
 			}
-			_ = clip_set(w, command.content, confirm = false)
+			ok := clip_set(w, command.content, confirm = false)
 			clip_content_free(command.content)
+			if w.offscreen && command.write_id != 0 {
+				clipboard_reply_queue(w, {id = command.write_id, write = true, .ok})
+			}
 		}
 	}
 
@@ -409,15 +422,17 @@ Clipboard_Reply :: struct {
 	storage:      ^Clip_Files, // Local pastes share immutable paths with the store.
 	event_number: u64, // Position in the window queue, including retired events.
 	event_owner:  ^Window,
-	id:        u64, // what clipboard_request returned
-	format:    Clipboard_Format, // what was asked
-	ok:        bool, // it was there (false: something else, nothing, or an owner that did not answer in time)
-	text:      string, // .Text or .Html
-	files:     []string, // .Files: absolute paths
-	cut:       bool, // .Files: they were cut, a paste moves them
-	cut_token: Clipboard_Cut_Token,
-	data:      []u8, // .Image: the image as its owner gave it, still encoded: a program decodes it off its interface's thread (clipboard_image_decode)
-	mime:      string, // .Image: what `data` is (one of CLIPBOARD_IMAGE_MIMES, or "image/x-dib": a Windows DIB)
+	id:         u64, // what clipboard_request returned
+	write:      bool, // acknowledgement without transferable data
+	format:     Clipboard_Format, // what was asked
+	ok:         bool, // it was there (false: something else, nothing, or an owner that did not answer in time)
+	text:       string, // .Text or .Html
+	source_url: string, // .Html
+	files:      []string, // .Files: absolute paths
+	cut:        bool, // .Files: they were cut, a paste moves them
+	cut_token:  Clipboard_Cut_Token,
+	data:       []u8, // .Image: the image as its owner gave it, still encoded: a program decodes it off its interface's thread (clipboard_image_decode)
+	mime:       string, // .Image: what `data` is (one of CLIPBOARD_IMAGE_MIMES, or "image/x-dib": a Windows DIB)
 }
 
 #if target.OS != .Modus {
@@ -444,33 +459,44 @@ Clipboard_Reply :: struct {
 		return false
 	}
 
-	// A poll returns a shallow copy. Move the original so the next poll cannot free the worker's paths.
+	// A poll returns a shallow copy. Move the original so the next poll cannot free the worker's data.
 	@(nonblocking)
 	clipboard_reply_take :: proc(w: ^Window, r: Clipboard_Reply) -> (owned: Clipboard_Reply, ok: bool) {
-		if w == nil || r.event_owner != w || !r.ok || r.format != .Files || len(r.files) == 0 || r.event_number < w.retired_events do return
+		if w == nil || r.event_owner != w || !r.ok || r.write || r.event_number < w.retired_events do return
 		index := r.event_number - w.retired_events
 		if index >= u64(w.returned) || index >= u64(w.events.count) || index >= u64(w.batch.count) do return
 		event := &w.events.data[index]
 		if event.kind != .Clipboard_Data do return
 		reply := &event.clipboard
-		if !reply.ok || reply.format != .Files || reply.id != r.id || reply.event_number != r.event_number ||
-		raw_data(reply.files) != raw_data(r.files) do return
+		if !reply.ok || reply.write || reply.format != r.format || reply.id != r.id ||
+		reply.event_owner != w || reply.event_number != r.event_number do return
+		switch reply.format {
+		case .Text, .Html:
+			if len(r.text) == 0 || len(reply.text) != len(r.text) || raw_data(reply.text) != raw_data(r.text) do return
+			if len(reply.source_url) != len(r.source_url) || raw_data(reply.source_url) != raw_data(r.source_url) do return
+		case .Image:
+			if len(r.data) == 0 || len(reply.data) != len(r.data) || raw_data(reply.data) != raw_data(r.data) do return
+			if len(reply.mime) != len(r.mime) || raw_data(reply.mime) != raw_data(r.mime) do return
+		case .Files:
+			if len(r.files) == 0 || len(reply.files) != len(r.files) || raw_data(reply.files) != raw_data(r.files) do return
+		}
 		owned = reply^
 		owned.event_owner = nil
-		reply^ = {id = r.id, format = .Files}
+		reply^ = {id = r.id, format = r.format}
 		w.batch.data[index].clipboard = reply^
 		return owned, true
 	}
 
-	// The answer from the process's store (an offscreen window's clipboard, or what this process put on the system's), on the
-	// heap. Only text and files are read this way.
+	// The reply must outlive the next change to the process store.
 	@(private)
 	clip_store_reply :: proc(r: ^Clipboard_Reply) {
 		_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-		#partial switch r.format {
+		switch r.format {
 		case .Text:
 			r.text = clip_store_text()
 			r.ok   = r.text != ""
+		case .Html:
+			r.text, r.source_url, r.ok = clip_store_html()
 		case .Files:
 			sync.mutex_lock(&clip.mutex)
 			defer sync.mutex_unlock(&clip.mutex)
@@ -509,6 +535,7 @@ clipboard_reply_clone :: proc(r: Clipboard_Reply) -> (out: Clipboard_Reply) {
 	out         = r
 	out.storage = nil
 	out.text    = (strings.clone(r.text, context.allocator) or_else "")
+	out.source_url     = (strings.clone(r.source_url, context.allocator) or_else "")
 	out.data, out.mime = (slice.clone(r.data, context.allocator) or_else nil), (strings.clone(r.mime, context.allocator) or_else "")
 	out.files = nil
 	if len(r.files) > 0 {
@@ -524,6 +551,7 @@ clipboard_reply_clone :: proc(r: Clipboard_Reply) -> (out: Clipboard_Reply) {
 clipboard_reply_free :: proc(r: ^Clipboard_Reply) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	memory.free(r.text, context.allocator)
+	memory.free(r.source_url, context.allocator)
 
 	if r.storage != nil {
 		clip_files_release(r.storage)
@@ -533,7 +561,7 @@ clipboard_reply_free :: proc(r: ^Clipboard_Reply) {
 		memory.free(r.files, context.allocator)
 	}
 	memory.free(r.data, context.allocator); memory.free(r.mime, context.allocator)
-	r.text, r.files, r.data, r.mime = "", nil, nil, ""
+	r.text, r.source_url, r.files, r.data, r.mime = "", "", nil, nil, ""
 }
 
 // How rgba_to_dib writes the pixels.

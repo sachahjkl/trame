@@ -1,0 +1,79 @@
+#+build darwin
+#module platform
+
+#import "std:testing"
+#import "std:memory"
+#import "std:os"
+time :: #import "std:temporal"
+
+@(test)
+darwin_clipboard_deadline_and_close_retire_each_request_once :: proc(t: ^testing.T) {
+	for close in [false, true] {
+		w := open_window_offscreen("Delayed reply", {32, 32})
+		if !testing.expect(t, w != nil) do return
+		job        := memory.new(Darwin_Clip_Job, os.heap_allocator()) or { destroy_window(w); testing.fail_now(t, "allocation failed"); return }
+		job.request = {id = 17, write = true}
+		job.target  = wake_target_acquire(w)
+		job.owners.store(3, .Relaxed)
+		w.clip_first, w.clip_last = job, job
+		if close do destroy_window(w)
+		darwin_clip_expire(job)
+		if !close {
+			darwin_clip_pump(w)
+			events := poll_events(w, false)
+			testing.expect(t, len(events) == 1 && events[0].kind == .Clipboard_Data &&
+				events[0].clipboard.id == 17 && events[0].clipboard.write && !events[0].clipboard.ok)
+		}
+		// A late worker must skip the native call and release the final reference.
+		darwin_app.clip_active.add(1, .Relaxed)
+		darwin_clip_work(job)
+		if !close {
+			darwin_clip_pump(w)
+			testing.expect_value(t, len(poll_events(w, false)), 0)
+			destroy_window(w)
+		}
+	}
+}
+
+#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(test)
+	darwin_clipboard_worker_preserves_rich_content_order :: proc(t: ^testing.T) {
+		pool := darwin_pool_push()
+		defer darwin_pool_pop(pool)
+		board := darwin_object(darwin_class("NSPasteboard"), darwin_sel("pasteboardWithUniqueName"))
+		if !testing.expect(t, board != nil) do return
+		defer darwin_send(board, darwin_sel("releaseGlobally"))
+		w := open_window_offscreen("Private board", {32, 32})
+		if !testing.expect(t, w != nil) do return
+		defer destroy_window(w)
+		write := darwin_clipboard_prepare({text = "plain", html = "<b>plain</b>", source_url = "https://example.org/",
+				image = Clipboard_Image {size = {1, 1}, rgba = []u8 {1, 2, 3, 255}}})
+		if !testing.expect(t, write != nil) do return
+		testing.expect_value(t, darwin_clipboard_submit(nil, write), u64(0))
+		id := darwin_clipboard_submit(w, write)
+		if !testing.expect(t, id != 0) { darwin_clipboard_destroy(write); return }
+		ids := [4]u64 {id, clipboard_request(w, .Text), clipboard_request(w, .Html), clipboard_request(w, .Image)}
+		darwin_clip_pump(w, board)
+		seen  := 0
+		start := time.monotonic_now()
+
+		for seen < len(ids) && time.monotonic_since(start) < 7 * time.Second {
+			darwin_clip_pump(w, board)
+
+			for e in poll_events(w, true, 25) {
+				if e.kind != .Clipboard_Data do continue
+				r := e.clipboard
+				if !testing.expect(t, seen < len(ids) && r.id == ids[seen] && r.ok) do return
+				switch seen {
+				case 0: testing.expect(t, r.write)
+				case 1: testing.expect(t, r.text == "plain")
+				case 2: testing.expect(t, r.text == "<b>plain</b>" && r.source_url == "https://example.org/")
+				case 3: testing.expect(t, r.mime == "image/png" && len(r.data) > 0)
+				}
+				seen += 1
+			}
+		}
+
+		testing.expect_value(t, seen, len(ids))
+	}
+}

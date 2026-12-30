@@ -1,0 +1,181 @@
+#module platform
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+base :: #import "../base"
+
+@(private) clip_system :: #foreign "/usr/lib/libSystem.B.dylib"
+#foreign clip_system {
+	@(private, link_name = "dispatch_time") clip_deadline :: proc "c" (start: u64, delta: i64) -> u64 ---
+	@(private, link_name = "dispatch_after_f") clip_after :: proc "c" (when: u64, queue, data: rawptr, work: proc "c" (rawptr)) ---
+}
+
+Darwin_Clipboard_Write :: struct { content: Clipboard_Content }
+
+darwin_clipboard_prepare :: proc(content: Clipboard_Content) -> ^Darwin_Clipboard_Write {
+	if base.on_interface_thread() || len(content.files) != 0 do return nil
+	heap         := os.heap_allocator()
+	write        := memory.new(Darwin_Clipboard_Write, heap) or { return nil }
+	write.content = clip_content_clone(content) or { memory.free(write, heap); return nil }
+	return write
+}
+
+darwin_clipboard_destroy :: proc(write: ^Darwin_Clipboard_Write) {
+	if write == nil do return
+	clip_content_free(write.content)
+	memory.free(write, os.heap_allocator())
+}
+
+@(nonblocking)
+darwin_clipboard_submit :: proc(w: ^Window, write: ^Darwin_Clipboard_Write) -> u64 {
+	if w == nil || write == nil do return 0
+	content := write.content
+	if content.source == "" {
+		content.source = strings.clone(w.clip_source, os.heap_allocator()) or { return 0 }
+	}
+	id := clipboard_next_id(w)
+	if !clip_command_add(w, { .content, write_id = id }) {
+		if write.content.source == "" do memory.free(content.source, os.heap_allocator())
+		return 0
+	}
+	memory.free(write, os.heap_allocator())
+	return id
+}
+
+@(private) CLIP_DONE :: 1
+@(private) CLIP_EXPIRED :: 2
+
+// Only the poll owns next. The timer never touches the worker's result or command.
+@(private)
+Darwin_Clip_Job :: struct {
+	next: ^Darwin_Clip_Job,
+	owners, state: Atomic(int),
+	target:        Wake_Target,
+	board:         rawptr,
+	command:       Clip_Command,
+	request, result: Clipboard_Reply,
+	guarded:         bool,
+	status: Darwin_Clipboard_Write_Status,
+}
+
+@(private)
+darwin_clip_release :: proc(job: ^Darwin_Clip_Job) {
+	if job.owners.sub(1, .Acq_Rel) != 1 do return
+	wake_target_release(job.target)
+	clipboard_reply_free(&job.result)
+	memory.free(job, os.heap_allocator())
+}
+
+@(private)
+darwin_clip_expire :: proc "c" (data: rawptr) {
+	context     = {}
+	job        := (^Darwin_Clip_Job)(data)
+	_, expired := job.state.compare_exchange(0, CLIP_EXPIRED, .Acq_Rel, .Acquire)
+	if expired do wake_target_signal(job.target)
+	darwin_clip_release(job)
+}
+
+@(private)
+darwin_clip_work :: proc "c" (data: rawptr) {
+	context = {}
+	job    := (^Darwin_Clip_Job)(data)
+	defer darwin_clip_release(job)
+	defer darwin_app.clip_active.sub(1, .Acq_Rel)
+	cmd := &job.command
+	defer clip_content_free(cmd.content)
+	defer clipboard_prepared_destroy(&cmd.prepared)
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	defer darwin_release(job.board)
+	if job.state.load(.Acquire) != 0 do return
+	board := job.board != nil ?job.board: darwin_clipboard()
+	if job.state.load(.Acquire) != 0 do return
+	job.result = job.request
+	if cmd.clear_cut.board != .None {
+		darwin_clear_board_cut(board, cmd.clear_cut)
+	} else if cmd.prepared.data.file_bytes != nil {
+		job.status = darwin_publish_prepared(nil, &cmd.prepared, board)
+	} else if cmd.reply.id != 0 {
+		darwin_read_reply(board, &job.result)
+	} else {
+		job.result.ok = darwin_write_board(board, cmd.content)
+	}
+	_, completed := job.state.compare_exchange(0, CLIP_DONE, .Acq_Rel, .Acquire)
+	if completed do wake_target_signal(job.target)
+}
+
+@(private)
+darwin_clip_ready :: proc(w: ^Window) -> bool {
+	return w.clip_first != nil && w.clip_first.state.load(.Acquire) != 0
+}
+
+@(private)
+darwin_clip_pop :: proc(w: ^Window) {
+	job         := w.clip_first
+	w.clip_first = job.next
+	if w.clip_first == nil do w.clip_last = nil
+	darwin_clip_release(job)
+}
+
+@(private)
+darwin_clip_detach :: proc(w: ^Window) {
+	for w.clip_first != nil {
+		_, _ = w.clip_first.state.compare_exchange(0, CLIP_EXPIRED, .Acq_Rel, .Acquire)
+		darwin_clip_pop(w)
+	}
+}
+
+@(private)
+darwin_clip_pump :: proc(w: ^Window, board: rawptr = nil) {
+	for darwin_clip_ready(w) {
+		job  := w.clip_first
+		done := job.state.load(.Acquire) == CLIP_DONE
+		if job.guarded { w.clip_write_status = done ?job.status: .Failed }
+		if job.request.id != 0 {
+			if done {
+				clipboard_reply_queue(w, job.result)
+				job.result = {}
+			} else {
+				clipboard_reply_queue(w, job.request)
+			}
+		}
+		darwin_clip_pop(w)
+	}
+
+	if w.clip_commands.count == 0 do return
+	if darwin_app.clip_queue == nil {
+		darwin_app.clip_queue = darwin_notify_make_queue("software.froment.trame.clipboard", nil)
+	}
+	queue := darwin.dispatch_get_global_queue(darwin.DISPATCH_QUEUE_PRIORITY_DEFAULT, 0)
+
+	for cmd in collections.to_slice(&w.clip_commands) {
+		request := cmd.reply
+		if cmd.write_id != 0 { request = { id = cmd.write_id, write = true } }
+		job: ^Darwin_Clip_Job
+		if queue != nil && darwin_app.clip_queue != nil && darwin_app.clip_active.load(.Acquire) < 32 {
+			job = memory.new(Darwin_Clip_Job, os.heap_allocator()) or_else nil
+		}
+		if job == nil {
+			if request.id != 0 do clipboard_reply_queue(w, request)
+			if cmd.prepared.native.guarded do w.clip_write_status = .Failed
+			clip_content_free(cmd.content)
+			clipboard_prepared_destroy(&cmd.prepared)
+			continue
+		}
+		job.command, job.request, job.guarded = cmd, request, cmd.prepared.native.guarded
+		job.board  = darwin_retain(board)
+		job.target = wake_target_acquire(w)
+		job.owners.store(3, .Relaxed)
+		if w.clip_last == nil { w.clip_first = job } else { w.clip_last.next = job }
+		w.clip_last = job
+		darwin_app.clip_active.add(1, .Relaxed)
+		clip_after(clip_deadline(0, i64(5 * time.Second)), queue, job, darwin_clip_expire)
+		darwin.dispatch_async_f(darwin_app.clip_queue, job, darwin_clip_work)
+	}
+
+	collections.clear(&w.clip_commands)
+}
