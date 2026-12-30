@@ -2,14 +2,59 @@
 
 #import "std:memory"
 #import "std:os"
+#import "std:sync"
+#import "std:threads"
 
 @(private)
 Clip_Snapshots :: struct {
-	current, retired:    Atomic(^Clip_Store),
-	pinning, collectors: Atomic(int),
+	current, retired, released: Atomic(^Clip_Store),
+	offers:         Atomic(^Clipboard_Linux_Offer),
+	pinning, users: Atomic(int),
+	waiting:        sync.Futex,
+	start: sync.Mutex,
 }
 
 @(private) snapshots: Clip_Snapshots
+
+// One reference belongs to the collector. Only window creation and a cold windowless store need the start lock.
+@(private)
+clip_reserve_running :: proc() -> bool {
+	for {
+		users := snapshots.users.load()
+		if users == 0 do return false
+		if _, ok := snapshots.users.compare_exchange(users, users + 1); ok do return true
+	}
+}
+
+@(private)
+clip_reserve :: proc() -> bool {
+	if clip_reserve_running() do return true
+	sync.mutex_lock(&snapshots.start)
+	defer sync.mutex_unlock(&snapshots.start)
+	if clip_reserve_running() do return true
+	if threads.create_and_start(clip_collect, self_cleanup = true) == nil do return false
+	snapshots.users.store(2)
+	return true
+}
+
+@(private) CLIP_IDLE :: u32(1)
+@(private) CLIP_PINNED :: u32(2)
+
+@(private, nonblocking)
+clip_notify :: proc() {
+	if snapshots.waiting.exchange(0, .Seq_Cst) != 0 { sync.futex_signal(&snapshots.waiting) }
+}
+
+@(private, nonblocking)
+clip_unreserve :: proc() {
+	if snapshots.users.sub(1, .Seq_Cst) == 2 { clip_notify() }
+}
+
+@(private, nonblocking)
+clip_unpin :: proc() {
+	if snapshots.pinning.sub(1, .Seq_Cst) != 1 do return
+	if _, waiting := snapshots.waiting.compare_exchange(CLIP_PINNED, 0); waiting { sync.futex_signal(&snapshots.waiting) }
+}
 
 // Keep the load and retain in one grace period. A reader's allocator runs outside it.
 @(private)
@@ -17,20 +62,32 @@ clip_read :: proc() -> ^Clip_Store {
 	_      = snapshots.pinning.add(1, .Seq_Cst)
 	value := snapshots.current.load(.Seq_Cst)
 	if value != nil { _ = value.refs.add(1, .Relaxed) }
-	if snapshots.pinning.sub(1, .Seq_Cst) == 1 && snapshots.retired.load(.Seq_Cst) != nil { clip_collect() }
+	clip_unpin()
 	return value != nil ?value: &clip
+}
+
+@(private, nonblocking)
+clip_enqueue :: proc(queue: ^Atomic(^Clip_Store), value: ^Clip_Store) {
+	for {
+		value.next = queue.load()
+		first     := value.next == nil
+		if _, pushed := queue.compare_exchange(value.next, value); pushed {
+			if first { clip_notify() }
+			return
+		}
+	}
 }
 
 @(private)
 clip_read_end :: proc(value: ^Clip_Store) {
-	if value == &clip || value.refs.sub(1, .Acq_Rel) != 1 do return
-	clip_clear_locked(value)
-	memory.free(value, os.heap_allocator())
+	if value != &clip && value.refs.sub(1, .Acq_Rel) == 1 { clip_enqueue(&snapshots.released, value) }
 }
 
 @(private)
 clip_replace :: proc() -> ^Clip_Store {
-	return memory.new(Clip_Store, os.heap_allocator()) or_else nil
+	if !clip_reserve() do return nil
+	value := memory.new(Clip_Store, os.heap_allocator()) or { clip_unreserve(); return nil }
+	return value
 }
 
 @(private)
@@ -38,39 +95,73 @@ clip_commit :: proc(value: ^Clip_Store) {
 	value.refs.store(1)
 	next := value
 	if value.formats == {} && value.linux_offer == nil {
+		// A clear can retire both the empty input and the previous selection.
+		_ = snapshots.users.add(1)
 		clip_read_end(value)
 		next = nil
 	}
 	old := snapshots.current.exchange(next, .Seq_Cst)
 	clip_note_changed()
-	if old == nil do return
-
-	for {
-		old.next = snapshots.retired.load()
-		if _, pushed := snapshots.retired.compare_exchange(old.next, old); pushed do break
-	}
-
-	clip_collect()
+	if old == nil { clip_unreserve(); return }
+	clip_enqueue(&snapshots.retired, old)
 }
 
-// Only one collector can remove a list. A concurrent caller records another pass and returns.
-// Check pinning after loading the head: a newer retirement must force a fresh check.
+// A producer either changes the word before futex_wait or wakes the waiting collector.
+@(private)
+clip_wait :: proc(pinned: bool) {
+	state := pinned ?CLIP_PINNED: CLIP_IDLE
+	snapshots.waiting.store(state, .Seq_Cst)
+	defer snapshots.waiting.store(0, .Seq_Cst)
+	if snapshots.users.load(.Seq_Cst) == 1 || snapshots.released.load(.Seq_Cst) != nil || snapshots.offers.load(.Seq_Cst) != nil do return
+	if pinned {
+		if snapshots.pinning.load(.Seq_Cst) == 0 do return
+	} else if snapshots.retired.load(.Seq_Cst) != nil do return
+	sync.futex_wait(&snapshots.waiting, state)
+}
+
+// Drain a detached batch from each queue so new publications cannot starve the last send.
 @(private)
 clip_collect :: proc() {
-	if snapshots.collectors.add(1) != 0 do return
+	// Wait for the creator to publish both initial references.
+	sync.mutex_lock(&snapshots.start)
+	sync.mutex_unlock(&snapshots.start)
+	retired, released: ^Clip_Store
+	offers: ^Clipboard_Linux_Offer
 
 	for {
-		passes := snapshots.collectors.load()
-		head   := snapshots.retired.load()
-		if head != nil && snapshots.pinning.load(.Seq_Cst) == 0 {
-			if _, detached := snapshots.retired.compare_exchange(head, nil); detached {
-				for head != nil {
-					next := head.next
-					clip_read_end(head)
-					head = next
-				}
-			}
+		if _, stopped := snapshots.users.compare_exchange(1, 0); stopped do return
+		if retired == nil { retired = snapshots.retired.exchange(nil, .Seq_Cst) }
+		if released == nil { released = snapshots.released.exchange(nil) }
+		if offers == nil { offers = snapshots.offers.exchange(nil) }
+		// A pin that starts after the check cannot load a snapshot in this detached list.
+		safe := snapshots.pinning.load(.Seq_Cst) == 0
+		if (!safe || retired == nil) && released == nil && offers == nil {
+			clip_wait(retired != nil)
+			continue
 		}
-		if snapshots.collectors.sub(passes) == passes do return
+
+		for _ in 0..<64 {
+			if safe && retired != nil {
+				value  := retired
+				retired = value.next
+				clip_read_end(value)
+			}
+			if released != nil {
+				value   := released
+				released = value.next
+				// The offer inherits the reservation, even when a transfer outlives the store.
+				has_offer := value.linux_offer != nil
+				clip_clear_locked(value)
+				memory.free(value, os.heap_allocator())
+				if !has_offer { clip_unreserve() }
+			}
+			if offers != nil {
+				offer := offers
+				offers = offer.next
+				clipboard_linux_offer_free(offer)
+				clip_unreserve()
+			}
+			if (!safe || retired == nil) && released == nil && offers == nil do break
+		}
 	}
 }

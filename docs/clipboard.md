@@ -28,6 +28,11 @@ If submission returns zero, destroy the prepared write on a worker. See [ownersh
 
 On Windows, the clipboard worker stages `CF_UNICODETEXT`, `HTML Format`, `PNG`, `CF_DIBV5` and `CF_DIB` as applicable.
 On Linux, X11 and Wayland retain the offered bytes while another application reads them, even after a replacement.
+One process worker frees replaced selections and offers. A reader or transfer can finish after the last window closes.
+Opening a window starts the worker. Without a window, the first write starts it. If startup fails, the operation fails.
+The worker sleeps without a timer. It wakes for queued work, the end of a pending grace period or the last release.
+It stops after the last window closes and pending releases finish.
+The current selection stays available to windowless readers.
 Each local read retains one publication until the copy or image decode finishes. A new publication can complete during that read.
 Separate reads can see different publications.
 

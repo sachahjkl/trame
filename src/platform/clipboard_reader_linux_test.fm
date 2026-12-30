@@ -7,6 +7,30 @@
 #import "std:threads"
 time :: #import "std:temporal"
 
+@(private)
+clip_wait_state :: proc(state: u32) -> bool {
+	start := time.monotonic_now()
+
+	for snapshots.waiting.load() != state {
+		if time.monotonic_since(start) >= 3 * time.Second do return false
+		threads.yield()
+	}
+
+	return true
+}
+
+@(private)
+clip_wait_users :: proc(count: int) -> bool {
+	start := time.monotonic_now()
+
+	for snapshots.users.load() != count {
+		if time.monotonic_since(start) >= 3 * time.Second do return false
+		threads.yield()
+	}
+
+	return true
+}
+
 @(test)
 clipboard_poll_publishes_while_reader_copies :: proc(t: ^testing.T) {
 	// Bound both sides so a regression reports a failed assertion instead of hanging the suite.
@@ -53,8 +77,11 @@ clipboard_poll_publishes_while_reader_copies :: proc(t: ^testing.T) {
 
 	entered := r.entered.load()
 	events  := poll_events(w, false)
+	// The window, the collector and the paused reader keep one reservation each.
+	drained := clip_wait_users(3)
 	r.resume.store(true)
 	threads.join(worker)
+	testing.expect(t, drained && clip_wait_users(2))
 	defer memory.free(r.html, os.heap_allocator())
 	defer memory.free(r.url, os.heap_allocator())
 	testing.expect(t, entered && !r.expired.load(), "poll must return before the paused reader resumes")
@@ -74,12 +101,20 @@ clipboard_retirement_protects_the_load_before_retain :: proc(t: ^testing.T) {
 	// Stop at the only point where the reader has a pointer without its own reference.
 	_      = snapshots.pinning.add(1, .Seq_Cst)
 	first := snapshots.current.load(.Seq_Cst)
-	clip_store_put({text = "second"})
+
+	for _ in 0..<512 { clip_store_put({ text = "second" }) }
+
 	clip_store_put({text = "third"})
+	testing.expect(t, clip_wait_state(CLIP_PINNED))
+	testing.expect(t, first.refs.load() == 1)
 	_ = first.refs.add(1, .Relaxed)
 	defer clip_read_end(first)
-	_ = snapshots.pinning.sub(1, .Seq_Cst)
-	clip_collect()
+	clip_unpin()
+	start := time.monotonic_now()
+
+	for first.refs.load() != 1 && time.monotonic_since(start) < 3 * time.Second { threads.yield() }
+
+	testing.expect(t, clip_wait_users(2))
 	testing.expect(t, snapshots.retired.load() == nil && first.refs.load() == 1)
 	testing.expect(t, first.text == "first" && first.html == "<b>first</b>")
 	last := clip_read()
@@ -118,5 +153,119 @@ clipboard_concurrent_replacements_keep_each_publication_together :: proc(t: ^tes
 	replace(&other)
 	threads.join(worker)
 	testing.expect(t, !first.failed && !other.failed)
-	testing.expect(t, snapshots.retired.load() == nil && snapshots.pinning.load() == 0 && snapshots.collectors.load() == 0)
+	testing.expect(t, clip_wait_users(0))
+	testing.expect(t, snapshots.retired.load() == nil && snapshots.pinning.load() == 0 && snapshots.released.load() == nil)
+}
+
+@(test)
+clipboard_last_send_outlives_window :: proc(t: ^testing.T) {
+	Probe :: struct {
+		thread: Atomic(int),
+		resume, expired: Atomic(bool),
+	}
+	// Stop inside the real snapshot destructor, after it drops the store's offer reference.
+	release :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, location: Source_Place) -> ([]u8, memory.Allocator_Error) {
+		probe := (^Probe)(data)
+		probe.thread.store(os.current_thread_id())
+		start := time.monotonic_now()
+
+		for !probe.resume.load() {
+			if time.monotonic_since(start) >= 3 * time.Second { probe.expired.store(true); break }
+			threads.yield()
+		}
+
+		heap := os.heap_allocator()
+		return (transmute(memory.Allocator_Proc) heap.procedure)(heap.data, mode, size, alignment, old, old_size, location)
+	}
+	clip_store_put({})
+	if !testing.expect(t, clip_wait_users(0)) do return
+	w := open_window_offscreen("Private sender", {32, 32})
+	if !testing.expect(t, w != nil) do return
+	value := clip_replace()
+	if !testing.expect(t, value != nil) { destroy_window(w); return }
+	offer := memory.new(Clipboard_Linux_Offer, os.heap_allocator()) or_else nil
+	if !testing.expect(t, offer != nil) { clip_commit(value); destroy_window(w); return }
+	offer.refs.store(1)
+	value.linux_offer = offer
+	heap     := os.heap_allocator()
+	probe, _ := memory.new(Probe, heap)
+	value.packed, _ = memory.new(Clip_Files, heap)
+	value.packed.refs.store(1)
+	value.packed.data.file_bytes, _  = memory.make_slice(u8, 1, heap)
+	value.packed.data.file_allocator = {procedure = rawptr(release), data = probe}
+	clip_commit(value)
+	clipboard_linux_offer_retain(offer)
+	reader := clip_read()
+
+	for _ in 0..<512 { clip_store_put({ text = "replacement" }) }
+
+	destroy_window(w)
+	// The retired snapshot survives until this thread releases the reader.
+	testing.expect(t, clip_wait_users(2) && reader.refs.load() == 1)
+	testing.expect(t, clip_wait_state(CLIP_IDLE))
+	clip_read_end(reader)
+	start := time.monotonic_now()
+
+	for probe.thread.load() == 0 && time.monotonic_since(start) < 3 * time.Second { threads.yield() }
+
+	testing.expect(t, probe.thread.load() != 0 && probe.thread.load() != os.current_thread_id())
+	testing.expect(t, offer.refs.load() == 1 && snapshots.users.load() == 2)
+	clipboard_linux_offer_release(offer)
+	testing.expect(t, snapshots.offers.load() == offer)
+	probe.resume.store(true)
+	if !testing.expect(t, clip_wait_users(0)) do return
+	testing.expect(t, !probe.expired.load())
+	memory.free(probe, heap)
+	testing.expect(t, snapshots.offers.load() == nil && snapshots.released.load() == nil)
+	// A windowless publication restarts the collector after the last send.
+	testing.expect(t, clip_store_put({}) && clip_wait_users(0))
+}
+
+@(test)
+clipboard_idle_collector_wakes_for_last_offer :: proc(t: ^testing.T) {
+	batch, ok := clipboard_prepare_files({"/tmp/offer"})
+	if !testing.expect(t, ok) do return
+	defer clipboard_prepared_destroy(&batch)
+	if !testing.expect(t, clip_store_take(&batch)) do return
+	value := clip_read()
+	offer := value.linux_offer
+	clipboard_linux_offer_retain(offer)
+	clip_read_end(value)
+	clip_store_put({})
+	start := time.monotonic_now()
+
+	for offer.refs.load() != 1 && time.monotonic_since(start) < 3 * time.Second { threads.yield() }
+
+	testing.expect(t, offer.refs.load() == 1 && clip_wait_users(2) && clip_wait_state(CLIP_IDLE))
+	clipboard_linux_offer_release(offer)
+	testing.expect(t, clip_wait_users(0) && snapshots.waiting.load() == 0)
+}
+
+@(test)
+clipboard_abandon_and_restart_collector :: proc(t: ^testing.T) {
+	if !testing.expect(t, clip_wait_users(0)) do return
+	batch, ok := clipboard_prepare_files({"/tmp/rejected"})
+	if !testing.expect(t, ok) do return
+	testing.expect(t, !clipboard_set_prepared(nil, &batch))
+	testing.expect(t, clip_wait_state(CLIP_IDLE))
+	clipboard_prepared_destroy(&batch)
+	testing.expect(t, clip_wait_users(0))
+
+	w := open_window_offscreen("Private queue", {32, 32})
+	if !testing.expect(t, w != nil) do return
+	batch, ok = clipboard_prepare_files({"/tmp/queued"})
+	testing.expect(t, ok && clipboard_set_prepared(w, &batch))
+	clipboard_prepared_destroy(&batch)
+	testing.expect(t, clip_wait_state(CLIP_IDLE))
+	destroy_window(w)
+	testing.expect(t, clip_wait_users(0))
+
+	// A new reservation races the previous collector's decision to stop.
+	for _ in 0..<128 {
+		if !testing.expect(t, clip_reserve()) do return
+		testing.expect(t, snapshots.users.load() == 2)
+		clip_unreserve()
+	}
+
+	testing.expect(t, clip_wait_users(0) && snapshots.waiting.load() == 0)
 }

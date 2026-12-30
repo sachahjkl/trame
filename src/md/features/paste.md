@@ -30,6 +30,21 @@ formats of a publication. Pin it before calling the reader's allocator. Publicat
 Only the short interval between loading the current snapshot and retaining it delays reclamation.
 An outstanding send or reader keeps its own reference after the next publication.
 
+The process store can outlive every window. A window starts one shared collector before its first event.
+Windowless writers reserve the same collector before admitting a publication. Each reservation follows the displaced
+snapshot and then its offer until the last send ends. The collector can exit only when all reservations are gone.
+The current snapshot needs no reservation until another writer replaces it.
+
+Use the objects themselves as queue nodes. A bounded task queue can refuse the last release, and the platform
+has no application pool before a window opens. Only the collector detaches lists. It checks the pin count after
+detaching displaced snapshots. Final releases need no grace period.
+
+An idle collector must cost no periodic wakeups. It publishes its wait state before checking the queues and
+the last reservation again. Producers clear that state before signalling the futex. A signal before the wait
+changes the expected word, so the kernel cannot put the collector to sleep on stale information.
+Only a collector holding a detached list needs a signal from the last reader leaving the grace period.
+The collector clears its wait state before giving up its own reservation. A new generation can then reuse the word.
+
 A paste gives a widget what the clipboard holds: text, files or an image, as one answer. The widget says which kinds it
 takes; the toolkit asks the clipboard, decides which kind wins once the clipboard has answered, and decodes an image on
 the chores when the widget asks for its pixels. Before this, the toolkit's paste knew only text, and opencode native
