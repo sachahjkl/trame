@@ -1,5 +1,8 @@
 # A test never reaches the person
 
+Keep Xvfb alive when the readiness probe disconnects. A reset can reject the next connection from Openbox.
+Require the window manager's root property before running tests that depend on focus, window frames and cursors.
+
 A test, and a program that a tool of the toolkit runs (a screenshot, a probe, a bench, a timeline), runs on the
 machine of a person who is working. It must never open a window on that person's desktop, never speak on their session
 bus, and never load the driver of their graphics card. Before this, the tools did it one by one (the program sessions

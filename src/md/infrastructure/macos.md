@@ -45,6 +45,8 @@ Menu actions queue the identifier on the originating window and wake its event l
 Record each command's position after the events already queued on its window. Freeze the command boundary at the end of each poll.
 Consumers can merge commands with key events without changing the existing event slice or the command FIFO.
 Two commands can share a position. A command left over from an earlier poll precedes the next slice.
+Desktop tests inject copied menu tokens by position in the next event slice. This keeps queue storage and retired event counts private.
+Use the same queue as AppKit so tests exercise command ordering without installing a menu.
 An application can stop routing commands when the queue accepts a close request, before AppKit processes it.
 Discarding pending commands must preserve the menu model and the event slice already handed to the caller.
 Switch menus on focus changes. Closing the window must invalidate the targets and release undelivered commands.

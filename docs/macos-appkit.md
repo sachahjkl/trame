@@ -42,6 +42,9 @@ The index gives the number of events to process before the next menu command. Ze
 At that index, call `platform.take_menu_command(w, allocator)` and read the index again. Stop if the command is empty.
 Process all commands at the same index, including `len(events)`. A result of `-1` ends the commands for this poll.
 Commands queued after the poll wait for the next poll. Unconsumed commands precede the next slice of new events.
+With `TRAME_DARWIN_DESKTOP_TEST=true`, call `platform.inject_menu_command(w, token, event_index)` between polls.
+It copies the token without installing a menu. Queue at least `event_index` events for the next poll.
+Zero places the command before the first event. Equal indices keep injection order. Check the Boolean result before polling.
 Use `platform.events_waiting(w) || platform.next_menu_index(w) >= 0` to include unconsumed commands.
 `platform.discard_menu_commands(w)` frees all unread commands, including those queued since the poll.
 It preserves the menu model, returned event slice and strings already taken by the caller.
