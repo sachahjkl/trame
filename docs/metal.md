@@ -37,12 +37,14 @@ The export worker draws the shadow behind the shape and clips the result to the 
 `render.acquire_readback_shadow` reserves the group inside the active export target. Unsupported groups make the tile fail.
 
 Metal currently redraws the whole frame. It draws atlas and Slug text with grayscale antialiasing.
-For normal layers, `draw.push_effects` uses `render.acquire_effect_target` to reserve a pooled texture handle.
+For visible layers, `draw.push_effects` uses `render.acquire_effect_target` to reserve a pooled texture handle.
 Metal applies per-channel LUTs and color matrices in order. It composites nested layers with their opacity and clips.
 The CPU rasterizer supplies the ordinary draws before, inside and after each layer.
 `render.metal_effect_passes(r)` counts the Metal filter and layer dispatches in the last frame.
 It excludes ordinary foreground draws and final color conversion.
-Visible blur, drop shadows, blend modes other than normal, projected layers, retained pictures and custom shaders remain unsupported.
+Metal uses separable Gaussian passes for small blurs and Dual Kawase passes for large blurs.
+It composites drop shadows behind the source. CSS blend modes, including `Plus_Lighter`, operate on straight sRGB colors.
+Backdrop filters, masks, projected layers, retained pictures and custom shaders remain unsupported.
 When the CPU rasterizer skips an unsupported command, Metal still presents the clear and the commands that ran.
 `render.cpu_frame_exact` reports that the frame is incomplete.
 

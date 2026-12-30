@@ -11,8 +11,13 @@ struct Metal_Kernel {
     int clip[4];
     uint count;
     float matrices[8][20];
+    uint blend;
+    float scale;
 };
-static_assert(sizeof(Metal_Kernel) == 684, "Metal_Kernel layout");
+static_assert(sizeof(Metal_Kernel) == 692, "Metal_Kernel layout");
+
+static float4 layer_blend(float4 src, float4 dst, uint mode, bool linear);
+static float4 spatial_sample(texture2d<float, access::read> image, float2 tc, bool clamp_edges);
 
 static float3 encode_srgb(float3 value) {
     float3 c = saturate(value);
@@ -77,11 +82,14 @@ kernel void effects(texture2d<float, access::read> source [[texture(0)]],
         target = uint2(pos);
     }
     if (target.x >= destination.get_width() || target.y >= destination.get_height()) return;
-    float4 c = transform_color(source.read(pixel), p, lut);
+    float4 texel = p.scale > 0.0f
+        ? spatial_sample(source, (float2(pixel) + 0.5f) * p.scale, false)
+        : source.read(pixel);
+    float4 c = transform_color(texel, p, lut);
     if (p.mode == 0) {
         float coverage = has_mask ? mask.read(pixel).r : 1.0f;
         c *= p.opacity * coverage;
-        c += destination.read(target) * (1.0f - c.a);
+        c = layer_blend(c, destination.read(target), p.blend, p.dst_linear != 0);
     }
     destination.write(c, target);
 }
