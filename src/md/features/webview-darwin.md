@@ -12,7 +12,8 @@ Send only key presses to the host. A declined shortcut follows normal AppKit dis
 Leave text input, physical Control bindings and standard editing shortcuts to WebKit.
 Keep the key release with the recipient of the press where AppKit exposes it.
 
-Forward a new-window request through the UI delegate. The host gets the requested URL and decides how to open it.
+Forward only a GET with no body or body stream. The host receives a URL, so it cannot reproduce a form submission.
+Reject other requests before notifying the host. A refusal must never turn a POST into a second request using GET.
 Do not create a child WKWebView or load the request in the source view. A popup does not inherit local file access.
 Disable automatic JavaScript windows because macOS permits them by default. A main-frame request identifies
 the source context. Neither its navigation type nor a modifier flag proves user activation. A host that needs

@@ -27,7 +27,8 @@ Keep callback work short. Queue updates for the next application step.
 - `Source` and `Title` carry the URL and title as UTF-8 bytes.
 - `Nav_Start` and `Loaded` carry the same navigation ID. Check `Loaded.ok` for success.
 - `Script` and `Capture` carry the caller's request ID. A script without a value returns JSON `null`.
-- `New_Window` carries the requested URL as UTF-8 bytes. If there is no URL, the data is empty.
+- `New_Window` carries a GET URL as UTF-8 bytes. If there is no URL, the data is empty.
+  WebKit requests with other methods, a body or a body stream receive no new window and emit no event.
   The host decides whether to open it. WebKit creates no child view and keeps the source page.
   `source_main_frame` is true only when WebKit identifies the main frame of the sending view.
   An iframe or an unknown source gives false. This flag does not compare the source and destination origins.
