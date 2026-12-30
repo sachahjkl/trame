@@ -130,6 +130,15 @@ Select the same device for preload and initialization. Keep explicit software re
 Metal redraws the whole target. Resolve the requested damage region for diagnostics before submission.
 Keep the region inactive so a caller can distinguish a full redraw from a skipped frame with zero pixels.
 
+Replay diagnostics need elapsed CPU time for Metal recording and the costs that can vary between otherwise identical frames.
+Keep one sample in frame statistics. Take clocks only when the build enables `TRAME_FRAME_TIMINGS`.
+Measure command buffer acquisition, frame attachment allocation, stream upload and texture refresh within recording.
+Count completed allocations and refreshes, and count calls to the CPU rasterizer.
+Leave texture cache hits unmeasured. Exclude presentation, export, pipeline creation and GPU execution.
+Sample the preceding offscreen command's status once at recording entry. The surface already owns that command.
+Keep that ownership through recording when `frame_end` records a clear without a prior submission.
+This sample needs no wait, callback or readback. The command can finish immediately after the sample.
+
 Hello can draw bundled fonts even if CoreText cannot resolve a system font file.
 For emoji presentation, ask CoreText for Apple Color Emoji before trying the ordinary character cascade.
 The caller checks coverage and retries the cascade if the emoji face lacks the character.

@@ -18,6 +18,34 @@ If `render.cpu_frame_exact` is false, a successful submission still exposes the 
 The same rule applies to captures. A skipped frame fails its requested capture. An earlier submitted capture remains available.
 Run readback on the renderer's worker thread. Readback waits up to five seconds for the command.
 
+## Measure frame recording
+
+Build with `-D TRAME_FRAME_TIMINGS=true` to enable this diagnostic. Read `render.frame_stats(r).timings` after
+`frame_end`, and guard reads of its fields with `#if render.FRAME_TIMINGS`. The flag is off by default.
+Other backends return zero timings when the flag is on.
+
+The sample uses elapsed CPU milliseconds. `recorded` marks a recording attempt, including a failed attempt.
+A clear-only frame can record during `frame_end`. `previous_pending` is true if the preceding offscreen command
+exists and its status is below `MTLCommandBufferStatusCompleted` when recording starts. The command can finish
+immediately after the sample.
+
+| Field | Scope |
+|---|---|
+| `record_ms` | The full layer recording call, including CPU fallback. |
+| `command_ms` | The `commandBuffer` call for the frame. |
+| `target_ms` | Allocation of new frame attachments by the render encoder. |
+| `buffer_ms` | Frame buffer acquisition and data copies, including retained heap uploads when needed. |
+| `texture_ms` | Resolution of new or dirty sample textures, including transfers and blit encoding. Cache hits are excluded. |
+| `targets` | Frame attachments successfully allocated in the measured encoder path. |
+| `textures` | New or dirty sample textures successfully resolved. |
+| `cpu_runs` | Runs that call the CPU rasterizer. |
+
+The time fields after `record_ms` cover parts of that total. The sample excludes GPU execution, completion waits,
+pipeline creation, export and presentation. It does not read pixels or add synchronization.
+
+To verify the counters on a Mac, add `-D TRAME_FRAME_TIMINGS=true` to the renderer test build below.
+Run that executable with `FORMULA_TEST_FILTER=metal_frame_timing_`.
+
 ## Draw decoded video
 
 Decode frames on a worker. Pass I420, NV12, P010 or I420_10 planes in `render.Video_Picture`.
