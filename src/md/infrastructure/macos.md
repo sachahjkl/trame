@@ -147,6 +147,9 @@ Opening a window prepares its layer without ordering it on screen. Applications 
 the renderer before showing the window. A hidden startup must never take focus.
 The renderer borrows the layer through `Surface_Handles.surface` with backend `.Metal`.
 Destroy the rendering surface before the window. Convert points to backing pixels at the view boundary.
+Record the global pointer location in desktop points when AppKit delivers each mouse press, move and release.
+A tab drag can move the source window before the application consumes the event. Reconstructing the point later loses that location.
+Injected events and lost capture have no native location.
 Update the drawable size when the window changes screens, even if its size in points stays constant.
 
 The main thread owns NSApplication, the native windows and their event queues.

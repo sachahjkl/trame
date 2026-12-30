@@ -10,6 +10,11 @@ On the AppKit thread, `platform.darwin_ordered_windows(nil)` counts visible norm
 Pass a `[]^platform.Window` to get the number written in front-to-back order. Panels and minimized windows are excluded.
 A zero-length slice of an existing buffer writes no entries and returns zero.
 Use the returned count. Window order can change between calls.
+
+On Darwin, `Event.darwin_screen` is a `Maybe([2]f64)` for native mouse presses, moves and releases.
+It records global points at callback time. The origin is the upper left of the primary screen. Y increases downwards.
+Use it for tab drags across windows. `Event.pos` remains in client pixels.
+Injected events and releases caused by lost capture have no screen point.
 Read the returned events for the window passed to `platform.poll_events`.
 
 For Finder requests, set `Host.open_batch` to receive one owned `platform.Open_Batch` per frame.
