@@ -219,6 +219,11 @@ Reserve targets for readback separately. Visible layers use Metal composition.
 Visible planes use the same target pool. Invert their homography at screen pixel centers and apply cuts in source texels.
 For a minified plane, copy the completed source into a filterable half-float mip chain before projection.
 Generating mipmaps directly from a full-float texture requires hardware filtering that some Metal devices lack.
+
+Metal rasterizes ordinary pictures from the CPU heaps. A replay batch indexes these heaps, even inside a filtered layer.
+Keep the recorded tables separate from the frame tables. Compose the replay transform with each slot at draw time.
+Apply picture clips in slot coordinates and outer clips in screen coordinates. A cached line can have a baseline of zero
+until replay positions it in the document. Culling it before translation removes the text after the first frame.
 Rasterize each uninterrupted run of ordinary draws into premultiplied pixels. Composite each run in recorded order.
 A batch can contain a layer image and ordinary foreground rectangles. The boundary is the instance, not the batch.
 Keep intermediate textures in the layer's blend space. Convert straight colors for the LUT and matrices.

@@ -47,7 +47,8 @@ It composites drop shadows behind the source. CSS blend modes, including `Plus_L
 `draw.backdrop` filters a snapshot of the pixels already drawn. Rounded clips also apply to the filtered result.
 `draw.push_mask` supports alpha and luminance masks, including text and gradients.
 `draw.push_plane` supports perspective transforms, cuts and mipmaps for minification.
-Retained pictures and custom shaders remain unsupported.
+`draw.replay` reads recorded pictures from CPU memory, including text on a translated baseline.
+The same rasterizer draws pictures inside a Metal layer. Custom shaders remain unsupported.
 When the CPU rasterizer skips an unsupported command, Metal still presents the clear and the commands that ran.
 `render.cpu_frame_exact` reports that the frame is incomplete.
 

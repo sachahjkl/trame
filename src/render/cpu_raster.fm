@@ -12,7 +12,7 @@ turn :: #import "../turn"
 // drawn as frame.bento's ps_main, ps_slug and ps_slug_dual draw them, pixel for pixel, with the same formulas.
 // The frame is kept premultiplied in f32, in the target's values (linear light or sRGB), and blended as the pipelines
 // blend (SrcAlpha, OneMinusSrcAlpha; per channel for text with colour stripes).
-// What it does not draw (layers, filter passes, blend modes, planes, pictures, application shaders) leaves the frame
+// What it does not draw (layers, filter passes, blend modes, planes, application shaders) leaves the frame
 // inexact (Cpu_Stage.exact): the GPU's next frame shows it.
 
 @(private) CR_SPACE_LINEAR :: 0
@@ -170,6 +170,7 @@ cr_paint_band :: proc(s: ^Cr) {
 	f       := s.f
 	batches := s.batches
 	if batches == nil { batches = f.batches }
+	draw: Cr_Draw
 
 	for b in batches {
 		if b.op > 0 {
@@ -195,8 +196,30 @@ cr_paint_band :: proc(s: ^Cr) {
 			#if !HAS_METAL { s.exact = false }
 			continue
 		}
-		if b.replay > 0 || b.app > 0 || b.backdrop != 0 { s.exact = false; continue }
-		if b.first < 0 || b.count < 0 || b.first > len(f.insts) || b.count > len(f.insts) - b.first {
+		if b.replay < 0 || b.app > 0 || b.backdrop != 0 { s.exact = false; continue }
+		insts := f.insts
+		draw.grads, draw.alpha = f.grads, 1
+		draw.rp, draw.count    = nil, 0
+		if b.replay > 0 {
+			if s.r == nil || b.replay > len(f.replays) { s.exact = false; continue }
+			rp     := &f.replays[b.replay - 1]
+			h      := &s.r.cpu.heaps
+			insts   = ([^]Rect_Inst)(h[.Insts].data)[:h[.Insts].count / size_of(Rect_Inst)]
+			slots  := ([^]Slot_Data)(h[.Slots].data)[:h[.Slots].count / size_of(Slot_Data)]
+			clips  := ([^]Clip_Data)(h[.Clips].data)[:h[.Clips].count / size_of(Clip_Data)]
+			points := ([^][2]f32)(h[.Points].data)[:h[.Points].count / size_of([2]f32)]
+			grads  := ([^][4]f32)(h[.Grads].data)[:h[.Grads].count / size_of([4]f32)]
+			if b.first < int(rp.insts) || int(rp.slots) > len(slots) || int(rp.clips) > len(clips) ||
+			int(rp.points) > len(points) || int(rp.grads) > len(grads) ||
+			(rp.outer != 0 && int(rp.outer) >= len(f.clips)) {
+				s.exact = false
+				continue
+			}
+			draw.rp, draw.alpha     = rp, rp.alpha
+			draw.slots, draw.clips  = slots[rp.slots:], clips[rp.clips:]
+			draw.points, draw.grads = points[rp.points:], grads[rp.grads:]
+		}
+		if b.first < 0 || b.count < 0 || b.first > len(insts) || b.count > len(insts) - b.first {
 			s.exact = false
 			continue
 		}
@@ -206,11 +229,12 @@ cr_paint_band :: proc(s: ^Cr) {
 		end := b.first + b.count
 
 		for i in b.first..<end {
-			inst := &f.insts[i]
+			inst := &insts[i]
+			if !cr_prepare_draw(&draw, f, inst) { s.exact = false; continue }
 			if u32(inst.use_tex + 0.5) == KIND_SLUG {
-				cr_slug(s, inst, rc)
+				cr_slug(s, inst, rc, &draw)
 			} else {
-				cr_inst(s, inst, b, rc)
+				cr_inst(s, inst, b, rc, &draw)
 			}
 		}
 	}
@@ -366,7 +390,7 @@ cr_winding_inside :: #force_inline proc "contextless" (winding: int, evenodd: bo
 @(private)
 cr_polygon_sdf :: proc "contextless" (pts: [][2]f32, p: [2]f32, first, count0: u32, evenodd: bool) -> f32 {
 	count := min(count0, 4096)
-	if count < 3 || int(first + count) > len(pts) do return 1e9
+	if count < 3 || int(first) + int(count) > len(pts) do return 1e9
 	ps      := pts[first:][:count]
 	winding := 0
 	a       := ps[count - 1]
@@ -411,9 +435,9 @@ cr_polygon_sdf :: proc "contextless" (pts: [][2]f32, p: [2]f32, first, count0: u
 }
 
 @(private)
-cr_clip_sdf :: proc "contextless" (s: ^Cr, c: ^Clip_Data, lp: [2]f32) -> f32 {
+cr_clip_sdf :: proc "contextless" (s: ^Cr, c: ^Clip_Data, lp: [2]f32, points: [][2]f32) -> f32 {
 	if c.kind == CLIP_ELLIPSE { return cr_ellipse_sdf(lp - c.center, c.half_size) }
-	if c.kind == CLIP_POLYGON { return cr_polygon_sdf(s.f.points, lp, c.first, c.count, c.flags & CLIP_EVENODD != 0) }
+	if c.kind == CLIP_POLYGON { return cr_polygon_sdf(points, lp, c.first, c.count, c.flags & CLIP_EVENODD != 0) }
 	circle := c.flags & CLIP_CIRCLE != 0
 	q      := lp - c.center
 	return cr_rect_sdf_dir(q, c.half_size, cr_corner_radius(q, c.radii), circle ?2: s.g.corner_n, circle ?1: s.g.corner_boost).x
@@ -428,10 +452,97 @@ cr_clip_coverage :: proc "contextless" (s: ^Cr, screen: [2]f32, idx0: u32) -> f3
 	for k := 0; k < MAX_CLIP_DEPTH && idx != 0 && int(idx) < len(s.f.clips); k += 1 {
 		c        := &s.f.clips[idx]
 		lp       := [2]f32 {c.inv[0] * screen.x + c.inv[2] * screen.y + c.inv[4], c.inv[1] * screen.x + c.inv[3] * screen.y + c.inv[5]}
-		coverage *= cr_saturate(0.5 - cr_clip_sdf(s, c, lp) * c.px)
+		coverage *= cr_saturate(0.5 - cr_clip_sdf(s, c, lp, s.f.points) * c.px)
 		idx       = c.parent
 	}
 
+	return coverage
+}
+
+// Each band borrows the picture tables. Only the current clip chain needs scratch space.
+@(private)
+Cr_Draw :: struct {
+	rp:     ^Replay,
+	slots:  []Slot_Data,
+	clips:  []Clip_Data,
+	points: [][2]f32,
+	grads:  [][4]f32,
+	alpha:  f32,
+	m:      Cr_Mat,
+	xf:     bool,
+	outer:  u32,
+	count:  int,
+	chain: [MAX_CLIP_DEPTH]struct {
+		shape: ^Clip_Data,
+		slot:  ^Slot_Data,
+		px:    f32,
+	},
+}
+
+@(private)
+cr_simple :: proc "contextless" (m: Cr_Mat) -> bool {
+	return m.b == 0 && m.c == 0 && m.a == m.d && m.a > 0
+}
+
+@(private)
+cr_slot :: proc "contextless" (d: ^Cr_Draw, index: u32) -> (Cr_Mat, ^Slot_Data, bool) {
+	m := transmute(Cr_Mat) d.rp.m
+	if index == 0 do return m, nil, true
+	if int(index) >= len(d.slots) do return {}, nil, false
+	slot := &d.slots[index]
+	x    := transmute(Cr_Mat) slot.m
+	return {
+		m.a * x.a + m.c * x.b, m.b * x.a + m.d * x.b,
+		m.a * x.c + m.c * x.d, m.b * x.c + m.d * x.d,
+		m.a * x.e + m.c * x.f + m.e, m.b * x.e + m.d * x.f + m.f,
+	}, slot, true
+}
+
+@(private)
+cr_prepare_draw :: proc(d: ^Cr_Draw, f: ^Frame_Data, inst: ^Rect_Inst) -> bool {
+	if d.rp == nil {
+		d.outer = inst.clip
+		d.xf    = inst.xform != 0
+		d.m     = {1, 0, 0, 1, 0, 0}
+		if d.xf {
+			if int(inst.xform) >= len(f.xforms) do return false
+			d.m = transmute(Cr_Mat) f.xforms[inst.xform].m
+		}
+		return true
+	}
+	m, _     := cr_slot(d, inst.xform) or_return
+	d.m, d.xf = m, !cr_simple(m)
+	d.outer, d.count = d.rp.outer, 0
+	idx := inst.clip & 0xFFFF
+
+	for k := 0; k < MAX_CLIP_DEPTH && idx != 0; k += 1 {
+		if int(idx) >= len(d.clips) do return false
+		c  := &d.clips[idx]
+		idx = c.parent
+		to_screen, slot := cr_slot(d, c.xform) or_return
+		if c.flags & CLIP_SCISSOR != 0 && cr_simple(to_screen) do continue
+		if c.kind == CLIP_POLYGON && int(c.first) + int(c.count) > len(d.points) do return false
+		px := math.sqrt(abs(to_screen.a * to_screen.d - to_screen.b * to_screen.c))
+		d.chain[d.count] = {c, slot, px}
+		d.count         += 1
+	}
+
+	return true
+}
+
+@(private)
+cr_draw_coverage :: proc "contextless" (s: ^Cr, d: ^Cr_Draw, screen: [2]f32) -> f32 {
+	coverage: f32 = 1
+	if d.count > 0 {
+		q := cr_apply(transmute(Cr_Mat) d.rp.inv, screen)
+
+		for link in d.chain[:d.count] {
+			lp := q
+			if link.slot != nil { lp = cr_apply(transmute(Cr_Mat) link.slot.inv, q) }
+			coverage *= cr_saturate(0.5 - cr_clip_sdf(s, link.shape, lp, d.points) * link.px)
+		}
+	}
+	if d.outer != 0 { coverage *= cr_clip_coverage(s, screen, d.outer) }
 	return coverage
 }
 
@@ -439,9 +550,9 @@ cr_clip_coverage :: proc "contextless" (s: ^Cr, screen: [2]f32, idx0: u32) -> f3
 // Gradients
 
 @(private)
-cr_grad :: #force_inline proc "contextless" (s: ^Cr, k: u32) -> [4]f32 {
-	if int(k) >= len(s.f.grads) do return {}
-	return s.f.grads[k]
+cr_grad :: #force_inline proc "contextless" (s: ^Cr_Draw, k: u32) -> [4]f32 {
+	if int(k) >= len(s.grads) do return {}
+	return s.grads[k]
 }
 
 @(private)
@@ -497,7 +608,7 @@ cr_hwb_to_srgb :: proc "contextless" (c: [3]f32) -> [3]f32 {
 
 // gradient_color: straight, in linear light or sRGB values (`srgb`).
 @(private)
-cr_gradient_color :: proc "contextless" (s: ^Cr, p: [2]f32, h: u32) -> (color: [4]f32, srgb, dither: bool) {
+cr_gradient_color :: proc "contextless" (s: ^Cr_Draw, p: [2]f32, h: u32) -> (color: [4]f32, srgb, dither: bool) {
 	hd := transmute([4]u32) cr_grad(s, h)
 	flags, space := hd.x, hd.y
 	n     := min(hd.w, MAX_GRADIENT_STOPS)
@@ -729,22 +840,39 @@ cr_blend :: #force_inline proc "contextless" (dst: ^[4]f32, c: [4]f32) {
 }
 
 @(private)
-cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
+cr_inst :: proc(s: ^Cr, source: ^Rect_Inst, b: Batch, rc: [4]int, draw: ^Cr_Draw) {
+	inst  := source
 	g     := &s.g
 	kind  := u32(inst.use_tex + 0.5)
 	flags := inst.flags
 	if flags & (FLAG_PROJECT | FLAG_BLEND | FLAG_LAYER | FLAG_SCREEN) != 0 { s.exact = false; return }
 	if s.target > 0 && (flags & (FLAG_MATRIX | FLAG_SCALED) != 0 || kind > KIND_SLUG) { s.exact = false; return }
+	if kind == KIND_GRADIENT {
+		start := int(inst.aux)
+		if start + GRAD_HEADER > len(draw.grads) { s.exact = false; return }
+		header := transmute([4]u32) draw.grads[start]
+		stops  := int(min(header.w, MAX_GRADIENT_STOPS))
+		if stops == 0 || start + GRAD_HEADER + 2 * stops > len(draw.grads) { s.exact = false; return }
+	}
+	m, xf   := draw.m, draw.xf
+	clipped := draw.outer != 0 || draw.count != 0
+	// A uniform scale changes the quad, but gradients and shadows still read the original local position.
+	local_size := ([2]f32 {source.dst.z, source.dst.w}) - ([2]f32 {source.dst.x, source.dst.y})
+	baked: Rect_Inst
+	scale: f32 = 1
+	if draw.rp != nil && !xf {
+		scale     = m.a
+		baked     = source^
+		baked.dst = source.dst * scale + [4]f32 {m.e, m.f, m.e, m.f}
+		if kind != KIND_SHADOW { baked.radii *= scale }
+		baked.border *= scale
+		if baked.soft > 1 { baked.soft *= scale }
+		inst = &baked
+		m    = {1, 0, 0, 1, 0, 0}
+	}
 	dst  := inst.dst
 	size := ([2]f32 {dst[2], dst[3]}) - ([2]f32 {dst[0], dst[1]})
 	if size.x == 0 || size.y == 0 do return
-	xf := inst.xform != 0
-	m  := Cr_Mat {1, 0, 0, 1, 0, 0}
-	if xf {
-		if int(inst.xform) >= len(s.f.xforms) do return
-		x := s.f.xforms[inst.xform].m
-		m  = {x[0], x[1], x[2], x[3], x[4], x[5]}
-	}
 	inv := cr_invert(m) or { return }
 	// the quad: dst, grown by one screen pixel under a transform (vs_main)
 	tmin, tmax := [2]f32 {0, 0}, [2]f32 {1, 1}
@@ -781,10 +909,11 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 	dpx := [2]f32 {1, 0}
 	dpy := [2]f32 {0, 1}
 	if xf { dpx, dpy = { inv.a, inv.b }, { inv.c, inv.d } }
-	tex         := max(inst.tex_size, 1)
-	ssz         := ([2]f32 {inst.src[2], inst.src[3]}) - ([2]f32 {inst.src[0], inst.src[1]})
-	uvx         := dpx * ssz / size / tex
-	uvy         := dpy * ssz / size / tex
+	tex := max(inst.tex_size, 1)
+	ssz := ([2]f32 {inst.src[2], inst.src[3]}) - ([2]f32 {inst.src[0], inst.src[1]})
+	uvx := dpx * ssz / size / tex
+	uvy := dpy * ssz / size / tex
+	if kind == KIND_SHADOW { dpx, dpy = dpx / scale, dpy / scale }
 	srcn        := inst.src / tex
 	subrect     := flags & FLAG_SUBRECT != 0
 	full_center := subrect ? (([2]f32 {inst.colors[1][0], inst.colors[1][1]}) + ([2]f32 {inst.colors[1][2], inst.colors[1][3]})) * 0.5: [2]f32 {}
@@ -793,7 +922,8 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 	cs: [4][4]f32
 
 	for k in 0..<4 {
-		c := kind >= KIND_GRADIENT || subrect ?inst.colors[0]: inst.colors[k]
+		c   := kind >= KIND_GRADIENT || subrect ?inst.colors[0]: inst.colors[k]
+		c.a *= draw.alpha
 		if lerp == CR_SPACE_SRGB { _sw_0 := cr_encode3(([3]f32 { c[0], c[1], c[2] })); c[0], c[1], c[2] = _sw_0[0], _sw_0[1], _sw_0[2] }
 		cs[k] = {c.r * c.a, c.g * c.a, c.b * c.a, c.a}
 	}
@@ -812,7 +942,7 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 	half := subrect ? (([2]f32 {inst.colors[1][2], inst.colors[1][3]}) - ([2]f32 {inst.colors[1][0], inst.colors[1][1]})) * 0.5: size * 0.5
 	// (a plain shape: a pixel more than one pixel inside its straight parts has coverage 1, or 0 inside a ring's hole,
 	// with no distance to compute)
-	plain  := kind == KIND_SHAPE && !xf && inst.soft <= 1 && flat && inst.clip == 0
+	plain  := kind == KIND_SHAPE && !xf && inst.soft <= 1 && flat && !clipped
 	hx, hy := abs(half.x), abs(half.y)
 	rmax   := min(max(inst.radii.x, inst.radii.y, inst.radii.z, inst.radii.w) * shape_boost, min(hx, hy))
 	bx, by := hx - inst.border, hy - inst.border
@@ -832,7 +962,7 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 				t = (screen - ([2]f32 {dst[0], dst[1]})) / size
 			}
 			p    := subrect ?screen - full_center: (t - 0.5) * size
-			lpos := ([2]f32 {inst.dst[0], inst.dst[1]}) + t * size
+			lpos := ([2]f32 {source.dst.x, source.dst.y}) + t * local_size
 			uv   := (([2]f32 {inst.src[0], inst.src[1]}) + t * ssz) / tex
 			// the colour at this pixel: the strip's two triangles (v1-v2 is their diagonal)
 			col := cs[0]
@@ -861,13 +991,13 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 				mask    := sigma * px_per_unit < 0.33 ?cr_rrect_coverage(lpos, inst.src, inst.radii, dpx, dpy): cr_blurred_rrect(lpos, inst.src, inst.radii, sigma)
 				mask     = sflags & SHADOW_INSET != 0 ?keep * (1 - mask): keep * mask
 				color.a *= mask
-				if inst.clip != 0 { color.a *= cr_clip_coverage(s, screen, inst.clip) }
+				if clipped { color.a *= cr_draw_coverage(s, draw, screen) }
 				cr_blend(&row[x], color)
 				continue
 			}
 			dither := false
 			if kind == KIND_GRADIENT {
-				gc, gs, gd := cr_gradient_color(s, lpos, inst.aux)
+				gc, gs, gd := cr_gradient_color(draw, lpos, inst.aux)
 				dither      = gd
 				color       = {0, 0, 0, color.a * gc.a}
 				_sw_2 := cr_convert(([3]f32 {gc[0], gc[1], gc[2]}), gs ?CR_SPACE_SRGB: CR_SPACE_LINEAR, g.space); color[0], color[1], color[2] = _sw_2[0], _sw_2[1], _sw_2[2]
@@ -931,7 +1061,7 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 					_sw_3 := cr_convert(straight, tex_space, g.space); color[0] *= _sw_3[0]; color[1] *= _sw_3[1]; color[2] *= _sw_3[2]
 				}
 				if flags & FLAG_PLAIN != 0 {
-					if inst.clip == 0 { cr_blend(&row[x], color); continue }
+					if !clipped { cr_blend(&row[x], color); continue }
 				} else {
 					if plain {
 						ax, ay := abs(p.x), abs(p.y)
@@ -964,7 +1094,7 @@ cr_inst :: proc(s: ^Cr, inst: ^Rect_Inst, b: Batch, rc: [4]int) {
 					color.a *= coverage
 				}
 			}
-			if inst.clip != 0 { color.a *= cr_clip_coverage(s, screen, inst.clip) }
+			if clipped { color.a *= cr_draw_coverage(s, draw, screen) }
 			if dither && color.a > 0 {
 				nz := cr_dither_noise(x, y)
 				if g.space == CR_SPACE_SRGB {
@@ -1122,23 +1252,19 @@ cr_slug_render :: proc "contextless" (sl: ^Cr_Slug, rc: [2]f32, band: [4]f32, gl
 }
 
 @(private)
-cr_slug :: proc(s: ^Cr, inst: ^Rect_Inst, rc: [4]int) {
+cr_slug :: proc(s: ^Cr, inst: ^Rect_Inst, rc: [4]int, draw: ^Cr_Draw) {
 	g := &s.g
 	curves, ctd := cr_texels(s, s.f.slug_curves)
 	bands, btd  := cr_texels(s, s.f.slug_bands)
 	if curves == nil || bands == nil { s.exact = false; return }
-	sl := Cr_Slug {.curves, .bands, w = ctd.w, rows = min(ctd.h, btd.h)}
-	xf := inst.xform != 0
-	m  := Cr_Mat {1, 0, 0, 1, 0, 0}
-	if xf {
-		if int(inst.xform) >= len(s.f.xforms) do return
-		x := s.f.xforms[inst.xform].m
-		m  = {x[0], x[1], x[2], x[3], x[4], x[5]}
-	}
-	inv := cr_invert(m) or { return }
-	dst := inst.dst
-	dsz := [2]f32 {max(dst.z - dst.x, 1e-6), max(dst.w - dst.y, 1e-6)}
-	esz := ([2]f32 {inst.src[2], inst.src[3]}) - ([2]f32 {inst.src[0], inst.src[1]})
+	sl      := Cr_Slug {.curves, .bands, w = ctd.w, rows = min(ctd.h, btd.h)}
+	m       := draw.m
+	xf      := draw.rp != nil || draw.xf
+	clipped := draw.outer != 0 || draw.count != 0
+	inv     := cr_invert(m) or { return }
+	dst     := inst.dst
+	dsz     := [2]f32 {max(dst.z - dst.x, 1e-6), max(dst.w - dst.y, 1e-6)}
+	esz     := ([2]f32 {inst.src[2], inst.src[3]}) - ([2]f32 {inst.src[0], inst.src[1]})
 	// em per local unit (y up), then per screen pixel through the inverse
 	jx := esz.x / dsz.x
 	jy := -esz.y / dsz.y
@@ -1179,8 +1305,9 @@ cr_slug :: proc(s: ^Cr, inst: ^Rect_Inst, rc: [4]int) {
 	band_max := [2]int {int(inst.flags & 0xFF), int((inst.flags >> 8) & 0xFF)}
 	small    := inst.colors[1]
 	if m.b != 0 || m.c != 0 { small.z = 0 }
-	dk    := [2]f32 {small.x + small.w, small.x}
-	color := inst.colors[0]
+	dk      := [2]f32 {small.x + small.w, small.x}
+	color   := inst.colors[0]
+	color.a *= draw.alpha
 	if g.space == CR_SPACE_SRGB { _sw_0 := cr_encode3(([3]f32 { color[0], color[1], color[2] })); color[0], color[1], color[2] = _sw_0[0], _sw_0[1], _sw_0[2] }
 	text := cr_text_prepare(g, inst.colors[0])
 	dual := g.dual
@@ -1210,7 +1337,7 @@ cr_slug :: proc(s: ^Cr, inst: ^Rect_Inst, rc: [4]int) {
 				}
 				c3 = {cr_text_coverage(g, &text, c3.x), cr_text_coverage(g, &text, c3.y), cr_text_coverage(g, &text, c3.z)}
 				a := color.a
-				if inst.clip != 0 { a *= cr_clip_coverage(s, screen, inst.clip) }
+				if clipped { a *= cr_draw_coverage(s, draw, screen) }
 				if a <= 0 || (c3.x <= 0 && c3.y <= 0 && c3.z <= 0) do continue
 				fac := [4]f32 {cr_saturate(a * c3.x), cr_saturate(a * c3.y), cr_saturate(a * c3.z), cr_saturate(a * (c3.x + c3.y + c3.z) / 3)}
 				px  := &row[x]
@@ -1232,7 +1359,7 @@ cr_slug :: proc(s: ^Cr, inst: ^Rect_Inst, rc: [4]int) {
 			if cov <= 0 do continue
 			c   := color
 			c.a *= cr_text_coverage(g, &text, cov)
-			if inst.clip != 0 { c.a *= cr_clip_coverage(s, screen, inst.clip) }
+			if clipped { c.a *= cr_draw_coverage(s, draw, screen) }
 			cr_blend(&row[x], c)
 		}
 	}
