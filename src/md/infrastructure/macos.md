@@ -186,6 +186,9 @@ Keep the path spelling that Foundation supplies. Its Unicode encoding can differ
 Rewriting a path to a fixed normalization can change its meaning on a mounted volume.
 
 Keep Finder document requests separate from drag events and the native command menu.
+Applications parse their own command line. Register `NSTreatUnknownArgumentsAsOpen` as false before
+AppKit starts so a path after `--` does not generate a second request. Path equality cannot identify
+the sender: a user can explicitly open the same document again. Preserve every Finder batch in order.
 Prefer the key window if it is a document owner. Otherwise use the resident document owner, then any live document owner.
 Document owners opt in on their own window. Minimize and loss of focus do not remove eligibility.
 Native panels and overlays cannot register. A detached view without its own handler does not register.

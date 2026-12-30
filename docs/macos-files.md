@@ -2,6 +2,9 @@
 
 ## Finder documents
 
+Parse command arguments in the application. Trame registers `NSTreatUnknownArgumentsAsOpen` as false for this process.
+An explicit Finder request for a path already on the command line still reaches the window.
+
 Declare the document types in the application's `Info.plist` so Finder can offer the app for those files.
 The AppKit delegate copies the paths from each open request.
 If you drive the platform loop directly, call `platform.darwin_set_document_owner(w, true)` on the AppKit thread.

@@ -109,6 +109,8 @@ from the application tool. Pass three absolute paths. Use a signed `.app` that s
 
 `validate: proc(c: ^cdp.Client, path: string, warm: bool) -> string` receives the same connection twice.
 The first call checks the document supplied at launch. The second checks the next document with `warm = true`.
+With `cold_from_args = true`, the tool passes `--` and the first path after `cold_args`.
+Only the second path goes through Finder. Both paths can then name the same file.
 Use a bounded wait for the application's state. Return an empty string on success or an error message.
 Leave the connection and the application open. The test owns both and closes them on error too.
 
