@@ -95,6 +95,12 @@ filtered as fits each best (`png.encode`'s `.Small`: [png.md](png.md)). `compare
 colour channel, and a picture of where (red). `shrink(p, width)` makes a picture `width` pixels wide with a box filter (each
 pixel the mean of the area it covers).
 
+`text_bands(picture, from, to)` counts bands of text-like pixels in a screenshot. Use `[2]int` pixel coordinates.
+The rectangle includes `from` and excludes `to`. Invalid bounds, dimensions or RGBA8 buffer lengths give zero.
+A band needs at least three consecutive rows with ten horizontal edges each.
+An edge requires a difference of at least 48 in one RGB channel between adjacent pixels.
+Exclude controls and line numbers from the rectangle. The count cannot verify the words.
+
 ## Tests
 
 `src/cdp/cdp_test.fm` tests what needs no window: the answers, the keys, the script's words

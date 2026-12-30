@@ -5,6 +5,12 @@ Windows the file cannot be replaced while a process runs it: the install fails. 
 copy that runs keeps the old version until it ends. In both cases the right default is to close the program first, with
 the person's agreement, and to close it so that it keeps its work.
 
+## Profile selection
+
+The command borrows `Setup_Options.user` for every instance check and quit request. A program can select an instance by profile.
+A global profile can point to a different instance between the first check and the request.
+The installed file can still be in use by another profile. Keep the process check independent of the selected instance.
+
 ## The parts
 
 1. **Whether it runs**: `<program> --status` says `running: true|false` (`Setup_Options.running`, the program's single

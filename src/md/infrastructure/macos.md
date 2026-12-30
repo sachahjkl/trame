@@ -80,6 +80,9 @@ Pass only the requested fixture variables to `open` as separate `--env` argument
 Reject duplicate names and keep the window marker, screenshot path and readiness flag under the harness's control.
 Enable capture only with the launch marker or an explicit display check in Hello.
 Compare samples from a submitted frame with its visible client area in WindowServer.
+An installed editor can show its tabs and caret while every cached line is missing. Count runs of rows with repeated
+contrast changes in the document area. The shared check uses any RGB channel so that colored syntax counts.
+Each application selects the crop and minimum number of bands. This check cannot identify the words.
 For a functional check, the application marks its own window ready only after the requested data is visible.
 Ignore other surfaces and earlier frames. A distinct marker binds this condition to the launch nonce and PID.
 An ordinary startup check or an older executable cannot satisfy a functional check.
@@ -204,6 +207,9 @@ Copy the path before releasing the autorelease pool. A failed Trash operation ne
 to deletion. Undo must leave an occupied destination intact.
 
 Use Metal directly. A Vulkan translation layer adds a second runtime and another surface lifetime.
+Statistics panels can read presentation totals inside a nonblocking callback. Add the pending display count to the saved total
+without consuming it. Frame submission and surface teardown account for the callbacks and own the trace output.
+
 The virtual display can leave `presentedTime` at zero. Hello can also confirm the image by
 comparing the submitted pixels with the visible window's client area from WindowServer.
 Capture only Hello's own window. A blank image or GPU completion alone cannot pass.

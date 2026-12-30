@@ -211,6 +211,11 @@ understands"): `quit` sends `instance.MESSAGE_QUIT`, and the handler of the copy
 without `quit` answers `quit: no`, and `--quit` fails at once when it runs: an installer then ends its process by other
 means (`process.processes_of`, `process.signal_process`).
 
+Both callbacks have the signature `proc(user: rawptr) -> bool`. `command_run` passes `Setup_Options.user` unchanged, including `nil`.
+Keep the profile data alive until `command_run` returns. `--status` calls `running(user)`.
+`--quit` calls `running(user)` before `quit(user)` and again to confirm that the selected instance has stopped.
+If another profile still uses the installed executable, the command waits for that process too.
+
 ```formula
 cmd, rest := setup.command_of(os.args[1:])
 if setup.command_alone(cmd) { cli.exit(setup.command_run(cmd, setup_options(), process.console_write)) }   // install, uninstall, status, quit

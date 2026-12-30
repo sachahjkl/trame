@@ -88,6 +88,7 @@ Run them with the default blit and with `-D TOOLKIT_METAL_COMPOSE=true`.
 On an isolated macOS desktop, use `render.present_totals` on the window's renderer to check presentation.
 Its first result counts submitted presentations.
 Its second result counts callbacks whose drawable reports a positive, finite `presentedTime`.
+The call is nonblocking. It includes pending callbacks without consuming them or writing a trace.
 Metal's timestamp is host time in seconds. Zero means the drawable has not reached the display or Metal dropped it.
 A callback or a completed GPU command alone does not count as a displayed frame.
 
