@@ -1,82 +1,69 @@
 #+build darwin
 #module location
 
+#import "std:bytes"
 #import "std:memory"
-#import "std:os"
-#import "std:strings"
+#import "std:sys/darwin"
 #import "../base"
 
-@(private = "file") snapshot_system :: #foreign "/usr/lib/libSystem.B.dylib"
-
-@(private = "file", default_calling_convention = "c")
-#foreign snapshot_system {
-	getfsstat :: proc(buffer: ^Mount_Status, size, mode: i32) -> i32 ---
-}
-
-@(private = "file")
-Mount_Status :: struct {
-	before_flags: [8]u64,
-	flags:        u32,
-	subtype:      u32,
-	kind:         [16]u8,
-	root:         [1024]u8,
-	source:       [1024]u8,
-	reserved:     [8]u32,
-}
-
-#assert(size_of(Mount_Status) == 2168)
-#assert(offset_of(Mount_Status, flags) == 64)
-#assert(offset_of(Mount_Status, kind) == 72)
-#assert(offset_of(Mount_Status, root) == 88)
-#assert(offset_of(Mount_Status, source) == 1112)
-
-// Cached mount records only. Keep every root because any mount can hide an enclosing share.
-@(private)
-mount_snapshot :: proc() -> (rows: []Mount_Row, ok: bool) {
+// The worker borrows the complete table until it resets its temporary allocator.
+// Keep hidden mounts for disk checks. Never send raw mount sources to the interface.
+mount_table :: proc() -> (records: []darwin.File_System_Status, ok: bool) {
 	if base.on_interface_thread() do return nil, false
-	MNT_NOWAIT :: i32(2)
-	MNT_LOCAL :: u32(0x00001000)
-	MAX_ROWS :: 4096
-	heap := os.heap_allocator()
-	temp := context.temp_allocator
+	// Start with room for the system volumes and common disk images. No count query is needed.
+	INITIAL_RECORDS :: 32
+	// Bound a growing table to less than 17 MiB across all temporary buffers.
+	MAX_RECORDS :: 4096
 
-	for capacity := 32; capacity <= MAX_ROWS; capacity *= 2 {
-		buffer := memory.make_slice(Mount_Status, capacity, heap) or { return nil, false }
-		defer memory.free(buffer, heap)
-		count := int(getfsstat(raw_data(buffer), i32(capacity * size_of(Mount_Status)), MNT_NOWAIT))
+	for capacity := INITIAL_RECORDS; capacity <= MAX_RECORDS; capacity *= 2 {
+		buffer := memory.make_slice(darwin.File_System_Status, capacity, context.temp_allocator) or { return nil, false }
+		bytes  := i32(capacity * size_of(darwin.File_System_Status))
+		count  := int(darwin.getfsstat(raw_data(buffer), bytes, darwin.MNT_NOWAIT))
 		if count < 0 do return nil, false
-		// A full buffer can mean that the kernel omitted records.
-		if count >= capacity do continue
-
-		rows = memory.make_slice(Mount_Row, count, temp) or { return nil, false }
-
-		for i in 0..<count {
-			entry   := &buffer[i]
-			row     := &rows[i]
-			row.root = strings.clone(mount_field(entry.root), temp) or { return nil, false }
-			// A partial root cannot safely delimit the enclosing share.
-			if row.root == "" || len(row.root) >= len(entry.root) - 1 do return nil, false
-			row.kind  = strings.clone(mount_field(entry.kind), temp) or { return nil, false }
-			row.local = entry.flags & MNT_LOCAL != 0
-			if row.local || (row.kind != "smbfs" && row.kind != "nfs" && row.kind != "nfs4") do continue
-
-			source := mount_field(entry.source)
-			// A source that fills the field can be truncated even when it ends in NUL.
-			if len(source) >= len(entry.source) - 1 do continue
-			row.source = strings.clone(source, temp) or { return nil, false }
-		}
-
-		return rows, true
+		// A full buffer can mean that the kernel omitted records. Never combine partial reads.
+		if count < capacity do return buffer[:count], true
 	}
 
 	return nil, false
 }
 
-@(private = "file")
-mount_field :: proc(field: []u8) -> string {
-	for byte, i in field {
-		if byte == 0 do return string(field[:i])
+// The returned shares own their strings. No mount lookup occurs here.
+shares_from_mounts :: proc(records: []darwin.File_System_Status, allocator: Allocator = context.allocator) -> []Share {
+	rows := mount_rows(records) or { return nil }
+	return mount_shares(rows, allocator)
+}
+
+@(private)
+mount_snapshot :: proc() -> (rows: []Mount_Row, ok: bool) {
+	records := mount_table() or_return
+	return mount_rows(records)
+}
+
+// Borrow fields from the same table. Local and unknown mounts still delimit enclosing shares.
+@(private)
+mount_rows :: proc(records: []darwin.File_System_Status) -> (rows: []Mount_Row, ok: bool) {
+	if base.on_interface_thread() do return nil, false
+	rows = memory.make_slice(Mount_Row, len(records), context.temp_allocator) or { return nil, false }
+
+	for &entry, i in records {
+		row     := &rows[i]
+		row.root = mount_field(entry.f_mntonname)
+		// A partial root cannot safely delimit the enclosing share.
+		if row.root == "" || len(row.root) >= len(entry.f_mntonname) - 1 do return nil, false
+		row.kind   = mount_field(entry.f_fstypename)
+		row.local  = entry.f_flags & darwin.MNT_LOCAL != 0
+		row.hidden = entry.f_flags & darwin.MNT_DONTBROWSE != 0
+		if row.local || (row.kind != "smbfs" && row.kind != "nfs" && row.kind != "nfs4") do continue
+		source := mount_field(entry.f_mntfromname)
+		// A source that fills the field can be truncated even when it ends in NUL.
+		if len(source) < len(entry.f_mntfromname) - 1 { row.source = source }
 	}
 
-	return string(field)
+	return rows, true
+}
+
+@(private = "file")
+mount_field :: proc(field: []i8) -> string {
+	// Darwin uses signed char. Reinterpret the bytes so UTF-8 continuation bytes stay intact.
+	return bytes.cstring_at(memory.slice_to_bytes(field), 0) or_else ""
 }

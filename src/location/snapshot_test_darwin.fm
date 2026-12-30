@@ -4,6 +4,7 @@
 
 #import "std:testing"
 #import "std:threads"
+#import "std:sys/darwin"
 
 @(test)
 location_snapshot_local_root :: proc(t: ^testing.T) {
@@ -13,11 +14,14 @@ location_snapshot_local_root :: proc(t: ^testing.T) {
 	}
 	result: Result
 	worker := threads.create_and_start_with_poly_data(&result, proc(result: ^Result) {
-			rows, ok := mount_snapshot()
-			result.ok = ok
+			records, ok := mount_table()
+			if !ok do return
+			rows, projected := mount_rows(records)
+			result.ok        = projected && len(rows) == len(records)
 
-			for row in rows {
-				if row.root == "/" && row.local && row.kind != "" && row.source == "" {
+			for row, i in rows {
+				if row.root == "/" && row.local && row.kind != "" && row.source == "" &&
+				records[i].f_flags & darwin.MNT_LOCAL != 0 {
 					result.local_root = true
 					break
 				}
@@ -28,4 +32,103 @@ location_snapshot_local_root :: proc(t: ^testing.T) {
 	threads.destroy(worker)
 	testing.expect(t, result.ok, "read the cached mount table")
 	testing.expect(t, result.local_root, "find the local root with its file system type and no source")
+}
+
+@(private = "file")
+mount_test_field :: proc(field: []i8, text: string) {
+	copy(transmute([]u8) field, transmute([]u8) text)
+}
+
+@(test)
+location_shares_use_the_supplied_table :: proc(t: ^testing.T) {
+	// A hidden disk inside a share must remain a boundary for both consumers.
+	records := []darwin.File_System_Status {{}, {f_flags = darwin.MNT_LOCAL | darwin.MNT_DONTBROWSE}, {}}
+	remote, disk, export := &records[0], &records[1], &records[2]
+	mount_test_field(remote.f_fstypename, "smbfs")
+	mount_test_field(remote.f_mntonname, "/Volumes/Équipe")
+	mount_test_field(remote.f_mntfromname, "//anne@files.invalid/Équipe")
+	mount_test_field(disk.f_fstypename, "apfs")
+	mount_test_field(disk.f_mntonname, "/Volumes/Équipe/Privé")
+	mount_test_field(export.f_fstypename, "nfs")
+	mount_test_field(export.f_mntonname, "/private/資料")
+	mount_test_field(export.f_mntfromname, "files.invalid:/資料")
+	rows, ok := mount_rows(records)
+	if !testing.expect(t, ok && len(rows) == len(records)) do return
+	testing.expect(t, rows[1].local && rows[1].root == "/Volumes/Équipe/Privé")
+	_, _, found := mount_reverse(rows, "/Volumes/Équipe/Privé/x")
+	testing.expect(t, !found, "a hidden local mount blocks the parent share")
+	list := shares_from_mounts(records)
+	defer shares_destroy(list)
+	if !testing.expect_value(t, len(list), 2) do return
+	testing.expect_value(t, disk.f_flags, darwin.MNT_LOCAL | darwin.MNT_DONTBROWSE)
+
+	// The caller can discard the table before the interface uses the shares.
+	for &record in records { record = {} }
+
+	testing.expect_value(t, list[0].path, "/Volumes/Équipe")
+	testing.expect_value(t, list[0].uri, "smb://anne@files.invalid/%C3%89quipe")
+	testing.expect_value(t, list[0].label, "Équipe on files.invalid")
+	testing.expect_value(t, list[1].path, "/private/資料")
+	testing.expect_value(t, list[1].uri, "nfs://files.invalid/%E8%B3%87%E6%96%99")
+	testing.expect(t, len(shares_from_mounts(nil)) == 0, "an empty table does not trigger a system read")
+}
+
+@(test)
+location_hidden_share_remains_an_explicit_mount :: proc(t: ^testing.T) {
+	records       := []darwin.File_System_Status {{}, {f_flags = darwin.MNT_DONTBROWSE}}
+	parent, child := &records[0], &records[1]
+	mount_test_field(parent.f_fstypename, "smbfs")
+	mount_test_field(parent.f_mntonname, "/Volumes/Team")
+	mount_test_field(parent.f_mntfromname, "//files.invalid/Team")
+	mount_test_field(child.f_fstypename, "nfs")
+	mount_test_field(child.f_mntonname, "/Volumes/Team/Archive")
+	mount_test_field(child.f_mntfromname, "vault.invalid:/export")
+
+	list := shares_from_mounts(records)
+	defer shares_destroy(list)
+	if !testing.expect_value(t, len(list), 1) do return
+	testing.expect_value(t, list[0].path, "/Volumes/Team")
+	rows, ok := mount_rows(records)
+	if !testing.expect(t, ok) do return
+	local :: "/Volumes/Team/Archive/item"
+	remote :: "nfs://vault.invalid/export/item"
+	testing.expect_value(t, mount_display(rows, local, context.temp_allocator), remote)
+	u, _         := uri_parse(remote)
+	path, status := mount_lookup(rows, u)
+	testing.expect(t, status == .None && path == local, "explicit lookup reaches the hidden export")
+	outer, _   := uri_parse("smb://files.invalid/Team/Archive/item")
+	_, blocked := mount_lookup(rows, outer)
+	testing.expect_value(t, blocked, Error.Unsupported)
+
+	// Visibility belongs to each mount. Hiding the parent must not hide a visible child.
+	parent.f_flags, child.f_flags = darwin.MNT_DONTBROWSE, 0
+	visible := shares_from_mounts(records)
+	defer shares_destroy(visible)
+	if !testing.expect_value(t, len(visible), 1) do return
+	testing.expect_value(t, visible[0].path, "/Volumes/Team/Archive")
+}
+
+@(test)
+location_truncated_fields_do_not_expose_shares :: proc(t: ^testing.T) {
+	records := []darwin.File_System_Status {{}}
+	entry   := &records[0]
+	mount_test_field(entry.f_fstypename, "smbfs")
+	mount_test_field(entry.f_mntonname, "/Volumes/Archive")
+
+	// A final NUL does not prove that the kernel had room for the entire name.
+	for &c in entry.f_mntfromname[:len(entry.f_mntfromname) - 1] { c = 'x' }
+
+	mount_test_field(entry.f_mntfromname, "//files.invalid/")
+	rows, ok := mount_rows(records)
+	testing.expect(t, ok && len(rows) == 1 && rows[0].source == "" && rows[0].root == "/Volumes/Archive")
+	testing.expect(t, len(shares_from_mounts(records)) == 0)
+	entry.f_mntfromname[len(entry.f_mntfromname) - 1] = 'x'
+	unterminated, valid := mount_rows(records)
+	testing.expect(t, valid && len(unterminated) == 1 && unterminated[0].source == "", "ignore a source without a terminator")
+
+	for &c in entry.f_mntonname[:len(entry.f_mntonname) - 1] { c = 'x' }
+
+	entry.f_mntonname[0] = '/'
+	_, complete         := mount_rows(records)
+	testing.expect(t, !complete, "a partial root invalidates the projection")
 }

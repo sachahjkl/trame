@@ -34,6 +34,19 @@ Use `trame:location` on a worker. `shares`, `share_root`, `display` and network 
 They do not contact servers, check file existence or search `/Volumes`. A share mounted elsewhere works the same way.
 Local disks and other filesystems stop the search at their mount points.
 
+On macOS, use `location.mount_table()` when Storage and Network need the same records.
+Call it on a worker. It returns `(records: []darwin.File_System_Status, ok: bool)` from `std:sys/darwin`.
+If `ok` is false, discard the result. The worker retries a full buffer and refuses an incomplete table.
+The slice borrows `context.temp_allocator`. Read disk flags and identifiers before resetting that allocator.
+Keep hidden and local records for disk checks. Never log the raw table or send it to the interface.
+
+On the same worker, call `location.shares_from_mounts(records, allocator)` with the complete slice.
+It reads no files and makes no second mount query. It returns `[]location.Share` in the supplied allocator.
+Both `shares` and `shares_from_mounts` omit mounts marked `MNT_DONTBROWSE`.
+An explicit path or URI still reaches a hidden share. A parent share cannot cross into it.
+The default is `context.allocator`. Keep that allocator alive until `location.shares_destroy(list, allocator)`.
+A truncated mount point invalidates the share list. A truncated source hides the share but preserves its mount boundary.
+
 - `resolve` accepts paths, `file:///path` and `file://localhost/path` without reading the table.
 - For SMB, use `smb://[account@]host[:port]/share[/path]`. For NFS, use `nfs://host/export[/path]`. Put IPv6 addresses in brackets.
 - Scheme and host comparisons ignore ASCII case. Account, explicit port and decoded path components must match.

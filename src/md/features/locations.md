@@ -8,6 +8,13 @@ classeur wrote it; the file picker needs it too, so it is the toolkit's. The fil
 ## Decisions
 
 - **On macOS the mount table defines identity.** Read `getfsstat` with `MNT_NOWAIT` on a worker.
+  Storage and Network must describe the same instant. Read one complete table into the worker's temporary allocator.
+  Storage needs all records, even hidden mounts. Network borrows the same records and owns only the resulting shares.
+  `MNT_DONTBROWSE` affects listing alone. A hidden share remains reachable by explicit URI and still hides
+  the corresponding subtree of its parent mount.
+  Keep the raw table on the worker because mount sources can identify accounts.
+  Formula owns the Darwin filesystem ABI. The folder watcher uses `fstatfs` on its open descriptor so a path
+  replacement cannot change the filesystem it checks.
   Keep local and unrecognized records as boundaries. A local volume can hide a directory of an enclosing share.
   Never infer a share from a name under `/Volumes`, stat the share, or ask a server to identify itself.
   Match decoded path components exactly, including case. Prefer the longest mount and export prefixes.
