@@ -8,6 +8,7 @@ An integrated title bar follows the macOS double-click setting. Fill uses the vi
 
 On the AppKit thread, `platform.darwin_ordered_windows(nil)` counts visible normal Trame windows, including covered windows.
 Pass a `[]^platform.Window` to get the number written in front-to-back order. Panels and minimized windows are excluded.
+A zero-length slice of an existing buffer writes no entries and returns zero.
 Use the returned count. Window order can change between calls.
 Read the returned events for the window passed to `platform.poll_events`.
 
