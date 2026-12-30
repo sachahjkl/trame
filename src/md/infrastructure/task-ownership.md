@@ -1,5 +1,10 @@
 # Task ownership in a pool
 
+A worker that publishes a result outside the post queue must still wake its State. Another worker can hold
+the link lock just to check the destination. That check will never wake the State. Enter the same counted
+publication section as a reply, then release the lock before invoking the wake callback. A full ring already
+has work to drain. Closing the destination prevents new publications and waits for existing ones to leave.
+
 Each accepted `add` or `submit` carries its own discard callback with its work and data. A pool can hold tasks from
 unrelated producers. A pool-wide callback cannot know the type of every payload. A refusal transfers no ownership.
 

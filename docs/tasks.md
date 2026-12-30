@@ -49,6 +49,7 @@ A thread of the program's own (a reader that lives as long as a child, [terminal
 |---|---|
 | `task_link(s) -> ^Task_Box` | On the interface thread, get a counted link that outlives `s`. If allocation fails, the call returns `nil`. |
 | `task_link_release(link)` | Release a link once, from any thread. |
+| `task_link_wake(link)` | After publishing a result on a worker, ask the State to drain. This does not wait for queue space. A disconnected link does nothing. |
 | `task_reply_reserve(link) -> ^Task_Reply` | From any thread, reserve storage for one reply. A nil result refuses the reservation. |
 | `task_reply_post(reply, done, data, lost = nil) -> bool` | Consume the reservation from any thread. `false` means refusal and `lost(data)` has run if supplied. `true` means admission. If the State closes before delivery, `lost(data)` replaces `done(data, 0)`. |
 | `task_reply_release(reply)` | From any thread, consume an unused reservation. No callback runs. |
