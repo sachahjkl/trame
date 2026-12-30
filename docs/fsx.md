@@ -4,6 +4,9 @@
 reading part of a file while another thread replaces it, and managing directories, the same on Windows and POSIX
 (`fsx_windows.fm`, `fsx_unix.fm`).
 
+Local paths use the host file system's syntax. On POSIX, `alias\file` is one name.
+If that link points to `target`, `write_atomic` with `follow` writes to `target` beside the link.
+
 The interface is platform-neutral: paths are plain strings, data is `[]byte`, a directory entry is `Dir_File`, a path's
 kind is the opaque `Path_Kind`, and a file's modification time is an opaque `i64` stamp that is only ever compared to
 another stamp. No Windows or POSIX type crosses the boundary, so another platform plugs in under `fsx_<os>.fm` without
@@ -72,7 +75,7 @@ if !fsx.writer_open(&w, path) { return }          // <path>.<pid>.<id>.part, bes
 for chunk in chunks {
 	if !fsx.writer_append(&w, chunk) { break }      // false: the write failed; the commit refuses
 }
-ok := fsx.writer_commit(&w, flush = true)         // renamed over path (replace); false: path as it was, the part gone
+ok := fsx.writer_commit(&w, flush = true)         // replace the target and sync its parent
 fsx.writer_abort(&w)                              // instead of the commit: the part removed, path as it was
 ```
 
@@ -84,8 +87,9 @@ rename never crosses a disk; its name ends with `.part`, which tells a person wh
   `write_atomic`'s.
 - `writer_append(&w, bytes)`: at the end, all of it. After a failure every append and the commit return false.
   `w.written` counts the bytes appended.
-- `writer_commit(&w, flush)`: closes the file and renames it over the target (`replace`, its tries on Windows). Its
-  answer is false when an append failed, the close failed or the rename failed; the part is removed then.
+- `writer_commit(&w, flush)` closes the file and renames it over the target. If an append, file sync, close or rename
+  fails, it returns false and removes the part. On POSIX, `flush = true` also syncs the containing directory.
+  If that sync fails, the call returns false and the new file is already visible.
 - `writer_abort(&w)`: closes and removes the part. It does nothing for a writer that holds nothing, so a program may
   call it at the end of every path (after a commit too).
 - One thread uses a writer at a time. Every call blocks on the disk: call them off the interface's thread.

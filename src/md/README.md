@@ -56,6 +56,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [infrastructure/native-paths.md](infrastructure/native-paths.md): preserve local names when resolving links, creating folders and syncing directory entries.
+
 - [infrastructure/task-ownership.md](infrastructure/task-ownership.md): admission, discard and ownership across pool queues.
 - [features/drop-batches.md](features/drop-batches.md): offer identity and transfer of completed drops to a worker.
 
