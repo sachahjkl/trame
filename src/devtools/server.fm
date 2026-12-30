@@ -3,7 +3,6 @@
 sha1 :: #import "std:crypto/legacy/sha1"
 base64 :: #import "std:encoding/base"
 fmt :: #import "std:format"
-net :: #import "std:net/address"
 #import "std:strings"
 #import "std:sync"
 thread :: #import "std:threads"
@@ -27,15 +26,16 @@ time :: #import "std:temporal"
 
 @(private)
 Conn :: struct {
-	srv:    ^Server,
-	sock:   socket.Socket_Handle,
-	thread: ^thread.Thread,
-	write:  sync.Mutex,
-	closed: bool, // (under write)
-	done:   Atomic(bool), // the thread is at its end (atomic): `service` joins and frees it
-	page:   bool, // on the page's endpoint, not the browser's
-	local:  bool, // a client of this process (Local_Client): no socket, what it is sent waits in `outbox`
-	outbox: collections.Array(string), // (under write; the heap's)
+	srv:     ^Server,
+	sock:    socket.Socket_Handle,
+	thread:  ^thread.Thread,
+	write:   sync.Mutex,
+	closed:  bool, // (under write)
+	started: Atomic(bool), // the listener has published the thread handle
+	done:    Atomic(bool), // the thread is at its end (atomic): `service` joins and frees it
+	page:    bool, // on the page's endpoint, not the browser's
+	local:   bool, // a client of this process (Local_Client): no socket, what it is sent waits in `outbox`
+	outbox:  collections.Array(string), // (under write; the heap's)
 	// what it holds down, the UI thread's own: it goes up when the client goes (input_release)
 	buttons:    platform.Mouse_Buttons,
 	keys:       collections.Array(platform.Key), // (the heap's)
@@ -52,7 +52,11 @@ Local_Client :: struct { conn: ^Conn }
 start_local :: proc(win: ^platform.Window, title: string = "") -> ^Server {
 	srv := server_new(win, title)
 	if srv == nil do return nil
-	srv.id = strings.clone("local", os.heap_allocator()) or_else ""
+	srv.id = strings.clone("local", os.heap_allocator()) or {
+		stop(srv)
+		return nil
+	}
+	srv.status.store(.Ready, .Release)
 	return srv
 }
 
@@ -61,20 +65,24 @@ server_new :: proc(win: ^platform.Window, title: string) -> ^Server {
 	h   := os.heap_allocator()
 	srv := memory.new(Server, h) or_else nil
 	if srv == nil do return nil
-	srv.win  = win
-	srv.wake = platform.wake_target_acquire(win)
-	if win != nil && srv.wake == nil {
+	srv.title = strings.clone(title != "" ?title: "Trame window", h) or {
 		memory.free(srv, h)
 		return nil
 	}
-	srv.title = strings.clone(title != "" ?title: "Trame window", h) or_else ""
+	srv.win  = win
+	srv.wake = platform.wake_target_acquire(win)
+	if win != nil && srv.wake == nil {
+		memory.free(srv.title, h)
+		memory.free(srv, h)
+		return nil
+	}
 	srv.conns.allocator, srv.inbox.allocator = h, h
 	return srv
 }
 
 @(private)
 server_wake :: proc(srv: ^Server) {
-	if !srv.stopping.load(.Acquire) { platform.wake_target_signal(srv.wake) }
+	if start_status(srv) != .Stopped { platform.wake_target_signal(srv.wake) }
 }
 
 local_connect :: proc(srv: ^Server) -> Local_Client {
@@ -99,7 +107,7 @@ inbox_add :: proc(c: ^Conn, command: string) -> (wants: bool) {
 	srv := c.srv
 	sync.mutex_lock(&srv.lock)
 	defer sync.mutex_unlock(&srv.lock)
-	if srv.stopping.load(.Acquire) do return false
+	if start_status(srv) == .Stopped do return false
 	_     = collections.append(&srv.inbox, Message {conn = c, text = (strings.clone(command, os.heap_allocator()) or_else "")})
 	wants = srv.cast_dirty.load(.Acquire) || !strings.contains(command, "Page.screencastFrameAck")
 	if wants { srv.asked.store(true, .Release) }
@@ -157,6 +165,9 @@ REQUEST_TIMEOUT :: 5 * time.Second
 // accept failing for good (no descriptor left, say) must not take a core.
 @(private)
 ACCEPT_RETRY :: 50 * time.Millisecond
+// Bound shutdown without closing a descriptor a listener thread still uses.
+@(private)
+ACCEPT_POLL :: 100 * time.Millisecond
 @(private)
 READ_CHUNK_BYTES :: 16 * 1024
 // An HTTP request whose headers go past this ends the connection.
@@ -195,20 +206,50 @@ Message :: struct {
 
 @(private)
 accept_loop :: proc(srv: ^Server) {
-	for {
-		sock, _, err := (proc(_h: socket.Socket_Handle) -> (socket.Socket_Handle, struct { address: net.Ip_Address, port: int }, socket.Socket_Error) { _s, _p, _err := socket.tcp_accept(socket.Tcp_Listener { handle = _h }); return _s.handle, { address = _p.address, port = int(_p.port) }, _err })(srv.listener)
-		if srv.stopping.load(.Acquire) { if err == .None { (proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream { handle = _h }; socket.tcp_close(&_s) })(sock) }; return }
+	for start_status(srv) == .Pending { thread.sleep(time.Millisecond) }
+
+	for start_status(srv) == .Ready {
+		ready, poll_error := socket.poll_readable(srv.listener.handle, ACCEPT_POLL)
+		if poll_error != .None { thread.sleep(ACCEPT_RETRY); continue }
+		if !ready || start_status(srv) != .Ready do continue
+		stream, _, err := socket.tcp_accept_nonblocking(srv.listener)
+		if start_status(srv) != .Ready {
+			if err == .None { socket.tcp_close(&stream) }
+			return
+		}
+		if err == .Would_Block || err == .Timed_Out do continue
 		if err != .None { thread.sleep(ACCEPT_RETRY); continue }
-		c := (memory.new(Conn, os.heap_allocator()) or_else nil) // (what crosses threads comes from the heap and goes back to it)
-		c.srv, c.sock    = srv, sock
+		if socket.tcp_set_nonblocking(stream, false) != .None {
+			socket.tcp_close(&stream)
+			continue
+		}
+		c := memory.new(Conn, os.heap_allocator()) or {
+			socket.tcp_close(&stream)
+			continue
+		}
+		c.srv, c.sock    = srv, stream.handle
 		c.keys.allocator = os.heap_allocator()
-		_ = socket.tcp_set_timeout(socket.Tcp_Stream {handle = sock}, SEND_TIMEOUT)
-		_ = socket.tcp_set_timeout(socket.Tcp_Stream {handle = sock}, REQUEST_TIMEOUT)
-		// (its thread first: one that ends at once may be reaped as soon as it is in the list, which then joins it)
-		c.thread = thread.create_and_start_with_poly_data(c, conn_loop)
+		_ = socket.tcp_set_timeout(stream, SEND_TIMEOUT)
+		_ = socket.tcp_set_timeout(stream, REQUEST_TIMEOUT)
 		sync.mutex_lock(&srv.lock)
-		_ = collections.append(&srv.conns, c)
+		err_add := collections.append(&srv.conns, c)
 		sync.mutex_unlock(&srv.lock)
+		if err_add == .None {
+			c.thread = thread.create_and_start_with_poly_data(c, conn_loop)
+			if c.thread != nil {
+				c.started.store(true, .Release)
+				continue
+			}
+			sync.mutex_lock(&srv.lock)
+
+			for conn, i in collections.to_slice(&srv.conns) {
+				if conn == c { collections.unordered_remove(&srv.conns, i); break }
+			}
+
+			sync.mutex_unlock(&srv.lock)
+		}
+		socket.tcp_close(&stream)
+		memory.free(c, os.heap_allocator())
 	}
 }
 
@@ -239,11 +280,15 @@ read_exact :: proc(r: ^Reader, n: int, out: ^collections.Array(u8)) -> bool {
 
 @(private)
 conn_loop :: proc(c: ^Conn) {
+	// Reaping a completed connection requires the thread handle published by the listener.
 	defer {
 		sync.mutex_lock(&c.write)
 		c.closed = true
 		(proc(_h: socket.Socket_Handle) { _s := socket.Tcp_Stream { handle = _h }; socket.tcp_close(&_s) })(c.sock)
 		sync.mutex_unlock(&c.write)
+
+		for !c.started.load(.Acquire) { thread.sleep(time.Millisecond) }
+
 		c.done.store(true, .Release)
 		c.srv.ended.store(true, .Release)
 		server_wake(c.srv) // (the UI thread frees it)

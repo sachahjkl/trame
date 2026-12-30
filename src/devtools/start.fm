@@ -1,0 +1,238 @@
+#module devtools
+
+base64 :: #import "std:encoding/base"
+#import "std:crypto"
+fmt :: #import "std:format"
+net :: #import "std:net/address"
+#import "std:net/socket"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:text/strconv"
+thread :: #import "std:threads"
+base :: #import "../base"
+#import "../platform"
+#import "../ui"
+
+Start_Status :: enum u8 { Pending, Disabled, Ready, Refused, Stopped }
+
+// Read the current phase of an owned server. Nil has no server and reads as Disabled.
+@(nonblocking)
+start_status :: proc(srv: ^Server) -> Start_Status {
+	return srv != nil ?srv.status.load(.Acquire): .Disabled
+}
+
+// Allocate a server and copy its title off the interface thread. The caller owns every non-nil result.
+start_prepare :: proc(title: string = "") -> (^Server, Start_Status) {
+	#if TRAME_DEVTOOLS {
+		h   := os.heap_allocator()
+		job := memory.new(Start_Job, h) or { return nil, .Refused }
+		srv := server_new(nil, title)
+		if srv == nil {
+			memory.free(job, h)
+			return nil, .Refused
+		}
+		srv.start_job, job.srv = job, srv
+		job.refs.store(1, .Relaxed)
+		return srv, .Pending
+	} else {
+		return nil, .Disabled
+	}
+}
+
+// Submit a prepared server once, on the interface thread, after ui.chores starts off that thread.
+// The caller still owns it if admission fails. Repeated calls return its current phase.
+@(nonblocking)
+start_from_env_async :: proc(srv: ^Server, win: ^platform.Window) -> Start_Status {
+	#if TRAME_DEVTOOLS {
+		job, status := start_admit(srv, win)
+		if job == nil do return status
+		if !ui.chore_submit(start_async_run, job, { on_drop = start_async_drop }) {
+			job.refs.sub(1, .Relaxed)
+			job.phase.store(u32(Start_Job_Phase.Done), .Release)
+			srv.status.store(.Refused, .Release)
+			return .Refused
+		}
+		return .Pending
+	} else {
+		return .Disabled
+	}
+}
+
+@(private)
+Start_Job_Phase :: enum u32 { Prepared, Queued, Running, Done, Cancelled }
+
+@(private)
+Start_Job :: struct {
+	srv:   ^Server, // The runner can read srv only after claiming Queued.
+	phase: sync.Futex,
+	refs:  Atomic(int), // One for the server and one for the submission.
+}
+
+// Reserve the queue's reference before submission can make the job run.
+@(private, nonblocking)
+start_admit :: proc(srv: ^Server, win: ^platform.Window) -> (^Start_Job, Start_Status) {
+	status := start_status(srv)
+	if status != .Pending do return nil, status
+	job := srv.start_job
+	if job.phase.load(.Acquire) != u32(Start_Job_Phase.Prepared) do return nil, start_status(srv)
+
+	wake := platform.wake_target_acquire(win)
+	if win != nil && wake == nil {
+		srv.status.store(.Refused, .Release)
+		return nil, .Refused
+	}
+
+	srv.win, srv.wake = win, wake
+	job.refs.add(1, .Relaxed)
+	job.phase.store(u32(Start_Job_Phase.Queued), .Release)
+	return job, .Pending
+}
+
+@(private)
+start_async_run :: proc(data: rawptr) {
+	start_job_run((^Start_Job)(data), env_port)
+}
+
+@(private)
+start_job_run :: proc(job: ^Start_Job, resolve_port: proc() -> int) {
+	defer start_job_release(job)
+	if !start_job_claim(job) do return
+	defer start_job_done(job)
+	srv := job.srv
+	if start_status(srv) != .Pending do return
+	status := Start_Status.Disabled
+	if port := resolve_port(); port >= 0 { status = transport_start(srv, port) }
+	if start_publish(srv, status) { server_wake(srv) }
+}
+
+@(private)
+start_async_drop :: proc(data: rawptr) {
+	job := (^Start_Job)(data)
+	defer start_job_release(job)
+	if !start_job_claim(job) do return
+	defer start_job_done(job)
+	if start_publish(job.srv, .Refused) { server_wake(job.srv) }
+}
+
+@(private)
+start_job_claim :: proc(job: ^Start_Job) -> bool {
+	_, claimed := job.phase.compare_exchange(u32(Start_Job_Phase.Queued), u32(Start_Job_Phase.Running), .Acq_Rel, .Acquire)
+	return claimed
+}
+
+@(private)
+start_job_done :: proc(job: ^Start_Job) {
+	job.phase.store(u32(Start_Job_Phase.Done), .Release)
+	sync.futex_signal(&job.phase)
+}
+
+@(private)
+start_job_release :: proc(job: ^Start_Job) {
+	if job.refs.sub(1, .Acq_Rel) == 1 { memory.free(job, os.heap_allocator()) }
+}
+
+@(private)
+start_job_finish :: proc(job: ^Start_Job) {
+	if job == nil do return
+	phase, _ := job.phase.compare_exchange(u32(Start_Job_Phase.Queued), u32(Start_Job_Phase.Cancelled), .Acq_Rel, .Acquire)
+
+	for phase == u32(Start_Job_Phase.Running) {
+		sync.futex_wait(&job.phase, phase)
+		phase = job.phase.load(.Acquire)
+	}
+
+	start_job_release(job)
+}
+
+// Listen on 127.0.0.1:port. Return nil on failure. Port 0 selects a free port.
+start :: proc(win: ^platform.Window, port: int, title: string = "") -> ^Server {
+	srv := server_new(win, title)
+	if srv == nil do return nil
+	if transport_start(srv, port) != .Ready {
+		stop(srv)
+		return nil
+	}
+	_ = start_publish(srv, .Ready)
+	return srv
+}
+
+// Start synchronously on the port in TRAME_DEVTOOLS. A disabled build or environment returns nil.
+start_from_env :: proc(win: ^platform.Window, title: string = "") -> ^Server {
+	#if TRAME_DEVTOOLS {
+		port := env_port()
+		return port >= 0 ?start(win, port, title): nil
+	} else {
+		return nil
+	}
+}
+
+// Only unrestricted processes can accept commands from other local programs.
+@(private)
+env_port :: proc() -> int {
+	if base.restricted() do return -1
+	v := os.get_env("TRAME_DEVTOOLS", context.temp_allocator)
+	if v == "" do return -1
+	port, ok := strconv.parse_int(v)
+	return ok && port > 0 && port <= MAX_PORT ?port: DEFAULT_PORT
+}
+
+@(private)
+start_publish :: proc(srv: ^Server, status: Start_Status) -> bool {
+	_, published := srv.status.compare_exchange(.Pending, status, .Acq_Rel, .Acquire)
+	if published && status == .Ready {
+		_ = os.write_standard_error(fmt.temp("devtools: listening on ws://127.0.0.1:{}/devtools/page/{} (http://127.0.0.1:{}/json/list)\n", srv.port, srv.id, srv.port))
+	}
+	return published
+}
+
+@(private)
+start_thread :: proc(srv: ^Server, run: proc(^Server)) -> ^thread.Thread {
+	return thread.create_and_start_with_poly_data(srv, run)
+}
+
+@(private)
+transport_start :: proc(srv: ^Server, port: int, launch: proc(server: ^Server, run: proc(^Server)) -> ^thread.Thread = start_thread) -> Start_Status {
+	if start_status(srv) != .Pending do return .Stopped
+	if port < 0 || port > MAX_PORT do return .Refused
+
+	raw: [TARGET_ID_BYTES]u8
+	crypto.rand_bytes(raw)
+	srv.id = base64.hex_encode(raw, false, os.heap_allocator()) or {
+		_ = os.write_standard_error("devtools: cannot allocate target ID\n")
+		return .Refused
+	}
+
+	listener, err := socket.tcp_listen(net.Socket_Address {address = net.IP4_LOOPBACK, port = u16(port)})
+	if err != .None {
+		_ = os.write_standard_error(fmt.temp("devtools: cannot listen on 127.0.0.1:{} ({})\n", port, int(err)))
+		return .Refused
+	}
+	defer if srv.accepter == nil {
+		socket.listener_close(&listener)
+		srv.listener = {}
+	}
+	if mode_error := socket.listener_set_nonblocking(&listener, true); mode_error != .None {
+		_ = os.write_standard_error(fmt.temp("devtools: cannot set the listener mode ({})\n", int(mode_error)))
+		return .Refused
+	}
+	bound, address_error := socket.tcp_local_address(listener)
+	if address_error != .None {
+		_ = os.write_standard_error(fmt.temp("devtools: cannot read the loopback port ({})\n", int(address_error)))
+		return .Refused
+	}
+	srv.port, srv.listener = int(bound.port), listener
+
+	if start_status(srv) != .Pending do return .Stopped
+	srv.ticking = launch(srv, ticker)
+	if srv.ticking == nil {
+		_ = os.write_standard_error("devtools: cannot start the ticker\n")
+		return .Refused
+	}
+	srv.accepter = launch(srv, accept_loop)
+	if srv.accepter == nil {
+		_ = os.write_standard_error("devtools: cannot start the listener thread\n")
+		return .Refused
+	}
+	return .Ready
+}

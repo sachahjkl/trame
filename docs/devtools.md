@@ -7,23 +7,50 @@ go straight into its queue (`platform.inject_event`), as the system's would.
 
 ## In an application
 
+Prepare the server and start `ui.chores()` off the interface thread. Transfer the prepared server to the interface
+thread. After creating the window, call `start_from_env_async`. It retains the window's wake target and submits a chore
+without allocating or waiting.
+
 ```formula
 #import "trame:devtools"
 
-srv := devtools.start_from_env(win, "My app")   // TRAME_DEVTOOLS=9222 in the environment, else nil
-defer devtools.stop(srv)
+// Off the interface thread:
+srv, _ := devtools.start_prepare("My app")
 
-// each frame, before poll_events and begin_build:
+// On the interface thread, once the chores and window are ready:
+_ = devtools.start_from_env_async(srv, win)
+
+// Each frame, before poll_events and begin_build:
 devtools.service(srv, &ui_state, &renderer)
 ```
 
-`start(win, port, title)` starts it on a port of your choosing. With nil (the variable unset) `service` and `stop` do
-nothing, so the calls stay in a release build.
+`start_prepare` returns nil with `.Disabled` if the build excludes the endpoint. If allocation fails, it returns nil
+with `.Refused`. A successful preparation returns a server and `.Pending`. The caller owns that server until shutdown,
+even if it never submits the server or admission fails.
+
+`start_from_env_async` returns `.Pending` for an accepted submission or `.Refused` if the queue or wake target is
+unavailable. Call it once for a prepared server. A repeated call returns the current phase without submitting work.
+`start_status(srv)` reads the current phase without waiting:
+
+| Phase | Meaning |
+|---|---|
+| `.Pending` | Prepared or starting. |
+| `.Disabled` | `TRAME_DEVTOOLS` is unset or empty, or the execution context is restricted. A nil server also reads as disabled. |
+| `.Ready` | The transport is listening on loopback. |
+| `.Refused` | Admission failed, the queue dropped the chore, or the transport failed to start. |
+| `.Stopped` | `stop_begin` detached the server from the interface. |
+
+Call `service` from the first frame. It acts only when the server is ready. While the server is pending, use only
+`start_status`, `service` or the shutdown calls after admission.
+
+`start_from_env(win, title)` remains available for synchronous startup. It reads `TRAME_DEVTOOLS` as a port and returns
+nil if the endpoint is disabled or startup fails. `start(win, port, title)` listens on the port you choose.
+`start_local(win, title)` starts a server for in-process clients without opening a socket. Both return ready servers on success.
 
 The endpoint is in a build when `TRAME_DEVTOOLS` (the define, `#config(TRAME_DEVTOOLS, #config(DEBUG, false) || #config(TEST, false))`) is
 true: a `-debug` build and a test have it; a release build does not, unless it is built with
-`-define:TRAME_DEVTOOLS=true`. Without it `start_from_env` returns nil whatever the environment says, and `service` and
-`stop` do nothing: none of the server is linked (350 KB less, Linux, `-o:speed`; [builds.md](builds.md)). A tool that
+`-define:TRAME_DEVTOOLS=true`. Without it `start_prepare` and `start_from_env` return nil whatever the environment says,
+and `service` does nothing. A tool that
 drives a release build over CDP builds it with the define: `trame build` does for the examples (`trame cdp`, `trame screenshots`),
 a program's tool with `toolbox.Feature.Devtools` in its `Project.features` ([toolbox.md](toolbox.md)). `start` and
 `start_local` are not gated: a program that calls them has the server. The debug window ([debug.md](debug.md)) is not
@@ -36,11 +63,15 @@ the clients' edits, highlight and accessibility tree end with it. What a client 
 1. After the last call to `service`, call `stop_begin(srv, &ui_state)` on the interface thread.
 2. Transfer `srv` to one worker. Call `stop_finish(srv)` once on that worker.
 
+Run both phases for every non-nil server. Finish before stopping the chores pool, even after a refusal or if you
+never submitted the server.
+
 Keep the window and any state you pass alive until `stop_begin` returns. Pass nil for a state that does not need cleanup.
 You can destroy the state, renderer and window as soon as `stop_begin` returns. The server queues releases for input
 already held and discards deferred presses, commands and callbacks. It abandons any pending renderer capture.
-`stop_begin` does no socket I/O and waits for no worker. `stop_finish` drains the encoders, closes connections and frees
-the server with the process allocator. Do not use the server or its local clients after handing it to the worker.
+`stop_begin` does no socket I/O and waits for no worker. `stop_finish` cancels queued startup or waits for startup
+already in progress. It drains the encoders, closes connections and frees the server with the process allocator.
+Do not use the server or its local clients after handing it to the worker.
 
 Use `stop(srv, state)` for synchronous shutdown. It runs both phases on the calling thread.
 Both phases accept nil, including when `start_from_env` is disabled.

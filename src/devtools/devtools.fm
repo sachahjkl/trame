@@ -1,10 +1,8 @@
 // A Chrome DevTools Protocol endpoint for a toolkit window: tools drive the interface as they would a browser page,
 // with the standard protocol, no mouse or keyboard of the machine involved (docs/devtools.md).
 //
-//   srv := devtools.start_from_env(win, "My app")   // TRAME_DEVTOOLS=9222 in the environment, else nil (nothing)
-//   defer devtools.stop(srv)
-//   each frame, before poll_events and begin_build:
-//   devtools.service(srv, &ui_state, &renderer)
+// Prepare before UI startup so allocation never delays a frame. The worker checks TRAME_DEVTOOLS.
+// The owner must detach and finish every prepared server, even if admission fails (docs/devtools.md).
 //
 // Standard domains: Input.dispatchMouseEvent / dispatchKeyEvent / insertText (injected into the window's queue),
 // Page.captureScreenshot (the renderer's capture, PNG), Page.getLayoutMetrics, Accessibility.getFullAXTree, Browser /
@@ -14,13 +12,10 @@
 #module devtools
 
 base64 :: #import "std:encoding/base"
-#import "std:crypto"
-hex :: #import "std:encoding/base"
 #import "std:encoding/json"
 fmt :: #import "std:format"
 #import "std:hash"
 #import "std:math"
-net :: #import "std:net/address"
 #import "std:slice"
 #import "std:os"
 #import "std:text/strconv"
@@ -40,8 +35,7 @@ png :: #import "../png"
 
 VERSION :: ui.VERSION
 
-// Whether start_from_env, service and stop do anything: a release build of a program that does not ask for the endpoint
-// (-define:TRAME_DEVTOOLS=true) links none of the server (350 KB, Linux, -o:speed). Debug builds and tests have it.
+// The environment-based entry points and service use this define. Debug builds and tests enable it by default.
 TRAME_DEVTOOLS :: #config(TRAME_DEVTOOLS, #config(DEBUG, false) || #config(TEST, false))
 
 // The protocol's error codes (JSON-RPC's).
@@ -73,12 +67,13 @@ Server :: struct {
 	wake:       platform.Wake_Target, // the transport owns a reference independent of win
 	title:      string,
 	id:         string,
-	listener:   socket.Socket_Handle,
+	listener:   socket.Tcp_Listener,
 	accepter:   ^thread.Thread,
+	start_job:  ^Start_Job,
+	status:     Atomic(Start_Status),
 	lock:       sync.Mutex,
 	inbox:      collections.Array(Message), // commands from the connections (under lock)
 	conns:      collections.Array(^Conn), // (under lock)
-	stopping:   Atomic(bool),
 	ticking:    ^thread.Thread,
 	waiting:    Atomic(int), // len(waits), for the ticker (atomic)
 	asked:      Atomic(bool), // a command in the inbox wants a frame (under lock; the ticker reads it, atomic)
@@ -140,45 +135,6 @@ reply :: proc(to: Reply_To, result: string) {
 @(private)
 conn_gone :: proc(c: ^Conn) -> bool { return c.done.load(.Acquire) }
 
-// Listens on 127.0.0.1:port. nil when the port cannot be had.
-start :: proc(win: ^platform.Window, port: int, title: string = "") -> ^Server {
-	listener := socket.tcp_listen(net.Socket_Address { address = net.IP4_LOOPBACK, port = u16(port) }, 128) or err { _ = os.write_standard_error(fmt.to_string("devtools: cannot listen on 127.0.0.1:{} ({})\n", port, int(err))); return nil }
-	srv      := server_new(win, title)
-	if srv == nil { devtools_close_handle(listener.handle); return nil }
-	srv.port, srv.listener = port, listener.handle
-	// (not to be guessed: the WebSocket's path needs it, and what serves it to a browser's page is refused)
-	raw: [TARGET_ID_BYTES]u8
-	crypto.rand_bytes(raw)
-	srv.id       = devtools_hex_encode(raw, os.heap_allocator())
-	srv.accepter = thread.create_and_start_with_poly_data(srv, accept_loop)
-	srv.ticking  = thread.create_and_start_with_poly_data(srv, ticker)
-	_ = os.write_standard_error(fmt.to_string("devtools: listening on ws://127.0.0.1:{}/devtools/page/{} (http://127.0.0.1:{}/json/list)\n", port, srv.id, port))
-	return srv
-}
-
-// TRAME_DEVTOOLS=<port> in the environment: start on it; else nil (service and stop do nothing with nil). Always nil in a
-// build without the endpoint (the define TRAME_DEVTOOLS false: a release build's default).
-start_from_env :: proc(win: ^platform.Window, title: string = "") -> ^Server {
-	// (the port takes commands from any program of the user, and TRAME_DEVTOOLS is the user's to set: never in a
-	// process with an administrator's rights; base.restricted)
-	if base.restricted() do return nil
-	#if TRAME_DEVTOOLS {
-		port := env_port()
-		return port > 0 ?start(win, port, title): nil
-	} else {
-		return nil
-	}
-}
-
-// The port TRAME_DEVTOOLS names in the environment (DEFAULT_PORT for another value), 0 when it is not set.
-@(private)
-env_port :: proc() -> int {
-	v := os.get_env("TRAME_DEVTOOLS", context.temp_allocator)
-	if v == "" do return 0
-	port, ok := strconv.parse_int(v)
-	return ok && port > 0 && port <= MAX_PORT ?port: DEFAULT_PORT
-}
-
 // Synchronous shutdown. Call on the interface thread after the last service call.
 stop :: proc(srv: ^Server, s: ^ui.State = nil) {
 	stop_begin(srv, s)
@@ -187,90 +143,82 @@ stop :: proc(srv: ^Server, s: ^ui.State = nil) {
 
 // Detach from the interface after the last frame. Pass the live state to remove the client's edits and accessibility capture.
 stop_begin :: proc(srv: ^Server, s: ^ui.State = nil) {
-	#if TRAME_DEVTOOLS {
-		if srv == nil || srv.stopping.exchange(true, .Acq_Rel) do return
+	if srv == nil || srv.status.exchange(.Stopped, .Acq_Rel) == .Stopped do return
 
-		if srv.win != nil {
-			// Only the first release can belong to a press that already reached the window.
-			if srv.later.count > 0 && srv.later.data[0].kind == .Mouse_Release {
-				_ = collections.append(&srv.win.injected, srv.later.data[0])
-			}
-
-			for c := srv.input; c != nil; c = c.input_next { input_release(srv, c, wake = false) }
+	if srv.win != nil {
+		// Only the first release can belong to a press that already reached the window.
+		if srv.later.count > 0 && srv.later.data[0].kind == .Mouse_Release {
+			_ = collections.append(&srv.win.injected, srv.later.data[0])
 		}
-		if s != nil && srv.captured == s { ui.a11y_capture(s, false) }
-		srv.win, srv.captured, srv.input = nil, nil, nil
-		render.capture_abandon(nil, &srv.capture)
-		dom_destroy(srv, s)
 
-		for w in collections.to_slice(&srv.captures) { release(w.to) }
-
-		collections.destroy(&srv.captures)
-
-		for w in collections.to_slice(&srv.waits) { wait_free(w) }
-
-		collections.destroy(&srv.waits)
-		collections.destroy(&srv.later)
-		// In-flight casts have their own reply data and keep their session until the encoder finishes.
-		release(srv.screencast.to)
-		srv.screencast = {}
-		rec_destroy(&srv.rec)
-		layout_clear(&srv.layout)
-		demos_destroy(srv)
+		for c := srv.input; c != nil; c = c.input_next { input_release(srv, c, wake = false) }
 	}
+	if s != nil && srv.captured == s { ui.a11y_capture(s, false) }
+	srv.win, srv.captured, srv.input = nil, nil, nil
+	render.capture_abandon(nil, &srv.capture)
+	dom_destroy(srv, s)
+
+	for w in collections.to_slice(&srv.captures) { release(w.to) }
+
+	collections.destroy(&srv.captures)
+
+	for w in collections.to_slice(&srv.waits) { wait_free(w) }
+
+	collections.destroy(&srv.waits)
+	collections.destroy(&srv.later)
+	// In-flight casts have their own reply data and keep their session until the encoder finishes.
+	release(srv.screencast.to)
+	srv.screencast = {}
+	rec_destroy(&srv.rec)
+	layout_clear(&srv.layout)
+	demos_destroy(srv)
 }
 
 // Consume a detached server. Call once, from its exclusive owner, after stop_begin returns.
 stop_finish :: proc(srv: ^Server) {
-	#if TRAME_DEVTOOLS {
-		if srv == nil do return
-		assert(srv.stopping.load(.Acquire))
-		if srv.accepter != nil { // (start_local has neither)
-			devtools_close_handle(srv.listener)
-			// (accept may not return on a closed socket everywhere: a connection to ourselves unblocks it)
-			if wake_sock, err := socket.tcp_connect(net.Socket_Address { address = net.IP4_LOOPBACK, port = u16(srv.port) }); err == .None {
-				socket.tcp_close(&wake_sock)
-			}
-			thread.join(srv.accepter)
-			thread.destroy(srv.accepter)
-		}
-		if srv.ticking != nil {
-			thread.join(srv.ticking)
-			thread.destroy(srv.ticking)
-		}
-		conns := collections.to_slice(&srv.conns)
-
-		for srv.encoding.load(.Acquire) > 0 { thread.sleep(time.Millisecond) } // (they answer on the connections)
-
-		// (shut down, not closed: the thread reading it closes it, and a closed socket's number can be another's by now)
-		for c in conns {
-			if c.local do continue
-			sync.mutex_lock(&c.write)
-			if !c.closed { _ = socket.shutdown(socket.Tcp_Stream { handle = c.sock }, .Both) }
-			sync.mutex_unlock(&c.write)
-		}
-
-		for c in conns { conn_free(c) }
-
-		collections.destroy(&srv.conns)
-
-		for m in collections.to_slice(&srv.inbox) { memory.free(m.text, os.heap_allocator()) }
-
-		collections.destroy(&srv.inbox)
-		platform.wake_target_release(srv.wake)
-
-		h := os.heap_allocator()
-		memory.free(srv.title, h)
-		memory.free(srv.id, h)
-		memory.free(srv, h)
+	if srv == nil do return
+	assert(start_status(srv) == .Stopped)
+	start_job_finish(srv.start_job)
+	if srv.accepter != nil { // (start_local has neither)
+		// The listener polls with a bound. Keep its descriptor live until its thread exits.
+		thread.destroy(srv.accepter)
+		socket.listener_close(&srv.listener)
 	}
+	if srv.ticking != nil {
+		thread.destroy(srv.ticking)
+	}
+	conns := collections.to_slice(&srv.conns)
+
+	for srv.encoding.load(.Acquire) > 0 { thread.sleep(time.Millisecond) } // (they answer on the connections)
+
+	// (shut down, not closed: the thread reading it closes it, and a closed socket's number can be another's by now)
+	for c in conns {
+		if c.local do continue
+		sync.mutex_lock(&c.write)
+		if !c.closed { _ = socket.shutdown(socket.Tcp_Stream { handle = c.sock }, .Both) }
+		sync.mutex_unlock(&c.write)
+	}
+
+	for c in conns { conn_free(c) }
+
+	collections.destroy(&srv.conns)
+
+	for m in collections.to_slice(&srv.inbox) { memory.free(m.text, os.heap_allocator()) }
+
+	collections.destroy(&srv.inbox)
+	platform.wake_target_release(srv.wake)
+
+	h := os.heap_allocator()
+	memory.free(srv.title, h)
+	memory.free(srv.id, h)
+	memory.free(srv, h)
 }
 
 // Each frame, before poll_events and begin_build (the tree read is the last build's, its memory still alive): the
 // commands that came in are carried out, input injected into the window's queue for this frame.
 service :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 	#if TRAME_DEVTOOLS {
-		if srv == nil || srv.stopping.load(.Acquire) do return
+		if start_status(srv) != .Ready do return
 		ended := srv.ended.exchange(false, .Acq_Rel) // (before anything looks at the connections: one that ends after this is seen next time)
 		// (first: the time between frames is the program's rhythm, and a frame that reads a capture back is not late for it)
 		if s != nil { metrics_sample(srv, s) }
@@ -1307,18 +1255,6 @@ encode_run :: proc(j: Encode_Job) {
 
 @(private)
 encode_rune :: proc(r: rune) -> ([4]u8, int) { return utf8.encode_rune(r) }
-
-@(private = "file")
-devtools_close_handle :: proc(h: socket.Socket_Handle) {
-	s := socket.Tcp_Stream {handle = h}
-	socket.tcp_close(&s)
-}
-
-@(private = "file")
-devtools_hex_encode :: proc(src: []u8, allocator: Allocator) -> string {
-	out := hex.hex_encode(src, false, allocator) or { return "" }
-	return out
-}
 
 @(private = "file")
 devtools_base64_encode :: proc(allocator: Allocator, src: []u8) -> string {

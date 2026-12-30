@@ -8,6 +8,21 @@ Keep screenshot requests in the server until admission succeeds. On refusal, dis
 the same rectangle through the normal capture loop. A stopped server can release the pending requests.
 For a screencast, restore the ready phase and retry the same frame number. No client can acknowledge an unsent frame.
 
+## Asynchronous startup
+
+A worker prepares the server, startup job and title before the interface thread admits startup. Admission only
+retains the window's prepared wake target and submits a chore. The worker checks the execution context and
+environment, creates the target ID, binds loopback and launches the transport. The worker never reads the window.
+
+The server starts pending. Only a fully started transport can publish ready. A compare-and-exchange
+allows shutdown to win against any startup result. Until ready, service leaves all commands and interface state alone.
+A dropped chore publishes refusal unless shutdown already won.
+
+The caller owns every prepared server, including one it never submits. The queue and the server own separate
+references to the startup job after admission. Shutdown can cancel an unclaimed job without waiting for the queue.
+If the job already claimed the server, shutdown waits on the worker until its last access.
+This keeps the server and wake target alive without requiring the queue to run before shutdown can finish.
+
 ## Split shutdown
 
 The interface thread closes command admission after the last frame. Only this thread can release held input,

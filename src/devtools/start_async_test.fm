@@ -1,0 +1,169 @@
+#module devtools
+
+net :: #import "std:net/address"
+#import "std:net/socket"
+#import "std:sync"
+time :: #import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+#import "../platform"
+
+#if TRAME_DEVTOOLS {
+	@(test)
+	start_async_admission_refused :: proc(t: ^testing.T) {
+		srv, prepared := start_prepare("refusal")
+		if !testing.expect(t, srv != nil && prepared == .Pending) do return
+		defer stop(srv)
+		// This package does not start the chores pool.
+		reply := start_from_env_async(srv, nil)
+		testing.expect(t, reply == .Refused && start_status(srv) == .Refused)
+		testing.expect(t, start_from_env_async(srv, nil) == .Refused)
+	}
+
+	@(test)
+	start_async_stop_before_submission :: proc(t: ^testing.T) {
+		srv, prepared := start_prepare()
+		if !testing.expect(t, srv != nil && prepared == .Pending) do return
+		stop_begin(srv)
+		defer stop_finish(srv)
+		testing.expect(t, start_status(srv) == .Stopped)
+		testing.expect(t, start_from_env_async(srv, nil) == .Stopped)
+	}
+
+	@(test)
+	start_async_drop_before_start :: proc(t: ^testing.T) {
+		srv, _ := start_prepare()
+		if !testing.expect(t, srv != nil) do return
+		defer stop(srv)
+		job, admission := start_admit(srv, nil)
+		if !testing.expect(t, job != nil && admission == .Pending) do return
+		start_async_drop(job)
+		testing.expect(t, start_status(srv) == .Refused)
+	}
+
+	@(test)
+	start_async_stop_cancels_queued_start :: proc(t: ^testing.T) {
+		srv, _ := start_prepare()
+		if !testing.expect(t, srv != nil) do return
+		job, admission := start_admit(srv, nil)
+		if !testing.expect(t, job != nil && admission == .Pending) {
+			stop(srv)
+			return
+		}
+		repeated, phase := start_admit(srv, nil)
+		testing.expect(t, repeated == nil && phase == .Pending)
+		stop(srv)
+		testing.expect(t, job.phase.load(.Acquire) == u32(Start_Job_Phase.Cancelled))
+		start_job_run(job, proc() -> int { panic("a cancelled startup cannot read its port") })
+	}
+
+	@(private = "file")
+	Start_At_Publish :: struct {
+		job:       ^Start_Job,
+		waiting:   sync.Sema,
+		proceed:   sync.Sema,
+		transport: Start_Status,
+		published: bool,
+	}
+
+	@(test)
+	start_async_stop_while_starting :: proc(t: ^testing.T) {
+		testing.set_fail_timeout(t, 10 * time.Second)
+		window := platform.open_window_offscreen("devtools", {32, 32})
+		if !testing.expect(t, window != nil) do return
+		srv, _ := start_prepare()
+		if !testing.expect(t, srv != nil) {
+			platform.destroy_window(window)
+			return
+		}
+		job, admission := start_admit(srv, window)
+		if !testing.expect(t, job != nil && admission == .Pending) {
+			stop(srv)
+			platform.destroy_window(window)
+			return
+		}
+		at := Start_At_Publish {.job}
+		worker := threads.create_and_start_with_poly_data(&at, proc(at: ^Start_At_Publish) {
+				defer start_job_release(at.job)
+				if !start_job_claim(at.job) do return
+				defer start_job_done(at.job)
+				at.transport = transport_start(at.job.srv, 0)
+				sync.sema_post(&at.waiting)
+				if sync.sema_wait_with_timeout(&at.proceed, 3 * time.Second) {
+					at.published = start_publish(at.job.srv, at.transport)
+				}
+			})
+		if !testing.expect(t, worker != nil) {
+			start_async_drop(at.job)
+			stop(srv)
+			platform.destroy_window(window)
+			return
+		}
+		if testing.expect(t, sync.sema_wait_with_timeout(&at.waiting, 3 * time.Second)) {
+			testing.expect(t, at.transport == .Ready && start_status(srv) == .Pending)
+		}
+		stop_begin(srv)
+		platform.destroy_window(window)
+		testing.expect(t, start_status(srv) == .Stopped)
+		sync.sema_post(&at.proceed)
+		stop_finish(srv)
+		_ = threads.destroy(worker)
+		testing.expect(t, !at.published)
+	}
+
+	@(test)
+	start_async_refuses_partial_transport :: proc(t: ^testing.T) {
+		testing.set_fail_timeout(t, 5 * time.Second)
+		srv, _ := start_prepare()
+		if !testing.expect(t, srv != nil) do return
+		defer stop(srv)
+		status := transport_start(srv, 0, proc(srv: ^Server, run: proc(^Server)) -> ^threads.Thread {
+				return run == ticker ?start_thread(srv, run): nil
+			})
+		testing.expect(t, status == .Refused && srv.ticking != nil && srv.accepter == nil && !srv.listener.handle.open)
+		testing.expect(t, start_publish(srv, status) && start_status(srv) == .Refused)
+	}
+
+	@(test)
+	start_async_success :: proc(t: ^testing.T) {
+		testing.set_fail_timeout(t, 5 * time.Second)
+		title  := [6]u8 {'c', 'o', 'p', 'i', 'e', 'd'}
+		srv, _ := start_prepare(string(title[:]))
+		if !testing.expect(t, srv != nil) do return
+		defer stop(srv)
+		title[0]        = 'x'
+		job, admission := start_admit(srv, nil)
+		if !testing.expect(t, job != nil && admission == .Pending) do return
+		srv.ended.store(true, .Release)
+		service(srv, nil, nil)
+		testing.expect(t, srv.ended.load(.Acquire))
+
+		start_job_run(job, proc() -> int { return 0 })
+		if !testing.expect(t, start_status(srv) == .Ready) do return
+		address, err := socket.tcp_local_address(srv.listener)
+		testing.expect(t, err == .None && address.port > 0 && srv.port == int(address.port))
+		ip, ipv4 := address.address.(net.Ip4)
+		testing.expect(t, ipv4 && ip == net.IP4_LOOPBACK)
+		testing.expect(t, srv.title == "copied" && len(srv.id) == TARGET_ID_BYTES * 2)
+		service(srv, nil, nil)
+		testing.expect(t, !srv.ended.load(.Acquire))
+	}
+
+	@(test)
+	start_async_disabled_at_runtime :: proc(t: ^testing.T) {
+		srv, _ := start_prepare()
+		if !testing.expect(t, srv != nil) do return
+		defer stop(srv)
+		job, admission := start_admit(srv, nil)
+		if !testing.expect(t, job != nil && admission == .Pending) do return
+		start_job_run(job, proc() -> int { return -1 })
+		testing.expect(t, start_status(srv) == .Disabled && srv.accepter == nil)
+	}
+} else {
+	@(test)
+	start_async_disabled_at_build :: proc(t: ^testing.T) {
+		srv, status := start_prepare()
+		testing.expect(t, srv == nil && status == .Disabled)
+		testing.expect(t, start_from_env_async(srv, nil) == .Disabled && start_status(srv) == .Disabled)
+	}
+}
