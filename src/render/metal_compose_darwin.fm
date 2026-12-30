@@ -9,83 +9,97 @@ api :: #import "std:sys/darwin/metal"
 @(private) METAL_UPLOAD_USAGE :: uint(0x0001) #if METAL_COMPOSE else uint(0)
 @(private) METAL_FRAME_USAGE :: uint(api.MTLTextureUsageRenderTarget) #if METAL_COMPOSE else uint(0)
 
-#if METAL_COMPOSE {
-	@(private) metal_compose_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
+@(private) metal_compose_runtime :: #foreign "/usr/lib/libobjc.A.dylib"
 
-	#foreign metal_compose_runtime {
-		@(private)
-		@(link_name = "objc_msgSend")
-		metal_fragment_texture :: proc "c" (receiver, selector, texture: rawptr, index: uint) ---
-	}
-
+#foreign metal_compose_runtime {
 	@(private)
-	metal_compose_error :: proc(error: rawptr, fallback: string) -> string {
-		if error == nil do return fallback
-		description := api.object(error, metal_selector("localizedDescription"))
-		if description == nil do return fallback
-		return string(metal_cstring(description, metal_selector("UTF8String")))
-	}
+	@(link_name = "objc_msgSend")
+	metal_fragment_texture :: proc "c" (receiver, selector, texture: rawptr, index: uint) ---
+}
 
-	@(private)
-	metal_compose_function :: proc(gpu: rawptr, bytes: string, name: cstring) -> (fn: rawptr, why: string) {
-		data := api.dispatch_data_create(raw_data(bytes), uint(len(bytes)), nil, nil)
-		if data == nil do return nil, "Metal could not allocate shader library data"
-		defer api.dispatch_release(data)
-		error: rawptr
-		library := api.create(gpu, metal_selector("newLibraryWithData:error:"), data, &error)
-		if library == nil do return nil, metal_compose_error(error, "Metal rejected the Bento library")
-		defer api.objc_release(library)
-		text := api.string_utf8(api.objc_getClass("NSString"), metal_selector("stringWithUTF8String:"), name)
-		fn    = api.with_object(library, metal_selector("newFunctionWithName:"), text)
-		if fn == nil do return nil, "Metal could not find a Bento entry point"
-		return fn, ""
-	}
+@(private)
+metal_compose_error :: proc(error: rawptr, fallback: string) -> string {
+	if error == nil do return fallback
+	description := api.object(error, metal_selector("localizedDescription"))
+	if description == nil do return fallback
+	return string(metal_cstring(description, metal_selector("UTF8String")))
+}
 
-	@(private)
-	metal_compose_pipeline :: proc(r: ^Renderer) -> bool {
-		gpu := r.metal.gpu
-		vertex, vertex_error := metal_compose_function(gpu, string(#load("shaders/vs_mip.metallib")), "vs_mip")
-		if vertex == nil do return init_fail(r, .Failed, vertex_error)
-		defer api.objc_release(vertex)
-		fragment, fragment_error := metal_compose_function(gpu, string(#load("shaders/ps_copy.metallib")), "ps_copy")
-		if fragment == nil do return init_fail(r, .Failed, fragment_error)
-		defer api.objc_release(fragment)
-		desc := api.object(api.objc_getClass("MTLRenderPipelineDescriptor"), metal_selector("new"))
-		if desc == nil do return init_fail(r, .Failed, "Metal could not allocate a pipeline descriptor")
-		defer api.objc_release(desc)
-		api.set_object(desc, metal_selector("setVertexFunction:"), vertex)
-		api.set_object(desc, metal_selector("setFragmentFunction:"), fragment)
-		colors := api.object(desc, metal_selector("colorAttachments"))
-		color  := api.at_index(colors, metal_selector("objectAtIndexedSubscript:"), 0)
-		if color == nil do return init_fail(r, .Failed, "Metal could not allocate a pipeline color attachment")
-		// The upload already contains the composited color. The render pass must replace every pixel.
-		api.set_unsigned(color, metal_selector("setPixelFormat:"), api.MTLPixelFormatBGRA8Unorm)
-		error: rawptr
-		r.metal.pipeline = api.create(gpu, metal_selector("newRenderPipelineStateWithDescriptor:error:"), desc, &error)
-		if r.metal.pipeline == nil { return init_fail(r, .Failed, metal_compose_error(error, "Metal rejected the Bento pipeline")) }
-		return true
-	}
+@(private)
+metal_compose_function :: proc(gpu: rawptr, bytes: string, name: cstring) -> (fn: rawptr, why: string) {
+	data := api.dispatch_data_create(raw_data(bytes), uint(len(bytes)), nil, nil)
+	if data == nil do return nil, "Metal could not allocate shader library data"
+	defer api.dispatch_release(data)
+	error: rawptr
+	library := api.create(gpu, metal_selector("newLibraryWithData:error:"), data, &error)
+	if library == nil do return nil, metal_compose_error(error, "Metal rejected the Bento library")
+	defer api.objc_release(library)
+	text := api.string_utf8(api.objc_getClass("NSString"), metal_selector("stringWithUTF8String:"), name)
+	fn    = api.with_object(library, metal_selector("newFunctionWithName:"), text)
+	if fn == nil do return nil, "Metal could not find a Bento entry point"
+	return fn, ""
+}
 
-	@(private)
-	metal_compose_encode :: proc(command, pipeline, source, destination: rawptr) -> bool {
-		pass := api.object(api.objc_getClass("MTLRenderPassDescriptor"), metal_selector("renderPassDescriptor"))
-		if pass == nil do return false
-		colors := api.object(pass, metal_selector("colorAttachments"))
-		color  := api.at_index(colors, metal_selector("objectAtIndexedSubscript:"), 0)
-		if color == nil do return false
-		api.set_object(color, metal_selector("setTexture:"), destination)
-		// The full-screen triangle covers the attachment, so Metal can discard its prior contents.
-		load_dont_care :: uint(0)
-		api.set_unsigned(color, metal_selector("setLoadAction:"), load_dont_care)
-		api.set_unsigned(color, metal_selector("setStoreAction:"), api.MTLStoreActionStore)
-		encoder := api.with_object(command, metal_selector("renderCommandEncoderWithDescriptor:"), pass)
-		if encoder == nil do return false
-		texture_slot :: 0 // mip.bento: [[texture(0)]]
-		triangle_vertices :: 3
-		api.set_object(encoder, metal_selector("setRenderPipelineState:"), pipeline)
-		metal_fragment_texture(encoder, metal_selector("setFragmentTexture:atIndex:"), source, texture_slot)
-		api.draw(encoder, metal_selector("drawPrimitives:vertexStart:vertexCount:"), api.MTLPrimitiveTypeTriangle, 0, triangle_vertices)
-		api.send(encoder, metal_selector("endEncoding"))
-		return true
-	}
+@(private)
+metal_compose_pipeline :: proc(r: ^Renderer) -> bool {
+	return metal_render_pipeline(r, &r.metal.pipeline, api.MTLPixelFormatBGRA8Unorm,
+		string(#load("shaders/vs_mip.metallib")), "vs_mip", string(#load("shaders/ps_copy.metallib")), "ps_copy")
+}
+
+@(private)
+metal_render_pipeline :: proc(r: ^Renderer, state: ^rawptr, format: uint, vs: string, vs_name: cstring, ps: string, ps_name: cstring) -> bool {
+	gpu := r.metal.gpu
+	vertex, vertex_error := metal_compose_function(gpu, vs, vs_name)
+	if vertex == nil do return init_fail(r, .Failed, vertex_error)
+	defer api.objc_release(vertex)
+	fragment, fragment_error := metal_compose_function(gpu, ps, ps_name)
+	if fragment == nil do return init_fail(r, .Failed, fragment_error)
+	defer api.objc_release(fragment)
+	desc := api.object(api.objc_getClass("MTLRenderPipelineDescriptor"), metal_selector("new"))
+	if desc == nil do return init_fail(r, .Failed, "Metal could not allocate a pipeline descriptor")
+	defer api.objc_release(desc)
+	api.set_object(desc, metal_selector("setVertexFunction:"), vertex)
+	api.set_object(desc, metal_selector("setFragmentFunction:"), fragment)
+	colors := api.object(desc, metal_selector("colorAttachments"))
+	color  := api.at_index(colors, metal_selector("objectAtIndexedSubscript:"), 0)
+	if color == nil do return init_fail(r, .Failed, "Metal could not allocate a pipeline color attachment")
+	// The upload already contains the composited color. The render pass must replace every pixel.
+	api.set_unsigned(color, metal_selector("setPixelFormat:"), format)
+	error: rawptr
+	state^ = api.create(gpu, metal_selector("newRenderPipelineStateWithDescriptor:error:"), desc, &error)
+	if state^ == nil { return init_fail(r, .Failed, metal_compose_error(error, "Metal rejected the Bento pipeline")) }
+	return true
+}
+
+@(private)
+metal_triangle_begin :: proc(command, pipeline, destination: rawptr) -> rawptr {
+	pass := api.object(api.objc_getClass("MTLRenderPassDescriptor"), metal_selector("renderPassDescriptor"))
+	if pass == nil do return nil
+	colors := api.object(pass, metal_selector("colorAttachments"))
+	color  := api.at_index(colors, metal_selector("objectAtIndexedSubscript:"), 0)
+	if color == nil do return nil
+	api.set_object(color, metal_selector("setTexture:"), destination)
+	// The full-screen triangle covers the attachment, so Metal can discard its prior contents.
+	load_dont_care :: uint(0)
+	api.set_unsigned(color, metal_selector("setLoadAction:"), load_dont_care)
+	api.set_unsigned(color, metal_selector("setStoreAction:"), api.MTLStoreActionStore)
+	encoder := api.with_object(command, metal_selector("renderCommandEncoderWithDescriptor:"), pass)
+	if encoder == nil do return nil
+	api.set_object(encoder, metal_selector("setRenderPipelineState:"), pipeline)
+	return encoder
+}
+
+@(private)
+metal_triangle_end :: proc(encoder: rawptr) {
+	api.draw(encoder, metal_selector("drawPrimitives:vertexStart:vertexCount:"), api.MTLPrimitiveTypeTriangle, 0, 3)
+	api.send(encoder, metal_selector("endEncoding"))
+}
+
+@(private)
+metal_compose_encode :: proc(command, pipeline, source, destination: rawptr) -> bool {
+	encoder := metal_triangle_begin(command, pipeline, destination)
+	if encoder == nil do return false
+	metal_fragment_texture(encoder, metal_selector("setFragmentTexture:atIndex:"), source, 0)
+	metal_triangle_end(encoder)
+	return true
 }

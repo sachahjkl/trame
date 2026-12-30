@@ -18,6 +18,24 @@ If `render.cpu_frame_exact` is false, a successful submission still exposes the 
 The same rule applies to captures. A skipped frame fails its requested capture. An earlier submitted capture remains available.
 Run readback on the renderer's worker thread. Readback waits up to five seconds for the command.
 
+## Draw decoded video
+
+Decode frames on a worker. Pass I420, NV12, P010 or I420_10 planes in `render.Video_Picture`.
+Set `size` to the decoded surface size. Set `crop_origin` and `crop_size` to the visible rectangle.
+Give each plane its row stride in bytes, including padding. Align each stride to a whole texel.
+For NV12 and P010, a chroma texel contains both U and V.
+
+Use `render.video_target_size` to get the dimensions after rotation. Create the texture with `render.create_video_target`.
+Reuse it until those dimensions change. Keep the planes valid until `render.video_convert` returns.
+If conversion returns `false`, keep the previous picture. Invalid input and a full upload queue both cause refusal.
+The renderer accepts up to eight outstanding conversions. It never waits for a slot.
+
+After a successful submission, use `draw.image` with the target. Metal orders conversion, mipmap generation and drawing on the same queue.
+The `vs_video` and `ps_video` shaders from `video.bento` apply the crop, rotation, range and color matrix.
+They map PQ and HLG to SDR. No converted pixels return to the CPU for drawing.
+Release the target with `render.destroy_texture`. Metal retains resources for submitted work.
+Native decoder texture handles in `gpu_texture` remain unsupported.
+
 ## Export an annotated image
 
 Call `draw.offscreen_begin` for each tile. Draw the image and its annotations, then save the ID from `draw.offscreen_end`.

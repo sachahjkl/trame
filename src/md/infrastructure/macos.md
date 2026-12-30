@@ -246,6 +246,12 @@ Copy the path before releasing the autorelease pool. A failed Trash operation ne
 to deletion. Undo must leave an occupied destination intact.
 
 Use Metal directly. A Vulkan translation layer adds a second runtime and another surface lifetime.
+
+Video targets stay on the GPU. Upload the decoder's planes with their row strides and run the Shokado
+variants of `video.bento`. Share the crop, rotation, range, matrix and HDR parameters with the other backends.
+Generate mipmaps before sampling. The render queue orders conversion and drawing without a CPU wait.
+Keep the previous target intact if validation or encoding fails. A video image must reach composition
+through its Metal texture because its pixels never enter the CPU rasterizer.
 Statistics panels can read presentation totals inside a nonblocking callback. Add the pending display count to the saved total
 without consuming it. Frame submission and surface teardown account for the callbacks and own the trace output.
 

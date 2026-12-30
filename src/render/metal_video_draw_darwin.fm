@@ -1,0 +1,191 @@
+#module render
+
+api :: #import "std:sys/darwin/metal"
+#import "base:intrinsics"
+#import "std:math"
+
+@(private)
+Metal_Video_Draw :: struct {
+	dst, src, radii, tint: [4]f32,
+	inverse:      [2][4]f32,
+	grow, corner: [2]f32,
+	target:       [2]u32,
+	screen:       [2]f32,
+	filter, tile, src_linear, dst_linear: u32,
+	clip_count, plain, circle, padding:   u32,
+}
+#assert(size_of(Metal_Video_Draw) == 160)
+#assert(2 * MAX_CLIP_DEPTH * size_of(Clip_Data) <= 4096)
+
+@(private)
+metal_video_source :: proc(r: ^Renderer, t: Texture) -> ^Texture_Data {
+	if t <= 0 || int(t) >= r.textures.count do return nil
+	td := &r.textures.data[int(t)]
+	return td.metal_video ?td: nil
+}
+
+// Shapes and glyphs can share an image binding. Keep their order relative to every video instance.
+@(private)
+metal_video_record :: proc(s: ^Cr, slot: ^rawptr, source: ^Texture_Data, b: Batch) -> bool {
+	insts := s.f.insts
+	draw  := Cr_Draw {alpha = 1}
+	if b.replay < 0 || b.replay > len(s.f.replays) do return false
+	if b.replay > 0 {
+		rp     := &s.f.replays[b.replay - 1]
+		h      := &s.r.cpu.heaps
+		insts   = ([^]Rect_Inst)(h[.Insts].data)[:h[.Insts].count / size_of(Rect_Inst)]
+		slots  := ([^]Slot_Data)(h[.Slots].data)[:h[.Slots].count / size_of(Slot_Data)]
+		clips  := ([^]Clip_Data)(h[.Clips].data)[:h[.Clips].count / size_of(Clip_Data)]
+		points := ([^][2]f32)(h[.Points].data)[:h[.Points].count / size_of([2]f32)]
+		if b.first < int(rp.insts) || int(rp.slots) > len(slots) ||
+		int(rp.clips) > len(clips) || int(rp.points) > len(points) do return false
+		draw.rp, draw.alpha = rp, rp.alpha
+		draw.slots, draw.clips, draw.points = slots[rp.slots:], clips[rp.clips:], points[rp.points:]
+	}
+	if b.first < 0 || b.count < 0 || b.first > len(insts) - b.count do return false
+	run := b
+	end := b.first + b.count
+	rc  := cr_scissor(s, b.clip)
+	if rc.z <= rc.x || rc.w <= rc.y do return true
+
+	for j in b.first..<end {
+		inst := &insts[j]
+		if u32(inst.use_tex + 0.5) != KIND_IMAGE do continue
+		run.count = j - run.first
+		if run.count > 0 && !metal_paint_run(s^, slot, { run }) do return false
+		if !source.unfilled && source.metal_image != nil {
+			if !cr_prepare_draw(&draw, s.f, inst) || !metal_video_draw(s, slot, source, &draw, inst, rc) do return false
+		}
+		run.first = j + 1
+	}
+
+	run.count = end - run.first
+	return run.count == 0 || metal_paint_run(s^, slot, {run})
+}
+
+@(private)
+metal_video_draw :: proc(s: ^Cr, slot: ^rawptr, source: ^Texture_Data, draw: ^Cr_Draw, inst: ^Rect_Inst, rc: [4]int) -> bool {
+	dst, radii, m := inst.dst, inst.radii, draw.m
+	if draw.rp != nil && !draw.xf {
+		dst   = dst * m.a + [4]f32 {m.e, m.f, m.e, m.f}
+		radii = radii * m.a
+		m     = {1, 0, 0, 1, 0, 0}
+	}
+	w, h  := dst.z - dst.x, dst.w - dst.y
+	alpha := inst.colors[0].a * draw.alpha
+	if w <= 0 || h <= 0 || alpha <= 0 do return true
+	inv := cr_invert(m) or { return true }
+	grow: [2]f32
+	if draw.xf { grow = { math.sqrt(inv.a * inv.a + inv.c * inv.c), math.sqrt(inv.b * inv.b + inv.d * inv.d) } }
+	lo, hi := [2]f32 {1e30, 1e30}, [2]f32 {-1e30, -1e30}
+	x0, y0 := dst.x - grow.x, dst.y - grow.y
+	x1, y1 := dst.z + grow.x, dst.w + grow.y
+
+	for local in ([4][2]f32 { { x0, y0 }, { x1, y0 }, { x0, y1 }, { x1, y1 } }) {
+		p := cr_apply(m, local)
+		lo = {min(lo.x, p.x), min(lo.y, p.y)}
+		hi = {max(hi.x, p.x), max(hi.y, p.y)}
+	}
+
+	origin := [2]f32 {f32(s.origin.x), f32(s.origin.y)}
+	lo, hi  = lo - origin - 0.5, hi - origin - 0.5
+	left   := int(math.ceiling(clamp(lo.x, f32(rc.x), f32(rc.z))))
+	top    := int(math.ceiling(clamp(lo.y, f32(rc.y), f32(rc.w))))
+	right  := int(math.ceiling(clamp(hi.x, f32(rc.x), f32(rc.z))))
+	bottom := int(math.ceiling(clamp(hi.y, f32(rc.y), f32(rc.w))))
+	if right <= left || bottom <= top do return true
+
+	flags  := inst.flags
+	color  := inst.colors[0]
+	linear := s.g.space == u32(Blend_Space.Linear)
+	p := Metal_Video_Draw {
+		.dst, src = inst.src / max(inst.tex_size, 1), .radii, tint = {color.r, color.g, color.b, alpha},
+		inverse = {{inv.a, inv.c, inv.e, 0}, {inv.b, inv.d, inv.f, 0}}, .grow,
+		corner = {s.g.corner_n, s.g.corner_boost}, target = {u32(left), u32(top)},
+		screen = origin + [2]f32 {f32(left), f32(top)},
+		filter = flags & FLAG_IMAGE_NEAREST != 0 ?2: u32(flags & FLAG_IMAGE_PIXELATED != 0),
+		tile = u32(flags & FLAG_TILE != 0), src_linear = u32(source.space == .Linear), dst_linear = u32(linear),
+		plain = u32(flags & FLAG_PLAIN != 0), circle = u32(flags & FLAG_CIRCLE != 0),
+	}
+	if !metal_paint_run(s^, slot, nil) do return false
+	return metal_video_encode(s, draw, source.metal_image, slot^, &p, {right - left, bottom - top})
+}
+
+@(private)
+metal_video_encode :: proc(s: ^Cr, draw: ^Cr_Draw, source, target: rawptr, p: ^Metal_Video_Draw, size: [2]int) -> bool {
+	m := &s.r.metal
+	if m.video_draw == nil || source == target do return false
+	clips: [2 * MAX_CLIP_DEPTH]Clip_Data
+	points: [2 * MAX_CLIP_DEPTH][][2]f32
+	outer := draw.outer
+
+	for link in draw.chain[:draw.count] {
+		c   := link.shape^
+		inv := draw.rp.inv
+		if link.slot != nil {
+			a, b := transmute(Cr_Mat) link.slot.inv, transmute(Cr_Mat) inv
+			inv = {
+				a.a * b.a + a.c * b.b, a.b * b.a + a.d * b.b,
+				a.a * b.c + a.c * b.d, a.b * b.c + a.d * b.d,
+				a.a * b.e + a.c * b.f + a.e, a.b * b.e + a.d * b.f + a.f,
+			}
+		}
+		c.inv, c.px = inv, link.px
+		clips[p.clip_count], points[p.clip_count] = c, draw.points
+		p.clip_count += 1
+	}
+
+	for k := 0; k < MAX_CLIP_DEPTH && outer != 0 && int(outer) < len(s.f.clips); k += 1 {
+		c := s.f.clips[outer]
+		clips[p.clip_count], points[p.clip_count] = c, s.f.points
+		p.clip_count += 1
+		outer         = c.parent
+	}
+
+	point_count := 0
+
+	for &c, i in clips[:p.clip_count] {
+		if c.kind != CLIP_POLYGON do continue
+		first, n := int(c.first), min(int(c.count), 4096)
+		if n < 3 || first > len(points[i]) - n { c.first, c.count = 0, 0; continue }
+		points[i]        = points[i][first:][:n]
+		c.first, c.count = u32(point_count), u32(n)
+		point_count     += n
+	}
+
+	// setBytes is limited to 4 KiB. Only active polygon points need a separate buffer.
+	buffer: rawptr
+	defer api.objc_release(buffer)
+	if point_count > 0 {
+		buffer = metal_make_buffer(m.gpu, metal_selector("newBufferWithLength:options:"),
+			uint(point_count * size_of([2]f32)), api.MTLResourceStorageModeShared)
+		if buffer == nil do return false
+		dst := ([^][2]f32)(api.object(buffer, metal_selector("contents")))
+		if dst == nil do return false
+
+		for c, i in clips[:p.clip_count] {
+			if c.kind == CLIP_POLYGON && c.count != 0 {
+				intrinsics.mem_copy(&dst[c.first], raw_data(points[i]), int(c.count) * size_of([2]f32))
+			}
+		}
+	}
+	encoder := api.object(m.frame_command, metal_selector("computeCommandEncoder"))
+	if encoder == nil do return false
+	defer api.send(encoder, metal_selector("endEncoding"))
+	api.set_object(encoder, metal_selector("setComputePipelineState:"), m.video_draw)
+	bind := metal_selector("setTexture:atIndex:")
+	metal_kernel_texture(encoder, bind, source, 0)
+	metal_kernel_texture(encoder, bind, target, 1)
+	bytes := metal_selector("setBytes:length:atIndex:")
+	api.bind(encoder, bytes, p, size_of(Metal_Video_Draw), 0)
+	api.bind(encoder, bytes, &clips, max(uint(p.clip_count), 1) * size_of(Clip_Data), 1)
+	if buffer != nil {
+		metal_kernel_buffer(encoder, metal_selector("setBuffer:offset:atIndex:"), buffer, 0, 2)
+	} else {
+		unused: [2]f32
+		api.bind(encoder, bytes, &unused, size_of([2]f32), 2)
+	}
+	grid := Metal_Copy_Size {uint(size.x), uint(size.y), 1}
+	metal_kernel_dispatch(encoder, metal_selector("dispatchThreads:threadsPerThreadgroup:"), grid, {16, 16, 1})
+	return true
+}

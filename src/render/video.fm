@@ -15,7 +15,7 @@ Video_Format :: enum u8 {
 	I420_10, // 10 bits in the low bits of 16-bit words, three planes
 }
 
-// Both graphics APIs use the same normalized formats, with distinct enum values.
+// The graphics APIs use the same normalized formats, with distinct enum values.
 @(private)
 video_plane_formats :: proc($Format: typeid, format: Video_Format) -> (luma, chroma: Format, bytes_per_sample: int, interleaved: bool) {
 	switch format {
@@ -46,7 +46,7 @@ Video_Picture :: struct {
 	transfer:    Video_Transfer,
 	hdr_peak_nits:  f32, // PQ / HLG: the brightest the content gets (0: VIDEO_HDR_PEAK_NITS)
 	sdr_white_nits: f32, // what white is on the display (0: VIDEO_SDR_WHITE_NITS)
-	// a decoder's GPU texture (refused on both Vulkan and Direct3D 12; kept for callers that pass planes in memory)
+	// Native decoder textures need a separate ownership contract. Pass planes in memory.
 	gpu_texture: rawptr,
 	gpu_index:   u32,
 	// else in memory (rows of strides[i] bytes; 16-bit planes little-endian)
@@ -66,7 +66,9 @@ video_quarters :: proc(p: Video_Picture) -> int { return int(math.round(p.rotati
 
 // An RGBA texture to convert pictures into, of the visible size (video_target_size). 0: the device refused it.
 create_video_target :: proc(r: ^Renderer, w, h: int) -> Texture {
-	#if HAS_VULKAN && HAS_D3D12 {
+	#if HAS_METAL {
+		return metal_create_video_target(r, w, h)
+	} else #if HAS_VULKAN && HAS_D3D12 {
 		return is_vulkan(r) ?vk_create_video_target(r, w, h): d12_create_video_target(r, w, h)
 	} else #if HAS_VULKAN {
 		return vk_create_video_target(r, w, h)
@@ -80,15 +82,21 @@ create_video_target :: proc(r: ^Renderer, w, h: int) -> Texture {
 // Converts `p` into `dst` (a video target of video_target_size(p)). false: the picture could not be used (it stays as it
 // was).
 video_convert :: proc(r: ^Renderer, dst: Texture, p: Video_Picture) -> bool {
-	texture_written(r, dst)
-	#if HAS_VULKAN && HAS_D3D12 {
-		return is_vulkan(r) ?vk_video_convert(r, dst, p): d12_video_convert(r, dst, p)
-	} else #if HAS_VULKAN {
-		return vk_video_convert(r, dst, p)
-	} else #if HAS_D3D12 {
-		return d12_video_convert(r, dst, p)
+	#if HAS_METAL {
+		if !metal_video_convert(r, dst, p) do return false
+		texture_written(r, dst)
+		return true
 	} else {
-		return false
+		texture_written(r, dst)
+		#if HAS_VULKAN && HAS_D3D12 {
+			return is_vulkan(r) ?vk_video_convert(r, dst, p): d12_video_convert(r, dst, p)
+		} else #if HAS_VULKAN {
+			return vk_video_convert(r, dst, p)
+		} else #if HAS_D3D12 {
+			return d12_video_convert(r, dst, p)
+		} else {
+			return false
+		}
 	}
 }
 
@@ -156,3 +164,22 @@ Video_Constants :: struct #packed {
 	hdr:      [4]f32,
 }
 #assert(size_of(Video_Constants) == 128)
+
+@(private)
+video_constants :: proc(p: Video_Picture, space: Blend_Space) -> Video_Constants {
+	flags: u32
+	if p.format == .I420 || p.format == .I420_10 { flags |= VIDEO_FLAG_THREE_PLANES }
+	if space == .Linear { flags |= VIDEO_FLAG_OUT_LINEAR }
+	switch p.transfer {
+	case .SDR:
+	case .PQ: flags |= VIDEO_FLAG_PQ
+	case .HLG: flags |= VIDEO_FLAG_HLG
+	}
+	co := video_coefficients(p)
+	return {
+		crop = {f32(p.crop_origin.x), f32(p.crop_origin.y), f32(p.crop_origin.x + p.crop_size.x), f32(p.crop_origin.y + p.crop_size.y)},
+		dim  = {f32(max(p.size.x, 1)), f32(max(p.size.y, 1))},
+		rotation = u32(video_quarters(p) * 90), .flags, offset = co.offset, scale = co.scale, m = co.m,
+		hdr = {p.sdr_white_nits > 0 ?p.sdr_white_nits: VIDEO_SDR_WHITE_NITS, p.hdr_peak_nits > 0 ?p.hdr_peak_nits: VIDEO_HDR_PEAK_NITS, 0, 0},
+	}
+}

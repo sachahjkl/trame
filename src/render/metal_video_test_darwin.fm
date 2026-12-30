@@ -1,0 +1,306 @@
+#+build darwin
+#module render
+
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:testing"
+
+@(private)
+video_target_capture :: proc(t: ^testing.T, r: ^Renderer, tex: Texture, dst: [2]int) -> []u8 {
+	if !testing.expect(t, capture_request(r), "request video frame capture") do return nil
+	src := texture_size(r, tex)
+	white :: [4]f32 {1, 1, 1, 1}
+	image := Rect_Inst {
+		dst = {1, 1, f32(dst.x + 1), f32(dst.y + 1)}, src = {0, 0, f32(src.x), f32(src.y)},
+		colors = {white, white, white, white}, soft = 1, use_tex = KIND_IMAGE, tex_size = 1,
+	}
+	if src == dst { image.flags |= FLAG_PLAIN }
+	if texture_space(r, tex) == .Srgb { image.flags |= FLAG_TEX_SRGB }
+	w, h := f32(r.size.x), f32(r.size.y)
+	green :: [4]f32 {0, 1, 0, 1}
+	// A plain rectangle after the image shares its batch and must still reach the frame.
+	marker := Rect_Inst {dst = {w - 1, h - 1, w, h}, colors = {green, green, green, green}, flags = FLAG_PLAIN}
+	batch  := Batch {clip = {0, 0, w, h}, count = 2, image = tex}
+	frame_begin(r, {1, 0, 1, 1})
+	frame_submit(r, {insts = {image, marker}, batches = {batch}})
+	frame_end(r)
+
+	raw, status := metal_capture_test_wait(r)
+	if !testing.expect_value(t, status, Capture_Status.Ready) ||
+	!testing.expect_value(t, raw.format, Capture_Raw_Format.BGRA8) ||
+	!testing.expect_value(t, raw.size, r.size) ||
+	!testing.expect_value(t, len(raw.pixels), r.size.x * r.size.y * 4) {
+		memory.free(raw.pixels, os.heap_allocator())
+		return nil
+	}
+	pixels := capture_raw_finish(raw)
+	expect_metal_pixel(t, pixels, r.size.x, 0, 0, {255, 0, 255, 255})
+	expect_metal_pixel(t, pixels, r.size.x, r.size.x - 1, r.size.y - 1, {0, 255, 0, 255})
+	return pixels
+}
+
+@(private)
+expect_video_rgb :: proc(t: ^testing.T, pixels: []u8, width, x, y: int, want: [3]u8, label: string) {
+	offset := (y * width + x) * 4
+	got    := [3]u8 {pixels[offset], pixels[offset + 1], pixels[offset + 2]}
+	// Normalized plane filtering and the final UNORM write can round on either side of a byte.
+	tolerance :: 2
+
+	for value, i in got {
+		if abs(int(value) - int(want[i])) > tolerance {
+			testing.expectf(t, false, "{} at ({}, {}): got RGB {}, want {}", label, x, y, got, want)
+			return
+		}
+	}
+}
+
+@(private)
+video_test_pack_plane :: proc(dst: []u8, codes: []u8, row_samples, stride: int, format: Video_Format) {
+	for i in 0..<len(dst) { dst[i] = 255 }
+
+	for code, i in codes {
+		row := i / row_samples * stride
+		col := i % row_samples
+		switch format {
+		case .I420, .NV12:
+			dst[row + col] = code
+		case .P010, .I420_10:
+			word := u16(code) * 4
+			if format == .P010 { word <<= 6 }
+			at := row + col * 2
+			dst[at], dst[at + 1] = u8(word & 255), u8(word >> 8)
+		}
+	}
+}
+
+@(test)
+video_target_formats_and_padded_rows :: proc(t: ^testing.T) {
+	size :: [2]int {4, 4}
+	width :: 6
+
+	for space in ([2]Blend_Space { .Linear, .Srgb }) {
+		r: Renderer
+		if !testing.expect(t, init_offscreen(&r, { width, width }, space = space), init_failure_text(&r)) do return
+		defer destroy(&r)
+		if !testing.expect_value(t, renderer_backend(&r), Backend.Metal) do return
+		tex := create_video_target(&r, size.x, size.y)
+		if !testing.expect(t, tex != 0, "allocate a Metal video target") do return
+
+		for format in ([4]Video_Format { .I420, .NV12, .P010, .I420_10 }) {
+			y, u, v: [48]u8
+			p       := Video_Picture {.format, .size, crop_size = size, coeffs = .BT709, strides = {12, 12, 8}}
+			p.planes = {y[:], u[:], v[:]}
+			video_test_pack_plane(y, {96, 100, 115, 132, 98, 105, 121, 142, 128, 147, 161, 181, 165, 176, 190, 200}, 4, p.strides[0], format)
+			if format == .NV12 || format == .P010 {
+				video_test_pack_plane(u, {95, 173, 160, 99, 153, 110, 102, 153}, 4, p.strides[1], format)
+				p.planes[2] = nil
+			} else {
+				video_test_pack_plane(u, {95, 160, 153, 102}, 2, p.strides[1], format)
+				video_test_pack_plane(v, {173, 99, 110, 153}, 2, p.strides[2], format)
+			}
+			if !testing.expectf(t, video_convert(&r, tex, p), "convert {} in {}", format, space) do return
+			pixels := video_target_capture(t, &r, tex, size)
+			if pixels == nil do return
+			defer memory.free(pixels, os.heap_allocator())
+			// BT.709 limited-range reference pixels at the chroma corners and one interpolated sample.
+			expect_video_rgb(t, pixels, width, 1, 1, {174, 76, 23}, "top left")
+			expect_video_rgb(t, pixels, width, 4, 1, {83, 144, 203}, "top right")
+			expect_video_rgb(t, pixels, width, 1, 4, {141, 178, 226}, "bottom left")
+			expect_video_rgb(t, pixels, width, 4, 4, {255, 206, 159}, "bottom right")
+			expect_video_rgb(t, pixels, width, 2, 2, {136, 96, 84}, "bilinear chroma")
+		}
+	}
+}
+
+@(test)
+video_target_crop_and_rotation :: proc(t: ^testing.T) {
+	width :: 5
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { width, width }, space = .Srgb), init_failure_text(&r)) do return
+	defer destroy(&r)
+	// The odd coded extent needs three chroma columns and two chroma rows.
+	y      := [21]u8 {9, 9, 9, 9, 9, 255, 255, 9, 25, 50, 75, 9, 255, 255, 9, 125, 150, 175, 9, 255, 255}
+	chroma := [6]u8 {128, 128, 128, 128, 128, 128}
+	p := Video_Picture {
+		format = .I420, size = {5, 3}, crop_origin = {1, 1}, crop_size = {3, 2}, full_range = true,
+		planes = {y[:], chroma[:], chroma[:]}, strides = {7, 3, 3},
+	}
+	expected := [4][6]u8 {
+		{25, 50, 75, 125, 150, 175},
+		{125, 25, 150, 50, 175, 75},
+		{175, 150, 125, 75, 50, 25},
+		{75, 175, 50, 150, 25, 125},
+	}
+
+	for grays, turn in expected {
+		p.rotation = f32(turn) / 4
+		dst       := [3, 2]
+		if turn % 2 != 0 { dst = { 2, 3 } }
+		if !testing.expect_value(t, video_target_size(p), dst) do return
+		tex := create_video_target(&r, dst.x, dst.y)
+		if !testing.expect(t, tex != 0, "allocate a cropped video target") do return
+		defer destroy_texture(&r, tex)
+		if !testing.expectf(t, video_convert(&r, tex, p), "convert at quarter turn {}", turn) do return
+		pixels := video_target_capture(t, &r, tex, dst)
+		if pixels == nil do return
+		defer memory.free(pixels, os.heap_allocator())
+
+		for gray, i in grays {
+			expect_video_rgb(t, pixels, width, 1 + i % dst.x, 1 + i / dst.x, {gray, gray, gray}, "crop and rotation")
+		}
+	}
+}
+
+@(test)
+video_target_color_and_transfer :: proc(t: ^testing.T) {
+	width :: 4
+	size :: [2]int {2, 2}
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { width, width }), init_failure_text(&r)) do return
+	defer destroy(&r)
+	tex := create_video_target(&r, size.x, size.y)
+	if !testing.expect(t, tex != 0, "allocate a video target for color tests") do return
+	y  := [4]u8 {128, 128, 128, 128}
+	uv := [2]u8 {91, 178}
+	p := Video_Picture {
+		format = .NV12, .size, crop_size = size, planes = {y[:], uv[:], nil}, strides = {2, 2, 0},
+	}
+	matrices := [3]Video_Matrix {.BT709, .BT601, .BT2020}
+	// Reference RGB for Y=128, Cb=91, Cr=178 under limited and full digital range.
+	expected := [3][2][3]u8 {{{220, 112, 52}, {207, 112, 59}}, {{210, 104, 56}, {198, 105, 62}}, {{214, 105, 51}, {202, 106, 58}}}
+
+	for matrix, i in matrices {
+		p.coeffs = matrix
+
+		for want, j in expected[i] {
+			p.full_range = j == 1
+			if !testing.expectf(t, video_convert(&r, tex, p), "convert {} with full_range={}", matrix, p.full_range) do return
+			pixels := video_target_capture(t, &r, tex, size)
+			if pixels == nil do return
+			defer memory.free(pixels, os.heap_allocator())
+			expect_video_rgb(t, pixels, width, 1, 1, want, "matrix and range")
+		}
+	}
+
+	// Little-endian P010 stores code values 390 and 660 with neutral chroma at 512.
+	hdr_y  := [8]u8 {128, 97, 0, 165, 128, 97, 0, 165}
+	hdr_uv := [4]u8 {0, 128, 0, 128}
+	p       = {format = .P010, .size, crop_size = size, coeffs = .BT2020, planes = {hdr_y[:], hdr_uv[:], nil}, strides = {4, 4, 0}}
+	transfers := [2]Video_Transfer {.PQ, .HLG}
+	// SDR code values after tone mapping with the default and explicit HDR peak and white levels.
+	hdr_expected := [2][2][2]u8 {{{91, 230}, {107, 252}}, {{108, 174}, {125, 194}}}
+
+	for transfer, i in transfers {
+		p.transfer = transfer
+
+		for samples, j in hdr_expected[i] {
+			p.hdr_peak_nits, p.sdr_white_nits = 0, 0
+			if j == 1 { p.hdr_peak_nits, p.sdr_white_nits = 550, 140 }
+			if !testing.expectf(t, video_convert(&r, tex, p), "convert {} at peak {}", transfer, p.hdr_peak_nits) do return
+			pixels := video_target_capture(t, &r, tex, size)
+			if pixels == nil do return
+			defer memory.free(pixels, os.heap_allocator())
+
+			for gray, x in samples {
+				expect_video_rgb(t, pixels, width, x + 1, 1, {gray, gray, gray}, "HDR transfer and tone mapping")
+			}
+		}
+	}
+}
+
+@(test)
+video_target_updates_mips_and_refuses_invalid_frames :: proc(t: ^testing.T) {
+	size :: [2]int {8, 8}
+	width :: 10
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { width, width }, space = .Srgb), init_failure_text(&r)) do return
+	defer destroy(&r)
+	tex := create_video_target(&r, size.x, size.y)
+	if !testing.expect(t, tex != 0, "allocate a video target with mipmaps") do return
+	y: [64]u8
+	chroma := u8.[for _ in 0..<32 yield 128]
+	p := Video_Picture {
+		format = .NV12, .size, crop_size = size, full_range = true,
+		planes = {y[:], chroma[:], nil}, strides = {8, 8, 0},
+	}
+
+	for frame in 0..<2 {
+		for i in 0..<len(y) {
+			x := i % size.x
+			if (x == 3 || x == 4) == (frame == 0) { y[i] = 255 } else { y[i] = 0 }
+		}
+
+		if !testing.expectf(t, video_convert(&r, tex, p), "convert mip fixture frame {}", frame) do return
+		pixels := video_target_capture(t, &r, tex, {1, 1})
+		if pixels == nil do return
+		defer memory.free(pixels, os.heap_allocator())
+		// At level zero the center sample is white first and black next.
+		// The last mip level averages all 64 pixels and must change on the second upload.
+		gray: u8 = frame == 0 ?64: 191
+		expect_video_rgb(t, pixels, width, 1, 1, {gray, gray, gray}, "minified frame")
+	}
+
+	before := video_target_capture(t, &r, tex, size)
+	if before == nil do return
+	defer memory.free(before, os.heap_allocator())
+	expect_metal_pixel(t, before, width, 1, 1, {255, 255, 255, 255})
+	expect_metal_pixel(t, before, width, 4, 1, {0, 0, 0, 255})
+
+	for i in 0..<len(y) { y[i] = 64 }
+
+	version := texture_version(&r, tex)
+
+	for label in ([]string { "short luma stride", "short chroma plane", "wrong target size", "crop outside source", "overflowing crop", "decoder texture" }) {
+		bad := p
+		switch label {
+		case "short luma stride": bad.strides[0] = 7
+		case "short chroma plane": bad.planes[1] = chroma[:len(chroma) - 1]
+		case "wrong target size": bad.crop_size.x = 7
+		case "crop outside source": bad.crop_origin.y = 1
+		case "overflowing crop": bad.crop_origin.x = max(int)
+		case "decoder texture": bad.gpu_texture = rawptr(&y)
+		}
+		testing.expectf(t, !video_convert(&r, tex, bad), "reject {}", label)
+		testing.expect_value(t, texture_version(&r, tex), version)
+		after := video_target_capture(t, &r, tex, size)
+		if after == nil do return
+		defer memory.free(after, os.heap_allocator())
+		testing.expectf(t, slice.equal(before, after), "{} changed the previous frame", label)
+	}
+}
+
+@(test)
+video_target_retained_clip_and_opacity :: proc(t: ^testing.T) {
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, { 12, 12 }, space = .Srgb), init_failure_text(&r)) do return
+	defer destroy(&r)
+	tex := create_video_target(&r, 4, 2)
+	if !testing.expect(t, tex != 0) do return
+	y  := [8]u8 {0, 0, 255, 255, 0, 0, 255, 255}
+	uv := [4]u8 {128, 128, 128, 128}
+	p := Video_Picture {format = .NV12, size = {4, 2}, crop_size = {4, 2}, full_range = true,
+		planes = {y[:], uv[:], nil}, strides = {4, 4, 0}}
+	if !testing.expect(t, video_convert(&r, tex, p)) do return
+	// Only the white half of the source contributes. Rotate the replay around its local origin.
+	white :: [4]f32 {1, 1, 1, 1}
+	image := Rect_Inst {dst = {0, 0, 8, 8}, src = {2, 0, 4, 2}, tex_size = 1, use_tex = KIND_IMAGE,
+		colors = {white, white, white, white}, flags = FLAG_TEX_SRGB, soft = 1}
+	if !testing.expect(t, heap_grow(&r, .Insts, 1)) do return
+	heap_write(&r, .Insts, 0, &image, 1)
+	replay := Replay {m = {0, 1, -1, 0, 10, 2}, inv = {0, -1, 1, 0, -2, 10}, alpha = 0.5, outer = 1}
+	clip   := Clip_Data {inv = {1, 0, 0, 1, 0, 0}, center = {6, 6}, half_size = {4, 4}, radii = {4, 4, 4, 4}, px = 1, flags = CLIP_CIRCLE}
+	if !testing.expect(t, capture_request(&r)) do return
+	frame_begin(&r, {0, 0, 0, 1})
+	frame_submit(&r, {batches = {{clip = {0, 0, 12, 12}, count = 1, replay = 1, image = tex}}, replays = {replay}, clips = {{}, clip}})
+	frame_end(&r)
+	destroy_texture(&r, tex)
+	raw, status := metal_capture_test_wait(&r)
+	if !testing.expect_value(t, status, Capture_Status.Ready) do return
+	pixels := capture_raw_finish(raw)
+	defer memory.free(pixels, os.heap_allocator())
+	if !testing.expect_value(t, len(pixels), 12 * 12 * 4) do return
+	expect_video_rgb(t, pixels, 12, 3, 6, {128, 128, 128}, "rotated source with replay opacity")
+	expect_video_rgb(t, pixels, 12, 8, 6, {128, 128, 128}, "translated source")
+	expect_metal_pixel(t, pixels, 12, 2, 2, {0, 0, 0, 255})
+}
