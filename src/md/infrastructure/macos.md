@@ -229,6 +229,9 @@ Keep reply data on the heap so the poll can take it after the arena is gone.
 Use a request ID for confirmed writes. Admission does not prove publication.
 An explicit empty text representation differs from clearing the pasteboard. Keep its presence separate from its length.
 Prepare the PNG on the caller's worker. Transfer its allocation into the offscreen store when the poll reaches that write.
+Identify a temporary copy by its publication, never by its contents. A second copy of identical data invalidates the first.
+Reserve the high bit for offscreen publications. Compare the native change count on the serial worker immediately before clearing.
+AppKit cannot combine that comparison and the clear. Another process can publish between the calls.
 
 Known folders, file opening, Finder reveal and Trash are worker operations. Foundation supplies
 the current user's folders without creating them. NSWorkspace selects the item itself in Finder

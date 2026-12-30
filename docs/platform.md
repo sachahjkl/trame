@@ -170,6 +170,14 @@ If the ID is zero, call `clipboard_write_destroy(write)` on a worker. Otherwise 
 Match the ID in `.Clipboard_Data` with `clipboard.write` set. Only `clipboard.ok` confirms publication.
 Use `clipboard_copy_later` for plain text when you need no confirmation.
 
+On macOS, save the nonzero `clipboard.change_count` from a successful `clipboard_write_submit` reply.
+Treat it as an opaque ID for that clipboard. To remove the temporary copy, call `clipboard_clear_if_unchanged(w, change_count)` on the window thread.
+Zero means rejection without an event. Otherwise match the returned ID in `.Clipboard_Data` with `write` set.
+`ok` is false if the offer changed or the operation failed. A new copy of identical content also changes the ID.
+The worker checks the counter without reading clipboard contents. AppKit does not offer an atomic comparison and clear.
+Another application can replace the clipboard between these calls or before the worker samples the counter after publication.
+The offscreen store compares and clears under one lock.
+
 Each poll submits deferred operations to a serial worker. Trame limits each window to 32 queued commands and the process to 32 native operations.
 After five seconds, an unanswered operation fails. A native write already in progress can still change the clipboard.
 Closing the window discards pending replies. Direct synchronous access and clipboard monitoring can still wait for the system.

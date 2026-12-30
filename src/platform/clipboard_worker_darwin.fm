@@ -59,8 +59,28 @@ clipboard_write_submit :: proc(w: ^Window, write: ^Clipboard_Write) -> u64 {
 	return id
 }
 
+@(nonblocking)
+clipboard_clear_if_unchanged :: proc(w: ^Window, change_count: u64) -> u64 {
+	if w == nil || change_count == 0 do return 0
+	id := clipboard_next_id(w)
+	if !clip_command_add(w, { write_id = id, clear_if = change_count }) do return 0
+	return id
+}
+
+@(private) CLIP_OFFSCREEN :: u64(1) << 63
+
 @(private)
-darwin_clip_store_write :: proc(content: ^Clipboard_Content, text_present: bool) {
+darwin_clip_store_clear :: proc(expected: u64) -> bool {
+	sync.mutex_lock(&clip.mutex)
+	defer sync.mutex_unlock(&clip.mutex)
+	if expected != (CLIP_OFFSCREEN | clip.publication) do return false
+	clip_clear_locked()
+	clip_note_changed()
+	return true
+}
+
+@(private)
+darwin_clip_store_write :: proc(content: ^Clipboard_Content, text_present: bool) -> u64 {
 	sync.mutex_lock(&clip.mutex)
 	defer sync.mutex_unlock(&clip.mutex)
 	clip_clear_locked()
@@ -75,6 +95,7 @@ darwin_clip_store_write :: proc(content: ^Clipboard_Content, text_present: bool)
 		clip.formats  += {.Image}
 	}
 	clip_note_changed()
+	return CLIP_OFFSCREEN | clip.publication
 }
 
 @(private) CLIP_DONE :: 1
@@ -129,7 +150,12 @@ darwin_clip_work :: proc "c" (data: rawptr) {
 	board := job.board != nil ?job.board: darwin_clipboard()
 	if job.state.load(.Acquire) != 0 do return
 	job.result = job.request
-	if cmd.clear_cut.board != .None {
+	if cmd.clear_if != 0 {
+		if board != nil && cmd.clear_if & CLIP_OFFSCREEN == 0 && u64(darwin_clip_change_count(board)) == cmd.clear_if && job.state.load(.Acquire) == 0 {
+			// AppKit has no atomic compare-and-clear operation.
+			job.result.ok = u64(darwin_unsigned(board, darwin_sel("clearContents"))) != cmd.clear_if
+		}
+	} else if cmd.clear_cut.board != .None {
 		darwin_clear_board_cut(board, cmd.clear_cut)
 	} else if cmd.prepared.data.file_bytes != nil {
 		job.status = darwin_publish_prepared(nil, &cmd.prepared, board)
@@ -137,6 +163,9 @@ darwin_clip_work :: proc "c" (data: rawptr) {
 		darwin_read_reply(board, &job.result)
 	} else {
 		job.result.ok = darwin_write_board(board, cmd.content, cmd.text_present)
+		if job.result.ok && cmd.write_id != 0 {
+			job.result.change_count = u64(darwin_clip_change_count(board))
+		}
 	}
 	_, completed := job.state.compare_exchange(0, CLIP_DONE, .Acq_Rel, .Acquire)
 	if completed do wake_target_signal(job.target)
