@@ -1,7 +1,13 @@
 #module platform
 
+#import "std:memory"
 #import "std:os"
+#import "std:sync"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
 #import "std:threads"
+
+@(private = "file") SHUTDOWN_TIMEOUT_EXIT :: i32(124)
 
 @(private = "file")
 Darwin_Shutdown :: struct {
@@ -10,20 +16,61 @@ Darwin_Shutdown :: struct {
 	done: Atomic(bool),
 }
 
-// Keep AppKit running on the main thread while work runs on a detached worker.
-// False leaves data with the caller for a retry. True publishes the worker's writes.
-run_shutdown :: proc(work: proc(data: rawptr), data: rawptr) -> bool {
-	return darwin_run_shutdown(work, data, darwin_start_shutdown_worker)
+@(private)
+Darwin_Shutdown_Phase :: enum u32 {
+	Pending,
+	Armed,
+	Finished,
+	Expired,
 }
 
 @(private)
-darwin_run_shutdown :: proc(work: proc(data: rawptr), data: rawptr, start: proc(data: rawptr, work: proc(rawptr)) -> bool) -> bool {
-	if work == nil || !darwin_bool(darwin_class("NSThread"), darwin_sel("isMainThread")) do return false
+Darwin_Shutdown_Watchdog :: struct {
+	phase:   sync.Futex,
+	owners:  Atomic(int),
+	started: time.Monotonic_Instant,
+	bound:   time.Duration,
+}
+
+// Keep AppKit running on the main thread while work runs on a detached worker.
+// False leaves data with the caller for a retry. True publishes the worker's writes.
+// A positive bound exits the current process with code 124 on expiry.
+run_shutdown :: proc(work: proc(data: rawptr), data: rawptr, bound: time.Duration = 0) -> bool {
+	return darwin_run_shutdown(work, data, bound, darwin_start_shutdown_worker)
+}
+
+@(private)
+darwin_run_shutdown :: proc(work: proc(data: rawptr), data: rawptr, bound: time.Duration, start: proc(data: rawptr, work: proc(rawptr)) -> bool) -> bool {
+	if bound < 0 || work == nil || !darwin_bool(darwin_class("NSThread"), darwin_sel("isMainThread")) do return false
 	if darwin_app.shutting_down || darwin_app.pumping do return false
 	darwin_app.shutting_down = true
 	defer darwin_app.shutting_down = false
+
+	watchdog: ^Darwin_Shutdown_Watchdog
+	if bound > 0 {
+		watchdog       = memory.new(Darwin_Shutdown_Watchdog, os.heap_allocator()) or { return false }
+		watchdog.bound = bound
+		watchdog.owners.store(2, .Relaxed)
+		if !darwin_start_shutdown_worker(watchdog, darwin_shutdown_watch) {
+			memory.free(watchdog, os.heap_allocator())
+			return false
+		}
+	}
+	defer if watchdog != nil {
+		sync.futex_signal(&watchdog.phase)
+		darwin_shutdown_release_watchdog(watchdog)
+	}
+
 	shutdown := Darwin_Shutdown {.work, .data}
-	if !start(&shutdown, darwin_shutdown_worker) do return false
+	if !start(&shutdown, darwin_shutdown_worker) {
+		if watchdog != nil { watchdog.phase.store(u32(Darwin_Shutdown_Phase.Finished), .Release) }
+		return false
+	}
+	if watchdog != nil {
+		watchdog.started = time.monotonic_now()
+		watchdog.phase.store(u32(Darwin_Shutdown_Phase.Armed), .Release)
+		sync.futex_signal(&watchdog.phase)
+	}
 	if !shutdown.done.load(.Acquire) {
 		pool := darwin_pool_push()
 		defer darwin_pool_pop(pool)
@@ -35,9 +82,60 @@ darwin_run_shutdown :: proc(work: proc(data: rawptr), data: rawptr, start: proc(
 			mode = darwin_string("kCFRunLoopDefaultMode")
 		}
 
-		for !shutdown.done.load(.Acquire) { darwin_pump_shutdown(app, mode) }
+		for !shutdown.done.load(.Acquire) {
+			if watchdog != nil { darwin_shutdown_check_bound(watchdog) }
+			darwin_pump_shutdown(app, mode)
+		}
 	}
+	if watchdog != nil { darwin_shutdown_disarm(watchdog) }
 	return true
+}
+
+@(private = "file")
+darwin_shutdown_check_bound :: proc(watchdog: ^Darwin_Shutdown_Watchdog) {
+	if time.monotonic_since(watchdog.started) >= watchdog.bound do darwin._exit(SHUTDOWN_TIMEOUT_EXIT)
+}
+
+@(private)
+darwin_shutdown_disarm :: proc(watchdog: ^Darwin_Shutdown_Watchdog) {
+	old := watchdog.phase.exchange(u32(Darwin_Shutdown_Phase.Finished), .Acq_Rel)
+	if Darwin_Shutdown_Phase(old) != .Armed do darwin._exit(SHUTDOWN_TIMEOUT_EXIT)
+	// A late wake cannot extend the deadline.
+	darwin_shutdown_check_bound(watchdog)
+}
+
+@(private)
+darwin_shutdown_expire :: proc(watchdog: ^Darwin_Shutdown_Watchdog) {
+	_, expired := watchdog.phase.compare_exchange(u32(Darwin_Shutdown_Phase.Armed), u32(Darwin_Shutdown_Phase.Expired), .Acq_Rel, .Acquire)
+	if expired do darwin._exit(SHUTDOWN_TIMEOUT_EXIT)
+}
+
+@(private = "file")
+darwin_shutdown_watch :: proc(data: rawptr) {
+	watchdog := (^Darwin_Shutdown_Watchdog)(data)
+	defer darwin_shutdown_release_watchdog(watchdog)
+
+	for {
+		phase := Darwin_Shutdown_Phase(watchdog.phase.load(.Acquire))
+		switch phase {
+		case .Pending:
+			sync.futex_wait(&watchdog.phase, u32(phase))
+		case .Armed:
+			remaining := watchdog.bound - time.monotonic_since(watchdog.started)
+			if remaining <= 0 {
+				darwin_shutdown_expire(watchdog)
+				return
+			}
+			_ = sync.futex_wait_with_timeout(&watchdog.phase, u32(phase), remaining)
+		case .Finished, .Expired:
+			return
+		}
+	}
+}
+
+@(private = "file")
+darwin_shutdown_release_watchdog :: proc(watchdog: ^Darwin_Shutdown_Watchdog) {
+	if watchdog.owners.sub(1, .Acq_Rel) == 1 { memory.free(watchdog, os.heap_allocator()) }
 }
 
 @(private = "file")

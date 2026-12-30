@@ -19,4 +19,18 @@ A native wait has a short deadline. The main thread can therefore observe public
 A failed start leaves the callback and its data with the caller. A successful start requires publication before return.
 The return value describes execution and publication. Only the application can report success of its work.
 
+## Deadline
+
+A zero bound keeps the unbounded wait. A negative bound rejects admission.
+A positive bound starts when the worker start succeeds, before the first AppKit call.
+The deadline covers the wait for publication and the return from the AppKit pump.
+AppKit can block inside a native callback even after the worker publishes its writes.
+
+The watchdog runs on a dedicated thread. It shares heap state with the main thread and has no pointer to the worker or its data.
+It recomputes the remaining time after a wake or scheduling delay. A late start does not restart the deadline.
+The main thread and the watchdog use one atomic claim to decide between return and process exit.
+The main thread also checks the monotonic clock so a late watchdog cannot permit a late return.
+Each thread retains the heap state until it finishes its last access.
+Expiry exits the current process with code 124. It cannot safely return control with an active borrow.
+
 See the [shutdown guide](../../../docs/shutdown-darwin.md) for the application sequence.

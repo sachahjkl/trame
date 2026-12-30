@@ -1,9 +1,11 @@
 #+build darwin
 #module platform
 
+#import "std:format"
 #import "std:memory"
 #import "std:os"
 #import "std:sync"
+#import "std:sys/darwin"
 #import "std:testing"
 time :: #import "std:temporal"
 
@@ -14,7 +16,8 @@ darwin_shutdown_refused_start_keeps_data_for_retry :: proc(t: ^testing.T) {
 
 	refuse :: proc(_: rawptr, _: proc(rawptr)) -> bool { return false }
 	_ = testing.expect(t, !run_shutdown(nil, &value))
-	_ = testing.expect(t, !darwin_run_shutdown(work, &value, refuse))
+	_ = testing.expect(t, !darwin_run_shutdown(work, &value, 0, refuse))
+	_ = testing.expect(t, !run_shutdown(work, &value, -time.Nanosecond))
 	_ = testing.expect_value(t, value, 15)
 	_ = testing.expect(t, !darwin_app.shutting_down)
 	#if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
@@ -24,6 +27,8 @@ darwin_shutdown_refused_start_keeps_data_for_retry :: proc(t: ^testing.T) {
 }
 
 #if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
+	@(private = "file") SHUTDOWN_CHILD_LIMIT :: 8 * time.Second
+	@(private = "file") SHUTDOWN_CHILD_SUCCESS :: 42
 	@(private = "file") darwin_shutdown_test_objc :: #foreign "/usr/lib/libobjc.A.dylib"
 	#foreign darwin_shutdown_test_objc {
 		@(link_name = "objc_msgSend")
@@ -34,6 +39,7 @@ darwin_shutdown_refused_start_keeps_data_for_retry :: proc(t: ^testing.T) {
 
 	Darwin_Shutdown_Test :: struct {
 		window:        ^Window,
+		block_marker:  string,
 		native_done:   sync.Futex,
 		frames, value: int,
 		wrong_thread, worker_context, native_main, reentered, reopened, quit_cancelled: bool,
@@ -54,6 +60,12 @@ darwin_shutdown_refused_start_keeps_data_for_retry :: proc(t: ^testing.T) {
 		}
 		state.native_done.store(1, .Release)
 		sync.futex_signal(&state.native_done)
+		if state.block_marker != "" {
+			_ = os.write_entire_file(state.block_marker, nil)
+			blocked: sync.Futex
+			// Only the parent's deadline or the watchdog can end the test.
+			_ = sync.futex_wait_with_timeout(&blocked, 0, 2 * SHUTDOWN_CHILD_LIMIT)
+		}
 	}
 
 	darwin_shutdown_test_mark :: proc(data: rawptr) { (^int)(data)^ = 12 }
@@ -76,7 +88,7 @@ darwin_shutdown_refused_start_keeps_data_for_retry :: proc(t: ^testing.T) {
 		state.value = 42
 	}
 
-	darwin_shutdown_test_pump :: proc(t: ^testing.T, state: ^Darwin_Shutdown_Test) {
+	darwin_shutdown_test_pump :: proc(t: ^testing.T, state: ^Darwin_Shutdown_Test, bound: time.Duration = 0) {
 		pool := darwin_pool_push()
 		defer darwin_pool_pop(pool)
 		name :: cstring("TrameShutdownTest")
@@ -96,7 +108,7 @@ darwin_shutdown_refused_start_keeps_data_for_retry :: proc(t: ^testing.T) {
 		value := darwin_with_object(darwin_class("NSValue"), darwin_sel("valueWithPointer:"), state)
 		darwin_shutdown_test_schedule(target, darwin_sel("performSelector:withObject:afterDelay:"), action, value, 0)
 		defer darwin_set_object(darwin_class("NSObject"), darwin_sel("cancelPreviousPerformRequestsWithTarget:"), target)
-		if !testing.expect(t, run_shutdown(darwin_shutdown_test_work, state)) do return
+		if !testing.expect(t, run_shutdown(darwin_shutdown_test_work, state, bound)) do return
 		_ = testing.expect(t, state.value == 42, "the native run loop released the worker before publication")
 		_ = testing.expect(t, state.wrong_thread && state.worker_context)
 		_ = testing.expect(t, state.native_main && state.quit_cancelled)
@@ -137,5 +149,61 @@ darwin_shutdown_refused_start_keeps_data_for_retry :: proc(t: ^testing.T) {
 		if !testing.expect_value(t, darwin_app.windows.count, 0) do return
 		state: Darwin_Shutdown_Test
 		darwin_shutdown_test_pump(t, &state)
+	}
+
+	@(test)
+	darwin_shutdown_watchdog_isolated :: proc(t: ^testing.T) {
+		if len(os.args) == 4 && os.args[1] == "--trame-shutdown-child" &&
+		os.get_env("TRAME_DARWIN_SHUTDOWN_CHILD", context.temp_allocator) == "1" {
+			switch os.args[2] {
+			case "success":
+				value := 15
+				refuse :: proc(_: rawptr, _: proc(rawptr)) -> bool { return false }
+				if !testing.expect(t, !darwin_run_shutdown(darwin_shutdown_test_mark, &value, time.Second, refuse)) do return
+				if !testing.expect_value(t, value, 15) do return
+				if !testing.expect(t, run_shutdown(darwin_shutdown_test_mark, &value, 2 * time.Second)) do return
+				if !testing.expect_value(t, value, 12) do return
+
+				// Deliver a pending timer callback after the main thread disarms it.
+				watchdog := Darwin_Shutdown_Watchdog {started = time.monotonic_now(), bound = time.Second}
+				watchdog.phase.store(u32(Darwin_Shutdown_Phase.Armed), .Release)
+				darwin_shutdown_disarm(&watchdog)
+				darwin_shutdown_expire(&watchdog)
+				darwin._exit(SHUTDOWN_CHILD_SUCCESS)
+			case "late":
+				// The deadline is past, but no timer handler has run.
+				started  := time.monotonic_advance(time.monotonic_now(), -time.Nanosecond)
+				watchdog := Darwin_Shutdown_Watchdog {.started, bound = time.Nanosecond}
+				watchdog.phase.store(u32(Darwin_Shutdown_Phase.Armed), .Release)
+				darwin_shutdown_disarm(&watchdog)
+			case "blocked":
+				state := Darwin_Shutdown_Test {block_marker = os.args[3]}
+				darwin_shutdown_test_pump(t, &state, 2 * time.Second)
+			}
+			return
+		}
+
+		exe, err := os.executable_path(context.temp_allocator)
+		if !testing.expect_value(t, err, os.Error.None) do return
+		dir, dir_err := os.make_directory_temp("", "trame-shutdown-test-*", context.temp_allocator)
+		if !testing.expect_value(t, dir_err, os.Error.None) do return
+		defer _ = os.remove_all(dir)
+		marker := format.temp("{}/blocked", dir)
+		env    := []string {format.temp("{}={}", testing.TEST_FILTER_VARIABLE, t.name), "TRAME_DARWIN_SHUTDOWN_CHILD=1"}
+
+		for mode, index in ["success", "late", "blocked"] {
+			child, spawn_err := os.process_start({command = {exe, "--trame-shutdown-child", mode, marker}, .env})
+			if !testing.expect_value(t, spawn_err, os.Error.None) do return
+			defer _ = os.process_close(&child)
+			result, wait_err := os.process_wait(&child, SHUTDOWN_CHILD_LIMIT)
+			if wait_err == .Timeout {
+				_    = os.process_kill(&child)
+				_, _ = os.process_wait(&child, time.Second)
+			}
+			if !testing.expect(t, wait_err == .None, mode) do return
+			if !testing.expect_value(t, result.exit_code, [SHUTDOWN_CHILD_SUCCESS, 124, 124][index]) do return
+		}
+
+		_ = testing.expect(t, os.exists(marker), "the watchdog exited while the AppKit callback held the pump")
 	}
 }
