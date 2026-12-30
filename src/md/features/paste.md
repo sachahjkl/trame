@@ -1,5 +1,22 @@
 # Paste
 
+## Confirmed editor writes
+
+A selection borrows mutable bytes. A worker cannot read them after a key handler returns. Capture a bounded
+part of one revision at each build and transfer only owned bytes. Stop if that revision disappears.
+The worker prepares the publication and the replacement buffer for Cut. Keep the original text until the
+window reports success. A callback without a result cannot authorize deletion.
+
+The field must present itself again. Check its identity, revision, owner key, window, focus and both selection
+endpoints before changing it. Never dereference a stored field address from a completion. Detaching a field
+or closing a window invalidates a pending cut. Transfer the prepared replacement and undo bytes on success.
+Serialize writes and paste requests so a read cannot overtake preparation of an earlier write.
+
+An application with other clipboard users reserves a place at the gesture, before any worker starts.
+Keep the original callback until release, even if the application has removed the window from its list.
+Only the owner loop advances tickets. Use monotonic time because a minimized window can stop its UI clock.
+An accepted publication can finish after cancellation. Cancel the deletion, ignore the late reply and release the ticket once.
+
 A paste gives a widget what the clipboard holds: text, files or an image, as one answer. The widget says which kinds it
 takes; the toolkit asks the clipboard, decides which kind wins once the clipboard has answered, and decodes an image on
 the chores when the widget asks for its pixels. Before this, the toolkit's paste knew only text, and opencode native

@@ -1,0 +1,258 @@
+#module ui
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "../platform"
+undo_stack :: #import "../undo"
+
+@(private)
+Edit_Stamp :: struct {
+	state: ^State,
+	identity, revision: u64,
+	owner: Key,
+	can_copy, can_cut: bool,
+}
+
+@(private)
+Edit_Job :: struct {
+	state:   ^State,
+	serial:  u64,
+	payload: Edit_Payload,
+}
+
+@(private)
+Edit_Request :: struct {
+	order:  Clipboard_Ticket,
+	submit: proc(w: ^platform.Window, write: ^platform.Clipboard_Write) -> u64,
+	stamp:  Edit_Stamp,
+	cursor, mark, start:   int,
+	serial, seen, id:      u64,
+	cut, stale, confirmed: bool,
+	job: ^Edit_Job,
+}
+
+// Bound both retained snapshots and the work of checking pending owners each frame.
+@(private)
+EDIT_WRITE_LIMIT :: 8
+
+@(private)
+Edit_Queue :: struct {
+	window:   ^platform.Window,
+	sequence: u64,
+	requests: [EDIT_WRITE_LIMIT]Edit_Request,
+	count, before_read, captured: int,
+}
+
+@(private)
+edit_stamp :: proc(target: Edit_Target) -> ^Edit_Stamp {
+	switch v in target {
+	case ^Line_Edit: return &v.transfer
+	case ^Text_Edit: return &v.transfer
+	}
+	return nil
+}
+
+@(private)
+edit_transfer_request :: proc(target: Edit_Target, cut: bool, lo, hi: int) -> bool {
+	s := gs()
+	if s == nil || s.window == nil || platform.is_closed(s.window) || s.inactive do return false
+	if s.clipboard_write == nil && s.clipboard_set != nil && s.clipboard_set != window_clipboard_set do return false
+	st := edit_stamp(target)
+	if st == nil || st.state != s || !st.can_copy || st.owner == 0 || (cut && (!st.can_cut || s.focus_key != st.owner)) do return false
+	bytes, cursor, mark := edit_target_text(target)
+	q := &s.transfers
+	if lo < 0 || hi <= lo || hi > len(bytes) || q.count == len(q.requests) do return false
+	job := memory.new(Edit_Job, os.heap_allocator()) or { return false }
+	order: Clipboard_Ticket
+	if !clipboard_reserve(s, &order) { memory.free(job, os.heap_allocator()); return false }
+	q.sequence += 1
+	q.window    = s.window
+	job.state, job.serial = s, q.sequence
+	start      := cut ?0: lo
+	job.payload = {total = cut ?len(bytes): hi - lo, lo = lo - start, hi = hi - start, .cut}
+	r := &q.requests[q.count]
+	r^ = {stamp = st^, .cursor, .mark, .start, .cut, .job, serial = job.serial, seen = s.build_index}
+	r.order, r.submit = order, s.clipboard_write
+	q.count += 1
+	edit_capture(q, r, bytes)
+	if r.stale { edit_remove(s, q.count - 1); return false }
+	s.anim_busy = true
+	return true
+}
+
+@(private)
+edit_capture :: proc(q: ^Edit_Queue, r: ^Edit_Request, bytes: []u8) {
+	p := &r.job.payload
+	n := min(EDIT_CAPTURE_BYTES - q.captured, p.total - p.captured)
+	if n <= 0 do return
+	at := r.start + p.captured
+	if at + n > len(bytes) || !edit_payload_append(p, bytes[at:at + n]) { r.stale = true; return }
+	q.captured += n
+}
+
+@(private)
+edit_job_free :: proc(data: rawptr) {
+	job := (^Edit_Job)(data)
+	edit_payload_destroy(&job.payload)
+	memory.free(job, os.heap_allocator())
+}
+
+@(private)
+edit_prepare :: proc(data: rawptr) {
+	edit_payload_prepare(&(^Edit_Job)(data).payload)
+}
+
+// Only the state post can follow the state pointer. Destruction disconnects pending posts.
+@(private)
+edit_prepared :: proc(data: rawptr, _: u64) {
+	job := (^Edit_Job)(data)
+	q   := &job.state.transfers
+	if q.count == 0 || q.requests[0].serial != job.serial { edit_job_free(data); return }
+	r    := &q.requests[0]
+	r.job = job
+	if job.payload.write == nil { r.stale = true }
+}
+
+@(private)
+edit_remove :: proc(s: ^State, at: int) {
+	q := &s.transfers
+	clipboard_release(&q.requests[at].order)
+	if job := q.requests[at].job; job != nil { _ = task(s, edit_job_free, nil, job, edit_job_free) }
+	if at < q.before_read { q.before_read -= 1 }
+	q.count -= 1
+
+	for i in at..<q.count { q.requests[i] = q.requests[i + 1] }
+
+	q.requests[q.count] = {}
+}
+
+@(private)
+edit_transfer_clear :: proc(s: ^State) {
+	for s.transfers.count > 0 { edit_remove(s, s.transfers.count - 1) }
+
+	clipboard_cancel_read(s)
+}
+
+@(private)
+edit_transfer_begin :: proc(s: ^State, events: []platform.Event) {
+	q         := &s.transfers
+	q.captured = 0
+	if q.count == 0 do return
+	if q.window != s.window || s.window == nil || platform.is_closed(s.window) { edit_transfer_clear(s); return }
+	r    := &q.requests[0]
+	lost := s.inactive || (!s.window.active && !s.window.offscreen)
+
+	for e in events {
+		if e.kind == .Close || e.kind == .Activate { lost = true }
+		if e.kind == .Clipboard_Data && e.clipboard.write && r.id != 0 && e.clipboard.id == r.id {
+			r.id        = 0
+			r.confirmed = e.clipboard.ok
+			if !r.confirmed { r.stale = true }
+		}
+	}
+
+	for i in 0..<q.count {
+		req := &q.requests[i]
+		if req.cut && (lost || s.focus_key != req.stamp.owner) || clipboard_remaining(req.order) == 0 { req.stale = true }
+	}
+}
+
+// A completion never retains a field pointer. Only a live widget can consume it.
+@(private)
+edit_transfer_visit :: proc(target: Edit_Target, b: ^Box, can_copy, can_cut: bool) -> bool {
+	s  := gs()
+	q  := &s.transfers
+	st := edit_stamp(target)
+	if st.state != s || st.identity == 0 || st.owner != b.key {
+		q.sequence += 1
+		st.state    = s
+		st.identity, st.owner = q.sequence, b.key
+	}
+	st.can_copy, st.can_cut = can_copy, can_cut
+	if q.count == 0 do return false
+	bytes, cursor, mark := edit_target_text(target)
+
+	for i in 0..<q.count {
+		r := &q.requests[i]
+		if r.stamp.identity != st.identity || r.stamp.owner != b.key || r.stale do continue
+		r.seen = s.build_index
+		if !can_copy || r.stamp.revision != st.revision || (r.cut && (!can_cut || cursor != r.cursor || mark != r.mark || s.focus_key != b.key)) {
+			r.stale = true
+			continue
+		}
+		if r.job == nil do continue
+		if r.confirmed && r.cut {
+			if s.window != q.window || platform.is_closed(s.window) || s.inactive || clipboard_remaining(r.order) == 0 { r.stale = true; continue }
+			p := &r.job.payload
+			switch v in target {
+			case ^Line_Edit:
+				if !edit_install(p, &v.buf, &v.history, cursor, mark) do return false
+				v.cursor, v.mark, v.group = p.lo, p.lo, .None
+			case ^Text_Edit:
+				if !edit_install(p, &v.buf, &v.history, cursor, mark) do return false
+				v.cursor, v.mark, v.group = p.lo, p.lo, .None
+			}
+			st.revision += 1
+			edit_remove(s, i)
+			return true
+		}
+		edit_capture(q, r, bytes)
+	}
+
+	return false
+}
+
+@(private)
+edit_install :: proc(p: ^Edit_Payload, buf: ^collections.Array(u8), history: ^Edit_History, cursor, mark: int) -> bool {
+	// If there is no room for undo, leave the editor intact.
+	if collections.reserve(&history.undo, history.undo.count + 1) != nil do return false
+	undo_stack.push(history, Edit_Snapshot {text = p.undo, .cursor, .mark}, max(1, feel_now().undo_steps), snapshot_free)
+	p.undo = ""
+	buf^, p.replacement = p.replacement, buf^
+	return true
+}
+
+@(private)
+edit_transfer_end :: proc(s: ^State) {
+	q := &s.transfers
+	if q.count > 0 && (s.window == nil || q.window != s.window || platform.is_closed(s.window)) { edit_transfer_clear(s); return }
+
+	for i := q.count - 1; i >= 0; i -= 1 {
+		r := &q.requests[i]
+		if r.seen != s.build_index || (r.cut && s.focus_key != r.stamp.owner) { r.stale = true }
+		left := clipboard_remaining(r.order)
+		if left == 0 || ((r.stale || r.confirmed) && r.id == 0) { edit_remove(s, i); continue }
+		wake_within(s, left)
+	}
+
+	for {
+		clipboard_check_read(s)
+		if s.paste.step == .Queued && q.before_read == 0 {
+			if !clipboard_ready(s.paste.order) do return
+			if paste_start(s, &s.paste) { s.anim_busy = true }
+			clipboard_check_read(s)
+		}
+		if q.count == 0 || s.paste.step == .Asking do return
+		r := &q.requests[0]
+		if r.id != 0 do return
+		if r.stale || r.confirmed { edit_remove(s, 0); continue }
+		job := r.job
+		if job == nil do return
+		p := &job.payload
+		if p.captured < p.total { s.anim_busy = true; return }
+		if p.write == nil {
+			r.job = nil
+			if task(s, edit_prepare, edit_prepared, job, edit_job_free) do return
+			edit_remove(s, 0)
+			continue
+		}
+		if !clipboard_ready(r.order) do return
+		submit := r.submit
+		if submit == nil { submit = platform.clipboard_write_submit }
+		r.id = submit(s.window, p.write)
+		if r.id == 0 { edit_remove(s, 0); continue }
+		p.write = nil
+		return
+	}
+}

@@ -130,6 +130,43 @@ if a, ok := ui.paste_answer(view_key); ok && a.image.rgba != nil { show(a.image.
 
 ### The toolkit's fields
 
+`ui.line_edit_copy`, `ui.text_edit_copy`, `ui.line_edit_cut` and `ui.text_edit_cut` return true when the field queues the command.
+An empty selection queues nothing. Keep building the field with the same window and key. Use the editor procedures to change its buffer.
+Direct writes to `buf` bypass revision tracking.
+
+Each state captures up to 64 KiB per build and queues up to eight writes. A worker prepares the text.
+For Cut, it also prepares the replacement buffer and undo snapshot. A successful write authorizes one deletion.
+The field must still have focus, the same revision and selection, and permission to edit.
+If the field disappears, the window closes or the write fails, Cut leaves the field intact.
+Watch `Edit_Result.changed` in later builds. A paste waits for earlier writes, including writes that fail.
+
+Set `Build_Params.window` to use the default writer. Other widgets can still use `clipboard_set = ui.window_clipboard_set`.
+A custom `clipboard_set` alone cannot confirm a write. Supply `Build_Params.clipboard_write` for editor commands:
+
+```formula
+proc(w: ^platform.Window, write: ^platform.Clipboard_Write) -> u64
+```
+
+Follow `platform.clipboard_write_submit` ownership rules. Return zero to refuse and leave ownership with Trame.
+Otherwise take ownership and return a unique request ID. Deliver one `.Clipboard_Data` event to that window with the same ID and `write = true`.
+Set `ok = true` only after publication. If the application filters events, match its own window, ID and direction before removing a reply.
+
+#### Order requests with other clipboard users
+
+If a window shares a queue with another editor, set `Build_Params.clipboard_order` to a `ui.Clipboard_Order` callback.
+Trame calls it on the owner thread with the window, a `ui.Clipboard_Phase` and a ticket. Keep each call nonblocking.
+
+| Phase | Callback contract |
+|---|---|
+| `.Reserve` | At the gesture, accept ticket zero and return a new nonzero ticket. Return zero to refuse. |
+| `.Ready` | Return the ticket when it reaches the head. Otherwise return zero. Wake the window when the head changes. |
+| `.Release` | Remove the ticket even if the application has detached the window. Trame calls this once per reservation and ignores the result. |
+
+The 30-second deadline starts at reservation. It uses monotonic time even when the UI clock stops.
+If a manual loop skips builds, call `ui.clipboard_tick(s)` on the owner thread. Include its positive millisecond result in the next wait.
+Zero means no deadline remains. On logical closure, call `ui.clipboard_cancel(s)` before reusing the state.
+Cancellation prevents deletion. A native write already in progress can still change the clipboard.
+
 `ui.line_edit` and `ui.text_edit` paste this way. Ctrl+V, Shift+Insert or a field menu's Paste asks with
 `ui.paste_request(key, kinds)`; `begin_build` finds the answer among the events it is given, and the widget `key` inserts
 its text in that build over its selection, in one undo step, if it is built and has the focus. A line edit asks for text

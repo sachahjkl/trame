@@ -1,4 +1,4 @@
-// text_edit's keys and pointer, without a window: the clipboard, every move, the edits and their undo steps, clicks, drags,
+// text_edit's keys and pointer, without a desktop: the clipboard, every move, the edits and their undo steps, clicks, drags,
 // the wheel, its scrollbars, what a screen reader asks.
 #module keyboard_test
 
@@ -6,6 +6,7 @@
 #import "std:strings"
 #import "std:sync"
 #import "std:testing"
+time :: #import "std:temporal"
 #import "trame:font"
 #import "trame:platform"
 #import "trame:ui"
@@ -19,14 +20,13 @@ Fx :: struct {
 	ui_font: font.Font_Id,
 	area:    ui.Text_Edit,
 	res:     ui.Edit_Result,
-	tabs, numbers, no_clipboard, enter_commits: bool,
+	window:  ^platform.Window,
+	tabs, numbers, enter_commits: bool,
 	highlight: ^ui.Text_Highlight,
 	clock:     f64,
 }
 
 @(private = "file") lock: sync.Mutex
-@(private = "file") clip: string
-@(private = "file") set_clip :: proc(t: string) { memory.free(clip); clip = (strings.clone(t) or_else "") }
 
 @(private = "file")
 open :: proc(f: ^Fx) -> bool {
@@ -45,8 +45,6 @@ close :: proc(f: ^Fx) {
 	ui.destroy(&f.s)
 	ui.theme_destroy(&f.theme)
 	font.destroy(&f.fonts)
-	memory.free(clip)
-	clip = ""
 }
 
 @(private = "file")
@@ -56,9 +54,9 @@ frame :: proc(f: ^Fx, events: []platform.Event = nil) {
 		window_size = {800, 600}, .events, dt = 1.0 / 60, animations = false, dpi_scale = 1, time_ms = f.clock,
 		base = ui.Style {pref = {.X = ui.text_size(), .Y = ui.px(30)}, font = f.ui_font, font_size = 15, text_pad = 6},
 	}
-	if !f.no_clipboard {
-		p.clipboard_get = proc() -> string { return clip }
-		p.clipboard_set = set_clip
+	if f.window != nil {
+		p.window        = f.window
+		p.clipboard_set = ui.window_clipboard_set
 	}
 	ui.build_frame(&f.s, p, f, proc(f: ^Fx) {
 			ui.next({width = ui.px(300), height = ui.px(200)})
@@ -107,26 +105,44 @@ point :: proc(f: ^Fx, line_start, i, line: int) -> ui.Vec2 {
 
 @(private = "file") move_to :: proc(p: ui.Vec2) -> platform.Event { return { kind = .Mouse_Move, pos = p } }
 
+@(private = "file")
+expect_write :: proc(t: ^testing.T, f: ^Fx, expected: string) {
+	start := time.monotonic_now()
+
+	for f.s.transfers.count > 0 && time.monotonic_since(start) < CLIPBOARD_BOUND {
+		frame(f, platform.poll_events(f.window, false))
+	}
+
+	testing.expect_value(t, f.s.transfers.count, 0)
+	testing.expect_value(t, platform.get_clipboard(f.window, context.temp_allocator), expected)
+}
+
 @(test)
 text_edit_clipboard :: proc(t: ^testing.T) {
 	sync.mutex_lock(&lock)
 	defer sync.mutex_unlock(&lock)
+	w := platform.open_window_offscreen("Clipboard", {800, 600})
+	if !testing.expect(t, w != nil) do return
+	defer platform.destroy_window(w)
 	f := (memory.new(Fx) or_else nil)
 	defer memory.free(f)
 	if !testing.expect(t, open(f), "fonts") do return
 	defer close(f)
+	f.window = w
+	platform.set_clipboard(w, "kept")
 	start(f, "hello world")
 	// copy: the selection, the text stays; nothing selected: the clipboard stays
 	tap(f, .A, {.Ctrl})
 	expect_caret(t, f, 11, 0)
 	tap(f, .C, {.Ctrl})
-	testing.expect_value(t, clip, "hello world")
+	expect_write(t, f, "hello world")
 	testing.expect_value(t, text(f), "hello world")
 	tap(f, .End)
-	set_clip("kept")
+	platform.set_clipboard(w, "kept")
 	tap(f, .C, {.Ctrl})
 	tap(f, .X, {.Ctrl})
-	testing.expect_value(t, clip, "kept")
+	testing.expect_value(t, f.s.transfers.count, 0)
+	testing.expect_value(t, platform.get_clipboard(w, context.temp_allocator), "kept")
 	testing.expect_value(t, text(f), "hello world")
 	// cut: copied and gone, in one undo step
 	tap(f, .Home, {.Ctrl})
@@ -135,17 +151,18 @@ text_edit_clipboard :: proc(t: ^testing.T) {
 
 	expect_caret(t, f, 5, 0)
 	tap(f, .X, {.Ctrl})
-	testing.expect_value(t, clip, "hello")
+	testing.expect_value(t, text(f), "hello world")
+	expect_write(t, f, "hello")
 	testing.expect_value(t, text(f), " world")
 	expect_caret(t, f, 0, 0)
 	tap(f, .Z, {.Ctrl})
 	testing.expect_value(t, text(f), "hello world")
 	// paste: over the selection, line ends and tabs made the editor's
 	tap(f, .A, {.Ctrl})
-	set_clip("a\r\nb\tc\rd")
+	platform.set_clipboard(w, "a\r\nb\tc\rd")
 	tap(f, .V, {.Ctrl})
 	testing.expect_value(t, text(f), "hello world") // (asked: the text comes in the next build)
-	frame(f, {key(.Home, {.Ctrl}), {kind = .Text, text = '!'}})
+	frame(f, paste_events(t, w, {.Ctrl}))
 	testing.expect_value(t, text(f), "!a\nb    c\nd")
 	tap(f, .Z, {.Ctrl})
 	testing.expect_value(t, text(f), "a\nb    c\nd")
@@ -154,25 +171,27 @@ text_edit_clipboard :: proc(t: ^testing.T) {
 	tap(f, .Z, {.Ctrl})
 	testing.expect_value(t, text(f), "hello world")
 	tap(f, .End, {.Ctrl})
-	set_clip("!")
+	platform.set_clipboard(w, "!")
 	tap(f, .Insert, {.Shift})
-	frame(f)
+	frame(f, paste_reply(t, w))
 	testing.expect_value(t, text(f), "hello world!")
 	// an empty clipboard is no edit
 	n := f.area.history.undo.count
-	set_clip("")
+	platform.set_clipboard(w, "")
 	tap(f, .V, {.Ctrl})
-	frame(f)
+	frame(f, paste_reply(t, w))
 	testing.expect_value(t, f.area.history.undo.count, n)
-	// no clipboard given (and no window): the cut still cuts, the paste does nothing
-	f.no_clipboard = true
+	// Without a clipboard, Cut cannot confirm the write. Keep the selection and history.
+	f.window = nil
 	tap(f, .A, {.Ctrl})
 	tap(f, .C, {.Ctrl})
 	tap(f, .V, {.Ctrl})
 	frame(f)
 	testing.expect_value(t, text(f), "hello world!")
 	tap(f, .X, {.Ctrl})
-	testing.expect_value(t, text(f), "")
+	testing.expect_value(t, text(f), "hello world!")
+	expect_caret(t, f, 12, 0)
+	testing.expect_value(t, f.area.history.undo.count, n)
 }
 
 @(test)

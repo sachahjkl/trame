@@ -1,33 +1,59 @@
 #module a11y_test
 
+#import "base:target"
 #import "std:sync"
 #import "std:testing"
+time :: #import "std:temporal"
 #import "trame:platform"
 #import "trame:ui"
 
 @(test)
 editable_clipboard :: proc(t: ^testing.T) {
+	// Limit each clipboard operation in real time, independent of the frame count.
+	CLIPBOARD_BOUND :: 5 * time.Second
+	// Windows posts the read result from a worker. Finish the read before the next frame drains posts.
+	wait_for_read :: proc(t: ^testing.T) {
+		#if target.OS == .Windows {
+			testing.expect(t, platform.clipboard_worker_wait(CLIPBOARD_BOUND), "the clipboard worker finished the read")
+		}
+	}
 	sync.mutex_lock(&ui_state_lock)
 	defer sync.mutex_unlock(&ui_state_lock)
+	w := platform.open_window_offscreen("Editable", {900, 700})
+	if !testing.expect(t, w != nil) do return
+	defer platform.destroy_window(w)
+	platform.set_clipboard(w, "kept")
 	f: Fx
 	if !testing.expect(t, open(&f), "fonts") do return
 	defer close(&f)
 	ui.a11y_capture(&f.s, true)
 	Editors :: struct {
+		window:      ^platform.Window,
 		line:        ui.Line_Edit,
 		doc:         ui.Text_Edit,
 		field, area: ui.Key,
 	}
 	draw :: proc(f: ^Fx, editors: ^Editors) {
 		ui.build_frame(&f.s, {window_size = WINDOW, dt = 1.0 / 60, dpi_scale = 1,
-				clipboard_get = proc() -> string { return "🙂\nZ" },
-				clipboard_set = proc(text: string) { assert(text == "é🙂") },
+				window = editors.window, events = platform.poll_events(editors.window, false),
+				clipboard_set = ui.window_clipboard_set,
 				base = ui.Style { pref = { .X = ui.px(400), .Y = ui.px(120) }, font = f.base_font, font_size = 15 } }, editors, proc(e: ^Editors) {
 				e.field = ui.line_edit("###field", &e.line).box.key
 				e.area  = ui.text_edit("###area", &e.doc).box.key
 			})
 	}
-	e: Editors
+
+	expect_write :: proc(t: ^testing.T, f: ^Fx, editors: ^Editors) {
+		start := time.monotonic_now()
+
+		for f.s.transfers.count > 0 && time.monotonic_since(start) < CLIPBOARD_BOUND {
+			draw(f, editors)
+		}
+
+		testing.expect_value(t, f.s.transfers.count, 0)
+		testing.expect_value(t, platform.get_clipboard(editors.window, context.temp_allocator), "é🙂")
+	}
+	e := Editors {window = w}
 	defer ui.line_edit_destroy(&e.line)
 	defer ui.text_edit_destroy(&e.doc)
 	ui.line_edit_set(&e.line, "Aé🙂B")
@@ -43,30 +69,39 @@ editable_clipboard :: proc(t: ^testing.T) {
 	ui.a11y_inject(&f.s, {target = u64(e.area), action = .Replace_Selected_Text, data = .Text_Edit, sel = {runs[0], 1, runs[1], 1}})
 	draw(&f, &e)
 	testing.expect_value(t, ui.text_edit_string(&e.doc), "AB")
+	expect_write(t, &f, &e)
+	platform.set_clipboard(w, "🙂\nZ")
 	area_run := platform.a11y_node_children(u, ui.a11y_find(&f.s, e.area))[0]
 	ui.a11y_inject(&f.s, {target = u64(e.area), action = .Replace_Selected_Text, data = .Text_Edit, edit = .Paste, sel = {area_run, 1, area_run, 1}})
 	draw(&f, &e)
+	wait_for_read(t)
 	draw(&f, &e)
 	testing.expect_value(t, ui.text_edit_string(&e.doc), "A🙂\nZB")
 	testing.expect_value(t, ui.line_edit_string(&e.line), "Aé🙂B")
 	testing.expect_value(t, e.line.cursor, 1)
 	req.edit = .Cut
+	ui.set_focus(e.field)
 	ui.a11y_inject(&f.s, req)
 	draw(&f, &e)
+	testing.expect_value(t, ui.line_edit_string(&e.line), "Aé🙂B")
+	expect_write(t, &f, &e)
 	testing.expect_value(t, ui.line_edit_string(&e.line), "AB")
 	testing.expect(t, ui.line_edit_undo(&e.line))
 	testing.expect_value(t, ui.line_edit_string(&e.line), "Aé🙂B")
 	testing.expect_value(t, e.line.mark, 0)
 	draw(&f, &e)
 	req.edit, req.sel = .Paste, {run, 1, run, 1}
+	platform.set_clipboard(w, "🙂\nZ")
 	ui.a11y_inject(&f.s, req)
 	draw(&f, &e)
 	e.line.cursor, e.line.mark = 0, 0
+	wait_for_read(t)
 	draw(&f, &e)
 	testing.expect_value(t, ui.line_edit_string(&e.line), "A🙂 Zé🙂B")
 	ui.a11y_inject(&f.s, req)
 	draw(&f, &e)
 	ui.line_edit_set(&e.line, "Changed")
+	wait_for_read(t)
 	draw(&f, &e)
 	testing.expect_value(t, ui.line_edit_string(&e.line), "Changed")
 	req.action, req.edit, req.value = .Set_Value, .Replace, "Résumé"

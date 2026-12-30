@@ -1,8 +1,9 @@
-// Keyboard behaviour of menus, lists and line edits, without a window: synthetic input events, builds, assertions on
+// Keyboard behaviour of menus, lists and line edits, without a desktop: synthetic input events, builds, assertions on
 // the results and on the laid-out boxes. The ui state of a build is global: one test thread.
 //   ./build/run_tests keyboard
 #module keyboard_test
 
+#import "base:target"
 #import "std:sync"
 fmt :: #import "std:format"
 #import "std:testing"
@@ -20,16 +21,16 @@ caret_wake_due :: proc(ms: i64) -> bool { return ms > 0 && ms <= CARET_FLIP_WAKE
 
 WINDOW :: ui.Vec2 {800, 600}
 
+// Limit each clipboard operation in real time, independent of the test clock.
+CLIPBOARD_BOUND :: 5 * time.Second
+
 Fx :: struct {
 	fonts:     font.State,
 	theme:     ui.Theme,
 	s:         ui.State,
-	clip:      string,
+	window:    ^platform.Window,
 	base_font: font.Font_Id,
 }
-
-@(private = "file")
-the_clip: ^string
 
 @(private = "file")
 open :: proc(f: ^Fx) -> bool {
@@ -40,7 +41,6 @@ open :: proc(f: ^Fx) -> bool {
 	ui.init(&f.s, &f.fonts, &f.theme)
 	f.s.icon_font = icons
 	f.base_font   = id
-	the_clip      = &f.clip
 	return true
 }
 
@@ -49,7 +49,7 @@ close :: proc(f: ^Fx) {
 	ui.destroy(&f.s)
 	ui.theme_destroy(&f.theme)
 	font.destroy(&f.fonts)
-	memory.free(f.clip)
+	if f.window != nil { platform.destroy_window(f.window) }
 }
 
 @(private = "file")
@@ -58,8 +58,7 @@ frame :: proc(f: ^Fx, events: []platform.Event, body: proc(f: ^Fx, user: rawptr)
 	ui.build_frame(&f.s, {
 			window_size = window, .events, dt = 1.0 / 60, animations = false, dpi_scale = 1,
 			base = ui.Style {pref = {.X = ui.text_size(), .Y = ui.px(30)}, font = f.base_font, font_size = 15, text_pad = 6},
-			clipboard_get = proc() -> string { return the_clip^ },
-			clipboard_set = proc(t: string) { memory.free(the_clip^); the_clip^ = clone(t) },
+			window = f.window, clipboard_set = ui.window_clipboard_set,
 		}, Frame { f, body, user }, proc(data: Frame) {
 			data.body(data.f, data.user)
 		})
@@ -67,10 +66,30 @@ frame :: proc(f: ^Fx, events: []platform.Event, body: proc(f: ^Fx, user: rawptr)
 }
 
 @(private = "file")
-clone :: proc(s: string) -> string {
-	b := (memory.make_slice(u8, len(s)) or_else nil)
-	copy(b, s)
-	return string(b)
+open_clipboard :: proc(f: ^Fx, initial: string) -> bool {
+	f.window = platform.open_window_offscreen("Clipboard", {800, 600})
+	if f.window == nil do return false
+	platform.set_clipboard(f.window, initial)
+	return true
+}
+
+// Windows posts the read result from a worker. Finish the read before the next frame drains posts.
+paste_reply :: proc(t: ^testing.T, w: ^platform.Window) -> []platform.Event {
+	#if target.OS == .Windows {
+		testing.expect(t, platform.clipboard_worker_wait(CLIPBOARD_BOUND), "the clipboard worker finished the read")
+	}
+	return platform.poll_events(w, false)
+}
+
+// Deliver typing in the same frame as the paste reply to check the order of undo steps.
+paste_events :: proc(t: ^testing.T, w: ^platform.Window, mods: platform.Modifiers = {}) -> []platform.Event {
+	events := collections.array_make(platform.Event, allocator = context.temp_allocator)
+
+	for e in paste_reply(t, w) { _ = collections.append(&events, e) }
+
+	_ = collections.append(&events, key(.Home, mods))
+	_ = collections.append(&events, typed('!'))
+	return collections.to_slice(&events)
 }
 
 @(private = "file")
@@ -830,6 +849,7 @@ line_edit_history :: proc(t: ^testing.T) {
 	f: Fx
 	if !testing.expect(t, open(&f), "fonts") do return
 	defer close(&f)
+	if !testing.expect(t, open_clipboard(&f, "kept")) do return
 	r: Edit_Run
 	defer ui.line_edit_destroy(&r.field)
 	frame(&f, nil, build_edit, &r)
@@ -837,8 +857,16 @@ line_edit_history :: proc(t: ^testing.T) {
 	frame(&f, {typed('a'), typed('b'), typed('c')}, build_edit, &r)
 	testing.expect_value(t, ui.line_edit_string(&r.field), "abc")
 	frame(&f, {key(.A, {.Ctrl}), key(.X, {.Ctrl})}, build_edit, &r)
+	testing.expect_value(t, ui.line_edit_string(&r.field), "abc")
+	start := time.monotonic_now()
+
+	for f.s.transfers.count > 0 && time.monotonic_since(start) < CLIPBOARD_BOUND {
+		frame(&f, platform.poll_events(f.window, false), build_edit, &r)
+	}
+
+	testing.expect_value(t, f.s.transfers.count, 0)
 	testing.expect_value(t, ui.line_edit_string(&r.field), "")
-	testing.expect_value(t, f.clip, "abc")
+	testing.expect_value(t, platform.get_clipboard(f.window, context.temp_allocator), "abc")
 	frame(&f, {key(.Z, {.Ctrl})}, build_edit, &r)
 	testing.expect_value(t, ui.line_edit_string(&r.field), "abc")
 	frame(&f, {key(.Z, {.Ctrl})}, build_edit, &r)
@@ -847,7 +875,7 @@ line_edit_history :: proc(t: ^testing.T) {
 	testing.expect_value(t, ui.line_edit_string(&r.field), "abc")
 	frame(&f, {key(.End), key(.V, {.Ctrl})}, build_edit, &r)
 	testing.expect_value(t, ui.line_edit_string(&r.field), "abc") // (asked: the text comes in the next build)
-	frame(&f, {key(.Home), typed('!')}, build_edit, &r)
+	frame(&f, paste_events(t, f.window), build_edit, &r)
 	testing.expect_value(t, ui.line_edit_string(&r.field), "!abcabc")
 	frame(&f, {key(.Z, {.Ctrl})}, build_edit, &r)
 	testing.expect_value(t, ui.line_edit_string(&r.field), "abcabc")
@@ -871,15 +899,16 @@ line_edit_secret :: proc(t: ^testing.T) {
 	f: Fx
 	if !testing.expect(t, open(&f), "fonts") do return
 	defer close(&f)
+	if !testing.expect(t, open_clipboard(&f, "kept")) do return
 	r: Edit_Run
 	defer ui.line_edit_destroy(&r.field)
 	frame(&f, nil, build_secret, &r)
 	ui.set_focus(ui.box_from_key(ui.key_from_string(ui.key_from_string(0, "root"), "###e")).key)
 	frame(&f, {typed('p'), typed('é'), typed('w')}, build_secret, &r)
 	testing.expect_value(t, ui.line_edit_string(&r.field), "péw")
-	f.clip = ""
 	frame(&f, {key(.A, {.Ctrl}), key(.C, {.Ctrl}), key(.X, {.Ctrl})}, build_secret, &r)
-	testing.expect_value(t, f.clip, "")
+	testing.expect_value(t, f.s.transfers.count, 0)
+	testing.expect_value(t, platform.get_clipboard(f.window, context.temp_allocator), "kept")
 	testing.expect_value(t, ui.line_edit_string(&r.field), "péw") // not cut
 	frame(&f, {key(.End)}, build_secret, &r) // (one key a frame: a frame applies its keys in the widget's order)
 	frame(&f, {key(.Left)}, build_secret, &r)
@@ -2010,14 +2039,14 @@ line_edit_deleting_nothing_is_no_edit :: proc(t: ^testing.T) {
 	f: Fx
 	if !testing.expect(t, open(&f), "fonts") do return
 	defer close(&f)
-	f.clip = clone("x")
+	if !testing.expect(t, open_clipboard(&f, "x")) do return
 	r: Edit_Run
 	defer ui.line_edit_destroy(&r.field)
 	frame(&f, nil, build_edit, &r)
 	ui.set_focus(ui.box_at("###e").key)
 	frame(&f, {typed('a')}, build_edit, &r)
 	frame(&f, {key(.V, {.Ctrl})}, build_edit, &r)
-	frame(&f, nil, build_edit, &r) // (the paste's text comes in the build after the key)
+	frame(&f, paste_reply(t, f.window), build_edit, &r)
 	testing.expect_value(t, ui.line_edit_string(&r.field), "ax")
 	frame(&f, {key(.Z, {.Ctrl})}, build_edit, &r)
 	frame(&f, {key(.End), key(.Delete)}, build_edit, &r)
@@ -2046,14 +2075,14 @@ text_edit_deleting_nothing_is_no_edit :: proc(t: ^testing.T) {
 	f: Fx
 	if !testing.expect(t, open(&f), "fonts") do return
 	defer close(&f)
-	f.clip = clone("x")
+	if !testing.expect(t, open_clipboard(&f, "x")) do return
 	r: Area_Run
 	defer ui.text_edit_destroy(&r.area)
 	frame(&f, nil, build_area, &r)
 	ui.set_focus(ui.box_at("###a").key)
 	frame(&f, {typed('a')}, build_area, &r)
 	frame(&f, {key(.V, {.Ctrl})}, build_area, &r)
-	frame(&f, nil, build_area, &r) // (the paste's text comes in the build after the key)
+	frame(&f, paste_reply(t, f.window), build_area, &r)
 	frame(&f, {key(.Z, {.Ctrl})}, build_area, &r)
 	frame(&f, {key(.End), key(.Delete)}, build_area, &r)
 	frame(&f, {key(.Delete, {.Ctrl})}, build_area, &r)

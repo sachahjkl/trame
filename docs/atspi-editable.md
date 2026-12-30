@@ -9,7 +9,7 @@ Password fields exclude it, even when the user reveals the password.
 | `SetTextContents(text)` | Replace the entire value. An empty string clears the field. |
 | `InsertText(position, text, length)` | Insert up to `length` UTF-8 bytes. Use `-1` for the whole string. |
 | `CopyText(start, end)` | Copy the range without changing the selection. This method has no return value. |
-| `CutText(start, end)` | Copy the range, then delete it. Without a clipboard writer, the field retains the text. |
+| `CutText(start, end)` | Copy the range. Delete it after confirmation if the focused field, revision and selection still match. |
 | `DeleteText(start, end)` | Delete the range without changing the clipboard. |
 | `PasteText(position)` | Request clipboard text. Insert it at the specified position when it arrives. |
 

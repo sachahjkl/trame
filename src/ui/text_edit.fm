@@ -48,6 +48,7 @@ text_edit_line :: proc(fonts: ^font.State, face: font.Font_Id, size: f32) -> (he
 Text_Scrollbar :: enum u8 { None, Vertical, Horizontal }
 
 Text_Edit :: struct {
+	transfer:    Edit_Stamp,
 	buf:         collections.Array(u8),
 	cursor:      int, // byte index of the caret
 	mark:        int, // other end of the selection
@@ -212,11 +213,13 @@ text_edit_set :: proc(a: ^Text_Edit, text: string) {
 }
 
 text_edit_clear_history :: proc(a: ^Text_Edit) {
+	a.transfer.revision += 1
 	edit_history_forget(&a.history)
 	a.group = .None
 }
 
 text_edit_destroy :: proc(a: ^Text_Edit) {
+	a.transfer = {}
 	edit_history_destroy(&a.history)
 	a.group = .None
 	collections.destroy(&a.buf)
@@ -234,6 +237,7 @@ text_edit_line_count :: proc(a: ^Text_Edit) -> int { return strings.count(text_e
 // Records an undo step before an edit (grouping same-kind edits made within Feel.undo_merge_ms of each other, as a field's).
 @(private = "file")
 begin_edit :: proc(a: ^Text_Edit, kind: Edit_Kind, now: f64) {
+	a.transfer.revision += 1
 	cfg   := feel_now()
 	merge := kind == a.group && kind != .Other && now - a.group_ms < f64(cfg.undo_merge_ms)
 	edit_history_record(&a.history, collections.to_slice(&a.buf), a.cursor, a.mark, cfg.undo_steps, merge)
@@ -242,6 +246,7 @@ begin_edit :: proc(a: ^Text_Edit, kind: Edit_Kind, now: f64) {
 
 text_edit_undo :: proc(a: ^Text_Edit) -> bool {
 	if !edit_history_step(&a.history, true, &a.buf, &a.cursor, &a.mark) { return false }
+	a.transfer.revision += 1
 	a.group    = .None
 	a.has_pref = false
 	return true
@@ -249,6 +254,7 @@ text_edit_undo :: proc(a: ^Text_Edit) -> bool {
 
 text_edit_redo :: proc(a: ^Text_Edit) -> bool {
 	if !edit_history_step(&a.history, false, &a.buf, &a.cursor, &a.mark) { return false }
+	a.transfer.revision += 1
 	a.group    = .None
 	a.has_pref = false
 	return true
@@ -258,24 +264,22 @@ text_edit_redo :: proc(a: ^Text_Edit) -> bool {
 sel :: proc(a: ^Text_Edit) -> (lo, hi: int) { return min(a.cursor, a.mark), max(a.cursor, a.mark) }
 
 // Selects the whole text, as line_edit_select_all does a line's (a program that sets a text to be typed over).
-text_edit_select_all :: proc(a: ^Text_Edit) { a.mark, a.cursor, a.upstream = 0, a.buf.count, false }
+text_edit_select_all :: proc(a: ^Text_Edit) {
+	if a.mark != 0 || a.cursor != a.buf.count { a.transfer.revision += 1 }
+	a.mark, a.cursor, a.upstream = 0, a.buf.count, false
+}
 
-// The edits of the keys and of the field's menu (edit_menu), one of each: through the edit history, the clipboard the one
-// given to begin_build. False: nothing to do (no selection, no clipboard).
-
+// Copy and Cut report admission. Only a confirmed write can remove the selection in a later build.
 @(private)
 text_edit_copy :: proc(a: ^Text_Edit) -> bool {
 	lo, hi := sel(a)
-	if lo == hi || current == nil || current.clipboard_set == nil do return false
-	gs().clipboard_set(string(collections.to_slice(&a.buf)[lo:hi]))
-	return true
+	return edit_transfer_request(a, false, lo, hi)
 }
 
-// (with no clipboard, a cut still cuts: what was asked is that the text goes)
 @(private)
 text_edit_cut :: proc(a: ^Text_Edit) -> bool {
-	_ = text_edit_copy(a)
-	return text_edit_delete(a)
+	lo, hi := sel(a)
+	return edit_transfer_request(a, true, lo, hi)
 }
 
 @(private)
@@ -561,6 +565,16 @@ text_edit :: proc(id: string, a: ^Text_Edit, o: Text_Edit_Options = Text_Edit_Op
 		b.text     = ""
 		res.signal = signal(b)
 		res.hover_line = -1
+		before_hash   := hash_bytes(collections.to_slice(&a.buf))
+		c0, m0        := a.cursor, a.mark
+		enabled       := .Disabled not_in b.flags
+		replaced      := edit_transfer_visit(a, b, enabled, enabled)
+		if replaced {
+			a.word = {}
+			a.upstream, a.has_pref        = false, false
+			a.paint.ready, a.wrap_pending = false, false
+			a.wrap_hold_until = 0
+		}
 		pad := b.text_pad
 		if b.border_width != nil { pad = max(pad, border_inset(b)) }
 		mono := state_text_face(s, .Mono)
@@ -577,12 +591,11 @@ text_edit :: proc(id: string, a: ^Text_Edit, o: Text_Edit_Options = Text_Edit_Op
 		e.hold_wrap = o.highlight == nil && s.fonts != nil && font.backend(s.fonts) == .Native
 		// the width lines wrap at: the box's from the last layout (none yet in its first frame: one more frame)
 		edit_wrap_width(&e)
-		e.lines      = edit_lines(&e)
-		a.built      = s.build_index
-		before_hash := hash_bytes(collections.to_slice(&a.buf))
-		c0, m0      := a.cursor, a.mark
+		e.lines   = edit_lines(&e)
+		a.built   = s.build_index
+		revision := a.transfer.revision
 		edit_requests(&e, o.paste_policy)
-		if hash_bytes(collections.to_slice(&a.buf)) != before_hash { e.lines = edit_lines(&e) }
+		if revision != a.transfer.revision { e.lines = edit_lines(&e) }
 		edit_pointer(&e)
 		if res.focused {
 			edit_paste_answer(&e, o.paste_policy)
@@ -591,7 +604,7 @@ text_edit :: proc(id: string, a: ^Text_Edit, o: Text_Edit_Options = Text_Edit_Op
 			a.mark   = clamp(a.mark, 0, a.buf.count)
 		}
 		text_hash    := hash_bytes(collections.to_slice(&a.buf))
-		res.changed   = text_hash != before_hash
+		res.changed   = replaced || text_hash != before_hash
 		cursor_moved := e.moved || res.changed || a.cursor != c0 || a.mark != m0
 		if cursor_moved { a.edited_ms = e.now }
 		if cursor_moved && !e.vertical { a.has_pref = false } // (the column holds from one Up or Down to the next)
@@ -710,7 +723,7 @@ edit_lines :: proc(e: ^Edit_Build) -> []Visual_Line {
 edit_requests :: proc(e: ^Edit_Build, policy: Paste_Policy) {
 	a, b := e.a, e.b
 	if .Disabled in b.flags do return
-	if lo, hi, value, paste, ok := a11y_edit(b, text_edit_string(a)); ok {
+	if lo, hi, value, paste, ok := a11y_edit(b, a, text_edit_string(a)); ok {
 		if paste {
 			value = edit_paste_text(value)
 			if paste_rejected(policy, value, e.res) do return
@@ -732,6 +745,7 @@ edit_requests :: proc(e: ^Edit_Build, policy: Paste_Policy) {
 	}
 	if r, ok := a11y_request(b.key, .Set_Text_Selection); ok && r.data == .Text_Selection {
 		if mark, cursor, valid := a11y_selection_bytes(b, text_edit_string(a), r.sel); valid {
+			if a.mark != mark || a.cursor != cursor { a.transfer.revision += 1 }
 			a.mark, a.cursor = mark, cursor
 			a.upstream       = false
 			e.moved = true
@@ -796,6 +810,7 @@ edit_pointer :: proc(e: ^Edit_Build) {
 		}
 	}
 	if a.sb_drag == .None && (res.pointer_pressed || res.dragging) {
+		cursor, mark := a.cursor, a.mark
 		at := res.mouse
 		if !res.pointer_pressed {
 			// a selecting drag: near or past an edge the text scrolls (then the views around it), and the moving end
@@ -812,9 +827,11 @@ edit_pointer :: proc(e: ^Edit_Build) {
 			a.cursor, a.upstream = idx, up
 			if res.pointer_pressed && .Shift not_in res.mods { a.mark = idx }
 		}
+		if a.cursor != cursor || a.mark != mark { a.transfer.revision += 1 }
 		e.moved = true
 	}
 	if res.double_clicked && a.sb_drag == .None {
+		a.transfer.revision += 1
 		a.word = word_drag_at(text, a.cursor)
 		a.mark, a.cursor = a.word.lo, a.word.hi
 	}
@@ -863,7 +880,10 @@ edit_insert_break :: proc(e: ^Edit_Build) {
 
 @(private = "file")
 edit_move :: proc(a: ^Text_Edit, to: int, extend: bool, upstream: bool = false) {
-	if to != a.cursor || (!extend && to != a.mark) || upstream != a.upstream { a.group = .None }
+	if to != a.cursor || (!extend && to != a.mark) || upstream != a.upstream {
+		a.transfer.revision += 1
+		a.group = .None
+	}
 	a.cursor   = to
 	a.upstream = upstream
 	a.has_pref = false // (edit_vertical sets it again)

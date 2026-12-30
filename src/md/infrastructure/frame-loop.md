@@ -11,6 +11,7 @@ The first build consumes the frame time. Later builds receive zero elapsed time.
 Keep the poll result alive through nested system loops. Do not frame another host on the shared renderer during delivery.
 A minimized window still accepts input and commands. Closing invalidates unread commands even if the application cancels the close.
 The application can retire a window before the native close arrives. A false callback result ends the batch immediately.
+Cancel pending editor transfers at that boundary. A late write confirmation must never delete text after reopening.
 Leave the unread events with the platform so the next poll or window destruction releases their payloads once.
 Keep the frame-end hook for deferred actions. A refused close returns true and keeps the remaining input.
 With no callback, the application retains control of the menu queue.

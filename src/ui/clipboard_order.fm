@@ -1,0 +1,98 @@
+#module ui
+
+#import "../platform"
+time :: #import "std:temporal"
+
+Clipboard_Phase :: enum u8 { Reserve, Ready, Release }
+Clipboard_Order :: proc(w: ^platform.Window, phase: Clipboard_Phase, ticket: u64) -> u64
+
+// Allow a large capture to span many frames, but never block another owner indefinitely.
+@(private)
+CLIPBOARD_LIMIT :: 30 * time.Second
+
+// A manual loop can retire a window without destroying its State.
+clipboard_cancel :: proc(s: ^State) {
+	edit_transfer_clear(s)
+}
+
+// Return the next owner-loop timeout even if the window has no frame to build.
+clipboard_tick :: proc(s: ^State) -> int {
+	q := &s.transfers
+	if s.window == nil || platform.is_closed(s.window) {
+		if q.count > 0 || s.paste.order.deadline != 0 { clipboard_cancel(s) }
+		return 0
+	}
+	next := 0
+	if s.paste.order.deadline != 0 {
+		next = clipboard_remaining(s.paste.order)
+		if next == 0 { clipboard_cancel_read(s) }
+	}
+
+	for i := q.count - 1; i >= 0; i -= 1 {
+		left := clipboard_remaining(q.requests[i].order)
+		if left == 0 { edit_remove(s, i); continue }
+		if next == 0 || left < next { next = left }
+	}
+
+	return next
+}
+
+@(private)
+Clipboard_Ticket :: struct {
+	window:   ^platform.Window,
+	order:    Clipboard_Order,
+	ticket:   u64,
+	deadline: time.Monotonic_Instant,
+}
+
+// Keep the original callback and window. The application can detach either before the answer.
+@(private)
+clipboard_reserve :: proc(s: ^State, t: ^Clipboard_Ticket) -> bool {
+	t^ = {window = s.window, order = s.clipboard_order, deadline = time.monotonic_advance(time.monotonic_now(), CLIPBOARD_LIMIT)}
+	if t.order == nil do return true
+	if t.window != nil { t.ticket = t.order(t.window, .Reserve, 0) }
+	if t.ticket != 0 do return true
+	t^ = {}
+	return false
+}
+
+@(private)
+clipboard_remaining :: proc(t: Clipboard_Ticket) -> int {
+	left := time.monotonic_diff(time.monotonic_now(), t.deadline)
+	if left <= 0 do return 0
+	return max(1, int(time.duration_milliseconds(left)))
+}
+
+@(private)
+clipboard_ready :: proc(t: Clipboard_Ticket) -> bool {
+	return t.order == nil || t.order(t.window, .Ready, t.ticket) == t.ticket
+}
+
+@(private)
+clipboard_release :: proc(t: ^Clipboard_Ticket) {
+	old := t^
+	t^   = {}
+	if old.ticket != 0 { _ = old.order(old.window, .Release, old.ticket) }
+}
+
+@(private)
+clipboard_cancel_read :: proc(s: ^State) {
+	p := &s.paste
+	clipboard_release(&p.order)
+	p.step, p.id = .Idle, 0
+	p.serial    += 1
+	s.transfers.before_read = 0
+}
+
+@(private)
+clipboard_check_read :: proc(s: ^State) {
+	p := &s.paste
+	if p.order.deadline == 0 do return
+	if p.step != .Queued && p.step != .Asking { clipboard_release(&p.order); return }
+	left := clipboard_remaining(p.order)
+	if p.order.window != s.window || s.window == nil || platform.is_closed(s.window) || left == 0 {
+		clipboard_cancel_read(s)
+		return
+	}
+	wake_within(s, left)
+}

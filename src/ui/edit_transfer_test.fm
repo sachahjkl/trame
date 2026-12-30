@@ -1,0 +1,220 @@
+#module ui
+
+#import "std:testing"
+time :: #import "std:temporal"
+#import "../platform"
+
+@(private = "file")
+Order_Probe :: struct {
+	reserved, released, submits: int,
+	waiting, refuse: bool,
+	releases:        [4]u64,
+}
+
+@(private = "file")
+order_probe :: proc(w: ^platform.Window, phase: Clipboard_Phase, ticket: u64) -> u64 {
+	p := (^Order_Probe)(w.user)
+	switch phase {
+	case .Reserve:
+		if p.refuse do return 0
+		p.reserved += 1
+		return u64(p.reserved)
+	case .Ready:
+		if !p.waiting && ticket == u64(p.released + 1) do return ticket
+	case .Release:
+		p.releases[p.released] = ticket
+		p.released += 1
+	}
+	return 0
+}
+
+@(test)
+edit_transfer_order_and_window_destruction :: proc(t: ^testing.T) {
+	old := current
+	defer use(old)
+	w := platform.open_window_offscreen("order", {32, 32})
+	if !testing.expect(t, w != nil) do return
+	defer { if w != nil { platform.destroy_window(w) } }
+	probe := Order_Probe {waiting = true}
+	w.user = &probe
+	s     := State {window = w, focus_key = 7, build_index = 1, clipboard_order = order_probe}
+	use(&s)
+	post_init(&s)
+	defer { edit_transfer_clear(&s); task_box_shut(&s); post_destroy(&s); paste_destroy(&s.paste) }
+	post_begin_build(&s, w)
+	f: Line_Edit
+	defer line_edit_destroy(&f)
+	line_edit_set(&f, "safe")
+	line_edit_select_all(&f)
+	b := Box {key = 7}
+	_  = edit_transfer_visit(&f, &b, true, true)
+	s.clipboard_write = proc(w: ^platform.Window, _: ^platform.Clipboard_Write) -> u64 {
+		p         := (^Order_Probe)(w.user)
+		p.submits += 1
+		return 0
+	}
+	s.clipboard_get = proc() -> string { return "before" }
+	if !testing.expect(t, line_edit_copy(&f) && paste_request(7) && line_edit_cut(&f)) do return
+
+	for i in 0..<2 {
+		if !edit_payload_test_prepare(t, &s.transfers.requests[i].job.payload) do return
+	}
+
+	edit_transfer_end(&s)
+	testing.expect(t, probe.reserved == 3 && probe.released == 0 && probe.submits == 0)
+	probe.waiting = false
+	edit_transfer_end(&s)
+	testing.expect(t, probe.submits == 2 && probe.released == 3 && probe.releases == {1, 2, 3, 0})
+	testing.expect(t, s.paste.answer.text == "before" && line_edit_string(&f) == "safe")
+	probe.refuse = true
+	testing.expect(t, !line_edit_cut(&f) && probe.released == 3)
+	probe.refuse = false
+	if !testing.expect(t, line_edit_cut(&f)) do return
+	s.clipboard_order = nil
+	platform.destroy_window(w)
+	w = nil
+	edit_transfer_clear(&s)
+	testing.expect(t, probe.released == 4 && probe.releases[3] == 4 && s.window == nil)
+}
+
+@(test)
+edit_transfer_large_capture_has_one_budget_and_one_deadline :: proc(t: ^testing.T) {
+	old := current
+	defer use(old)
+	w := platform.open_window_offscreen("capture", {32, 32})
+	if !testing.expect(t, w != nil) do return
+	defer platform.destroy_window(w)
+	probe := Order_Probe {waiting = true}
+	w.user = &probe
+	s     := State {window = w, focus_key = 7, build_index = 1, clipboard_order = order_probe}
+	use(&s)
+	defer { edit_transfer_clear(&s); task_box_shut(&s) }
+	f: Line_Edit
+	defer line_edit_destroy(&f)
+	bytes: [EDIT_CAPTURE_BYTES + 1]u8
+	line_edit_set(&f, string(bytes[:]))
+	line_edit_select_all(&f)
+	b := Box {key = 7}
+	_  = edit_transfer_visit(&f, &b, true, true)
+	if !testing.expect(t, line_edit_cut(&f)) do return
+	edit_transfer_end(&s)
+	r := &s.transfers.requests[0]
+	testing.expect(t, r.job.payload.captured == EDIT_CAPTURE_BYTES && s.anim_busy)
+	// Minimized windows can keep the same UI time until the next input.
+	testing.expect(t, clipboard_tick(&s) > 0)
+	r.order.deadline = time.monotonic_now()
+	testing.expect(t, clipboard_tick(&s) == 0)
+	edit_transfer_begin(&s, nil)
+	_ = edit_transfer_visit(&f, &b, true, true)
+	edit_transfer_end(&s)
+	testing.expect(t, s.transfers.count == 0 && probe.released == 1 && f.buf.count == len(bytes))
+	if !testing.expect(t, line_edit_cut(&f)) do return
+	clipboard_cancel(&s)
+	clipboard_cancel(&s)
+	testing.expect(t, probe.released == 2 && f.buf.count == len(bytes))
+}
+
+@(test)
+edit_transfer_confirmed_cut_requires_live_owner :: proc(t: ^testing.T) {
+	old := current
+	defer use(old)
+	w := platform.open_window_offscreen("edit", {32, 32})
+	if !testing.expect(t, w != nil) do return
+	defer platform.destroy_window(w)
+	Change :: enum { None, Focus, Selection, Revision, Key, Inactive, Recreated, Close, Detached, Refused, Disabled }
+	// Use a neighbouring request ID to prove that a foreign write cannot authorize deletion.
+	WRITE_ID :: 23
+
+	for mode in Change {
+		s := State {window = w, focus_key = 7, build_index = 1}
+		use(&s)
+		defer { edit_transfer_clear(&s); task_box_shut(&s) }
+		b := Box {key = 7}
+		f: Line_Edit
+		defer line_edit_destroy(&f)
+		line_edit_set(&f, "safe")
+		f.mark, f.cursor = 1, 3
+		_ = edit_transfer_visit(&f, &b, true, true)
+		if !testing.expect(t, line_edit_cut(&f)) do return
+		r := &s.transfers.requests[0]
+		if !edit_payload_test_prepare(t, &r.job.payload) do return
+		r.id = WRITE_ID
+		edit_transfer_begin(&s, {{kind = .Clipboard_Data, clipboard = {id = WRITE_ID, ok = true}}, {kind = .Clipboard_Data, clipboard = {id = WRITE_ID + 1, write = true, ok = true}}})
+		testing.expect(t, !edit_transfer_visit(&f, &b, true, true) && r.id == WRITE_ID)
+		s.build_index += 1
+		switch mode {
+		case .Focus: s.focus_key = 8
+		case .Selection: f.mark = 0
+		case .Revision: line_edit_set(&f, "safe"); f.mark, f.cursor = 1, 3
+		case .Key: b.key = 8
+		case .Inactive: s.inactive = true
+		case .Recreated: line_edit_destroy(&f); line_edit_set(&f, "safe"); f.mark, f.cursor = 1, 3
+		case .Close: edit_transfer_begin(&s, {{kind = .Close}})
+		case .Detached: s.window = nil
+		case .None, .Refused, .Disabled:
+		}
+		edit_transfer_begin(&s, {{kind = .Clipboard_Data, clipboard = {id = WRITE_ID, write = true, ok = mode != .Refused}}})
+		changed := edit_transfer_visit(&f, &b, true, mode != .Disabled)
+		edit_transfer_end(&s)
+		testing.expect(t, changed == (mode == .None) && s.transfers.count == 0)
+		if mode == .None {
+			testing.expect(t, line_edit_string(&f) == "se" && f.cursor == 1 && f.mark == 1)
+			testing.expect(t, line_edit_undo(&f) && line_edit_string(&f) == "safe" && f.mark == 1 && f.cursor == 3)
+		} else {
+			testing.expect(t, line_edit_string(&f) == "safe" && f.history.undo.count == 0)
+		}
+	}
+}
+
+@(test)
+edit_transfer_copy_read_cut_survives_refusal :: proc(t: ^testing.T) {
+	old := current
+	defer use(old)
+	w := platform.open_window_offscreen("edit", {32, 32})
+	if !testing.expect(t, w != nil) do return
+	defer platform.destroy_window(w)
+	s := State {window = w, focus_key = 7, build_index = 1}
+	use(&s)
+	defer { edit_transfer_clear(&s); task_box_shut(&s) }
+	b := Box {key = 7}
+	a: Text_Edit
+	defer text_edit_destroy(&a)
+	text_edit_set(&a, "stay")
+	text_edit_select_all(&a)
+	_ = edit_transfer_visit(&a, &b, true, true)
+	s.clipboard_write = proc(_: ^platform.Window, _: ^platform.Clipboard_Write) -> u64 { return 0 }
+	s.clipboard_get   = proc() -> string { return "before" }
+	if !testing.expect(t, text_edit_copy(&a) && paste_request(7) && text_edit_cut(&a)) do return
+	testing.expect(t, s.paste.step == .Queued && s.transfers.before_read == 1)
+
+	for i in 0..<2 {
+		if !edit_payload_test_prepare(t, &s.transfers.requests[i].job.payload) do return
+	}
+
+	edit_transfer_end(&s)
+	defer paste_destroy(&s.paste)
+	testing.expect(t, s.paste.step == .Held && s.paste.answer.text == "before" && s.transfers.count == 0)
+	testing.expect(t, text_edit_string(&a) == "stay" && a.mark == 0 && a.cursor == 4 && a.history.undo.count == 0)
+}
+
+@(test)
+edit_transfer_refusal_preserves_both_editors :: proc(t: ^testing.T) {
+	s: State
+	old := current
+	use(&s)
+	defer use(old)
+	s.clipboard_set = proc(_: string) {}
+	f: Line_Edit
+	defer line_edit_destroy(&f)
+	line_edit_set(&f, "safe")
+	line_edit_select_all(&f)
+	testing.expect(t, !line_edit_cut(&f))
+	testing.expect(t, line_edit_string(&f) == "safe" && f.mark == 0 && f.cursor == 4 && f.history.undo.count == 0)
+	s.clipboard_set = nil
+	a: Text_Edit
+	defer text_edit_destroy(&a)
+	text_edit_set(&a, "stay")
+	text_edit_select_all(&a)
+	testing.expect(t, !text_edit_cut(&a))
+	testing.expect(t, text_edit_string(&a) == "stay" && a.mark == 0 && a.cursor == 4 && a.history.undo.count == 0)
+}

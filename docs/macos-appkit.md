@@ -42,6 +42,7 @@ Install the callback separately on each window that owns commands. Remove manual
 Recheck the command against the current selection, focus and permissions. Return true to continue, even when ignoring a disabled command.
 If the window accepts a close or stops handling input, return false. Host skips the remaining events, commands, builds and presentation.
 `after_frame` still runs. Defer window destruction until the frame returns. If the window refuses a close, return true to continue.
+Host cancels pending editor transfers on retirement. In a manual loop, call `ui.clipboard_cancel(s)` at the same boundary.
 The platform releases unread event payloads on the next poll or at window destruction. Reopening starts with fresh input.
 The token lasts only for the callback.
 

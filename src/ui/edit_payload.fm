@@ -1,0 +1,106 @@
+#module ui
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "../platform"
+
+// One 64 KiB block per build limits copying even when a selection spans many megabytes.
+@(private)
+EDIT_CAPTURE_BYTES :: 64 * 1024
+
+@(private)
+Edit_Chunk :: struct {
+	previous: ^Edit_Chunk,
+	text:     string,
+}
+
+@(private)
+Edit_Payload :: struct {
+	captured, total: int,
+	lo, hi:      int,
+	cut:         bool,
+	write:       ^platform.Clipboard_Write,
+	replacement: collections.Array(u8),
+	undo:        string,
+	last:        ^Edit_Chunk,
+}
+
+// Prepending keeps every published chunk immutable and bounds the cost of each frame.
+@(private, nonblocking)
+edit_payload_append :: proc(p: ^Edit_Payload, bytes: []u8) -> bool {
+	if p == nil || p.captured < 0 || p.captured > p.total || p.write != nil do return false
+	if len(bytes) > EDIT_CAPTURE_BYTES || len(bytes) > p.total - p.captured do return false
+	if len(bytes) == 0 do return true
+	heap      := os.heap_allocator()
+	chunk     := memory.new(Edit_Chunk, heap) or { return false }
+	chunk.text = strings.clone(string(bytes), heap) or { memory.free(chunk, heap); return false }
+	chunk.previous = p.last
+	p.last         = chunk
+	p.captured    += len(bytes)
+	return true
+}
+
+@(private)
+edit_payload_drop_chunk :: proc(p: ^Edit_Payload) {
+	chunk := p.last
+	p.last = chunk.previous
+	memory.zero_explicit(raw_data(chunk.text), len(chunk.text))
+	memory.free(chunk.text, os.heap_allocator())
+	memory.free(chunk, os.heap_allocator())
+}
+
+// Only a worker walks the chunks. A non-nil write means all cut data is ready.
+@(private)
+edit_payload_prepare :: proc(p: ^Edit_Payload) {
+	if p == nil || p.write != nil || p.captured != p.total do return
+	if p.lo < 0 || p.lo > p.hi || p.hi > p.total do return
+	heap := os.heap_allocator()
+	snapshot: []u8
+	if p.total > 0 {
+		snapshot = memory.make_slice_non_zeroed(u8, p.total, heap) or { return }
+	}
+	defer {
+		if len(snapshot) > 0 {
+			memory.zero_explicit(raw_data(snapshot), len(snapshot))
+			memory.free(snapshot, heap)
+		}
+	}
+	end := p.total
+
+	for p.last != nil {
+		start := end - len(p.last.text)
+		if start < 0 do return
+		copy(snapshot[start:end], p.last.text)
+		end = start
+		edit_payload_drop_chunk(p)
+	}
+
+	if end != 0 do return
+	if p.cut {
+		p.replacement.allocator = heap
+		if collections.reserve(&p.replacement, p.total - (p.hi - p.lo)) != nil do return
+		if collections.append_slice(&p.replacement, snapshot[:p.lo]) != nil do return
+		if collections.append_slice(&p.replacement, snapshot[p.hi:]) != nil do return
+	}
+	p.write = platform.clipboard_write_prepare({text = string(snapshot[p.lo:p.hi])}, text_present = true)
+	if p.write != nil && p.cut {
+		p.undo   = string(snapshot)
+		snapshot = nil
+	}
+}
+
+@(private)
+edit_payload_destroy :: proc(p: ^Edit_Payload) {
+	if p == nil do return
+
+	for p.last != nil { edit_payload_drop_chunk(p) }
+
+	platform.clipboard_write_destroy(p.write)
+	if p.replacement.count > 0 { memory.zero_explicit(p.replacement.data, p.replacement.count) }
+	collections.destroy(&p.replacement)
+	if len(p.undo) > 0 { memory.zero_explicit(raw_data(p.undo), len(p.undo)) }
+	memory.free(p.undo, os.heap_allocator())
+	p^ = {}
+}

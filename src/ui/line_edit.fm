@@ -14,6 +14,7 @@ lucide :: #import "../lucide"
 
 // Single-line text field state. The caller owns it (like any other value); the widget edits it in place.
 Line_Edit :: struct {
+	transfer:   Edit_Stamp,
 	buf:        collections.Array(u8),
 	cursor:     int, // byte index of the caret
 	mark:       int, // other end of the selection (== cursor when nothing is selected)
@@ -68,6 +69,7 @@ caret_wake :: proc(s: ^State, since: f64) {
 @(private) TEXT_VIEW_MIN_PX :: 8
 
 line_edit_destroy :: proc(f: ^Line_Edit) {
+	f.transfer = {}
 	collections.destroy(&f.buf)
 	edit_history_destroy(&f.history)
 	f.group = .None
@@ -99,6 +101,7 @@ line_edit_wipe :: proc(f: ^Line_Edit) {
 
 // Forgets every step of the edit history (each step's text zeroed: it may be a secret's).
 line_edit_clear_history :: proc(f: ^Line_Edit) {
+	f.transfer.revision += 1
 	edit_history_forget(&f.history)
 	f.group = .None
 }
@@ -106,6 +109,7 @@ line_edit_clear_history :: proc(f: ^Line_Edit) {
 // Records the state before an edit of kind `kind` (typing and deleting merge with the previous step of the same kind).
 @(private)
 line_edit_checkpoint :: proc(f: ^Line_Edit, kind: Edit_Kind) {
+	f.transfer.revision += 1
 	now   := build_now_ms()
 	cfg   := feel_now()
 	merge := kind != .Other && kind == f.group && now - f.group_ms < f64(cfg.undo_merge_ms) && f.history.undo.count > 0
@@ -116,6 +120,7 @@ line_edit_checkpoint :: proc(f: ^Line_Edit, kind: Edit_Kind) {
 @(private)
 line_edit_restore :: proc(f: ^Line_Edit, back: bool) -> bool {
 	if !edit_history_step(&f.history, back, &f.buf, &f.cursor, &f.mark) { return false }
+	f.transfer.revision += 1
 	f.group = .None
 	return true
 }
@@ -132,21 +137,20 @@ line_edit_has_selection :: proc(f: ^Line_Edit) -> bool { return f.cursor != f.ma
 
 line_edit_selection :: proc(f: ^Line_Edit) -> string { lo, hi := sel_range(f); return string(collections.to_slice(&f.buf)[lo:hi]) }
 
-line_edit_select_all :: proc(f: ^Line_Edit) { f.mark, f.cursor = 0, f.buf.count }
+line_edit_select_all :: proc(f: ^Line_Edit) {
+	if f.mark != 0 || f.cursor != f.buf.count { f.transfer.revision += 1 }
+	f.mark, f.cursor = 0, f.buf.count
+}
 
-// Edit commands for menus (they go through the edit history; the clipboard is the one given to begin_build). A paste asks
-// the clipboard for the field `owner` (edit_paste): the text comes in a later build.
+// Copy and Cut report admission. Only a confirmed write can remove the selection in a later build.
 line_edit_copy :: proc(f: ^Line_Edit) -> bool {
-	if !line_edit_has_selection(f) || current == nil || current.clipboard_set == nil { return false }
-	gs().clipboard_set(line_edit_selection(f))
-	return true
+	lo, hi := sel_range(f)
+	return edit_transfer_request(f, false, lo, hi)
 }
 
 line_edit_cut :: proc(f: ^Line_Edit) -> bool {
-	if !line_edit_copy(f) do return false
-	line_edit_checkpoint(f, .Other)
-	delete_selection(f)
-	return true
+	lo, hi := sel_range(f)
+	return edit_transfer_request(f, true, lo, hi)
 }
 
 line_edit_delete :: proc(f: ^Line_Edit) -> bool {
@@ -373,7 +377,10 @@ line_edit_key :: proc(f: ^Line_Edit, owner: Key, key: platform.Key, mods: platfo
 		}
 	}
 	move :: proc(f: ^Line_Edit, to: int, extend: bool) {
-		if f.cursor != to || (!extend && f.mark != to) { f.group = .None }
+		if f.cursor != to || (!extend && f.mark != to) {
+			f.transfer.revision += 1
+			f.group = .None
+		}
 		f.cursor = to
 		if !extend { f.mark = to }
 	}
@@ -481,7 +488,6 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 	s         := gs()
 	read_only := o.kind == .Read_Only
 	revealable := o.kind == .Secret && o.reveal != nil
-	clears     := o.clearable && !read_only && !revealable && f.buf.count > 0
 	// (revealed, it is text: shown, copied, its words selected; the person chose to see it)
 	masked     := o.kind == .Secret && !(revealable && o.reveal^)
 	shown_kind := masked ?Line_Edit_Kind.Secret: (read_only ?Line_Edit_Kind.Read_Only: Line_Edit_Kind.Plain)
@@ -496,7 +502,11 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 		before    := f.buf.count
 		before_hash := hash_bytes(collections.to_slice(&f.buf))
 		c0, m0      := f.cursor, f.mark
-		pad         := b.text_pad
+		can_copy    := !masked && .Disabled not_in b.flags
+		replaced    := edit_transfer_visit(f, b, can_copy, can_copy && !read_only)
+		if replaced { f.word = {} }
+		clears := o.clearable && !read_only && !revealable && f.buf.count > 0
+		pad    := b.text_pad
 		if b.border_width != nil { pad = max(pad, border_inset(b)) }
 		button: f32 = revealable || clears ?math.round(b.font_size * REVEAL_EM): 0
 		// (the suffix's own width; with no button after it, the field's padding after it)
@@ -505,7 +515,7 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 
 		// A secret must never consume a clipboard answer meant for a previous plain field.
 		if !read_only && o.kind != .Secret {
-			if lo, hi, value, paste, ok := a11y_edit(b, line_edit_string(f)); ok && (!paste || !paste_rejected(o.paste_policy, value, &res)) {
+			if lo, hi, value, paste, ok := a11y_edit(b, f, line_edit_string(f)); ok && (!paste || !paste_rejected(o.paste_policy, value, &res)) {
 				line_edit_checkpoint(f, .Other)
 				f.mark, f.cursor = lo, hi
 				insert_line_text(f, value)
@@ -523,6 +533,7 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 		}
 		if r, ok := a11y_request(b.key, .Set_Text_Selection); ok && r.data == .Text_Selection {
 			if mark, cursor, valid := a11y_selection_bytes(b, line_edit_string(f), r.sel); valid && o.kind != .Secret {
+				if f.mark != mark || f.cursor != cursor { f.transfer.revision += 1 }
 				f.mark, f.cursor, f.edited_ms = mark, cursor, now
 			}
 		}
@@ -530,8 +541,9 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 
 		// mouse: click places the caret, drag selects, double-click selects the word
 		if res.pointer_pressed || res.dragging {
-			drawn := masked ?secret_mask(text): text
-			mx    := res.mouse.x
+			cursor, mark := f.cursor, f.mark
+			drawn        := masked ?secret_mask(text): text
+			mx := res.mouse.x
 			if !res.pointer_pressed && b.rect.max.x > b.rect.min.x {
 				// a selecting drag: near or past an end the text scrolls, and the moving end stays on what is shown
 				inner  := max(TEXT_VIEW_MIN_PX * s.scale, (b.rect.max.x - b.rect.min.x) - 2 * pad - end)
@@ -553,9 +565,11 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 				f.cursor = idx
 				if res.pointer_pressed && .Shift not_in res.mods { f.mark = idx }
 			}
+			if f.cursor != cursor || f.mark != mark { f.transfer.revision += 1 }
 			f.edited_ms = now
 		}
 		if res.double_clicked {
+			f.transfer.revision += 1
 			// (a secret's words are not shown: all of it)
 			f.word = masked ?Word_Drag {on = true, hi = len(text)}: word_drag_at(text, f.cursor)
 			f.mark, f.cursor = f.word.lo, f.word.hi
@@ -592,7 +606,7 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 			f.mark   = clamp(f.mark, 0, f.buf.count)
 		}
 		after_hash := hash_bytes(collections.to_slice(&f.buf))
-		res.changed = before != f.buf.count || before_hash != after_hash
+		res.changed = replaced || before != f.buf.count || before_hash != after_hash
 		moved      := f.cursor != c0 || f.mark != m0
 		if res.changed || moved { f.edited_ms = now }
 		if moved && !res.changed { f.group = .None } // (what is typed after a move of the caret is another step)
@@ -707,7 +721,7 @@ edit_context_menu :: proc(b: ^Box, target: Edit_Target, kind: Line_Edit_Kind, pa
 	edit_menu(id, target, b.key, kind, paste, paste_decode)
 }
 
-@(private = "file")
+@(private)
 edit_target_text :: proc(t: Edit_Target) -> (buf: []u8, cursor, mark: int) {
 	switch v in t {
 	case ^Line_Edit: return collections.to_slice(&v.buf), v.cursor, v.mark
