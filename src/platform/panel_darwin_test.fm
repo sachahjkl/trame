@@ -1,6 +1,8 @@
 #+build darwin
 #module platform
 
+#import "std:collections"
+#import "std:memory"
 #import "std:os"
 filepath :: #import "std:path"
 #import "std:sync"
@@ -8,6 +10,79 @@ filepath :: #import "std:path"
 time :: #import "std:temporal"
 #import "std:testing"
 #import "std:threads"
+
+@(test)
+darwin_file_dialog_owner_lifetime :: proc(t: ^testing.T) {
+	window: Window
+	windows := &darwin_app.windows
+	index   := windows.count
+	if !testing.expect(t, collections.append(windows, &window) == nil) do return
+	defer collections.unordered_remove(windows, index)
+	darwin_panel_register_owner(&window)
+	defer darwin_panel_close_owner(&window)
+	before := darwin_file_panel_owner_capture(&window)
+	testing.expect_value(t, darwin_file_panel_owner_status(before), Darwin_File_Panel_Owner_Status.Current)
+	window.closed = true
+	darwin_panel_close_owner(&window)
+	testing.expect_value(t, darwin_file_panel_owner_status(before), Darwin_File_Panel_Owner_Status.Closing)
+	cancel_close(&window)
+	testing.expect_value(t, darwin_file_panel_owner_status(before), Darwin_File_Panel_Owner_Status.Reopened)
+	testing.expect(t, !darwin_file_panel_owner_live(&window, before.registration))
+	after := darwin_file_panel_owner_capture(&window)
+	testing.expect_value(t, darwin_file_panel_owner_status(after), Darwin_File_Panel_Owner_Status.Current)
+	darwin_panel_close_owner(&window)
+	collections.unordered_remove(windows, index)
+	testing.expect_value(t, darwin_file_panel_owner_status(after), Darwin_File_Panel_Owner_Status.Gone)
+	_      = collections.append(windows, &window)
+	window = {}
+	darwin_panel_register_owner(&window)
+	testing.expect_value(t, darwin_file_panel_owner_status(before), Darwin_File_Panel_Owner_Status.Gone)
+	testing.expect_value(t, darwin_file_panel_owner_status(after), Darwin_File_Panel_Owner_Status.Gone)
+}
+
+@(test)
+darwin_file_dialog_late_panel_response :: proc(t: ^testing.T) {
+	if !testing.expect(t, darwin_panel_active() == nil) do return
+	Answer :: struct {
+		calls:  int,
+		status: Dialog_Status,
+	}
+	reply :: proc(data: rawptr, result: Dialog_Result) {
+		answer       := (^Answer)(data)
+		answer.calls += 1
+		answer.status = result.status
+		owned        := result
+		dialog_result_destroy(&owned, os.heap_allocator())
+	}
+
+	for discard in [false, true] {
+		answer: Answer
+		request := memory.new(Darwin_Panel_Request, os.heap_allocator()) or { testing.expect(t, false); return }
+		request^ = {kind = discard ? .Save: .Open, callback = reply, data = &answer}
+		darwin_panels.active = request
+		if discard { darwin_file_panel_discard(request) } else { darwin_panel_cancel(request) }
+		testing.expect(t, darwin_panel_active() == request, "AppKit still owns the native request")
+		darwin_panel_cancel(request)
+		testing.expect_value(t, answer.calls, discard ?0: 1)
+		if !discard { testing.expect_value(t, answer.status, Dialog_Status.Cancelled) }
+		testing.expect(t, request.callback == nil && request.data == nil)
+		darwin_panel_finish(request, {status = .Cancelled})
+		testing.expect(t, darwin_panel_active() == nil)
+		testing.expect_value(t, answer.calls, discard ?0: 1)
+	}
+
+	waiter: Darwin_Panel_Waiter
+	request := memory.new(Darwin_Panel_Request, os.heap_allocator()) or { testing.expect(t, false); return }
+	request^ = {waiter = &waiter, filter = 2}
+	darwin_panels.active = request
+	darwin_panel_cancel(request)
+	testing.expect(t, request.waiter == nil)
+	testing.expect_value(t, waiter.done.load(.Acquire), u32(1))
+	testing.expect_value(t, waiter.result.status, Dialog_Status.Cancelled)
+	testing.expect_value(t, waiter.result.filter, 2)
+	darwin_panel_finish(request, {status = .Cancelled})
+	testing.expect_value(t, waiter.result.filter, 2)
+}
 
 #if #config(TRAME_DARWIN_DESKTOP_TEST, false) {
 	@(private = "file") DARWIN_PANEL_TEST_LIMIT :: 5 * time.Second

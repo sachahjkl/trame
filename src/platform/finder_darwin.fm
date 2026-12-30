@@ -7,12 +7,19 @@
 #import "std:strings"
 #import "std:text/ascii"
 
-// Launch Services can call the delegate before AppKit has a key window.
-@(private) darwin_pending_documents: Darwin_Open_Queue
+// Launch Services can call the delegate before the first document owner registers.
+@(private) darwin_pending_documents: Darwin_Pending_Documents
+
+@(private)
+Darwin_Pending_Documents :: struct {
+	queue: Darwin_Open_Queue,
+	owner: ^Window,
+}
 
 @(private)
 Darwin_Open_Queue :: struct {
 	head, tail: ^Open_Batch_Storage,
+	enabled:    bool,
 }
 
 @(private = "file") DARWIN_OPEN_SUCCESS :: 0 // NSApplicationDelegateReplySuccess.
@@ -178,8 +185,8 @@ darwin_enqueue_documents :: proc(queue: ^Darwin_Open_Queue, storage: ^Open_Batch
 darwin_queue_documents :: proc(items: rawptr, urls: bool) -> bool {
 	storage := darwin_collect_open_batch(items, urls, os.heap_allocator())
 	if storage == nil do return false
-	darwin_enqueue_documents(&darwin_pending_documents, storage)
-	darwin_deliver_open_files(darwin_command_window())
+	darwin_enqueue_documents(&darwin_pending_documents.queue, storage)
+	darwin_deliver_open_files()
 	return true
 }
 
@@ -203,44 +210,98 @@ darwin_register_file_methods :: proc(view_class, app_delegate_class: rawptr) -> 
 	darwin_method(app_delegate_class, "application:openFiles:", cast(rawptr) darwin_open_filenames, "v@:@@")
 }
 
-@(private)
-darwin_deliver_open_files :: proc(w: ^Window) {
-	if w == nil || w.closed || w.native.window == nil || darwin_pending_documents.head == nil do return
-	if darwin_command_window() != w do return
-	if darwin_move_documents(w, &darwin_pending_documents) { wake(w) }
+// Registers a live native window on the AppKit thread. Disabling releases the assigned head for reassignment.
+darwin_set_document_owner :: proc(w: ^Window, enabled: bool) {
+	if darwin_update_document_owner(w, enabled, &darwin_pending_documents) { darwin_deliver_open_files() }
 }
 
 @(private)
-darwin_move_documents :: proc(w: ^Window, pending: ^Darwin_Open_Queue) -> bool {
-	if pending.head == nil do return false
-	queue := &w.open_documents
-	if queue.tail != nil { queue.tail.next = pending.head } else { queue.head = pending.head }
-	queue.tail = pending.tail
-	pending^   = {}
+darwin_document_window :: proc(w: ^Window) -> bool {
+	return w != nil && !w.closed && !w.offscreen && !w.overlay && w.native.window != nil
+}
+
+@(private)
+darwin_update_document_owner :: proc(w: ^Window, enabled: bool, pending: ^Darwin_Pending_Documents) -> bool {
+	if w == nil || w.open_documents.enabled == enabled do return false
+	if enabled && !darwin_document_window(w) do return false
+	w.open_documents.enabled = enabled
+	if !enabled && pending.owner == w { pending.owner = nil }
 	return true
+}
+
+@(private)
+darwin_deliver_open_files :: proc() {
+	pending := &darwin_pending_documents
+	if pending.owner != nil || pending.queue.head == nil || darwin_app.shutting_down do return
+	key := darwin_object(darwin_app.object, darwin_sel("keyWindow"))
+	darwin_route_documents(pending, collections.to_slice(&darwin_app.windows), key, darwin_app.resident)
+}
+
+@(private)
+darwin_route_documents :: proc(pending: ^Darwin_Pending_Documents, windows: []^Window, key: rawptr, resident: ^Window) {
+	if pending.owner != nil || pending.queue.head == nil do return
+	fallback: ^Window
+
+	for w in windows {
+		if !darwin_document_window(w) || !w.open_documents.enabled do continue
+		if w.native.window == key {
+			fallback = w
+			break
+		}
+		if fallback == nil || w == resident { fallback = w }
+	}
+
+	pending.owner = fallback
+	if fallback != nil { wake(fallback) }
+}
+
+@(private)
+@(nonblocking)
+darwin_document_queue :: proc(w: ^Window, pending: ^Darwin_Pending_Documents) -> ^Darwin_Open_Queue {
+	if w == nil || w.closed do return nil
+	if pending.owner == w do return &pending.queue
+	return &w.open_documents
 }
 
 // Checks whether the window has a Finder batch ready.
 @(nonblocking)
 open_batch_pending :: proc(w: ^Window) -> bool {
-	return w != nil && w.open_documents.head != nil
+	queue := darwin_document_queue(w, &darwin_pending_documents)
+	return queue != nil && queue.head != nil
 }
 
 // Moves the oldest batch to the caller without allocating or copying paths.
 take_open_batch :: proc(w: ^Window) -> Open_Batch {
-	if !open_batch_pending(w) do return {}
-	queue     := &w.open_documents
+	pending := &darwin_pending_documents
+	routed  := w != nil && pending.owner == w
+	batch   := darwin_take_document(w, pending)
+	if routed && batch.storage != nil { darwin_deliver_open_files() }
+	return batch
+}
+
+@(private)
+darwin_take_document :: proc(w: ^Window, pending: ^Darwin_Pending_Documents) -> Open_Batch {
+	queue := darwin_document_queue(w, pending)
+	if queue == nil || queue.head == nil do return {}
+	storage := darwin_pop_open_queue(queue)
+	if pending.owner == w { pending.owner = nil }
+	return {paths = storage.slots[:storage.count], .storage}
+}
+
+@(private = "file")
+darwin_pop_open_queue :: proc(queue: ^Darwin_Open_Queue) -> ^Open_Batch_Storage {
 	storage   := queue.head
 	queue.head = storage.next
 	if queue.head == nil { queue.tail = nil }
 	storage.next = nil
-	return {paths = storage.slots[:storage.count], .storage}
+	return storage
 }
 
 // Returns the oldest Finder request for this window. Free each string and the slice with `allocator`.
 take_open_documents :: proc(w: ^Window, allocator: Allocator = context.allocator) -> []string {
-	if !open_batch_pending(w) do return nil
-	storage := w.open_documents.head
+	queue := darwin_document_queue(w, &darwin_pending_documents)
+	if queue == nil || queue.head == nil do return nil
+	storage := queue.head
 	paths   := storage.slots[:storage.count]
 	out     := memory.make_slice(string, len(paths), allocator) or { return nil }
 
@@ -262,8 +323,8 @@ darwin_destroy_file_view :: proc(w: ^Window) {
 	darwin_mouse_drag_event(w, nil)
 	darwin_destroy_drag(w)
 
-	for open_batch_pending(w) {
-		batch := take_open_batch(w)
+	for w.open_documents.head != nil {
+		batch := Open_Batch {storage = darwin_pop_open_queue(&w.open_documents)}
 		open_batch_destroy(&batch)
 	}
 }

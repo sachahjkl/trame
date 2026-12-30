@@ -54,6 +54,7 @@ when the bar moves. The region stays until the next call.
 
 | System | Window | Input region |
 |---|---|---|
+| macOS | A floating, nonactivating `NSPanel` joins all Spaces, including full-screen Spaces. Exclusive mode requests keyboard focus without activating the application. | An empty region passes all clicks through. A nonempty region enables the whole panel. |
 | Wayland | `zwlr_layer_shell_v1` surface: layer `overlay`, anchored to the four edges, exclusive zone -1, keyboard `on_demand` (version 4; before it, no keyboard) or `exclusive`. The surface is composited with its alpha (`Surface_Handles.see_through`: the renderer picks a premultiplied mode the surface offers), so what it does not draw shows the windows below. The output is matched with `zxdg_output_v1`. | `wl_surface.set_input_region`. The surface is committed at once so the region applies without a new picture; a repaint is also asked for. |
 | X11 | override-redirect window with a 32-bit visual, over the RandR monitor, raised on map. A click gives it the keyboard (`SetInputFocus`). | XFIXES region set as the SHAPE extension's input shape. Without XFIXES the whole window takes the pointer. |
 | Windows | `WS_POPUP` with `WS_EX_TOPMOST`, `WS_EX_TOOLWINDOW`, `WS_EX_NOACTIVATE`, `WS_EX_NOREDIRECTIONBITMAP`, over the monitor. A click makes it the foreground window. | `SetWindowRgn` with the union of the rects. The region also clips what is drawn: draw only inside it. |

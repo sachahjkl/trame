@@ -247,10 +247,10 @@ Move blocking work such as `os.stat` to a worker. Formula checks declared effect
 For an indirect call, it checks the selected callback at runtime. An unmarked system call can escape
 this check. Keep the [session checks](testing.md) enabled.
 
-For Finder requests, set `Host.open_documents` before the first frame.
-Trame calls `proc(h: ^host.Host, paths: []string)` once per request, in order.
-The paths remain valid during the callback. Copy paths before sending them to a worker.
-Use a worker for file access. Finder requests have no drop position.
+For Finder requests, set `Host.open_batch` or `Host.open_documents` on the window that handles documents.
+Host reads the callbacks before it polls or waits, even if you set them after creating the window.
+Pass an owned batch to a worker, or copy paths from the borrowed `open_documents` callback.
+See [AppKit windows](macos-appkit.md) for batch ownership.
 
 ## 3. Building toolkit examples with `trame build`
 

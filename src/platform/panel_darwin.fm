@@ -23,7 +23,14 @@ Darwin_Panel_Request :: struct {
 	resolution: ^Darwin_Panel_Resolution,
 }
 
-@(private = "file")
+Darwin_File_Panel_Owner :: struct {
+	window: ^Window,
+	lifetime, registration: u64,
+}
+
+Darwin_File_Panel_Owner_Status :: enum u8 { Current, Closing, Reopened, Gone }
+
+@(private)
 Darwin_Panel_Waiter :: struct {
 	result: Dialog_Result,
 	done:   sync.Futex,
@@ -52,8 +59,9 @@ darwin_panel_register_owner :: proc(w: ^Window) {
 	defer sync.mutex_unlock(&darwin_panels.lock)
 	darwin_panels.app      = darwin_app.object
 	darwin_panels.next_id += 1
-	w.panel_id         = darwin_panels.next_id
-	w.panel_owner_next = darwin_panels.owners
+	w.panel_id = darwin_panels.next_id
+	if w.panel_lifetime == 0 { w.panel_lifetime = w.panel_id }
+	w.panel_owner_next   = darwin_panels.owners
 	darwin_panels.owners = w
 }
 
@@ -73,16 +81,33 @@ darwin_close_panels :: proc(w: ^Window) {
 
 // Capture the owner's identity on the main thread. Zero means no native owner is registered.
 darwin_file_panel_owner :: proc(w: ^Window) -> u64 {
-	for owner in collections.to_slice(&darwin_app.windows) {
-		if owner == w do return owner.panel_id
-	}
-
-	return 0
+	return darwin_file_panel_owner_capture(w).registration
 }
 
 // Check again at callback delivery because the owner can close after AppKit returned its result.
 darwin_file_panel_owner_live :: proc(w: ^Window, id: u64) -> bool {
 	return id != 0 && darwin_file_panel_owner(w) == id
+}
+
+// Capture the lifetime separately from the registration that a close request retires.
+darwin_file_panel_owner_capture :: proc(w: ^Window) -> Darwin_File_Panel_Owner {
+	if w == nil do return {}
+
+	for owner in collections.to_slice(&darwin_app.windows) {
+		if owner == w do return { window = w, lifetime = owner.panel_lifetime, registration = owner.panel_id }
+	}
+
+	return {window = w}
+}
+
+// Check the registry before reading a window. An address alone does not identify a window.
+darwin_file_panel_owner_status :: proc(owner: Darwin_File_Panel_Owner) -> Darwin_File_Panel_Owner_Status {
+	if owner.window == nil do return .Current
+	if owner.registration == 0 || owner.lifetime == 0 do return .Gone
+	current := darwin_file_panel_owner_capture(owner.window)
+	if owner.lifetime != current.lifetime do return .Gone
+	if current.registration == 0 do return is_closed(current.window) ? .Closing: .Gone
+	return owner.registration == current.registration ? .Current: .Reopened
 }
 
 @(private)
@@ -195,22 +220,29 @@ darwin_panel_publish :: proc(request: ^Darwin_Panel_Request, result: Dialog_Resu
 
 @(private = "file")
 darwin_panel_deliver :: proc(request: ^Darwin_Panel_Request, result: Dialog_Result) {
+	darwin_panel_reply(request, result)
 	heap := os.heap_allocator()
-	if request.waiter != nil {
-		darwin_panel_publish(request, result)
-	} else if request.callback != nil {
-		request.callback(request.data, result)
-	} else {
-		unused := result
-		dialog_result_destroy(&unused, heap)
-	}
 	file_dialog_free(&request.options, heap)
 	memory.free(request, heap)
 }
 
+@(private = "file")
+darwin_panel_reply :: proc(request: ^Darwin_Panel_Request, result: Dialog_Result) {
+	if request.waiter != nil {
+		darwin_panel_publish(request, result)
+	} else if request.callback != nil {
+		callback, data := request.callback, request.data
+		request.callback, request.data = nil, nil
+		callback(data, result)
+	} else {
+		unused := result
+		dialog_result_destroy(&unused, os.heap_allocator())
+	}
+}
+
 // Discard on the main thread, before the callback runs. The native completion still releases an active panel.
 darwin_file_panel_discard :: proc(request: ^Darwin_Panel_Request) {
-	request.callback = nil
+	request.callback, request.data = nil, nil
 	if request == darwin_panels.active {
 		darwin_panel_cancel(request)
 		return
@@ -280,7 +312,7 @@ darwin_panel_close_owner :: proc(w: ^Window) {
 	if request != nil && (request.options.owner == w || match == nil) do darwin_panel_cancel(request)
 }
 
-@(private = "file")
+@(private)
 darwin_panel_cancel :: proc(request: ^Darwin_Panel_Request) {
 	if request.cancelled do return
 	request.cancelled = true
@@ -288,13 +320,12 @@ darwin_panel_cancel :: proc(request: ^Darwin_Panel_Request) {
 		darwin_panel_finish(request, {status = .Cancelled})
 		return
 	}
-	// The last window can stop pumping before AppKit invokes completion. Keep the request for AppKit.
-	if request.waiter != nil {
-		darwin_panel_publish(request, {status = .Cancelled, filter = request.filter})
-	}
+	// AppKit keeps the request until completion. The caller no longer needs it.
+	panel := darwin_retain(request.panel)
+	darwin_panel_reply(request, {status = .Cancelled, filter = request.filter})
+	if panel == nil do return
 	pool := darwin_pool_push()
 	defer darwin_pool_pop(pool)
-	panel := darwin_retain(request.panel)
 	darwin_set_object(panel, darwin_sel("cancel:"), nil)
 	darwin_release(panel)
 }

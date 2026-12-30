@@ -53,6 +53,10 @@ The test waits up to ten seconds at each stage for Hello to report its paths thr
 After each document, the test decodes a full PNG and a crop from `Page.captureScreenshot`.
 It checks the marker in both images. The first document sets it to red. The second sets it to blue.
 
+For windowless Finder checks, use `FORMULA_TEST_FILTER=darwin_finder_` with the platform test binary.
+In the Host test binary, use `FORMULA_TEST_FILTER=darwin_finder_one_batch_per_minimized_frame`.
+Build the Host test binary with `-D TRAME_DARWIN_DESKTOP_TEST=true` to enable offscreen injection.
+
 After building the native text library, run `./build/trame desktop_tests vt` on the same runner.
 It builds the arm64 Ghostty archive and runs the terminal emulation tests against it.
 

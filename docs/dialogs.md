@@ -47,9 +47,14 @@ at least one such window. Without `dialog_test_hook`, a direct call on the main 
 A close request for the owner returns `.Cancelled` to the worker. Use a live window when you submit a request.
 
 On macOS, `ui.file_dialog` presents through the main event loop and gives the result to the next build.
-If `owner` is nil, it uses the State's native window when available. A close request or State destruction
-invalidates any callback that has yet to reach the build. After `platform.cancel_close`, submit a new request
-to open a panel for that window. Paths retain the spelling supplied by Foundation.
+If `owner` is nil, it uses the State's native window when available.
+A close request invalidates any result that has yet to reach the build.
+If the window stays open after `platform.cancel_close`, the callback receives one `.Cancelled` result.
+Destroying the owner or the State suppresses the callback.
+Paths retain the spelling supplied by Foundation.
+
+Run the synthetic tests in the `ui` and `platform` test executables with `FORMULA_TEST_FILTER=darwin_file_dialog_`.
+These tests do not open a window or a panel.
 
 **macOS options.** `start_dir` takes precedence over `start_known`. Trame marks the explicit path as a directory
 without inspecting it. If you request a known folder, a worker looks it up before the panel opens.

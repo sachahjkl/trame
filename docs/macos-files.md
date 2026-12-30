@@ -3,7 +3,11 @@
 ## Finder documents
 
 Declare the document types in the application's `Info.plist` so Finder can offer the app for those files.
-The AppKit delegate copies the paths from each open request. If no window is key, it keeps the batches until a Trame window becomes key.
+The AppKit delegate copies the paths from each open request.
+If you drive the platform loop directly, call `platform.darwin_set_document_owner(w, true)` on the AppKit thread.
+Register only a live window that consumes Finder documents. The call has no effect on other systems.
+Trame prefers an eligible key window, then an eligible resident window, then another document owner.
+An owner can receive a batch while minimized. If no owner is eligible, requests stay queued.
 
 Use `platform.open_batch_pending(w)` to check whether the window has a Finder batch.
 After polling, call `platform.take_open_batch(w)` to move the oldest `Open_Batch` to the caller.
@@ -12,7 +16,9 @@ An empty `paths` slice means no batch is ready. Both calls report no batch on ot
 The batch owns its paths. Moving the batch does not copy or allocate storage.
 Call `platform.open_batch_destroy(&batch)` to release its storage and clear the batch.
 A worker can destroy the batch after the window closes. Do not free its individual path views.
-Destroying a window releases the batches still queued on that window.
+Call `platform.darwin_set_document_owner(w, false)` to stop receiving Finder batches.
+Closing the window also unregisters it. The next owner can take any unclaimed batch in arrival order.
+If you cancel a close, register the window again to receive new batches.
 
 Use `platform.take_open_documents(w, allocator)` if you need separate allocations for each path.
 Free each path with `memory.free(path, allocator)`. Then free the slice with the same allocator.
@@ -46,7 +52,8 @@ clang -arch arm64 build/platform-tests.o -framework AppKit -framework QuartzCore
 ./build/platform-tests
 ```
 
-The tests cover Finder batch order, allocation counts, path addresses, window close and worker cleanup.
+Use `FORMULA_TEST_FILTER=darwin_finder_` for Finder tests without a desktop.
+The tests cover owner selection, revoked owners, batch order, allocation counts, window close and worker cleanup.
 They also cover drag effects and refusal, outgoing drag formats on a unique pasteboard, and deferred clipboard commands.
 The unique pasteboard tests do not write to the general clipboard and do not open a window.
 
@@ -74,8 +81,8 @@ If macOS accepts posting but does not deliver the events, the test reports the m
 Run the following checks on an isolated macOS desktop with a packaged consumer of the Finder and drag APIs.
 Use two test files with spaces and non-ASCII characters in their names.
 
-1. Quit the app. Open both files from Finder in one action. Check that the first key window gets one batch with both paths.
-2. Open one file while a second app window is key. Check that only that window receives it.
+1. Quit the app. Open both files from Finder in one action. Check that the registered window gets one batch with both paths.
+2. Open one file while a second registered window is key. Check that only that window receives it.
 3. Drag both files from Finder onto an enabled target. Check the hover positions and confirm that the drop returns both paths.
 4. Repeat on a target that refuses the drop. Check for `Drop_Leave` without `Drop`.
 5. Drag files from the app to a different folder in Finder with copy enabled. Check that the copies exist and the source reports `.Copy`.

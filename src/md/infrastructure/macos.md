@@ -11,12 +11,15 @@ Keep the instance protocol independent of AppKit. A per-user owner receives the 
 Validate the peer and the optional application identity before delivery. Bound all waits, including shutdown with a partial message.
 
 Use AppKit completion handlers for native file panels. Only the main event loop presents a panel.
-Deliver the result through the existing `ui.file_dialog` callback. Closing the owner must invalidate pending callbacks.
+Deliver the result through the existing `ui.file_dialog` callback.
 Applications request panels inside a nonblocking build. Keep the interface queue independent of worker locks and the chore pool.
 Even an immediate failure must reach the next callback drain, within its budget.
 Resolve the starting folder on a worker before presentation. Closing the owner during lookup must suppress presentation and release any waiting caller.
-A close request invalidates the panel owner before the host decides whether to close the window.
-If the host cancels closure, register a new owner identity. Queued requests and undelivered results from the old identity stay invalid.
+A close request invalidates the panel registration before the host decides whether to close the window.
+Cancel active requests without waiting for AppKit. A late AppKit completion only releases the native request.
+If the host cancels closure, register the same window lifetime again with a new panel registration.
+Deliver one cancellation for each undelivered result from the old registration, including results that arrived before closure.
+Keep the result in the State until the close decision. A destroyed State, a destroyed window, or a new window at the same address cannot receive it.
 
 For clipboard history, inspect declared types before requesting content. A confidential, transient or generated item excludes the whole change.
 An application can reject additional types before any provider runs. Even the source identifier can be promised data.
@@ -108,6 +111,11 @@ read the same PostScript name, including when several faces share a collection.
 
 AppKit owns the application event queue. A window owns its view and its CAMetalLayer.
 
+A capture overlay belongs above the current Space, including another application's full-screen Space.
+Activating the application can switch to its document Space. Use a nonactivating NSPanel that can become
+key for keyboard selection. Allow it to join every Space as a full-screen auxiliary window. Keep this
+policy separate from document windows and sheets.
+
 `Display_Info.serial` identifies a window's cached display information. A move or a display configuration
 notification invalidates the cache even when both screens run at the same rate. Inspecteur also needs the
 pixel dimensions. A renderer can refresh the cache first, so applications compare serials instead of reading
@@ -141,11 +149,14 @@ Command invokes the shared Ctrl bindings. The native Edit menu uses the same bin
 The view implements NSTextInputClient and converts marked-text offsets from UTF-16 to UTF-8.
 The app draws the preedit. AppKit uses the caret rectangle to place its candidate window.
 Copy paths from file URLs before the autorelease pool drains. Finder can open a document before the
-first window exists. Queue the request until a window can receive it. A drop retains its destination.
+first document owner registers. Queue the request until a document owner can receive it. A drop retains its destination.
 Keep the path spelling that Foundation supplies. Its Unicode encoding can differ from the input.
 Rewriting a path to a fixed normalization can change its meaning on a mounted volume.
 
-Keep Finder document requests separate from drag events. Deliver each Finder batch to the key window.
+Keep Finder document requests separate from drag events and the native command menu.
+Prefer the key window if it is a document owner. Otherwise use the resident document owner, then any live document owner.
+Document owners opt in on their own window. Minimize and loss of focus do not remove eligibility.
+Native panels and overlays cannot register. A detached view without its own handler does not register.
 Only the cold launch can select an isolated profile. Send the second document to the running instance
 without arguments so the test cannot start a second profile to handle it.
 Keep the Finder image separate from the installed window. Only the private test bundle has the
@@ -154,12 +165,14 @@ If the second document opens another editor, its validator must capture that tar
 Publish the staged image only after the validator and the test process both succeed.
 Only Darwin program tests opt into the offscreen Finder injection hook. Keep the definition out of project
 defaults so ordinary builds, tool tests and disk images never acquire it through the test runner.
-Move the pending FIFO to that window by linking its endpoints. A frame consumes at most one batch before
-the occlusion check. Wake the next frame only when a handler and another batch remain after the close decision.
-An assigned batch follows its window when minimized. Without a key window, the resident owner receives pending
-batches, including those received before registration. Otherwise requests wait for the next key window.
+Keep one process FIFO. Only its head has an assigned owner. The head follows that owner when minimized.
+If the owner unregisters or closes, assign the same head again. Requests keep their arrival order without moving between queues.
+Select the next owner after the head is taken.
+Keep eligibility with the live window so a reused address cannot inherit it. A cancelled close requires a new registration.
+Host reads both callbacks before polling or waiting, including callbacks installed after window creation.
+A frame consumes at most one batch before the occlusion check. Wake the next frame only when a handler and another batch remain.
 Give the owning handler priority. The borrowed handler uses the same storage until it returns.
-Closing the window releases only the batches still queued there. A worker can finish a transferred batch later.
+A transferred batch remains valid after its owner unregisters or closes. Its recipient releases it.
 Test Launch Services with two documents and one CDP connection. A fresh connection can hide a restart.
 Use a private copy of the signed bundle. Refuse an existing instance with the same bundle identifier.
 Keep the running application object for that exact copy, even if its DevTools server never answers.

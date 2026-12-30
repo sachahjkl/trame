@@ -1,0 +1,96 @@
+#+build darwin
+#module ui
+
+#import "../platform"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+
+@(private = "file")
+File_Dialog_Native_Answer :: struct {
+	calls, filter, paths: int,
+	status: platform.Dialog_Status,
+}
+
+@(private = "file")
+file_dialog_native_test_done :: proc(result: platform.Dialog_Result, user: rawptr) {
+	answer       := (^File_Dialog_Native_Answer)(user)
+	answer.calls += 1
+	answer.status = result.status
+	answer.filter = result.filter
+	answer.paths  = len(result.paths)
+}
+
+@(test)
+darwin_file_dialog_reopened_owner_gets_cancellation :: proc(t: ^testing.T) {
+	answer: File_Dialog_Native_Answer
+	paths := ["/chosen/before/quit"]
+	job := File_Dialog_Native_Job {
+		done = file_dialog_native_test_done, user = &answer,
+		result = {status = .Chosen, filter = 2, paths = paths[:]},
+	}
+	file_dialog_native_answer(&job, .Closing)
+	file_dialog_native_answer(&job, .Gone)
+	testing.expect_value(t, answer.calls, 0)
+	file_dialog_native_answer(&job, .Reopened)
+	testing.expect_value(t, answer.calls, 1)
+	testing.expect_value(t, answer.status, platform.Dialog_Status.Cancelled)
+	testing.expect_value(t, answer.filter, 2)
+	testing.expect_value(t, answer.paths, 0)
+}
+
+@(test)
+darwin_file_dialog_reply_survives_post_queue :: proc(t: ^testing.T) {
+	for closed in [false, true] {
+		files: File_Pickers
+		state := State {files = &files}
+		post_init(&state)
+		defer post_destroy(&state)
+		defer file_dialog_native_destroy(&files.dialog)
+		post_configure(&state, 2, .Fail)
+		noop :: proc(_: rawptr, _: u64) {}
+		testing.expect(t, post(&state, noop) && post(&state, noop))
+		testing.expect(t, !post(&state, noop), "the ring rejects a post when full")
+		if closed { post_close(&state) }
+		answer: File_Dialog_Native_Answer
+		job  := memory.new(File_Dialog_Native_Job, os.heap_allocator()) or { testing.expect(t, false); return }
+		host := &files.dialog
+		job^  = {state = &state, .host, done = file_dialog_native_test_done, user = &answer}
+		host.native_jobs = job
+		file_dialog_native_completed(job, {status = .Cancelled})
+		testing.expect(t, posts_pending(&state))
+		testing.expect_value(t, drain_posts(&state, 2), 2)
+		testing.expect_value(t, answer.calls, 0)
+		testing.expect(t, posts_pending(&state))
+		testing.expect_value(t, drain_posts(&state, 1), 1)
+		testing.expect_value(t, answer.calls, 1)
+		testing.expect_value(t, answer.status, platform.Dialog_Status.Cancelled)
+		testing.expect_value(t, drain_posts(&state, 1), 0)
+		testing.expect(t, !posts_pending(&state))
+	}
+}
+
+@(test)
+darwin_file_dialog_stale_owner_and_destroyed_state_drop_reply :: proc(t: ^testing.T) {
+	for destroy_state in [false, true] {
+		files: File_Pickers
+		state := State {files = &files}
+		post_init(&state)
+		defer post_destroy(&state)
+		defer file_dialog_native_destroy(&files.dialog)
+		answer: File_Dialog_Native_Answer
+		job  := memory.new(File_Dialog_Native_Job, os.heap_allocator()) or { testing.expect(t, false); return }
+		host := &files.dialog
+		job^  = {state = &state, .host, done = file_dialog_native_test_done, user = &answer}
+		if !destroy_state { job.owner = { window = (^platform.Window)(uintptr(1)), lifetime = 1, registration = 1 } }
+		host.native_jobs = job
+		file_dialog_native_completed(job, {status = .Cancelled})
+		if destroy_state {
+			file_dialog_native_destroy(host)
+			state.files = nil
+		}
+		_ = drain_posts(&state)
+		testing.expect_value(t, answer.calls, 0)
+		testing.expect(t, host.native_jobs == nil)
+	}
+}

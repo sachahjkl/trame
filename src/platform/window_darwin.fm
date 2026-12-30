@@ -7,11 +7,12 @@
 
 Native_Window :: struct {
 	window, view, layer, delegate, tracking: rawptr,
-	drag_event:   rawptr,
-	cursor:       Cursor,
-	wake_pending: sync.Futex,
-	events_mode:  rawptr, // Borrowed NSApplication for wake posts; nil for offscreen windows.
-	panel_id:     u64,
+	drag_event:     rawptr,
+	cursor:         Cursor,
+	wake_pending:   sync.Futex,
+	events_mode:    rawptr, // Borrowed NSApplication for wake posts; nil for offscreen windows.
+	panel_id:       u64,
+	panel_lifetime: u64, // A cancelled close changes the registration but keeps the window.
 	panel_owner_next:   ^Window,
 	hotkeys_apply:      proc(user: rawptr),
 	hotkeys_user:       rawptr,
@@ -88,12 +89,16 @@ darwin_open_window :: proc(title: string, size: [2]int, user: rawptr, on_frame: 
 	defer if !ready do destroy_window(w)
 
 	rect  := Darwin_Rect {size = {f64(w.size.x), f64(w.size.y)}}
-	style := uint(0) // The borderless style is zero in NSWindowStyleMask.
-	if !overlay {
-		style = DARWIN_TITLED | DARWIN_CLOSABLE | DARWIN_MINIATURIZABLE | DARWIN_RESIZABLE
-		if integrated { style |= DARWIN_FULL_SIZE_CONTENT }
+	class := darwin_app.window_class
+	style := uint(DARWIN_TITLED | DARWIN_CLOSABLE | DARWIN_MINIATURIZABLE | DARWIN_RESIZABLE)
+	if overlay {
+		NONACTIVATING_PANEL :: 1 << 7
+		class = darwin_app.overlay_class
+		style = NONACTIVATING_PANEL
+	} else if integrated {
+		style |= DARWIN_FULL_SIZE_CONTENT
 	}
-	w.window = darwin_nswindow_init(darwin_object(darwin_app.window_class, darwin_sel("alloc")), darwin_sel("initWithContentRect:styleMask:backing:defer:"), rect, style, DARWIN_BUFFERED, false)
+	w.window = darwin_nswindow_init(darwin_object(class, darwin_sel("alloc")), darwin_sel("initWithContentRect:styleMask:backing:defer:"), rect, style, DARWIN_BUFFERED, false)
 	if w.window == nil do return nil
 	darwin_set_bool(w.window, darwin_sel("setReleasedWhenClosed:"), false)
 	w.view     = darwin_object_rect(darwin_object(darwin_app.view_class, darwin_sel("alloc")), darwin_sel("initWithFrame:"), rect)
@@ -117,7 +122,15 @@ darwin_open_window :: proc(title: string, size: [2]int, user: rawptr, on_frame: 
 	}
 	if collections.append(&darwin_app.windows, w) != nil do return nil
 	if overlay {
-		// Floating window level puts the overlay above the application's document windows.
+		CAN_JOIN_ALL_SPACES :: 1 << 0
+		FULL_SCREEN_AUXILIARY :: 1 << 8
+		IGNORES_CYCLE :: 1 << 6
+		darwin_set_unsigned(w.window, darwin_sel("setCollectionBehavior:"), CAN_JOIN_ALL_SPACES | FULL_SCREEN_AUXILIARY | IGNORES_CYCLE)
+		darwin_set_bool(w.window, darwin_sel("setHidesOnDeactivate:"), false)
+		// Adjacent capture panels must meet at the display edge from the first frame.
+		ANIMATION_NONE :: 2
+		darwin_set_unsigned(w.window, darwin_sel("setAnimationBehavior:"), ANIMATION_NONE)
+		darwin_set_bool(w.window, darwin_sel("setHasShadow:"), false)
 		DARWIN_FLOATING_LEVEL :: 3
 		darwin_set_unsigned(w.window, darwin_sel("setLevel:"), DARWIN_FLOATING_LEVEL)
 		overlay_move(w, area)
@@ -154,6 +167,7 @@ open_window_offscreen :: proc(title: string, size: [2]int, dpi_scale: f32 = 1, u
 
 destroy_window :: proc(w: ^Window) {
 	if w == nil do return
+	darwin_set_document_owner(w, false)
 	if darwin_app.resident == w do _ = set_resident_window(nil)
 	darwin_hotkeys_destroy(w)
 	darwin_menu_destroy(w)
@@ -286,7 +300,6 @@ darwin_window_focus :: proc "c" (_: rawptr, selector: rawptr, note: rawptr) {
 	if on {
 		taskbar_focused(w)
 		darwin_preferences_refresh()
-		darwin_deliver_open_files(w)
 	} else {
 		keys_released(w, {})
 		darwin_keys_clear(w)
@@ -454,12 +467,13 @@ show_window :: proc(w: ^Window) {
 	w.ordered_out = false
 	if w.takes_focus && !was_visible {
 		darwin_set_object(w.window, darwin_sel("makeKeyAndOrderFront:"), nil)
-		darwin_set_bool(darwin_app.object, darwin_sel("activateIgnoringOtherApps:"), true)
+		if !w.overlay { darwin_set_bool(darwin_app.object, darwin_sel("activateIgnoringOtherApps:"), true) }
+	} else if w.overlay {
+		darwin_send(w.window, darwin_sel("orderFrontRegardless"))
 	} else {
 		darwin_set_object(w.window, darwin_sel("orderFront:"), nil)
 	}
 	darwin_refresh_window(w)
-	darwin_deliver_open_files(w)
 	if !was_visible && w.visible { w.shown_again += 1 }
 }
 
@@ -479,7 +493,7 @@ raise_window :: proc(w: ^Window) {
 	defer darwin_pool_pop(pool)
 	if darwin_bool(w.window, darwin_sel("isMiniaturized")) do darwin_set_object(w.window, darwin_sel("deminiaturize:"), nil)
 	darwin_set_object(w.window, darwin_sel("makeKeyAndOrderFront:"), nil)
-	darwin_set_bool(darwin_app.object, darwin_sel("activateIgnoringOtherApps:"), true)
+	if !w.overlay { darwin_set_bool(darwin_app.object, darwin_sel("activateIgnoringOtherApps:"), true) }
 	darwin_refresh_window(w)
 }
 
@@ -503,6 +517,7 @@ request_close :: proc(w: ^Window) { _ = window_command_queue(w, .Close) }
 darwin_request_close :: proc(w: ^Window) {
 	if w.closed do return
 	w.closed = true
+	darwin_set_document_owner(w, false)
 	darwin_menu_close(w)
 	darwin_panel_close_owner(w)
 	darwin_push(w, {kind = .Close})

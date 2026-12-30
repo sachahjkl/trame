@@ -20,19 +20,104 @@ darwin_test_expect_path :: proc(t: ^testing.T, actual, expected: string, loc := 
 }
 
 @(test)
+darwin_finder_routes_only_to_registered_document_owners :: proc(t: ^testing.T) {
+	editor, view, overlay, resident: Window
+	panel: int
+	editor.native.window   = rawptr(&editor)
+	view.native.window     = rawptr(&view)
+	overlay.native.window  = rawptr(&overlay)
+	overlay.overlay        = true
+	resident.native.window = rawptr(&resident)
+	editor.minimized       = true
+	windows := []^Window {&view, &overlay, &editor, &resident}
+	cold, warm, keyed: Open_Batch_Storage
+	pending: Darwin_Pending_Documents
+	darwin_enqueue_documents(&pending.queue, &cold)
+	darwin_route_documents(&pending, windows, view.native.window, &resident)
+	testing.expect(t, pending.queue.head == &cold && pending.owner == nil)
+
+	testing.expect(t, !darwin_update_document_owner(&overlay, true, &pending))
+	testing.expect(t, darwin_update_document_owner(&editor, true, &pending))
+	darwin_route_documents(&pending, windows, nil, &resident)
+	testing.expect(t, pending.owner == &editor)
+	testing.expect(t, editor.wake_pending.load() != 0)
+
+	testing.expect(t, darwin_update_document_owner(&resident, true, &pending))
+	darwin_enqueue_documents(&pending.queue, &warm)
+	darwin_route_documents(&pending, windows, rawptr(&panel), &resident)
+	testing.expect(t, darwin_take_document(&resident, &pending).storage == nil)
+	testing.expect(t, darwin_take_document(&editor, &pending).storage == &cold)
+	darwin_route_documents(&pending, windows, rawptr(&panel), &resident)
+	testing.expect(t, darwin_take_document(&resident, &pending).storage == &warm)
+
+	darwin_enqueue_documents(&pending.queue, &keyed)
+	darwin_route_documents(&pending, windows, editor.native.window, &resident)
+	testing.expect(t, darwin_take_document(&editor, &pending).storage == &keyed)
+	testing.expect(t, pending.queue.head == nil && pending.owner == nil)
+}
+
+@(test)
+darwin_finder_revocation_preserves_arrival_order_and_owner_lifetime :: proc(t: ^testing.T) {
+	editor, other, replacement: Window
+	editor.native.window      = rawptr(&editor)
+	other.native.window       = rawptr(&other)
+	replacement.native.window = rawptr(&replacement)
+	windows := []^Window {&editor, &other, &replacement}
+	claimed := Open_Batch_Storage {slots = {"/claimed"}, count = 1}
+	first   := Open_Batch_Storage {slots = {"/first"}, count = 1}
+	second  := Open_Batch_Storage {slots = {"/second"}, count = 1}
+	third   := Open_Batch_Storage {slots = {"/third"}, count = 1}
+	pending: Darwin_Pending_Documents
+	testing.expect(t, darwin_update_document_owner(&editor, true, &pending))
+	testing.expect(t, darwin_update_document_owner(&other, true, &pending))
+	darwin_enqueue_documents(&pending.queue, &claimed)
+	darwin_enqueue_documents(&pending.queue, &first)
+	darwin_route_documents(&pending, windows, editor.native.window, nil)
+	worker_batch := darwin_take_document(&editor, &pending)
+	darwin_route_documents(&pending, windows, editor.native.window, nil)
+	darwin_enqueue_documents(&pending.queue, &second)
+	darwin_route_documents(&pending, windows, other.native.window, nil)
+	testing.expect(t, darwin_take_document(&other, &pending).storage == nil)
+
+	editor.closed = true
+	testing.expect(t, darwin_take_document(&editor, &pending).storage == nil)
+	testing.expect(t, darwin_update_document_owner(&editor, false, &pending))
+	testing.expect(t, !darwin_update_document_owner(&editor, true, &pending))
+	darwin_route_documents(&pending, windows, other.native.window, nil)
+	testing.expect(t, darwin_take_document(&other, &pending).storage == &first)
+	darwin_route_documents(&pending, windows, other.native.window, nil)
+	darwin_enqueue_documents(&pending.queue, &third)
+	testing.expect(t, darwin_update_document_owner(&other, false, &pending))
+
+	editor = {}
+	editor.native.window = rawptr(&editor)
+	darwin_route_documents(&pending, windows, editor.native.window, nil)
+	testing.expect(t, pending.queue.head == &second && pending.owner == nil)
+	if testing.expect_value(t, len(worker_batch.paths), 1) { testing.expect_value(t, worker_batch.paths[0], "/claimed") }
+
+	testing.expect(t, darwin_update_document_owner(&replacement, true, &pending))
+
+	for path in ["/second", "/third"] {
+		darwin_route_documents(&pending, windows, editor.native.window, nil)
+		batch := darwin_take_document(&replacement, &pending)
+		if testing.expect_value(t, len(batch.paths), 1) { testing.expect_value(t, batch.paths[0], path) }
+	}
+
+	testing.expect(t, pending.queue.head == nil && pending.owner == nil)
+}
+
+@(test)
 darwin_finder_keeps_distinct_batches_and_drops_other_urls :: proc(t: ^testing.T) {
 	heap    := os.heap_allocator()
 	paths   := []string {"/tmp/Été #1%.txt", "/tmp/資料 2.txt"}
 	tracker := memory.tracking_allocator_make(heap, heap)
 	defer memory.tracking_allocator_destroy(&tracker)
 	owner := memory.tracking_allocator(&tracker)
-	w, pending_window, other: Window
+	w, other: Window
 	defer darwin_destroy_file_view(&w)
-	defer darwin_destroy_file_view(&pending_window)
-	pending := &pending_window.open_documents
-	pool    := darwin_pool_push()
-	urls    := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
-	web     := darwin_with_object(darwin_class("NSURL"), darwin_sel("URLWithString:"), darwin_string("https://example.com/"))
+	pool := darwin_pool_push()
+	urls := darwin_object(darwin_class("NSMutableArray"), darwin_sel("array"))
+	web  := darwin_with_object(darwin_class("NSURL"), darwin_sel("URLWithString:"), darwin_string("https://example.com/"))
 
 	for path in paths { darwin_set_object(urls, darwin_sel("addObject:"), darwin_file_url(path)) }
 
@@ -48,16 +133,13 @@ darwin_finder_keeps_distinct_batches_and_drops_other_urls :: proc(t: ^testing.T)
 	second     := darwin_collect_open_batch(names, false, owner)
 	last       := darwin_collect_open_batch(last_names, false, owner)
 	if first != nil { darwin_enqueue_documents(&w.open_documents, first) }
-	if second != nil { darwin_enqueue_documents(pending, second) }
-	if last != nil { darwin_enqueue_documents(pending, last) }
+	if second != nil { darwin_enqueue_documents(&w.open_documents, second) }
+	if last != nil { darwin_enqueue_documents(&w.open_documents, last) }
 	darwin_pool_pop(pool)
 
 	if !testing.expect(t, first != nil && second != nil && last != nil, "three Finder requests") do return
 	testing.expect_value(t, tracker.allocation_count, 9)
 	allocations, frees := tracker.allocation_count, tracker.free_count
-	if !testing.expect(t, darwin_move_documents(&w, pending), "append the pending requests to the window") do return
-	testing.expect(t, pending.head == nil && pending.tail == nil)
-	testing.expect(t, !darwin_move_documents(&w, pending))
 	testing.expect(t, open_batch_pending(&w) && !open_batch_pending(&other))
 	first_paths, first_name := raw_data(first.slots), raw_data(first.slots[0])
 	batch := take_open_batch(&w)

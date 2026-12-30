@@ -5,17 +5,16 @@
 #import "std:memory"
 #import "std:os"
 
-@(private = "file")
+@(private)
 File_Dialog_Native_Job :: struct {
-	next:     ^File_Dialog_Native_Job,
-	state:    ^State,
-	host:     ^File_Dialog_Host,
-	owner:    ^platform.Window,
-	owner_id: u64,
-	request:  ^platform.Darwin_Panel_Request,
-	result:   platform.Dialog_Result,
-	done:     File_Dialog_Done,
-	user:     rawptr,
+	next:    ^File_Dialog_Native_Job,
+	state:   ^State,
+	host:    ^File_Dialog_Host,
+	owner:   platform.Darwin_File_Panel_Owner,
+	request: ^platform.Darwin_Panel_Request,
+	result:  platform.Dialog_Result,
+	done:    File_Dialog_Done,
+	user:    rawptr,
 }
 
 @(private)
@@ -24,7 +23,7 @@ file_dialog_native :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platfo
 	if options.owner == nil && s.window != nil && !platform.is_offscreen(s.window) { options.owner = s.window }
 	host := &file_pickers_of(s).dialog
 	job  := memory.new(File_Dialog_Native_Job, os.heap_allocator()) or { return }
-	job^  = {state = s, .host, owner = options.owner, owner_id = platform.darwin_file_panel_owner(options.owner), .done, .user}
+	job^  = {state = s, .host, owner = platform.darwin_file_panel_owner_capture(options.owner), .done, .user}
 	last := (^File_Dialog_Native_Job)(host.native_jobs)
 	if last == nil {
 		host.native_jobs = job
@@ -38,15 +37,11 @@ file_dialog_native :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platfo
 	if request == nil { file_dialog_native_completed(job, { .status }) }
 }
 
-@(private = "file")
+@(private)
 file_dialog_native_completed :: proc(data: rawptr, result: platform.Dialog_Result) {
 	job        := (^File_Dialog_Native_Job)(data)
 	job.request = nil
 	job.result  = result
-	if job.owner != nil && !platform.darwin_file_panel_owner_live(job.owner, job.owner_id) {
-		file_dialog_native_drop(job)
-		return
-	}
 	// The State owns the answer. Only a wake crosses the post queue, so overflow cannot drop the answer.
 	pq_ask_wake(&job.state.posts, false)
 }
@@ -55,7 +50,7 @@ file_dialog_native_completed :: proc(data: rawptr, result: platform.Dialog_Resul
 file_dialog_native_ready :: proc(s: ^State) -> bool {
 	if s.files == nil do return false
 	job := (^File_Dialog_Native_Job)(s.files.dialog.native_jobs)
-	return job != nil && job.request == nil
+	return job != nil && job.request == nil && platform.darwin_file_panel_owner_status(job.owner) != .Closing
 }
 
 @(private)
@@ -68,24 +63,32 @@ file_dialog_native_drain :: proc(s: ^State, budget: int) -> (ran: int, more: boo
 	for job := head; job != nil && job.request == nil && (budget < 0 || ready < budget); job = job.next { ready += 1 }
 
 	for ran < ready && head != nil && head.request == nil {
+		status := platform.darwin_file_panel_owner_status(head.owner)
+		if status == .Closing do break
 		file_dialog_native_unlink(head)
-		if head.owner == nil || platform.darwin_file_panel_owner_live(head.owner, head.owner_id) {
-			if head.done != nil { head.done(head.result, head.user) }
-		}
+		file_dialog_native_answer(head, status)
 		ran += 1
 		file_dialog_native_drop(head)
 		if s.files == nil do return
 		head = (^File_Dialog_Native_Job)(s.files.dialog.native_jobs)
 	}
 
-	more = head != nil && head.request == nil
+	more = file_dialog_native_ready(s)
 	return
 }
 
 @(private)
-file_dialog_native_drop :: proc(data: rawptr) {
-	job := (^File_Dialog_Native_Job)(data)
-	file_dialog_native_unlink(job)
+file_dialog_native_answer :: proc(job: ^File_Dialog_Native_Job, status: platform.Darwin_File_Panel_Owner_Status) {
+	if job.done == nil do return
+	switch status {
+	case .Current: job.done(job.result, job.user)
+	case .Reopened: job.done({status = .Cancelled, filter = job.result.filter}, job.user)
+	case .Closing, .Gone:
+	}
+}
+
+@(private = "file")
+file_dialog_native_drop :: proc(job: ^File_Dialog_Native_Job) {
 	platform.dialog_result_destroy(&job.result, os.heap_allocator())
 	memory.free(job, os.heap_allocator())
 }
