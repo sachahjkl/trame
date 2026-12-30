@@ -176,6 +176,8 @@ A frame consumes at most one batch before the occlusion check. Wake the next fra
 Give the owning handler priority. The borrowed handler uses the same storage until it returns.
 A transferred batch remains valid after its owner unregisters or closes. Its recipient releases it.
 Test Launch Services with two documents and one CDP connection. A fresh connection can hide a restart.
+Use `std:sys/darwin` for the process event ABI. Keep the Launch Services exit-status check separate from
+the RPC child watch: only the installed application test requires the status carried by the event.
 Use a private copy of the signed bundle. Refuse an existing instance with the same bundle identifier.
 Keep the running application object for that exact copy, even if its DevTools server never answers.
 Only that object can receive a termination request. A port, a name or a reused PID cannot identify the owner.

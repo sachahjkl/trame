@@ -48,6 +48,7 @@ Four threads per peer, none of them the interface's:
   pidfd and the peer's wake pipe in one `poll`; Windows: `WaitForMultipleObjects` on the process and an event), and a
   deadline is its time limit. On Darwin, `kqueue` waits for `NOTE_EXIT` on the child's PID and a peer wake event.
   This does not reap the child. If the child exits before registration, `kqueue` reports `ESRCH`.
+  Use the standard library's `kevent64` record for both filters. Its native alignment avoids the legacy packed record.
   The process tree retains the PID until it has finished group cleanup. At the end the watch kills what is left
   of the tree, so the pipes close.
 - **The deadlines are not the writer's.** A writer blocked in a write to a child that reads nothing cannot keep time.
