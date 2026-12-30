@@ -13,8 +13,9 @@ struct Metal_Kernel {
     float matrices[8][20];
     uint blend;
     float scale;
+    uint clamp_edges;
 };
-static_assert(sizeof(Metal_Kernel) == 692, "Metal_Kernel layout");
+static_assert(sizeof(Metal_Kernel) == 696, "Metal_Kernel layout");
 
 static float4 layer_blend(float4 src, float4 dst, uint mode, bool linear);
 static float4 spatial_sample(texture2d<float, access::read> image, float2 tc, bool clamp_edges);
@@ -83,7 +84,7 @@ kernel void effects(texture2d<float, access::read> source [[texture(0)]],
     }
     if (target.x >= destination.get_width() || target.y >= destination.get_height()) return;
     float4 texel = p.scale > 0.0f
-        ? spatial_sample(source, (float2(pixel) + 0.5f) * p.scale, false)
+        ? spatial_sample(source, (float2(pixel) + 0.5f) * p.scale, p.clamp_edges != 0)
         : source.read(pixel);
     float4 c = transform_color(texel, p, lut);
     if (p.mode == 0) {

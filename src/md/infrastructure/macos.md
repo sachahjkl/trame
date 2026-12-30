@@ -226,6 +226,8 @@ Reuse the filter constants and Gaussian taps from the other backends. Dispatch s
 The reduced blur pyramid changes resolution at each step. Only the composite expands the final image to screen pixels.
 Each composite invocation owns one destination pixel. It can read that pixel for CSS blending without a separate snapshot.
 Cache the filtered source in this case. A cached blend result also depends on the background.
+Backdrop filters need a snapshot before the foreground changes the destination. Blit only the requested rectangle.
+The snapshot stays in screen coordinates. Transform the clip around it, then repeat edge texels during filtering and enlargement.
 
 An annotation can cast a shadow. Rasterize the group once, blur its alpha, then place the tinted shadow behind the original group.
 Keep this work on the export worker. Include pixels beyond tile edges when they contribute to the visible shadow.

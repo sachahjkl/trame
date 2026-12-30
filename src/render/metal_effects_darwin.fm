@@ -24,7 +24,7 @@ metal_effect_drop :: proc(r: ^Renderer) {
 metal_layer_slot :: proc(r: ^Renderer, t: Texture) -> ^rawptr {
 	if t <= 0 || int(t) >= r.textures.count do return nil
 	td := &r.textures.data[int(t)]
-	if td.kind != .Target || td.metal_export != 0 do return nil
+	if (td.kind != .Target && td.kind != .Snapshot) || td.metal_export != 0 do return nil
 	return &td.metal_image
 }
 
@@ -149,6 +149,7 @@ metal_layer_draw :: proc(s: ^Cr, slot, source: ^rawptr, b: Batch, inst: ^Rect_In
 
 	if inst.flags & FLAG_BLEND != 0 { params.blend = (inst.flags >> BLEND_SHIFT) & 31 }
 	if inst.flags & FLAG_SCALED != 0 { params.scale = inst.src.z / f32(size.x) }
+	if inst.flags & FLAG_SCREEN != 0 { params.clamp_edges = 1 }
 
 	if inst.flags & FLAG_MATRIX != 0 {
 		at := int(inst.aux)
@@ -189,6 +190,27 @@ metal_layer_draw :: proc(s: ^Cr, slot, source: ^rawptr, b: Batch, inst: ^Rect_In
 }
 
 @(private)
+metal_backdrop_copy :: proc(r: ^Renderer, f: ^Frame_Data, op: ^Op) -> bool {
+	s, source := metal_surface(r, f, op.source)
+	slot      := metal_layer_slot(r, op.dst)
+	if slot == nil || source == nil || source == slot do return false
+	box  := op.box
+	size := [2]int {int(box.z - box.x), int(box.w - box.y)}
+	if !metal_size_valid(size) || box.x < 0 || box.y < 0 || int(box.z) > s.w || int(box.w) > s.h do return false
+	if !metal_paint_run(s, source, nil) do return false
+	metal_image_drop(slot)
+	slot^ = metal_make_texture(r, size, 3, METAL_RGBA32_FLOAT)
+	if slot^ == nil do return false
+	encoder := api.object(r.metal.frame_command, metal_selector("blitCommandEncoder"))
+	if encoder == nil do return false
+	defer api.send(encoder, metal_selector("endEncoding"))
+	copy_region := metal_selector("copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:")
+	metal_copy_region(encoder, copy_region, source^, 0, 0, {uint(box.x), uint(box.y), 0},
+		{uint(size.x), uint(size.y), 1}, slot^, 0, 0, {})
+	return true
+}
+
+@(private)
 metal_record_layers :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
 	if r.metal.frame_command == nil {
 		command := api.object(r.metal.queue, metal_selector("commandBuffer"))
@@ -204,6 +226,8 @@ metal_record_layers :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
 			op := &f.ops[b.op - 1]
 			if op.kind == .Clear {
 				if dst := metal_layer_slot(r, op.dst); dst != nil { metal_image_drop(dst) }
+			} else if op.kind == .Copy {
+				if !metal_backdrop_copy(r, f, op) do return false
 			} else if op.kind == .Pass {
 				if !metal_filter(r, &op.pass) do return false
 			}
@@ -256,6 +280,9 @@ metal_effect_submit :: proc(r: ^Renderer, frame: Frame_Data) {
 		if metal_layer_slot(r, layer.tex) != nil { active = true; break }
 	}
 
+	if !active {
+		for op in f.ops { if op.kind == .Copy { active = true; break } }
+	}
 	if !active {
 		for b in f.batches {
 			if metal_layer_slot(r, b.image) != nil { active = true; break }
