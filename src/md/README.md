@@ -56,6 +56,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [infrastructure/third-party-notices.md](infrastructure/third-party-notices.md): match Cargo dependency graphs to the builds that share a notice file.
+
 - [infrastructure/native-paths.md](infrastructure/native-paths.md): preserve local names when resolving links, creating folders and syncing directory entries.
 
 - [infrastructure/task-ownership.md](infrastructure/task-ownership.md): admission, discard and ownership across pool queues.

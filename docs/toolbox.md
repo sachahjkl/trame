@@ -415,6 +415,7 @@ that are not flags; a lone `-` is plain).
 | `licence` | its licence, for its notices (`""`: MIT) |
 | `features` | what it takes of the toolkit beyond the core, a `Features` (below) |
 | `crates` | its own Rust libraries, for its notices: their `Cargo.toml`, relative to its root (`rust/core/Cargo.toml`) |
+| `notice_project` | optional `proc(system: fm_target.Os) -> Project` for target-specific notices |
 | `native_carried` | one of its own Rust libraries carries the toolkit's native crates: `build_native` builds none of the toolkit's (`native_parts`), and the notices read only the program's `crates`; its `defines` say which it carries (`FONT_NATIVE_LINK=false`, `MERMAID_NATIVE_LINK=false`...) |
 | `systems` | the systems it is built for, a `Systems` (`bit_set` of `target.Os`; `{}`: `SYSTEMS_DEFAULT`, Windows, Linux and macOS): its check checks each other one |
 | `works` | what else it links or embeds, for its notices: `Project_Work`s (Third-party notices, below) |
@@ -506,16 +507,39 @@ returned, then `check` read freed lists and crashed).
   its own sources would miss a change). Elsewhere it does nothing: Linux's file managers run the program itself.
   `check_windows(p)` also checks the provider's package for Windows (`-no-entry-point`).
 
+### Third-party notices
+
+`notices_command(p)` writes `THIRD-PARTY-NOTICES`. Use `notices --check` to compare it with a fresh copy.
+One file covers all systems in `project_systems(p)`. `notice_commands` prepares two locked Cargo commands
+per manifest and target:
+
+- `cargo tree --target <triple> --edges normal,no-proc-macro --format '{p}' --prefix none` selects linked packages.
+- `cargo metadata --filter-platform <triple>` supplies package sources, licence identifiers and file locations.
+
+Both commands use `native/trame/Cargo.toml` with `--no-default-features --features` and the Rust parts
+from `native_parts(p, system)`. If no Rust part remains after removing `vt`, the generator skips this manifest.
+Each manifest in `crates` keeps its default features.
+
+If the program carries Trame in its own library on some systems, set `notice_project(system)` to return
+the project for that build. Keep its `crates` slice valid after return. Use static storage or `slice.clone`
+with `context.temp_allocator`. The generator calls the callback once per supported system. It reads only
+`crates` and `native_parts` from the result. The original project supplies the toolkit path, `works`,
+feature licences such as libghostty-vt, and the program licence.
+
+`notices_crates(metadata, tree, given)` matches each tree entry by name and version. A missing match fails generation.
+Local packages already have attribution. For external packages without licence files, supply a `Project_Work`
+with `crate` and either `file` or `text`. The file lists each name and version once across systems.
+
 ### Features
 
 A program declares once what it takes of the toolkit beyond its core: `Project.features`, a `Features`
 (`bit_set[Feature]`). The defines (`feature_defines(features, target, lucide)`), the native builds (`build_native`) and
-the crates of the notices (`native_crates(features)`) follow from it. What each one gives (sizes: [builds.md](builds.md)):
+the crates of the notices (`native_parts(p, system)`) follow from it. What each one gives (sizes: [builds.md](builds.md)):
 
 | `Feature` | Define | Native build | Crates of the notices |
 |---|---|---|---|
-| `Native_Text` | Windows: `FONT_BACKEND=native` (the default elsewhere) | `trame build_native`, part `text` (Linux: always) | `native/text` (always) |
-| `Accessibility` | Windows: `A11Y_ACCESSKIT=true` | Windows: `trame build_native`, part `a11y` | `native/a11y` |
+| `Native_Text` | Windows: `FONT_BACKEND=native` (the default elsewhere) | `trame build_native`, part `text` (Linux and macOS: always) | `native/text` when linked |
+| `Accessibility` | Windows: `A11Y_ACCESSKIT=true` | Windows: `trame build_native`, part `a11y` | `native/a11y` on Windows |
 | `Mermaid` | | `trame build_native`, part `mermaid` | `native/mermaid` |
 | `Devtools` | `TRAME_DEVTOOLS=true`: the CDP endpoint in a release build ([devtools.md](devtools.md)) | | |
 | `Lucide_Subset` | `LUCIDE_SUBSET=<path>`, once the file is made, but for `check` | `lucide_subset(p)` | |

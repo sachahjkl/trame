@@ -9,9 +9,9 @@ cli :: #import "../cli"
 //   - Formula's standard library (MIT, beside the compiler or in FORMULA_ROOT);
 //   - the toolkit's works of the program's features (FEATURE_NOTICES: libghostty-vt with Feature.Vt);
 //   - the works the program states (Project.works): a library it links or a font it embeds, with its licence's text;
-//   - the Rust crates of the toolkit's native libraries the program links (native_crates of Project.features) and of its
+//   - the Rust crates of the toolkit's native libraries the program links (native_parts per system) and of its
 //     own (Project.crates): those a library's build links (not its build scripts' crates, not a procedural macro, not a
-//     path crate: the program's code or the toolkit's), from `cargo metadata`, each with its licence files.
+//     path crate: the program's code or the toolkit's), from `cargo tree` with licence files from `cargo metadata`.
 //
 // One file covers every target the program ships (NOTICES_TARGETS): it goes beside each build, and its check must say the
 // same on every system. Include each target's crates because all builds ship with the same file.
@@ -29,7 +29,11 @@ filepath :: #import "std:path"
 
 NOTICES_FILE :: "THIRD-PARTY-NOTICES"
 // The targets whose crates the notices give: those the programs ship.
-@(rodata) NOTICES_TARGETS := ["x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc", "aarch64-apple-darwin"]
+@(rodata) NOTICES_TARGETS := [3]struct { system: target.Os, triple: string } {
+	{.Linux, "x86_64-unknown-linux-gnu"},
+	{.Windows, "x86_64-pc-windows-msvc"},
+	{.Darwin, "aarch64-apple-darwin"},
+}
 // What a crate's licence files are named, in upper case.
 @(rodata) NOTICE_FILE_PREFIXES := ["LICENSE", "LICENCE", "COPYING", "NOTICE", "PATENTS"]
 
@@ -167,6 +171,58 @@ first_difference :: proc(old, new: string) -> string {
 	}
 }
 
+@(private)
+Notice_Command :: struct {
+	tree, metadata: []string,
+}
+
+@(private)
+notice_commands :: proc(p: Project, gt: string) -> (commands: []Notice_Command, libraries: []string) {
+	cmds    := collections.array_make(Notice_Command, 0, context.temp_allocator)
+	names   := collections.array_make(string, 0, context.temp_allocator)
+	systems := project_systems(p)
+
+	for item in NOTICES_TARGETS {
+		if item.system not_in systems do continue
+		selected := p
+		if p.notice_project != nil { selected = p.notice_project(item.system) }
+		features := collections.array_make(string, 0, context.temp_allocator)
+
+		for part in native_parts(selected, item.system) {
+			if part == "vt" do continue
+			_     = collections.append(&features, part)
+			name := fmt.temp("Trame's native/{}", part)
+			if !slice.contains(collections.to_slice(&names), name) { _ = collections.append(&names, name) }
+		}
+
+		manifests := collections.array_make(string, 0, context.temp_allocator)
+		if features.count > 0 { _ = collections.append(&manifests, fmt.temp("{}/native/trame/Cargo.toml", gt)) }
+		_ = collections.append_slice(&manifests, selected.crates)
+
+		for manifest, i in collections.to_slice(&manifests) {
+			tree  := collections.array_make(string, 0, context.temp_allocator)
+			meta  := collections.array_make(string, 0, context.temp_allocator)
+			_      = collections.append_slice(&tree, []string {"cargo", "tree", "--locked", "--target", item.triple, "--edges", "normal,no-proc-macro", "--format", "{p}", "--prefix", "none"})
+			_      = collections.append_slice(&meta, []string {"cargo", "metadata", "--locked", "--filter-platform", item.triple, "--format-version", "1"})
+			flags := collections.array_make(string, 0, context.temp_allocator)
+			_      = collections.append_slice(&flags, []string {"--manifest-path", manifest})
+			if i == 0 && features.count > 0 {
+				parts := strings.join(collections.to_slice(&features), ",", context.temp_allocator) or_else ""
+				_      = collections.append_slice(&flags, []string {"--no-default-features", "--features", parts})
+			} else {
+				name, _ := strings.replace_all(dir_of(manifest), "\\", "/", context.temp_allocator)
+				if strings.has_prefix(name, "/") || strings.contains(name, ":/") { name = filepath.base_name(name) }
+				if !slice.contains(collections.to_slice(&names), name) { _ = collections.append(&names, name) }
+			}
+			_ = collections.append_slice(&tree, collections.to_slice(&flags))
+			_ = collections.append_slice(&meta, collections.to_slice(&flags))
+			_ = collections.append(&cmds, Notice_Command {collections.to_slice(&tree), collections.to_slice(&meta)})
+		}
+	}
+
+	return collections.to_slice(&cmds), collections.to_slice(&names)
+}
+
 // Writes the notices of the project's executable at `out`, or with `check_only` says whether `out` is what it would write.
 // why: "" when it is written (or up to date).
 third_party_notices :: proc(p: Project, out: string, check_only: bool = false) -> (why: string) {
@@ -217,33 +273,14 @@ third_party_notices :: proc(p: Project, out: string, check_only: bool = false) -
 	}
 
 	crates := collections.array_make(Notice_Crate, 0, context.temp_allocator)
-	// The libraries as the file names them, and their manifests.
-	libraries := collections.array_make(string, 0, context.temp_allocator)
-	manifests := collections.array_make(string, 0, context.temp_allocator)
+	commands, libraries := notice_commands(p, gt)
 
-	// (a program whose own library carries the toolkit's crates names them in its own manifests, p.crates: the toolkit's
-	// are not built, and their lock files want crates its vendoring does not have)
-	for dir in native_crates(p.features) {
-		if p.native_carried do break
-		_ = collections.append(&libraries, fmt.temp("Trame's {}", dir))
-		_ = collections.append(&manifests, fmt.temp("{}/{}/Cargo.toml", gt, dir))
-	}
-
-	for m in p.crates {
-		_ = collections.append(&libraries, dir_of(m))
-		_ = collections.append(&manifests, m)
-	}
-
-	for manifest in collections.to_slice(&manifests) {
-		cmd := collections.array_make(string, 0, context.temp_allocator)
-		// (not --offline: a system's build fetches only its own target's crates, and the file needs every target's)
-		_ = collections.append_slice(&cmd, []string {"cargo", "metadata", "--format-version", "1", "--locked", "--manifest-path", manifest})
-
-		for target in NOTICES_TARGETS { _ = collections.append_slice(&cmd, []string { "--filter-platform", target }) }
-
-		meta, mcode := capture(collections.to_slice(&cmd))
-		if mcode != 0 { return fmt.temp("cargo metadata of {} failed", manifest) }
-		linked, cwhy := notices_crates(meta, given)
+	for cmd in commands {
+		tree, code := capture(cmd.tree)
+		if code != 0 { return fmt.temp("{} failed", strings.join(cmd.tree, " ", context.temp_allocator) or_else "cargo tree") }
+		meta, mcode := capture(cmd.metadata)
+		if mcode != 0 { return fmt.temp("{} failed", strings.join(cmd.metadata, " ", context.temp_allocator) or_else "cargo metadata") }
+		linked, cwhy := notices_crates(meta, tree, given)
 		if cwhy != "" do return cwhy
 
 		for c in linked {
@@ -256,7 +293,7 @@ third_party_notices :: proc(p: Project, out: string, check_only: bool = false) -
 	}
 
 	slice.sort_by(collections.to_slice(&crates), crate_less)
-	text := notices_text(p, collections.to_slice(&works), collections.to_slice(&crates), collections.to_slice(&libraries))
+	text := notices_text(p, collections.to_slice(&works), collections.to_slice(&crates), libraries)
 	// (one file for every system: a licence read on Windows may end its lines with CRLF,
 	// the same licence elsewhere with LF; the file is committed with LF)
 	text, _ = strings.replace_all(text, "\r\n", "\n", context.temp_allocator)
@@ -326,51 +363,36 @@ notices_text :: proc(p: Project, works: []Notice_Work, crates: []Notice_Crate, l
 	return strings.to_string(&b)
 }
 
-// The crates a library links, from its `cargo metadata` (JSON): from its own package, the dependencies of the normal kind
-// (not a build script's, not a test's, not a procedural macro), crate after crate, but the path crates; each with its licence files (those
-// named NOTICE_FILE_PREFIXES, every file of a LICENSES/ folder, and the file its manifest names), sorted by name; a crate that ships none takes the text
-// `given` holds for its name (Project_Work.crate). why: the metadata cannot be read, or crates ship no licence file and
-// none is given (every one named).
-notices_crates :: proc(metadata: string, given: collections.Map(string, string) = {}) -> (out: []Notice_Crate, why: string) {
+// Cargo tree selects normal dependencies. Metadata alone can also enable build and development features.
+notices_crates :: proc(metadata, tree: string, given: collections.Map(string, string) = {}) -> (out: []Notice_Crate, why: string) {
 	given_map := given
 	root, err := json.parse(metadata, {}, context.temp_allocator)
 	if err.kind != .None { return nil, "cargo metadata's output cannot be read" }
-	by_id := collections.map_make(string, json.Value, 128, context.temp_allocator)
-	_ra_0 := json.array(root, "packages"); for p in json.array_slice(&_ra_0) { _ = collections.set(&by_id, json.text(p, "id"), p) }
+	packages := json.array(root, "packages")
+	by_name  := collections.map_make(string, json.Value, 128, context.temp_allocator)
 
-	nodes := collections.map_make(string, json.Value, 128, context.temp_allocator)
-	_ra_1 := json.array(root, "resolve", "nodes"); for n in json.array_slice(&_ra_1) { _ = collections.set(&nodes, json.text(n, "id"), n) }
-
-	linked := collections.map_make(string, bool, 128, context.temp_allocator)
-	todo   := collections.array_make(string, 0, context.temp_allocator)
-	_       = collections.append(&todo, json.text(root, "resolve", "root"))
-
-	for todo.count > 0 {
-		id, _       := collections.pop(&todo)
-		node_val, _ := collections.get(&nodes, id)
-		_ra_2 := json.array(node_val, "deps"); for dep in json.array_slice(&_ra_2) {
-			normal := false
-			_ra_3 := json.array(dep, "dep_kinds"); for k in json.array_slice(&_ra_3) {
-				// (a normal dependency's kind is an explicit null; a missing kind is none)
-				if kv, found := json.path(k, "kind"); found && json.is_null(kv) { normal = true }
-			}
-
-			pkg        := json.text(dep, "pkg")
-			pkg_val, _ := collections.get(&by_id, pkg)
-			// (a procedural macro runs in the compiler: none of it is linked)
-			if !normal || collections.has(&linked, pkg) || proc_macro(pkg_val) do continue
-			_ = collections.set(&linked, pkg, true)
-			_ = collections.append(&todo, pkg)
-		}
+	for p in json.array_slice(&packages) {
+		key := fmt.temp("{} v{}", json.text(p, "name"), json.text(p, "version"))
+		_    = collections.set(&by_name, key, p)
 	}
 
-	list    := collections.array_make(Notice_Crate, 0, context.temp_allocator)
-	missing := collections.array_make(string, 0, context.temp_allocator) // (all of them in one answer, not one per run)
+	list      := collections.array_make(Notice_Crate, 0, context.temp_allocator)
+	missing   := collections.array_make(string, 0, context.temp_allocator)
+	seen      := collections.map_make(string, bool, 128, context.temp_allocator)
+	remaining := tree
+	if strings.trim_space(tree) == "" { return nil, "cargo tree returned no packages" }
 
-	for _me0 in linked.entries { if _me0.state != .Occupied do continue; id := _me0.key;
-		p, _ := collections.get(&by_id, id)
-		// (a path crate has no source: the program's code or the toolkit's, whose licences the file gives already. Its
-		// crates were walked above. A third party's crate kept in a project is one of the program's works)
+	for {
+		line := strings.lines_iterator(&remaining) or_break
+		key  := strings.trim_space(line)
+		if key == "" do continue
+		// Cargo appends a path, a Git source or a repeat marker after the version.
+		if i := strings.index_string(key, " ("); i >= 0 { key = key[:i] }
+		if collections.has(&seen, key) do continue
+		p, found := collections.get(&by_name, key)
+		if !found { return nil, fmt.temp("cargo metadata has no package for {}", key) }
+		_ = collections.set(&seen, key, true)
+		// The project and toolkit already cover local packages.
 		if json.text(p, "source") == "" do continue
 		folder := filepath.parent(json.text(p, "manifest_path"))
 		names  := collections.array_make(string, 0, context.temp_allocator)
@@ -428,12 +450,3 @@ notices_crates :: proc(metadata: string, given: collections.Map(string, string) 
 
 @(private = "file")
 crate_less :: proc(a, b: Notice_Crate) -> bool { return a.name != b.name ?a.name < b.name: a.version < b.version }
-
-@(private = "file")
-proc_macro :: proc(p: json.Value) -> bool {
-	_ra_0 := json.array(p, "targets"); for t in json.array_slice(&_ra_0) {
-		_ra_1 := json.array(t, "kind"); for k in json.array_slice(&_ra_1) { if json.text(k) == "proc-macro" do return true }
-	}
-
-	return false
-}
