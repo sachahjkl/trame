@@ -1,0 +1,195 @@
+#module location
+
+#import "std:strings"
+#import "std:collections"
+ascii :: #import "std:text/ascii"
+address :: #import "std:net/address"
+
+// Keep every mount point, including local volumes that hide part of a remote tree.
+@(private)
+Mount_Row :: struct {
+	root, kind, source: string,
+	local: bool,
+}
+
+@(private)
+mount_path_valid :: proc(path: string) -> bool {
+	if path == "" || path[0] != '/' || strings.index_string(path, "//") >= 0 do return false
+
+	for c in path { if c < 32 || c == 127 do return false }
+
+	rest := path
+
+	for part in strings.split_iterator(&rest, "/") {
+		if part == "." || part == ".." do return false
+	}
+
+	return true
+}
+
+@(private)
+mount_authority :: proc(authority: string, account: bool) -> (u: Uri, ok: bool) {
+	host := authority
+	if at := strings.index_byte(host, '@'); at >= 0 {
+		if !account || at == 0 do return
+		user := host[:at]
+		if strings.index_byte(user, ':') >= 0 do return
+		u.user = percent_decode(user)
+
+		for c in u.user { if c <= 31 || c == 127 || c == ':' || c == '/' || c == '\\' do return {}, false }
+
+		host = host[at + 1:]
+	}
+	if host == "" do return
+	end := len(host)
+	if host[0] == '[' {
+		end = strings.index_byte(host, ']') + 1
+		if end < 3 do return
+		_ = address.parse_ip6(host[1:end - 1]) or { return {}, false }
+	} else {
+		if colon := strings.index_byte(host, ':'); colon >= 0 { end = colon }
+		if end == 0 do return
+
+		for c in host[:end] {
+			if !(c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == '-' || c == '_') do return {}, false
+		}
+	}
+	if end < len(host) {
+		if host[end] != ':' || end + 1 == len(host) do return
+
+		for c in host[end + 1:] {
+			if c < '0' || c > '9' do return {}, false
+			u.port = u.port * 10 + int(c - '0')
+			if u.port > 65535 do return {}, false
+		}
+
+		if u.port == 0 do return {}, false
+	}
+	u.host = host[:end]
+	return u, true
+}
+
+// Decode URL components once. A quoted separator must never change the selected share.
+@(private)
+mount_uri :: proc(scheme, rest: string) -> (u: Uri, ok: bool) {
+	if scheme != "smb" && scheme != "nfs" do return
+	slash := strings.index_byte(rest, '/')
+	if slash <= 0 do return
+	u        = mount_authority(rest[:slash], scheme == "smb") or_return
+	u.scheme = scheme
+	raw     := rest[slash:]
+
+	for i in 0..<len(raw) {
+		if raw[i] == '?' || raw[i] == '#' || raw[i] == '\\' do return {}, false
+		if raw[i] == '%' && i + 2 < len(raw) && ascii.equal_fold(raw[i:i + 3], "%2f") do return {}, false
+	}
+
+	u.path = percent_decode(raw)
+	if !mount_path_valid(u.path) || (scheme == "smb" && (u.path == "/" || strings.index_byte(u.path, '\\') >= 0)) do return {}, false
+	if len(u.path) > 1 { u.path = strings.trim_suffix(u.path, "/") }
+	return u, true
+}
+
+@(private)
+mount_identity :: proc(row: Mount_Row) -> (u: Uri, ok: bool) {
+	if row.local || row.source == "" || !mount_path_valid(row.root) do return
+	switch row.kind {
+	case "smbfs":
+		if !strings.has_prefix(row.source, "//") do return
+		return mount_uri("smb", row.source[2:])
+	case "nfs", "nfs4":
+		// The kernel reports an NFS export as a path, not a percent-encoded URI.
+		colon := strings.index_string(row.source, ":/")
+		if colon <= 0 do return
+		u = mount_authority(row.source[:colon], false) or_return
+		u.scheme, u.path = "nfs", row.source[colon + 1:]
+		if !mount_path_valid(u.path) do return {}, false
+		if len(u.path) > 1 { u.path = strings.trim_suffix(u.path, "/") }
+		return u, true
+	}
+	return
+}
+
+@(private)
+mount_contains :: proc(root, path: string) -> bool {
+	if root == "" || !strings.has_prefix(path, root) do return false
+	return root == "/" || len(root) == len(path) || path[len(root)] == '/'
+}
+
+@(private)
+mount_owner :: proc(rows: []Mount_Row, path: string) -> int {
+	best, length := -1, 0
+
+	for row, i in rows {
+		if len(row.root) < length || !mount_contains(row.root, path) do continue
+		if len(row.root) == length { best = -1; continue }
+		best, length = i, len(row.root)
+	}
+
+	return best
+}
+
+@(private)
+mount_join :: proc(root, suffix: string) -> string {
+	if suffix == "" do return root
+	return strings.concatenate([]string {strings.trim_suffix(root, "/"), "/", strings.trim_prefix(suffix, "/")}, context.temp_allocator) or_else ""
+}
+
+@(private)
+mount_lookup :: proc(rows: []Mount_Row, u: Uri) -> (path: string, e: Error) {
+	best, length := -1, 0
+	account      := ""
+	matched      := false
+
+	for row, i in rows {
+		m := mount_identity(row) or_continue
+		if m.scheme != u.scheme || !ascii.equal_fold(m.host, u.host) || m.port != u.port do continue
+		if u.user != "" && m.user != u.user do continue
+		if !mount_contains(m.path, u.path) do continue
+		// A deeper path cannot choose a different logged-in account for an unqualified request.
+		if matched && account != m.user do return "", .Unsupported
+		account, matched = m.user, true
+		if len(m.path) < length do continue
+		if len(m.path) == length { best = -1; continue }
+		best, length = i, len(m.path)
+	}
+
+	if length == 0 do return "", .Not_Mounted
+	if best < 0 do return "", .Unsupported
+	path = mount_join(rows[best].root, u.path[length:])
+	if mount_owner(rows, path) != best do return "", .Unsupported
+	return path, .None
+}
+
+@(private)
+mount_reverse :: proc(rows: []Mount_Row, path: string) -> (root: string, u: Uri, ok: bool) {
+	if !mount_path_valid(path) do return
+	i := mount_owner(rows, path)
+	if i < 0 do return
+	u = mount_identity(rows[i]) or_return
+	return rows[i].root, u, true
+}
+
+@(private)
+mount_display :: proc(rows: []Mount_Row, path: string, allocator: Allocator) -> string {
+	if root, u, ok := mount_reverse(rows, path); ok {
+		remote     := u
+		remote.path = mount_join(u.path, path[len(root):])
+		return uri_text(remote, allocator)
+	}
+	return strings.clone(path, allocator) or_else ""
+}
+
+@(private)
+mount_shares :: proc(rows: []Mount_Row, allocator: Allocator) -> []Share {
+	out := collections.array_make(Share, 0, allocator)
+
+	for row, i in rows {
+		u := mount_identity(row) or_continue
+		if mount_owner(rows, row.root) != i do continue
+		uri := uri_text(u, allocator)
+		_    = collections.append(&out, Share {path = strings.clone(row.root, allocator) or_else "", label = share_label(uri, allocator), .uri})
+	}
+
+	return collections.to_slice(&out)
+}

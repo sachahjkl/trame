@@ -1,0 +1,111 @@
+#module location
+
+#import "std:strings"
+ascii :: #import "std:text/ascii"
+base :: #import "../base"
+i18n :: #import "../i18n"
+
+// Parse local paths without consulting the mount table. The address bar can call this part during a build.
+@(private)
+location_input :: proc(text: string) -> (path: string, remote: Uri, e: Error) {
+	t := strings.trim_space(text)
+	if t == "" || strings.index_byte(t, 0) >= 0 do return "", {}, .Not_A_Location
+	if !is_uri(t) do return text, {}, .None
+	i      := strings.index_string(t, "://")
+	scheme := ascii.lower(t[:i], context.temp_allocator) or_else ""
+	rest   := t[i + 3:]
+	if scheme == "file" {
+		slash := strings.index_byte(rest, '/')
+		if slash < 0 do return "", {}, .Not_A_Location
+		if slash != 0 && !ascii.equal_fold(rest[:slash], "localhost") do return "", {}, .Unsupported
+		if strings.index_byte(rest, '?') >= 0 || strings.index_byte(rest, '#') >= 0 do return "", {}, .Not_A_Location
+		path = percent_decode(rest[slash:])
+		if strings.index_byte(path, 0) >= 0 do return "", {}, .Not_A_Location
+		return path, {}, .None
+	}
+	if !is_network_scheme(scheme) do return "", {}, .Not_A_Location
+	if scheme != "smb" && scheme != "nfs" do return "", {}, .Unsupported
+	remote = mount_uri(scheme, rest) or { return "", {}, .Not_A_Location }
+	return "", remote, .None
+}
+
+resolve :: proc(text: string, allocator: Allocator = context.allocator) -> (r: Location, e: Error) {
+	path, u, err := location_input(text)
+	if err != .None do return {}, err
+	if path != "" do return { path = strings.clone(path, allocator) or_else "", kind = .Path }, .None
+	rows := mount_snapshot() or { return { kind = .Network }, .Unsupported }
+	found, status := mount_lookup(rows, u)
+	return {kind = .Network, path = strings.clone(found, allocator) or_else "", uri = uri_text(u, allocator)}, status
+}
+
+display :: proc(path: string, allocator: Allocator = context.allocator) -> string {
+	rows, _ := mount_snapshot()
+	return mount_display(rows, path, allocator)
+}
+
+share_root :: proc(path: string, allocator: Allocator = context.allocator) -> (root, uri: string, ok: bool) {
+	rows   := mount_snapshot() or_return
+	dir, u := mount_reverse(rows, path) or_return
+	return strings.clone(dir, allocator) or_else "", uri_text(u, allocator), true
+}
+
+shares :: proc(allocator: Allocator = context.allocator) -> []Share {
+	rows := mount_snapshot() or { return nil }
+	return mount_shares(rows, allocator)
+}
+
+@(private)
+mount_destination :: proc(u: Uri) -> string {
+	root := u
+	// NetFS chooses the local mount point. A child of an SMB share is not another mount.
+	if u.scheme == "smb" {
+		if i := strings.index_byte(u.path[1:], '/'); i >= 0 { root.path = u.path[:i + 1] }
+	}
+	return uri_text(root)
+}
+
+@(private)
+mount_failure :: proc(status: i32) -> string {
+	// NetFS returns negative OSStatus codes and positive Darwin errno values.
+	switch status {
+	case -128, 89: return i18n.tr("Mount cancelled")
+	case 1, 13, 80, 81, -5999: return i18n.tr("Access to the share was denied")
+	case 17: return i18n.tr("The mount point is already in use")
+	case 45, 102, -5996: return i18n.tr("The system does not support this share")
+	}
+	return i18n.tr("The system could not mount the share")
+}
+
+mount :: proc(uri: string, allocator: Allocator = context.temp_allocator) -> (ok: bool, why: string) {
+	message := ""
+	defer if !ok { why = strings.clone(message, allocator) or_else "" }
+	if base.on_interface_thread() {
+		message = i18n.tr("Mount a share on a worker")
+		return
+	}
+	_, u, e := location_input(uri)
+	if e != .None || u.scheme == "" {
+		message = i18n.tr("Enter an SMB share or an NFS export")
+		return
+	}
+	rows, ready := mount_snapshot()
+	if !ready {
+		message = i18n.tr("The system could not read the mount table")
+		return
+	}
+	_, status := mount_lookup(rows, u)
+	if status == .None do return true, ""
+	if status != .Not_Mounted {
+		message = i18n.tr("The share does not identify a unique mount")
+		return
+	}
+	destination := mount_destination(u)
+	if destination == "" {
+		message = i18n.tr("The system could not prepare the share address")
+		return
+	}
+	result := native_mount(destination)
+	if result == 0 do return true, ""
+	message = mount_failure(result)
+	return
+}

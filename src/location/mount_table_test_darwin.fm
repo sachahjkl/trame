@@ -1,0 +1,95 @@
+#+private
+#module location
+
+#import "std:testing"
+#import "std:strings"
+
+@(test)
+location_table_round_trips_mounted_shares :: proc(t: ^testing.T) {
+	rows := []Mount_Row {
+		{"/", "apfs", "", true},
+		{"/Volumes/Docs-1", "smbfs", "//a%40team@Files.local:1445/Shared%20Docs", false},
+		{"/private/exports", "nfs", "[2001:db8::1]:/srv/a b", false},
+		{"/Volumes/Small", "nfs4", "[2001:db8::1]:/srv/a b/child", false},
+		{"/Volumes/Root", "nfs", "host:/", false},
+		{"/Volumes/Space", "nfs", "host:/literal%20", false},
+	}
+	cases := [][2]string {
+		{"/Volumes/Docs-1", "smb://a%40team@Files.local:1445/Shared%20Docs"},
+		{"/Volumes/Docs-1/café #1/%", "smb://a%40team@Files.local:1445/Shared%20Docs/caf%C3%A9%20%231/%25"},
+		{"/private/exports/a", "nfs://[2001:db8::1]/srv/a%20b/a"},
+		{"/Volumes/Small/x", "nfs://[2001:db8::1]/srv/a%20b/child/x"},
+		{"/Volumes/Root/etc", "nfs://host/etc"},
+		{"/Volumes/Space/log", "nfs://host/literal%2520/log"},
+	}
+
+	for pair in cases {
+		text := mount_display(rows, pair[0], context.temp_allocator)
+		testing.expect_value(t, text, pair[1])
+		u       := uri_parse(text) or { testing.expect(t, false, "parse displayed URI"); continue }
+		path, e := mount_lookup(rows, u)
+		testing.expect_value(t, e, Error.None)
+		testing.expect_value(t, path, pair[0])
+	}
+
+	root, remote, ok := mount_reverse(rows, "/Volumes/Docs-1/file")
+	testing.expect(t, ok && root == "/Volumes/Docs-1" && uri_text(remote) == cases[0][1])
+	list := mount_shares(rows, context.allocator)
+	defer shares_destroy(list)
+	if !testing.expect_value(t, len(list), 5) do return
+	testing.expect_value(t, list[0].label, "Shared Docs on Files.local")
+	testing.expect_value(t, list[0].uri, cases[0][1])
+}
+
+@(test)
+location_table_rejects_ambiguous_and_shadowed_paths :: proc(t: ^testing.T) {
+	rows := []Mount_Row {
+		{"/Volumes/One", "smbfs", "//Ann@NAS/Docs", false},
+		{"/Volumes/Two", "smbfs", "//Bob@nas/Docs", false},
+		{"/Volumes/One/local", "apfs", "", true},
+		{"/Volumes/One/other", "webdav", "", false},
+		{"/Volumes/Three", "smbfs", "//nas/Docs", true},
+		{"/Volumes/Four", "smbfs", "//name:invalid@nas/Hidden", false},
+		{"/Volumes/Five", "smbfs", "//nas/Port", false},
+	}
+
+	for path in ([]string { "/Volumes/One/local/x", "/Volumes/One/other/x", "/Volumes/Ones", "/Volumes/Three", "/Volumes/Four", "/Volumes/One/../x" }) {
+		testing.expect_value(t, mount_display(rows, path, context.temp_allocator), path)
+	}
+
+	for text in ([]string { "nas/Docs", "Ann@nas/Docs/local/x", "Ann@nas/Docs/other/x" }) {
+		u, _ := mount_uri("smb", text)
+		_, e := mount_lookup(rows, u)
+		testing.expect_value(t, e, Error.Unsupported)
+	}
+
+	for text in ([]string { "ann@nas/Docs", "Ann@nas/docs", "Ann@nas/Docs2", "Ann@nas:445/Docs", "nas:445/Port", "Ann@nas/Port", "nas/Hidden" }) {
+		u, _ := mount_uri("smb", text)
+		_, e := mount_lookup(rows, u)
+		testing.expect_value(t, e, Error.Not_Mounted)
+	}
+
+	u, _    := mount_uri("smb", "Ann@nas/Docs/locality")
+	path, e := mount_lookup(rows, u)
+	testing.expect(t, e == .None && path == "/Volumes/One/locality")
+	list := mount_shares(rows, context.allocator)
+	defer shares_destroy(list)
+	testing.expect_value(t, len(list), 3)
+
+	for item in list {
+		testing.expect(t, strings.index_byte(item.label, '@') < 0 && strings.index_string(item.label, "Ann") < 0)
+	}
+}
+
+@(test)
+location_table_refuses_invalid_authority_and_traversal :: proc(t: ^testing.T) {
+	for text in ([]string { "host", "host/", "/Docs", "host:0/Docs", "host:65536/Docs", "host:bad/Docs", "a:b@host/Docs",
+			"a%3Ab@host/Docs", "a@b@host/Docs", "[invalid]/Docs", "[::1]junk/Docs", "host/Docs/%2e%2e", "host/Docs//x",
+			"host/Docs/a%2Fb", "host/Docs/%00", "host/Docs/%5C", "host/Docs?x", "host/Docs#x"}) {
+		_, ok := mount_uri("smb", text)
+		testing.expectf(t, !ok, "rejected malformed address {}", text)
+	}
+
+	_, nfs := mount_uri("nfs", "account@host/export")
+	testing.expect(t, !nfs)
+}

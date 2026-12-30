@@ -7,6 +7,15 @@ classeur wrote it; the file picker needs it too, so it is the toolkit's. The fil
 
 ## Decisions
 
+- **On macOS the mount table defines identity.** Read `getfsstat` with `MNT_NOWAIT` on a worker.
+  Keep local and unrecognized records as boundaries. A local volume can hide a directory of an enclosing share.
+  Never infer a share from a name under `/Volumes`, stat the share, or ask a server to identify itself.
+  Match decoded path components exactly, including case. Prefer the longest mount and export prefixes.
+  Preserve the SMB account and port in the URI, never in the label. Reject passwords and ambiguous matches.
+- **Only an explicit mount invokes NetFS.** Ask NetAuth to handle authentication and cancellation.
+  Request the SMB share root or the specified NFS export. Resolve again from the kernel table after success.
+  The mount API has no cancellation handle. A worker can wait for the user's response.
+
 - **A share is read through a path, not by a protocol of our own.** Linux: gvfs mounts it as a folder (FUSE, under
   `$XDG_RUNTIME_DIR/gvfs`; `gio mount <uri>`); a mount of the kernel's (cifs, nfs, sshfs) is found in
   `/proc/self/mountinfo`. Windows: an SMB or WebDAV share is its UNC path, read directly. Every program then reads its

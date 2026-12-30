@@ -28,6 +28,32 @@ Finder, drops, the clipboard and workspace operations return absolute file paths
 Foundation can decompose Unicode characters. Pass these paths to file operations as returned.
 A path can refer to the same file even when its UTF-8 bytes differ from the original spelling.
 
+## SMB and NFS shares
+
+Use `trame:location` on a worker. `shares`, `share_root`, `display` and network `resolve` read the cached Darwin mount table.
+They do not contact servers, check file existence or search `/Volumes`. A share mounted elsewhere works the same way.
+Local disks and other filesystems stop the search at their mount points.
+
+- `resolve` accepts paths, `file:///path` and `file://localhost/path` without reading the table.
+- For SMB, use `smb://[account@]host[:port]/share[/path]`. For NFS, use `nfs://host/export[/path]`. Put IPv6 addresses in brackets.
+- Scheme and host comparisons ignore ASCII case. Account, explicit port and decoded path components must match.
+  An omitted account can select a unique account. A missing port does not match an explicit port.
+  A nested export takes precedence. The adapter rejects ambiguous matches, traversal and embedded passwords.
+- `display` returns a URI under a recognized mount. Otherwise it returns the path.
+  `share_root` returns the local mount point and its URI. Cache both when reading a folder.
+  Use `Share.label` or `share_label` for labels. URIs can include the account. Release the list with `shares_destroy`.
+
+If `resolve` returns `.Not_Mounted` and the user requested a connection, call `mount` on a worker.
+NetFS mounts the SMB share root. For an unmounted NFS server, supply the export itself.
+NetAuth handles authentication. If the user cancels or the server refuses access, `mount` returns `false` with a reason.
+The application cannot cancel a pending system dialog through this API.
+After success, call `resolve` again for the original address.
+If the table is unavailable or the identity is ambiguous, `resolve` returns `.Unsupported`.
+On the interface thread, network resolution and mounting fail, `shares` is empty and `display` keeps the path.
+
+The Apple Silicon tests use private mount records and a read-only check of the local root.
+They never connect to a server or open the authentication dialog.
+
 ## Drag and clipboard
 
 Use the [drop target and drag source API](dragdrop.md) on the AppKit thread. Incoming drags deliver absolute paths and positions in client pixels.
