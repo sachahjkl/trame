@@ -1,9 +1,13 @@
 #+build linux
 #module platform
 
+#import "std:collections"
+#import "std:memory"
 #import "std:os"
+#import "std:slice"
 #import "std:strings"
 #import "std:sync"
+#import "std:sys/posix"
 #import "std:testing"
 time :: #import "std:temporal"
 
@@ -36,7 +40,7 @@ clipboard_write_rejects_closed_or_missing_backend :: proc(t: ^testing.T) {
 	for closed in ([]bool { false, true }) {
 		w.closed = closed
 		write: Clipboard_Write
-		clipboard_publish_text(&w, &write)
+		clipboard_publish_write(&w, &write)
 		testing.expect_value(t, write.result.load(), 2)
 	}
 }
@@ -71,6 +75,71 @@ clipboard_write_wayland_requires_selected_marker_and_live_source :: proc(t: ^tes
 		testing.expect_value(t, write.result.load(), outcome == .Selected ?1: 2)
 		testing.expect(t, !wl_publication_poll())
 		wl_free_mimes(&wlc.offer_mimes)
+	}
+}
+
+// Neither transport can finish until the reader drains the pipe or deletes the INCR property.
+@(test)
+clipboard_write_rich_sends_survive_replacement :: proc(t: ^testing.T) {
+	saved, saved_api := x11c, xcb
+	defer { x11c, xcb = saved, saved_api }
+	x11c      = {link = .Connected, clipboard = 1, primary = 2, mime_text_html = 3, mime_image_png = 4, utf8_string = 5}
+	xcb       = {}
+	xcb.flush = proc "c" (_: Xcb_Connection) -> i32 { return 1 }
+	xcb.set_selection_owner = proc "c" (_: Xcb_Connection, _: Xcb_Window, _: Xcb_Atom, _: u32) -> Xcb_Void_Cookie { return {} }
+	xcb.get_selection_owner = proc "c" (_: Xcb_Connection, _: Xcb_Atom) -> Xcb_Intern_Atom_Cookie { return {} }
+	xcb.poll_for_reply      = proc "c" (_: Xcb_Connection, _: u32, _: ^rawptr, _: ^^Xcb_Generic_Error) -> i32 { return 0 }
+	xcb.discard_reply       = proc "c" (_: Xcb_Connection, _: u32) {}
+	xcb.change_property     = proc "c" (_: Xcb_Connection, _: u8, _: Xcb_Window, _: Xcb_Atom, _: Xcb_Atom, _: u8, _: u32, _: rawptr) -> Xcb_Void_Cookie { return {} }
+	state := X11_Window_State {id = 6}
+	w: Window
+	w.backend, w.x11 = .X11, &state
+	bytes := memory.make_slice(u8, 2 << 20, context.temp_allocator) or { return }
+
+	for i in 0..<len(bytes) { bytes[i] = u8('a' + i % 26) }
+
+	// The transport receives prepared bytes. No image decoder runs here.
+	markup := strings.clone(string(bytes), os.heap_allocator()) or { return }
+	image  := slice.clone(bytes[1:], os.heap_allocator()) or { memory.free(markup, os.heap_allocator()); return }
+	write  := Clipboard_Write {content = {html = markup, image = Clipboard_Image {png = image}}}
+	defer clip_content_free(write.content)
+	defer clip_store_put({})
+	defer { x11_publication_finish(false); x11_incr_give_up(7); collections.destroy(&x11c.incr_sends) }
+	clipboard_publish_write(&w, &write)
+	offer := clip.linux_offer
+	if !testing.expect(t, offer != nil) do return
+	testing.expect(t, raw_data(offer.html) == raw_data(markup) && raw_data(offer.png) == raw_data(image))
+	testing.expect(t, !x11_answer_target(7, x11c.utf8_string, 8))
+	targets := x11_offer_targets()
+	if !testing.expect_value(t, len(targets), 5) do return
+	testing.expect(t, targets[3] == x11c.mime_text_html && targets[4] == x11c.mime_image_png)
+
+	for target in targets[3:] {
+		if !testing.expect(t, x11_answer_target(7, target, target)) do return
+	}
+
+	if !testing.expect_value(t, x11c.incr_sends.count, 2) do return
+
+	for send in collections.to_slice(&x11c.incr_sends) { testing.expect(t, send.offer == offer) }
+
+	html, png: [2]posix.FD
+	if !testing.expect(t, posix.pipe(&html) == 0) do return
+	wl_write_clip_flavour(i32(html[1]), WL_MIME_HTML)
+	if !testing.expect(t, posix.pipe(&png) == 0) { posix.close(html[0]); return }
+	wl_write_clip_flavour(i32(png[1]), WL_MIME_PNG)
+	testing.expect_value(t, offer.refs.load(), 6)
+	clip_store_put({text = "replacement"})
+	x11_publication_finish(true)
+	testing.expect_value(t, write.result.load(), 2)
+
+	for send, i in collections.to_slice(&x11c.incr_sends) { testing.expect(t, string(send.data) == string(bytes[i:])) }
+
+	x11_incr_give_up(7)
+
+	for fd, i in ([]posix.FD { html[0], png[0] }) {
+		got := wl_pipe_read_all(fd, os.heap_allocator())
+		testing.expect(t, string(got) == string(bytes[i:]))
+		memory.free(got, os.heap_allocator())
 	}
 }
 

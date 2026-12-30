@@ -17,6 +17,14 @@ Keep the original callback until release, even if the application has removed th
 Only the owner loop advances tickets. Use monotonic time because a minimized window can stop its UI clock.
 An accepted publication can finish after cancellation. Cancel the deletion, ignore the late reply and release the ticket once.
 
+## Rich clipboard publication
+
+The worker owns the text, HTML fragment, source URL and PNG before admission. Only the owner thread submits the write
+against the real window. A refusal leaves the prepared data with the caller. File transfers use the separate file offer.
+Windows stages all native formats before emptying the clipboard. A partial write cannot confirm success.
+Linux selection ownership confirms the offer. Keep the HTML and PNG alive for outstanding sends after replacement.
+Offscreen windows use the private store on every system. They never publish to the desktop.
+
 A paste gives a widget what the clipboard holds: text, files or an image, as one answer. The widget says which kinds it
 takes; the toolkit asks the clipboard, decides which kind wins once the clipboard has answered, and decodes an image on
 the chores when the widget asks for its pixels. Before this, the toolkit's paste knew only text, and opencode native

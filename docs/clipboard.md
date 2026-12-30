@@ -21,6 +21,14 @@ if .Image in fmts {
 
 ## Writing from a build
 
+For HTML, images or a confirmed write, prepare the content on a worker with `platform.clipboard_write_prepare`.
+Keep the input stable until preparation returns. Submit the result on the window thread with `platform.clipboard_write_submit`.
+Pass the real window. Only a successful `.Clipboard_Data` reply with the same ID and `write = true` confirms publication.
+If submission returns zero, destroy the prepared write on a worker. See [ownership and format rules](platform.md).
+
+On Windows, the clipboard worker stages `CF_UNICODETEXT`, `HTML Format`, `PNG`, `CF_DIBV5` and `CF_DIB` as applicable.
+On Linux, X11 and Wayland retain the offered bytes while another application reads them, even after a replacement.
+
 Use `clipboard_set_later(w, content)` on the window's thread. It copies the content before queuing it.
 On Linux and macOS, `poll_events` publishes the content. On Windows, one worker per process publishes deferred text and
 rich copies and serves widget pastes in submission order, even across windows.

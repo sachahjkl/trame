@@ -165,16 +165,19 @@ Images arrive encoded in `data` with a `mime` type. Decode them on a worker.
 Before the next poll, use `clipboard_reply_take(w, reply)` to transfer a successful read once.
 Free the transferred reply with `clipboard_reply_free(&owned)` on a worker.
 
-For a confirmed text write on Linux, Windows or macOS, call `clipboard_write_prepare(content)` on a worker.
-Linux and Windows accept plain text without embedded NUL characters. macOS also accepts HTML and images.
-To publish empty text, pass `text_present = true`. Without this flag, Linux and Windows reject empty text. macOS omits the text format.
-Preparation encodes RGBA as PNG. The next offscreen poll moves the prepared PNG into the store without copying it.
+For a confirmed write on Linux, Windows or macOS, call `clipboard_write_prepare(content)` on a worker.
+Combine plain text, an HTML fragment and an image in a single request. Preparation encodes RGBA as PNG.
+To publish empty text, pass `text_present = true`. Otherwise empty text omits the text format, even with HTML or an image.
+Linux and Windows require at least one format. Use valid UTF-8 without embedded NUL characters.
+If you supply `source_url`, include HTML and keep the URL on one line. Linux offers the HTML fragment without the URL to other applications.
+Use `clipboard_prepare_files` for files. Offscreen windows transfer the prepared PNG to the private store without copying it.
 If preparation returns nil, stop. On the window thread, call `clipboard_write_submit(w, write)`.
 If the ID is zero, call `clipboard_write_destroy(write)` on a worker. Otherwise Trame owns the write.
 Match the ID in `.Clipboard_Data` with `clipboard.write` set. Only `clipboard.ok` confirms publication.
 For Cut, keep the selection until the matching success event arrives. Failure to confirm ownership leaves the selection intact.
 X11 checks the selection owner. Wayland checks for a unique format in the selection that the compositor reports.
-Windows checks that it published `CF_UNICODETEXT` and closed the clipboard.
+Windows stages all formats before clearing the clipboard. It checks every format and the result of closing the clipboard.
+If Windows accepts only some formats, the clipboard can change even though confirmation fails.
 If the window closes, discard outstanding request IDs.
 Use `clipboard_copy_later` for plain text when you need no confirmation.
 

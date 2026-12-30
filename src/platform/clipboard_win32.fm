@@ -179,20 +179,12 @@ clipboard_text_bytes :: proc(text: string) -> []u8 {
 }
 
 @(private)
-clipboard_publish_text :: proc(text: string) -> bool {
-	bytes := clipboard_text_bytes(text)
-	if len(bytes) == 0 do return false
-	mem := global_of(bytes)
-	if mem == nil do return false
-	defer if mem != nil { win.GlobalFree(mem) }
+clipboard_publish_write :: proc(write: ^Clipboard_Write) -> bool {
 	owner: Window
 	owner.hwnd = clipboard_worker_owner()
 	if owner.hwnd == nil do return false
 	defer win.DestroyWindow(owner.hwnd)
-	if !open_clipboard(&owner) do return false
-	ok := bool(win.EmptyClipboard()) && win.SetClipboardData(win.CF_UNICODETEXT, win.HANDLE(mem)) != nil
-	if ok { mem = nil }
-	return bool(win.CloseClipboard()) && ok
+	return clipboard_set_native(&owner, write.content, write.text_present)
 }
 
 @(private)
@@ -241,47 +233,78 @@ clipboard_files_cut :: proc(w: ^Window) -> bool {
 // a flavour could not be written.
 clipboard_set :: proc(w: ^Window, c: Clipboard_Content) -> bool {
 	if clip_is_virtual(w) { clip_store_put(c); return true }
-	Item :: struct { format: u32, data: []u8 }
-	items := collections.array_make(Item, 0, context.temp_allocator)
-	if c.text != "" {
-		b := clipboard_text_bytes(c.text)
-		if len(b) == 0 do return false
-		_ = collections.append(&items, Item {win.CF_UNICODETEXT, b})
+	return clipboard_set_native(w, c, c.text != "")
+}
+
+@(private)
+Clipboard_Stage :: struct {
+	// Text, HTML, three image formats and two file formats.
+	items: [7]struct { format: u32, mem: win.HGLOBAL },
+	count: int,
+}
+
+@(private)
+clipboard_stage_free :: proc(stage: ^Clipboard_Stage) {
+	for item in stage.items[:stage.count] {
+		if item.mem != nil do win.GlobalFree(item.mem)
 	}
+
+	stage^ = {}
+}
+
+@(private)
+clipboard_stage_content :: proc(stage: ^Clipboard_Stage, c: Clipboard_Content, text_present: bool) -> bool {
+	add :: proc(stage: ^Clipboard_Stage, format: u32, bytes: []u8, zeros: int = 0) -> bool {
+		if format == 0 || len(bytes) == 0 || stage.count == len(stage.items) do return false
+		mem := global_of(bytes, zeros)
+		if mem == nil do return false
+		stage.items[stage.count] = {.format, .mem}
+		stage.count += 1
+		return true
+	}
+	if text_present && !add(stage, win.CF_UNICODETEXT, clipboard_text_bytes(c.text)) do return false
 	if c.html != "" {
 		payload := html_format_wrap(c.html, c.source_url, context.temp_allocator)
-		b, _    := memory.make_slice(u8, len(payload) + 1, context.temp_allocator)
-		copy(b, payload)
-		_ = collections.append(&items, Item {u32(registered_format("HTML Format")), b})
+		if !add(stage, u32(registered_format("HTML Format")), transmute([]u8)(payload), 1) do return false
 	}
 	if img, has := c.image.?; has {
-		if png := png_encode(img, context.temp_allocator); len(png) > 0 { _ = collections.append(&items, Item { u32(registered_format("PNG")), png }) }
-		v5  := rgba_to_dib(img, .Alpha_V5, context.temp_allocator)
-		dib := rgba_to_dib(img, .Opaque_Over_White, context.temp_allocator)
-		if v5 == nil || dib == nil do return false
-		_ = collections.append(&items, Item {win.CF_DIBV5, v5})
-		_ = collections.append(&items, Item {win.CF_DIB, dib})
+		png := img.png
+		if len(png) == 0 {
+			png = png_encode(img, context.temp_allocator)
+		} else if len(img.rgba) == 0 {
+			img = png_decode(png, context.temp_allocator) or { return false }
+		}
+		if len(png) > 0 && !add(stage, u32(registered_format("PNG")), png) do return false
+		if !add(stage, win.CF_DIBV5, rgba_to_dib(img, .Alpha_V5, context.temp_allocator)) do return false
+		if !add(stage, win.CF_DIB, rgba_to_dib(img, .Opaque_Over_White, context.temp_allocator)) do return false
 	}
 	if len(c.files) > 0 {
-		_ = collections.append(&items, Item {win.CF_HDROP, hdrop_encode(c.files, context.temp_allocator)})
+		if !add(stage, win.CF_HDROP, hdrop_encode(c.files, context.temp_allocator)) do return false
 		// what Explorer reads to choose between a copy and a move when it pastes
 		effect := []u8 {c.files_cut ?DROPEFFECT_MOVE: DROPEFFECT_COPY, 0, 0, 0}
-		_       = collections.append(&items, Item {u32(registered_format("Preferred DropEffect")), effect})
+		if !add(stage, u32(registered_format("Preferred DropEffect")), effect) do return false
 	}
+	return true
+}
+
+@(private = "file")
+clipboard_set_native :: proc(w: ^Window, c: Clipboard_Content, text_present: bool) -> bool {
+	stage: Clipboard_Stage
+	defer clipboard_stage_free(&stage)
+	if !clipboard_stage_content(&stage, c, text_present) do return false
 	if !open_clipboard(w) do return false
-	defer win.CloseClipboard()
-	win.EmptyClipboard()
-	all := true
-
-	for it in collections.to_slice(&items) {
-		if it.format == 0 { all = false; continue }
-		mem := global_of(it.data)
-		if mem == nil { all = false; continue }
-		// on success the system owns the memory; on failure it is still ours
-		if win.SetClipboardData(win.UINT(it.format), win.HANDLE(mem)) == nil { win.GlobalFree(mem); all = false }
+	ok := bool(win.EmptyClipboard())
+	if ok {
+		for item, i in stage.items[:stage.count] {
+			if win.SetClipboardData(win.UINT(item.format), win.HANDLE(item.mem)) == nil {
+				ok = false
+				continue
+			}
+			// Windows owns only the handles it accepted.
+			stage.items[i].mem = nil
+		}
 	}
-
-	return all
+	return bool(win.CloseClipboard()) && ok
 }
 
 clipboard_set_html :: proc(w: ^Window, html: string, text: string = "", source_url: string = "") -> bool {

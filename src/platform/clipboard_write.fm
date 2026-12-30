@@ -23,8 +23,15 @@ Clipboard_Write :: struct {
 clipboard_write_prepare :: proc(content: Clipboard_Content, text_present: bool = false) -> ^Clipboard_Write {
 	if base.on_interface_thread() || len(content.files) != 0 do return nil
 	#if target.OS != .Darwin {
-		if content.image != nil || content.html != "" || content.source_url != "" || content.source != "" do return nil
-		if (!text_present && content.text == "") || strings.index_byte(content.text, 0) >= 0 || !utf8.is_valid(content.text) do return nil
+		if content.source != "" || (content.source_url != "" && content.html == "") do return nil
+		if !text_present && content.text == "" && content.html == "" && content.image == nil do return nil
+
+		for field in ([3]string { content.text, content.html, content.source_url }) {
+			if strings.index_byte(field, 0) >= 0 || !utf8.is_valid(field) do return nil
+		}
+
+		// The HTML clipboard header puts SourceURL on a single line.
+		if strings.index_byte(content.source_url, '\r') >= 0 || strings.index_byte(content.source_url, '\n') >= 0 do return nil
 	}
 	heap         := os.heap_allocator()
 	write        := memory.new(Clipboard_Write, heap) or { return nil }
@@ -32,17 +39,25 @@ clipboard_write_prepare :: proc(content: Clipboard_Content, text_present: bool =
 	fields.image  = nil
 	write.content = clip_content_clone(fields) or { memory.free(write, heap); return nil }
 	write.text_present = text_present || content.text != ""
-	#if target.OS == .Darwin {
-		if image, has := content.image.?; has {
-			if len(image.png) == 0 && (image.size.x <= 0 || image.size.y <= 0 || image.size.x > len(image.rgba) / 4 / image.size.y) {
-				clipboard_write_destroy(write)
-				return nil
-			}
-			bytes := png_encode(image, heap)
-			if len(bytes) == 0 { clipboard_write_destroy(write); return nil }
-			write.content.image = Clipboard_Image {size = image.size, png = bytes}
+	if image, has := content.image.?; has {
+		if len(image.png) == 0 && (image.size.x <= 0 || image.size.y <= 0 || image.size.x > len(image.rgba) / 4 / image.size.y) {
+			clipboard_write_destroy(write)
+			return nil
 		}
-	} else #if target.OS == .Linux {
+		size := image.size
+		#if target.OS != .Darwin {
+			if len(image.png) > 0 {
+				decoded, ok := png_decode(image.png, heap)
+				if !ok { clipboard_write_destroy(write); return nil }
+				size = decoded.size
+				clipboard_image_destroy(&decoded, heap)
+			}
+		}
+		bytes := png_encode(image, heap)
+		if len(bytes) == 0 { clipboard_write_destroy(write); return nil }
+		write.content.image = Clipboard_Image {.size, png = bytes}
+	}
+	#if target.OS == .Linux {
 		write.offer_text = strings.clone(content.text, heap) or { clipboard_write_destroy(write); return nil }
 	}
 	return write
@@ -68,7 +83,7 @@ clipboard_write_submit :: proc(w: ^Window, write: ^Clipboard_Write) -> u64 {
 			write.target = wake_target_acquire(w)
 			if write.target == nil do return 0
 			write.owners.store(2, .Relaxed)
-			if !clipboard_submit_text(w, write) {
+			if !clipboard_submit_write(w, write) {
 				wake_target_release(write.target)
 				write.target = nil
 				return 0
