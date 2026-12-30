@@ -45,6 +45,8 @@ Menu actions queue the identifier on the originating window and wake its event l
 Record each command's position after the events already queued on its window. Freeze the command boundary at the end of each poll.
 Consumers can merge commands with key events without changing the existing event slice or the command FIFO.
 Two commands can share a position. A command left over from an earlier poll precedes the next slice.
+An application can stop routing commands when the queue accepts a close request, before AppKit processes it.
+Discarding pending commands must preserve the menu model and the event slice already handed to the caller.
 Switch menus on focus changes. Closing the window must invalidate the targets and release undelivered commands.
 Show Command, Option and Shift symbols in shortcut labels. Keep the portable spelling in saved bindings.
 
@@ -225,6 +227,8 @@ Only the poll transfers replies to a live window. Workers retain a wake target a
 Dispatch threads have no Formula scratch allocator. Give each operation a temporary arena for PNG filtering and compression.
 Keep reply data on the heap so the poll can take it after the arena is gone.
 Use a request ID for confirmed writes. Admission does not prove publication.
+An explicit empty text representation differs from clearing the pasteboard. Keep its presence separate from its length.
+Prepare the PNG on the caller's worker. Transfer its allocation into the offscreen store when the poll reaches that write.
 
 Known folders, file opening, Finder reveal and Trash are worker operations. Foundation supplies
 the current user's folders without creating them. NSWorkspace selects the item itself in Finder

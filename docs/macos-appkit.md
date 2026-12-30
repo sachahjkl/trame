@@ -42,6 +42,10 @@ The index gives the number of events to process before the next menu command. Ze
 At that index, call `platform.take_menu_command(w, allocator)` and read the index again. Stop if the command is empty.
 Process all commands at the same index, including `len(events)`. A result of `-1` ends the commands for this poll.
 Commands queued after the poll wait for the next poll. Unconsumed commands precede the next slice of new events.
+Use `platform.events_waiting(w) || platform.darwin_next_menu_index(w) >= 0` to include unconsumed commands.
+`platform.discard_menu_commands(w)` frees all unread commands, including those queued since the poll.
+It preserves the menu model, returned event slice and strings already taken by the caller.
+When `platform.request_close(w)` returns true, stop routing commands to the window. The next poll processes the close request.
 Command invokes Trame's Ctrl bindings. AppKit sends committed text separately from key presses.
 Use `platform.ime_preedit` and `platform.ime_set_cursor_rect` to draw preedit and position the
 input method's candidate window. Trame does not send the editor's surrounding document to AppKit.

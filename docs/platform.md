@@ -71,6 +71,9 @@ before the first window, unless the program declared one already (`desktop.set_p
 the rule both derive the id with: each in PascalCase of ASCII letters and digits, joined by a dot (`Froment Software`,
 `opencode native`: `FromentSoftware.OpencodeNative`).
 
+`request_close(w)` returns true when the window accepts the request. On Linux, Windows and macOS, the next poll processes it.
+A nil or closed window returns false. The application can still cancel a close after receiving the event.
+
 **State** — `minimize`, `toggle_maximize`, `set_fullscreen`, `request_close`, `is_maximized`, `is_minimized`,
 `is_fullscreen`, `is_window_visible`, `is_window_occluded`, `set_integrated_title` / `is_integrated_title`, `system_title_available`, `set_chrome_regions`, `show_system_menu`,
 `set_caption_menu_app`, `system_menu_available`,
@@ -160,6 +163,8 @@ Before the next poll, use `clipboard_reply_take(w, reply)` to transfer a success
 Free the transferred reply with `clipboard_reply_free(&owned)` on a worker.
 
 For a confirmed macOS write, call `darwin_clipboard_prepare(content)` on a worker with text, HTML or an image.
+To publish empty text, pass `text_present = true`. Otherwise an empty string omits the text format.
+Preparation encodes RGBA as PNG. The next offscreen poll moves the prepared PNG into the store without copying it.
 If preparation returns nil, stop. On the window thread, call `darwin_clipboard_submit(w, write)`.
 If the ID is zero, call `darwin_clipboard_destroy(write)` on a worker. Otherwise Trame owns the write.
 Match the ID in `.Clipboard_Data` with `clipboard.write` set. Only `clipboard.ok` confirms publication.

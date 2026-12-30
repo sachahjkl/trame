@@ -4,6 +4,7 @@
 #import "std:memory"
 #import "std:os"
 #import "std:strings"
+#import "std:sync"
 #import "std:sys/darwin"
 time :: #import "std:temporal"
 base :: #import "../base"
@@ -14,13 +15,25 @@ base :: #import "../base"
 	@(private, link_name = "dispatch_after_f") clip_after :: proc "c" (when: u64, queue, data: rawptr, work: proc "c" (rawptr)) ---
 }
 
-Darwin_Clipboard_Write :: struct { content: Clipboard_Content }
+Darwin_Clipboard_Write :: struct { content: Clipboard_Content, text_present: bool }
 
-darwin_clipboard_prepare :: proc(content: Clipboard_Content) -> ^Darwin_Clipboard_Write {
+darwin_clipboard_prepare :: proc(content: Clipboard_Content, text_present: bool = false) -> ^Darwin_Clipboard_Write {
 	if base.on_interface_thread() || len(content.files) != 0 do return nil
 	heap         := os.heap_allocator()
 	write        := memory.new(Darwin_Clipboard_Write, heap) or { return nil }
-	write.content = clip_content_clone(content) or { memory.free(write, heap); return nil }
+	fields       := content
+	fields.image  = nil
+	write.content = clip_content_clone(fields) or { memory.free(write, heap); return nil }
+	write.text_present = text_present || content.text != ""
+	if image, has := content.image.?; has {
+		if len(image.png) == 0 && (image.size.x <= 0 || image.size.y <= 0 || image.size.x > len(image.rgba) / 4 / image.size.y) {
+			darwin_clipboard_destroy(write)
+			return nil
+		}
+		bytes := png_encode(image, heap)
+		if len(bytes) == 0 { darwin_clipboard_destroy(write); return nil }
+		write.content.image = Clipboard_Image {size = image.size, png = bytes}
+	}
 	return write
 }
 
@@ -38,12 +51,30 @@ darwin_clipboard_submit :: proc(w: ^Window, write: ^Darwin_Clipboard_Write) -> u
 		content.source = strings.clone(w.clip_source, os.heap_allocator()) or { return 0 }
 	}
 	id := clipboard_next_id(w)
-	if !clip_command_add(w, { .content, write_id = id }) {
+	if !clip_command_add(w, { .content, write_id = id, text_present = write.text_present }) {
 		if write.content.source == "" do memory.free(content.source, os.heap_allocator())
 		return 0
 	}
 	memory.free(write, os.heap_allocator())
 	return id
+}
+
+@(private)
+darwin_clip_store_write :: proc(content: ^Clipboard_Content, text_present: bool) {
+	sync.mutex_lock(&clip.mutex)
+	defer sync.mutex_unlock(&clip.mutex)
+	clip_clear_locked()
+	clip.text, content.text = content.text, ""
+	clip.html, content.html = content.html, ""
+	clip.source_url, content.source_url = content.source_url, ""
+	if text_present { clip.formats += { .Text } }
+	if clip.html != "" { clip.formats += { .Html } }
+	if image, has := content.image.?; has {
+		clip.image_png = image.png
+		content.image  = nil
+		clip.formats  += {.Image}
+	}
+	clip_note_changed()
 }
 
 @(private) CLIP_DONE :: 1
@@ -105,7 +136,7 @@ darwin_clip_work :: proc "c" (data: rawptr) {
 	} else if cmd.reply.id != 0 {
 		darwin_read_reply(board, &job.result)
 	} else {
-		job.result.ok = darwin_write_board(board, cmd.content)
+		job.result.ok = darwin_write_board(board, cmd.content, cmd.text_present)
 	}
 	_, completed := job.state.compare_exchange(0, CLIP_DONE, .Acq_Rel, .Acquire)
 	if completed do wake_target_signal(job.target)
