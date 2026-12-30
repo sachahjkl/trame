@@ -1,6 +1,8 @@
 #module platform
 
 #import "std:collections"
+#import "std:memory"
+#import "std:os"
 #import "std:sync"
 time :: #import "std:temporal"
 
@@ -20,9 +22,32 @@ wake_handle :: proc(w: ^Window) -> rawptr { return rawptr(w) }
 wake_signal :: proc(handle: rawptr) { wake((^Window)(handle)) }
 
 wake :: proc(w: ^Window) {
-	if w == nil || w.wake_pending.exchange(1) != 0 do return
-	if w.events_mode == nil {
-		sync.futex_signal(&w.wake_pending)
+	if w != nil { wake_target_signal(Wake_Target(rawptr(w.wake_state))) }
+}
+
+@(private)
+Darwin_Wake :: struct {
+	refs:    Atomic(int),
+	pending: sync.Futex,
+	app:     rawptr, // NSApplication is process-owned; nil for an offscreen window.
+}
+
+wake_target_acquire :: proc(w: ^Window) -> Wake_Target {
+	if w == nil || w.wake_state == nil do return nil
+	w.wake_state.refs.add(1, .Relaxed)
+	return Wake_Target(rawptr(w.wake_state))
+}
+
+wake_target_release :: proc(target: Wake_Target) {
+	state := (^Darwin_Wake)(rawptr(target))
+	if state != nil && state.refs.sub(1, .Acq_Rel) == 1 { memory.free(state, os.heap_allocator()) }
+}
+
+wake_target_signal :: proc(target: Wake_Target) {
+	state := (^Darwin_Wake)(rawptr(target))
+	if state == nil || state.pending.exchange(1) != 0 do return
+	if state.app == nil {
+		sync.futex_signal(&state.pending)
 		return
 	}
 	// postEvent:atStart: accepts calls from a worker. No worker reads any mutable AppKit window state.
@@ -30,7 +55,7 @@ wake :: proc(w: ^Window) {
 	defer darwin_pool_pop(pool)
 	event := darwin_other_event(darwin_class("NSEvent"), darwin_sel("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:"),
 		DARWIN_APP_DEFINED_EVENT, {}, 0, 0, 0, nil, DARWIN_WAKE_SUBTYPE, 0, 0)
-	darwin_post_event(w.events_mode, darwin_sel("postEvent:atStart:"), event, true)
+	darwin_post_event(state.app, darwin_sel("postEvent:atStart:"), event, true)
 }
 
 darwin_poll_until :: proc(wait: bool, timeout_ms: int) -> rawptr {
@@ -106,10 +131,11 @@ darwin_pump_shutdown :: proc(app, mode: rawptr) {
 }
 
 darwin_wait_offscreen :: proc(w: ^Window, timeout_ms: int) {
+	if w.wake_state == nil do return
 	if timeout_ms > 0 {
-		_ = sync.futex_wait_with_timeout(&w.wake_pending, 0, time.Duration(timeout_ms) * time.Millisecond)
+		_ = sync.futex_wait_with_timeout(&w.wake_state.pending, 0, time.Duration(timeout_ms) * time.Millisecond)
 	} else {
-		sync.futex_wait(&w.wake_pending, 0)
+		sync.futex_wait(&w.wake_state.pending, 0)
 	}
 }
 
@@ -148,7 +174,7 @@ poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
 		else do darwin_caption_refresh(w)
 		darwin_deliver_open_files()
 	}
-	if w.wake_pending.exchange(0) != 0 do w.woken = true
+	if w.wake_state != nil && w.wake_state.pending.exchange(0) != 0 do w.woken = true
 	return hand_out(w)
 }
 
@@ -169,7 +195,7 @@ wait_event :: proc(w: ^Window, timeout_ms: int = 0) {
 events_waiting :: proc(w: ^Window) -> bool {
 	if w == nil do return false
 	return w.hotkeys_apply != nil || w.events.count > w.returned || w.injected.count > 0 || w.commands.count > 0 ||
-	w.clip_commands.count > 0 || w.wake_pending.load() != 0 || w.paint_requested
+	w.clip_commands.count > 0 || w.wake_state != nil && w.wake_state.pending.load() != 0 || w.paint_requested
 }
 
 inject_event :: proc(w: ^Window, event: Event) {

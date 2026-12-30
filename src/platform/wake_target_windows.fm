@@ -1,0 +1,116 @@
+#module platform
+
+win :: #import "std:sys/windows"
+#import "std:memory"
+#import "std:os"
+
+@(private)
+Windows_Wake :: struct {
+	refs:    Atomic(int),
+	pending: Atomic(bool),
+	signal:  ^Windows_Wake_Event,
+}
+
+@(private)
+Windows_Wake_Event :: struct {
+	refs:  Atomic(int),
+	event: win.HANDLE,
+}
+
+@(private = "file")
+wake_event_acquire :: proc(event: win.HANDLE) -> ^Windows_Wake_Event {
+	h      := os.heap_allocator()
+	signal := memory.new(Windows_Wake_Event, h) or { return nil }
+	signal.event = event != nil ?event: win.CreateEventW(nil, false, false, nil)
+	if signal.event == nil {
+		memory.free(signal, h)
+		return nil
+	}
+	signal.refs.store(1, .Relaxed)
+	return signal
+}
+
+@(private = "file")
+wake_event_release :: proc(signal: ^Windows_Wake_Event) {
+	if signal.refs.sub(1, .Acq_Rel) == 1 {
+		win.CloseHandle(signal.event)
+		memory.free(signal, os.heap_allocator())
+	}
+}
+
+wake_target_acquire :: proc(w: ^Window) -> Wake_Target {
+	if w == nil do return nil
+	if w.wake_target == nil {
+		h    := os.heap_allocator()
+		wake := memory.new(Windows_Wake, h) or { return nil }
+		if w.offscreen {
+			wake.signal = wake_event_acquire(w.off_event)
+		} else {
+			// A wait on any real window must wake for the other windows on the same thread.
+			if pumping.wake == nil { pumping.wake = wake_event_acquire(nil) }
+			if pumping.wake != nil {
+				pumping.wake_windows += 1
+				pumping.wake.refs.add(1, .Relaxed)
+				wake.signal = pumping.wake
+			}
+		}
+		if wake.signal == nil {
+			memory.free(wake, h)
+			return nil
+		}
+		wake.refs.store(1, .Relaxed)
+		w.wake_target = wake
+	}
+	w.wake_target.refs.add(1, .Relaxed)
+	return Wake_Target(rawptr(w.wake_target))
+}
+
+wake_target_signal :: proc(target: Wake_Target) {
+	wake := (^Windows_Wake)(rawptr(target))
+	if wake == nil do return
+	wake.pending.store(true, .Release)
+	win.SetEvent(wake.signal.event)
+}
+
+wake_target_release :: proc(target: Wake_Target) {
+	wake := (^Windows_Wake)(rawptr(target))
+	if wake == nil || wake.refs.sub(1, .Acq_Rel) != 1 do return
+	wake_event_release(wake.signal)
+	memory.free(wake, os.heap_allocator())
+}
+
+@(private)
+wake_target_close_window :: proc(w: ^Window) {
+	if w.wake_target == nil do return
+	if !w.offscreen {
+		pumping.wake_windows -= 1
+		if pumping.wake_windows == 0 {
+			wake_event_release(pumping.wake)
+			pumping.wake = nil
+		}
+	}
+	wake_target_release(Wake_Target(rawptr(w.wake_target)))
+}
+
+@(private)
+wake_target_pending :: proc(w: ^Window) -> bool {
+	return w.wake_target != nil && w.wake_target.pending.load(.Acquire)
+}
+
+@(private)
+wake_target_take :: proc(w: ^Window) {
+	if w.wake_target != nil && w.wake_target.pending.exchange(false, .Acq_Rel) { w.woken = true }
+}
+
+@(private)
+window_wait_message :: proc(w: ^Window, timeout_ms: int) {
+	if pumping.wake != nil {
+		MWMO_INPUTAVAILABLE :: 0x4
+		ms := timeout_ms > 0 ?u32(timeout_ms): win.INFINITE
+		_   = MsgWaitForMultipleObjectsEx(1, &pumping.wake.event, ms, win.QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+		return
+	}
+	if timeout_ms > 0 { win.SetTimer(w.hwnd, 1, u32(timeout_ms), nil) }
+	win.WaitMessage()
+	if timeout_ms > 0 { win.KillTimer(w.hwnd, 1) }
+}

@@ -69,7 +69,8 @@ FUNCTION_KEYS :: 12
 
 Server :: struct {
 	port:       int,
-	win:        ^platform.Window,
+	win:        ^platform.Window, // interface thread only
+	wake:       platform.Wake_Target, // the transport owns a reference independent of win
 	title:      string,
 	id:         string,
 	listener:   socket.Socket_Handle,
@@ -88,7 +89,9 @@ Server :: struct {
 	cast_same:    Atomic(u64), // an encoder found the picture of this screencast unchanged: nothing goes out, no ack comes (atomic)
 	encoding:     Atomic(int), // pictures being encoded on their own threads (atomic)
 	// the UI thread's own
+	input:      ^Conn, // connections that have sent input; transport threads never change this list
 	captures:   collections.Array(Capture_Ask), // screenshots asked for, answered when a capture of their part is ready
+	capture:    ^render.Capture_Ticket,
 	later:      collections.Array(platform.Event), // events for the next frame (a click's release)
 	waits:      collections.Array(Wait), // Toolkit.waitFor, waitIdle
 	rec:        Recorder, // Toolkit.startRecording
@@ -140,13 +143,13 @@ conn_gone :: proc(c: ^Conn) -> bool { return c.done.load(.Acquire) }
 // Listens on 127.0.0.1:port. nil when the port cannot be had.
 start :: proc(win: ^platform.Window, port: int, title: string = "") -> ^Server {
 	listener := socket.tcp_listen(net.Socket_Address { address = net.IP4_LOOPBACK, port = u16(port) }, 128) or err { _ = os.write_standard_error(fmt.to_string("devtools: cannot listen on 127.0.0.1:{} ({})\n", port, int(err))); return nil }
-	srv      := (memory.new(Server, context.allocator) or_else nil)
-	srv.port, srv.win, srv.listener = port, win, listener.handle
-	srv.title = (strings.clone(title != "" ?title: "Trame window", context.allocator) or_else "")
+	srv      := server_new(win, title)
+	if srv == nil { devtools_close_handle(listener.handle); return nil }
+	srv.port, srv.listener = port, listener.handle
 	// (not to be guessed: the WebSocket's path needs it, and what serves it to a browser's page is refused)
 	raw: [TARGET_ID_BYTES]u8
 	crypto.rand_bytes(raw)
-	srv.id       = devtools_hex_encode(raw, context.allocator)
+	srv.id       = devtools_hex_encode(raw, os.heap_allocator())
 	srv.accepter = thread.create_and_start_with_poly_data(srv, accept_loop)
 	srv.ticking  = thread.create_and_start_with_poly_data(srv, ticker)
 	_ = os.write_standard_error(fmt.to_string("devtools: listening on ws://127.0.0.1:{}/devtools/page/{} (http://127.0.0.1:{}/json/list)\n", port, srv.id, port))
@@ -176,12 +179,52 @@ env_port :: proc() -> int {
 	return ok && port > 0 && port <= MAX_PORT ?port: DEFAULT_PORT
 }
 
-// `s`: for a program that goes on after this, the ui it served: the edits of DOM and CSS, the highlight and the accessibility
-// tree asked of it end too. nil, the usual end of a program, leaves it alone, and it may be gone by now.
+// Synchronous shutdown. Call on the interface thread after the last service call.
 stop :: proc(srv: ^Server, s: ^ui.State = nil) {
+	stop_begin(srv, s)
+	stop_finish(srv)
+}
+
+// Detach from the interface after the last frame. Pass the live state to remove the client's edits and accessibility capture.
+stop_begin :: proc(srv: ^Server, s: ^ui.State = nil) {
+	#if TRAME_DEVTOOLS {
+		if srv == nil || srv.stopping.exchange(true, .Acq_Rel) do return
+
+		if srv.win != nil {
+			// Only the first release can belong to a press that already reached the window.
+			if srv.later.count > 0 && srv.later.data[0].kind == .Mouse_Release {
+				_ = collections.append(&srv.win.injected, srv.later.data[0])
+			}
+
+			for c := srv.input; c != nil; c = c.input_next { input_release(srv, c, wake = false) }
+		}
+		if s != nil && srv.captured == s { ui.a11y_capture(s, false) }
+		srv.win, srv.captured, srv.input = nil, nil, nil
+		render.capture_abandon(nil, &srv.capture)
+		dom_destroy(srv, s)
+
+		for w in collections.to_slice(&srv.captures) { release(w.to) }
+
+		collections.destroy(&srv.captures)
+
+		for w in collections.to_slice(&srv.waits) { wait_free(w) }
+
+		collections.destroy(&srv.waits)
+		collections.destroy(&srv.later)
+		// In-flight casts have their own reply data and keep their session until the encoder finishes.
+		release(srv.screencast.to)
+		srv.screencast = {}
+		rec_destroy(&srv.rec)
+		layout_clear(&srv.layout)
+		demos_destroy(srv)
+	}
+}
+
+// Consume a detached server. Call once, from its exclusive owner, after stop_begin returns.
+stop_finish :: proc(srv: ^Server) {
 	#if TRAME_DEVTOOLS {
 		if srv == nil do return
-		srv.stopping.store(true, .Release)
+		assert(srv.stopping.load(.Acquire))
 		if srv.accepter != nil { // (start_local has neither)
 			devtools_close_handle(srv.listener)
 			// (accept may not return on a closed socket everywhere: a connection to ourselves unblocks it)
@@ -190,12 +233,12 @@ stop :: proc(srv: ^Server, s: ^ui.State = nil) {
 			}
 			thread.join(srv.accepter)
 			thread.destroy(srv.accepter)
+		}
+		if srv.ticking != nil {
 			thread.join(srv.ticking)
 			thread.destroy(srv.ticking)
 		}
-		sync.mutex_lock(&srv.lock)
 		conns := collections.to_slice(&srv.conns)
-		sync.mutex_unlock(&srv.lock)
 
 		for srv.encoding.load(.Acquire) > 0 { thread.sleep(time.Millisecond) } // (they answer on the connections)
 
@@ -207,37 +250,19 @@ stop :: proc(srv: ^Server, s: ^ui.State = nil) {
 			sync.mutex_unlock(&c.write)
 		}
 
-		for c in conns {
-			input_release(srv, c)
-			conn_free(c)
-		}
+		for c in conns { conn_free(c) }
 
 		collections.destroy(&srv.conns)
-		if s != nil {
-			dom_reset(srv, s, gone = true)
-			if srv.captured == s { ui.a11y_capture(s, false) }
-		}
 
 		for m in collections.to_slice(&srv.inbox) { memory.free(m.text, os.heap_allocator()) }
 
 		collections.destroy(&srv.inbox)
+		platform.wake_target_release(srv.wake)
 
-		for w in collections.to_slice(&srv.captures) { release(w.to) }
-
-		collections.destroy(&srv.captures)
-
-		for w in collections.to_slice(&srv.waits) { wait_free(w) }
-
-		collections.destroy(&srv.waits)
-		cast_stop(srv)
-		collections.destroy(&srv.later)
-		rec_destroy(&srv.rec)
-		layout_clear(&srv.layout)
-		dom_destroy(srv)
-		demos_destroy(srv)
-		memory.free(srv.title, context.allocator)
-		memory.free(srv.id, context.allocator)
-		memory.free(srv, context.allocator)
+		h := os.heap_allocator()
+		memory.free(srv.title, h)
+		memory.free(srv.id, h)
+		memory.free(srv, h)
 	}
 }
 
@@ -245,7 +270,7 @@ stop :: proc(srv: ^Server, s: ^ui.State = nil) {
 // commands that came in are carried out, input injected into the window's queue for this frame.
 service :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 	#if TRAME_DEVTOOLS {
-		if srv == nil do return
+		if srv == nil || srv.stopping.load(.Acquire) do return
 		ended := srv.ended.exchange(false, .Acq_Rel) // (before anything looks at the connections: one that ends after this is seen next time)
 		// (first: the time between frames is the program's rhythm, and a frame that reads a capture back is not late for it)
 		if s != nil { metrics_sample(srv, s) }
@@ -264,7 +289,7 @@ service :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 		}
 		sync.mutex_lock(&srv.lock)
 		msgs     := srv.inbox
-		srv.inbox = {}
+		srv.inbox = {allocator = os.heap_allocator()}
 		srv.asked.store(false, .Release)
 		sync.mutex_unlock(&srv.lock)
 		defer collections.destroy(&msgs)
@@ -287,22 +312,32 @@ service :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 // What the clients that went held down goes up: a drag does not stay under way for want of a client.
 @(private)
 conns_release :: proc(srv: ^Server) {
-	sync.mutex_lock(&srv.lock)
-	defer sync.mutex_unlock(&srv.lock)
-
-	for c in collections.to_slice(&srv.conns) { if conn_gone(c) { input_release(srv, c) } }
+	for c := srv.input; c != nil; c = c.input_next { if conn_gone(c) { input_release(srv, c) } }
 }
 
 @(private)
-input_release :: proc(srv: ^Server, c: ^Conn) {
+input_track :: proc(srv: ^Server, c: ^Conn) {
+	if c.input_prev != nil do return
+	c.input_next, c.input_prev = srv.input, &srv.input
+	if c.input_next != nil { c.input_next.input_prev = &c.input_next }
+	srv.input = c
+}
+
+@(private)
+input_release :: proc(srv: ^Server, c: ^Conn, wake: bool = true) {
 	if c.buttons != {} || c.keys.count > 0 { cast_touch(srv) }
+
+	enqueue :: proc(w: ^platform.Window, e: platform.Event, wake: bool) {
+		if wake { platform.inject_event(w, e) }
+		else { _ = collections.append(&w.injected, e) } // The interface thread is already awake during detach.
+	}
 
 	for b in c.buttons {
 		c.buttons -= {b}
-		platform.inject_event(srv.win, platform.Event {kind = .Mouse_Release, button = b, pos = c.pointer, buttons = c.buttons})
+		enqueue(srv.win, {kind = .Mouse_Release, button = b, pos = c.pointer, buttons = c.buttons}, wake)
 	}
 
-	for k in collections.to_slice(&c.keys) { platform.inject_event(srv.win, platform.Event { kind = .Key_Release, key = k }) }
+	for k in collections.to_slice(&c.keys) { enqueue(srv.win, { kind = .Key_Release, key = k }, wake) }
 
 	collections.clear(&c.keys)
 }
@@ -327,6 +362,10 @@ conns_reap :: proc(srv: ^Server) {
 		if srv.screencast.phase != .Off && srv.screencast.to.conn == c do continue
 		if srv.rec.on && srv.rec.owner == c do continue // (rec_poll sees it gone, and ends the recording)
 		if srv.dom.to.conn == c || srv.dom.lit == c do continue // (dom_sync sees it gone, and takes its edits back)
+		if c.input_prev != nil {
+			c.input_prev^ = c.input_next
+			if c.input_next != nil { c.input_next.input_prev = c.input_prev }
+		}
 		conn_free(c)
 		collections.unordered_remove(&srv.conns, i)
 	}
@@ -764,6 +803,7 @@ mouse_event :: proc(srv: ^Server, c: ^Conn, p: json.Object) {
 		e.kind, e.button = .Mouse_Press, b
 		e.buttons       += {b}
 		c.buttons       += {b}
+		input_track(srv, c)
 		platform.inject_event(srv.win, platform.Event {kind = .Mouse_Move, pos = e.pos, mods = e.mods, buttons = e.buttons - {b}})
 	case "mouseReleased":
 		if !has do return
@@ -791,6 +831,7 @@ key_event :: proc(srv: ^Server, c: ^Conn, p: json.Object) {
 	case "keyDown", "rawKeyDown":
 		if k != .None {
 			if !slice.contains(collections.to_slice(&c.keys), k) { _ = collections.append(&c.keys, k) }
+			input_track(srv, c)
 			platform.inject_event(srv.win, platform.Event {kind = .Key_Press, key = k, mods = m, repeat = bool_of((json.object_get(&p, "autoRepeat") or_else nil))})
 		}
 		if str((json.object_get(&p, "type") or_else nil)) == "keyDown" && .Ctrl not_in m { insert_text(srv, text) }
@@ -1079,22 +1120,35 @@ screenshot_ask :: proc(srv: ^Server, r: ^render.Renderer, to: Reply_To, p: json.
 	if r == nil do return false
 	if srv.captures.count == 0 {
 		// (a frame of the screencast on its way gives way: it asks again; this one may want a part of the window)
-		if srv.screencast.phase == .Capturing { render.capture_cancel(r); srv.screencast.phase = .Ready }
-		if !render.capture_request(r, rect) do return false
+		if srv.screencast.phase == .Capturing { render.capture_abandon(r, &srv.capture); srv.screencast.phase = .Ready }
+		if !capture_request(srv, r, rect) do return false
 	}
 	held := hold(to)
 	if held.session != to.session || collections.append(&srv.captures, Capture_Ask { held, rect }) != .None {
 		release(held)
-		if srv.captures.count == 0 { render.capture_cancel(r) }
+		if srv.captures.count == 0 { render.capture_abandon(r, &srv.capture) }
 		return false
 	}
 	return true
 }
 
 @(private)
+capture_request :: proc(srv: ^Server, r: ^render.Renderer, rect: [4]int) -> bool {
+	srv.capture = render.capture_request_ticket(r, rect)
+	return srv.capture != nil
+}
+
+@(private)
+capture_poll :: proc(srv: ^Server, r: ^render.Renderer) -> (raw: render.Capture_Raw, status: render.Capture_Status) {
+	raw, status = render.capture_poll_raw(r, os.heap_allocator())
+	if status != .Pending { render.capture_abandon(nil, &srv.capture) }
+	return
+}
+
+@(private)
 screenshots_poll :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 	if srv.screencast.phase == .Capturing {
-		raw, status := render.capture_poll_raw(r, os.heap_allocator())
+		raw, status := capture_poll(srv, r)
 		#partial switch status {
 		case .Ready: cast_frame(srv, s, raw)
 		case .None, .Failed: srv.screencast.phase = .Ready
@@ -1102,13 +1156,13 @@ screenshots_poll :: proc(srv: ^Server, s: ^ui.State, r: ^render.Renderer) {
 		return
 	}
 	if srv.captures.count == 0 do return
-	raw, status := render.capture_poll_raw(r, os.heap_allocator())
+	raw, status := capture_poll(srv, r)
 	switch status {
 	case .Pending:
 		return
 	case .Ready:
 		encode_screenshot(srv, raw)
-		if srv.captures.count == 0 || render.capture_request(r, srv.captures.data[0].rect) do return
+		if srv.captures.count == 0 || capture_request(srv, r, srv.captures.data[0].rect) do return
 	case .None, .Failed:
 	}
 
@@ -1227,7 +1281,7 @@ encode_run :: proc(j: Encode_Job) {
 		release(j.to)
 		memory.free(j.meta, h)
 		srv.cast_same.store(j.session, .Release)
-		platform.wake(srv.win)
+		server_wake(srv)
 	} else {
 		file := png.encode(render.capture_raw_finish(j.raw), j.raw.size.x, j.raw.size.y, .Fast, h)
 		data := devtools_base64_encode(h, file)

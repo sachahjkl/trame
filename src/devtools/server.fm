@@ -37,9 +37,11 @@ Conn :: struct {
 	local:  bool, // a client of this process (Local_Client): no socket, what it is sent waits in `outbox`
 	outbox: collections.Array(string), // (under write; the heap's)
 	// what it holds down, the UI thread's own: it goes up when the client goes (input_release)
-	buttons: platform.Mouse_Buttons,
-	keys:    collections.Array(platform.Key), // (the heap's)
-	pointer: [2]f32,
+	buttons:    platform.Mouse_Buttons,
+	keys:       collections.Array(platform.Key), // (the heap's)
+	pointer:    [2]f32,
+	input_prev: ^^Conn,
+	input_next: ^Conn,
 }
 
 // A client in this process, with no socket: the same commands, answers and events, without a port. What a program or a test drives itself with; the frames are
@@ -48,11 +50,27 @@ Local_Client :: struct { conn: ^Conn }
 
 // A server with no port, for Local_Clients only.
 start_local :: proc(win: ^platform.Window, title: string = "") -> ^Server {
-	srv      := (memory.new(Server, context.allocator) or_else nil)
-	srv.win   = win
-	srv.title = (strings.clone(title != "" ?title: "Trame window", context.allocator) or_else "")
-	srv.id    = (strings.clone("local", context.allocator) or_else "")
+	srv := server_new(win, title)
+	if srv == nil do return nil
+	srv.id = strings.clone("local", os.heap_allocator()) or_else ""
 	return srv
+}
+
+@(private)
+server_new :: proc(win: ^platform.Window, title: string) -> ^Server {
+	h   := os.heap_allocator()
+	srv := memory.new(Server, h) or_else nil
+	if srv == nil do return nil
+	srv.win   = win
+	srv.wake  = platform.wake_target_acquire(win)
+	srv.title = strings.clone(title != "" ?title: "Trame window", h) or_else ""
+	srv.conns.allocator, srv.inbox.allocator = h, h
+	return srv
+}
+
+@(private)
+server_wake :: proc(srv: ^Server) {
+	if !srv.stopping.load(.Acquire) { platform.wake_target_signal(srv.wake) }
 }
 
 local_connect :: proc(srv: ^Server) -> Local_Client {
@@ -77,6 +95,7 @@ inbox_add :: proc(c: ^Conn, command: string) -> (wants: bool) {
 	srv := c.srv
 	sync.mutex_lock(&srv.lock)
 	defer sync.mutex_unlock(&srv.lock)
+	if srv.stopping.load(.Acquire) do return false
 	_     = collections.append(&srv.inbox, Message {conn = c, text = (strings.clone(command, os.heap_allocator()) or_else "")})
 	wants = srv.cast_dirty.load(.Acquire) || !strings.contains(command, "Page.screencastFrameAck")
 	if wants { srv.asked.store(true, .Release) }
@@ -167,7 +186,7 @@ HTTP_HEAD_END :: "\r\n\r\n"
 @(private)
 Message :: struct {
 	conn: ^Conn,
-	text: string, // owned (the server's allocator)
+	text: string, // owned (the process heap)
 }
 
 @(private)
@@ -223,7 +242,7 @@ conn_loop :: proc(c: ^Conn) {
 		sync.mutex_unlock(&c.write)
 		c.done.store(true, .Release)
 		c.srv.ended.store(true, .Release)
-		platform.wake(c.srv.win) // (the UI thread frees it)
+		server_wake(c.srv) // (the UI thread frees it)
 	}
 	r := Reader {sock = c.sock}
 	defer collections.destroy(&r.buf)
@@ -349,7 +368,7 @@ conn_loop :: proc(c: ^Conn) {
 			_         = collections.append_slice(&msg, collections.to_slice(&frame))
 			fragments = !fin
 			if fin {
-				if inbox_add(c, string(collections.to_slice(&msg))) { platform.wake(c.srv.win) }
+				if inbox_add(c, string(collections.to_slice(&msg))) { server_wake(c.srv) }
 				collections.clear(&msg)
 			}
 		case: // (an opcode the protocol has not defined)

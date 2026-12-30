@@ -1,0 +1,149 @@
+#module devtools
+
+#import "base:target"
+#import "std:collections"
+#import "std:hash"
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+#import "std:threads"
+time :: #import "std:temporal"
+#import "../platform"
+#import "../render"
+#import "../ui"
+
+#if TRAME_DEVTOOLS {
+	@(test)
+	stop_split_releases_pressed_input_and_discards_deferred_commands :: proc(t: ^testing.T) {
+		win := platform.open_window_offscreen("devtools", {32, 32})
+		if !testing.expect(t, win != nil) do return
+		defer platform.destroy_window(win)
+		srv := start_local(win)
+		defer stop_finish(srv)
+		client := local_connect(srv)
+		local_send(client, `{"id":1,"method":"Input.dispatchKeyEvent","params":{"type":"rawKeyDown","key":"Shift"}}`)
+		local_send(client, `{"id":2,"method":"Input.dispatchKeyEvent","params":{"type":"rawKeyDown","key":"A"}}`)
+		local_send(client, `{"id":3,"method":"Input.dispatchMouseEvent","params":{"type":"mousePressed","button":"right","x":4,"y":6}}`)
+		service(srv, nil, nil)
+		box := ui.Box {}
+		click(srv, &box, {})
+		click(srv, &box, {})
+		_ = platform.poll_events(win, false)
+
+		called: bool
+		demo_state(srv, "late", proc(user: rawptr) { (^bool)(user)^ = true }, &called)
+		local_send(client, `{"id":4,"method":"Toolkit.demoState","params":{"name":"late"}}`)
+		stop_begin(srv)
+		service(srv, nil, nil)
+		local_send(client, `{"id":5,"method":"Browser.close"}`)
+		events := platform.poll_events(win, false)
+		if testing.expect_value(t, len(events), 4) {
+			testing.expect(t, events[0].kind == .Mouse_Release && events[0].button == .Left)
+			testing.expect(t, events[1].kind == .Mouse_Release && events[1].button == .Right && events[1].pos == [2]f32 {4, 6})
+			testing.expect(t, events[2].kind == .Key_Release && events[2].key == .Shift)
+			testing.expect(t, events[3].kind == .Key_Release && events[3].key == .A)
+		}
+		testing.expect(t, !called && srv.demos.count == 0)
+		testing.expect_value(t, srv.inbox.count, 1)
+		testing.expect_value(t, client.conn.keys.count, 0)
+		testing.expect(t, client.conn.buttons == {})
+	}
+
+	@(test)
+	stop_split_destroys_interface_before_encoder_and_worker_finish :: proc(t: ^testing.T) {
+		testing.set_fail_timeout(t, 5 * time.Second)
+		win := platform.open_window_offscreen("devtools", {32, 32})
+		if !testing.expect(t, win != nil) do return
+		heap := os.heap_allocator()
+		s    := memory.new(ui.State, heap) or_else nil
+		r    := memory.new(render.Renderer, heap) or_else nil
+		// The server must not retain the allocator in use when it starts.
+		srv: ^Server
+		{
+			arena := memory.arena_make(nil)
+			ctx   := context
+			ctx.allocator = memory.fixed_arena_allocator(&arena)
+			context       = ctx
+			srv = start_local(win)
+		}
+		client := local_connect(srv)
+		testing.expect(t, srv.wake != nil)
+		server_wake(srv)
+		#if target.OS == .Linux {
+			testing.expect(t, platform.wait_handle(win, platform.wake_handle(win), 100))
+			_ = platform.poll_events(win, false)
+		} else {
+			platform.wait_event(win, 100)
+			_ = platform.poll_events(win, false)
+			testing.expect(t, platform.take_wake(win))
+		}
+		srv.captured = s
+		ui.a11y_capture(s, true)
+		ui.set_inspected(s, 1)
+		ui.box_edit(s, 1).set = {.Removed}
+		testing.expect(t, screenshot_ask(srv, r, {conn = client.conn, id = 1}, {}))
+
+		raw := render.Capture_Raw {size = {1, 1}, pixels = (memory.make_slice(u8, 4, heap) or_else nil)}
+		srv.cast_hash.store(u64(hash.crc32(raw.pixels)), .Release)
+		srv.cast_session.store(1, .Release)
+		job := Encode_Job {.srv, .raw, frame = true, session = 1, to = hold({conn = client.conn, session = "cast"})}
+		encode_start(job, proc(_: Encode_Job) -> bool { return true })
+
+		stop_begin(srv, s)
+		testing.expect(t, srv.win == nil && srv.captured == nil && srv.capture == nil)
+		testing.expect(t, !s.a11y.capture && s.inspected == 0 && !collections.has(&s.edits, ui.Key(1)))
+		testing.expect(t, r.capture.ticket != nil && r.capture.ticket.abandoned)
+		testing.expect_value(t, srv.encoding.load(.Acquire), 1)
+		collections.destroy(&s.edits)
+		memory.free(s, heap)
+		render.capture_cancel(r)
+		memory.free(r, heap)
+		platform.destroy_window(win)
+
+		// Model a producer interrupted after it passed the stop flag check.
+		platform.wake_target_signal(srv.wake)
+
+		worker  := threads.create_and_start_with_poly_data(srv, stop_finish)
+		encoder := threads.create_and_start_with_poly_data(job, encode_run)
+		if !testing.expect(t, encoder != nil) { encode_run(job) }
+		else { threads.join(encoder); threads.destroy(encoder) }
+		if !testing.expect(t, worker != nil) { stop_finish(srv) }
+		else { threads.join(worker); threads.destroy(worker) }
+	}
+}
+
+#if TRAME_DEVTOOLS && target.OS == .Windows {
+	@(test)
+	stop_split_windows_wake_reaches_another_windows_wait :: proc(t: ^testing.T) {
+		testing.set_fail_timeout(t, 5 * time.Second)
+		served := memory.new(platform.Window) or_else nil
+		defer platform.destroy_window(served)
+		other: platform.Window
+		srv := start_local(served)
+		defer stop(srv)
+		_ = platform.poll_events(&other, false)
+		expired: bool
+		platform.wait_deadline_set(500, proc(user: rawptr) { (^bool)(user)^ = true }, &expired)
+		defer platform.wait_deadline_clear(&expired)
+		server_wake(srv)
+		platform.wait_event(&other)
+		testing.expect(t, !expired)
+	}
+}
+
+@(test)
+stop_split_accepts_nil :: proc(_: ^testing.T) {
+	stop_begin(nil)
+	stop_finish(nil)
+	stop(nil)
+}
+
+#if !TRAME_DEVTOOLS {
+	@(test)
+	stop_split_disabled :: proc(t: ^testing.T) {
+		srv := start_from_env(nil)
+		testing.expect(t, srv == nil)
+		stop_begin(srv)
+		stop_finish(srv)
+	}
+}

@@ -16,8 +16,9 @@ i18n :: #import "../i18n"
 Native_Window :: struct {
 	hotkeys_apply: proc(user: rawptr),
 	hotkeys_user:  rawptr,
-	hwnd:   win.HWND,
-	cursor: Cursor,
+	hwnd:        win.HWND,
+	wake_target: ^Windows_Wake,
+	cursor:      Cursor,
 	tracking_mouse: bool,
 	high_surrogate: u16,
 	in_poll:        bool,
@@ -81,7 +82,14 @@ Native_Window :: struct {
 
 // Windows of this thread inside poll_events / wait_handle: while a window pumps the thread's messages, a repaint of
 // another window of the thread is left to the app's own loop (see WM_PAINT).
-@(private, thread_local) pumping: int
+@(private)
+Windows_Pump :: struct {
+	depth:        int,
+	wake:         ^Windows_Wake_Event,
+	wake_windows: int,
+}
+
+@(private, thread_local) pumping: Windows_Pump
 
 @(private)
 TIMER_MODAL_FRAME :: 2 // (id 1 is poll_events' wait timeout)
@@ -662,7 +670,7 @@ destroy_window :: proc(w: ^Window) {
 	}
 	if w.off_event != nil {
 		windows_theme_detach(&windows_theme, {event = w.off_event})
-		win.CloseHandle(w.off_event)
+		if w.wake_target == nil { win.CloseHandle(w.off_event) }
 		w.off_event = nil
 	}
 	if w.offscreen { offscreen_closed() }
@@ -672,6 +680,7 @@ destroy_window :: proc(w: ^Window) {
 	collections.destroy(&w.batch)
 	collections.destroy(&w.injected)
 	chrome_regions_destroy(&w.chrome)
+	wake_target_close_window(w)
 	memory.free(w, context.allocator)
 }
 
@@ -681,15 +690,16 @@ destroy_window :: proc(w: ^Window) {
 // several windows, each one's events wait in `events` for its own poll_events, which drops only what it returned before.
 poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
 	if w.in_poll do return nil
-	w.in_poll = true
-	pumping  += 1
+	w.in_poll      = true
+	pumping.depth += 1
 	defer {
-		w.in_poll = false
-		pumping  -= 1
+		w.in_poll      = false
+		pumping.depth -= 1
 		if wait { wait_deadline_run() }
 	}
 
-	wait := wait && w.commands.count == 0 && w.notify_commands.count == 0 && w.hotkeys_apply == nil
+	wait := wait && w.commands.count == 0 && w.notify_commands.count == 0 && w.hotkeys_apply == nil && !wake_target_pending(w)
+	defer wake_target_take(w)
 	if apply := w.hotkeys_apply; apply != nil {
 		user := w.hotkeys_user
 		w.hotkeys_apply, w.hotkeys_user = nil, nil
@@ -716,10 +726,7 @@ poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
 	w.keep_events = false
 	msg: win.MSG
 	if wait && w.events.count == 0 && w.injected.count == 0 && !win.PeekMessageW(&msg, nil, 0, 0, win.PM_NOREMOVE) {
-		// with a timeout, a timer message wakes the wait (caret blink, tooltip delay)
-		if limit > 0 { win.SetTimer(w.hwnd, 1, u32(limit), nil) }
-		win.WaitMessage()
-		if limit > 0 { win.KillTimer(w.hwnd, 1) }
+		window_wait_message(w, limit)
 	}
 
 	for win.PeekMessageW(&msg, nil, 0, 0, win.PM_REMOVE) {
@@ -758,15 +765,13 @@ wait_event :: proc(w: ^Window, timeout_ms: int = 0) {
 	}
 	msg: win.MSG
 	if events_waiting(w) || win.PeekMessageW(&msg, nil, 0, 0, win.PM_NOREMOVE) { return }
-	if limit > 0 { win.SetTimer(w.hwnd, 1, u32(limit), nil) }
-	win.WaitMessage()
-	if limit > 0 { win.KillTimer(w.hwnd, 1) }
+	window_wait_message(w, limit)
 }
 
 // Whether the window has something for its next poll_events, without waiting or taking anything: what the poll of another
 // window of the thread took for this one, an injected event, a repaint asked for. A loop of several windows asks each
 // before it sleeps (wait_event looks at the one it is given, and at the thread's queue).
-events_waiting :: proc(w: ^Window) -> bool { return w.hotkeys_apply != nil || w.commands.count > 0 || w.notify_commands.count > 0 || w.events.count > w.returned || w.injected.count > 0 || w.paint_requested }
+events_waiting :: proc(w: ^Window) -> bool { return w.hotkeys_apply != nil || w.commands.count > 0 || w.notify_commands.count > 0 || w.events.count > w.returned || w.injected.count > 0 || w.paint_requested || wake_target_pending(w) }
 
 // Wayland's word that a picture was shown: Windows' presents do not wait for a window it does not show.
 frame_shown_pending :: proc(_: ^Window) -> bool { return false }
@@ -1315,10 +1320,10 @@ window_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM,
 		// and wait twice for the swap chain. Only a loop of the system (live resize, menu) needs the frame from here.
 		// That goes for every window of the thread: the poll of one pumps the messages of the others (a window that is
 		// not polled, such as a detached panel, takes its repaint from take_paint_request).
-		if (w.in_poll || pumping > 0) && w.modal == 0 {
+		if (w.in_poll || pumping.depth > 0) && w.modal == 0 {
 			// (from a loop the toolkit pumps, a drag or a wait: a frame asked for and deferred; from the poll: the frame that
 			// polls draws anyway)
-			if pumping > 0 && !w.in_poll && w.on_frame != nil { frame_gate_defer(frame_gate()) }
+			if pumping.depth > 0 && !w.in_poll && w.on_frame != nil { frame_gate_defer(frame_gate()) }
 			w.paint_requested = true
 			return 0
 		}

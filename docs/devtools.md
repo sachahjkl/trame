@@ -31,6 +31,20 @@ the endpoint's: it has its own define, `TRAME_DEBUG_WINDOW`, true in every build
 window and its key without the endpoint. A program that goes on after the server ends says so with `stop(srv, &ui_state)`:
 the clients' edits, highlight and accessibility tree end with it. What a client held down goes up when it goes, or at `stop`.
 
+### Shut down on a worker
+
+1. After the last call to `service`, call `stop_begin(srv, &ui_state)` on the interface thread.
+2. Transfer `srv` to one worker. Call `stop_finish(srv)` once on that worker.
+
+Keep the window and any state you pass alive until `stop_begin` returns. Pass nil for a state that does not need cleanup.
+You can destroy the state, renderer and window as soon as `stop_begin` returns. The server queues releases for input
+already held and discards deferred presses, commands and callbacks. It abandons any pending renderer capture.
+`stop_begin` does no socket I/O and waits for no worker. `stop_finish` drains the encoders, closes connections and frees
+the server with the process allocator. Do not use the server or its local clients after handing it to the worker.
+
+Use `stop(srv, state)` for synchronous shutdown. It runs both phases on the calling thread.
+Both phases accept nil, including when `start_from_env` is disabled.
+
 ## Who can reach it
 
 It listens on 127.0.0.1 only, and 127.0.0.1 alone does not keep a browser out: a WebSocket is not bound by the
