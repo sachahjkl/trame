@@ -107,6 +107,11 @@ logical size of the fastest entered output. Without output information, `monitor
 `wait_handle` (waits on a handle while taking input; `render.wait_frame_slot` uses it for the frame-latency object), `take_paint_request`, `take_wake`, `pump_stats`, `wake`,
 `wake_handle` / `wake_signal` (a thread-safe wake handle for offscreen windows), `inject_event`.
 
+If a producer can outlive the window, call `target := wake_target_acquire(w)` on the window thread.
+Check for `nil` before starting the producer. Call `wake_target_signal(target)` from the producer.
+After the last signal, call `wake_target_release(target)` once for each successful acquisition.
+The target retains only the wake resources. It gives the producer no access to the window.
+
 **Placement** — `outer_rect`, `client_origin`, `move_window`, `get_placement`, `set_placement`. `positions_known(w)`:
 whether the system gives this window its place and the pointer's on the screen (Windows, X11, offscreen: yes; Wayland:
 no), asked at run time.

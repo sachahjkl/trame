@@ -17,6 +17,7 @@ The renderer's capture ticket lets DevTools abandon its request without keeping 
 The worker owns the server after the handoff. It closes the transport, waits for encoders and frees the server.
 The transport and the encoders must not borrow interface memory during this phase. A check of the stop flag alone
 cannot protect a wake that has already started. The wake target needs a lifetime independent of the window.
+If a window has no wake target, refuse startup before accepting commands that can leave the interface asleep.
 On Windows, real windows on one interface thread share an event. A wait on one window must still wake for another.
 
 Keep the transport's allocations on the process heap. Release interface-owned data on the interface thread

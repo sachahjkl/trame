@@ -44,6 +44,7 @@ the server with the process allocator. Do not use the server or its local client
 
 Use `stop(srv, state)` for synchronous shutdown. It runs both phases on the calling thread.
 Both phases accept nil, including when `start_from_env` is disabled.
+If the server cannot retain a wake target for the supplied window, `start` and `start_local` return nil.
 
 ## Who can reach it
 
