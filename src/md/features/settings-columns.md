@@ -12,3 +12,6 @@ An individually stacked row does not constrain the inline column. If a segmented
 
 Pass the page's room after its sidebar, margins and scrollbar. The form column accounts for the cards inside that room.
 This gives new settings a column on their first build without a scan of the preference registry.
+
+Use the page title and controls to explain the scope. Keep a group note when it adds a consequence,
+such as clearing all shortcuts or aliases in a field.
