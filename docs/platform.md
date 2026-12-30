@@ -110,6 +110,9 @@ logical size of the fastest entered output. Without output information, `monitor
 `wait_handle` (waits on a handle while taking input; `render.wait_frame_slot` uses it for the frame-latency object), `take_paint_request`, `take_wake`, `pump_stats`, `wake`,
 `wake_handle` / `wake_signal` (a thread-safe wake handle for offscreen windows), `inject_event`.
 
+On Windows, `wait_for_completion(handle, timeout_ms)` lets the renderer answer synchronous messages while a worker finishes.
+It returns true only for a signaled handle. Zero checks the handle immediately. Posted input stays queued for the next poll.
+
 If a producer can outlive the window, call `target := wake_target_acquire(w)` on the window thread.
 Check for `nil` before starting the producer. Call `wake_target_signal(target)` from the producer.
 After the last signal, call `wake_target_release(target)` once for each successful acquisition.

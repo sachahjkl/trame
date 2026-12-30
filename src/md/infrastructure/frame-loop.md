@@ -10,6 +10,9 @@ Revalidate each token in the application, since earlier input or another command
 The first build consumes the frame time. Later builds receive zero elapsed time. Only the final tree can draw.
 Keep the poll result alive through nested system loops. Do not frame another host on the shared renderer during delivery.
 A minimized window still accepts input and commands. Closing invalidates unread commands even if the application cancels the close.
+The application can retire a window before the native close arrives. A false callback result ends the batch immediately.
+Leave the unread events with the platform so the next poll or window destruction releases their payloads once.
+Keep the frame-end hook for deferred actions. A refused close returns true and keeps the remaining input.
 With no callback, the application retains control of the menu queue.
 
 A program's loop (`host.hosts_wait`, then `host.host_frame`) sleeps until a frame is due: input, a timer, or something

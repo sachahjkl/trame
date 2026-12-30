@@ -40,7 +40,9 @@ Use these fields for web keyboard events. Either modifier sets the shared `.Ctrl
 For a window managed by `host.Host`, assign `menu_command: proc(h: ^host.Host, token: string) -> bool`.
 Install the callback separately on each window that owns commands. Remove manual reads from its input and build hooks.
 Recheck the command against the current selection, focus and permissions. Return true to continue, even when ignoring a disabled command.
-After accepting a close request, return false to discard outstanding commands. Defer window destruction until the frame returns.
+If the window accepts a close or stops handling input, return false. Host skips the remaining events, commands, builds and presentation.
+`after_frame` still runs. Defer window destruction until the frame returns. If the window refuses a close, return true to continue.
+The platform releases unread event payloads on the next poll or at window destruction. Reopening starts with fresh input.
 The token lasts only for the callback.
 
 Host splits the original events before filtering. Each nonempty prefix finishes `input`, `builds` and `after_build` before the next command.

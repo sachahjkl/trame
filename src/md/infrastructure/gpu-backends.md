@@ -38,6 +38,9 @@ Vulkan when Direct3D 12 cannot run Shader Model 6.9 and `vulkan_can_draw` succee
 - **Memory: a few heaps, no general allocator.** Upload rings per frame in flight (host-visible, coherent), device-local
   textures and tables in blocks; a texture's lifetime is the renderer's handle's, freed after its last frame retires.
 - **Two frames in flight**, a fence each. A frame's uploads, tables and constants live in its ring until its fence.
+  A presentation worker can send a synchronous window message before the queue reaches the fence.
+  Let the owner answer sent messages during the wait. Leave posted input for the next poll and defer nested paints.
+  Keep the original deadline across wakeups. A wake alone cannot retire resources: check the completed fence value.
 - **Shaders compiled offline, embedded.** The source is Bento; `tools/shaders` writes one SPIR-V and one DXIL blob per
   entry point with Shokado, the same on every system, and the backends' descriptor layouts follow Shokado's numbering (set 0
   constants and storage, set 1 textures, set 2 samplers): [shaders.md](shaders.md). No shader compiler runs in a program.
