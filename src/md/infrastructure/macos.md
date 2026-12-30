@@ -222,6 +222,8 @@ Deferred reads and writes share a serial dispatch queue. The pasteboard owner ca
 Bound outstanding work and race completion against an independent deadline. A timeout means no confirmation.
 It cannot retract a write that AppKit already started. Skip expired work that has not started yet.
 Only the poll transfers replies to a live window. Workers retain a wake target and own their input, never a window pointer.
+Dispatch threads have no Formula scratch allocator. Give each operation a temporary arena for PNG filtering and compression.
+Keep reply data on the heap so the poll can take it after the arena is gone.
 Use a request ID for confirmed writes. Admission does not prove publication.
 
 Known folders, file opening, Finder reveal and Trash are worker operations. Foundation supplies
