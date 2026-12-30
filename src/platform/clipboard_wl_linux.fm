@@ -16,6 +16,8 @@ thread :: #import "std:threads"
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
+fmt :: #import "std:format"
+time :: #import "std:temporal"
 
 // The MIME types the toolkit offers, in the order a paste target prefers them. Text has two aliases because clients
 // ask for either.
@@ -211,15 +213,27 @@ Dc_Source_Listener :: struct {
 
 @(private = "file")
 dc_dev_offer :: proc "c" (_: rawptr, _: Wl_Proxy, offer: Wl_Proxy) {
-	// (we only use data-control to publish selections; destroy incoming offers immediately so none leak)
+	// Data-control has only the first event of wl_data_offer (offer, signature "s").
+	if offer != nil { wl.proxy_add_listener(offer, &data_offer_listener, nil) }
+}
+
+@(private = "file")
+dc_drop_offer :: proc "contextless" (offer: Wl_Proxy) {
 	if offer != nil {
+		if offer == wlc.marked_offer { wlc.marked_offer = nil }
 		wl.proxy_marshal_flags(offer, DC_OFFER_DESTROY, nil, wl.proxy_get_version(offer), WL_MARSHAL_FLAG_DESTROY)
 	}
 }
 
-@(private = "file") dc_dev_selection :: proc "c" (_: rawptr, _: Wl_Proxy, _: Wl_Proxy) {}
+@(private = "file")
+dc_dev_selection :: proc "c" (_: rawptr, dev: Wl_Proxy, offer: Wl_Proxy) {
+	if dev == wlc.dc_device && wlc.dc_source != nil {
+		wlc.publication_seen = offer != nil && offer == wlc.marked_offer
+	}
+	dc_drop_offer(offer)
+}
 
-@(private = "file") dc_dev_primary :: proc "c" (_: rawptr, _: Wl_Proxy, _: Wl_Proxy) {}
+@(private = "file") dc_dev_primary :: proc "c" (_: rawptr, _: Wl_Proxy, offer: Wl_Proxy) { dc_drop_offer(offer) }
 
 @(private = "file")
 dc_dev_finished :: proc "c" (_: rawptr, dev: Wl_Proxy) {
@@ -298,6 +312,7 @@ wl_offer_store_flavours :: proc(src: Wl_Proxy, offer_opcode: u32) {
 	if .Text in fmts {
 		offer(src, offer_opcode, WL_MIME_TEXT)
 		offer(src, offer_opcode, WL_MIME_TEXT2)
+		if wlc.publication_marker != "" { offer(src, offer_opcode, wlc.publication_marker) }
 	}
 	if .Html in fmts { offer(src, offer_opcode, WL_MIME_HTML) }
 	if .Image in fmts { offer(src, offer_opcode, WL_MIME_PNG) }
@@ -308,11 +323,43 @@ wl_offer_store_flavours :: proc(src: Wl_Proxy, offer_opcode: u32) {
 	}
 }
 
+@(private)
+wl_publication_finish :: proc(ok: bool) {
+	if wlc.publication.write == nil do return
+	memory.free(wlc.publication_marker, os.heap_allocator())
+	wlc.publication_marker = ""
+	wlc.publication_source, wlc.marked_offer, wlc.publication_seen = nil, nil, false
+	clip_publication_finish(&wlc.publication, ok)
+}
+
+// Evaluate after dispatch so a cancellation in the same batch invalidates the offer.
+@(private)
+wl_publication_poll :: proc() -> bool {
+	p := &wlc.publication
+	if p.write == nil do return false
+	src    := wlc.publication_source
+	active := src != nil && (src == wlc.data_source || (src == wlc.dc_source && wlc.dc_device != nil))
+	if !active || wlc.link != .Connected || p.window.closed || clip_publication_wait(p, -1) == 0 {
+		wl_publication_finish(false)
+		return true
+	}
+	if !wlc.publication_seen do return false
+	wl_publication_finish(true)
+	return true
+}
+
 // Claims the CLIPBOARD selection for this process: uses ext/zwlr data-control when advertised (works even without
 // keyboard focus, e.g. tray apps, OCR after hiding an overlay, or Copy right before closing a window), else
 // wl_data_device.set_selection with the last input serial.
 @(private)
-wl_clipboard_publish :: proc() {
+wl_clipboard_publish :: proc(p: Clip_Publication = {}) {
+	wl_publication_finish(false)
+	if p.write != nil {
+		wlc.publication         = p
+		wlc.publication_number += 1
+		marker := fmt.temp("application/x-trame-clipboard-{}-{}", int(time.monotonic_diff({}, p.start)), wlc.publication_number)
+		wlc.publication_marker = strings.clone(marker, os.heap_allocator()) or { wl_publication_finish(false); return }
+	}
 	if wlc.data_source != nil { wl_data_source_destroy(wlc.data_source); wlc.data_source = nil }
 	if wlc.dc_source != nil {
 		wl.proxy_marshal_flags(wlc.dc_source, DC_SOURCE_DESTROY, nil, wl.proxy_get_version(wlc.dc_source), WL_MARSHAL_FLAG_DESTROY)
@@ -323,21 +370,35 @@ wl_clipboard_publish :: proc() {
 		src := wl.proxy_marshal_flags(wlc.dc_manager, DC_MANAGER_CREATE_SOURCE, &t.source, wl.proxy_get_version(wlc.dc_manager), 0, nil)
 		if src != nil {
 			wlc.dc_source = src
-			wl.proxy_add_listener(src, &dc_source_listener, nil)
+			if wl.proxy_add_listener(src, &dc_source_listener, nil) != 0 {
+				wl.proxy_marshal_flags(src, DC_SOURCE_DESTROY, nil, wl.proxy_get_version(src), WL_MARSHAL_FLAG_DESTROY)
+				wlc.dc_source = nil
+				wl_publication_finish(false)
+				return
+			}
+			if p.write != nil { wlc.publication_source = src }
 			wl_offer_store_flavours(src, DC_SOURCE_OFFER)
 			wl.proxy_marshal_flags(wlc.dc_device, DC_DEVICE_SET_SELECTION, nil, wl.proxy_get_version(wlc.dc_device), 0, src)
 			wl.display_flush(wlc.display)
 			return
 		}
 	}
-	if wlc.data_device == nil || wlc.data_device_manager == nil do return
+	serial := wlc.kbd_serial != 0 ?wlc.kbd_serial: wlc.button_serial
+	if wlc.data_device == nil || wlc.data_device_manager == nil || (p.write != nil && serial == 0) {
+		wl_publication_finish(false)
+		return
+	}
 	src := wl.proxy_marshal_flags(wlc.data_device_manager, WL_DATA_DEVICE_MANAGER_CREATE_DATA_SOURCE,
 		wl.data_source_interface, wl.proxy_get_version(wlc.data_device_manager), 0, nil)
-	if src == nil do return
+	if src == nil { wl_publication_finish(false); return }
+	if wl.proxy_add_listener(src, &data_source_listener, nil) != 0 {
+		wl_data_source_destroy(src)
+		wl_publication_finish(false)
+		return
+	}
 	wlc.data_source = src
-	wl.proxy_add_listener(src, &data_source_listener, nil)
+	if p.write != nil { wlc.publication_source = src }
 	wl_offer_store_flavours(src, WL_DATA_SOURCE_OFFER)
-	serial := wlc.kbd_serial != 0 ?wlc.kbd_serial: wlc.button_serial
 	wl.proxy_marshal_flags(wlc.data_device, WL_DATA_DEVICE_SET_SELECTION, nil, wl.proxy_get_version(wlc.data_device), 0, src, serial)
 	wl.display_flush(wlc.display)
 }
@@ -375,6 +436,10 @@ wl_offer_new :: proc(offer: Wl_Proxy) {
 @(private)
 off_offer :: proc "c" (_: rawptr, o: Wl_Proxy, mime: cstring) {
 	context = wl_ctx_real()
+	if wlc.publication_marker != "" && string(mime) == wlc.publication_marker {
+		wlc.marked_offer = o
+		return
+	}
 	// GTK's DELETE is a control target, not a format to accept or read.
 	if string(mime) == "DELETE" do return
 	if o == wlc.pending_offer {
@@ -400,6 +465,9 @@ off_action :: proc "c" (_: rawptr, o: Wl_Proxy, action: u32) {
 // since its data_offer event; take ownership of that list.
 @(private)
 wl_selection_set :: proc(offer: Wl_Proxy) {
+	if wlc.data_source != nil && wlc.publication.write != nil {
+		wlc.publication_seen = offer != nil && offer == wlc.pending_offer && offer == wlc.marked_offer
+	}
 	if wlc.offer != nil && wlc.offer != offer {
 		wl.proxy_marshal_flags(wlc.offer, WL_DATA_OFFER_DESTROY, nil, wl.proxy_get_version(wlc.offer), WL_MARSHAL_FLAG_DESTROY)
 		wl_free_mimes(&wlc.offer_mimes)

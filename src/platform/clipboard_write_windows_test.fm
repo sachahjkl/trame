@@ -1,0 +1,56 @@
+#+build windows
+#module platform
+
+#import "std:memory"
+#import "std:os"
+#import "std:testing"
+time :: #import "std:temporal"
+
+@(test)
+clipboard_unicode_text_preserves_empty_and_line_endings :: proc(t: ^testing.T) {
+	testing.expect_value(t, string(clipboard_text_bytes("")), "\x00\x00")
+	testing.expect_value(t, string(clipboard_text_bytes("é\n\r\n")), "\xe9\x00\r\x00\n\x00\r\x00\n\x00\x00\x00")
+	testing.expect(t, clipboard_text_bytes("prefix\x00suffix") == nil)
+	testing.expect(t, clipboard_text_bytes("\xff") == nil)
+}
+
+@(test)
+clipboard_confirmed_writes_share_the_read_queue :: proc(t: ^testing.T) {
+	w := open_window_offscreen("Clipboard", {32, 32})
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	submit :: proc(w: ^Window, text: string) -> u64 {
+		write := clipboard_write_prepare({.text}, true)
+		id    := clipboard_write_submit(w, write)
+		if id == 0 do clipboard_write_destroy(write)
+		return id
+	}
+
+	answer :: proc(user: rawptr, reply: Clipboard_Reply) {
+		(^Clipboard_Reply)(user)^ = reply
+	}
+	first := submit(w, "first")
+	// If the worker times out, its callback must not refer to this stack frame.
+	reply := memory.new(Clipboard_Reply, os.heap_allocator()) or { testing.fail_now(t, "Allocation failed"); return }
+	testing.expect(t, clipboard_read_later(w, .Text, answer, reply))
+	second := submit(w, "")
+	if !testing.expect(t, clipboard_worker_wait(5 * time.Second)) do return
+	defer memory.free(reply, os.heap_allocator())
+	defer clipboard_reply_free(reply)
+	testing.expect(t, first != 0 && second != 0 && first != second)
+	testing.expect(t, reply.ok && reply.text == "first")
+	testing.expect(t, .Text in clip_store_formats() && get_clipboard(w) == "")
+
+	// A previous poll can consume the wake after it has already drained the writes.
+	wake_target_take(w)
+	testing.expect(t, events_waiting(w))
+	events := poll_events(w, false)
+	if !testing.expect_value(t, len(events), 2) do return
+
+	for id, i in [first, second] {
+		r := events[i].clipboard
+		testing.expect(t, events[i].kind == .Clipboard_Data && r.write && r.ok && r.id == id)
+	}
+
+	testing.expect_value(t, len(poll_events(w, false)), 0)
+}

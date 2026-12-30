@@ -1,0 +1,135 @@
+#+build linux
+#module platform
+
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:testing"
+time :: #import "std:temporal"
+
+@(test)
+clipboard_write_offscreen_moves_empty_and_nonempty_text :: proc(t: ^testing.T) {
+	w := open_window_offscreen("Clipboard write", {1, 1})
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	defer clip_store_put({})
+
+	for text in ([]string { "cut", "" }) {
+		write := clipboard_write_prepare({.text}, true)
+		if !testing.expect(t, write != nil) do return
+		bytes := raw_data(write.content.text)
+		id    := clipboard_write_submit(w, write)
+		if !testing.expect(t, id != 0) { clipboard_write_destroy(write); return }
+		events := poll_events(w, false)
+		if !testing.expect_value(t, len(events), 1) do return
+		reply := events[0].clipboard
+		testing.expect(t, reply.write && reply.ok && reply.id == id)
+		testing.expect(t, .Text in clipboard_formats() && raw_data(clip.text) == bytes)
+		testing.expect_value(t, len(poll_events(w, false)), 0)
+	}
+}
+
+@(test)
+clipboard_write_rejects_closed_or_missing_backend :: proc(t: ^testing.T) {
+	w: Window
+
+	for closed in ([]bool { false, true }) {
+		w.closed = closed
+		write: Clipboard_Write
+		clipboard_publish_text(&w, &write)
+		testing.expect_value(t, write.result.load(), 2)
+	}
+}
+
+@(test)
+clipboard_write_wayland_requires_selected_marker_and_live_source :: proc(t: ^testing.T) {
+	saved := wlc
+	defer { wlc = saved }
+	clip_store_put({})
+	Outcome :: enum { Selected, Cancelled, Timed_Out }
+
+	for outcome in ([]Outcome { .Selected, .Cancelled, .Timed_Out }) {
+		w: Window
+		write: Clipboard_Write
+		src   := Wl_Proxy(rawptr(&w))
+		offer := Wl_Proxy(rawptr(&write))
+		wlc    = {link = .Connected, data_source = src, publication_source = src}
+		wlc.publication        = {&w, &write, nil, time.monotonic_now()}
+		wlc.publication_marker = strings.clone("application/x-test-marker", os.heap_allocator()) or { return }
+		off_offer(nil, offer, "application/x-test-previous")
+		testing.expect(t, !wl_publication_poll())
+		wlc.pending_offer = offer
+		off_offer(nil, offer, "application/x-test-marker")
+		testing.expect(t, !wl_publication_poll())
+		wl_selection_set(offer)
+		if outcome == .Cancelled { wlc.data_source = nil }
+		if outcome == .Timed_Out {
+			wlc.publication.start = time.monotonic_advance(wlc.publication.start, -3 * time.Second)
+			testing.expect_value(t, clip_publication_wait(&wlc.publication, -1), 0)
+		}
+		testing.expect(t, wl_publication_poll())
+		testing.expect_value(t, write.result.load(), outcome == .Selected ?1: 2)
+		testing.expect(t, !wl_publication_poll())
+		wl_free_mimes(&wlc.offer_mimes)
+	}
+}
+
+// Run only on a private X server or a private compositor with data-control.
+@(test)
+clipboard_write_native_selection_confirmation :: proc(t: ^testing.T) {
+	display    := os.get_env("TRAME_TEST_PREPARED_X11", context.temp_allocator)
+	compositor := os.get_env("TRAME_TEST_CLIPBOARD_WAYLAND", context.temp_allocator)
+	if display == "" && compositor == "" do return
+	sync.mutex_lock(&env_lock)
+	defer sync.mutex_unlock(&env_lock)
+	old_x11     := os.get_env("DISPLAY", context.temp_allocator)
+	old_wayland := os.get_env("WAYLAND_DISPLAY", context.temp_allocator)
+	_ = os.set_env("DISPLAY", display)
+	_ = os.set_env("WAYLAND_DISPLAY", compositor)
+	defer {
+		if old_x11 == "" { _ = os.unset_env("DISPLAY") } else { _ = os.set_env("DISPLAY", old_x11) }
+		if old_wayland == "" { _ = os.unset_env("WAYLAND_DISPLAY") } else { _ = os.set_env("WAYLAND_DISPLAY", old_wayland) }
+	}
+	ctx := context; ctx.allocator = os.heap_allocator(); context = ctx
+	w := open_window("Clipboard write", {120, 80})
+	if !testing.expect(t, w != nil) do return
+	defer clip_store_put({})
+	defer {
+		destroy_window(w)
+		testing.expect(t, wlc.publication.write == nil && x11c.publication.write == nil)
+	}
+
+	for lost in ([]bool { false, true }) {
+		write := clipboard_write_prepare({text = "cut"})
+		if !testing.expect(t, write != nil) do return
+		id := clipboard_write_submit(w, write)
+		if !testing.expect(t, id != 0) { clipboard_write_destroy(write); return }
+		clip_commands_pump(w)
+		testing.expect(t, !clipboard_write_ready(w), "a flush cannot confirm ownership")
+		if lost {
+			if w.backend == .X11 {
+				x11_set_selection_owner(x11c.clipboard, 0)
+				_ = x11_selection_owner(x11c.clipboard)
+			} else {
+				set_clipboard(w, "replacement")
+			}
+		}
+		start    := time.monotonic_now()
+		received := false
+
+		for !received && time.monotonic_since(start) < 3 * time.Second {
+			for e in poll_events(w, true, 100) {
+				if e.kind != .Clipboard_Data || e.clipboard.id != id do continue
+				testing.expect(t, !received && e.clipboard.write && e.clipboard.ok == !lost)
+				received = true
+			}
+		}
+
+		testing.expect(t, received)
+	}
+
+	write := clipboard_write_prepare({text = "closing"})
+	if !testing.expect(t, write != nil) do return
+	if !testing.expect(t, clipboard_write_submit(w, write) != 0) { clipboard_write_destroy(write); return }
+	clip_commands_pump(w)
+}

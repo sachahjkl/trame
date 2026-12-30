@@ -162,12 +162,17 @@ Images arrive encoded in `data` with a `mime` type. Decode them on a worker.
 Before the next poll, use `clipboard_reply_take(w, reply)` to transfer a successful read once.
 Free the transferred reply with `clipboard_reply_free(&owned)` on a worker.
 
-For a confirmed macOS write, call `clipboard_write_prepare(content)` on a worker with text, HTML or an image.
-To publish empty text, pass `text_present = true`. Otherwise an empty string omits the text format.
+For a confirmed text write on Linux, Windows or macOS, call `clipboard_write_prepare(content)` on a worker.
+Linux and Windows accept plain text without embedded NUL characters. macOS also accepts HTML and images.
+To publish empty text, pass `text_present = true`. Without this flag, Linux and Windows reject empty text. macOS omits the text format.
 Preparation encodes RGBA as PNG. The next offscreen poll moves the prepared PNG into the store without copying it.
 If preparation returns nil, stop. On the window thread, call `clipboard_write_submit(w, write)`.
 If the ID is zero, call `clipboard_write_destroy(write)` on a worker. Otherwise Trame owns the write.
 Match the ID in `.Clipboard_Data` with `clipboard.write` set. Only `clipboard.ok` confirms publication.
+For Cut, keep the selection until the matching success event arrives. Failure to confirm ownership leaves the selection intact.
+X11 checks the selection owner. Wayland checks for a unique format in the selection that the compositor reports.
+Windows checks that it published `CF_UNICODETEXT` and closed the clipboard.
+If the window closes, discard outstanding request IDs.
 Use `clipboard_copy_later` for plain text when you need no confirmation.
 
 On macOS, save the nonzero `clipboard.change_count` from a successful `clipboard_write_submit` reply.

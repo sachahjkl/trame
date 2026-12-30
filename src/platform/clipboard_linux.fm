@@ -151,6 +151,83 @@ Clip_Read :: struct {
 	heard:   time.Monotonic_Instant, // when: a silence of CLIP_READ_SILENCE_MS gives the read up
 }
 
+// Each display connection has one selection. A newer claim ends the previous confirmation.
+@(private)
+Clip_Publication :: struct {
+	window: ^Window,
+	write:  ^Clipboard_Write,
+	offer:  ^Clipboard_Linux_Offer,
+	start:  time.Monotonic_Instant,
+}
+
+@(private)
+clip_publication_wait :: proc(p: ^Clip_Publication, timeout_ms: int) -> int {
+	if p.write == nil do return timeout_ms
+	left := max(0, CLIP_READ_SILENCE_MS - int(time.duration_milliseconds(time.monotonic_since(p.start))))
+	return timeout_ms < 0 ?left: min(timeout_ms, left)
+}
+
+@(private)
+clip_publication_finish :: proc(p: ^Clip_Publication, ok: bool) {
+	if p.write == nil do return
+	sync_lock_clip()
+	current := clip.linux_offer == p.offer
+	sync_unlock_clip()
+	write     := p.write
+	confirmed := ok && current && !p.window.closed && clip_publication_wait(p, -1) > 0
+	clipboard_linux_offer_release(p.offer)
+	p^ = {}
+	clipboard_write_finish(write, confirmed)
+}
+
+@(private)
+clipboard_publish_text :: proc(w: ^Window, write: ^Clipboard_Write) {
+	if w.closed { clipboard_write_finish(write, false); return }
+	if w.offscreen {
+		_ = clipboard_store_write(&write.content, write.text_present)
+		clipboard_write_finish(write, true)
+		return
+	}
+	switch w.backend {
+	case .None: clipboard_write_finish(write, false); return
+	case .X11:
+		if x11c.link != .Connected || x11_state(w) == nil || x11_state(w).id == 0 ||
+		xcb.set_selection_owner == nil || xcb.get_selection_owner == nil ||
+		xcb.poll_for_reply == nil || xcb.discard_reply == nil {
+			clipboard_write_finish(write, false)
+			return
+		}
+	case .Wayland:
+		if wlc.link != .Connected || ((wlc.dc_manager == nil || wlc.dc_device == nil) &&
+			(wlc.data_device_manager == nil || wlc.data_device == nil || (wlc.kbd_serial == 0 && wlc.button_serial == 0))) {
+			clipboard_write_finish(write, false)
+			return
+		}
+	}
+
+	// A send can outlive both the confirmation and the store. Retain the worker's bytes for INCR and pipes.
+	offer := memory.new(Clipboard_Linux_Offer, os.heap_allocator()) or { clipboard_write_finish(write, false); return }
+	sync_lock_clip()
+	clipboard_store_write_locked(&write.content, write.text_present)
+	offer.text, offer.native_text = clip.text, raw_data(write.offer_text)
+	offer.refs.store(2, .Relaxed)
+	clip.linux_offer = offer
+	sync_unlock_clip()
+	p := Clip_Publication {w, write, offer, time.monotonic_now()}
+	switch w.backend {
+	case .X11:
+		x11_clipboard_own_rich(w, &write.offer_text, false)
+		x11c.publication   = p
+		x11c.owner_request = xcb.get_selection_owner(x11c.c, x11c.clipboard).sequence
+		if xcb.flush(x11c.c) <= 0 { x11_publication_finish(false) }
+	case .Wayland:
+		memory.free(wlc.clip_text, os.heap_allocator())
+		wlc.clip_text, write.offer_text = write.offer_text, ""
+		wl_clipboard_publish(p)
+	case .None:
+	}
+}
+
 // Keep publication on the Wayland/X11 owner thread, after the build and before the next input dispatch.
 @(nonblocking)
 clipboard_copy_later :: proc(w: ^Window, text: string) {

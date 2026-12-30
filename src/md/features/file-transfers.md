@@ -8,6 +8,11 @@ The clipboard outlives the initiating gesture. Transfer ownership only when the 
 A rejected write stays with the caller. A queued write must remain valid after the source selection disappears.
 Preserve the order of writes and reads and the source identity at submission.
 
+Cut requires a publication result before removing the source selection. Prepare text on a worker and keep the
+same admission and acknowledgement contract on all desktop systems. Windows publishes from the clipboard worker.
+On Linux, obtain evidence from the selection server without waiting on the window thread. If the backend cannot
+confirm ownership, fail the write. A queued command or a flushed connection alone cannot authorize deletion.
+
 On macOS a worker can finish after a copy in another program. A guarded write uses the last pasteboard
 generation observed by the window's clipboard watch at the gesture. Reading the cache keeps AppKit out
 of the action. An old sample can reject a valid copy. Never refresh the token on the worker or on retry:

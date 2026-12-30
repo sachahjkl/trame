@@ -1,0 +1,153 @@
+#+build linux, windows, darwin
+#module platform
+
+#import "base:target"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:text/utf8"
+base :: #import "../base"
+
+Clipboard_Write :: struct {
+	content:      Clipboard_Content,
+	text_present: bool,
+	offer_text:   string,
+	id:   u64,
+	next: ^Clipboard_Write,
+	owners, result: Atomic(int),
+	target:         Wake_Target,
+}
+
+clipboard_write_prepare :: proc(content: Clipboard_Content, text_present: bool = false) -> ^Clipboard_Write {
+	if base.on_interface_thread() || len(content.files) != 0 do return nil
+	#if target.OS != .Darwin {
+		if content.image != nil || content.html != "" || content.source_url != "" || content.source != "" do return nil
+		if (!text_present && content.text == "") || strings.index_byte(content.text, 0) >= 0 || !utf8.is_valid(content.text) do return nil
+	}
+	heap         := os.heap_allocator()
+	write        := memory.new(Clipboard_Write, heap) or { return nil }
+	fields       := content
+	fields.image  = nil
+	write.content = clip_content_clone(fields) or { memory.free(write, heap); return nil }
+	write.text_present = text_present || content.text != ""
+	#if target.OS == .Darwin {
+		if image, has := content.image.?; has {
+			if len(image.png) == 0 && (image.size.x <= 0 || image.size.y <= 0 || image.size.x > len(image.rgba) / 4 / image.size.y) {
+				clipboard_write_destroy(write)
+				return nil
+			}
+			bytes := png_encode(image, heap)
+			if len(bytes) == 0 { clipboard_write_destroy(write); return nil }
+			write.content.image = Clipboard_Image {size = image.size, png = bytes}
+		}
+	} else #if target.OS == .Linux {
+		write.offer_text = strings.clone(content.text, heap) or { clipboard_write_destroy(write); return nil }
+	}
+	return write
+}
+
+clipboard_write_destroy :: proc(write: ^Clipboard_Write) {
+	if write == nil do return
+	clip_content_free(write.content)
+	memory.free(write.offer_text, os.heap_allocator())
+	memory.free(write, os.heap_allocator())
+}
+
+@(nonblocking)
+clipboard_write_submit :: proc(w: ^Window, write: ^Clipboard_Write) -> u64 {
+	if w == nil || w.closed || write == nil do return 0
+	#if target.OS == .Darwin {
+		return submit_prepared_write(w, write)
+	} else {
+		if w.clip_writes.count >= 32 do return 0
+		id      := clipboard_next_id(w)
+		write.id = id
+		#if target.OS == .Windows {
+			write.target = wake_target_acquire(w)
+			if write.target == nil do return 0
+			write.owners.store(2, .Relaxed)
+			if !clipboard_submit_text(w, write) {
+				wake_target_release(write.target)
+				write.target = nil
+				return 0
+			}
+		} else {
+			write.owners.store(1, .Relaxed)
+			if !clip_command_add(w, { .write }) do return 0
+		}
+		if w.clip_writes.last == nil { w.clip_writes.first = write } else { w.clip_writes.last.next = write }
+		w.clip_writes.last   = write
+		w.clip_writes.count += 1
+		return id
+	}
+}
+
+#if target.OS == .Windows || target.OS == .Linux {
+	@(private)
+	Clipboard_Writes :: struct {
+		first, last: ^Clipboard_Write,
+		count:       int,
+	}
+
+	@(private)
+	clipboard_write_finish :: proc(write: ^Clipboard_Write, ok: bool) {
+		write.result.store(ok ?1: 2, .Release)
+		#if target.OS == .Windows { wake_target_signal(write.target) }
+	}
+
+	@(private)
+	clipboard_write_ready :: proc(w: ^Window) -> bool {
+		return w.clip_writes.first != nil && w.clip_writes.first.result.load(.Acquire) != 0
+	}
+
+	@(private)
+	clipboard_write_release :: proc(write: ^Clipboard_Write) {
+		if write.owners.sub(1, .Acq_Rel) != 1 do return
+		#if target.OS == .Windows { wake_target_release(write.target) }
+		clipboard_write_destroy(write)
+	}
+
+	// The write itself reserves its completion. A failed event allocation leaves it at the head.
+	@(private)
+	clipboard_writes_drain :: proc(w: ^Window, closing: bool) {
+		for w.clip_writes.first != nil {
+			write := w.clip_writes.first
+			if !closing {
+				if !clipboard_write_ready(w) do return
+				if collections.reserve(&w.events, w.events.count + 1) != .None do return
+				clipboard_reply_queue(w, {id = write.id, write = true, ok = write.result.load(.Acquire) == 1})
+			}
+			w.clip_writes.first = write.next
+			if write.next == nil do w.clip_writes.last = nil
+			w.clip_writes.count -= 1
+			clipboard_write_release(write)
+		}
+	}
+} else {
+	@(private) Clipboard_Writes :: struct {}
+}
+@(private)
+clipboard_store_write :: proc(content: ^Clipboard_Content, text_present: bool) -> u64 {
+	sync.mutex_lock(&clip.mutex)
+	defer sync.mutex_unlock(&clip.mutex)
+	clipboard_store_write_locked(content, text_present)
+	#if target.OS == .Darwin { return CLIP_OFFSCREEN | clip.publication } else { return 0 }
+}
+
+@(private)
+clipboard_store_write_locked :: proc(content: ^Clipboard_Content, text_present: bool) {
+	clip_clear_locked()
+	clip.text, content.text = content.text, ""
+	clip.html, content.html = content.html, ""
+	clip.source_url, content.source_url = content.source_url, ""
+	if text_present { clip.formats += { .Text } }
+	if clip.html != "" { clip.formats += { .Html } }
+	if image, has := content.image.?; has {
+		clip.image_png = image.png
+		content.image  = nil
+		clip.formats  += {.Image}
+	}
+	clip_note_changed()
+}

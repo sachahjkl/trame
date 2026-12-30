@@ -12,6 +12,8 @@
 endian :: #import "std:bytes"
 #import "std:slice"
 #import "std:strings"
+#import "std:text/utf16"
+#import "std:text/utf8"
 win :: #import "std:sys/windows"
 base :: #import "../base"
 #import "std:collections"
@@ -160,13 +162,45 @@ clipboard_request :: proc(w: ^Window, format: Clipboard_Format) -> u64 {
 }
 
 // Give the OS an owner on this thread. The clipboard keeps its content after the temporary window closes.
+@(private = "file")
+clipboard_worker_owner :: proc() -> win.HWND {
+	return win.CreateWindowExW(0, base.utf8_to_wstring("STATIC", context.temp_allocator), nil, 0,
+		0, 0, 0, 0, win.HWND_MESSAGE, nil, nil, nil)
+}
+
+// CF_UNICODETEXT ends at the first NUL. Never confirm a truncated cut.
+@(private)
+clipboard_text_bytes :: proc(text: string) -> []u8 {
+	if strings.index_byte(text, 0) >= 0 || !utf8.is_valid(text) do return nil
+	lf   := strings.replace_all(text, "\r\n", "\n", context.temp_allocator) or { return nil }
+	crlf := strings.replace_all(lf, "\n", "\r\n", context.temp_allocator) or { return nil }
+	wide := utf16.encode_alloc(crlf, context.temp_allocator) or { return nil }
+	return ([^]u8)(raw_data(wide))[:len(wide) * 2]
+}
+
+@(private)
+clipboard_publish_text :: proc(text: string) -> bool {
+	bytes := clipboard_text_bytes(text)
+	if len(bytes) == 0 do return false
+	mem := global_of(bytes)
+	if mem == nil do return false
+	defer if mem != nil { win.GlobalFree(mem) }
+	owner: Window
+	owner.hwnd = clipboard_worker_owner()
+	if owner.hwnd == nil do return false
+	defer win.DestroyWindow(owner.hwnd)
+	if !open_clipboard(&owner) do return false
+	ok := bool(win.EmptyClipboard()) && win.SetClipboardData(win.CF_UNICODETEXT, win.HANDLE(mem)) != nil
+	if ok { mem = nil }
+	return bool(win.CloseClipboard()) && ok
+}
+
 @(private)
 clipboard_worker_copy :: proc(offscreen: bool, content: Clipboard_Content) {
 	window: Window
 	window.offscreen = offscreen
 	if !offscreen {
-		window.hwnd = win.CreateWindowExW(0, base.utf8_to_wstring("STATIC", context.temp_allocator), nil, 0,
-			0, 0, 0, 0, win.HWND_MESSAGE, nil, nil, nil)
+		window.hwnd = clipboard_worker_owner()
 		if window.hwnd == nil do return
 	}
 	defer if window.hwnd != nil { win.DestroyWindow(window.hwnd) }
@@ -210,11 +244,8 @@ clipboard_set :: proc(w: ^Window, c: Clipboard_Content) -> bool {
 	Item :: struct { format: u32, data: []u8 }
 	items := collections.array_make(Item, 0, context.temp_allocator)
 	if c.text != "" {
-		crlf, _ := strings.replace_all(c.text, "\r\n", "\n", context.temp_allocator)
-		crlf, _  = strings.replace_all(crlf, "\n", "\r\n", context.temp_allocator)
-		wide    := base.utf8_to_utf16(crlf, context.temp_allocator)
-		b, _    := memory.make_slice(u8, (len(wide) + 1) * 2, context.temp_allocator)
-		copy(b, ([^]u8)(raw_data(wide))[:len(wide) * 2])
+		b := clipboard_text_bytes(c.text)
+		if len(b) == 0 do return false
 		_ = collections.append(&items, Item {win.CF_UNICODETEXT, b})
 	}
 	if c.html != "" {

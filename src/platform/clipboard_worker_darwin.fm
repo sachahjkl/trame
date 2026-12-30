@@ -7,7 +7,6 @@
 #import "std:sync"
 #import "std:sys/darwin"
 time :: #import "std:temporal"
-base :: #import "../base"
 
 @(private) clip_system :: #foreign "/usr/lib/libSystem.B.dylib"
 #foreign clip_system {
@@ -15,48 +14,32 @@ base :: #import "../base"
 	@(private, link_name = "dispatch_after_f") clip_after :: proc "c" (when: u64, queue, data: rawptr, work: proc "c" (rawptr)) ---
 }
 
-Clipboard_Write :: struct { content: Clipboard_Content, text_present: bool }
-
-clipboard_write_prepare :: proc(content: Clipboard_Content, text_present: bool = false) -> ^Clipboard_Write {
-	if base.on_interface_thread() || len(content.files) != 0 do return nil
-	heap         := os.heap_allocator()
-	write        := memory.new(Clipboard_Write, heap) or { return nil }
-	fields       := content
-	fields.image  = nil
-	write.content = clip_content_clone(fields) or { memory.free(write, heap); return nil }
-	write.text_present = text_present || content.text != ""
-	if image, has := content.image.?; has {
-		if len(image.png) == 0 && (image.size.x <= 0 || image.size.y <= 0 || image.size.x > len(image.rgba) / 4 / image.size.y) {
-			clipboard_write_destroy(write)
-			return nil
-		}
-		bytes := png_encode(image, heap)
-		if len(bytes) == 0 { clipboard_write_destroy(write); return nil }
-		write.content.image = Clipboard_Image {size = image.size, png = bytes}
-	}
-	return write
-}
-
-clipboard_write_destroy :: proc(write: ^Clipboard_Write) {
-	if write == nil do return
-	clip_content_free(write.content)
-	memory.free(write, os.heap_allocator())
-}
-
-@(nonblocking)
-clipboard_write_submit :: proc(w: ^Window, write: ^Clipboard_Write) -> u64 {
+@(private, nonblocking)
+submit_prepared_write :: proc(w: ^Window, write: ^Clipboard_Write) -> u64 {
 	if w == nil || write == nil do return 0
 	content := write.content
 	if content.source == "" {
 		content.source = strings.clone(w.clip_source, os.heap_allocator()) or { return 0 }
 	}
 	id := clipboard_next_id(w)
-	if !clip_command_add(w, { .content, write_id = id, text_present = write.text_present }) {
+	if !clip_command_add(w, { .write, write_id = id }) {
 		if write.content.source == "" do memory.free(content.source, os.heap_allocator())
 		return 0
 	}
-	memory.free(write, os.heap_allocator())
+	write.content = content
 	return id
+}
+
+@(private)
+clip_dispose_write :: proc "c" (data: rawptr) {
+	context = Context {allocator = os.heap_allocator()}
+	clipboard_write_destroy((^Clipboard_Write)(data))
+}
+
+@(private)
+clip_discard_write :: proc(write: ^Clipboard_Write) {
+	queue := darwin.dispatch_get_global_queue(darwin.DISPATCH_QUEUE_PRIORITY_DEFAULT, 0)
+	darwin.dispatch_async_f(queue, write, clip_dispose_write)
 }
 
 @(nonblocking)
@@ -77,25 +60,6 @@ darwin_clip_store_clear :: proc(expected: u64) -> bool {
 	clip_clear_locked()
 	clip_note_changed()
 	return true
-}
-
-@(private)
-darwin_clip_store_write :: proc(content: ^Clipboard_Content, text_present: bool) -> u64 {
-	sync.mutex_lock(&clip.mutex)
-	defer sync.mutex_unlock(&clip.mutex)
-	clip_clear_locked()
-	clip.text, content.text = content.text, ""
-	clip.html, content.html = content.html, ""
-	clip.source_url, content.source_url = content.source_url, ""
-	if text_present { clip.formats += { .Text } }
-	if clip.html != "" { clip.formats += { .Html } }
-	if image, has := content.image.?; has {
-		clip.image_png = image.png
-		content.image  = nil
-		clip.formats  += {.Image}
-	}
-	clip_note_changed()
-	return CLIP_OFFSCREEN | clip.publication
 }
 
 @(private) CLIP_DONE :: 1
@@ -199,6 +163,7 @@ darwin_clip_pump :: proc(w: ^Window, board: rawptr = nil) {
 		done := job.state.load(.Acquire) == CLIP_DONE
 		if job.guarded { w.clip_write_status = done ?job.status: .Failed }
 		if job.request.id != 0 {
+			if collections.reserve(&w.events, w.events.count + 1) != .None do return
 			if done {
 				clipboard_reply_queue(w, job.result)
 				job.result = {}
@@ -210,6 +175,8 @@ darwin_clip_pump :: proc(w: ^Window, board: rawptr = nil) {
 	}
 
 	if w.clip_commands.count == 0 do return
+	// A dispatch failure must still produce a terminal event.
+	if collections.reserve(&w.events, w.events.count + w.clip_commands.count) != .None do return
 	if darwin_app.clip_queue == nil {
 		darwin_app.clip_queue = darwin_notify_make_queue("software.froment.trame.clipboard", nil)
 	}
@@ -225,9 +192,15 @@ darwin_clip_pump :: proc(w: ^Window, board: rawptr = nil) {
 		if job == nil {
 			if request.id != 0 do clipboard_reply_queue(w, request)
 			if cmd.prepared.native.guarded do w.clip_write_status = .Failed
+			if cmd.write != nil { clip_discard_write(cmd.write); continue }
 			clip_content_free(cmd.content)
 			clipboard_prepared_destroy(&cmd.prepared)
 			continue
+		}
+		if cmd.write != nil {
+			cmd.content, cmd.text_present = cmd.write.content, cmd.write.text_present
+			memory.free(cmd.write, os.heap_allocator())
+			cmd.write = nil
 		}
 		job.command, job.request, job.guarded = cmd, request, cmd.prepared.native.guarded
 		job.board  = darwin_retain(board)

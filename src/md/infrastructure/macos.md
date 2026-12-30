@@ -227,6 +227,8 @@ Only the poll transfers replies to a live window. Workers retain a wake target a
 Dispatch threads have no Formula scratch allocator. Give each operation a temporary arena for PNG filtering and compression.
 Keep reply data on the heap so the poll can take it after the arena is gone.
 Use a request ID for confirmed writes. Admission does not prove publication.
+Reserve a terminal reply before accepting a write. Retain the result if the window cannot grow its event buffer.
+Only retire events that the caller actually received. Refusal leaves the prepared payload with the worker that created it.
 An explicit empty text representation differs from clearing the pasteboard. Keep its presence separate from its length.
 Prepare the PNG on the caller's worker. Transfer its allocation into the offscreen store when the poll reaches that write.
 Identify a temporary copy by its publication, never by its contents. A second copy of identical data invalidates the first.
