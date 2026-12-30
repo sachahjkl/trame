@@ -65,6 +65,9 @@ Each session allows one source job at a time. Submit it through the worker pool'
 The worker publishes its result before waking the interface. Polling transfers that result without taking a lock.
 The session and the job each hold a reference so a job can finish after the inspector closes.
 
+The sync test uses a dedicated worker and waits for it to finish each disk operation before polling.
+The wait allows for durable writes on a shared runner. If it expires, the test stops before the next phase.
+
 Explicit state machine per `Session`:
 
 - `Clean`: in-memory values match the last synced source snapshot; `disk_hash` holds the BLAKE3 digest of the file.

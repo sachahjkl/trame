@@ -182,4 +182,5 @@ All disk I/O runs on a `trame:tasks` worker thread. Before writing via `fsx.writ
 ## Tests
 
 - Run `./build/run_tests designer` (`tests/designer/`) to verify compile-time schema extraction, identity-anchored AST patching, comment preservation, expression locking, conflict detection, component blueprint mutations, node-based Actions catalog integrity and live execution, Formula handler code generation, and branching history.
+  The async sync test waits up to ten seconds per worker job. If the wait expires, the test reports the job and stops.
 - Run `./build/trame build designer && ./build/designer --headless --frames=3` as a headless smoke test of the full application. Pass `--demo-morphed`, `--demo-actions`, `--view=actions`, or `--demo-branches` to inspect preview states without modifying disk files.

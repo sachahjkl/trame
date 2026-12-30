@@ -350,6 +350,9 @@ format_field_literal_produces_clean_formula_literals :: proc(t: ^testing.T) {
 
 @(test)
 session_async_sync_undo_and_conflict_fsm :: proc(t: ^testing.T) {
+	// A durable save can take longer on a shared runner.
+	SYNC_TIMEOUT :: 10 * time.Second
+
 	root := fsx.path_join(
 		fsx.temp_dir(context.temp_allocator),
 		fmt.temp("trame_designer_test_{}", os.pid()),
@@ -373,7 +376,7 @@ DEFAULT_SAMPLE :: Sample_Card{
 	align    = .Left,
 }
 `
-	testing.expect(t, fsx.write_atomic(src_path, transmute([]u8) initial_src), "write initial test file")
+	if !testing.expect(t, fsx.write_atomic(src_path, transmute([]u8) initial_src), "write initial test file") do return
 
 	pool: tasks.Pool
 	tasks.start(&pool, {threads = 1, submission_capacity = 1})
@@ -394,10 +397,11 @@ DEFAULT_SAMPLE :: Sample_Card{
 	designer.session_init(&sess, SAMPLE_SCHEMA, &card, src_path, pool = &pool, auto_load = true)
 	defer designer.session_destroy(&sess)
 
-	testing.expect(t, tasks.wait_rest(&pool, 2 * time.Second), "initial load finishes")
+	if !testing.expect(t, tasks.wait_rest(&pool, SYNC_TIMEOUT), "initial load finishes") do return
 	designer.session_poll(&sess)
-	testing.expect(t, sess.has_disk_hash, "initial async load populated BLAKE3 hash")
-	testing.expect(t, sess.sync_state == .Clean, "initial state is Clean")
+	loaded := testing.expect(t, sess.has_disk_hash, "initial async load populated BLAKE3 hash")
+	clean  := testing.expect(t, sess.sync_state == .Clean, "initial state is Clean")
+	if !loaded || !clean do return
 
 	// Edit with undo tree commit.
 	card.width = 420
@@ -418,24 +422,24 @@ DEFAULT_SAMPLE :: Sample_Card{
 	testing.expect(t, card.width == 420 && card.title == "Beta" && card.align == .Right, "redo reapplies values")
 
 	// Save writes atomically through worker pool and returns to Clean.
-	testing.expect(t, designer.session_save(&sess), "save dispatches")
-	testing.expect(t, tasks.wait_rest(&pool, 2 * time.Second), "save finishes")
+	if !testing.expect(t, designer.session_save(&sess), "save dispatches") do return
+	if !testing.expect(t, tasks.wait_rest(&pool, SYNC_TIMEOUT), "save finishes") do return
 	designer.session_poll(&sess)
-	testing.expect(t, sess.sync_state == .Clean, "save transitions to Clean")
+	if !testing.expectf(t, sess.sync_state == .Clean, "save transitions to Clean: {}, {}", sess.sync_state, sess.last_error) do return
 
 	on_disk, ok := fsx.read_all(src_path, context.temp_allocator)
-	testing.expect(t, ok, "read back saved file")
+	if !testing.expect(t, ok, "read back saved file") do return
 	testing.expect(t, strings.contains(string(on_disk), "width    = 420, // hero width"), "patched width persisted with comment")
 	testing.expect(t, strings.contains(string(on_disk), `title    = "Beta",`), "patched string persisted")
 	testing.expect(t, strings.contains(string(on_disk), "align    = .Right,"), "patched enum persisted")
 
 	// Simulate an external edit on disk -> next save must fail closed with .Conflict.
 	external := fmt.temp("{}// external edit\n", string(on_disk))
-	testing.expect(t, fsx.write_atomic(src_path, transmute([]u8) external), "simulate external edit")
+	if !testing.expect(t, fsx.write_atomic(src_path, transmute([]u8) external), "simulate external edit") do return
 	card.width = 480
 	designer.session_mark_dirty(&sess)
-	testing.expect(t, designer.session_save(&sess), "save dispatches against externally modified file")
-	testing.expect(t, tasks.wait_rest(&pool, 2 * time.Second), "conflicting save finishes")
+	if !testing.expect(t, designer.session_save(&sess), "save dispatches against externally modified file") do return
+	if !testing.expect(t, tasks.wait_rest(&pool, SYNC_TIMEOUT), "conflicting save finishes") do return
 	designer.session_poll(&sess)
 	testing.expect(t, sess.sync_state == .Conflict, "external modification enters .Conflict without overwriting")
 
