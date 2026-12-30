@@ -138,6 +138,8 @@ Leave texture cache hits unmeasured. Exclude presentation, export, pipeline crea
 Sample the preceding offscreen command's status once at recording entry. The surface already owns that command.
 Keep that ownership through recording when `frame_end` records a clear without a prior submission.
 This sample needs no wait, callback or readback. The command can finish immediately after the sample.
+Measure replay heap uploads, immediate buffer allocation and the CPU copy separately. Count new and reused
+buffers and report the retained capacity. These times are parts of stream upload, so do not sum them twice.
 
 Hello can draw bundled fonts even if CoreText cannot resolve a system font file.
 For emoji presentation, ask CoreText for Apple Color Emoji before trying the ordinary character cascade.
@@ -299,6 +301,16 @@ Keep the frame in the command buffer through layer composition, capture and pres
 Preserve batch order and the target blend space. Use the reference rasterizer for unsupported runs.
 A replay batch indexes the recorded heaps, even inside a filtered layer.
 Keep the recorded tables separate from the frame tables. Compose the replay transform with each slot at draw time.
+Keep a small set of shared buffers for immediate instances and tables on each renderer. Tower's cold replay
+spent up to 1.82 seconds in stream upload for 280 KB on Apple's virtual GPU. Avoid a new allocation per frame.
+The CPU can write a buffer again only when its last command completed, failed or was abandoned before commit.
+Separate submissions can share a command. They still need distinct buffers until that command ends.
+Use three slots for normal drawable rotation. Grow a free slot to the next power of two.
+Keep at most 4 MiB per slot, eight times the rounded size of the Tower stream. A large document cannot
+raise the retained capacity above 12 MiB. If all slots are busy or a submission exceeds the limit, allocate
+a temporary buffer of the requested size. Never wait for a slot or overwrite pending data.
+The command retains each encoded buffer. Renderer destruction can release its own references immediately.
+Read back two different solid colors drawn with the same buffer after completion. This checks both reuse and visibility.
 Apply picture clips in slot coordinates and outer clips in screen coordinates. A cached line can have a baseline of zero
 until replay positions it in the document. Culling it before translation removes the text after the first frame.
 Rasterize each uninterrupted run of ordinary draws into premultiplied pixels. Composite each run in recorded order.

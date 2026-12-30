@@ -1,0 +1,72 @@
+#module render
+
+#import "std:math"
+api :: #import "std:sys/darwin/metal"
+time :: #import "std:temporal"
+
+// Keep one slot per drawable in the normal rotation.
+@(private) Metal_Upload_Reserve :: [METAL_MAX_DRAWABLES]Metal_Upload_Slot
+
+@(private)
+Metal_Upload_Slot :: struct {
+	buffer, command: rawptr,
+	contents:        [^]u8,
+	capacity:        int,
+}
+
+@(private)
+metal_upload_terminal :: proc(status: uint) -> bool {
+	return status == api.MTLCommandBufferStatusCompleted || status == api.MTLCommandBufferStatusError
+}
+
+// Prefer a free slot that already fits. A second recording on the active command still needs its own slot.
+@(private)
+metal_upload_slot :: proc(device: ^Metal_Device, bytes: int) -> ^Metal_Upload_Slot {
+	growth: ^Metal_Upload_Slot
+
+	for &slot in device.upload_slots {
+		if slot.command != nil {
+			if slot.command == device.frame_command || !metal_upload_terminal(api.status(slot.command, metal_selector("status"))) do continue
+		}
+		if slot.capacity >= bytes do return &slot
+		if growth == nil { growth = &slot }
+	}
+
+	return growth
+}
+
+// The caller owns a buffer reference until its recording exits. The reserve owns a separate reference.
+@(private)
+metal_upload_acquire :: proc(renderer: ^Renderer, bytes: int) -> (rawptr, [^]u8) {
+	// Eight times Tower's rounded 512 KiB stream. Three slots retain at most 12 MiB.
+	retention_limit :: 4 * 1024 * 1024
+	device := &renderer.metal
+	slot: ^Metal_Upload_Slot
+	if bytes <= retention_limit { slot = metal_upload_slot(device, bytes) }
+	if slot != nil && slot.capacity >= bytes {
+		api.objc_release(slot.command)
+		slot.command = metal_retain(device.frame_command)
+		#if FRAME_TIMINGS { renderer.stats.timings.buffer_reuses += 1 }
+		return metal_retain(slot.buffer), slot.contents
+	}
+
+	capacity := bytes
+	if slot != nil { capacity = int(math.next_power_of_two(u64(bytes))) }
+	start    := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
+	buffer   := metal_make_buffer(device.gpu, metal_selector("newBufferWithLength:options:"), uint(capacity), api.MTLResourceStorageModeShared)
+	contents := ([^]u8)(api.object(buffer, metal_selector("contents")))
+	#if FRAME_TIMINGS { renderer.stats.timings.allocation_ms += time.duration_milliseconds(time.monotonic_since(start)) }
+	if contents == nil { api.objc_release(buffer); return nil, nil }
+
+	#if FRAME_TIMINGS { renderer.stats.timings.buffer_allocations += 1 }
+	if slot == nil {
+		#if FRAME_TIMINGS { renderer.stats.timings.temporary_buffers += 1 }
+		return buffer, contents
+	}
+
+	#if FRAME_TIMINGS { renderer.stats.timings.retained_bytes += capacity - slot.capacity }
+	api.objc_release(slot.command)
+	api.objc_release(slot.buffer)
+	slot^ = {.buffer, command = metal_retain(device.frame_command), .contents, .capacity}
+	return metal_retain(buffer), contents
+}

@@ -1,0 +1,264 @@
+#+build darwin
+#module render
+
+api :: #import "std:sys/darwin/metal"
+#import "std:memory"
+#import "std:testing"
+
+@(test)
+metal_frame_timing_upload_order :: proc(test: ^testing.T) {
+	side :: 1 // One pixel is enough to record a draw.
+	size :: [2]int {side, side}
+	bounds :: [4]f32 {0, 0, side, side}
+	// Distinguish the first instance from the second and from the next recording.
+	first_softness :: f32(1)
+	second_value :: f32(2)
+	later_marker :: f32(3)
+	renderer: Renderer
+	if !testing.expect(test, init_offscreen(&renderer, size), init_failure_text(&renderer)) do return
+	defer destroy(&renderer)
+	instances := [2]Rect_Inst {{soft = first_softness}, {soft = second_value}}
+	batch     := Batch {clip = bounds, count = len(instances)}
+	frame     := Frame_Data {insts = instances[:], batches = {batch}}
+
+	frame_begin(&renderer, {})
+	frame_submit(&renderer, frame)
+	device  := &renderer.metal
+	command := device.frame_command
+	first   := &device.upload_slots[0]
+	if !testing.expect(test, command != nil && first.command == command && first.contents != nil) do return
+	testing.expect(test, device.frame_buffer == nil)
+	offset       := device.frame_offsets[0]
+	first_stream := ([^]Rect_Inst)(&first.contents[offset])
+	testing.expect_value(test, first_stream[0].soft, first_softness)
+	testing.expect_value(test, first_stream[1].soft, second_value)
+	#if FRAME_TIMINGS {
+		timings := frame_stats(&renderer).timings
+		testing.expect_value(test, timings.buffer_allocations, 1)
+		testing.expect_value(test, timings.buffer_reuses, 0)
+		testing.expect_value(test, timings.temporary_buffers, 0)
+		testing.expect_value(test, timings.retained_bytes, first.capacity)
+	}
+
+	instances[0].soft = later_marker
+	frame_submit(&renderer, frame)
+	second := &device.upload_slots[1]
+	if !testing.expect(test, second.command == command && second.buffer != first.buffer && second.contents != nil) do return
+	second_stream := ([^]Rect_Inst)(&second.contents[offset])
+	testing.expect_value(test, first_stream[0].soft, first_softness)
+	testing.expect_value(test, second_stream[0].soft, later_marker)
+
+	// Fill the remaining slots, then record again on the same command.
+	occupied_slots :: 2 // The recordings above occupy the first two slots.
+
+	for _ in occupied_slots..<len(device.upload_slots) { frame_submit(&renderer, frame) }
+
+	for slot in device.upload_slots { testing.expect(test, slot.command == command) }
+
+	frame_submit(&renderer, frame)
+	testing.expect(test, device.frame_command == command && device.frame_buffer == nil && !device.effect_failed)
+	#if FRAME_TIMINGS {
+		timings := frame_stats(&renderer).timings
+		testing.expect_value(test, timings.buffer_allocations, 1)
+		testing.expect_value(test, timings.buffer_reuses, 0)
+		testing.expect_value(test, timings.temporary_buffers, 1)
+		testing.expect_value(test, timings.retained_bytes, len(device.upload_slots) * first.capacity)
+	}
+
+	// An unaligned request when all slots are busy must keep its exact byte count.
+	temporary_bytes := first.capacity - 1
+	temporary, _    := metal_upload_acquire(&renderer, temporary_bytes)
+	if !testing.expect(test, temporary != nil) do return
+	testing.expect_value(test, api.status(temporary, metal_selector("length")), uint(temporary_bytes))
+	api.objc_release(temporary)
+
+	// Starting the next frame abandons every recording on the active command.
+	buffer := first.buffer
+	frame_begin(&renderer, {})
+
+	for slot in device.upload_slots { testing.expect(test, slot.command == nil && slot.buffer != nil) }
+
+	frame_submit(&renderer, frame)
+	testing.expect(test, first.buffer == buffer && first.command == device.frame_command)
+	#if FRAME_TIMINGS {
+		timings := frame_stats(&renderer).timings
+		testing.expect_value(test, timings.buffer_allocations, 0)
+		testing.expect_value(test, timings.buffer_reuses, 1)
+		testing.expect_value(test, timings.temporary_buffers, 0)
+	}
+
+	// An operation that names a missing entry abandons the earlier draw at frame end.
+	invalid_batch := Batch {op = 1}
+	frame_submit(&renderer, {batches = {invalid_batch}})
+	testing.expect(test, device.effect_failed)
+	frame_end(&renderer)
+	testing.expect(test, device.frame_command == nil && renderer.metal_target.command == nil)
+
+	for slot in device.upload_slots { testing.expect(test, slot.command == nil) }
+
+	frame_begin(&renderer, {})
+	frame_end(&renderer)
+	testing.expect(test, renderer.metal_target.command != nil && first.command == nil)
+	#if FRAME_TIMINGS {
+		timings := frame_stats(&renderer).timings
+		testing.expect_value(test, timings.buffer_allocations, 0)
+		testing.expect_value(test, timings.buffer_reuses, 0)
+		testing.expect_value(test, timings.retained_bytes, len(device.upload_slots) * first.capacity)
+	}
+}
+
+@(test)
+metal_frame_timing_upload_capacity :: proc(test: ^testing.T) {
+	initial_capacity :: 256 // Start with a power of two, then exceed it by one byte.
+	growth_request :: initial_capacity + 1
+	grown_capacity :: initial_capacity * 2
+	oversized_request :: 4 * 1024 * 1024 + 1 // Exceed the retained budget by one byte.
+	renderer: Renderer
+	if !testing.expect(test, init_offscreen(&renderer, { 1, 1 }), init_failure_text(&renderer)) do return
+	defer destroy(&renderer)
+
+	frame_begin(&renderer, {})
+	frame_submit(&renderer, {})
+	if !testing.expect(test, renderer.metal.frame_command != nil) do return
+	initial, contents := metal_upload_acquire(&renderer, initial_capacity)
+	defer api.objc_release(initial)
+	if !testing.expect(test, initial != nil && contents != nil) do return
+	slot := &renderer.metal.upload_slots[0]
+	testing.expect_value(test, slot.capacity, initial_capacity)
+
+	frame_begin(&renderer, {})
+	frame_submit(&renderer, {})
+	if !testing.expect(test, renderer.metal.frame_command != nil) do return
+	// A nil device refuses allocation. Preserve the free slot and its previous mapping.
+	gpu := renderer.metal.gpu
+	renderer.metal.gpu       = nil
+	failed, failed_contents := metal_upload_acquire(&renderer, growth_request)
+	renderer.metal.gpu       = gpu
+	testing.expect(test, failed == nil && failed_contents == nil)
+	testing.expect(test, slot.buffer == initial && slot.contents == contents && slot.command == nil)
+	testing.expect_value(test, slot.capacity, initial_capacity)
+	#if FRAME_TIMINGS { testing.expect_value(test, frame_stats(&renderer).timings.buffer_allocations, 0) }
+
+	grown, grown_contents := metal_upload_acquire(&renderer, growth_request)
+	defer api.objc_release(grown)
+	if !testing.expect(test, grown != nil && grown != initial && grown_contents != nil && slot.buffer == grown) do return
+	testing.expect_value(test, slot.capacity, grown_capacity)
+	temporary, temporary_contents := metal_upload_acquire(&renderer, oversized_request)
+	defer api.objc_release(temporary)
+	if !testing.expect(test, temporary != nil && temporary_contents != nil) do return
+	testing.expect_value(test, api.status(temporary, metal_selector("length")), uint(oversized_request))
+
+	for spare in renderer.metal.upload_slots[1:] { testing.expect(test, spare.buffer == nil) }
+
+	#if FRAME_TIMINGS {
+		timings := frame_stats(&renderer).timings
+		temporary_count :: 1 // Only the oversized request is temporary.
+		testing.expect_value(test, timings.buffer_allocations, 1 + temporary_count)
+		testing.expect_value(test, timings.buffer_reuses, 0)
+		testing.expect_value(test, timings.temporary_buffers, temporary_count)
+		testing.expect_value(test, timings.retained_bytes, grown_capacity)
+	}
+}
+
+@(test)
+metal_frame_timing_upload_completed :: proc(test: ^testing.T) {
+	// A solid texel exposes a stale instance without depending on a font or interpolation.
+	side :: 1
+	full_channel :: 255
+	size :: [2]int {side, side}
+	bounds :: [4]f32 {0, 0, side, side}
+	colors :: [2][4]f32 {{1, 0, 0, 1}, {0, 1, 0, 1}}
+	renderer: Renderer
+	if !testing.expect(test, init_offscreen(&renderer, size), init_failure_text(&renderer)) do return
+	defer destroy(&renderer)
+	first: rawptr
+
+	for color, channel in colors {
+		instances := [1]Rect_Inst {{dst = bounds, colors = {color, color, color, color}, flags = FLAG_PLAIN}}
+		frame_begin(&renderer, {})
+		frame_submit(&renderer, {insts = instances[:], batches = {{clip = bounds, count = len(instances)}}})
+		frame_end(&renderer)
+		pixels := read_pixels(&renderer)
+		defer memory.free(pixels, context.allocator)
+		if !testing.expect_value(test, len(pixels), api.BGRA8_BYTES_PER_PIXEL) do return
+		expected         := [4]u8 {0, 0, 0, full_channel}
+		expected[channel] = full_channel
+		expect_metal_pixel(test, pixels, side, 0, 0, expected)
+		slot := &renderer.metal.upload_slots[0]
+		if !testing.expect(test, slot.buffer != nil && slot.command == renderer.metal_target.command) do return
+		if channel == 0 {
+			first = slot.buffer
+		} else {
+			testing.expect(test, slot.buffer == first)
+			#if FRAME_TIMINGS {
+				timings := frame_stats(&renderer).timings
+				testing.expect_value(test, timings.buffer_reuses, 1)
+				testing.expect_value(test, timings.buffer_allocations, 0)
+			}
+		}
+	}
+}
+
+@(test)
+metal_frame_timing_upload_submitted :: proc(test: ^testing.T) {
+	side :: 1 // One pixel is enough to record a draw.
+	size :: [2]int {side, side}
+	bounds :: [4]f32 {0, 0, side, side}
+	renderer: Renderer
+	if !testing.expect(test, init_offscreen(&renderer, size), init_failure_text(&renderer)) do return
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+
+	// Metal schedules commands in enqueue order. Keep the submitted draw pending until this test exits.
+	gate := api.object(renderer.metal.queue, metal_selector("commandBuffer"))
+	if !testing.expect(test, gate != nil) { destroy(&renderer); return }
+	api.send(gate, metal_selector("enqueue"))
+	defer api.send(gate, metal_selector("commit"))
+	defer { if renderer.metal.gpu != nil { destroy(&renderer) } }
+	instances := [1]Rect_Inst {{dst = bounds}}
+	frame     := Frame_Data {insts = instances[:], batches = {{clip = bounds, count = len(instances)}}}
+
+	frame_begin(&renderer, {})
+	frame_submit(&renderer, frame)
+	frame_end(&renderer)
+	first     := &renderer.metal.upload_slots[0]
+	submitted := renderer.metal_target.command
+	if !testing.expect(test, submitted != nil && first.command == submitted && first.buffer != nil) do return
+	testing.expect(test, renderer.metal.frame_command == nil)
+
+	// Exchange the target without creating a window. End has no layer on this second surface.
+	{
+		other: Surface
+		other.size, other.buffer_size, other.valid = size, size, true
+		surface_use(&renderer, &other)
+		defer surface_use(&renderer, &other)
+		testing.expect(test, renderer.metal_target.command == nil)
+		frame_begin(&renderer, {})
+		frame_submit(&renderer, frame)
+		second := &renderer.metal.upload_slots[1]
+		testing.expect(test, first.command == submitted && second.command == renderer.metal.frame_command)
+		testing.expect(test, second.buffer != nil && second.buffer != first.buffer)
+		frame_end(&renderer)
+		testing.expect(test, renderer.metal.frame_command == nil && first.command == submitted && second.command == nil)
+	}
+
+	// Destruction has to return before the gate opens.
+	destroy(&renderer)
+
+	for slot in renderer.metal.upload_slots { testing.expect(test, slot.buffer == nil && slot.command == nil) }
+}
+
+@(test)
+metal_frame_timing_upload_terminal_status :: proc(test: ^testing.T) {
+	// MTLCommandBufferStatus values that the Formula bindings do not name.
+	not_enqueued :: 0
+	enqueued :: 1
+	committed :: 2
+	scheduled :: 3
+	testing.expect(test, !metal_upload_terminal(not_enqueued))
+	testing.expect(test, !metal_upload_terminal(enqueued))
+	testing.expect(test, !metal_upload_terminal(committed))
+	testing.expect(test, !metal_upload_terminal(scheduled))
+	testing.expect(test, metal_upload_terminal(api.MTLCommandBufferStatusCompleted))
+	testing.expect(test, metal_upload_terminal(api.MTLCommandBufferStatusError))
+}

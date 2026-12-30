@@ -382,6 +382,13 @@ region covers and the pixels of the whole frame, and whether a region is in effe
 
 `render.frame_stats(&r)` returns `render.Frame_Stats` for the last `frame_submit`: instance counts (`insts`, `insts_uploaded`, `slug_insts`, `opaque_insts`), polygon clip vertices (`clip_points`), draw batches and draw calls, and upload traffic in bytes (`inst_bytes`, `table_bytes`, `const_bytes`, `upload_bytes`).
 
+On Metal, build with `-D TRAME_FRAME_TIMINGS=true` to sample CPU recording costs.
+The `allocation_ms`, `copy_ms` and `heap_ms` fields measure immediate buffer allocation and mapping,
+copying the immediate stream, and replay heap upload. All three are in milliseconds and are included in `buffer_ms`.
+`buffer_allocations` counts successful immediate buffer allocations. `temporary_buffers` counts the allocations outside the reserve.
+`buffer_reuses` counts immediate buffers reused without an allocation.
+`retained_bytes` is the total capacity of the renderer's reserve, including busy slots. It can reach 12 MiB across three slots.
+
 `render.gpu_timestamps_supported(&r)` reports whether the active device supports GPU timestamp queries (true on Direct3D 12 once a device exists; true on Vulkan when the queue family's `timestampValidBits` is not 0). `render.set_gpu_profile(&r, true)` records timestamps per pass and `render.gpu_profile(&r)` returns the latest completed `Gpu_Profile`.
 
 `./build/trame render_bench` renders fixed showcase and synthetic scenes headless at 1x and 2x and prints CPU time, instance counts, upload bytes, and per-pass GPU timestamps.

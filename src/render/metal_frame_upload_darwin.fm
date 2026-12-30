@@ -2,6 +2,7 @@
 
 api :: #import "std:sys/darwin/metal"
 #import "base:intrinsics"
+#import "std:memory"
 time :: #import "std:temporal"
 
 // A submitted command retains its own buffers. A heap write drops only the renderer's reference.
@@ -23,41 +24,53 @@ metal_frame_heaps :: proc(r: ^Renderer) -> bool {
 
 // Pack the immediate stream and tables once, even when effects split the submission into many render passes.
 @(private)
-metal_frame_upload :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
-	m := &r.metal
-	if m.frame_buffer != nil do return true
+metal_frame_upload :: proc(renderer: ^Renderer, frame: ^Frame_Data) -> bool {
+	device := &renderer.metal
+	if device.frame_buffer != nil do return true
 	start := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
-	defer { #if FRAME_TIMINGS { r.stats.timings.buffer_ms += time.duration_milliseconds(time.monotonic_since(start)) } }
-	if len(f.replays) != 0 && !metal_frame_heaps(r) do return false
+	defer { #if FRAME_TIMINGS { renderer.stats.timings.buffer_ms += time.duration_milliseconds(time.monotonic_since(start)) } }
+	if len(frame.replays) != 0 {
+		heap_start := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
+		ready      := metal_frame_heaps(renderer)
+		#if FRAME_TIMINGS { renderer.stats.timings.heap_ms += time.duration_milliseconds(time.monotonic_since(heap_start)) }
+		if !ready do return false
+	}
 	parts := [5]struct { data: rawptr, bytes: int } {
-		{raw_data(f.insts), len(f.insts) * size_of(Rect_Inst)},
-		{raw_data(f.xforms), len(f.xforms) * size_of(Xform_Data)},
-		{raw_data(f.clips), len(f.clips) * size_of(Clip_Data)},
-		{raw_data(f.points), len(f.points) * 8},
-		{raw_data(f.grads), len(f.grads) * 16},
+		{raw_data(frame.insts), len(frame.insts) * size_of(Rect_Inst)},
+		{raw_data(frame.xforms), len(frame.xforms) * size_of(Xform_Data)},
+		{raw_data(frame.clips), len(frame.clips) * size_of(Clip_Data)},
+		{raw_data(frame.points), len(frame.points) * size_of([2]f32)},
+		{raw_data(frame.grads), len(frame.grads) * size_of([4]f32)},
 	}
 	// Unused storage bindings still need an aligned address and room for one element.
-	total := 256
+	unused_binding_bytes :: 256
+	// Storage table offsets must align to the shader's 16-byte vector loads.
+	binding_alignment :: 16
+	total       := unused_binding_bytes
+	table_bytes := 0
+	offsets: type_of(device.frame_offsets)
 
-	for p, i in parts {
-		m.frame_offsets[i] = p.bytes == 0 ?0: uint(total)
-		total += (p.bytes + 15) / 16 * 16
+	for part, index in parts {
+		offsets[index] = part.bytes == 0 ?0: uint(total)
+		total         += memory.align_forward(part.bytes, binding_alignment)
+		if index != 0 { table_bytes += part.bytes }
 	}
 
-	buffer := metal_make_buffer(m.gpu, metal_selector("newBufferWithLength:options:"), uint(total), api.MTLResourceStorageModeShared)
+	buffer, contents := metal_upload_acquire(renderer, total)
 	if buffer == nil do return false
-	dst := ([^]u8)(api.object(buffer, metal_selector("contents")))
-	if dst == nil { api.objc_release(buffer); return false }
+	copy_start := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
 
-	for p, i in parts {
-		if p.bytes == 0 do continue
-		intrinsics.mem_copy(&dst[m.frame_offsets[i]], p.data, p.bytes)
-		if i == 0 { r.stats.inst_bytes += p.bytes } else { r.stats.table_bytes += p.bytes }
-		r.stats.upload_bytes += p.bytes
+	for part, index in parts {
+		if part.bytes != 0 { intrinsics.mem_copy(&contents[offsets[index]], part.data, part.bytes) }
 	}
 
-	r.stats.insts_uploaded = len(f.insts)
-	m.frame_buffer         = buffer
+	#if FRAME_TIMINGS { renderer.stats.timings.copy_ms += time.duration_milliseconds(time.monotonic_since(copy_start)) }
+	instance_bytes := parts[0].bytes
+	renderer.stats.inst_bytes    += instance_bytes
+	renderer.stats.table_bytes   += table_bytes
+	renderer.stats.upload_bytes  += instance_bytes + table_bytes
+	renderer.stats.insts_uploaded = len(frame.insts)
+	device.frame_buffer, device.frame_offsets = buffer, offsets
 	return true
 }
 
