@@ -2,6 +2,13 @@
 
 Open native windows from the main thread. Each poll runs the application event queue.
 Call `platform.show_window` after the renderer is ready. `platform.open_window` leaves the window hidden.
+To detach a tab, call `platform.darwin_show_without_activation(w)` on the new hidden normal window.
+The source keeps keyboard focus. A click or `platform.raise_window(w)` can activate the new window later.
+An integrated title bar follows the macOS double-click setting. Fill uses the visible screen area and restores the previous frame on a second double-click.
+
+On the AppKit thread, `platform.darwin_ordered_windows(nil)` counts visible normal Trame windows, including covered windows.
+Pass a `[]^platform.Window` to get the number written in front-to-back order. Panels and minimized windows are excluded.
+Use the returned count. Window order can change between calls.
 Read the returned events for the window passed to `platform.poll_events`.
 
 For Finder requests, set `Host.open_batch` to receive one owned `platform.Open_Batch` per frame.
@@ -21,6 +28,11 @@ The drawable size and input positions use backing pixels. Window positions use A
 points with the vertical axis pointing down.
 
 The application menu provides native application, editing and window commands.
+To preserve their order, call `platform.darwin_next_menu_index(w)` after `platform.poll_events`.
+The index gives the number of events to process before the next menu command. Zero means before the first event.
+At that index, call `platform.take_menu_command(w, allocator)` and read the index again. Stop if the command is empty.
+Process all commands at the same index, including `len(events)`. A result of `-1` ends the commands for this poll.
+Commands queued after the poll wait for the next poll. Unconsumed commands precede the next slice of new events.
 Command invokes Trame's Ctrl bindings. AppKit sends committed text separately from key presses.
 Use `platform.ime_preedit` and `platform.ime_set_cursor_rect` to draw preedit and position the
 input method's candidate window. Trame does not send the editor's surrounding document to AppKit.

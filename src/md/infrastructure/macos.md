@@ -42,6 +42,9 @@ AppKit owns one menu bar for the process. The key window supplies the current co
 Keep standard editing, services, hiding, window management and quitting on AppKit's responder chain.
 An application supplies localized labels, command identifiers, shortcuts and state when its commands change.
 Menu actions queue the identifier on the originating window and wake its event loop. Never run application code inside menu tracking.
+Record each command's position after the events already queued on its window. Freeze the command boundary at the end of each poll.
+Consumers can merge commands with key events without changing the existing event slice or the command FIFO.
+Two commands can share a position. A command left over from an earlier poll precedes the next slice.
 Switch menus on focus changes. Closing the window must invalidate the targets and release undelivered commands.
 Show Command, Option and Shift symbols in shortcut labels. Keep the portable spelling in saved bindings.
 
@@ -120,6 +123,11 @@ Check the file and face selected by CoreText separately. The native text library
 read the same PostScript name, including when several faces share a collection.
 
 AppKit owns the application event queue. A window owns its view and its CAMetalLayer.
+Detaching a tab must leave focus in the source until the application commits the move. Order the new window in front
+without changing its ability to become key later. For drop targets, use AppKit's front-to-back order of visible normal windows.
+Include detached consoles. Exclude panels, hidden and minimized windows. The caller can count windows before providing storage.
+An integrated caption handles the system double-click preference. Read the current setting on each double-click.
+Minimize, zoom, fill the visible screen or do nothing. Never substitute full screen for filling the desktop.
 
 A capture overlay belongs above the current Space, including another application's full-screen Space.
 Activating the application can switch to its document Space. Use a nonactivating NSPanel that can become
