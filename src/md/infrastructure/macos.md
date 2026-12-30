@@ -17,6 +17,8 @@ Even an immediate failure must reach the next callback drain, within its budget.
 Resolve the starting folder on a worker before presentation. Closing the owner during lookup must suppress presentation and release any waiting caller.
 A close request invalidates the panel registration before the host decides whether to close the window.
 Cancel active requests without waiting for AppKit. A late AppKit completion only releases the native request.
+Exercise this boundary with both kinds of native sheet. Drain once while the close decision is pending,
+then cancel the close and check that the next drain delivers exactly one cancellation.
 If the host cancels closure, register the same window lifetime again with a new panel registration.
 Deliver one cancellation for each undelivered result from the old registration, including results that arrived before closure.
 Keep the result in the State until the close decision. A destroyed State, a destroyed window, or a new window at the same address cannot receive it.

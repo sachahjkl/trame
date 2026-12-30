@@ -55,6 +55,8 @@ Paths retain the spelling supplied by Foundation.
 
 Run the synthetic tests in the `ui` and `platform` test executables with `FORMULA_TEST_FILTER=darwin_file_dialog_`.
 These tests do not open a window or a panel.
+On the isolated macOS runner, `TRAME_DARWIN_DESKTOP_TEST=true` adds a live UI test under the same filter.
+It cancels a close while each Open and Save sheet is active. It never selects or writes a file.
 
 **macOS options.** `start_dir` takes precedence over `start_known`. Trame marks the explicit path as a directory
 without inspecting it. If you request a known folder, a worker looks it up before the panel opens.
