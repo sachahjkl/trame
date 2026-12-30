@@ -15,6 +15,8 @@ On macOS, Metal draws supported batches of rectangles and glyphs directly into t
 The CPU rasterizer handles unsupported batches. No application changes are required.
 After a change to `frame.bento`, `rect.bento` or `slug.bento`, run `./build/shaders metal`.
 Run `./build/shaders metal -check` to verify the generated libraries.
+If a capture or pixel test returns no image, set `TOOLKIT_RENDER_TRACE=1`.
+On macOS, the trace includes Metal command errors for readback, capture and window checks.
 
 Direct3D 12 needs shader model 6.9. The program carries the Agility SDK's runtime compressed with `trame:flate`
 (`D3D12Core.dll.zlib`, embedded and pinned by the raw DLL's SHA-256): the first device of a process verifies an existing copy
