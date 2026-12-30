@@ -18,6 +18,18 @@ The snapshot uses the watch cache. A recent change can cause a conservative refu
 The pump checks `changeCount` again just before `clearContents`. AppKit cannot make this check and the write atomic.
 Never replace the sequence without a new gesture.
 
+## Clear a cut after accepting a move
+
+For a `.Files` request, Trame reads the paths and cut marker from one pasteboard generation.
+If the generation changes during the read, the reply has `ok = false` and no paths. Trame does not retry.
+
+Before handing a successful cut reply to the move worker, copy `token := reply.cut_token`.
+`Clipboard_Cut_Token` contains no borrowed data. After accepting the move, call `darwin_clipboard_clear_cut_later(w, token)` on the window thread.
+`true` confirms queue admission. The pump clears only a cut that still has the same generation.
+It checks once, after earlier queued writes. A newer cut survives even when it contains the same paths.
+AppKit has no atomic compare and clear. The offscreen store checks and clears under one lock.
+On refusal, leave the clipboard alone.
+
 ## Inspect clipboard history
 
 Call `platform.set_clipboard_source(w, bundle_id)` on the window thread to mark copies from shared text controls.

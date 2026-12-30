@@ -15,6 +15,12 @@ that can authorize overwriting the newer copy. Check again in the pump immediate
 AppKit has no atomic conditional write. Keep one guarded write pending per window so the caller can distinguish
 queue admission from publication before reporting success or activating a cut.
 
+The paths and the cut marker must come from the same pasteboard generation. Reject a read that crosses a
+change, even if both reads succeeded. Never retry a move against different files. A successful cut carries
+a value token so the application can hand the files to its worker before queuing a clear. Compare the token
+at execution, after earlier writes in the queue. The private store compares and clears under its lock.
+AppKit only allows a final comparison immediately before clearing.
+
 The event batch borrows clipboard results from the window queue. A file paste must survive another poll and
 window destruction. Number the queue entries relative to the retired prefix. A number remains valid when
 the queue moves or a nested pump appends more events. Transfer only the original file reply from the current

@@ -7,6 +7,7 @@ base :: #import "../base"
 #import "std:os"
 #import "std:slice"
 #import "std:strings"
+#import "std:sync"
 #import "std:sys/darwin"
 
 @(private) URI_PATHS_HAVE_DRIVES :: false
@@ -219,9 +220,7 @@ clip_request_start :: proc(w: ^Window, request: Clipboard_Reply) {
 		case .Text:
 			reply.text, reply.ok = darwin_board_text(board, DARWIN_TEXT_TYPE, heap)
 		case .Files:
-			clip_reply_files(&reply, darwin_drop_files(board, heap))
-			reply.ok  = len(reply.files) > 0
-			reply.cut = reply.ok && darwin_board_contains(board, DARWIN_FILE_CUT_TYPE)
+			darwin_read_file_reply(board, &reply)
 		case .Image:
 			bytes, mime := darwin_board_image(board)
 			if len(bytes) > 0 {
@@ -233,6 +232,51 @@ clip_request_start :: proc(w: ^Window, request: Clipboard_Reply) {
 		}
 	}
 	clipboard_reply_queue(w, reply)
+}
+
+@(private)
+darwin_read_file_reply :: proc(board: rawptr, reply: ^Clipboard_Reply, read_files: proc(rawptr, Allocator) -> Drag_Data = darwin_drop_files) {
+	if board == nil do return
+	change := darwin_clip_change_count(board)
+	heap   := os.heap_allocator()
+	paths  := read_files(board, heap)
+	cut    := darwin_board_contains(board, DARWIN_FILE_CUT_TYPE)
+	if darwin_clip_change_count(board) != change {
+		drop_destroy_data(&paths, heap)
+		return
+	}
+	clip_reply_files(reply, paths)
+	reply.ok  = len(reply.files) > 0
+	reply.cut = reply.ok && cut
+	if reply.cut { reply.cut_token = { .change, board = .Native } }
+}
+
+@(nonblocking)
+darwin_clipboard_clear_cut_later :: proc(w: ^Window, token: Clipboard_Cut_Token) -> bool {
+	if w == nil || w.closed || token.board == .None || w.offscreen != (token.board == .Private) do return false
+	return clip_command_add(w, {clear_cut = token})
+}
+
+@(private)
+darwin_clear_cut :: proc(w: ^Window, token: Clipboard_Cut_Token) {
+	if w.offscreen {
+		sync.mutex_lock(&clip.mutex)
+		defer sync.mutex_unlock(&clip.mutex)
+		if !clip.files_cut || uint(clip.seq.load()) != token.change do return
+		clip_clear_locked()
+		clip_note_changed()
+		return
+	}
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	darwin_clear_board_cut(darwin_clipboard(), token)
+}
+
+@(private)
+darwin_clear_board_cut :: proc(board: rawptr, token: Clipboard_Cut_Token) {
+	if board == nil || token.board != .Native || !darwin_board_contains(board, DARWIN_FILE_CUT_TYPE) do return
+	if darwin_clip_change_count(board) != token.change do return
+	_ = darwin_unsigned(board, darwin_sel("clearContents"))
 }
 
 @(private = "file")
