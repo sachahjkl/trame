@@ -97,7 +97,11 @@ The command removes the directory after the test, including when preparation fai
 
 On Darwin, `toolbox.check_macos_executable(path)` runs Apple tools on a standalone executable.
 It requires arm64 alone, Mach-O `EXECUTE`, macOS 13.0 as the minimum, and a valid ad hoc signature.
-Only dependencies in `/usr/lib/` and `/System/Library/` are accepted. Run this check on a worker.
+Run this check on a worker. The file size limit is 512 MiB.
+The loader must be `/usr/lib/dyld`. Each dependency must have an absolute path in `/usr/lib/` or `/System/Library/`.
+The check rejects run paths, loader environment commands and unrecognized load commands.
+It rejects required imports of the macOS 14.4 address wait and wake functions and selected newer ScreenCaptureKit classes.
+It permits weak imports and class names resolved at runtime. It does not check every SDK symbol.
 
 On an isolated GitHub macOS 26 runner, call `toolbox.finder_test(bundle, cold_path, warm_path, validate)`
 from the application tool. Pass three absolute paths. Use a signed `.app` that starts DevTools from

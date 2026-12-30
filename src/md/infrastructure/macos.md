@@ -295,4 +295,10 @@ Compare the Mach-O deployment target with the plist so testing on a newer runner
 Use the same check for packaged binaries and standalone test executables. Reject additional architectures,
 non-system dependencies and signatures other than valid ad hoc signatures. The SDK version can differ from the minimum.
 This catches dependencies on the build directory and on the installer volume.
+Read loader commands and imports with `std:binary/macho`. A formatted `otool` line cannot delimit an untrusted install name.
+An autonomous executable uses `/usr/lib/dyld` and absolute system libraries. A weak library still needs a system path.
+Reject run paths and loader environment commands even if the current imports use absolute paths.
+Keep the macOS 13 policy here in Trame. A hard import of a newer API can prevent launch before a version check runs.
+Weak imports permit a runtime availability check. Objective-C selectors and class names resolved at runtime are data.
+Check the known address synchronization functions and ScreenCaptureKit classes, without claiming full SDK availability coverage.
 Only isolated macOS runners can opt into the desktop test.

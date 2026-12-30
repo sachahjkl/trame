@@ -1,0 +1,71 @@
+#+build darwin
+#module toolbox
+
+#import "std:binary/macho"
+#import "std:memory"
+#import "std:os"
+fmt :: #import "std:format"
+
+// Keep the availability checks in step with the deployment target.
+#assert(DARWIN_MINIMUM_VERSION == "13.0")
+
+@(private)
+macos_image_error :: proc(info: ^macho.Executable) -> string {
+	if info.cpu != (macho.CPU_TYPE_ARM | macho.CPU_ARCH_ABI64) || info.subtype != macho.CPU_SUBTYPE_ARM64_ALL ||
+	info.file_type != macho.MH_EXECUTE do return "expected a thin arm64 executable"
+	if info.platform != macho.PLATFORM_MACOS || info.minos != 13 << 16 do return "expected macOS " + DARWIN_MINIMUM_VERSION
+	if info.flags & macho.MH_TWOLEVEL == 0 do return "expected two-level library names"
+	loader, libraries := false, 0
+
+	for cmd in info.commands {
+		switch cmd.kind {
+		case macho.LC_LOAD_DYLINKER:
+			if loader || cmd.path != "/usr/lib/dyld" do return "expected the system loader"
+			loader = true
+		case macho.LC_LOAD_DYLIB, macho.LC_LOAD_WEAK_DYLIB, macho.LC_REEXPORT_DYLIB, macho.LC_LAZY_LOAD_DYLIB, macho.LC_LOAD_UPWARD_DYLIB:
+			if !macos_system_library(cmd.path) do return "expected an absolute system library path"
+			libraries += 1
+		case macho.LC_RPATH: return "standalone executables cannot set a run path"
+		case macho.LC_DYLD_ENVIRONMENT: return "standalone executables cannot set the loader environment"
+		case macho.LC_SEGMENT_64, macho.LC_SYMTAB, macho.LC_DYSYMTAB, macho.LC_UUID, macho.LC_CODE_SIGNATURE,
+			macho.LC_DYLD_INFO, macho.LC_DYLD_INFO_ONLY, macho.LC_MAIN, macho.LC_BUILD_VERSION, macho.LC_SOURCE_VERSION,
+			macho.LC_FUNCTION_STARTS, macho.LC_DATA_IN_CODE, macho.LC_DYLD_CHAINED_FIXUPS, macho.LC_DYLD_EXPORTS_TRIE:
+		case: return fmt.temp("unsupported Mach-O load command 0x{:x}", cmd.kind)
+		}
+	}
+
+	if !loader || libraries == 0 do return "missing system loader or dependencies"
+
+	for symbol in info.imports {
+		if symbol.ordinal > libraries || symbol.ordinal < -3 do return "invalid library ordinal"
+		// WEAK_LOOKUP is a search scope. Only the import flag makes a missing API optional.
+		if !macos_import_supported(symbol.name, symbol.weak) do return "invalid import or required API unavailable on macOS 13"
+	}
+
+	return ""
+}
+
+@(private)
+macos_executable_error :: proc(path: string) -> string {
+	MAX_BYTES :: 512 * 1024 * 1024
+	if !os.is_file(path) do return "expected a regular file"
+	file := os.open(path) or { return "cannot open executable" }
+	defer _ = os.close(file)
+	size := os.file_size(file) or { return "cannot determine executable size" }
+	if size <= 0 || size > MAX_BYTES do return "expected an executable of at most 512 MiB"
+	heap := os.heap_allocator()
+	data := memory.make_slice_non_zeroed(u8, int(size), heap) or { return "cannot allocate executable buffer" }
+	defer memory.free(data, heap)
+
+	for done := 0; done < len(data); {
+		n := os.read(file, data[done:]) or { return "cannot read executable" }
+		if n <= 0 do return "truncated executable"
+		done += n
+	}
+
+	after := os.file_size(file) or { return "cannot recheck executable size" }
+	if after != size do return "executable size changed during inspection"
+	info := macho.inspect_executable(data, heap) or { return "invalid or unsupported Mach-O executable" }
+	defer macho.destroy_executable(&info, heap)
+	return macos_image_error(&info)
+}
