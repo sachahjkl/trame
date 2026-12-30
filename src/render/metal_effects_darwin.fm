@@ -213,6 +213,32 @@ metal_backdrop_copy :: proc(r: ^Renderer, f: ^Frame_Data, op: ^Op) -> bool {
 }
 
 @(private)
+metal_plane_mips :: proc(r: ^Renderer, t: Texture) -> bool {
+	slot := metal_layer_slot(r, t)
+	if slot == nil do return false
+	if slot^ == nil do return true
+	width  := api.status(slot^, metal_selector("width"))
+	height := api.status(slot^, metal_selector("height"))
+	levels := uint(1)
+
+	for n := max(width, height); n > 1; n /= 2 { levels += 1 }
+
+	if levels == 1 do return true
+	// RGBA16Float supports Metal's filtered mip generation on Apple GPUs.
+	chain := metal_make_texture(r, {int(width), int(height)}, 3, 115, levels)
+	if chain == nil do return false
+	params := Metal_Kernel {mode = 2}
+	if !metal_kernel_encode(&r.metal, slot^, chain, nil, nil, &params) { api.objc_release(chain); return false }
+	metal_image_drop(slot)
+	slot^    = chain
+	encoder := api.object(r.metal.frame_command, metal_selector("blitCommandEncoder"))
+	if encoder == nil do return false
+	api.set_object(encoder, metal_selector("generateMipmapsForTexture:"), chain)
+	api.send(encoder, metal_selector("endEncoding"))
+	return true
+}
+
+@(private)
 metal_record_layers :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
 	if r.metal.frame_command == nil {
 		command := api.object(r.metal.queue, metal_selector("commandBuffer"))
@@ -228,6 +254,8 @@ metal_record_layers :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
 			op := &f.ops[b.op - 1]
 			if op.kind == .Clear {
 				if dst := metal_layer_slot(r, op.dst); dst != nil { metal_image_drop(dst) }
+			} else if op.kind == .Mips {
+				if !metal_plane_mips(r, op.dst) do return false
 			} else if op.kind == .Copy {
 				if !metal_backdrop_copy(r, f, op) do return false
 			} else if op.kind == .Pass {
@@ -258,10 +286,15 @@ metal_record_layers :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
 
 		for j := b.first; j < end; j += 1 {
 			inst := &f.insts[j]
-			if inst.flags & FLAG_LAYER == 0 do continue
+			if inst.flags & (FLAG_LAYER | FLAG_PROJECT) == 0 do continue
 			run.count = j - run.first
 			if run.count > 0 && !metal_paint_run(s, slot, { run }) do return false
-			if !metal_layer_draw(&s, slot, source, b, inst) do return false
+			if inst.flags & FLAG_PROJECT != 0 {
+				if source^ != nil {
+					if !metal_paint_run(s, slot, nil) || !metal_plane_draw(&s, slot, source, b, inst) do return false
+					r.metal.effect_passes += 1
+				}
+			} else if !metal_layer_draw(&s, slot, source, b, inst) do return false
 			run.first = j + 1
 		}
 

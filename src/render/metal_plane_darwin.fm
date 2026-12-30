@@ -1,0 +1,82 @@
+#module render
+
+api :: #import "std:sys/darwin/metal"
+#import "std:memory"
+#import "std:os"
+
+// Keep each row on a float4 boundary for the Metal constant buffer.
+@(private)
+Metal_Plane :: struct {
+	dst, src, frame, bounds: [4]f32,
+	rows:   [3][4]f32,
+	cuts:   [6][4]f32,
+	screen: [2]f32,
+	target: [2]u32,
+	opacity, taps: f32,
+	count, mips, src_linear, dst_linear, has_mask, padding: u32,
+}
+#assert(size_of(Metal_Plane) == 256)
+
+@(private)
+metal_plane_draw :: proc(s: ^Cr, slot, source: ^rawptr, b: Batch, inst: ^Rect_Inst) -> bool {
+	m := &s.r.metal
+	if m.frame_command == nil || m.plane == nil || slot^ == source^ do return false
+	rc   := cr_scissor(s, b.clip)
+	size := [2]int {rc.z - rc.x, rc.w - rc.y}
+	if size.x <= 0 || size.y <= 0 do return true
+	first := int(inst.xform)
+	count := clamp(int(inst.colors[1].y + 0.5), 0, 6)
+	if first + 2 + (count + 1) / 2 > len(s.f.xforms) do return false
+	p := Metal_Plane {
+		dst = inst.dst, src = inst.src, frame = inst.colors[2], bounds = inst.colors[3],
+		screen = {f32(s.origin.x + rc.x), f32(s.origin.y + rc.y)}, target = {u32(rc.x), u32(rc.y)},
+		opacity = inst.colors[0].a, taps = max(inst.colors[1].x, 1), count = u32(count),
+		mips = u32(inst.colors[1].z != 0), src_linear = u32(inst.flags & FLAG_TEX_SRGB == 0),
+		dst_linear = u32(s.g.space == u32(Blend_Space.Linear)),
+	}
+	if p.frame.z <= p.frame.x || p.frame.w <= p.frame.y { p.frame = p.dst }
+
+	for i in 0..<3 {
+		row      := s.f.xforms[first + i / 2].m
+		j        := (i % 2) * 3
+		p.rows[i] = {row[j], row[j + 1], row[j + 2], 0}
+	}
+
+	for i in 0..<count {
+		row      := s.f.xforms[first + 2 + i / 2].m
+		j        := (i % 2) * 3
+		p.cuts[i] = {row[j], row[j + 1], row[j + 2], 0}
+	}
+
+	mask: rawptr
+	clip := inst.clip
+	if clip != 0 {
+		heap     := os.heap_allocator()
+		coverage := memory.make_slice_non_zeroed(f32, size.x * size.y, heap) or { return false }
+		defer memory.free(coverage, heap)
+
+		for y in 0..<size.y {
+			for x in 0..<size.x {
+				screen := [2]f32 {p.screen.x + f32(x) + 0.5, p.screen.y + f32(y) + 0.5}
+				coverage[y * size.x + x] = cr_clip_coverage(s, screen, clip)
+			}
+		}
+
+		mask = metal_upload(s.r, size, 55, size.x * 4, raw_data(coverage)) // R32Float
+		if mask == nil do return false
+		p.has_mask = 1
+	}
+	defer api.objc_release(mask)
+	encoder := api.object(m.frame_command, metal_selector("computeCommandEncoder"))
+	if encoder == nil do return false
+	defer api.send(encoder, metal_selector("endEncoding"))
+	api.set_object(encoder, metal_selector("setComputePipelineState:"), m.plane)
+	bind := metal_selector("setTexture:atIndex:")
+	metal_kernel_texture(encoder, bind, source^, 0)
+	metal_kernel_texture(encoder, bind, slot^, 1)
+	metal_kernel_texture(encoder, bind, mask if mask != nil else source^, 2)
+	api.bind(encoder, metal_selector("setBytes:length:atIndex:"), &p, size_of(Metal_Plane), 0)
+	grid := Metal_Copy_Size {uint(size.x), uint(size.y), 1}
+	metal_kernel_dispatch(encoder, metal_selector("dispatchThreads:threadsPerThreadgroup:"), grid, {16, 16, 1})
+	return true
+}

@@ -216,7 +216,9 @@ validation so a skipped submission cannot expose stale pixels. A capture already
 and buffer. A partial CPU frame still has useful pixels when the Metal submission succeeds.
 
 Reserve targets for readback separately. Visible layers use Metal composition.
-General targets also enable projections and masks, which need different shaders.
+Visible planes use the same target pool. Invert their homography at screen pixel centers and apply cuts in source texels.
+For a minified plane, copy the completed source into a filterable half-float mip chain before projection.
+Generating mipmaps directly from a full-float texture requires hardware filtering that some Metal devices lack.
 Rasterize each uninterrupted run of ordinary draws into premultiplied pixels. Composite each run in recorded order.
 A batch can contain a layer image and ordinary foreground rectangles. The boundary is the instance, not the batch.
 Keep intermediate textures in the layer's blend space. Convert straight colors for the LUT and matrices.
