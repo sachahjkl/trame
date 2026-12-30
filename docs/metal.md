@@ -45,7 +45,8 @@ It excludes ordinary foreground draws and final color conversion.
 Metal uses separable Gaussian passes for small blurs and Dual Kawase passes for large blurs.
 It composites drop shadows behind the source. CSS blend modes, including `Plus_Lighter`, operate on straight sRGB colors.
 `draw.backdrop` filters a snapshot of the pixels already drawn. Rounded clips also apply to the filtered result.
-Masks, projected layers, retained pictures and custom shaders remain unsupported.
+`draw.push_mask` supports alpha and luminance masks, including text and gradients.
+Projected layers, retained pictures and custom shaders remain unsupported.
 When the CPU rasterizer skips an unsupported command, Metal still presents the clear and the commands that ran.
 `render.cpu_frame_exact` reports that the frame is incomplete.
 

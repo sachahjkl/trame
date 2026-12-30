@@ -228,6 +228,8 @@ Each composite invocation owns one destination pixel. It can read that pixel for
 Cache the filtered source in this case. A cached blend result also depends on the background.
 Backdrop filters need a snapshot before the foreground changes the destination. Blit only the requested rectangle.
 The snapshot stays in screen coordinates. Transform the clip around it, then repeat edge texels during filtering and enlargement.
+The first mask has no previous coverage. Bind its own layer to both inputs, and read only the second input.
+Combine subsequent masks in sRGB. Apply their coverage in the content's original blend space before filtering.
 
 An annotation can cast a shadow. Rasterize the group once, blur its alpha, then place the tinted shadow behind the original group.
 Keep this work on the export worker. Include pixels beyond tile edges when they contribute to the visible shadow.
