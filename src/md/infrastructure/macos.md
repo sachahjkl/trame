@@ -215,7 +215,13 @@ An offscreen read identifies the most recent `frame_end` on that surface. Retire
 validation so a skipped submission cannot expose stale pixels. A capture already encoded retains its own command
 and buffer. A partial CPU frame still has useful pixels when the Metal submission succeeds.
 
-Reserve targets for readback separately. Advertising general layer support also enables visible effects that the CPU rasterizer cannot draw.
+Reserve targets for readback separately. Only normal visible layers with pointwise filters opt into Metal composition.
+General targets also enable projections and masks, which need different shaders.
+Rasterize each uninterrupted run of ordinary draws into premultiplied pixels. Composite each run in recorded order.
+A batch can contain a layer image and ordinary foreground rectangles. The boundary is the instance, not the batch.
+Keep intermediate textures in the layer's blend space. Convert straight colors for the LUT and matrices.
+Upload a fresh texture for each CPU write. A prior command can still read the previous texture under the same pool handle.
+Encode filters, the last color conversion, capture and presentation in one command buffer. No CPU readback joins those steps.
 
 An annotation can cast a shadow. Rasterize the group once, blur its alpha, then place the tinted shadow behind the original group.
 Keep this work on the export worker. Include pixels beyond tile edges when they contribute to the visible shadow.

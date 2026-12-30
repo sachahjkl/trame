@@ -1,0 +1,166 @@
+#+build darwin
+#module effects_test
+
+#import "std:testing"
+#import "trame:draw"
+#import "trame:render"
+
+@(private = "file")
+metal_begin :: proc(f: ^Fx) {
+	draw.begin_frame(&f.dc, {f32(SIZE.x), f32(SIZE.y)})
+	render.frame_begin(&f.r, {0, 0, 0, 1})
+}
+
+@(private = "file")
+metal_pixels :: proc(t: ^testing.T, f: ^Fx, passes: int) -> []u8 {
+	draw.end_frame(&f.dc)
+	render.frame_end(&f.r)
+	img := render.read_pixels(&f.r, context.temp_allocator)
+	if len(img) != SIZE.x * SIZE.y * 4 { testing.fail_now(t, "incomplete Metal frame") }
+	testing.expect_value(t, render.metal_effect_passes(&f.r), passes)
+	return img
+}
+
+@(private = "file")
+metal_pixel :: proc(t: ^testing.T, img: []u8, x, y: int, want: [3]int, tolerance: int = 2) {
+	at := (y * SIZE.x + x) * 4
+
+	for value, i in want {
+		got := int(img[at + i])
+		testing.expectf(t, abs(got - value) <= tolerance, "pixel ({}, {}), channel {}: got {}, want {}", x, y, i, got, value)
+	}
+
+	testing.expect_value(t, img[at + 3], u8(255))
+}
+
+@(test)
+metal_effects_offscreen :: proc(t: ^testing.T) {
+	for space in render.Blend_Space {
+		f: Fx
+		if !testing.expect(t, render.init_offscreen(&f.r, SIZE, space = space), render.init_failure_text(&f.r)) do return
+		defer render.destroy(&f.r)
+		draw.init(&f.dc, &f.r, &f.fonts)
+		defer draw.destroy(&f.dc)
+		dc     := &f.dc
+		base   := draw.srgb(f32(BASE.r) / 255, f32(BASE.g) / 255, f32(BASE.b) / 255)
+		bounds := draw.Rect {{16, 16}, {112, 112}}
+		table: [render.LUT_SIZE][4]u8
+
+		for &e, i in table {
+			e = {u8(255 - i), u8(i / 2), u8(min(i + 40, 255)), u8(i)}
+		}
+
+		texture := draw.lut_texture(&f.r, &table)
+		if !testing.expect(t, texture != 0, "Metal LUT texture") do return
+		defer render.destroy_texture(&f.r, texture)
+		lut := draw.filter_lut(texture)
+		dim := draw.filter_brightness(0.5)
+
+		metal_begin(&f)
+		draw.push_effects(dc, bounds, {alpha = 1, filters = {lut}})
+		draw.rect(dc, {{16, 16}, {64, 112}}, base)
+		half  := base
+		half.a = 0.5
+		draw.rect(dc, {{64, 16}, {96, 112}}, half)
+		draw.pop_layer(dc)
+		img := metal_pixels(t, &f, 2)
+		metal_pixel(t, img, 32, 64, {55, 60, 80})
+		// The LUT maps straight sRGB before the translucent source blends over black.
+		over: [3]int = {28, 30, 40}
+		if space == .Linear { over = { 38, 42, 57 } }
+		metal_pixel(t, img, 80, 64, over, 3)
+		metal_pixel(t, img, 104, 64, {0, 0, 0}, 0)
+		metal_pixel(t, img, 4, 4, {0, 0, 0}, 0)
+
+		metal_begin(&f)
+		draw.push_effects(dc, bounds, {alpha = 1, filters = {dim}})
+		draw.rect(dc, bounds, base)
+		draw.pop_layer(dc)
+		img = metal_pixels(t, &f, 1)
+		metal_pixel(t, img, 64, 64, {100, 60, 20})
+
+		// The final matrix runs in the layer composite. Reversing the order gives (155, 30, 60).
+		metal_begin(&f)
+		draw.push_effects(dc, bounds, {alpha = 1, filters = {lut, dim}})
+		draw.rect(dc, bounds, base)
+		draw.pop_layer(dc)
+		img = metal_pixels(t, &f, 2)
+		metal_pixel(t, img, 64, 64, {28, 30, 40})
+
+		metal_begin(&f)
+		draw.push_effects(dc, bounds, {alpha = 1, filters = {dim, lut}})
+		draw.rect(dc, bounds, base)
+		draw.pop_layer(dc)
+		img = metal_pixels(t, &f, 3)
+		metal_pixel(t, img, 64, 64, {155, 30, 60})
+
+		// A real image behind a rounded clip exercises the viewer's texture path.
+		photo := render.create_texture_rgba(&f.r, 1, 1, false)
+		if !testing.expect(t, photo != 0) do return
+		defer render.destroy_texture(&f.r, photo)
+		render.update_texture_rgba(&f.r, photo, 0, 0, 1, 1, {200, 120, 40, 255})
+		metal_begin(&f)
+		draw.rect(dc, bounds, draw.WHITE)
+		draw.push_clip_rounded(dc, bounds, {24, 24, 24, 24})
+		draw.push_effects(dc, bounds, {alpha = 1, filters = {dim}})
+		draw.image(dc, photo, bounds)
+		draw.pop_layer(dc)
+		draw.pop_clip(dc)
+		img = metal_pixels(t, &f, 1)
+		metal_pixel(t, img, 64, 64, {100, 60, 20})
+		metal_pixel(t, img, 17, 17, {255, 255, 255}, 0)
+
+		// BT.601 on the pixel from the photo editor regression.
+		gray := draw.filter_matrix({
+				0.299, 0.587, 0.114, 0, 0,
+				0.299, 0.587, 0.114, 0, 0,
+				0.299, 0.587, 0.114, 0, 0,
+				0, 0, 0, 1, 0,
+			})
+		render.update_texture_rgba(&f.r, photo, 0, 0, 1, 1, {135, 99, 107, 255})
+		metal_begin(&f)
+		draw.push_effects(dc, bounds, {alpha = 1, filters = {gray}})
+		draw.image(dc, photo, bounds)
+		draw.pop_layer(dc)
+		img = metal_pixels(t, &f, 1)
+		metal_pixel(t, img, 64, 64, {111, 111, 111}, 1)
+
+		metal_begin(&f)
+		draw.push_effects(dc, bounds, {alpha = 1, filters = {lut}})
+		draw.rect(dc, bounds, base)
+		draw.push_effects(dc, {{32, 40}, {80, 88}}, {alpha = 1, filters = {dim}})
+		draw.rect(dc, {{32, 40}, {80, 88}}, base)
+		draw.pop_layer(dc)
+		draw.rect(dc, {{40, 48}, {56, 64}}, draw.WHITE)
+		draw.pop_layer(dc)
+		img = metal_pixels(t, &f, 3)
+		metal_pixel(t, img, 24, 64, {55, 60, 80})
+		metal_pixel(t, img, 64, 64, {155, 30, 60})
+		metal_pixel(t, img, 48, 56, {0, 127, 255})
+
+		for &e, i in table { e = { u8(i), u8(255 - i), u8(i), u8(i) } }
+
+		draw.lut_texture_update(&f.r, texture, &table)
+		metal_begin(&f)
+		draw.push_clip(dc, {{32, 32}, {96, 96}})
+		draw.push_effects(dc, bounds, {alpha = 0.5, filters = {lut}})
+		draw.rect(dc, bounds, base)
+		draw.rect(dc, {{48, 48}, {80, 80}}, draw.WHITE)
+		draw.pop_layer(dc)
+		draw.pop_clip(dc)
+		draw.rect(dc, {{32, 32}, {48, 48}}, draw.WHITE)
+		img = metal_pixels(t, &f, 2)
+		metal_pixel(t, img, 24, 64, {0, 0, 0}, 0)
+		metal_pixel(t, img, 40, 40, {255, 255, 255}, 0)
+		half_white := space == .Linear ?188: 128
+		metal_pixel(t, img, 64, 64, {half_white, 0, half_white})
+		over = {100, 68, 20}
+		if space == .Linear { over = { 146, 98, 26 } }
+		metal_pixel(t, img, 40, 64, over, 3)
+
+		metal_begin(&f)
+		draw.rect(dc, bounds, base)
+		img = metal_pixels(t, &f, 0)
+		metal_pixel(t, img, 64, 64, BASE)
+	}
+}

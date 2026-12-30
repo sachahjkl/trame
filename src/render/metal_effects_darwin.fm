@@ -1,0 +1,251 @@
+#module render
+
+api :: #import "std:sys/darwin/metal"
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+
+// Counts filter and layer dispatches, excluding uploads, ordinary foreground runs and output conversion.
+metal_effect_passes :: proc(r: ^Renderer) -> int { return r.metal.effect_passes }
+
+@(private)
+metal_image_drop :: proc(image: ^rawptr) {
+	api.objc_release(image^)
+	image^ = nil
+}
+
+@(private)
+metal_effect_drop :: proc(r: ^Renderer) {
+	metal_image_drop(&r.metal.frame_command)
+	metal_image_drop(&r.metal.frame_image)
+}
+
+@(private)
+metal_layer_slot :: proc(r: ^Renderer, t: Texture) -> ^rawptr {
+	if t <= 0 || int(t) >= r.textures.count do return nil
+	td := &r.textures.data[int(t)]
+	if td.kind != .Target || td.metal_export != 0 do return nil
+	return &td.metal_image
+}
+
+@(private)
+metal_upload :: proc(r: ^Renderer, size: [2]int, format: uint, stride: int, data: rawptr) -> rawptr {
+	if !metal_size_valid(size) do return nil
+	texture := metal_make_texture(r, size, 3, format)
+	if texture == nil do return nil
+	region := api.Region {0, 0, 0, uint(size.x), uint(size.y), 1}
+	metal_replace_region(texture, metal_selector("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"), region, 0, data, uint(stride))
+	r.stats.upload_bytes += stride * size.y
+	return texture
+}
+
+@(private)
+METAL_RGBA32_FLOAT :: 125
+
+@(private)
+metal_surface :: proc(r: ^Renderer, f: ^Frame_Data, target: int) -> (s: Cr, slot: ^rawptr) {
+	s.r, s.f, s.target = r, f, target
+	if target == 0 {
+		s.w, s.h = r.size.x, r.size.y
+		s.g      = cr_globals(r, r.space, f.subpixel)
+		return s, &r.metal.frame_image
+	}
+	if target < 0 || target > len(f.layers) do return s, nil
+	layer   := f.layers[target - 1]
+	s.w, s.h = layer.size.x, layer.size.y
+	s.origin = {int(layer.origin.x), int(layer.origin.y)}
+	s.g      = cr_globals(r, layer.space, false)
+	return s, metal_layer_slot(r, layer.tex)
+}
+
+// CPU writes must never replace pixels that an earlier dispatch still reads.
+@(private)
+metal_paint_run :: proc(s: Cr, slot: ^rawptr, batches: []Batch) -> bool {
+	if len(batches) == 0 && slot^ != nil do return true
+	s    := s
+	r    := s.r
+	size := [2]int {s.w, s.h}
+	if !metal_size_valid(size) do return false
+	heap    := os.heap_allocator()
+	initial := s.target == 0 && slot^ == nil
+	if initial {
+		s.px = collections.to_slice(&r.cpu.frame)
+		if len(s.px) != s.w * s.h do return false
+	} else {
+		s.px = memory.make_slice([4]f32, s.w * s.h, heap) or { return false }
+	}
+	defer if !initial { memory.free(s.px, heap) }
+	if len(batches) > 0 {
+		s.batches, s.rows, s.exact = batches, {0, s.h}, true
+		cr_paint_band(&s)
+		if !s.exact { r.cpu.exact = false }
+	}
+	image := metal_upload(r, size, METAL_RGBA32_FLOAT, s.w * 16, raw_data(s.px))
+	if image == nil do return false
+	if slot^ == nil { slot^ = image; return true }
+	defer api.objc_release(image)
+	linear := u32(s.g.space == u32(Blend_Space.Linear))
+	params := Metal_Kernel {opacity = 1, src_linear = linear, dst_linear = linear, clip = {0, 0, i32(s.w), i32(s.h)}}
+	return metal_kernel_encode(&r.metal, image, slot^, nil, nil, &params)
+}
+
+@(private)
+metal_filter :: proc(r: ^Renderer, pass: ^Pass) -> bool {
+	src := metal_layer_slot(r, pass.src.tex)
+	dst := metal_layer_slot(r, pass.dst.tex)
+	if src == nil || dst == nil || src == dst || pass.src.size != pass.dst.size do return false
+	size := pass.dst.size
+	if !metal_size_valid(size) do return false
+	if src^ == nil && !metal_paint_run({ .r, w = size.x, h = size.y, target = 1 }, src, nil) do return false
+	params := Metal_Kernel {src_linear = u32(pass.flags & PASS_IN_LINEAR != 0), dst_linear = u32(pass.flags & PASS_OUT_LINEAR != 0)}
+	lut: rawptr
+	if pass.mode == .Lut {
+		t := int(pass.src2.tex)
+		if t <= 0 || t >= r.cpu.texels.count || t >= r.textures.count do return false
+		td    := &r.textures.data[t]
+		bytes := r.cpu.texels.data[t]
+		if td.kind != .Data || td.data_format != .RGBA8 || td.w != LUT_SIZE || td.h != 1 || len(bytes) != LUT_SIZE * 4 do return false
+		lut = metal_upload(r, {LUT_SIZE, 1}, 70, LUT_SIZE * 4, raw_data(bytes)) // RGBA8Unorm
+		if lut == nil do return false
+		params.mode = 1
+	} else if pass.mode == .Color {
+		params.mode, params.count, params.matrices = 2, u32(pass.matrix_count), pass.matrices
+	} else { return false }
+	defer api.objc_release(lut)
+	metal_image_drop(dst)
+	dst^ = metal_make_texture(r, size, 3, METAL_RGBA32_FLOAT)
+	if !metal_kernel_encode(&r.metal, src^, dst^, lut, nil, &params) do return false
+	r.metal.effect_passes += 1
+	return true
+}
+
+@(private)
+metal_layer_draw :: proc(s: ^Cr, slot, source: ^rawptr, b: Batch, inst: ^Rect_Inst) -> bool {
+	r    := s.r
+	size := [2]int {int(inst.dst.z - inst.dst.x), int(inst.dst.w - inst.dst.y)}
+	if !metal_size_valid(size) || source == slot do return false
+	if source^ == nil && !metal_paint_run({ .r, w = size.x, h = size.y, target = 1 }, source, nil) do return false
+	if !metal_paint_run(s^, slot, nil) do return false
+	params := Metal_Kernel {
+		src_linear = u32(inst.flags & FLAG_TEX_SRGB == 0), dst_linear = u32(s.g.space == u32(Blend_Space.Linear)),
+		opacity = inst.colors[0].a, origin = {i32(inst.dst.x) - i32(s.origin.x), i32(inst.dst.y) - i32(s.origin.y)},
+	}
+
+	for v, i in cr_scissor(s, b.clip) { params.clip[i] = i32(v) }
+
+	if inst.flags & FLAG_MATRIX != 0 {
+		at := int(inst.aux)
+		if at >= len(s.f.grads) do return false
+		n := int(s.f.grads[at].x)
+		if n < 1 || n > MAX_COLOR_MATRICES || at + 1 + 5 * n > len(s.f.grads) do return false
+		params.count = u32(n)
+
+		for k in 0..<n {
+			rows := s.f.grads[at + 1 + k * 5:][:5]
+
+			for i in 0..<4 {
+				for j in 0..<4 { params.matrices[k][i * 5 + j] = rows[i][j] }
+
+				params.matrices[k][i * 5 + 4] = rows[4][i]
+			}
+		}
+	}
+	mask: rawptr
+	if inst.clip != 0 {
+		heap     := os.heap_allocator()
+		coverage := memory.make_slice_non_zeroed(f32, size.x * size.y, heap) or { return false }
+		defer memory.free(coverage, heap)
+
+		for y in 0..<size.y {
+			for x in 0..<size.x {
+				coverage[y * size.x + x] = cr_clip_coverage(s, {inst.dst.x + f32(x) + 0.5, inst.dst.y + f32(y) + 0.5}, inst.clip)
+			}
+		}
+
+		mask = metal_upload(r, size, 55, size.x * 4, raw_data(coverage)) // R32Float
+		if mask == nil do return false
+	}
+	defer api.objc_release(mask)
+	if !metal_kernel_encode(&r.metal, source^, slot^, nil, mask, &params) do return false
+	r.metal.effect_passes += 1
+	return true
+}
+
+@(private)
+metal_record_layers :: proc(r: ^Renderer, f: ^Frame_Data) -> bool {
+	if r.metal.frame_command == nil {
+		command := api.object(r.metal.queue, metal_selector("commandBuffer"))
+		if command == nil do return false
+		r.metal.frame_command = metal_retain(command)
+	}
+
+	for i := 0; i < len(f.batches); {
+		b := f.batches[i]
+		i += 1
+		if b.op != 0 {
+			if b.op < 0 || b.op > len(f.ops) do return false
+			op := &f.ops[b.op - 1]
+			if op.kind == .Clear {
+				if dst := metal_layer_slot(r, op.dst); dst != nil { metal_image_drop(dst) }
+			} else if op.kind == .Pass {
+				if !metal_filter(r, &op.pass) do return false
+			}
+			continue
+		}
+		if b.count == 0 do continue
+		s, slot := metal_surface(r, f, b.target)
+		if slot == nil do continue
+		source := metal_layer_slot(r, b.image)
+		if source == nil {
+			first := i - 1
+
+			for i < len(f.batches) {
+				next := f.batches[i]
+				if next.op != 0 || next.target != b.target || metal_layer_slot(r, next.image) != nil do break
+				i += 1
+			}
+
+			if !metal_paint_run(s, slot, f.batches[first:i]) do return false
+			continue
+		}
+		// Rectangle draws share the previous image binding. Split at each layer instance.
+		if b.first < 0 || b.count < 0 || b.first > len(f.insts) - b.count do return false
+		run := b
+		end := b.first + b.count
+
+		for j := b.first; j < end; j += 1 {
+			inst := &f.insts[j]
+			if inst.flags & FLAG_LAYER == 0 do continue
+			run.count = j - run.first
+			if run.count > 0 && !metal_paint_run(s, slot, { run }) do return false
+			if !metal_layer_draw(&s, slot, source, b, inst) do return false
+			run.first = j + 1
+		}
+
+		run.count = end - run.first
+		if run.count > 0 && !metal_paint_run(s, slot, { run }) do return false
+	}
+
+	root, slot := metal_surface(r, f, 0)
+	return metal_paint_run(root, slot, nil)
+}
+
+@(private)
+metal_effect_submit :: proc(r: ^Renderer, frame: Frame_Data) {
+	f      := frame
+	active := r.metal.frame_command != nil
+
+	for layer in f.layers {
+		if metal_layer_slot(r, layer.tex) != nil { active = true; break }
+	}
+
+	if !active {
+		for b in f.batches {
+			if metal_layer_slot(r, b.image) != nil { active = true; break }
+		}
+	}
+	if !active { r.cpu.exact = r.cpu.exact && cpu_raster_frame(r, f); return }
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+	if !metal_record_layers(r, &f) { r.cpu.exact, r.metal.effect_failed = false, true }
+}
