@@ -404,6 +404,10 @@ Test a different foreground colour after each Finder event. A cached image canno
 The WindowServer test remains independent: the renderer can capture a frame without displaying it.
 
 Package one signed application. Test a copy from the mounted disk image after detaching it.
+After signature verification, compare the installed Info.plist and main executable with the signed staging bundle.
+Use the executable name from the packaging inputs. Require regular files and reject links along the bundle paths.
+This binds the installed bundle identifier, version and executable to the signed application without starting it.
+Record the verified identity in the installation test log before any installed launch.
 Give the installed window check its own fresh profile, including when an argument selects Atelier's workspace.
 Set `HOME` and `CFFIXED_USER_HOME` to the same private directory so both POSIX and Foundation use the profile.
 Keep temporary files and each XDG folder under that profile. Keep it separate from the direct executable check's profile.

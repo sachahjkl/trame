@@ -94,6 +94,8 @@ Trame checks the bytes after signing and again after installation when you use `
 On an isolated `macos-26` runner, add `-install-test` to verify and mount the image read-only.
 The command checks the `Applications` link and copies the app into a private, temporary `Applications` directory.
 It detaches the image before checking the installed copy's signature.
+The installed `Info.plist` and main executable must be regular files and match the signed staging bundle byte for byte.
+The installation test logs `Verified installed DMG identity` with the bundle identifier, version and executable name before launch.
 
 Use `-launch-test:<argument>` to include the installation test and run the installed executable after detachment.
 This option requires a GitHub Actions runner on macOS 26. It passes one argument to the installed executable.
