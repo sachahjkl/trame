@@ -151,6 +151,8 @@ Host :: struct {
 	rest_frame:  proc(h: ^Host), // from the system's loop, no step of a resize to show: the program's whole frame. nil: this window's
 	after_frame: proc(h: ^Host), // the picture is out (or held): what the program does between two frames. Not after a frame that found its window closed
 
+	picture_submitted: bool, // Only during after_frame: an accepted window presentation or an offscreen GPU submission.
+
 	failure: Open_Failure, // why the last host_open failed (open_error)
 	frames:  Frame_Ring, // the last pictures' times, in every build (frame_stats)
 	slept:   bool, // the loop slept before this frame (hosts_wait)
@@ -570,12 +572,18 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 			at_once = h.drawable_pace.at_once
 		}
 	}
-	host_picture(h, events, read_at, at_once, shown, paint_req || inner, woken)
+	submitted := host_picture(h, events, read_at, at_once, shown, paint_req || inner, woken)
 	if h.window_title_pending {
 		h.window_title_pending = false
 		platform.set_title(h.win, h.window_title.? or_else "")
 	}
-	if h.after_frame != nil { h.after_frame(h) }
+	// Both set_title and the hook can run another frame on this host.
+	if h.after_frame != nil {
+		previous := h.picture_submitted
+		h.picture_submitted = submitted
+		defer h.picture_submitted = previous
+		h.after_frame(h)
+	}
 	if !inner { ui.drag_out_run(&h.state) }
 	if !inner && ui.file_tree_drag_pending(&h.state) {
 		drag := Host_File_Tree_Drag {host = h, temp = memory.growing_arena_make(os.page_allocator())}
@@ -799,7 +807,7 @@ host_event_build :: proc(h: ^Host, size: Vec2, events: []platform.Event, dt: f32
 
 @(private)
 // `shown`: the last picture was shown (else this frame reads and builds, and draws nothing).
-host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_Instant, at_once, shown, paint, woken: bool) {
+host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_Instant, at_once, shown, paint, woken: bool) -> (submitted: bool) {
 	sh := h.shared
 	r  := &sh.r
 	render.surface_scope(r, &h.surface)
@@ -934,12 +942,16 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	_ = base.trace_end(h.tracer, "host.draw_frame", "host")
 	t_present      := time.monotonic_now()
 	presents, _, _ := render.present_totals(r)
+	submissions: u64
+	if h.win.offscreen { submissions = render.submitted_frames(r) }
 	platform.frame_shown_ask(h.win) // (with the picture's commit)
 	_ = base.trace_begin(h.tracer, "host.present", "host")
 	render.frame_end(r, h.paced && !at_once)
 	_ = base.trace_end(h.tracer, "host.present", "host")
+	after, _, _ := render.present_totals(r)
+	submitted    = h.win.offscreen ?render.submitted_frames(r) != submissions: after != presents
 	// (nothing presented: nothing changed on screen, or no image. The word would come with a later commit, or never)
-	if after, _, _ := render.present_totals(r); after == presents {
+	if after == presents {
 		if metal_window {
 			h.drawable_owed = true
 			return
@@ -958,6 +970,7 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	h.times = {draw = time.monotonic_diff(t_draw, t_present), present = time.monotonic_since(t_present)}
 	h.shown = h.win.size
 	frame_record(&h.frames, h)
+	return
 }
 
 @(private = "file")

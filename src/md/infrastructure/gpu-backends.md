@@ -411,6 +411,17 @@ The offscreen test exercises Metal in the AppKit plan and Vulkan on Linux. On Wi
 requires Direct3D 12 on WARP. A silent switch to Vulkan leaves the Direct3D 12 submission path untested.
 Run the Vulkan-only Windows configuration to check Vulkan there.
 
+## Reporting the main picture to a Host
+
+Inspecteur, Plume and Ardoise need to distinguish a submitted picture from a call to `after_frame`.
+A window counts an accepted presentation, including a successful CPU `show_pixels` during startup.
+An offscreen target has no presentation, so use its final GPU submission instead. Compare the counters
+around `frame_end` while the main surface is bound, before a popup can submit its own picture.
+Neither result proves GPU completion or display. Frame timings and pacing have separate purposes.
+
+Keep the result local across the native title change, which can run another frame. Expose it only
+inside `after_frame` and restore the caller's value when a nested callback returns.
+
 ## Refused
 
 - **SDL's GPU API.** It would take the same SPIR-V and DXIL, but it wants an `SDL_Window` over our own windows, and it
