@@ -7,7 +7,9 @@ net :: #import "std:net/address"
 #import "std:os"
 #import "std:strings"
 time :: #import "std:temporal"
-thread :: #import "std:threads"
+#import "std:sync"
+host :: #import "trame:host"
+#import "trame:ui"
 #import "trame:signing"
 fixture :: #import "trame:testkit/update_fixture"
 #import "trame:update"
@@ -18,7 +20,7 @@ VERSION :: "1.0.0"
 MANIFEST :: "update-macos-arm64.json"
 IMAGE :: "hello-1.0.0-macos-arm64.dmg"
 
-// The server runs on the fixture's main thread. The production worker makes all requests.
+// The fixture serves the files. The production worker makes all requests.
 serve :: proc(listener: socket.Tcp_Listener, name: string, body: []byte) -> bool {
 	limit :: 15 * time.Second // Loopback can wait for the worker to hash a debug build.
 	ready, err := socket.poll_readable(listener.handle, limit)
@@ -63,7 +65,13 @@ exercise :: proc(scenario, path, current: string) -> string {
 	defer socket.listener_close(&listener)
 	if socket.listener_set_nonblocking(&listener, true) != .None do return "cannot bound accept"
 	address := socket.tcp_local_address(listener) or { return "cannot find the loopback port" }
-	worker  := update.updater_start({.product, .current, folder = fmt.temp("http://127.0.0.1:{}/", address.port)})
+	news: sync.Futex
+	notify :: proc(data: rawptr) {
+		news := (^sync.Futex)(data)
+		_     = news.add(1, .Release)
+		sync.futex_signal(news)
+	}
+	worker := update.updater_start({.product, .current, folder = fmt.temp("http://127.0.0.1:{}/", address.port), news = notify, user = &news})
 	defer update.updater_stop(worker)
 	update.check_now(worker)
 	if !serve(listener, MANIFEST, manifest) || !serve(listener, MANIFEST + ".sig", transmute([]byte) signature) {
@@ -75,11 +83,10 @@ exercise :: proc(scenario, path, current: string) -> string {
 	start     := time.monotonic_now()
 	// Mounting and checking the disk image takes longer than a local HTTP request.
 	INSTALL_LIMIT :: time.Minute
-	// Observe worker transitions without a busy loop.
-	STATUS_INTERVAL :: 10 * time.Millisecond
 
 	for time.monotonic_since(start) < INSTALL_LIMIT {
-		status := update.status(worker)
+		generation := news.load(.Acquire)
+		status     := update.status(worker)
 		if status.failed {
 			if scenario == "manifest" && !status.install && status.result == update.error_text(.Bad_Signature) do return ""
 			if requested && status.install && status.phase == .Available {
@@ -98,10 +105,36 @@ exercise :: proc(scenario, path, current: string) -> string {
 			requested = true
 			if !serve(listener, IMAGE, data) do return "disk image request failed"
 		}
-		thread.sleep(STATUS_INTERVAL)
+		remaining := INSTALL_LIMIT - time.monotonic_since(start)
+		if remaining > 0 { _ = sync.futex_wait_with_timeout(&news, generation, remaining) }
 	}
 
 	return fmt.temp("Hello update timed out in phase {}", update.status(worker).phase)
+}
+
+run_previous_hello :: proc(probe: update_probe.Probe, start: time.Monotonic_Instant) -> bool {
+	// Use a normal window with enough foreground detail for the shared Metal pixel comparison.
+	build :: proc(_: ^host.Host, _: host.Vec2) {
+		em := ui.font_size()
+		if ui.column() {
+			ui.spacer(ui.px(em))
+			ui.label("Hello from Trame 0.9.9")
+			ui.spacer(ui.px(em))
+			_ = ui.button("update", "Hello update fixture", o = {intent = .Primary})
+		}
+	}
+
+	install :: proc() -> string { return exercise(os.args[1], os.args[2], os.args[3]) }
+	// The executable must know its version before the replacement changes the plist at its path.
+	PREVIOUS_VERSION :: "0.9.9"
+	// Use the same client size as the replacement so the sample grid sees comparable detail.
+	WINDOW_SIZE :: [640, 400]
+	shared: host.Shared
+	window: host.Host
+	if ui.chores() == nil || !host.host_open(&window, &shared, { title = "Hello, Trame 0.9.9", size = WINDOW_SIZE }, build) do return false
+	window.background = ui.theme_lookup(&shared.theme, {}, "background")
+	released         := update_probe.run_overlap(&window, probe, PREVIOUS_VERSION, start, install)
+	return host.host_close(&window, update_probe.EXIT_LIMIT) && released
 }
 
 main :: proc() -> int {
@@ -118,25 +151,12 @@ main :: proc() -> int {
 	start   := time.monotonic_now()
 	install := os.args[1] == "install"
 	if len(os.args) != (INSTALL_ARGUMENTS if install else SCENARIO_ARGUMENTS) do return 1
-	proof := ""
 	if install {
-		// Read the old executable and bundle metadata before the swap changes the path on disk.
-		PREVIOUS_VERSION :: "0.9.9"
 		probe, valid = update_probe.validate(os.args[4], os.args[5], true)
-		if !valid do return 1
-		proof = update_probe.startup_proof(probe, PREVIOUS_VERSION)
-		if proof == "" {
-			_ = os.write_standard_error("cannot identify the previous Hello executable\n")
-			return 1
-		}
+		return 0 if valid && run_previous_hello(probe, start) else 1
 	}
 	if why := exercise(os.args[1], os.args[2], os.args[3]); why != "" {
 		_ = os.write_standard_error(fmt.temp("{}\n", why))
-		return 1
-	}
-	if install && (!update_probe.publish(probe, update_probe.PREVIOUS_REPORT, proof) ||
-		!update_probe.await_release(probe, start, update_probe.INSTALL_PROCESS_LIMIT)) {
-		_ = os.write_standard_error("cannot complete the previous Hello overlap gate\n")
 		return 1
 	}
 	return 0

@@ -1,0 +1,91 @@
+#+build darwin
+#module update_probe
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+
+Profile_Watch :: struct { queue, descriptor: i32 }
+
+// Register before reading any marker so a rename between the read and wait cannot be lost.
+// The optional child is the controller's direct child, whose exit must also interrupt the wait.
+watch_profile :: proc(directory: string, child: i32 = 0) -> (Profile_Watch, bool) {
+	name       := strings.clone_to_cstring(directory, context.temp_allocator) or { return {}, false }
+	descriptor := darwin.open(name, darwin.O_RDONLY | darwin.O_DIRECTORY | darwin.O_CLOEXEC)
+	if descriptor < 0 do return {}, false
+	queue := darwin.kqueue()
+	if queue < 0 {
+		_ = darwin.close(descriptor)
+		return {}, false
+	}
+	watch := Profile_Watch {queue, descriptor}
+	// XNU sys/event.h: watch directory entries and detect removal of the watched directory.
+	VNODE_FILTER :: i16(-4)
+	NOTE_DELETE :: u32(0x01)
+	NOTE_WRITE :: u32(0x02)
+	NOTE_RENAME :: u32(0x20)
+	changes := [2]darwin.Kevent64 {
+		{ident = u64(descriptor), filter = VNODE_FILTER, flags = darwin.EV_ADD | darwin.EV_CLEAR,
+			fflags = NOTE_WRITE | NOTE_DELETE | NOTE_RENAME},
+		{ident = u64(child), filter = darwin.EVFILT_PROC, flags = darwin.EV_ADD, fflags = darwin.NOTE_EXIT},
+	}
+	change_count := i32(len(changes)) if child > 0 else 1
+	if darwin.fcntl(queue, darwin.F_SETFD, darwin.FD_CLOEXEC) != 0 ||
+	darwin.kevent64(queue, &changes[0], change_count, nil, 0, 0, nil) != 0 {
+		close_profile_watch(watch)
+		return {}, false
+	}
+	return watch, true
+}
+
+close_profile_watch :: proc(watch: Profile_Watch) {
+	_ = darwin.close(watch.queue)
+	_ = darwin.close(watch.descriptor)
+}
+
+wait_change :: proc(watch: Profile_Watch, remaining: time.Duration) -> bool {
+	if remaining <= 0 do return false
+	seconds := remaining / time.Second
+	timeout := darwin.Timespec {tv_sec = i64(seconds), tv_nsec = i64(remaining % time.Second)}
+	event: darwin.Kevent64
+	count := darwin.kevent64(watch.queue, nil, 0, &event, 1, 0, &timeout)
+	if count < 0 do return darwin.__error()^ == darwin.EINTR
+	return count == 1 && event.flags & darwin.EV_ERROR == 0
+}
+
+Gate_State :: enum { Pending, Granted, Failed }
+
+@(private)
+profile_active :: proc(probe: Probe) -> bool {
+	cancel := fmt.temp("{}/{}", probe.directory, CANCEL)
+	_, err := os.lstat(cancel, Allocator {})
+	return err == .Not_Found && os.is_dir(probe.directory)
+}
+
+gate_state :: proc(probe: Probe, marker: string) -> Gate_State {
+	if !profile_active(probe) do return .Failed
+	// A release cannot stand in for permission to install or for a pump request.
+	if marker != RELEASE {
+		if _, early := os.lstat(fmt.temp("{}/{}", probe.directory, RELEASE), Allocator {}); early != .Not_Found do return .Failed
+	}
+	bytes, err := os.read_entire_file(fmt.temp("{}/{}", probe.directory, marker), context.temp_allocator)
+	if err == .None {
+		return .Granted if string(bytes) == fmt.temp("{}\n", probe.challenge) else .Failed
+	}
+	return .Pending if err == .Not_Found else .Failed
+}
+
+await_gate :: proc(probe: Probe, watch: Profile_Watch, marker: string, start: time.Monotonic_Instant, limit: time.Duration) -> bool {
+	for remaining := limit - time.monotonic_since(start); remaining > 0; remaining = limit - time.monotonic_since(start) {
+		switch gate_state(probe, marker) {
+		case .Granted: return true
+		case .Failed: return false
+		case .Pending:
+			if !wait_change(watch, remaining) do return false
+		}
+	}
+
+	return false
+}

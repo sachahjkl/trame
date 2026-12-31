@@ -1,0 +1,153 @@
+#+build darwin
+#module update_probe
+
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+time :: #import "std:temporal"
+#import "trame:host"
+#import "trame:platform"
+#import "trame:render"
+#import "trame:ui"
+
+@(private) Overlap_Phase :: enum { Waiting, Respond, Released, Failed }
+
+@(private)
+Overlap :: struct {
+	probe:   Probe,
+	version: string,
+	start:   time.Monotonic_Instant,
+	limit:   time.Duration,
+	wake:    platform.Wake_Target,
+	matched, boxes: int,
+	submitted:      u64,
+	install:        proc() -> string,
+	phase: Atomic(Overlap_Phase),
+}
+
+// The caller opens the host and starts the chores before entering the interface loop.
+run_overlap :: proc(h: ^host.Host, probe: Probe, version: string, start: time.Monotonic_Instant, install: proc() -> string = nil) -> bool {
+	// Match the display allowance of Hello's stand-alone check.
+	FIRST_PICTURE_LIMIT :: 10 * time.Second
+	// The pixel check does not post an AppKit event. Allow two refreshes at 60 Hz between reads.
+	PICTURE_FEEDBACK_MS :: 33
+	wake := platform.wake_target_acquire(h.win)
+	if wake == nil do return false
+	work := Overlap {
+		.probe, .version, .start, .wake, .install,
+		limit = INSTALL_PROCESS_LIMIT if install != nil else FIRST_PICTURE_LIMIT + EXIT_LIMIT,
+	}
+	picture_start   := time.monotonic_now()
+	queued, replied := false, false
+	defer if !queued { platform.wake_target_release(wake) }
+	_ = render.metal_window_check(&h.shared.r)
+	host.host_show(h)
+
+	for {
+		// Read before pumping. A request received during this turn needs another turn.
+		phase := work.phase.load(.Acquire)
+		host.host_frame(h)
+		if platform.is_closed(h.win) || (queued && (!platform.is_window_visible(h.win) || platform.is_minimized(h.win))) {
+			// A worker can still own the transaction. Do not return through its borrowed state.
+			if queued do os.exit(1)
+			return false
+		}
+		switch phase {
+		case .Failed: return false
+		case .Released: return install == nil || replied
+		case .Respond:
+			if !replied {
+				// Cancellation can end this loop before the reply worker starts.
+				reply := memory.new(Probe, os.heap_allocator()) or { os.exit(1) }
+				reply^ = probe
+				if !ui.chore_submit(overlap_reply, reply, { on_drop = overlap_reply_discard }) {
+					overlap_reply_discard(reply)
+					os.exit(1)
+				}
+				replied = true
+			}
+		case .Waiting:
+		}
+
+		remaining := work.limit - time.monotonic_since(start)
+		if !queued {
+			remaining    = min(remaining, FIRST_PICTURE_LIMIT - time.monotonic_since(picture_start))
+			work.matched = render.metal_window_check(&h.shared.r)
+			work.submitted, _, _ = render.present_totals(&h.shared.r)
+			work.boxes = h.state.boxes_built
+			if remaining > 0 && work.matched > 0 && work.submitted > 0 && work.boxes > 0 &&
+			platform.is_window_visible(h.win) && !platform.is_window_occluded(h.win) {
+				if !ui.chore_submit(overlap_worker, &work) do return false
+				queued = true
+				continue
+			}
+		}
+		if remaining <= 0 {
+			if queued do os.exit(1)
+			return false
+		}
+		// The frame can drain a new wake after the first phase read.
+		if work.phase.load(.Acquire) != phase do continue
+		if due, wake_ms := host.hosts_due({ h }); !due {
+			timeout := max(1, int(time.duration_milliseconds(remaining)))
+			if wake_ms > 0 do timeout = min(timeout, wake_ms)
+			if !queued do timeout = min(timeout, PICTURE_FEEDBACK_MS)
+			platform.wait_event(h.win, timeout)
+			host.hosts_waited({h})
+		}
+	}
+}
+
+@(private)
+overlap_worker :: proc(data: rawptr) {
+	work := (^Overlap)(data)
+	wake := work.wake
+	defer platform.wake_target_release(wake)
+	why := overlap_exchange(work)
+	if why != "" { _ = os.write_standard_error(fmt.temp("Hello overlap: {}\n", why)) }
+	// No worker access to work follows this publication. The retained target can outlive the host.
+	work.phase.store(.Released if why == "" else .Failed, .Release)
+	platform.wake_target_signal(wake)
+}
+
+@(private)
+overlap_exchange :: proc(work: ^Overlap) -> string {
+	probe := work.probe
+	watch, watching := watch_profile(probe.directory)
+	if !watching do return "cannot watch the private profile"
+	defer close_profile_watch(watch)
+	if !profile_active(probe) do return "the controller canceled the private profile"
+	proof  := startup_proof(probe, work.version)
+	report := PREVIOUS_WINDOW if work.install != nil else REPORT
+	_ = os.write_standard_output(fmt.temp("hello: WindowServer matched {} foreground samples, {} submitted, {} boxes\n",
+			work.matched, work.submitted, work.boxes))
+	if !publish(probe, report, proof) do return "cannot publish the visible window proof"
+
+	gate_start, gate_limit := time.monotonic_now(), EXIT_LIMIT
+	if work.install != nil {
+		gate_start, gate_limit = work.start, work.limit
+		if !await_gate(probe, watch, ALLOW_INSTALL, gate_start, gate_limit) do return "the previous Hello did not receive permission to install"
+		if why := work.install(); why != "" do return why
+		if !publish(probe, PREVIOUS_REPORT, proof) do return "cannot publish the installation proof"
+		if !await_gate(probe, watch, CHECK_PUMP, gate_start, gate_limit) do return "the previous Hello did not receive a pump request"
+		// Enqueue the native wake before the UI can acknowledge the request. Wake again if it already drained it.
+		platform.wake_target_signal(work.wake)
+		work.phase.store(.Respond, .Release)
+		platform.wake_target_signal(work.wake)
+	}
+	if !await_gate(probe, watch, RELEASE, gate_start, gate_limit) do return "the Hello release gate was not granted"
+	if work.install == nil && os.remove(fmt.temp("{}/{}", probe.directory, REPORT)) != .None do return "cannot acknowledge the release"
+	return ""
+}
+
+@(private)
+overlap_reply :: proc(data: rawptr) {
+	probe := (^Probe)(data)^
+	defer overlap_reply_discard(data)
+	if !publish(probe, PUMP_REPLY, probe.challenge) do os.exit(1)
+}
+
+@(private)
+overlap_reply_discard :: proc(data: rawptr) {
+	memory.free((^Probe)(data), os.heap_allocator())
+}

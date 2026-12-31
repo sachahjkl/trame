@@ -7,7 +7,6 @@ fmt :: #import "std:format"
 #import "std:sys/darwin"
 time :: #import "std:temporal"
 strconv :: #import "std:text/strconv"
-thread :: #import "std:threads"
 toolbox :: #import "../../src/toolbox"
 setup :: #import "../../src/setup"
 #import "../../examples/hello/update_probe"
@@ -28,7 +27,7 @@ run_hello_update_test :: proc(root: string) -> string {
 	stage := os.make_directory_temp(applications, "trame-update-*", a) or { return "cannot stage the previous Hello release" }
 	defer _ = os.remove_all(stage)
 	source := join({stage, "hello"})
-	if !toolbox.formula_build_exe({ pkg = "tests/macos_update", out = source, .root },
+	if !toolbox.formula_build_exe({ pkg = "tests/macos_update", out = source, .root, link_native = true },
 		{dir = root, echo = true}) do return "cannot build the previous Hello executable"
 	resources := join({stage, "resources"})
 	if os.make_directory(resources) != .None || os.copy_file(join({ root, "LICENSE" }), join({ resources, "obsolete.txt" })) != .None {
@@ -65,7 +64,7 @@ check_hello_update :: proc(p: MacOS_Package, stage, applications, image, release
 
 	for scenario in cases {
 		if scenario == "install" {
-			if why = check_hello_overlap(app, binary, stage, p.id, p.version, image, release, name, before); why != "" do return
+			if why = check_hello_overlap(app, binary, stage, p.id, p.version, image, reference, release, name, before); why != "" do return
 			if why = macos_launch_test(app, stage, p.executable, "--check-display"); why != "" do return
 			environment, failure := toolbox.macos_test_environment(stage)
 			if failure != "" do return failure
@@ -96,13 +95,14 @@ hello_update_failure :: proc(why, cleanup: string) -> string {
 	return cleanup if why == "" else fmt.temp("{}; {}", why, cleanup)
 }
 
-check_hello_overlap :: proc(app, executable, stage, identifier, previous_version, image, release: string, name: cstring, before: darwin.File_Status) -> (why: string) {
+check_hello_overlap :: proc(app, executable, stage, identifier, previous_version, image, reference, release: string, name: cstring, before: darwin.File_Status) -> (why: string) {
 	a       := context.temp_allocator
 	profile := os.make_directory_temp(stage, update_probe.DIRECTORY_PREFIX + "*", a) or { return "cannot reserve the Hello overlap profile" }
 	defer if err := os.remove_all(profile); err != .None { why = hello_update_failure(why, "cannot remove the Hello overlap profile") }
 	resolved  := os.canonical_path(profile, a) or { return "cannot resolve the Hello overlap profile" }
 	profile    = resolved
 	challenge := fmt.temp("--Relance privée : {}", profile)
+	probe     := update_probe.Probe {directory = profile, .challenge, overlap = true}
 	start     := time.monotonic_now()
 	previous, spawn_error := os.process_start({command = {executable, "install", image, previous_version, profile, challenge}})
 	if spawn_error != .None do return fmt.temp("cannot start the previous Hello: {}", spawn_error)
@@ -118,19 +118,33 @@ check_hello_overlap :: proc(app, executable, stage, identifier, previous_version
 			why = hello_update_failure(why, fmt.temp("cannot reap the previous Hello child: {}", wait_error))
 		}
 	}
+	defer if why != "" && !update_probe.publish(probe, update_probe.CANCEL, challenge) {
+		why = hello_update_failure(why, "cannot cancel the Hello overlap gates")
+	}
+	watch, watching := update_probe.watch_profile(profile, previous.pid)
+	if !watching do return "cannot watch the Hello overlap profile and child"
+	defer update_probe.close_profile_watch(watch)
 
-	old_proof, old_failure := wait_hello_update_report(join({profile, update_probe.PREVIOUS_REPORT}), &previous, start, update_probe.INSTALL_PROCESS_LIMIT)
+	expected     := update_probe.proof_line(executable, identifier, previous_version, challenge, darwin.getpid(), previous.pid)
+	expected_old := fmt.temp("{}\n", expected)
+	old_window, window_failure := wait_hello_update_report(join({profile, update_probe.PREVIOUS_WINDOW}), &previous, watch, start, toolbox.PROGRAM_START_WAIT)
+	if window_failure != "" do return fmt.temp("previous Hello window: {}", window_failure)
+	if old_window != expected_old do return "the previous Hello reported unexpected window proof"
+	if why = check_hello_placement(app, reference, name, before, "before install"); why != "" do return
+	if why = hello_update_child_alive(&previous); why != "" do return
+	if !update_probe.publish(probe, update_probe.ALLOW_INSTALL, challenge) do return "cannot grant permission to install"
+
+	old_proof, old_failure := wait_hello_update_report(join({profile, update_probe.PREVIOUS_REPORT}), &previous, watch, start, update_probe.INSTALL_PROCESS_LIMIT)
 	if old_failure != "" do return fmt.temp("Hello install: {}", old_failure)
-	expected := update_probe.proof_line(executable, identifier, previous_version, challenge, darwin.getpid(), previous.pid)
-	if old_proof != fmt.temp("{}\n", expected) do return "the previous Hello reported unexpected installation proof"
+	if old_proof != expected_old do return "the previous Hello reported unexpected installation proof"
 	if why = check_hello_placement(app, release, name, before, "install"); why != "" do return
 	if why = hello_update_child_alive(&previous); why != "" do return
-	if !setup.launch(executable, { update_probe.OVERLAP_FLAG, profile, challenge }) do return "Launch Services refused the Hello overlap relaunch"
+	if why = request_hello_overlap(executable, probe, setup.launch); why != "" do return
 
 	// Preserve the startup allowance without extending the previous process's installation budget.
 	remaining      := update_probe.INSTALL_PROCESS_LIMIT - time.monotonic_since(start)
 	report         := join({profile, update_probe.REPORT})
-	proof, failure := wait_hello_update_report(report, &previous, time.monotonic_now(), min(remaining, toolbox.PROGRAM_START_WAIT))
+	proof, failure := wait_hello_update_report(report, &previous, watch, time.monotonic_now(), min(remaining, toolbox.PROGRAM_START_WAIT))
 	if failure != "" do return fmt.temp("Hello overlap relaunch: {}", failure)
 	// The last field is the PID. Match the entire report after parsing it, including the final newline.
 	delimiter := strings.last_index_byte(proof, ' ')
@@ -145,8 +159,14 @@ check_hello_overlap :: proc(app, executable, stage, identifier, previous_version
 	queue, watch_failure := toolbox.launch_exit_watch(pid)
 	if watch_failure != "" do return fmt.temp("replacement Hello: {}", watch_failure)
 	defer _ = darwin.close(queue)
+	if !update_probe.publish(probe, update_probe.CHECK_PUMP, challenge) do return "cannot request a native pump turn from the previous Hello"
+	remaining = update_probe.INSTALL_PROCESS_LIMIT - time.monotonic_since(start)
+	reply, reply_failure := wait_hello_update_report(join({profile, update_probe.PUMP_REPLY}), &previous, watch, time.monotonic_now(),
+		min(remaining, toolbox.PROGRAM_END_WAIT))
+	if reply_failure != "" do return fmt.temp("previous Hello pump: {}", reply_failure)
+	if reply != fmt.temp("{}\n", challenge) do return "the previous Hello reported an unexpected pump reply"
 	if why = hello_update_child_alive(&previous); why != "" do return
-	if err := os.write_entire_file(join({ profile, update_probe.RELEASE }), {}); err != .None do return "cannot release the Hello overlap gates"
+	if !update_probe.publish(probe, update_probe.RELEASE, challenge) do return "cannot release the Hello overlap gates"
 	end      := time.monotonic_now()
 	remaining = update_probe.INSTALL_PROCESS_LIMIT - time.monotonic_since(start)
 	state, wait_error := os.process_wait(&previous, max(0, min(remaining, toolbox.PROGRAM_END_WAIT)))
@@ -156,9 +176,17 @@ check_hello_overlap :: proc(app, executable, stage, identifier, previous_version
 	if status != 0 do return fmt.temp("the replacement Hello ended with wait status {}", status)
 	// A reused PID cannot acknowledge the gate in the challenge directory.
 	if _, err := os.lstat(report, Allocator {}); err != .Not_Found do return "the replacement Hello did not acknowledge the overlap gate"
-	_ = os.write_standard_output(fmt.temp("Hello update overlap at {}: {} (PID {}) and {} (PID {}), challenge {:q}\n",
+	_ = os.write_standard_output(fmt.temp("Hello update overlap at {}: {} (PID {}) and {} (PID {}) presented, previous pump replied, challenge {:q}\n",
 			executable, previous_version, previous.pid, RELEASE_VERSION, pid, challenge))
 	return ""
+}
+
+request_hello_overlap :: proc(executable: string, probe: update_probe.Probe, launch: proc(string, []string, string) -> bool) -> string {
+	if launch(executable, { update_probe.OVERLAP_FLAG, probe.directory, probe.challenge }, "") do return ""
+	// A refused request can still start a replacement. Give it a cancellation, never a successful release.
+	refused :: "Launch Services refused the Hello overlap relaunch"
+	if !update_probe.publish(probe, update_probe.CANCEL, probe.challenge) do return hello_update_failure(refused, "cannot cancel the Hello overlap gates")
+	return refused
 }
 
 hello_update_child_alive :: proc(child: ^os.Process) -> string {
@@ -168,13 +196,13 @@ hello_update_child_alive :: proc(child: ^os.Process) -> string {
 	return fmt.temp("the previous Hello exited before overlap verification (status {})", state.exit_code)
 }
 
-wait_hello_update_report :: proc(report: string, child: ^os.Process, start: time.Monotonic_Instant, limit: time.Duration) -> (string, string) {
-	for time.monotonic_since(start) < limit {
+wait_hello_update_report :: proc(report: string, child: ^os.Process, watch: update_probe.Profile_Watch, start: time.Monotonic_Instant, limit: time.Duration) -> (string, string) {
+	for remaining := limit - time.monotonic_since(start); remaining > 0; remaining = limit - time.monotonic_since(start) {
 		if why := hello_update_child_alive(child); why != "" do return "", why
 		bytes, err := os.read_entire_file(report, context.temp_allocator)
 		if err == .None do return string(bytes), ""
 		if err != .Not_Found do return "", fmt.temp("cannot read the Hello report: {}", err)
-		thread.sleep(update_probe.POLL_INTERVAL)
+		if !update_probe.wait_change(watch, remaining) do break
 	}
 
 	return "", "timed out waiting for the Hello report"

@@ -52,24 +52,25 @@ published bundle, verifying its signature and launching its display check from t
 
 After each refusal and the accepted exchange, reopen the installed path through `setup.launch`.
 Give each launch its own private profile and challenge. The reopened process reports its mapped executable,
-bundle identifier, version, parent and received challenge. The new Hello reports only after its display check
-and window teardown. A failure during shutdown must not leave a successful report.
+bundle identifier, version, parent and received challenge.
 Keep the launcher alive during verification so a direct child cannot masquerade as a LaunchServices start.
 An explicit open of the installed copy also needs its visible-window marker and a normal exit.
 
-For the accepted exchange, keep the direct child that installed the update alive at a release gate.
-The child publishes its compiled version and PID after the updater reports Installed. Verify the exchange and
-the signature while the child waits. Launch the replacement at the same path, then require a report with
-its own compiled version, a distinct PID, and the same challenge. A version from bundle metadata alone
-cannot distinguish the two executable images after an exchange.
-Use the package verifier with a deadline while the old process waits at the release gate.
+For the accepted exchange, open the previous Hello as an AppKit application. Require a Metal submission
+whose client pixels match its own WindowServer window. The controller checks that the original installation
+is still in place before it lets the update worker start. Keep AppKit pumping during the update.
+After Installed, verify the exchange and signature with a deadline before launching the replacement at the same path.
 
-Release the old child only after validating the replacement report and checking the child handle.
-Hold the replacement after display teardown until the controller can watch its exit by PID.
-Release both and require normal exits. The replacement removes its report when it sees the release.
-This acknowledgement prevents exit from a reused PID from counting as the replacement's exit.
-Bound the gates and only kill the direct child on failure.
-Do not require AppKit registration of the old child: it runs the updater without a window or an AppKit event loop.
+The replacement reports after its own WindowServer match and keeps its window open.
+Check both reports against the exact path and challenge, each compiled version and the two distinct PIDs.
+Watch the replacement's exit before releasing it. After its first render, wake the previous process through
+the native pump and require a reply after that pump processes another turn. A covered window can reply.
+Keep both windows open until the controller grants release. Require normal exits after window cleanup.
+The replacement removes its report when it accepts the release. Exit from a reused PID alone cannot pass.
+
+Keep the profile gates and updater on workers. Wait for directory changes with deadlines, and keep the interface
+on its native event pump. If the controller fails, including when Launch Services refuses the request, cancel the gates.
+Only the direct child can be killed. A replacement that started despite a refusal can exit through cancellation or its deadline.
 
 Run the placement checks separately. They exercise a replaced destination, a link and a changed signature
 without changing the real installation. Check the mapped executable and the sibling lock in native processes.

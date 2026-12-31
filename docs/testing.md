@@ -84,8 +84,14 @@ The container has no mountable filesystem.
 After packaging Hello, run `./build/trame desktop_tests update` on the same runner.
 The test reopens the private installation with `setup.launch` after each refused update and after the signed update.
 The reopened copy reports its executable path, bundle identifier, version, received argument and LaunchServices parent.
-A direct launch with the same arguments fails this check. The new copy reports only after WindowServer shows Hello.
-The test also opens the installed bundle explicitly, checks the visible window and requires a normal exit.
+A direct launch with the same arguments fails this check.
+Before the signed update starts, the previous Hello matches its submitted Metal frame against its WindowServer window.
+The replacement matches its own window, then the previous Hello answers a new AppKit wake request.
+Both windows stay open until the test releases them. The test requires two distinct process IDs and two normal exits.
+The test also opens the installed bundle explicitly and checks the visible window and normal exit.
+
+The \`macos_hello_overlap_\` tests in \`tools/trame\` check the profile gates without opening a window.
+They cover a refused launch that produced a report, a release with a different challenge, and cancellation before exit.
 
 ## Find copied procedures
 
