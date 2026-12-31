@@ -1,0 +1,273 @@
+#+build linux
+#module trame
+
+changelog :: #import "../../src/changelog"
+site :: #import "../../src/site"
+toolbox :: #import "../../src/toolbox"
+update :: #import "../../src/update"
+json :: #import "std:encoding/json"
+fmt :: #import "std:format"
+#import "std:collections"
+#import "std:os"
+#import "std:slice"
+#import "std:strings"
+
+Site_Download :: struct {
+	platform, file, checksum, bundle, executable, manifest: string,
+}
+
+Site_Release :: struct {
+	version, prefix, channel: string,
+	downloads: [len(update.PLATFORMS)]Site_Download,
+}
+
+site_release_plan :: proc(repository, format, changes: string) -> (plan: Site_Release, why: string) {
+	owner, name, _ := strings.cut_byte(repository, '/')
+
+	for part in ([]string { owner, name }) {
+		if part == "" || part == "." || part == ".." do return {}, "expected owner/repo"
+
+		for c in transmute([]byte) part {
+			switch c {
+			case 'a'..='z', 'A'..='Z', '0'..='9', '-', '_', '.':
+			case: return {}, "invalid repository name"
+			}
+		}
+	}
+
+	rest := changes
+
+	for line in strings.lines_iterator(&rest) {
+		if !strings.has_prefix(line, "## [") || line == "## [Unreleased]" do continue
+		plan.version = changelog.heading_version(line)
+		break
+	}
+
+	if !update.version_valid(plan.version) do return {}, "CHANGELOG.md needs a released X.Y.Z heading"
+	plan.prefix = fmt.temp("https://github.com/{}/releases/download/v{}/", repository, plan.version)
+	if format == "channels" do plan.channel = "stable"
+
+	for platform, index in update.PLATFORMS {
+		windows      := platform == update.PLATFORM_WINDOWS_X64
+		item         := &plan.downloads[index]
+		item.platform = platform
+		item.executable = update.expected_file_name({.name}, plan.version, platform, context.temp_allocator)
+		item.manifest   = update.manifest_name(platform, plan.channel, context.temp_allocator)
+		stem := strings.trim_suffix(item.executable, ".exe")
+		switch format {
+		case "archives":
+			item.file     = fmt.temp("{}{}", stem, windows ?".zip": ".tar.gz")
+			item.checksum = fmt.temp("{}.sha256", item.file)
+		case "installers":
+			item.file     = item.executable
+			item.checksum = fmt.temp("{}.sha256", item.file)
+			item.bundle   = fmt.temp("{}.json", stem)
+		case "channels", "windows-update":
+			item.file     = windows ?item.executable: fmt.temp("{}.tar.gz", stem)
+			item.checksum = "SHA256SUMS.txt"
+			if !windows && format == "windows-update" {
+				item.checksum = "SHA256SUMS-linux.txt"
+				item.executable, item.manifest = "", ""
+			}
+		case: return {}, "unknown release format"
+		}
+	}
+
+	return plan, ""
+}
+
+site_release_page :: proc(plan: Site_Release, html: string) -> string {
+	// The same target can appear in the main button and in the manual installation instructions.
+	found: [len(update.PLATFORMS)]bool
+
+	for link in site.action_links(html) {
+		if !strings.contains(link.href, "/releases/download/") do continue
+		matched := false
+
+		for item, index in plan.downloads {
+			if link.href != fmt.temp("{}{}", plan.prefix, item.file) do continue
+			found[index], matched = true, true
+		}
+
+		if !matched do return fmt.temp("unexpected download link {}", link.href)
+	}
+
+	for item, index in plan.downloads {
+		if !found[index] do return fmt.temp("missing download link {}{}", plan.prefix, item.file)
+	}
+
+	return ""
+}
+
+site_release_commit :: proc(tag, last_change: string) -> string {
+	if tag == "" || tag != last_change do return "the release tag must point to the last commit that changed CHANGELOG.md"
+	return ""
+}
+
+Site_Asset :: struct {
+	size:   i64,
+	digest: string,
+}
+
+Site_Assets :: collections.Map(string, json.Value)
+
+site_asset :: proc(assets: Site_Assets, name: string) -> (asset: Site_Asset, ok: bool) {
+	value := collections.map_get(&assets, name) or_return
+	if json.text(value, "state") != "uploaded" do return {}, false
+	size := (json.get(value, "size") or_else nil).(json.Integer) or_return
+	algorithm, digest, _ := strings.cut_byte(json.text(value, "digest"), ':')
+	if size <= 0 || algorithm != "sha256" || !update.hex_digest_ok(digest) do return {}, false
+	return {size, digest}, true
+}
+
+site_release_assets :: proc(plan: Site_Release, response: string) -> (assets: Site_Assets, waiting: bool, why: string) {
+	value, err := json.parse(response, allocator = context.temp_allocator)
+	if err.kind != .None do return {}, false, "invalid GitHub release JSON"
+	if json.boolean(value, "draft", default = true) || json.boolean(value, "prerelease", default = true) ||
+	json.text(value, "published_at") == "" do return {}, false, "expected a published stable release"
+	tag := json.text(value, "tag_name")
+	if tag != fmt.temp("v{}", plan.version) {
+		order, valid := update.version_compare(strings.trim_prefix(tag, "v"), plan.version)
+		if strings.has_prefix(tag, "v") && valid && order < 0 do return {}, true, ""
+		return {}, false, fmt.temp("expected v{}, got GitHub tag {}", plan.version, tag)
+	}
+	files := json.array(value, "assets")
+	assets = collections.map_make(string, json.Value, json.array_len(&files), context.temp_allocator)
+
+	for file in json.array_slice(&files) {
+		name := json.text(file, "name")
+		if collections.has(&assets, name) do return {}, false, fmt.temp("duplicate GitHub asset: {}", name)
+		if collections.set(&assets, name, file) != .None do return {}, false, "cannot index GitHub assets"
+	}
+
+	for item in plan.downloads {
+		signature := item.manifest == "" ?"": fmt.temp("{}.sig", item.manifest)
+
+		for name in ([]string { item.file, item.checksum, item.bundle, item.executable, item.manifest, signature }) {
+			if name == "" do continue
+			if _, valid := site_asset(assets, name); !valid do return {}, false, fmt.temp("missing or invalid upload: {}", name)
+		}
+	}
+
+	return assets, false, ""
+}
+
+site_signed_file :: proc(plan: Site_Release, item: Site_Download, executable: Site_Asset, data: string) -> string {
+	value, err := json.parse(data, allocator = context.temp_allocator)
+	if err.kind != .None do return "invalid signed JSON"
+	size, _ := (json.get(value, "size") or_else nil).(json.Integer)
+	if json.text(value, "version") != plan.version || json.text(value, "platform") != item.platform ||
+	json.text(value, "file") != item.executable || json.text(value, "channel") != plan.channel ||
+	size != executable.size || json.text(value, "sha256") != executable.digest {
+		return fmt.temp("signed manifest does not match {}", item.executable)
+	}
+	return ""
+}
+
+site_verify_command :: proc(tool, path, platform, channel: string, windows_only: bool) -> []string {
+	command := []string {tool, "update", "verify", path, channel == "" ?"-": channel}
+	if windows_only {
+		command = []string {tool, "update", "verify", "-Manifest", path, "-Sig", fmt.temp("{}.sig", path), "-Platform", platform}
+	}
+	return slice.clone(command, context.temp_allocator) or_else nil
+}
+
+site_asset_matches :: proc(asset: Site_Asset, data: string) -> bool {
+	return i64(len(data)) == asset.size && toolbox.sha256_hex(transmute([]byte) data) == asset.digest
+}
+
+site_checksum :: proc(data, file, digest: string) -> string {
+	rest  := data
+	found := false
+
+	for line in strings.lines_iterator(&rest) {
+		hex, name, separated := strings.cut(line, "  ")
+		if !separated || name == "" || strings.contains_any(name, " \t/\\") do return "expected SHA-256, two spaces and a file name"
+		sum := parse_sha256_line(hex) or { return "invalid SHA-256" }
+		if len(hex) != len(sum) do return "invalid SHA-256 field"
+		if name != file do continue
+		if found do return fmt.temp("duplicate checksum for {}", file)
+		if sum != digest do return fmt.temp("checksum differs from GitHub for {}", file)
+		found = true
+	}
+
+	if !found do return fmt.temp("missing checksum for {}", file)
+	return ""
+}
+
+site_small_file :: proc(assets: Site_Assets, prefix, dir, name: string, limit: int) -> (data, why: string) {
+	asset := site_asset(assets, name) or { return "", fmt.temp("missing {}", name) }
+	if asset.size > i64(limit) do return "", fmt.temp("{} exceeds the size limit", name)
+	path := join({dir, name})
+	// Both Tower downloads must use the same copy of SHA256SUMS.txt in this private directory.
+	if !os.exists(path) {
+		// Leave time for the redirect to GitHub's asset host, but bound a stalled transfer.
+		TRANSFER_SECONDS :: "60"
+		_, code := toolbox.capture({"curl", "-q", "-fsSL", "--proto", "=https", "--max-time", TRANSFER_SECONDS, "--max-filesize", fmt.temp("{}", limit), "-o", path, fmt.temp("{}{}", prefix, name)})
+		if code != 0 do return "", fmt.temp("cannot download {}", name)
+	}
+	data = read_text(path) or { return "", fmt.temp("cannot read {}", name) }
+	if !site_asset_matches(asset, data) do return "", fmt.temp("GitHub size or SHA-256 mismatch for {}", name)
+	return data, ""
+}
+
+// The site can already name the next release before its tag exists locally.
+site_release_candidate :: proc(plan: Site_Release, response: string) -> (assets: Site_Assets, waiting: bool, why: string) {
+	assets, waiting, why = site_release_assets(plan, response)
+	if waiting || why != "" do return assets, waiting, why
+	commit, tag_code := toolbox.capture({"git", "rev-parse", "--verify", fmt.temp("refs/tags/v{}^{{commit}}", plan.version)})
+	if tag_code != 0 do return {}, false, fmt.temp("cannot resolve tag v{}", plan.version)
+	last, log_code := toolbox.capture({"git", "log", "-1", "--format=%H", "--", "CHANGELOG.md"})
+	if log_code != 0 do return {}, false, "cannot read CHANGELOG.md history"
+	return assets, false, site_release_commit(strings.trim_space(commit), strings.trim_space(last))
+}
+
+run_site_release :: proc(args: []string) -> string {
+	repository, tool, format := args[0], args[1], args[2]
+	changes := read_text("CHANGELOG.md") or { return "cannot read CHANGELOG.md" }
+	plan, plan_error := site_release_plan(repository, format, changes)
+	if plan_error != "" do return plan_error
+
+	for path in ([]string { "_site/index.html", "_site/classic/index.html" }) {
+		html := read_text(path) or { return fmt.temp("cannot read {}", path) }
+		if why := site_release_page(plan, html); why != "" do return fmt.temp("{}: {}", path, why)
+	}
+
+	// Bound each public request independently so a stalled redirect cannot hold the deployment.
+	REQUEST_SECONDS :: "60"
+	response, code := toolbox.capture({"curl", "-q", "-fsSL", "--proto", "=https", "--max-time", REQUEST_SECONDS, fmt.temp("https://api.github.com/repos/{}/releases/latest", repository)})
+	if code != 0 do return "cannot read the latest public GitHub release"
+	assets, waiting, why := site_release_candidate(plan, response)
+	if why != "" do return why
+	if waiting { fmt.println("waiting"); return "" }
+
+	dir := os.make_directory_temp("", "site-release-*", context.temp_allocator) or { return "cannot create a manifest directory" }
+	defer _ = os.remove_all(dir)
+
+	for item in plan.downloads {
+		url := fmt.temp("{}{}", plan.prefix, item.file)
+		status, head_code := toolbox.capture({"curl", "-q", "-fsSLI", "--proto", "=https", "--max-time", REQUEST_SECONDS, "-o", "/dev/null", "-w", "%{response_code}", url})
+		if head_code != 0 || status != "200" do return fmt.temp("public HEAD failed for {} (HTTP {})", url, status)
+		// Tower's three checksum lines fit in less than 1 KiB. Allow longer release names.
+		MAX_CHECKSUM_BYTES :: 4096
+		sums, sum_error := site_small_file(assets, plan.prefix, dir, item.checksum, MAX_CHECKSUM_BYTES)
+		if sum_error != "" do return sum_error
+		download := site_asset(assets, item.file) or { return fmt.temp("missing {}", item.file) }
+		if problem := site_checksum(sums, item.file, download.digest); problem != "" do return fmt.temp("{}: {}", item.checksum, problem)
+
+		if item.manifest == "" do continue
+		manifest, manifest_error := site_small_file(assets, plan.prefix, dir, item.manifest, update.MAX_MANIFEST)
+		if manifest_error != "" do return manifest_error
+		_, signature_error := site_small_file(assets, plan.prefix, dir, fmt.temp("{}.sig", item.manifest), update.MAX_SIGNATURE_TEXT)
+		if signature_error != "" do return signature_error
+		path := join({dir, item.manifest})
+
+		_, verify_code := toolbox.capture(site_verify_command(tool, path, item.platform, plan.channel, format == "windows-update"))
+		if verify_code != 0 do return fmt.temp("signature verification failed for {}", item.manifest)
+		executable := site_asset(assets, item.executable) or { return fmt.temp("missing {}", item.executable) }
+		if problem := site_signed_file(plan, item, executable, manifest); problem != "" do return problem
+	}
+
+	fmt.println("ready")
+	return ""
+}

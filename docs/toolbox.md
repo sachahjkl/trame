@@ -295,6 +295,51 @@ name, with the earlier product's manifest of it and its `.sig`. An install of th
 ([update.md](update.md#a-product-that-changes-its-name)). `version` must be above `last_earlier`, the last version
 released under the earlier name: an earlier updater takes only a newer one.
 
+## Check a site before deployment
+
+On Linux, build the application tool from trusted source. Generate `_site` from master.
+Run this command at the application root with full Git history and tags:
+
+```sh
+./build/trame site_release sachahjkl/ardoise ./build/ardoisetool archives
+```
+
+Choose `archives` for a Linux tarball and a Windows zip, `installers` for Atelier,
+`channels` for Tower or `windows-update` for Wren. Supply the local tool path.
+The command uses Git and curl. It needs no signing key or GitHub token.
+
+- `ready` (exit 0): deploy the checked `_site`. Both home pages link to the public
+  downloads for the first released version in `CHANGELOG.md`. Its tag points to the
+  last commit that changed that file.
+- `waiting` (exit 0): GitHub's latest stable release is older. Keep the current site.
+  The check validates both pages before it reads GitHub. It resolves the local tag
+  only when the versions match. Run the check again after publication.
+- Any error (nonzero exit): keep the current site. Check the diagnostic on stderr.
+  An incomplete release at the expected version is an error.
+
+Each required asset needs a unique name, an `uploaded` state, a positive size and a
+GitHub SHA-256 digest. The check sends public HEAD requests for both downloads.
+It verifies the size and digest of each checksum file, manifest and signature.
+Each checksum file (up to 4 KiB) must list its download exactly once, with the same
+digest as GitHub. Use two spaces between the hexadecimal digest and the file name.
+Tower lists both downloads in `SHA256SUMS.txt`.
+
+The application tool verifies each signature. The signed size and digest describe the standalone
+executable. Wren has only a Windows manifest. Tower uses the stable channel.
+The check does not download the programs or verify archive contents. It observes one
+release response. Later asset replacements require another check. Public API rate
+limits and network errors can stop the check. The command never deploys the site.
+
+For GitHub Pages, check out `refs/heads/master` with its submodules and `fetch-depth: 0`.
+Build `./build/<repository>tool` and `_site` in a job with `contents: read`.
+Run `./ext/trame/.github/actions/check-site-release` with the `format` input above.
+If `setup-formula-linux` supplied the compiler, set `nix: "false"`.
+By default the action builds Trame with `nix develop`.
+
+Upload `_site` only if the action's `ready` output is `true`. Pass this output to the deployment job.
+Give only that job `pages: write` and `id-token: write`. If master changed during the build,
+the action returns `ready=false`. Run Pages on the new master.
+
 ## A program's licences
 
 `licence_commands(tool)` gives the `licence` and `paddle` commands of a project's tool, for its `Licence_Tool` (its
