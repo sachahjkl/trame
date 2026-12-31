@@ -1,0 +1,126 @@
+#+build linux
+#module font
+
+#import "std:memory"
+#import "std:testing"
+
+#if NATIVE_TEXT {
+	@(test)
+	linux_fontconfig_caches_missing_family :: proc(t: ^testing.T) {
+		s := memory.new(State) or { testing.fail_now(t, "cannot allocate the font state"); return }
+		defer memory.free(s)
+		init(s)
+		defer destroy(s)
+
+		MISSING_FAMILY :: "Trame Test Invented Family 64d903" // A name outside the installed families and aliases.
+		// The default request uses CSS weight 400, style Normal (0) and stretch 5.
+		MISSING_KEY :: "sysreq:trame test invented family 64d903|400|0|5"
+		missing := sys_find(MISSING_FAMILY, FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
+		if !testing.expect(t, missing.status == .Missing, "Fontconfig confirms that the literal family is missing") do return
+		id, ok := load_system(s, MISSING_FAMILY)
+		if !testing.expect(t, !ok && id == 0, "an unknown literal family has no face") do return
+		cached, known := find_key(s, MISSING_KEY)
+		if !testing.expect(t, known && cached == 0, "a miss is stored as a known zero") do return
+
+		again, found := load_system(s, "TRAME TEST INVENTED FAMILY 64D903")
+		testing.expect(t, !found && again == cached, "the second request uses the case-folded negative cache")
+	}
+
+	// Read Fontconfig's answer directly, without Trame's family resolution or caches.
+	@(private = "file")
+	fontconfig_default_source :: proc(family: string) -> (path: string, index: int, ok: bool) {
+		pattern := fc_pattern(family, FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
+		if pattern == nil do return
+		defer FcPatternDestroy(pattern)
+		FcConfigSubstitute(nil, pattern, FC_MATCH_PATTERN)
+		FcDefaultSubstitute(pattern)
+		result: Fc_Result
+		match := FcFontMatch(nil, pattern, &result)
+		if match == nil do return
+		defer FcPatternDestroy(match)
+		return fc_file(match)
+	}
+
+	@(test)
+	linux_fontconfig_system_ui_follows_configuration :: proc(t: ^testing.T) {
+		s := memory.new(State) or { testing.fail_now(t, "cannot allocate the font state"); return }
+		defer memory.free(s)
+		init(s)
+		defer destroy(s)
+		if !testing.expect(t, fc_init(), "Fontconfig starts") do return
+
+		families := ["system-ui", "serif"]
+		unavailable: System_Font_Result
+		{
+			exhausted: memory.Arena
+			test_context := context
+			test_context.temp_allocator = memory.fixed_arena_allocator(&exhausted)
+			context     = test_context
+			unavailable = sys_find(families[0], FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
+		}
+		if !testing.expect(t, unavailable.status == .Unavailable, "allocation failure leaves the UI role open for retry") do return
+		ids: [2]Font_Id
+		paths: [2]string
+		indices: [2]int
+
+		for family, i in families {
+			path, index, available := fontconfig_default_source(family)
+			if !testing.expect(t, available && path != "", family) do return
+			source := sys_find(family, FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
+			if !testing.expect(t, source.status == .Found && source.path == path && source.index == index, family) do return
+			id, ok := load_system(s, family)
+			if !testing.expect(t, ok, family) do return
+			face := face_ptr(s, id)
+			if !testing.expect(t, face != nil && face.path == path && face.index == u32(index), family) do return
+			ids[i], paths[i], indices[i] = id, path, index
+		}
+
+		if paths[0] != paths[1] || indices[0] != indices[1] {
+			testing.expect(t, ids[0] != ids[1], "the UI and serif roles keep distinct faces when Fontconfig selects different sources")
+		}
+		file, ok := load_from_file(s, paths[0], indices[0])
+		testing.expect(t, ok && file == ids[0], "the UI role shares the face loaded by file and index")
+		bold := sys_find(families[0], FONT_WEIGHT_BOLD, .Normal, FONT_STRETCH_NORMAL)
+		if !testing.expect(t, bold.status == .Found && bold.path != "", "Fontconfig supplies the bold UI source") do return
+		bold_id, bold_ok := load_system(s, families[0], FONT_WEIGHT_BOLD)
+		bold_face        := face_ptr(s, bold_id)
+		testing.expect(t, bold_ok && bold_face != nil && bold_face.path == bold.path && bold_face.index == u32(bold.index),
+			"the bold UI request opens the selected source")
+	}
+
+	@(test)
+	linux_variable_face_keeps_other_coordinates :: proc(t: ^testing.T) {
+		// Inter's two-glyph fixture has an optical size axis from 14 to 32 and a weight axis from 100 to 900.
+		INTER :: #load("../../tests/color_native/data/inter-variable-hm.ttf")
+		OPTICAL_SIZE_TAG :: [4]u8 {'o', 'p', 's', 'z'}
+		LARGE_OPTICAL_SIZE :: 32 // The fixture's maximum optical size, in points.
+		HEAVY_WEIGHT :: 900 // The fixture's maximum weight.
+		SHAPE_SIZE :: 40 // Pixels per em for the width comparison.
+		s := memory.new(State) or { testing.fail_now(t, "cannot allocate the font state"); return }
+		defer memory.free(s)
+		init(s)
+		defer destroy(s)
+
+		base, ok := load_memory(s, INTER, false, weight = FONT_WEIGHT_BOLD, style = .Italic)
+		if !testing.expect(t, ok, "the variable fixture loads") do return
+		optical     := Axis_Value {OPTICAL_SIZE_TAG, LARGE_OPTICAL_SIZE}
+		weight      := Axis_Value {WEIGHT_AXIS_TAG, HEAVY_WEIGHT}
+		large       := with_variations(s, base, [optical])
+		merged      := with_variations(s, large, [weight])
+		direct      := with_variations(s, base, [weight, optical])
+		weight_only := with_variations(s, base, [weight])
+		if !testing.expect(t, large != base && merged != large && direct != base && weight_only != base, "each instance opens") do return
+		merged_width      := text_width(s, merged, SHAPE_SIZE, "HmHm")
+		direct_width      := text_width(s, direct, SHAPE_SIZE, "HmHm")
+		weight_only_width := text_width(s, weight_only, SHAPE_SIZE, "HmHm")
+		testing.expect(t, merged_width == direct_width && direct_width != weight_only_width,
+			"applying weight preserves the optical size in the shaped run")
+
+		simulated := with_simulations(s, merged, false, true)
+		face      := face_ptr(s, simulated)
+		if !testing.expect(t, simulated != merged && face != nil, "the simulation opens") do return
+		testing.expect(t, face.weight == FONT_WEIGHT_BOLD && face.style == .Italic, "the simulation keeps the base fallback attributes")
+		testing.expect(t, len(face.variations) == 2 && face.variations[0] == weight && face.variations[1] == optical,
+			"the simulation keeps both coordinates")
+	}
+}

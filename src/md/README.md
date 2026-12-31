@@ -56,6 +56,8 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/system-ui-font.md](features/system-ui-font.md): resolve the system UI role and keep each selected instance in the face cache.
+
 - [features/shortcut-labels.md](features/shortcut-labels.md): distinguish physical shortcuts from application commands on Mac.
 
 - [features/trackpad-zoom.md](features/trackpad-zoom.md): keep trackpad magnification local to the content under the pointer.

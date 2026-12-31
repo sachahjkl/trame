@@ -5,12 +5,11 @@
 #import "std:text/ascii"
 #import "std:collections"
 #import "std:memory"
+#import "std:bytes"
+#import "std:sys/darwin"
 
-// The system's fonts on macOS: CoreText. A family is opened by name (CTFontCreateWithName), bold / italic by its
-// symbolic traits; the fallback of a character is CTFontCreateForString's (the system's cascade list); the families are
-// CTFontManagerCopyAvailableFontFamilyNames. The font's file comes from kCTFontURLAttribute; in a collection (.ttc,
-// common on macOS) the face is the one with the same PostScript name, read by the native backend. Written against
-// Apple's documented C API.
+// CoreText opens a literal family by name and applies its symbolic traits. The CSS system-ui family
+// selects a UI role. The native backend opens the file and face selected by CoreText.
 
 core_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
 core_text :: #foreign "/System/Library/Frameworks/CoreText.framework/CoreText"
@@ -20,14 +19,14 @@ core_text :: #foreign "/System/Library/Frameworks/CoreText.framework/CoreText"
 @(private) CF_Type :: rawptr
 @(private) CF_Range :: struct { location, length: int }
 @(private) CF_STRING_ENCODING_UTF8 :: u32(0x08000100)
+// kCTFontUIFontSystem: the system font for standard controls.
+@(private) CT_UI_FONT_SYSTEM :: u32(2)
 @(private) CT_FONT_ITALIC_TRAIT :: u32(1 << 0)
 @(private) CT_FONT_BOLD_TRAIT :: u32(1 << 1)
 // The size a font is opened at to read its file, family and traits.
 @(private) CT_QUERY_SIZE :: 12
-// From this weight on the bold trait is asked for.
+// CoreText has a bold trait without a semibold trait. Use it from CSS semibold onward.
 @(private) CT_BOLD_WEIGHT_MIN :: 600
-@(private) CT_PATH_MAX_BYTES :: 4096
-@(private) CT_POSTSCRIPT_NAME_MAX_BYTES :: 256
 
 @(default_calling_convention = "c", private)
 #foreign core_foundation {
@@ -38,17 +37,28 @@ core_text :: #foreign "/System/Library/Frameworks/CoreText.framework/CoreText"
 	CFStringGetCString :: proc(s: CF_Type, buf: [^]u8, size: int, encoding: u32) -> b8 ---
 	CFArrayGetCount :: proc(a: CF_Type) -> int ---
 	CFArrayGetValueAtIndex :: proc(a: CF_Type, i: int) -> CF_Type ---
+	CFDataGetLength :: proc(data: CF_Type) -> int ---
+	CFDataGetBytePtr :: proc(data: CF_Type) -> [^]u8 ---
+	CFDictionaryGetCount :: proc(dictionary: CF_Type) -> int ---
+	CFDictionaryGetValue :: proc(dictionary: CF_Type, key: CF_Type) -> CF_Type ---
+	CFDictionaryGetKeysAndValues :: proc(dictionary: CF_Type, keys, values: [^]CF_Type) ---
+	CFNumberGetValue :: proc(number: CF_Type, kind: int, value: rawptr) -> b8 ---
 	CFURLGetFileSystemRepresentation :: proc(url: CF_Type, resolve: b8, buf: [^]u8, size: int) -> b8 ---
 }
 
 @(default_calling_convention = "c", private)
 #foreign core_text {
 	kCTFontURLAttribute: CF_Type
+	kCTFontVariationAxisIdentifierKey: CF_Type
+	CTFontCreateUIFontForLanguage :: proc(role: u32, size: f64, language: CF_Type) -> CF_Type ---
 	CTFontCreateWithName :: proc(name: CF_Type, size: f64, mtx: rawptr) -> CF_Type ---
 	CTFontCreateCopyWithSymbolicTraits :: proc(font: CF_Type, size: f64, mtx: rawptr, value, mask: u32) -> CF_Type ---
 	CTFontCopyFamilyName :: proc(font: CF_Type) -> CF_Type ---
 	CTFontCopyPostScriptName :: proc(font: CF_Type) -> CF_Type ---
 	CTFontCopyAttribute :: proc(font: CF_Type, attribute: CF_Type) -> CF_Type ---
+	CTFontCopyTable :: proc(font: CF_Type, tag, options: u32) -> CF_Type ---
+	CTFontCopyVariation :: proc(font: CF_Type) -> CF_Type ---
+	CTFontCopyVariationAxes :: proc(font: CF_Type) -> CF_Type ---
 	CTFontCreateForString :: proc(current: CF_Type, s: CF_Type, r: CF_Range) -> CF_Type ---
 	CTFontManagerCopyAvailableFontFamilyNames :: proc() -> CF_Type ---
 }
@@ -62,57 +72,169 @@ cf_string :: proc(s: string) -> CF_Type {
 @(private)
 cf_to_string :: proc(s: CF_Type, allocator: Allocator) -> string {
 	if s == nil do return ""
-	n   := CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), CF_STRING_ENCODING_UTF8) + 1
-	buf := (memory.make_slice(u8, n, context.temp_allocator) or_else nil)
+	n := CFStringGetMaximumSizeForEncoding(CFStringGetLength(s), CF_STRING_ENCODING_UTF8) + 1
+	if n <= 0 do return ""
+	buf := memory.make_slice(u8, n, context.temp_allocator) or { return "" }
 	if !CFStringGetCString(s, raw_data(buf), n, CF_STRING_ENCODING_UTF8) { return "" }
 	return (strings.clone(string(cstring(raw_data(buf))), allocator) or_else "")
 }
 
 // The file and face of a CTFont (temp memory).
 @(private)
-ct_font_file :: proc(font: CF_Type) -> (path: string, index: int, ok: bool) {
+ct_font_file :: proc(font: CF_Type, exact: bool = false) -> (path: string, index: int, ok: bool) {
 	url := CTFontCopyAttribute(font, kCTFontURLAttribute)
 	if url == nil do return
 	defer CFRelease(url)
-	buf: [CT_PATH_MAX_BYTES]u8
+	buf: [darwin.PATH_MAX]u8
 	if !CFURLGetFileSystemRepresentation(url, true, &buf[0], len(buf)) do return
 	path = (strings.clone(string(cstring(&buf[0])), context.temp_allocator) or_else "")
-	ps  := CTFontCopyPostScriptName(font)
-	defer if ps != nil { CFRelease(ps) }
-	return path, ct_face_index(path, cf_to_string(ps, context.temp_allocator)), true
+	if path == "" do return
+	index = ct_face_index(path, font, exact)
+	return path, index, index >= 0
 }
 
-// The face of a collection with this PostScript name (0 when the file holds one face, or without the native backend).
+// UI instances need an exact collection member even when their PostScript name is generated from variation coordinates.
 @(private)
-ct_face_index :: proc(path, ps_name: string) -> int {
+ct_face_index :: proc(path: string, font: CF_Type, exact: bool) -> int {
 	#if NATIVE_TEXT {
 		n := trame_file_face_count(raw_data(path), uint(len(path)))
-		if n <= 1 || ps_name == "" do return 0
+		if n == 0 do return exact ? - 1: 0
+		if n == 1 do return 0
+		ps := CTFontCopyPostScriptName(font)
+		defer if ps != nil { CFRelease(ps) }
+		ps_name := cf_to_string(ps, context.temp_allocator)
+		if ps_name == "" {
+			if !exact do return 0
+			if ps != nil do return -1
+		}
+		buffer := memory.make_slice(u8, len(ps_name), context.temp_allocator) or { return -1 }
+
+		name_tag := [4]u8 {'n', 'a', 'm', 'e'}
+		DEFAULT_TABLE_OPTIONS :: u32(0) // Allow CoreText's default table lookup.
+		name_table: CF_Type
+		if exact { name_table = CTFontCopyTable(font, bytes.unchecked_get_u32_be(name_tag), DEFAULT_TABLE_OPTIONS) }
+		defer if name_table != nil { CFRelease(name_table) }
+		names := ""
+		if name_table != nil { names = string(CFDataGetBytePtr(name_table)[:CFDataGetLength(name_table)]) }
+		table_index := -1
+		matches     := 0
 
 		for i in 0..<n {
 			face := trame_face_open_file(raw_data(path), uint(len(path)), i, nil, 0)
 			if face == nil do continue
-			buf: [CT_POSTSCRIPT_NAME_MAX_BYTES]u8
-			l := trame_face_postscript_name(face, &buf[0], len(buf))
-			trame_face_close(face)
-			if l <= len(buf) && string(buf[:l]) == ps_name do return int(i)
+			defer trame_face_close(face)
+			if len(buffer) > 0 && trame_face_postscript_name(face, raw_data(buffer), uint(len(buffer))) == uint(len(buffer)) &&
+			string(buffer) == ps_name do return int(i)
+			if names != "" {
+				data: [^]u8
+				size: uint
+				if trame_face_table(face, &name_tag, &data, &size) != 0 && size == uint(len(names)) && string(data[:size]) == names {
+					table_index = int(i)
+					matches    += 1
+				}
+			}
 		}
+
+		if exact do return matches == 1 ?table_index: -1
 	}
-	return 0
+	return exact ? - 1: 0
 }
 
 @(private)
-ct_font :: proc(family: string, weight: int, style: Font_Style) -> CF_Type {
-	name := cf_string(family)
-	if name == nil do return nil
-	defer CFRelease(name)
-	font := CTFontCreateWithName(name, CT_QUERY_SIZE, nil)
+CT_UI_FAMILY :: "system-ui"
+
+@(private)
+ct_ui_font :: proc(weight: int, style: Font_Style) -> CF_Type {
+	CT_UI_FONT_EMPHASIZED_SYSTEM :: u32(3) // kCTFontUIFontEmphasizedSystem: emphasized text in standard controls.
+	font := CTFontCreateUIFontForLanguage(CT_UI_FONT_SYSTEM, CT_QUERY_SIZE, nil) // nil uses the current system language.
 	if font == nil do return nil
+	if weight >= CT_BOLD_WEIGHT_MIN {
+		bold := CTFontCreateCopyWithSymbolicTraits(font, CT_QUERY_SIZE, nil, CT_FONT_BOLD_TRAIT, CT_FONT_BOLD_TRAIT)
+		// If the UI face does not expose a bold trait, try CoreText's emphasized UI role.
+		if bold == nil { bold = CTFontCreateUIFontForLanguage(CT_UI_FONT_EMPHASIZED_SYSTEM, CT_QUERY_SIZE, nil) }
+		CFRelease(font)
+		font = bold
+	}
+	if font == nil || style == .Normal do return font
+	if italic := CTFontCreateCopyWithSymbolicTraits(font, CT_QUERY_SIZE, nil, CT_FONT_ITALIC_TRAIT, CT_FONT_ITALIC_TRAIT); italic != nil {
+		CFRelease(font)
+		return italic
+	}
+	return font
+}
+
+@(private)
+ct_ui_variations :: proc(font: CF_Type, weight: int) -> (axes: []Axis_Value, ok: bool) {
+	CF_NUMBER_SINT32 :: 3 // kCFNumberSInt32Type: a 32-bit OpenType tag.
+	CF_NUMBER_FLOAT64 :: 6 // kCFNumberFloat64Type: a double-precision axis coordinate.
+	available := CTFontCopyVariationAxes(font)
+	defer if available != nil { CFRelease(available) }
+	variations := CTFontCopyVariation(font)
+	defer if variations != nil { CFRelease(variations) }
+	weight_axis_tag := WEIGHT_AXIS_TAG
+	weight_tag      := bytes.unchecked_get_u32_be(weight_axis_tag)
+	has_weight      := false
+	if available != nil {
+		for i in 0..<CFArrayGetCount(available) {
+			axis   := CFArrayGetValueAtIndex(available, i)
+			number := CFDictionaryGetValue(axis, kCTFontVariationAxisIdentifierKey)
+			identifier: i32
+			if number != nil && CFNumberGetValue(number, CF_NUMBER_SINT32, &identifier) && u32(identifier) == weight_tag {
+				has_weight = true
+				break
+			}
+		}
+	}
+	count := variations != nil ?CFDictionaryGetCount(variations): 0
+	if count == 0 && !has_weight do return nil, true
+	axes  = memory.make_slice(Axis_Value, count + int(has_weight), context.temp_allocator) or { return nil, false }
+	used := 0
+	if has_weight {
+		// The default instance can omit wght from its variation dictionary.
+		axes[0] = {tag = WEIGHT_AXIS_TAG, value = f32(weight)}
+		used    = 1
+	}
+	if count > 0 {
+		entries      := memory.make_slice(CF_Type, count * 2, context.temp_allocator) or { return nil, false }
+		keys, values := entries[:count], entries[count:]
+		CFDictionaryGetKeysAndValues(variations, raw_data(keys), raw_data(values))
+
+		for i in 0..<count {
+			identifier: i32
+			value: f64
+			if !CFNumberGetValue(keys[i], CF_NUMBER_SINT32, &identifier) ||
+			!CFNumberGetValue(values[i], CF_NUMBER_FLOAT64, &value) do return nil, false
+			tag: [4]u8
+			bytes.unchecked_put_u32_be(tag, u32(identifier))
+			if tag == WEIGHT_AXIS_TAG {
+				if has_weight do continue
+				value = f64(weight)
+			}
+			axes[used] = {tag, f32(value)}
+			used      += 1
+		}
+	}
+	return axes[:used], true
+}
+
+@(private)
+ct_font :: proc(family: string, weight: int, style: Font_Style) -> (font: CF_Type, status: System_Font_Status) {
+	if ascii.equal_fold(family, CT_UI_FAMILY) {
+		font = ct_ui_font(weight, style)
+		if font == nil do return nil, .Unavailable
+		return font, .Found
+	}
+	name := cf_string(family)
+	if name == nil do return nil, .Unavailable
+	defer CFRelease(name)
+	font = CTFontCreateWithName(name, CT_QUERY_SIZE, nil)
+	if font == nil do return nil, .Unavailable
 	// CoreText answers a missing family with a default font: the family must be the one asked for
-	fam  := CTFontCopyFamilyName(font)
-	same := ascii.equal_fold(cf_to_string(fam, context.temp_allocator), family)
+	fam    := CTFontCopyFamilyName(font)
+	actual := cf_to_string(fam, context.temp_allocator)
 	if fam != nil { CFRelease(fam) }
-	if !same { CFRelease(font); return nil }
+	if actual == "" { CFRelease(font); return nil, .Unavailable }
+	if !ascii.equal_fold(actual, family) { CFRelease(font); return nil, .Missing }
 	traits: u32
 	if weight >= CT_BOLD_WEIGHT_MIN { traits |= CT_FONT_BOLD_TRAIT }
 	if style != .Normal { traits |= CT_FONT_ITALIC_TRAIT }
@@ -122,23 +244,35 @@ ct_font :: proc(family: string, weight: int, style: Font_Style) -> CF_Type {
 			font = styled
 		}
 	}
-	return font
+	return font, .Found
 }
 
 @(private)
-sys_find :: proc(family: string, weight: int, style: Font_Style, _: int) -> (path: string, index: int, ok: bool) {
-	if family == "" do return
-	font := ct_font(family, weight, style)
-	if font == nil do return
+sys_find :: proc(family: string, weight: int, style: Font_Style, _: int) -> System_Font_Result {
+	if family == "" do return {}
+	font, status := ct_font(family, weight, style)
+	if status != .Found do return { .status }
 	defer CFRelease(font)
-	return ct_font_file(font)
+	path, index, ok := ct_font_file(font, exact = true)
+	if !ok do return {}
+	variations: []Axis_Value
+	if ascii.equal_fold(family, CT_UI_FAMILY) {
+		variations, ok = ct_ui_variations(font, weight)
+		if !ok do return {}
+	}
+	return {status = .Found, .path, .index, .variations}
 }
 
 @(private)
 sys_find_for_char :: proc(family: string, weight: int, style: Font_Style, r: rune, emoji: bool = false) -> (path: string, index: int, ok: bool) {
-	if emoji { return sys_find("Apple Color Emoji", FONT_WEIGHT_NORMAL, .Normal, 0) }
-	base := ct_font(family != "" ?family: "Helvetica", weight, style)
-	if base == nil { base = ct_font("Helvetica", weight, style) }
+	if emoji {
+		font, _ := ct_font("Apple Color Emoji", FONT_WEIGHT_NORMAL, .Normal)
+		if font == nil do return
+		defer CFRelease(font)
+		return ct_font_file(font)
+	}
+	base, _ := ct_font(family != "" ?family: "Helvetica", weight, style)
+	if base == nil { base, _ = ct_font("Helvetica", weight, style) }
 	if base == nil do return
 	defer CFRelease(base)
 	buf: [4]u8
@@ -170,7 +304,7 @@ sys_families :: proc(allocator: Allocator) -> []Family {
 
 @(private)
 sys_has_family :: proc(family: string) -> bool {
-	font := ct_font(family, FONT_WEIGHT_NORMAL, .Normal)
+	font, _ := ct_font(family, FONT_WEIGHT_NORMAL, .Normal)
 	if font == nil do return false
 	CFRelease(font)
 	return true

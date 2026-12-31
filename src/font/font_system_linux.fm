@@ -72,7 +72,8 @@ fontconfig :: #foreign "system:fontconfig"
 @(private)
 fc_init :: proc() -> bool {
 	sync.once_do(&fc_once, proc() { fc_ok = FcInit() != 0 })
-	return fc_ok
+	// A failed first call must not disable later requests.
+	return fc_ok || FcInit() != 0
 }
 
 // What the configuration asks of text in general (an empty pattern, its substitutions and defaults applied): stripes in the
@@ -98,21 +99,25 @@ fc_subpixel_text :: proc() -> Subpixel_Text {
 
 // A pattern for a family (may be "") at weight / style, with the configuration's substitutions applied.
 @(private)
-fc_pattern :: proc(family: string, weight: int, style: Font_Style, stretch: int) -> ^Fc_Pattern {
+fc_pattern :: proc(family: string, weight: int, style: Font_Style, stretch: int) -> (pattern: ^Fc_Pattern) {
 	p := FcPatternCreate()
 	if p == nil do return nil
-	if family != "" { FcPatternAddString(p, "family", (strings.clone_to_cstring(family, context.temp_allocator) or_else nil)) }
-	FcPatternAddInteger(p, "weight", FcWeightFromOpenType(c.int(clamp(weight, 1, FC_OPENTYPE_WEIGHT_MAX))))
+	defer if pattern == nil { FcPatternDestroy(p) }
+	if family != "" {
+		name := strings.clone_to_cstring(family, context.temp_allocator) or { return nil }
+		if FcPatternAddString(p, "family", name) == 0 do return nil
+	}
+	if FcPatternAddInteger(p, "weight", FcWeightFromOpenType(c.int(clamp(weight, 1, FC_OPENTYPE_WEIGHT_MAX)))) == 0 do return nil
 	slant := FC_SLANT_ROMAN
 	switch style {
 	case .Normal: slant = FC_SLANT_ROMAN
 	case .Italic: slant = FC_SLANT_ITALIC
 	case .Oblique: slant = FC_SLANT_OBLIQUE
 	}
-	FcPatternAddInteger(p, "slant", slant)
+	if FcPatternAddInteger(p, "slant", slant) == 0 do return nil
 	// CSS stretch 1..9 to fontconfig's width (50 ultra-condensed .. 200 ultra-expanded)
 	widths := [FONT_STRETCH_MAX]c.int {50, 63, 75, 87, 100, 113, 125, 150, 200}
-	FcPatternAddInteger(p, "width", widths[clamp(stretch, 1, FONT_STRETCH_MAX) - 1])
+	if FcPatternAddInteger(p, "width", widths[clamp(stretch, 1, FONT_STRETCH_MAX) - 1]) == 0 do return nil
 	return p
 }
 
@@ -145,52 +150,86 @@ fc_is_generic :: proc(family: string) -> bool {
 // the substitution puts the aliases of `family` before it and the defaults (the generic families, sans-serif) after it.
 // Firefox reads fontconfig's aliases the same way. A generic family stands for itself: fontconfig resolves it.
 @(private)
-fc_resolve_family :: proc(family: string) -> (resolved: string, ok: bool) {
+fc_resolve_family :: proc(family: string) -> (resolved: string, status: System_Font_Status) {
 	if family == "" || !fc_init() do return
-	if fc_is_generic(family) || fc_installed(family) do return family, true
+	if fc_is_generic(family) do return family, .Found
+	switch fc_installed(family) {
+	case .Found: return family, .Found
+	case .Unavailable: return
+	case .Missing:
+	}
 	p := FcPatternCreate()
 	if p == nil do return
 	defer FcPatternDestroy(p)
-	FcPatternAddString(p, "family", (strings.clone_to_cstring(family, context.temp_allocator) or_else nil))
-	FcPatternAddString(p, "family", cstring(raw_data(FC_SENTINEL)))
-	FcConfigSubstitute(nil, p, FC_MATCH_PATTERN)
+	name := strings.clone_to_cstring(family, context.temp_allocator) or { return }
+	if FcPatternAddString(p, "family", name) == 0 ||
+	FcPatternAddString(p, "family", cstring(raw_data(FC_SENTINEL))) == 0 ||
+	FcConfigSubstitute(nil, p, FC_MATCH_PATTERN) == 0 do return
 
 	for i := c.int(0);; i += 1 {
-		name: cstring
-		if FcPatternGetString(p, "family", i, &name) != .Match || name == nil do break
-		n := string(name)
+		alias: cstring
+		result := FcPatternGetString(p, "family", i, &alias)
+		if result == .No_Id || result == .No_Match do break
+		if result != .Match || alias == nil do return
+		n := string(alias)
 		if n == FC_SENTINEL do break
 		if ascii.equal_fold(n, family) do continue
-		if fc_installed(n) { return (strings.clone(n, context.temp_allocator) or_else ""), true }
+		switch fc_installed(n) {
+		case .Found:
+			resolved_alias := strings.clone(n, context.temp_allocator) or { return }
+			return resolved_alias, .Found
+		case .Unavailable: return
+		case .Missing:
+		}
 	}
 
-	return
+	return "", .Missing
 }
 
 @(private)
-fc_installed :: proc(family: string) -> bool {
-	for f in fc_list_families(family, context.temp_allocator) { if ascii.equal_fold(f.name, family) do return true }
-
-	return false
-}
-
-@(private)
-sys_find :: proc(family: string, weight: int, style: Font_Style, stretch: int) -> (path: string, index: int, ok: bool) {
-	target := fc_resolve_family(family) or_return
-	p      := fc_pattern(target, weight, style, stretch)
-	if p == nil do return
+fc_installed :: proc(family: string) -> System_Font_Status {
+	p := FcPatternCreate()
+	if p == nil do return .Unavailable
 	defer FcPatternDestroy(p)
-	FcConfigSubstitute(nil, p, FC_MATCH_PATTERN)
+	name := strings.clone_to_cstring(family, context.temp_allocator) or { return .Unavailable }
+	if FcPatternAddString(p, "family", name) == 0 do return .Unavailable
+	fields := FcObjectSetCreate()
+	if fields == nil do return .Unavailable
+	defer FcObjectSetDestroy(fields)
+	if FcObjectSetAdd(fields, "family") == 0 do return .Unavailable
+	fonts := FcFontList(nil, p, fields)
+	if fonts == nil do return .Unavailable
+	defer FcFontSetDestroy(fonts)
+
+	for i in 0..<int(fonts.nfont) {
+		found: cstring
+		if FcPatternGetString(fonts.fonts[i], "family", 0, &found) != .Match || found == nil do return .Unavailable
+		if ascii.equal_fold(string(found), family) do return .Found
+	}
+
+	return .Missing
+}
+
+@(private)
+sys_find :: proc(family: string, weight: int, style: Font_Style, stretch: int) -> System_Font_Result {
+	target, status := fc_resolve_family(family)
+	if status != .Found do return { .status }
+	p := fc_pattern(target, weight, style, stretch)
+	if p == nil do return {}
+	defer FcPatternDestroy(p)
+	if FcConfigSubstitute(nil, p, FC_MATCH_PATTERN) == 0 do return {}
 	FcDefaultSubstitute(p)
 	res: Fc_Result
 	m := FcFontMatch(nil, p, &res)
-	if m == nil do return
+	if m == nil do return {}
 	defer FcPatternDestroy(m)
 	// fontconfig always answers (its default font): the family must be the one resolved, unless it is a generic one
 	got: cstring
-	if FcPatternGetString(m, "family", 0, &got) != .Match do return
-	if !fc_is_generic(target) && !ascii.equal_fold(string(got), target) do return
-	return fc_file(m)
+	if FcPatternGetString(m, "family", 0, &got) != .Match || got == nil do return {}
+	if !fc_is_generic(target) && !ascii.equal_fold(string(got), target) do return {}
+	path, index, ok := fc_file(m)
+	if !ok || path == "" do return {}
+	return {status = .Found, .path, .index}
 }
 
 @(private)
@@ -217,15 +256,13 @@ sys_find_for_char :: proc(family: string, weight: int, style: Font_Style, r: run
 	return fc_file(m)
 }
 
-// The installed families (`family`: that one alone), sorted, once each: a family is monospace when one of its faces is
-// (FcFontList gives one pattern per family and spacing; a family's faces agree, but a font set may mix them).
+// The picker needs every family. The presence check above only needs a name, without spacing or weight.
 @(private)
-fc_list_families :: proc(family: string, allocator: Allocator) -> []Family {
+sys_families :: proc(allocator: Allocator) -> []Family {
 	if !fc_init() do return nil
 	p := FcPatternCreate()
 	if p == nil do return nil
 	defer FcPatternDestroy(p)
-	if family != "" { FcPatternAddString(p, "family", (strings.clone_to_cstring(family, context.temp_allocator) or_else nil)) }
 	os := FcObjectSetCreate()
 	if os == nil do return nil
 	defer FcObjectSetDestroy(os)
@@ -267,9 +304,6 @@ fc_list_families :: proc(family: string, allocator: Allocator) -> []Family {
 
 @(private)
 sys_has_family :: proc(family: string) -> bool {
-	_, ok := fc_resolve_family(family)
-	return ok
+	_, status := fc_resolve_family(family)
+	return status == .Found
 }
-
-@(private)
-sys_families :: proc(allocator: Allocator) -> []Family { return fc_list_families("", allocator) }

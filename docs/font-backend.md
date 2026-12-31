@@ -37,6 +37,11 @@ the system collection); on Linux fontconfig, on macOS CoreText, elsewhere nothin
 The optional `fallback_ready` callback reads cached answers without waiting or querying the system.
 It returns false if any character still needs a worker lookup.
 
+`font.load_system` and `font.has_system_family` accept the CSS generic `system-ui`.
+On macOS, CoreText selects the system UI face. Trame preserves its variation coordinates and sets the requested weight if the face has a weight axis.
+On Windows, DirectWrite matches the requested weight and style in Segoe UI. On Linux, Fontconfig resolves the generic through its configuration.
+Resolve system font requests on a worker.
+
 Faces are always opened by the platform first: DirectWrite's face is what the atlas rasterizes (hinted coverage) and
 Direct2D draws in color. The native backend then opens the same bytes (`native_source_windows.fm`: the memory of a
 web font, or the path of a system font file through `IDWriteLocalFontFileLoader`, plus the face index and the axis
