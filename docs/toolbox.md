@@ -312,7 +312,7 @@ The command uses Git and curl. It needs no signing key or GitHub token.
   downloads for the first released version in `CHANGELOG.md`. Its tag points to the
   last commit that changed that file.
 - `waiting` (exit 0): GitHub's latest stable release is older. Keep the current site.
-  The check validates both pages before it reads GitHub. It resolves the local tag
+  The checker validates both pages before it compares versions. It resolves the local tag
   only when the versions match. Run the check again after publication.
 - Any error (nonzero exit): keep the current site. Check the diagnostic on stderr.
   An incomplete release at the expected version is an error.
@@ -335,6 +335,12 @@ Build `./build/<repository>tool` and `_site` in a job with `contents: read`.
 Run `./ext/trame/.github/actions/check-site-release` with the `format` input above.
 If `setup-formula-linux` supplied the compiler, set `nix: "false"`.
 By default the action builds Trame with `nix develop`.
+
+Only the metadata step uses `github.token`. It runs `gh api` against github.com with a 60-second timeout.
+The next step receives the temporary file path in `TRAME_SITE_RELEASE_FILE`.
+A failed request or a missing, empty or invalid file stops the check without a retry.
+Leave this variable unset locally. The command then uses anonymous curl with a 60-second timeout.
+Both paths check downloads, checksums, manifests and signatures without authentication.
 
 Upload `_site` only if the action's `ready` output is `true`. Pass this output to the deployment job.
 Give only that job `pages: write` and `id-token: write`. If master changed during the build,
