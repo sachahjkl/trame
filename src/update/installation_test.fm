@@ -1,0 +1,327 @@
+#+build !darwin
+#module update
+
+#import "std:format"
+#import "std:os"
+#import "std:sync"
+#import "std:testing"
+time :: #import "std:temporal"
+thread :: #import "std:threads"
+#import "../fsx"
+#import "../handoff"
+
+@(private = "file")
+Installation_Probe :: struct {
+	path: string,
+	tracked, allowed: bool,
+	checked, prepared, recorded: bool,
+	startup_attempts: ^sync.Sema,
+}
+
+@(private = "file")
+product_lock_state :: proc(probe: ^Installation_Probe) -> fsx.Lock_Result {
+	lock, result := fsx.file_lock(probe.path, 0)
+	fsx.file_unlock(&lock)
+	return result
+}
+
+@(private = "file")
+installation_hooks :: proc(probe: ^Installation_Probe) -> Executable_Placement {
+	return {
+		user = probe,
+		lock = proc(user: rawptr) -> (fsx.File_Lock, fsx.Lock_Result) {
+			probe := (^Installation_Probe)(user)
+			defer sync.sema_post(probe.startup_attempts)
+			return fsx.file_lock(probe.path, 0)
+		},
+		eligibility = proc(user: rawptr, _: string, restoring: bool) -> (bool, bool) {
+			probe        := (^Installation_Probe)(user)
+			probe.checked = !restoring && product_lock_state(probe) == .Busy
+			return probe.tracked, probe.allowed
+		},
+		prepare = proc(user: rawptr, _: string, _: string) -> bool {
+			probe         := (^Installation_Probe)(user)
+			probe.prepared = product_lock_state(probe) == .Busy
+			return probe.prepared
+		},
+		record = proc(user: rawptr, _: string, _: string) -> bool {
+			probe         := (^Installation_Probe)(user)
+			probe.recorded = product_lock_state(probe) == .Busy
+			return probe.recorded
+		},
+	}
+}
+
+@(test)
+installation_scope_refuses_cleanup_before_touching_the_folder :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder(test, "installation-scope") or { return }
+	defer _ = fsx.remove_tree(directory)
+	partial := format.temp("{}.update", exe)
+	if !testing.expect_value(test, os.write_entire_file(partial, transmute([]u8) "pending"), os.Error.None) do return
+	probe   := Installation_Probe {path = fsx.path_join(directory, "product.lock")}
+	updater := updater_start({.exe, placement = installation_hooks(&probe)})
+	result  := wait_phase(updater, .Refused)
+	updater_stop(updater)
+	testing.expect(test, result.failed && result.phase == .Refused && probe.checked)
+	testing.expect(test, os.is_file(partial) && !os.exists(format.temp("{}.update-lock", exe)))
+	testing.expect_value(test, product_lock_state(&probe), fsx.Lock_Result.Locked)
+}
+
+@(test)
+installation_scope_rechecks_registration_after_download :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	NEW_MARK :: 'n' // Distinguish the new executable from the one in program_folder.
+	candidate := program_bytes(NEW_MARK)
+	manifest  := manifest_of(updater_product(), candidate, {version = "2.0.0", platform = PLATFORM}, context.temp_allocator)
+
+	for tracked in [false, true] {
+		directory, exe := program_folder(test, tracked ?"held-installation": "portable-installation") or { return }
+		defer _ = fsx.remove_tree(directory)
+		exe      = installed_path(exe)
+		probe   := Installation_Probe {path = fsx.path_join(directory, "product.lock"), .tracked, allowed = true}
+		updater := Updater {options = {.exe, placement = installation_hooks(&probe)}, tracked = true}
+		updater.installed = os.lstat(exe, Allocator {}) or { testing.expect(test, false); return }
+		holder, result   := fsx.file_lock(probe.path, 0)
+		if !testing.expect_value(test, result, fsx.Lock_Result.Locked) do return
+		_, busy := updater_stage(&updater, candidate, manifest)
+		fsx.file_unlock(&holder)
+		testing.expect_value(test, busy, Error.Busy)
+		testing.expect(test, !probe.checked && !probe.prepared && !probe.recorded)
+		if !tracked {
+			_, changed := updater_stage(&updater, candidate, manifest)
+			testing.expect_value(test, changed, Error.Installation_Changed)
+			testing.expect(test, probe.checked && !probe.prepared && !probe.recorded)
+			updater.tracked = false
+		}
+		_, placed := updater_stage(&updater, candidate, manifest)
+		testing.expect_value(test, placed, Error.None)
+		testing.expect(test, probe.checked && probe.prepared == tracked && probe.recorded == tracked)
+		testing.expect_value(test, product_lock_state(&probe), fsx.Lock_Result.Locked)
+		testing.expect(test, !has_recovery(exe))
+		expect_program(test, exe, candidate)
+	}
+}
+
+@(test)
+installation_scope_keeps_both_locks_through_handoff :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	End :: enum { Discard, Abort, Stop }
+	NEW_MARK :: 'n' // Distinguish the staged bytes from the installed executable.
+
+	for action in End {
+		directory, exe := program_folder(test, "staged-installation") or { return }
+		defer _ = fsx.remove_tree(directory)
+		exe      = installed_path(exe)
+		probe   := Installation_Probe {path = fsx.path_join(directory, "product.lock"), tracked = true, allowed = true}
+		updater := delayed_updater(exe)
+		defer release(updater)
+		defer if !updater.stopped { updater_stop(updater) }
+		updater.installed         = os.lstat(exe, Allocator {}) or { testing.expect(test, false); return }
+		updater.options.placement = installation_hooks(&probe)
+		updater.options.stage_for_handoff = true
+		candidate    := program_bytes(NEW_MARK)
+		updater.offer = manifest_of(updater_product(), candidate, {version = "2.0.0", platform = PLATFORM}, heap())
+		updater.staged_lock = updater_stage(updater, candidate, updater.offer) or problem {
+			testing.expect_value(test, problem, Error.None)
+			return
+		}
+		updater.phase = .Staged
+		testing.expect_value(test, product_lock_state(&probe), fsx.Lock_Result.Busy)
+		testing.expect_value(test, probe_placement_lock(exe), Error.Busy)
+		switch action {
+		case .Discard:
+			testing.expect_value(test, os.remove(staged_path(exe)), os.Error.None)
+			testing.expect_value(test, candidate_executable(updater), "")
+		case .Abort:
+			if !testing.expect(test, candidate_executable(updater) != "") do return
+			testing.expect_value(test, finish_handoff(updater, false), Error.None)
+		case .Stop: updater_stop(updater)
+		}
+		testing.expect(test, !probe.recorded && !os.exists(staged_path(exe)))
+		testing.expect_value(test, product_lock_state(&probe), fsx.Lock_Result.Locked)
+		testing.expect_value(test, probe_placement_lock(exe), Error.None)
+	}
+}
+
+// The deadline ends a failing handshake; timing is not part of the assertions.
+@(private = "file") ADMISSION_TEST_WAIT :: 3 * time.Second
+// The fake feed offers a newer version than the fixture's initial 1.0.0.
+@(private = "file") FIRST_VERSION :: "2.0.0"
+@(private = "file") FIRST_MARK :: 'f'
+
+@(private = "file")
+startup_release :: proc(exe: string, probe: ^Installation_Probe, server: ^Release_Server, stage_for_handoff := false) -> ^Updater {
+	return updater_start({
+			.exe, product = updater_product(), current = "1.0.0", .stage_for_handoff,
+			folder = format.temp("http://127.0.0.1:{}/", server.port), placement = installation_hooks(probe),
+		})
+}
+
+@(private = "file")
+expect_admission_retry :: proc(test: ^testing.T, started: ^sync.Sema, location := #caller_location) {
+	testing.expect(test, sync.sema_wait_with_timeout(started, ADMISSION_TEST_WAIT), "attempt startup", loc = location)
+	testing.expect(test, sync.sema_wait_with_timeout(started, ADMISSION_TEST_WAIT), "retry while the lock is held", loc = location)
+}
+
+@(test)
+installation_startup_waits_for_either_lock_before_using_the_feed :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+
+	for product_busy in [true, false] {
+		directory, exe := program_folder(test, product_busy ?"startup-product-busy": "startup-executable-busy") or { return }
+		defer _ = fsx.remove_tree(directory)
+		exe      = installed_path(exe)
+		partial := format.temp("{}.update", exe)
+		if !testing.expect_value(test, os.write_entire_file(partial, []byte { 'p' }), os.Error.None) do return
+		started: sync.Sema
+		probe := Installation_Probe {
+			path = fsx.path_join(directory, "product.lock"), tracked = true, allowed = true, startup_attempts = &started,
+		}
+		lock_path      := product_busy ?probe.path: format.temp("{}.update-lock", exe)
+		holder, locked := fsx.file_lock(lock_path, 0)
+		if !testing.expect_value(test, locked, fsx.Lock_Result.Locked) do return
+		defer fsx.file_unlock(&holder)
+		server := release_serve(test, release_files(FIRST_VERSION, program_bytes(FIRST_MARK)))
+		defer release_end(server)
+		updater := startup_release(exe, &probe, server)
+		defer updater_stop(updater)
+
+		before := status(updater)
+		check_now(updater)
+		expect_admission_retry(test, &started)
+		testing.expect_value(test, status(updater).phase, Phase.Idle)
+		// The worker publishes Checking before any request, even if it fails.
+		testing.expect_value(test, status(updater).serial, before.serial)
+		testing.expect(test, os.is_file(partial), "startup leaves concurrent files untouched")
+		fsx.file_unlock(&holder)
+
+		offered := wait_phase(updater, .Available)
+		if !testing.expect(test, offered.phase == .Available && offered.asked && !offered.failed) do return
+		testing.expect(test, updater.tracked && probe.checked, "admission saved the checked scope")
+		testing.expect(test, !os.exists(partial), "admitted startup cleans up")
+	}
+}
+
+@(test)
+installation_startup_refuses_machine_scope_after_the_product_lock_is_released :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder(test, "startup-machine-busy") or { return }
+	defer _ = fsx.remove_tree(directory)
+	partial := format.temp("{}.update", exe)
+	if !testing.expect_value(test, os.write_entire_file(partial, []byte { 'p' }), os.Error.None) do return
+	started: sync.Sema
+	probe := Installation_Probe {path = fsx.path_join(directory, "product.lock"), startup_attempts = &started}
+	holder, locked := fsx.file_lock(probe.path, 0)
+	if !testing.expect_value(test, locked, fsx.Lock_Result.Locked) do return
+	defer fsx.file_unlock(&holder)
+	updater := updater_start({.exe, placement = installation_hooks(&probe)})
+	defer updater_stop(updater)
+
+	before := status(updater)
+	check_now(updater)
+	expect_admission_retry(test, &started)
+	testing.expect_value(test, status(updater).serial, before.serial)
+	fsx.file_unlock(&holder)
+	refused := wait_phase(updater, .Refused)
+	testing.expect(test, refused.phase == .Refused && refused.failed && probe.checked)
+	testing.expect_value(test, refused.serial, before.serial + 1)
+	testing.expect(test, os.is_file(partial) && !os.exists(format.temp("{}.update-lock", exe)))
+}
+
+@(test)
+installation_startup_preserves_leftovers_if_the_executable_is_missing :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder(test, "startup-missing-executable") or { return }
+	defer _ = fsx.remove_tree(directory)
+	partial := format.temp("{}.update", exe)
+	if !testing.expect_value(test, os.remove(exe), os.Error.None) do return
+	if !testing.expect_value(test, os.write_entire_file(partial, []byte { 'p' }), os.Error.None) do return
+	_, problem := inspect_installation({}, installed_path(exe))
+	testing.expect_value(test, problem, Error.Recovery_Required)
+	testing.expect(test, os.is_file(partial), "ordinary cleanup requires an inspected executable")
+}
+
+@(test)
+installation_startup_stop_does_not_wait_for_the_product_lock :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder(test, "startup-stopped-busy") or { return }
+	defer _ = fsx.remove_tree(directory)
+	started: sync.Sema
+	probe := Installation_Probe {path = fsx.path_join(directory, "product.lock"), allowed = true, startup_attempts = &started}
+	holder, locked := fsx.file_lock(probe.path, 0)
+	if !testing.expect_value(test, locked, fsx.Lock_Result.Locked) do return
+	defer fsx.file_unlock(&holder)
+	updater := updater_start({.exe, placement = installation_hooks(&probe)})
+	retain(updater)
+	defer release(updater)
+	before := status(updater)
+	check_now(updater)
+	expect_admission_retry(test, &started)
+
+	Stop :: struct { updater: ^Updater, done: sync.Sema }
+	stop := Stop {.updater}
+	worker := thread.create_and_start_with_poly_data(&stop, proc(stop: ^Stop) {
+			updater_stop(stop.updater)
+			sync.sema_post(&stop.done)
+		})
+	if !testing.expect(test, worker != nil, "start stop worker") {
+		fsx.file_unlock(&holder)
+		updater_stop(updater)
+		return
+	}
+	testing.expect(test, sync.sema_wait_with_timeout(&stop.done, ADMISSION_TEST_WAIT), "stop returns while another owner holds the lock")
+	testing.expect_value(test, product_lock_state(&probe), fsx.Lock_Result.Busy)
+	fsx.file_unlock(&holder)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(test, !probe.checked)
+	testing.expect_value(test, status(updater).serial, before.serial)
+	testing.expect_value(test, status(updater).phase, Phase.Idle)
+}
+
+@(test)
+installation_startup_uses_the_executable_left_by_a_concurrent_commit :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	// A second release lets the waiting instance place a distinct executable after the first commit.
+	SECOND_VERSION :: "3.0.0"
+	SECOND_MARK :: 's'
+	directory, exe := program_folder(test, "startup-concurrent-commit") or { return }
+	defer _ = fsx.remove_tree(directory)
+	decision     := test_decision_path(test, directory) or { return }
+	probe        := Installation_Probe {path = fsx.path_join(directory, "product.lock"), tracked = true, allowed = true}
+	first_server := release_serve(test, release_files(FIRST_VERSION, program_bytes(FIRST_MARK)))
+	defer release_end(first_server)
+	first := startup_release(exe, &probe, first_server, stage_for_handoff = true)
+	defer updater_stop(first)
+	check_now(first)
+	offered := wait_phase(first, .Available)
+	if !testing.expect(test, offered.phase == .Available && install_now(first, offered.serial)) do return
+	staged := wait_phase(first, .Staged, offered.serial)
+	if !testing.expect_value(test, staged.phase, Phase.Staged) do return
+	if !testing.expect(test, candidate_executable(first) != "") do return
+
+	started: sync.Sema
+	second_probe  := Installation_Probe {path = probe.path, tracked = true, allowed = true, startup_attempts = &started}
+	next_program  := program_bytes(SECOND_MARK)
+	second_server := release_serve(test, release_files(SECOND_VERSION, next_program))
+	defer release_end(second_server)
+	second := startup_release(exe, &second_probe, second_server)
+	defer updater_stop(second)
+	before := status(second)
+	check_now(second)
+	expect_admission_retry(test, &started)
+	testing.expect_value(test, status(second).phase, Phase.Idle)
+	testing.expect_value(test, status(second).serial, before.serial)
+
+	if !testing.expect_value(test, apply_handoff(first, decision), Error.None) do return
+	if !testing.expect(test, fsx.write_atomic(decision, transmute([]byte) string(handoff.DECISION),
+			{private = true, flush = true})) do return
+	if !testing.expect_value(test, finish_handoff(first, true), Error.None) do return
+	offered = wait_phase(second, .Available)
+	if !testing.expect(test, offered.phase == .Available && install_now(second, offered.serial)) do return
+	result := wait_phase(second, .Installed, offered.serial)
+	testing.expect(test, result.phase == .Installed && !result.failed)
+	testing.expect(test, second_probe.checked && second_probe.recorded)
+	expect_program(test, exe, next_program)
+}

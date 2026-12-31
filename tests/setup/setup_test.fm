@@ -10,6 +10,7 @@ fmt :: #import "std:format"
 time :: #import "std:temporal"
 base :: #import "trame:base"
 desktop :: #import "trame:desktop"
+#import "trame:fsx"
 i18n :: #import "trame:i18n"
 #import "trame:png"
 setup :: #import "trame:setup"
@@ -264,6 +265,66 @@ scratch_prepare :: proc(o: ^desktop.Integration_Options, _: []bool, user: rawptr
 	o.notify_system    = false
 }
 
+@(test)
+update_records_the_custom_folder_created_by_adoption :: proc(t: ^testing.T) {
+	#if target.OS != .Linux { return }
+	sc := Scratch {root = fmt.temp("{}/trame-adopt-record-{}", fsx.temp_dir(context.temp_allocator), os.pid())}
+	if !testing.expect_value(t, os.make_directory(sc.root), os.Error.None) do return
+	defer _ = fsx.remove_tree(sc.root)
+	names := ["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME"]
+	saved: [len(names)]string
+	present: [len(names)]bool
+
+	for name, index in names { saved[index], present[index] = os.lookup_env(name, context.temp_allocator) }
+
+	defer {
+		for name, index in names {
+			if present[index] { _ = os.set_env(name, saved[index]) }
+			else { _ = os.unset_env(name) }
+		}
+	}
+
+	for name in names {
+		if !testing.expect_value(t, os.set_env(name, sc.root), os.Error.None) do return
+	}
+
+	source := fsx.path_join(sc.root, "download")
+	if !testing.expect_value(t, os.write_entire_file(source, transmute([]u8) "installed image"), os.Error.None) do return
+	earlier := setup.Earlier {
+		identity       = desktop.identity_of("Fixture", "Former Fixture", "former-fixture", context.temp_allocator),
+		install_folder = "custom-former",
+	}
+	current := setup.Setup_Options {
+		identity = desktop.identity_of("Fixture", "Current Fixture", "current-fixture", context.temp_allocator),
+		install_folder = "custom-current", version = "1.0.0",
+	}
+	current.executable = source
+	current.scopes     = {.User}
+	current.earlier    = {earlier}
+	current.user       = &sc
+	current.prepare = proc(options: ^desktop.Integration_Options, choices: []bool, user: rawptr) {
+		folder := options.install_dir
+		scratch_prepare(options, choices, user)
+		options.install_dir = folder
+	}
+	current.update_roots.machine_root = fsx.path_join(sc.root, "machine")
+	installed, old_executable        := setup.install(setup.earlier_options(current, earlier), false)
+	if !testing.expectf(t, installed, "install the previous identity: {}", old_executable) do return
+	adopted := setup.adopt_earlier(current, exe = old_executable)
+	defer setup.adoption_destroy(&adopted)
+	if !testing.expect_value(t, adopted.install, setup.Adopt_Outcome.Done) do return
+	expected := fmt.temp("{}/.local/opt/{}/custom-current/current-fixture", sc.root, current.identity.vendor_key)
+	if !testing.expect_value(t, adopted.relaunch, expected) do return
+	location         := setup.update_target(current)
+	tracked, allowed := setup.update_eligibility(location, expected)
+	testing.expect(t, tracked && allowed, "the current identity's configured folder is tracked")
+	recorded, why := setup.record_update(location, expected, "1.1.0")
+	if !testing.expectf(t, recorded, "register the adopted installation: {}", why) do return
+	testing.expect_value(t, setup.facts(current).version, "1.1.0")
+	recorded, _ = setup.record_update(location, old_executable, "1.2.0")
+	testing.expect(t, !recorded, "the current identity cannot register the previous installation")
+}
+
 // The dialog reads the install on its thread, then follows the disk: a copy put in the install folder by something else
 // shows at once (the watch), with nothing clicked.
 @(test)
@@ -343,20 +404,40 @@ an_update_of_the_installed_copy_is_recorded :: proc(t: ^testing.T) {
 			vendor = "Gui Toolkit", exe_name = "sample", entry_marker = "X-Sample-Integration", registry_mark = "SampleIntegration",
 			vendor_key = "GuiToolkitTest", manifest_name = "sample_install.txt", manifest_header = "# Written by the setup tests.",
 			env_prefix = "SAMPLE_DESKTOP_", watch_thread_name = "sample-watch", cleanup_name = "sample_cleanup",
-		}, version = "1.0.0", prepare = scratch_prepare, user = &sc}
+		}, version = "1.0.0", prepare = scratch_prepare, user = &sc,
+		update_roots = {install_dir = sc.install, machine_root = fmt.temp("{}/machine", sc.root)}}
 	ok, exe := setup.install(cfg, false)
 	testing.expectf(t, ok, "installed: {}", exe)
 	exe = (strings.clone(exe, context.temp_allocator) or_else "")
 	testing.expect_value(t, setup.facts(cfg).version, "1.0.0")
 
-	ok, _ = setup.updated(cfg, "1.1.0", exe = fmt.temp("{}/elsewhere/sample", sc.root))
-	testing.expect(t, ok)
+	location := setup.update_target(cfg)
+	ok, _     = setup.record_update(location, fmt.temp("{}/elsewhere/sample", sc.root), "1.1.0")
+	testing.expect(t, !ok, "the callback refuses registration outside the configured installation")
 	testing.expect_value(t, setup.facts(cfg).version, "1.0.0") // (not the installed copy: nothing)
 
 	why: string
-	ok, why = setup.updated(cfg, "1.1.0", exe = exe)
+	ok, why = setup.record_update(location, exe, "1.1.0")
 	testing.expectf(t, ok, "recorded: {}", why)
 	testing.expect_value(t, setup.facts(cfg).version, "1.1.0")
+
+	// A paused placement holds the same lock from preparation to the last record write.
+	lock, result := desktop.installation_lock(cfg.identity)
+	if !testing.expect_value(t, result, fsx.Lock_Result.Locked) do return
+	defer fsx.file_unlock(&lock)
+	cfg.version = "1.2.0"
+	reinstalled, message := setup.install(cfg, false)
+	testing.expect(t, !reinstalled && message != "", "reinstall entered during placement")
+	testing.expect_value(t, setup.facts(cfg).version, "1.1.0")
+	removed, leftovers, refusal := setup.uninstall(cfg)
+	defer collections.destroy(&leftovers)
+	testing.expect(t, !removed && refusal != "", "uninstall entered during placement")
+	testing.expect(t, os.is_file(exe))
+	testing.expect_value(t, setup.facts(cfg).version, "1.1.0")
+	fsx.file_unlock(&lock)
+	reinstalled, message = setup.install(cfg, false)
+	testing.expectf(t, reinstalled, "reinstall after placement: {}", message)
+	testing.expect_value(t, setup.facts(cfg).version, "1.2.0")
 }
 
 // A long label of an option wraps in its tile, never past it: one option per line, its tile as tall as its lines.

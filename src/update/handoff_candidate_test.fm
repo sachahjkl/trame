@@ -1,0 +1,176 @@
+#+build !darwin
+#module update
+
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:testing"
+#import "../fsx"
+#import "../i18n"
+
+@(private = "file") TEST_CHANNEL :: "stable"
+@(private = "file") OTHER_CHANNEL :: "beta"
+@(private = "file") OFFER_VERSION :: "2.0.0"
+// program_folder uses mark 1. The letter marks distinguish the staged and altered payloads.
+@(private = "file") INSTALLED_MARK :: 1
+@(private = "file") STAGED_MARK :: 's'
+@(private = "file") ALTERED_MARK :: 'a'
+
+@(private = "file")
+candidate_fixture :: proc(test: ^testing.T, name: string) -> (directory: string, updater: ^Updater) {
+	directory, exe := program_folder(test, name) or { return "", nil }
+	lock, err      := lock_placement(exe)
+	if !testing.expect_value(test, err, Error.None) {
+		_ = fsx.remove_tree(directory)
+		return "", nil
+	}
+	// Keep the worker reference without starting it, so each test controls when the stage is retired.
+	channels := []Channel {{name = TEST_CHANNEL}, {name = OTHER_CHANNEL}}
+	updater := updater_start_with({.exe, .channels, channel = TEST_CHANNEL, stage_for_handoff = true}, false,
+		proc(_: ^Updater) -> bool { return true })
+	updater.staged_lock = lock
+	updater.phase       = .Staged
+	candidate := program_bytes(STAGED_MARK)
+	updater.offer = manifest_of(updater_product(), candidate,
+		{channel = TEST_CHANNEL, version = OFFER_VERSION, platform = PLATFORM}, heap())
+	if !testing.expect_value(test, os.write_entire_file(staged_path(exe), candidate), os.Error.None) {
+		candidate_fixture_close(directory, updater)
+		return "", nil
+	}
+	tell(updater)
+	return directory, updater
+}
+
+@(private = "file")
+candidate_fixture_close :: proc(directory: string, updater: ^Updater) {
+	updater_stop(updater)
+	fsx.file_unlock(&updater.staged_lock)
+	release(updater)
+	_ = fsx.remove_tree(directory)
+}
+
+@(private = "file")
+expect_candidate_retry :: proc(test: ^testing.T, updater: ^Updater, result: string, location := #caller_location) {
+	exe    := updater.options.exe
+	answer := status(updater)
+	testing.expect_value(test, answer.phase, Phase.Available, loc = location)
+	testing.expect_value(test, answer.version, OFFER_VERSION, loc = location)
+	testing.expect_value(test, answer.result, result, loc = location)
+	testing.expect(test, answer.failed && answer.install, "report the failed install", loc = location)
+	testing.expect(test, !updater.handoff_claimed && !os.exists(staged_path(exe)), "discard the unclaimed stage", loc = location)
+	expect_program(test, exe, program_bytes(INSTALLED_MARK))
+	lease, err := lock_placement(exe)
+	testing.expect_value(test, err, Error.None, loc = location)
+	fsx.file_unlock(&lease)
+	testing.expect(test, install_now(updater, answer.serial), "retry the current offer", loc = location)
+}
+
+@(test)
+handoff_candidate_missing_file_releases_the_stage :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, updater := candidate_fixture(test, "candidate-missing")
+	if updater == nil do return
+	defer candidate_fixture_close(directory, updater)
+	testing.expect_value(test, os.remove(staged_path(updater.options.exe)), os.Error.None)
+	testing.expect_value(test, candidate_executable(updater), "")
+	expect_candidate_retry(test, updater, i18n.tr("the update candidate could not be verified"))
+}
+
+@(test)
+handoff_candidate_altered_file_releases_the_stage :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, updater := candidate_fixture(test, "candidate-altered")
+	if updater == nil do return
+	defer candidate_fixture_close(directory, updater)
+	path := staged_path(updater.options.exe)
+	testing.expect_value(test, os.write_entire_file(path, program_bytes(ALTERED_MARK)), os.Error.None)
+	testing.expect_value(test, candidate_executable(updater), "")
+	expect_candidate_retry(test, updater, i18n.tr("the update candidate could not be verified"))
+}
+
+@(test)
+handoff_candidate_path_copy_failure_releases_the_stage :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, updater := candidate_fixture(test, "candidate-copy")
+	if updater == nil do return
+	defer candidate_fixture_close(directory, updater)
+	allocations := 0
+	refuse :: proc(data: rawptr, _: memory.Allocator_Mode, _: int, _: int, _: rawptr, _: int, _: Source_Place) -> ([]byte, memory.Allocator_Error) {
+		(^int)(data)^ += 1
+		return nil, .Out_Of_Memory
+	}
+	allocator := Allocator {procedure = transmute(rawptr) refuse, data = &allocations}
+	testing.expect_value(test, candidate_executable(updater, allocator), "")
+	testing.expect_value(test, allocations, 1)
+	expect_candidate_retry(test, updater, i18n.tr("the update candidate path could not be copied"))
+}
+
+@(test)
+handoff_candidate_channel_change_during_failed_verification_discards_the_old_offer :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, updater := candidate_fixture(test, "candidate-channel")
+	if updater == nil do return
+	defer candidate_fixture_close(directory, updater)
+	path := candidate_executable_with(updater, context.temp_allocator, proc(updater: ^Updater, _: string, _: Manifest) -> bool {
+			set_channel(updater, OTHER_CHANNEL)
+			return false
+		})
+	testing.expect_value(test, path, "")
+	// Normally the updater worker performs this pass after the path request wakes it.
+	sync.mutex_lock(&updater.mutex)
+	discard_obsolete_stage(updater)
+	sync.mutex_unlock(&updater.mutex)
+	result := status(updater)
+	testing.expect_value(test, result.phase, Phase.Idle)
+	testing.expect_value(test, updater.options.channel, OTHER_CHANNEL)
+	testing.expect_value(test, updater.offer.version, "")
+	testing.expect(test, !result.failed && !install_now(updater, result.serial))
+	testing.expect(test, !os.exists(staged_path(updater.options.exe)))
+	lease, err := lock_placement(updater.options.exe)
+	testing.expect_value(test, err, Error.None)
+	fsx.file_unlock(&lease)
+}
+
+@(test)
+handoff_candidate_second_request_preserves_the_claim :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, updater := candidate_fixture(test, "candidate-claimed")
+	if updater == nil do return
+	defer candidate_fixture_close(directory, updater)
+	owner_path := candidate_executable(updater)
+	if !testing.expect(test, owner_path != "") do return
+	// A process can now use owner_path. Another request must not even reverify its file.
+	verifications       := 0
+	updater.options.user = &verifications
+	second_path := candidate_executable_with(updater, context.temp_allocator, proc(updater: ^Updater, _: string, _: Manifest) -> bool {
+			(^int)(updater.options.user)^ += 1
+			return false
+		})
+	testing.expect_value(test, second_path, "")
+	testing.expect_value(test, verifications, 0)
+	testing.expect(test, updater.handoff_claimed && updater.staged_lock.held)
+	expect_program(test, owner_path, program_bytes(STAGED_MARK))
+	testing.expect_value(test, finish_handoff(updater, false), Error.None)
+	testing.expect(test, !os.exists(owner_path) && !updater.staged_lock.held)
+}
+
+@(test)
+handoff_candidate_failed_verification_keeps_recovery_files :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, updater := candidate_fixture(test, "candidate-recovery")
+	if updater == nil do return
+	defer candidate_fixture_close(directory, updater)
+	exe    := updater.options.exe
+	backup := backup_path(exe)
+	testing.expect_value(test, os.write_entire_file(backup, program_bytes(INSTALLED_MARK)), os.Error.None)
+	problem := candidate_executable_with(updater, context.temp_allocator, proc(_: ^Updater, _: string, _: Manifest) -> bool { return false })
+	testing.expect_value(test, problem, "")
+	answer := status(updater)
+	testing.expect_value(test, answer.result, error_text(.Recovery_Required))
+	testing.expect(test, answer.failed && updater.recovery_blocked && !install_now(updater, answer.serial))
+	expect_program(test, backup, program_bytes(INSTALLED_MARK))
+	expect_program(test, staged_path(exe), program_bytes(STAGED_MARK))
+	lease, err := take_placement_lock(exe)
+	testing.expect_value(test, err, Error.None)
+	fsx.file_unlock(&lease)
+}

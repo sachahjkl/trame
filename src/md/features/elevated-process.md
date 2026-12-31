@@ -21,7 +21,7 @@ the toolkit that starts, opens, installs, updates or loads something asks it, so
 | Settings' page of default apps (`ms-settings:`) | refused: HKCU can take over a protocol, and `ms-settings:` from an elevated process is the fodhelper bypass of UAC |
 | Linux: `platform.launch_detached`, the file dialogs' helpers | a name is looked for in the system's folders only, never on the PATH (sudo -E keeps the user's) |
 | `desktop.install`, `remove` | `Error.Restricted`; `apply` does nothing |
-| `setup.install`, `uninstall`, `updated`, `wanted`, the dialog and the page | refused, never offered; the page says why (`restricted_words`) |
+| `setup.install`, `uninstall`, `prepare_update`, `record_update`, `wanted`, the dialog and the page | refused, never offered; the page says why (`restricted_words`) |
 | `update`: the Updater, `place` | phase `Refused`, nothing checked or downloaded; `place` returns `Refused` |
 | plugins | none read nor run; a toast says why |
 | devtools | no server: its port takes commands from any program of the user, and `TRAME_DEVTOOLS` is the user's to set |

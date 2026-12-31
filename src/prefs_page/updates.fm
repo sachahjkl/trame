@@ -2,24 +2,24 @@
 
 // A program's updates, the same in every program: its Updater (trame:update) started from the program's release and the
 // standard Updates set (update.base_url), the rule of update.auto (only the installed copy updates by itself: a build or a
-// copy run where it was unpacked waits for Check now), each change said once, and the installed copy's manifest given the
-// new version on a chore. What is left to the program is its own words (update.notice in its status line or a toast) and
-// its restart:
+// copy run where it was unpacked waits for Check now), each change said once, and a stable target for recording the
+// installed version. The program owns the notice and restart policy:
 //
 //	prefs_page.updates_start(&app.updates, {product = PRODUCT, repository = "owner/app", version = APP_VERSION,
-//	                         prefs = &app.prefs, install = &app.install, state = &app.main.state, window = app.main.win})
+//	                         prefs = &app.prefs, install = &app.install, window = app.main.win})
 //	// each frame
 //	if changed, st := prefs_page.updates_follow(&app.updates); changed {
 //		host.host_settle(&app.main)
 //		if words, bad := update.notice(st); words != "" { say(app, bad, words) }
 //	}
-//	// on the shutdown worker on macOS
+//	// on the shutdown worker
 //	prefs_page.updates_stop(&app.updates)
 
 fmt :: #import "std:format"
-#import "std:log"
 #import "std:strings"
 config :: #import "../config"
+#import "../desktop"
+#import "../fsx"
 #import "../platform"
 setup :: #import "../setup"
 #import "../ui"
@@ -38,7 +38,6 @@ Updates_Options :: struct {
 	channels: []update.Channel,
 	prefs:    ^config.Prefs, // update.auto, update.base_url, update.channel (the standard Updates set; nil or not registered: off)
 	install:  ^Install, // which executable install runs (install_offer's reading); unused for bundles
-	state:    ^ui.State, // the window whose chores write the installed copy's manifest (nil: not written)
 	window:   ^platform.Window, // woken at each news, for updates_follow to read it (nil: `news`)
 	// instead of waking `window`: what the updater's thread calls at each news (a program with several windows wakes
 	// them all). nil, and no window: the program reads at its own pace
@@ -55,25 +54,49 @@ Updates :: struct {
 	serial:   int, // the updater's state last said
 	mode:     update.Auto_Mode, // the mode last given to the updater
 	mode_set: bool,
-	channel:  string, // owned: the channel last given to the updater ("": none)
-	manifest: string, // owned: the version the installed copy's manifest was asked to say
+	channel:  string, // the updater's stable name for the last channel sent ("": none)
+	location: setup.Update_Target, // immutable until updates_stop has drained local work
+}
+
+// Recovery can run before the first window. Both paths use the same installation identity.
+// Keep location at a stable address through recovery or updates_stop.
+executable_placement :: proc(location: ^setup.Update_Target) -> update.Executable_Placement {
+	return {
+		user = location,
+		lock = proc(user: rawptr) -> (fsx.File_Lock, fsx.Lock_Result) {
+			return desktop.installation_lock((^setup.Update_Target)(user).identity)
+		},
+		eligibility = proc(user: rawptr, executable: string, restoring: bool) -> (bool, bool) {
+			return setup.update_eligibility((^setup.Update_Target)(user)^, executable, restoring)
+		},
+		needs_preparation = proc(user: rawptr, executable: string) -> bool {
+			return setup.update_needs_runtime((^setup.Update_Target)(user)^, executable)
+		},
+		prepare = proc(user: rawptr, executable, candidate: string) -> bool {
+			ok, _ := setup.prepare_update((^setup.Update_Target)(user)^, executable, candidate)
+			return ok
+		},
+		record = proc(user: rawptr, executable, version: string) -> bool {
+			ok, _ := setup.record_update((^setup.Update_Target)(user)^, executable, version)
+			return ok
+		},
+	}
 }
 
 // Starts the updater, its thread waiting: nothing is checked before updates_follow finds the copy installed and
-// update.auto on, or before update.check_now. Makes no system call: the running program's path is found on the
-// updater's thread. On macOS, the worker checks bundle eligibility instead of using the setup record.
+// update.auto on, or before update.check_now. Call at startup with the program's chores running.
+// The worker resolves the executable path and checks bundle eligibility on macOS.
 updates_start :: proc(u: ^Updates, o: Updates_Options) {
 	if u.updater != nil do return
 	u.options        = o
 	folder, channel := "", ""
 	if o.prefs != nil { folder, channel = update_source(o.prefs) }
 	if len(o.channels) == 0 { channel = "" }
-	u.channel, _ = strings.clone(channel, context.allocator)
 	// (a product with channels and no base_url: each channel's own folder, update.Updater_Options.folder "")
 	if folder != "" {
-		u.folder, _ = strings.clone(folder, context.allocator)
+		u.folder, _ = strings.clone(folder, os.heap_allocator())
 	} else if len(o.channels) == 0 {
-		u.folder = update.latest_release_folder(o.repository)
+		u.folder = update.latest_release_folder(o.repository, os.heap_allocator())
 	}
 	news, user := o.news, o.user
 	if news == nil && o.window != nil {
@@ -82,28 +105,35 @@ updates_start :: proc(u: ^Updates, o: Updates_Options) {
 	}
 	exe: string
 	stage_for_handoff: bool
-	#if target.OS != .Darwin { exe, stage_for_handoff = o.exe, o.stage_for_handoff }
+	placement: update.Executable_Placement
+	#if target.OS != .Darwin {
+		exe, stage_for_handoff = o.exe, o.stage_for_handoff
+		if o.install != nil {
+			u.location = setup.update_target(o.install.options)
+			placement  = executable_placement(&u.location)
+		}
+	}
 	u.updater = update.updater_start({
-			product = o.product, folder = u.folder, channels = o.channels, channel = u.channel, current = o.version,
-			.exe, .stage_for_handoff,
+			product = o.product, folder = u.folder, channels = o.channels, .channel, current = o.version,
+			.exe, .stage_for_handoff, .placement,
 			user_agent = fmt.temp("{}/{}", o.product.name, o.version), .news, .user,
 		})
+	u.options.channels = u.updater.options.channels
+	u.channel = u.updater.options.channel
+	update.updater_policy_tasks(u.updater, ui.chores())
 	updates_auto(u)
 }
 
 // At each turn of the loop: update.auto applied as the preference and the install say now, then whether the updater
-// changed since the last call (`changed`: the program says update.notice(st) once, and its windows show the new state).
-// For executable installs, write the version in the setup record on a chore of `state`.
+// changed since the last call. Use st only when changed is true.
+@(nonblocking)
 updates_follow :: proc(u: ^Updates) -> (changed: bool, st: update.Status) {
 	if u.updater == nil do return
 	updates_auto(u)
-	st = update.status(u.updater)
-	if st.serial == u.serial do return
-	u.serial = st.serial
-	#if target.OS != .Darwin {
-		if st.phase == .Installed && st.version != u.manifest { manifest_write(u, st.version) }
-	}
-	return true, st
+	st      = update.status_since(u.updater, u.serial)
+	changed = st.serial != u.serial
+	if changed { u.serial = st.serial }
+	return
 }
 
 // The request owns its updater even if the program stops before a worker takes the request.
@@ -135,7 +165,7 @@ update_submit :: proc(updater: ^update.Updater, serial: int) -> bool {
 	request := memory.new(Update_Request, os.heap_allocator()) or { return false }
 	update.retain(updater)
 	request^ = {.updater, .serial}
-	if ui.chore_submit(update_request_run, request) do return true
+	if ui.chore_submit(update_request_run, request, { on_drop = proc(data: rawptr) { update_request_free((^Update_Request)(data)) } }) do return true
 	update_request_free(request)
 	return false
 }
@@ -152,17 +182,15 @@ update_install :: proc(updater: ^update.Updater, serial: int = -1) -> bool {
 	return st.phase == .Available && update_submit(updater, st.serial)
 }
 
-// Stops news before the caller frees its callback data. On macOS, call on the application's shutdown worker.
+// Stop on the shutdown worker before freeing the installation target or any callback data.
 updates_stop :: proc(u: ^Updates) {
 	update.updater_stop(u.updater) // (nil: nothing)
-	memory.free(u.folder, context.allocator)
-	memory.free(u.manifest, context.allocator)
-	memory.free(u.channel, context.allocator)
+	memory.free(u.folder, os.heap_allocator())
 	u^ = {}
 }
 
-// Follow the automatic update and channel preferences. For executable installs, also require the setup record.
-@(private = "file")
+// Publish one preference choice. For executable installs, also require the setup record.
+@(private = "file", nonblocking)
 updates_auto :: proc(u: ^Updates) {
 	o      := u.options
 	mode   := update.Auto_Mode.Off
@@ -173,47 +201,20 @@ updates_auto :: proc(u: ^Updates) {
 	} else {
 		if wanted && o.install != nil && o.install.known && o.install.running_it { mode = .Install }
 	}
-	if !u.mode_set || mode != u.mode {
-		u.mode, u.mode_set = mode, true
-		update.set_auto(u.updater, mode)
-	}
-	// (the channel the settings choose, followed at once: the updater asks the new channel's release)
+	channel := u.channel
 	if len(o.channels) > 0 && o.prefs != nil && config.ref_of(o.prefs, UPDATE_CHANNEL_PREF) != config.NO_REF {
-		channel := config.string_of(o.prefs, UPDATE_CHANNEL_PREF)
-		if channel != u.channel {
-			memory.free(u.channel, context.allocator)
-			u.channel, _ = strings.clone(channel, context.allocator)
-			update.set_channel(u.updater, channel)
+		preferred := config.string_of(o.prefs, UPDATE_CHANNEL_PREF)
+		if preferred != channel {
+			for declared in o.channels {
+				if declared.name == preferred {
+					channel = declared.name
+					break
+				}
+			}
 		}
 	}
-}
-
-@(private = "file")
-Manifest_Job :: struct {
-	o:       setup.Setup_Options, // (its strings and procedures are the program's constants)
-	version: string, // owned
-}
-
-@(private = "file")
-manifest_write :: proc(u: ^Updates, version: string) {
-	memory.free(u.manifest, context.allocator)
-	u.manifest, _ = strings.clone(version, context.allocator)
-	in_ := u.options.install
-	if in_ == nil || u.options.state == nil do return
-	// (the heap's: the chores free it on their thread, whatever the caller's allocator is)
-	j, _        := memory.new(Manifest_Job, os.heap_allocator())
-	ver_copy, _ := strings.clone(version, os.heap_allocator())
-	j^ = {o = in_.options, version = ver_copy}
-	ui.task(u.options.state, proc(data: rawptr) {
-			j := (^Manifest_Job)(data)
-			defer manifest_job_free(j)
-			if ok, why := setup.updated(j.o, j.version); !ok { log.errorf("version {} is in place, but {}", j.version, why) }
-		}, nil, j, manifest_job_free)
-}
-
-@(private = "file")
-manifest_job_free :: proc(data: rawptr) {
-	j := (^Manifest_Job)(data)
-	memory.free(j.version, os.heap_allocator())
-	memory.free(j, os.heap_allocator())
+	if u.mode_set && mode == u.mode && channel == u.channel do return
+	if !update.publish_policy(u.updater, mode, channel) do return
+	u.channel = channel
+	u.mode, u.mode_set = mode, true
 }

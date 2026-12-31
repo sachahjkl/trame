@@ -97,6 +97,8 @@ Error :: enum {
 	Not_A_Program, // the file is not a program of this platform
 	Not_Written, // the new program could not be written beside the running one
 	Not_Written_Whole, // ... or what was read back is not what was signed
+	Preparation_Failed, // the verified executable could not use this installation's runtime
+	Record_Failed, // the new executable is in place but the installation record is incomplete
 	Not_Moved_Aside, // Windows: the running program could not be renamed
 	Not_Placed, // the new program could not take the running one's name (the running one is back)
 	Refused, // this process is elevated (base.restricted): it places no program
@@ -134,6 +136,8 @@ error_text :: proc(e: Error) -> string {
 	case .Not_A_Program: return i18n.tr("the download is not a program of this system: refused")
 	case .Not_Written: return i18n.tr("the update could not be written beside the program")
 	case .Not_Written_Whole: return i18n.tr("the update was not written whole")
+	case .Preparation_Failed: return i18n.tr("the new program could not use the installed runtime")
+	case .Record_Failed: return i18n.tr("the installation record could not be updated")
 	case .Not_Moved_Aside: return i18n.tr("the running program could not be moved aside")
 	case .Not_Placed: return i18n.tr("the update could not be put in place")
 	case .Refused: return base.restricted_words(.Update_Placed)
@@ -488,12 +492,43 @@ place_with_stop :: proc(exe: string, data: []byte, m: Manifest, stop: ^Atomic(bo
 	return place_locked(resolved, data, m, stop)
 }
 
+// The worker takes the product lock before it checks eligibility. It holds both the product lock
+// and the executable lock during preparation and registration. Keep user alive through updater_stop.
+// Supply the same callbacks to recover_handoff when the program recovers before the first window.
+Executable_Placement :: struct {
+	user:        rawptr,
+	lock:        proc(user: rawptr) -> (fsx.File_Lock, fsx.Lock_Result),
+	eligibility: proc(user: rawptr, executable: string, restoring: bool) -> (tracked: bool, allowed: bool),
+	needs_preparation: proc(user: rawptr, executable: string) -> bool,
+	prepare: proc(user: rawptr, executable, candidate: string) -> bool,
+	record:  proc(user: rawptr, executable, version: string) -> bool,
+}
+
 @(private)
-place_locked :: proc(exe: string, data: []byte, m: Manifest, stop: ^Atomic(bool)) -> Error {
-	next := fmt.temp("{}.update", exe)
+record_placement :: proc(placement: Executable_Placement, exe, version: string) -> Error {
+	if placement.record == nil || !placement.record(placement.user, exe, version) do return .Record_Failed
+	return .None
+}
+
+@(private)
+place_locked :: proc(exe: string, data: []byte, m: Manifest, stop: ^Atomic(bool), placement: Executable_Placement = {}) -> Error {
+	next := direct_candidate_path(exe)
 	stage_binary(next, data, m, stop) or e { return e }
-	defer _ = os.remove(next)
-	return swap_in(exe, next)
+	journaled := false
+	defer if !journaled { _ = os.remove(next) }
+	if placement.prepare != nil && !placement.prepare(placement.user, exe, next) do return .Preparation_Failed
+	if stop != nil && stop.load(.Acquire) do return .Not_Written
+	if placement.record == nil do return swap_in(exe, next)
+	problem  := record_direct(exe, next, m.version)
+	journaled = problem == .None || has_recovery(exe)
+	if problem != .None do return problem
+	problem = .Not_Written
+	if stop == nil || !stop.load(.Acquire) { problem = swap_direct(exe, next) }
+	// A failed Windows move can leave the old executable under its backup name.
+	version: string
+	_, result := recover_locked(exe, placement = placement, installed_version = &version)
+	if result != .None || version != "" do return result
+	return problem == .None ? .Installation_Changed: problem
 }
 
 @(private)
@@ -591,9 +626,9 @@ remove_leftovers :: proc(exe: string) {
 }
 
 @(private)
-cleanup_locked :: proc(exe: string) -> (restored: bool, err: Error) {
+cleanup_locked :: proc(exe: string, placement: Executable_Placement, installed_version: ^string = nil) -> (restored: bool, err: Error) {
 	had_recovery := has_recovery(exe)
-	restored, err = recover_locked(exe)
+	restored, err = recover_locked(exe, placement = placement, installed_version = installed_version)
 	if err != .None || had_recovery do return restored, err
 	remove_regular_leftovers(exe)
 	return false, .None

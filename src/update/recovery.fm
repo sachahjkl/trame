@@ -11,9 +11,11 @@ fsx :: #import "../fsx"
 handoff :: #import "../handoff"
 security :: #import "security"
 
-@(private) RECOVERY_RECORD_LIMIT :: 8192
+// Leave space for a private ticket path and the two hashes. Cap reads before allocating.
+@(private) RECOVERY_RECORD_LIMIT :: 8 * 1024
+// Allow larger locally adapted executables, but bound the disk work of a startup recovery.
 @(private) RECOVERY_EXECUTABLE_LIMIT :: 1 << 30
-@(private = "file") RECOVERY_FORMAT :: "trame-update-recovery/1"
+@(private = "file") RECOVERY_FORMAT :: "trame-update-recovery/3"
 
 @(private)
 recovery_directory :: proc(exe: string) -> string { return fmt.temp("{}.update-state", exe) }
@@ -25,8 +27,13 @@ recovery_record_path :: proc(exe: string) -> string {
 
 @(private = "file")
 Recovery_Record :: struct {
-	previous_hash, candidate_hash, ticket: string,
+	previous_hash, candidate_hash, version, ticket: string,
+	kind: Recovery_Kind,
+	record_required: bool,
 }
+
+@(private = "file")
+Recovery_Kind :: enum { Direct, Handoff }
 
 @(private = "file")
 Decision :: enum { Pending, Committed, Invalid }
@@ -43,12 +50,7 @@ validated_ticket :: proc(ticket: string) -> string {
 		if character < ' ' || character == 0x7f do return ""
 	}
 
-	name := filepath.base_name(ticket)
-	if len(name) != 48 do return ""
-
-	for digit in transmute([]u8) name {
-		if (digit < '0' || digit > '9') && (digit < 'a' || digit > 'f') do return ""
-	}
+	if !handoff.ticket_name_valid(filepath.base_name(ticket)) do return ""
 
 	resolved := os.canonical_path(ticket, context.temp_allocator) or { return "" }
 	if !fsx.same_entry(ticket, resolved) || !security.controlled_directory(ticket, true) ||
@@ -69,37 +71,71 @@ read_decision :: proc(ticket: string) -> Decision {
 }
 
 @(private)
-record_handoff :: proc(exe, decision_path, candidate_hash: string) -> Error {
+record_handoff :: proc(exe, decision_path: string, candidate: Manifest, record_required: bool = false) -> Error {
+	if !version_valid(candidate.version) || !hex_digest_ok(candidate.sha256) do return .Bad_Manifest
 	if filepath.base_name(decision_path) != "commit" do return .Recovery_Ambiguous
 	ticket := validated_ticket(filepath.parent(decision_path))
 	if ticket == "" || read_decision(ticket) != .Pending do return .Recovery_Ambiguous
+	return write_recovery_record(exe, {kind = .Handoff, .ticket, .record_required, candidate_hash = candidate.sha256, version = candidate.version})
+}
+
+@(private)
+direct_candidate_path :: proc(exe: string) -> string { return fmt.temp("{}.update", exe) }
+
+@(private)
+record_direct :: proc(exe, candidate, version: string) -> Error {
+	if !version_valid(version) do return .Bad_Manifest
+	digest := recovery_hash(candidate, flush = true) or { return .Not_Written_Whole }
+	return write_recovery_record(exe, {kind = .Direct, record_required = true, candidate_hash = digest, .version})
+}
+
+@(private = "file")
+write_recovery_record :: proc(exe: string, transaction: Recovery_Record) -> Error {
 	if !security.controlled_directory(filepath.parent(exe), false) do return .Recovery_Ambiguous
 	directory := recovery_directory(exe)
 	if !security.ensure_private_directory(directory) do return .Recovery_Ambiguous
 	digest, readable := recovery_hash(exe)
 	if !readable do return .Recovery_Ambiguous
-	text := fmt.temp("{}\n{}\n{}\n{}", RECOVERY_FORMAT, digest, candidate_hash, ticket)
+	kind   := transaction.kind == .Direct ?"direct": "handoff"
+	record := transaction.record_required ?"required": "skip"
+	ticket := transaction.kind == .Direct ?"-": transaction.ticket
+	text   := fmt.temp("{}\n{}\n{}\n{}\n{}\n{}\n{}", RECOVERY_FORMAT, kind, record, digest, transaction.candidate_hash, transaction.version, ticket)
 	if len(text) > RECOVERY_RECORD_LIMIT do return .Recovery_Ambiguous
-	record := recovery_record_path(exe)
-	next   := fsx.path_join(directory, "transaction.next")
+	next := fsx.path_join(directory, "transaction.next")
 	if !remove_if_present(next) do return .Recovery_Required
 	defer _ = os.remove(next)
 	if !fsx.write_parts(next, { transmute([]u8) text }, true, true) do return .Recovery_Required
-	if !fsx.replace(next, record, true) do return .Recovery_Required
+	if !fsx.replace(next, recovery_record_path(exe), true) do return .Recovery_Required
+	// The journal directory can itself be new.
+	return sync_recovery_directory(filepath.parent(exe))
+}
+
+@(private = "file")
+sync_recovery_directory :: proc(path: string) -> Error {
+	#if target.OS != .Windows {
+		directory := os.open(path, { .Read }) or { return .Recovery_Required }
+		defer _ = os.close(directory)
+		if os.sync(directory) != .None do return .Recovery_Required
+	}
 	return .None
 }
 
 @(private = "file")
-recovery_hash :: proc(path: string) -> (string, bool) {
+recovery_hash :: proc(path: string, flush: bool = false) -> (string, bool) {
 	info := os.lstat(path, Allocator {}) or { return "", false }
 	if info.type != .Regular || info.size < 1 || info.size > RECOVERY_EXECUTABLE_LIMIT do return "", false
-	file := os.open(path, { .Read }) or { return "", false }
+	flags: os.File_Flags = {.Read}
+	#if target.OS == .Windows { if flush { flags += { .Write } } }
+	file := os.open(path, flags) or { return "", false }
 	defer _ = os.close(file)
+	if flush && os.sync(file) != .None do return "", false
 	opened := os.fstat(file, Allocator {}) or { return "", false }
 	if opened.size != info.size do return "", false
 	digest    := sha256.init()
 	remaining := info.size
-	buffer: [64 * 1024]byte
+	// Keep the worker's scratch space fixed even for the largest accepted executable.
+	HASH_CHUNK_BYTES :: 64 * 1024
+	buffer: [HASH_CHUNK_BYTES]byte
 
 	for remaining > 0 {
 		count, err := os.read(file, buffer[:min(int(remaining), len(buffer))])
@@ -138,10 +174,23 @@ read_recovery_record :: proc(exe: string) -> (Recovery_Record, Error) {
 	data, ok := fsx.read_all(path, context.temp_allocator, RECOVERY_RECORD_LIMIT)
 	if !ok do return {}, .Recovery_Ambiguous
 	fields := strings.split(string(data), "\n", context.temp_allocator) or { return {}, .Recovery_Ambiguous }
-	if len(fields) != 4 || fields[0] != RECOVERY_FORMAT || !hex_digest_ok(fields[1]) || !hex_digest_ok(fields[2]) {
+	// Format, replacement kind, registration, two hashes, version and ticket.
+	FIELD_COUNT :: 7
+	if len(fields) != FIELD_COUNT || fields[0] != RECOVERY_FORMAT ||
+	(fields[2] != "required" && fields[2] != "skip") || !hex_digest_ok(fields[3]) ||
+	!hex_digest_ok(fields[4]) || !version_valid(fields[5]) {
 		return {}, .Recovery_Ambiguous
 	}
-	return {fields[1], fields[2], fields[3]}, .None
+	record := Recovery_Record {previous_hash = fields[3], candidate_hash = fields[4], version = fields[5], record_required = fields[2] == "required"}
+	switch fields[1] {
+	case "direct":
+		if !record.record_required || fields[6] != "-" do return {}, .Recovery_Ambiguous
+		record.kind = .Direct
+	case "handoff":
+		record.kind, record.ticket = .Handoff, fields[6]
+	case: return {}, .Recovery_Ambiguous
+	}
+	return record, .None
 }
 
 @(private)
@@ -151,22 +200,79 @@ has_recovery :: proc(exe: string) -> bool {
 	return err != .Not_Found
 }
 
-// Resolve an abandoned handoff before starting another. Requires the placement lock.
+// Resolve an interrupted replacement before starting another. Requires the placement lock.
 @(private)
-recover_locked :: proc(exe: string, expected: Decision = .Invalid) -> (restored: bool, err: Error) {
+recover_locked :: proc(exe: string, expected: Decision = .Invalid, placement: Executable_Placement = {},
+	installed_version: ^string = nil) -> (restored: bool, err: Error) {
 	if !has_recovery(exe) do return false, .None
-	record   := read_recovery_record(exe) or e { return false, e }
+	record := read_recovery_record(exe) or e { return false, e }
+	if record.kind == .Direct {
+		if expected != .Invalid do return false, .Recovery_Ambiguous
+		return recover_direct(exe, record, placement, installed_version)
+	}
+	return recover_child_handoff(exe, record, expected, placement, installed_version)
+}
+
+@(private)
+swap_direct :: proc(exe, next: string) -> Error {
+	#if target.OS == .Windows {
+		old := fmt.temp("{}.old", exe)
+		if !remove_if_present(old) || !fsx.replace(exe, old, true) do return .Not_Moved_Aside
+	}
+	return fsx.replace(next, exe, true) ? .None: .Not_Placed
+}
+
+@(private = "file")
+recover_direct :: proc(exe: string, record: Recovery_Record, placement: Executable_Placement, installed_version: ^string) -> (restored: bool, err: Error) {
+	if _, problem := os.lstat(backup_path(exe), Allocator {}); problem != .Not_Found do return false, .Recovery_Ambiguous
+	next      := direct_candidate_path(exe)
+	current   := match_file(exe, record)
+	candidate := match_file(next, record)
+	equal     := record.previous_hash == record.candidate_hash
+	if candidate != .Absent && candidate != .Candidate && !(equal && candidate == .Previous) do return false, .Recovery_Ambiguous
+
+	switch current {
+	case .Absent:
+		old := fmt.temp("{}.old", exe)
+		if match_file(old, record) != .Previous do return false, .Recovery_Ambiguous
+		if !fsx.replace(old, exe, true) do return false, .Recovery_Required
+		restored = true
+	case .Previous:
+		if equal { complete_record(exe, record, placement, installed_version) or e { return false, e } }
+	case .Candidate:
+		if candidate != .Absent do return false, .Recovery_Ambiguous
+		// A process can stop after the rename and before it flushes the directory.
+		sync_recovery_directory(filepath.parent(exe)) or e { return false, e }
+		complete_record(exe, record, placement, installed_version) or e { return false, e }
+	case .Unknown: return false, .Recovery_Ambiguous
+	}
+	return restored, clear_recovery(exe, next)
+}
+
+@(private = "file")
+recover_child_handoff :: proc(exe: string, record: Recovery_Record, expected: Decision, placement: Executable_Placement,
+	installed_version: ^string) -> (restored: bool, err: Error) {
 	decision := read_decision(record.ticket)
 	if decision == .Invalid || (expected != .Invalid && decision != expected) do return false, .Recovery_Ambiguous
 	backup   := backup_path(exe)
 	previous := match_file(backup, record)
 	current  := match_file(exe, record)
 	if previous != .Previous && previous != .Absent do return false, .Recovery_Ambiguous
+	old := fmt.temp("{}.old", exe)
+	old_entry, old_error := os.lstat(old, Allocator {})
 	if decision == .Committed {
 		if current != .Candidate && !(current == .Previous && record.previous_hash == record.candidate_hash) {
 			return false, .Recovery_Ambiguous
 		}
-		if previous == .Previous && !fsx.replace(backup, fmt.temp("{}.old", exe), true) do return false, .Recovery_Required
+		if old_error != .Not_Found {
+			// A directory blocks the remaining move. A second file contradicts the journal.
+			if old_error == .None && old_entry.type == .Directory && previous == .Previous do return false, .Recovery_Required
+			if old_error != .None || previous != .Absent || match_file(old, record) != .Previous do return false, .Recovery_Ambiguous
+		}
+		complete_record(exe, record, placement, installed_version) or e { return false, e }
+		if previous == .Previous && !fsx.replace(backup, old, true) do return false, .Recovery_Required
+	} else if old_error != .Not_Found {
+		return false, .Recovery_Ambiguous
 	} else if current == .Previous {
 		if previous == .Previous && !remove_if_present(backup) do return false, .Recovery_Required
 	} else {
@@ -175,10 +281,22 @@ recover_locked :: proc(exe: string, expected: Decision = .Invalid) -> (restored:
 		restored = true
 	}
 	// A pending candidate can still exit after seeing its parent disappear. Retry cleanup later if it is mapped.
-	if !remove_if_present(staged_path(exe)) || !remove_if_present(recovery_record_path(exe)) {
-		return restored, .Recovery_Required
+	return restored, clear_recovery(exe, staged_path(exe))
+}
+
+@(private = "file")
+complete_record :: proc(exe: string, record: Recovery_Record, placement: Executable_Placement, installed_version: ^string) -> Error {
+	if installed_version != nil { installed_version^ = record.version }
+	if record.record_required { return record_placement(placement, exe, record.version) }
+	return .None
+}
+
+@(private = "file")
+clear_recovery :: proc(exe, next: string) -> Error {
+	if !remove_if_present(next) || !remove_if_present(recovery_record_path(exe)) {
+		return .Recovery_Required
 	}
-	return restored, .None
+	return sync_recovery_directory(recovery_directory(exe))
 }
 
 @(private)
@@ -191,7 +309,8 @@ installed_path :: proc(exe: string) -> string {
 }
 
 // Recover the installed path on a worker. A live updater returns Busy without changing files.
-recover_handoff :: proc(exe: string) -> (restored: bool, err: Error) {
+// A committed transaction that requires registration returns Record_Failed without a record callback.
+recover_handoff :: proc(exe: string, placement: Executable_Placement = {}) -> (restored: bool, err: Error) {
 	#if target.OS == .Darwin { return false, .None }
 	if base.restricted() do return false, .Refused
 	if strings.has_prefix(exe, "/nix/store/") do return false, .Managed
@@ -200,7 +319,9 @@ recover_handoff :: proc(exe: string) -> (restored: bool, err: Error) {
 	if exe == "" do return false, .Not_Written
 	if !has_recovery(exe) do return false, .None
 	if !folder_takes_files(filepath.parent(exe)) do return false, .Not_Written
+	installation := begin_installation(placement, exe) or e { return false, e }
+	defer end_installation(&installation)
 	lock := take_placement_lock(exe) or e { return false, e }
 	defer fsx.file_unlock(&lock)
-	return recover_locked(exe)
+	return recover_locked(exe, placement = installation.placement)
 }

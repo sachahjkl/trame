@@ -65,8 +65,9 @@ Setup_Options :: struct {
 	// scrim belongs only to `v.presentation == .Dialog` (floating, docked or in a window of its own, it has none).
 	backdrop: proc(v: ^ui.View, user: rawptr),
 	// A button: its words, a Lucide glyph and its intent (what it does: Danger uninstalls, Success installs or opens).
-	button:     proc(id, label, glyph: string, intent: ui.Intent, em: f32, user: rawptr) -> bool,
-	executable: string, // canonical path when this process started from a staged update
+	button:       proc(id, label, glyph: string, intent: ui.Intent, em: f32, user: rawptr) -> bool,
+	executable:   string, // canonical path when this process started from a staged update
+	update_roots: Update_Roots, // stable overrides for executable updates
 }
 
 // An option of the program's install (Setup_Options.choices).
@@ -240,6 +241,9 @@ facts :: proc(o: Setup_Options, choices: []bool = nil, scope: desktop.Scope = de
 install :: proc(o: Setup_Options, desktop_shortcut: bool, choices: []bool = nil, folder: string = "", scope: desktop.Scope = desktop.Scope.User) -> (ok: bool, exe_or_why: string) {
 	if base.restricted() do return false, restricted_words()
 	if scope not_in offered_scopes(o) { return false, desktop.system_refusal_words(.Unsupported) }
+	lock, result := desktop.installation_lock(o.identity)
+	if result != .Locked do return false, installation_lock_error(result)
+	defer fsx.file_unlock(&lock)
 	other  := scope == .User ?desktop.Scope.System: desktop.Scope.User
 	moving := install_there(o, other)
 	if scope == .System {
@@ -329,34 +333,15 @@ install_user :: proc(o: Setup_Options, desktop_shortcut: bool, choices: []bool, 
 	return true, integration.exe
 }
 
-// After an update put a new program in place of the installed copy (update.Updater): its install manifest and the
-// system's record (Settings > Apps) say `version`. Nothing to do for `exe` when it is not the installed copy. why: "" when
-// done (temp memory).
-updated :: proc(o: Setup_Options, version: string, exe: string = "") -> (ok: bool, why: string) {
-	if base.restricted() do return false, restricted_words()
-	running        := running_executable(o, exe)
-	integration, _ := options(o)
-	info := desktop.installed_info(&integration, integration.install_dir, context.temp_allocator)
-	if !info.manifest || info.exe == "" || !desktop.same_path(info.exe, running) { return true, "" }
-	// (an install for everyone is updated by the elevated step, which records it: src/md/features/install-scope.md)
-	if integration.scope == .System { return false, i18n.tr("An install for everyone is updated by an administrator.") }
-	exe_name := desktop.exe_name_of(integration.identity)
-	plan := desktop.Install_Plan {
-		identity = integration.identity, src_exe = running, dir = integration.install_dir, .exe_name,
-		.version, channel = "release", adapt = true,
-	}
-	if r := desktop.files_install(plan); r.error != .None { return false, failure(r) }
-	integration.exe = running
-	if r := desktop.record_install(&integration, integration.install_dir, version); r.error != .None { return false, failure(r) }
-	return true, ""
-}
-
 // Removes the launchers and parts (ours only), the system's record and the installed files. The files of the copy that
 // runs (Windows: they cannot be deleted while it runs) are in `leftovers` (heap, the caller's): remove_later deletes them
 // once this process has ended.
 // Every install of the program that is there goes (both, when a move left two: the person asked for none).
 uninstall :: proc(o: Setup_Options, choices: []bool = nil) -> (ok: bool, leftovers: collections.Array(string), why: string) {
 	if base.restricted() do return false, {}, restricted_words()
+	lock, result := desktop.installation_lock(o.identity)
+	if result != .Locked do return false, {}, installation_lock_error(result)
+	defer fsx.file_unlock(&lock)
 	user, everyone := install_there(o, .User), install_there(o, .System)
 	if !user && !everyone { return uninstall_scope(o, choices, .User) } // (what an install left: a launcher, the record)
 	if user {
@@ -578,6 +563,12 @@ wanted :: proc(f: Facts, version, choice: string) -> bool {
 // Why a restricted process (base.restricted: elevated) neither installs nor updates, in this system's words and the
 // language in use: what the page, the dialog and the command line say.
 restricted_words :: proc() -> string { return base.restricted_words(.Installs) }
+
+@(private)
+installation_lock_error :: proc(result: fsx.Lock_Result) -> string {
+	if result == .Busy do return i18n.tr("Another installation or update is in progress. Try again when it finishes.")
+	return i18n.tr("Setup could not lock the installation.")
+}
 
 @(private)
 failure :: proc(r: desktop.Result) -> string {

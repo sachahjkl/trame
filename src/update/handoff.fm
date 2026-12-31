@@ -2,6 +2,7 @@
 
 #import "base:target"
 fmt :: #import "std:format"
+#import "std:memory"
 #import "std:os"
 #import "std:strings"
 #import "std:sync"
@@ -41,23 +42,42 @@ updater_stage :: proc(u: ^Updater, data: []byte, manifest: Manifest) -> (lease: 
 	parent := process.parent_dir(exe)
 	if !folder_takes_files(parent) do return {}, .Not_Written
 	if u.options.stage_for_handoff && !security.controlled_directory(parent, false) do return {}, .Untrusted_Install_Folder
+	installation := begin_installation(u.options.placement, exe) or e { return {}, e }
+	defer end_installation(&installation)
+	placement := installation.placement
+	if u.tracked && placement.record == nil do return {}, .Installation_Changed
 	lock := lock_placement(exe) or e { return {}, e }
 	defer fsx.file_unlock(&lock)
 	if !installed_unchanged(exe, u.installed) do return {}, .Installation_Changed
-	if u.options.stage_for_handoff {
+	// A live candidate must keep its signed bytes through both launch and the final handoff check.
+	if u.options.stage_for_handoff && (placement.needs_preparation == nil || !placement.needs_preparation(placement.user, exe)) {
 		stage_binary(staged_path(exe), data, manifest, &u.stop_flag) or e { return {}, e }
+		u.staged_installation, installation = installation, {}
 		lease, lock = lock, {}
 		return lease, .None
 	}
-	return {}, place_locked(exe, data, manifest, &u.stop_flag)
+	return {}, place_locked(exe, data, manifest, &u.stop_flag, placement)
 }
 
 // Get the verified candidate path before starting it. Call on a worker and serialize with apply and finish.
+// A nonempty path requires finish_handoff, even if the caller does not launch a child.
 candidate_executable :: proc(u: ^Updater, allocator: Allocator = context.temp_allocator) -> string {
 	#if target.OS == .Darwin { return "" }
+	return candidate_executable_with(u, allocator, verify_candidate)
+}
+
+@(private = "file")
+verify_candidate :: proc(_: ^Updater, path: string, manifest: Manifest) -> bool {
+	return verify_binary_file(path, manifest)
+}
+
+@(private)
+candidate_executable_with :: proc(u: ^Updater, allocator: Allocator, verify: proc(u: ^Updater, path: string, manifest: Manifest) -> bool) -> string {
 	if u == nil || base.restricted() do return ""
 	sync.mutex_lock(&u.mutex)
-	if u.stopped || u.phase != .Staged || u.placing || u.handoff_applied || u.handoff_recovery {
+	apply_policy(u)
+	if !stage_current(u) || u.placing || !u.staged_lock.held || u.handoff_claimed {
+		updater_wake(u)
 		sync.mutex_unlock(&u.mutex)
 		return ""
 	}
@@ -65,21 +85,91 @@ candidate_executable :: proc(u: ^Updater, allocator: Allocator = context.temp_al
 	path     := staged_path(u.options.exe)
 	manifest := u.offer
 	sync.mutex_unlock(&u.mutex)
-	ok := verify_binary_file(path, manifest)
+	copy     := ""
+	verified := verify(u, path, manifest)
+	if verified { copy = strings.clone(path, allocator) or_else "" }
 	sync.mutex_lock(&u.mutex)
 	defer sync.mutex_unlock(&u.mutex)
-	handoff_operation_done(u)
-	if !ok || u.stopped do return ""
-	return strings.clone(path, allocator) or_else ""
+	apply_policy(u)
+	placement_done(u)
+	if !stage_current(u) {
+		memory.free(copy, allocator)
+		updater_wake(u)
+		return ""
+	}
+	if copy == "" {
+		failure := verified ?i18n.tr("the update candidate path could not be copied"):
+		i18n.tr("the update candidate could not be verified")
+		discard_unclaimed_stage(u, failure)
+		updater_wake(u)
+		return ""
+	}
+	u.handoff_claimed = true
+	return copy
+}
+
+@(private = "file")
+stage_current :: proc(u: ^Updater) -> bool {
+	return !u.stopped && !base.restricted() && u.phase == .Staged && !u.handoff_applied && !u.handoff_recovery &&
+	u.offer.channel == u.options.channel
+}
+
+// The updater holds its mutex on entry and return.
+@(private)
+discard_obsolete_stage :: proc(u: ^Updater) {
+	if u.offer.channel != u.options.channel { discard_unclaimed_stage(u, "") }
+}
+
+// Keep placement admitted through cleanup. A candidate already handed out belongs to the handoff caller.
+@(private = "file")
+discard_unclaimed_stage :: proc(u: ^Updater, failure: string) {
+	if u.stopped || u.phase != .Staged || u.placing ||
+	!u.staged_lock.held || u.handoff_claimed || u.handoff_applied || u.handoff_recovery || base.restricted() do return
+	u.placing = true
+	exe      := u.options.exe
+	lock     := u.staged_lock
+	sync.mutex_unlock(&u.mutex)
+	problem := Error.None
+	if has_recovery(exe) {
+		problem = .Recovery_Required
+	} else if !remove_if_present(staged_path(exe)) {
+		problem = .Not_Written
+	}
+	fsx.file_unlock(&lock)
+	end_installation(&u.staged_installation)
+	sync.mutex_lock(&u.mutex)
+	u.staged_lock = {}
+	placement_done(u)
+	apply_policy(u)
+	if problem == .None && failure != "" && u.offer.channel == u.options.channel {
+		u.phase = .Available
+		u.result, u.failed, u.install = replace(u.result, failure), true, true
+		u.next_check = time.instant_add(time.instant_now(), u.options.retry)
+		tell(u)
+		return
+	}
+	manifest_destroy(&u.offer, heap())
+	u.phase = .Idle
+	u.result, u.failed, u.asked, u.install = replace(u.result, ""), false, false, false
+	if problem != .None {
+		u.result, u.failed, u.install, u.recovery_blocked = replace(u.result, error_text(problem)), true, true, true
+	}
+	tell(u)
 }
 
 // Place the ready executable and hold a backup until the handoff decision. Call on a worker.
 apply_handoff :: proc(u: ^Updater, decision_path: string) -> Error {
 	#if target.OS == .Darwin { return .No_Candidate }
+	return apply_handoff_with(u, decision_path, verify_candidate)
+}
+
+@(private)
+apply_handoff_with :: proc(u: ^Updater, decision_path: string, verify: proc(u: ^Updater, path: string, manifest: Manifest) -> bool) -> Error {
 	if u == nil do return .No_Candidate
 	if base.restricted() do return .Refused
 	sync.mutex_lock(&u.mutex)
-	if u.stopped || u.phase != .Staged || u.handoff_applied || u.handoff_recovery {
+	apply_policy(u)
+	if !stage_current(u) {
 		sync.mutex_unlock(&u.mutex)
 		return .No_Candidate
 	}
@@ -87,27 +177,40 @@ apply_handoff :: proc(u: ^Updater, decision_path: string) -> Error {
 		sync.mutex_unlock(&u.mutex)
 		return .Busy
 	}
-	u.placing = true
+	u.handoff_claimed = true
+	u.placing         = true
+	exe, manifest, installed := u.options.exe, u.offer, u.installed
 	sync.mutex_unlock(&u.mutex)
-	err := apply_staged(u, decision_path)
+	err := apply_staged(u, exe, manifest, installed, decision_path, verify)
 	sync.mutex_lock(&u.mutex)
 	defer sync.mutex_unlock(&u.mutex)
 	u.handoff_applied  = err == .None
 	u.handoff_recovery = err == .Recovery_Required
-	handoff_operation_done(u)
+	placement_done(u)
 	return err
 }
 
 @(private = "file")
-apply_staged :: proc(u: ^Updater, decision_path: string) -> Error {
-	exe  := u.options.exe
+apply_staged :: proc(u: ^Updater, exe: string, manifest: Manifest, installed: os.File_Info, decision_path: string,
+	verify: proc(u: ^Updater, path: string, manifest: Manifest) -> bool) -> Error {
 	next := staged_path(exe)
-	if !installed_unchanged(exe, u.installed) do return .Installation_Changed
-	if !verify_binary_file(next, u.offer) do return .Not_Written_Whole
+	if !installed_unchanged(exe, installed) do return .Installation_Changed
+	if !verify(u, next, manifest) do return .Not_Written_Whole
+	sync.mutex_lock(&u.mutex)
+	allowed := handoff_replacement_allowed(u)
+	sync.mutex_unlock(&u.mutex)
+	if !allowed do return .No_Candidate
 	if !remove_if_present(fmt.temp("{}.old", exe)) do return .Not_Moved_Aside
 	if u.stop_flag.load(.Acquire) do return .No_Candidate
-	record_handoff(exe, decision_path, u.offer.sha256) or e { return e }
+	record_handoff(exe, decision_path, manifest, u.staged_installation.placement.record != nil) or e { return e }
 	return apply_with_backup(exe, next, backup_path(exe))
+}
+
+// The mutex protects this admission, separate from the caller's claim on the staged file.
+@(private = "file")
+handoff_replacement_allowed :: proc(u: ^Updater) -> bool {
+	apply_policy(u)
+	return stage_current(u)
 }
 
 @(private)
@@ -124,6 +227,11 @@ finish_handoff :: proc(u: ^Updater, commit: bool) -> Error {
 	if u == nil do return .No_Candidate
 	if base.restricted() do return .Refused
 	sync.mutex_lock(&u.mutex)
+	apply_policy(u)
+	if !commit && !u.stopped && !u.handoff_claimed {
+		sync.mutex_unlock(&u.mutex)
+		return .None
+	}
 	if u.stopped || u.phase != .Staged || (commit && !u.handoff_applied) {
 		sync.mutex_unlock(&u.mutex)
 		return .No_Candidate
@@ -136,20 +244,26 @@ finish_handoff :: proc(u: ^Updater, commit: bool) -> Error {
 	exe      := u.options.exe
 	lock     := u.staged_lock
 	sync.mutex_unlock(&u.mutex)
-	restored, err := finish_staged(exe, commit)
+	restored, err := finish_staged(exe, commit, u.staged_installation.placement)
 	info: os.File_Info
 	if !commit && err == .None { info, _ = os.lstat(exe, Allocator {}) }
-	finished := err == .None || (commit && err == .Recovery_Required)
-	if finished { fsx.file_unlock(&lock) }
+	finished := err == .None || (commit && (err == .Recovery_Required || err == .Record_Failed))
+	if finished {
+		fsx.file_unlock(&lock)
+		end_installation(&u.staged_installation)
+	}
 	sync.mutex_lock(&u.mutex)
 	defer sync.mutex_unlock(&u.mutex)
-	handoff_operation_done(u)
+	placement_done(u)
 	if !finished do return err
-	u.staged_lock = {}
+	apply_policy(u)
+	u.staged_lock     = {}
+	u.handoff_claimed = false
 	u.handoff_applied, u.handoff_recovery = false, false
 	if commit {
 		u.version = replace(u.version, u.offer.version)
 		u.result, u.failed = replace(u.result, ""), false
+		if err == .Record_Failed { u.result, u.failed = replace(u.result, error_text(err)), true }
 		u.phase = .Installed
 	} else {
 		if restored || info.modification_time == u.installed.modification_time && info.size == u.installed.size {
@@ -165,19 +279,13 @@ finish_handoff :: proc(u: ^Updater, commit: bool) -> Error {
 		}
 	}
 	tell(u)
-	sync.cond_signal(&u.cond)
+	updater_wake(u)
 	return err
 }
 
 @(private = "file")
-finish_staged :: proc(exe: string, commit: bool) -> (restored: bool, err: Error) {
-	if has_recovery(exe) { return recover_locked(exe, commit ? .Committed: .Pending) }
+finish_staged :: proc(exe: string, commit: bool, placement: Executable_Placement) -> (restored: bool, err: Error) {
+	if has_recovery(exe) { return recover_locked(exe, commit ? .Committed: .Pending, placement) }
 	if commit do return false, .Recovery_Ambiguous
 	return false, remove_if_present(staged_path(exe)) ? .None: .Not_Written
-}
-
-@(private = "file")
-handoff_operation_done :: proc(u: ^Updater) {
-	u.placing = false
-	sync.cond_broadcast(&u.place_done)
 }

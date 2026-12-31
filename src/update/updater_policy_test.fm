@@ -1,0 +1,456 @@
+#module update
+
+#import "base:target"
+#import "std:os"
+#import "std:sync"
+#import "std:testing"
+thread :: #import "std:threads"
+time :: #import "std:temporal"
+fsx :: #import "../fsx"
+#import "../tasks"
+
+// Bound semaphore handshakes and worker waits without imposing a fixed delay.
+@(private = "file") POLICY_TEST_WAIT :: 2 * time.Second
+// One slot is enough to saturate the ordinary ingress deterministically.
+@(private = "file") POLICY_TEST_RING_CAPACITY :: 1
+
+// Keep the worker's reference without starting network work in these tests.
+@(private = "file")
+policy_test_updater :: proc(channel: string) -> ^Updater {
+	channels := []Channel {{name = "stable"}, {name = "beta"}, {name = "edge"}, {name = "intermediate"}}
+	return updater_start_with({ .channel, .channels }, false, proc(_: ^Updater) -> bool { return true })
+}
+
+@(test)
+updater_policy_replaces_the_pending_choice_during_a_check :: proc(test: ^testing.T) {
+	u := policy_test_updater("stable")
+	defer release(u)
+	set_auto(u, .Install)
+	u.phase         = .Checking
+	u.offer         = {channel = replace("", "stable"), version = replace("", "1.1.0")}
+	request        := u.options
+	request.channel = "stable"
+
+	NEXT_CHANNEL :: "edge"
+	new_channel: [len(NEXT_CHANNEL)]byte
+	copy(new_channel[:], NEXT_CHANNEL)
+	testing.expect(test, store_policy(u, .Check, "beta"))
+	testing.expect(test, store_policy(u, .Off, string(new_channel[:])))
+	new_channel[0] = 'x'
+	testing.expect_value(test, u.options.channel, "stable")
+
+	sync.mutex_lock(&u.mutex)
+	updater_check_complete(u, request, .Available, false,
+		{channel = replace("", "stable"), version = replace("", "1.2.0")}, "", false)
+	sync.mutex_unlock(&u.mutex)
+	testing.expect_value(test, u.options.channel, NEXT_CHANNEL)
+	testing.expect_value(test, u.auto, Auto_Mode.Off)
+	testing.expect_value(test, u.offer.version, "")
+	testing.expect_value(test, status(u).phase, Phase.Idle)
+	testing.expect(test, !u.want_check && !u.want_install)
+	testing.expect(test, store_policy(u, .Install, NEXT_CHANNEL))
+	updater_stop(u)
+	testing.expect_value(test, u.policy.load(.Acquire), POLICY_STOPPED)
+	testing.expect(test, store_policy(u, .Install, "beta"))
+	testing.expect_value(test, u.policy.load(.Acquire), POLICY_STOPPED)
+	testing.expect_value(test, u.holders.load(.Acquire), 1)
+}
+
+@(test)
+updater_policy_invalidates_offers_and_rechecks_install_admission :: proc(test: ^testing.T) {
+	u := policy_test_updater("stable")
+	defer release(u)
+	defer updater_stop(u)
+	u.phase = .Available
+	u.offer = {channel = replace("", "stable"), version = replace("", "1.1.0")}
+	tell(u)
+	old := status(u)
+	testing.expect(test, install_now(u, old.serial))
+	testing.expect(test, store_policy(u, .Check, "beta"))
+	testing.expect(test, !install_now(u, old.serial))
+	testing.expect_value(test, status(u).phase, Phase.Idle)
+	testing.expect_value(test, old.version, "1.1.0")
+	testing.expect(test, !u.want_install)
+
+	u.phase = .Downloading
+	u.offer = {channel = replace("", "beta"), version = replace("", "2.0.0")}
+	testing.expect(test, store_policy(u, .Off, "beta"))
+	apply_policy(u)
+	testing.expect(test, discard_download(u, automatic = true))
+	testing.expect_value(test, status(u).phase, Phase.Available)
+	testing.expect(test, !discard_download(u, automatic = false))
+
+	u.phase = .Downloading
+	testing.expect(test, store_policy(u, .Install, "stable"))
+	apply_policy(u)
+	testing.expect(test, discard_download(u, automatic = false))
+	testing.expect_value(test, status(u).phase, Phase.Idle)
+	testing.expect_value(test, u.offer.version, "")
+}
+
+#if target.OS != .Darwin {
+	@(private = "file") STAGED_MARK :: 's'
+	// Each case owns a placement lock and one file. No network request or child is needed.
+	@(private = "file")
+	policy_stage_fixture :: proc(test: ^testing.T, name: string) -> (directory: string, updater: ^Updater) {
+		directory, exe, ok := program_folder(test, name)
+		if !ok do return "", nil
+		updater := policy_test_updater("stable")
+		updater.options.exe = replace("", exe)
+		updater.phase       = .Staged
+		candidate        := program_bytes(STAGED_MARK)
+		updater.offer     = manifest_of(updater_product(), candidate, {channel = "stable", version = "1.1.0", platform = PLATFORM}, heap())
+		lock, lock_error := lock_placement(exe)
+		testing.expect_value(test, lock_error, Error.None)
+		updater.staged_lock = lock
+		testing.expect_value(test, os.write_entire_file(staged_path(exe), candidate), os.Error.None)
+		return directory, updater
+	}
+
+	@(private = "file")
+	Apply_Test :: struct {
+		updater:  ^Updater,
+		decision: string,
+		verifying, resume: sync.Sema,
+		result: Error,
+	}
+
+	@(test)
+	updater_policy_rechecks_the_channel_after_handoff_verification :: proc(test: ^testing.T) {
+		directory, u := policy_stage_fixture(test, "policy-verify")
+		if u == nil do return
+		defer fsx.remove_tree(directory)
+		defer policy_stage_free(u)
+		u.installed, _ = os.lstat(u.options.exe, Allocator {})
+		before        := os.read_entire_file(u.options.exe, context.temp_allocator) or { return }
+		path := candidate_executable(u)
+		if !testing.expect(test, path != "") do return
+		decision, valid := test_decision_path(test, directory)
+		if !valid do return
+		state         := Apply_Test {updater = u, .decision}
+		u.options.user = &state
+		handle := thread.create_and_start_with_poly_data(&state, proc(state: ^Apply_Test) {
+				state.result = apply_handoff_with(state.updater, state.decision, proc(u: ^Updater, path: string, manifest: Manifest) -> bool {
+						state := (^Apply_Test)(u.options.user)
+						sync.sema_post(&state.verifying)
+						if !sync.sema_wait_with_timeout(&state.resume, POLICY_TEST_WAIT) do return false
+						return verify_binary_file(path, manifest)
+					})
+			})
+		if !testing.expect(test, handle != nil, "start handoff worker") do return
+		testing.expect(test, sync.sema_wait_with_timeout(&state.verifying, POLICY_TEST_WAIT))
+		testing.expect(test, store_policy(u, .Check, "beta"))
+		sync.sema_post(&state.resume)
+		thread.join(handle)
+		thread.destroy(handle)
+		testing.expect_value(test, state.result, Error.No_Candidate)
+		expect_program(test, u.options.exe, before)
+		testing.expect(test, !has_recovery(u.options.exe) && os.exists(path) && u.staged_lock.held)
+		// The same ticket and verified file can replace the executable when their channel is current.
+		testing.expect(test, store_policy(u, .Check, "stable"))
+		testing.expect_value(test, apply_handoff(u, decision), Error.None)
+		expect_program(test, u.options.exe, program_bytes(STAGED_MARK))
+		testing.expect_value(test, finish_handoff(u, false), Error.None)
+		expect_program(test, u.options.exe, before)
+	}
+
+	@(private = "file")
+	policy_stage_free :: proc(u: ^Updater) {
+		fsx.file_unlock(&u.staged_lock)
+		updater_stop(u)
+		release(u)
+	}
+
+	@(test)
+	updater_policy_discards_an_unclaimed_stage_when_its_channel_changes :: proc(test: ^testing.T) {
+		// Publish before path verification, then during verification.
+		timings := []bool {false, true}
+
+		for during_verification in timings {
+			directory, u := policy_stage_fixture(test, "policy-retire")
+			if u == nil do return
+			defer fsx.remove_tree(directory)
+			defer policy_stage_free(u)
+			if !during_verification { testing.expect(test, store_policy(u, .Check, "beta")) }
+			verifications := 0
+			u.options.user = &verifications
+			path := candidate_executable_with(u, context.temp_allocator, proc(u: ^Updater, _: string, _: Manifest) -> bool {
+					(^int)(u.options.user)^ += 1
+					return store_policy(u, .Check, "beta")
+				})
+			testing.expect_value(test, verifications, during_verification ?1: 0)
+			testing.expect_value(test, path, "")
+			testing.expect(test, !u.handoff_claimed)
+			testing.expect_value(test, finish_handoff(u, false), Error.None)
+			testing.expect(test, os.exists(staged_path(u.options.exe)), "an empty path does not authorize caller cleanup")
+			sync.mutex_lock(&u.mutex)
+			discard_obsolete_stage(u)
+			sync.mutex_unlock(&u.mutex)
+			testing.expect_value(test, status(u).phase, Phase.Idle)
+			testing.expect(test, !os.exists(staged_path(u.options.exe)))
+			lock, problem := lock_placement(u.options.exe)
+			testing.expect_value(test, problem, Error.None)
+			fsx.file_unlock(&lock)
+		}
+	}
+
+	@(test)
+	updater_policy_preserves_a_claimed_stage_until_finish :: proc(test: ^testing.T) {
+		directory, u := policy_stage_fixture(test, "policy-claim")
+		if u == nil do return
+		defer fsx.remove_tree(directory)
+		defer policy_stage_free(u)
+		path := candidate_executable_with(u, context.temp_allocator, proc(_: ^Updater, _: string, _: Manifest) -> bool { return true })
+		testing.expect(test, path != "")
+		testing.expect(test, store_policy(u, .Check, "beta"))
+		testing.expect_value(test, candidate_executable(u), "")
+		sync.mutex_lock(&u.mutex)
+		discard_obsolete_stage(u)
+		sync.mutex_unlock(&u.mutex)
+		testing.expect(test, os.exists(path) && u.staged_lock.held)
+		testing.expect_value(test, apply_handoff(u, ""), Error.No_Candidate)
+		testing.expect_value(test, finish_handoff(u, false), Error.None)
+		testing.expect(test, !u.staged_lock.held && !os.exists(path))
+		testing.expect_value(test, status(u).phase, Phase.Idle)
+	}
+
+	@(test)
+	updater_policy_keeps_recovery_files_when_a_stage_becomes_obsolete :: proc(test: ^testing.T) {
+		directory, u := policy_stage_fixture(test, "policy-recovery")
+		if u == nil do return
+		defer fsx.remove_tree(directory)
+		defer policy_stage_free(u)
+		backup := backup_path(u.options.exe)
+		testing.expect_value(test, os.write_entire_file(backup, program_bytes('r')), os.Error.None)
+		testing.expect(test, store_policy(u, .Check, "beta"))
+		sync.mutex_lock(&u.mutex)
+		apply_policy(u)
+		discard_obsolete_stage(u)
+		sync.mutex_unlock(&u.mutex)
+		testing.expect(test, u.recovery_blocked && !u.staged_lock.held)
+		testing.expect(test, os.exists(backup) && os.exists(staged_path(u.options.exe)))
+	}
+
+	@(test)
+	updater_policy_rejects_live_handoff_from_an_old_channel :: proc(test: ^testing.T) {
+		u := policy_test_updater("stable")
+		defer release(u)
+		defer updater_stop(u)
+		u.phase = .Staged
+		u.offer = {channel = replace("", "stable"), version = replace("", "1.1.0")}
+		testing.expect(test, store_policy(u, .Check, "beta"))
+		testing.expect_value(test, apply_handoff(u, ""), Error.No_Candidate)
+		testing.expect(test, !u.placing && !u.handoff_applied)
+	}
+}
+
+@(test)
+updater_policy_does_not_restart_a_refused_worker :: proc(test: ^testing.T) {
+	u := updater_start_with({}, true, proc(_: ^Updater) -> bool { return false })
+	defer updater_stop(u)
+	testing.expect(test, store_policy(u, .Install, ""))
+	check_now(u)
+	testing.expect_value(test, status(u).phase, Phase.Refused)
+	testing.expect_value(test, u.auto, Auto_Mode.Off)
+	testing.expect_value(test, u.options.channel, "")
+	testing.expect(test, !u.want_check && !u.want_install)
+}
+
+@(private = "file")
+Wake_Test :: struct {
+	updater: ^Updater,
+	ready:   sync.Sema,
+	woken:   bool,
+}
+
+@(test)
+updater_policy_wakes_across_the_worker_wait_boundary :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 1, submission_capacity = POLICY_TEST_RING_CAPACITY})
+	defer tasks.stop(&pool, bound = POLICY_TEST_WAIT)
+	u := policy_test_updater("stable")
+	defer release(u)
+	defer updater_stop(u)
+	updater_policy_tasks(u, &pool)
+	sync.mutex_lock(&u.mutex)
+	generation := u.wake.load(.Acquire)
+	testing.expect(test, publish_policy(u, .Check, "beta"))
+	testing.expect(test, updater_wait(u, generation, true, 0), "a post before the wait changes the word")
+	apply_policy(u)
+	testing.expect_value(test, u.options.channel, "beta")
+	sync.mutex_unlock(&u.mutex)
+	if !testing.expect(test, tasks.wait_rest(&pool, POLICY_TEST_WAIT)) do return
+
+	state := Wake_Test {updater = u}
+	handle := thread.create_and_start_with_poly_data(&state, proc(state: ^Wake_Test) {
+			u := state.updater
+			sync.mutex_lock(&u.mutex)
+			generation := u.wake.load(.Acquire)
+			sync.sema_post(&state.ready)
+			state.woken = updater_wait(u, generation, true, POLICY_TEST_WAIT)
+			apply_policy(u)
+			sync.mutex_unlock(&u.mutex)
+		})
+	if !testing.expect(test, handle != nil, "start wait test worker") do return
+	testing.expect(test, sync.sema_wait_with_timeout(&state.ready, POLICY_TEST_WAIT))
+	{
+		sync.mutex_lock(&pool.lock)
+		defer sync.mutex_unlock(&pool.lock)
+		idle :: proc(_: rawptr) {}
+		testing.expect(test, tasks.submit(&pool, idle, nil))
+		testing.expect_value(test, tasks.try_submit(&pool, idle, nil), tasks.Submit_Result.Full)
+		testing.expect(test, publish_policy(u, .Install, "intermediate"))
+		testing.expect(test, publish_policy(u, .Off, "stable"))
+	}
+	thread.join(handle)
+	thread.destroy(handle)
+	testing.expect(test, state.woken)
+	testing.expect_value(test, u.auto, Auto_Mode.Off)
+	testing.expect_value(test, u.options.channel, "stable")
+	testing.expect(test, tasks.wait_rest(&pool, POLICY_TEST_WAIT))
+	testing.expect_value(test, u.holders.load(.Acquire), 2)
+}
+
+@(test)
+updater_policy_releases_the_reserved_wake_after_stop :: proc(test: ^testing.T) {
+	Gate :: struct { entered, resume: sync.Sema }
+	gate: Gate
+	pool: tasks.Pool
+	// Enable ingress with one slot. One held worker keeps the reserved wake pending.
+	tasks.start(&pool, {threads = 1, submission_capacity = POLICY_TEST_RING_CAPACITY})
+	defer tasks.stop(&pool, bound = POLICY_TEST_WAIT)
+	defer sync.sema_post(&gate.resume)
+	if !testing.expect(test, tasks.add(&pool, proc(data: rawptr) {
+				gate := (^Gate)(data)
+				sync.sema_post(&gate.entered)
+				_ = sync.sema_wait_with_timeout(&gate.resume, POLICY_TEST_WAIT)
+			}, &gate)) do return
+	if !testing.expect(test, sync.sema_wait_with_timeout(&gate.entered, POLICY_TEST_WAIT)) do return
+	u := policy_test_updater("stable")
+	defer release(u)
+	updater_policy_tasks(u, &pool)
+	testing.expect(test, publish_policy(u, .Check, "beta"))
+	testing.expect_value(test, u.holders.load(.Acquire), 3)
+	updater_stop(u)
+	testing.expect_value(test, u.holders.load(.Acquire), 2)
+	testing.expect_value(test, u.policy.load(.Acquire), POLICY_STOPPED)
+	sync.sema_post(&gate.resume)
+	testing.expect(test, tasks.wait_rest(&pool, POLICY_TEST_WAIT))
+	testing.expect_value(test, u.holders.load(.Acquire), 1)
+}
+
+@(test)
+updater_policy_refuses_publication_without_an_open_ingress :: proc(test: ^testing.T) {
+	u := policy_test_updater("stable")
+	defer release(u)
+	defer updater_stop(u)
+	initial := u.policy.load(.Acquire)
+	testing.expect(test, !publish_policy(u, .Check, "beta"))
+
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 1, submission_capacity = POLICY_TEST_RING_CAPACITY})
+	testing.expect(test, tasks.stop(&pool, bound = POLICY_TEST_WAIT))
+	updater_policy_tasks(u, &pool)
+	testing.expect(test, !publish_policy(u, .Check, "beta"))
+	testing.expect_value(test, u.policy.load(.Acquire), initial)
+	testing.expect_value(test, u.wake.load(.Acquire), 0)
+	testing.expect_value(test, u.holders.load(.Acquire), 2)
+}
+
+@(test)
+updater_policy_uses_the_owned_initial_channel_without_a_list :: proc(test: ^testing.T) {
+	name: [6]byte
+	copy(name[:], "stable")
+	u := updater_start_with({ channel = string(name[:]) }, false, proc(_: ^Updater) -> bool { return true })
+	defer release(u)
+	defer updater_stop(u)
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 1, submission_capacity = POLICY_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = POLICY_TEST_WAIT))
+	updater_policy_tasks(u, &pool)
+	name[0] = 'x'
+	testing.expect(test, publish_policy(u, .Check, "stable"))
+	testing.expect(test, !publish_policy(u, .Install, "other"))
+	testing.expect(test, !publish_policy(u, .Install, ""))
+	set_channel(u, "other")
+	testing.expect_value(test, u.options.channel, "stable")
+	testing.expect_value(test, u.auto, Auto_Mode.Check)
+	testing.expect(test, tasks.wait_rest(&pool, POLICY_TEST_WAIT))
+}
+
+@(test)
+updater_policy_partial_commands_preserve_the_other_choice :: proc(test: ^testing.T) {
+	u := policy_test_updater("stable")
+	defer release(u)
+	defer updater_stop(u)
+	testing.expect(test, store_policy(u, .Check, "beta"))
+	set_auto(u, .Install)
+	testing.expect_value(test, u.options.channel, "beta")
+	testing.expect_value(test, u.auto, Auto_Mode.Install)
+
+	testing.expect(test, store_policy(u, .Off, "edge"))
+	set_channel(u, "stable")
+	testing.expect_value(test, u.options.channel, "stable")
+	testing.expect_value(test, u.auto, Auto_Mode.Off)
+}
+
+@(test)
+updater_policy_accepts_a_choice_when_ingress_closes_during_admission :: proc(test: ^testing.T) {
+	u := policy_test_updater("stable")
+	defer release(u)
+	defer updater_stop(u)
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 1, submission_capacity = POLICY_TEST_RING_CAPACITY})
+	updater_policy_tasks(u, &pool)
+	testing.expect(test, tasks.reserved_available(&pool))
+	// Close after the publisher's ingress check and before its reserved submission.
+	testing.expect(test, tasks.stop(&pool, bound = POLICY_TEST_WAIT))
+	testing.expect(test, publish_admitted_policy(u, .Check, "beta"))
+	testing.expect(test, !u.policy_wake_queued.load(.Acquire))
+	testing.expect_value(test, u.holders.load(.Acquire), 2)
+	_ = install_now(u)
+	testing.expect_value(test, u.auto, Auto_Mode.Check)
+	testing.expect_value(test, u.options.channel, "beta")
+}
+
+@(test)
+updater_policy_signals_and_releases_a_dropped_wake :: proc(test: ^testing.T) {
+	Gate :: struct { entered, resume: sync.Sema }
+	gate: Gate
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 1, submission_capacity = POLICY_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = POLICY_TEST_WAIT))
+	defer sync.sema_post(&gate.resume)
+	if !testing.expect(test, tasks.add(&pool, proc(data: rawptr) {
+				gate := (^Gate)(data)
+				sync.sema_post(&gate.entered)
+				_ = sync.sema_wait_with_timeout(&gate.resume, POLICY_TEST_WAIT)
+			}, &gate)) do return
+	if !testing.expect(test, sync.sema_wait_with_timeout(&gate.entered, POLICY_TEST_WAIT)) do return
+	u := policy_test_updater("stable")
+	defer release(u)
+	defer updater_stop(u)
+	updater_policy_tasks(u, &pool)
+	state := Wake_Test {updater = u}
+	waiter := thread.create_and_start_with_poly_data(&state, proc(state: ^Wake_Test) {
+			u := state.updater
+			sync.mutex_lock(&u.mutex)
+			generation := u.wake.load(.Acquire)
+			sync.sema_post(&state.ready)
+			state.woken = updater_wait(u, generation, true, POLICY_TEST_WAIT)
+			sync.mutex_unlock(&u.mutex)
+		})
+	if !testing.expect(test, waiter != nil, "start wait test worker") do return
+	defer thread.destroy(waiter)
+	testing.expect(test, sync.sema_wait_with_timeout(&state.ready, POLICY_TEST_WAIT))
+	testing.expect(test, publish_policy(u, .Check, "beta"))
+	testing.expect(test, u.policy_wake_queued.load(.Acquire))
+	testing.expect_value(test, u.holders.load(.Acquire), 3)
+	_ = tasks.stop(&pool, lost = proc(_: rawptr) { panic("the policy owns its discard callback") }, bound = time.Millisecond)
+	thread.join(waiter)
+	testing.expect(test, state.woken)
+	testing.expect(test, !u.policy_wake_queued.load(.Acquire))
+	testing.expect_value(test, u.holders.load(.Acquire), 2)
+	_ = install_now(u)
+	testing.expect_value(test, u.options.channel, "beta")
+}

@@ -1,0 +1,136 @@
+#module desktop
+
+#import "std:os"
+#import "std:strings"
+#import "std:collections"
+#import "base:target"
+paths :: #import "std:path"
+fsx :: #import "../fsx"
+
+// An empty result with no error means the folder does not exist.
+canonical_update_folder :: proc(folder: string) -> (resolved: string, result: Result) {
+	if folder == "" do return
+
+	for ancestor := folder;; {
+		info, error := os.lstat(ancestor, Allocator {})
+		if error == .None {
+			if info.type != .Directory && info.type != .Symlink do break
+			canonical := os.canonical_path(ancestor, context.temp_allocator) or_break
+			directory, stat_error := os.lstat(canonical, Allocator {})
+			if stat_error != .None || directory.type != .Directory do break
+			if ancestor == folder do return canonical, {}
+			return "", {}
+		}
+		if error != .Not_Found do break
+		parent := paths.parent(ancestor, .Native)
+		if parent == ancestor do break
+		ancestor = parent
+	}
+
+	return "", {.Io, "cannot resolve an installation folder"}
+}
+
+// Unlike the setup UI lookup, this preserves registry errors for the update worker.
+update_recorded_folder :: proc(options: ^Integration_Options) -> (folder: string, result: Result) {
+	#if target.OS == .Windows { return windows_update_recorded_folder(options) }
+	return "", {}
+}
+
+// Read the manifest at the executable's folder even when that folder is outside the configured locations.
+update_has_manifest :: proc(options: ^Integration_Options) -> (found: bool, result: Result) {
+	if options.identity.manifest_name == "" do return false, {}
+	_, path, checked := update_manifest(options)
+	return path != "", checked
+}
+
+// The placement owner has checked the canonical executable and locked this user installation.
+record_executable_update :: proc(options: ^Integration_Options, version: string) -> Result {
+	return record_executable_update_with(options, version, record_existing_version)
+}
+
+@(private)
+record_executable_update_with :: proc(options: ^Integration_Options, version: string,
+	write_record: proc(^Integration_Options, string, string) -> Result) -> Result {
+	if version == "" || strings.contains_any(version, "\r\n\x00") { return { .Bad_Options, "invalid install version" } }
+	executable, stat_error := os.lstat(options.exe, Allocator {})
+	if stat_error == .Not_Found do return { .No_Executable, "the installed executable is missing" }
+	if stat_error != .None || executable.type != .Regular { return { .Io, "cannot read the installed executable" } }
+
+	manifest, path, result := update_manifest(options)
+	if result.error != .None do return result
+	if path == "" do return { .Io, "the installed manifest is missing" }
+	if manifest.version != version {
+		text := strings.concatenate({
+				manifest.text[:manifest.version_start], version, manifest.text[manifest.version_end:],
+			}, context.temp_allocator) or { return { .Io, "cannot prepare the installed manifest" } }
+		if !fsx.write_atomic(path, transmute([]u8) text, { flush = true, keep = true }) {
+			return {.Io, "cannot write the installed manifest"}
+		}
+	}
+	// A previous attempt can have saved the file before the registry write failed.
+	return write_record(options, options.install_dir, version)
+}
+
+// An empty path with no error means the manifest is absent. Other read failures never identify a portable copy.
+@(private)
+update_manifest :: proc(options: ^Integration_Options) -> (manifest: Manifest, path: string, result: Result) {
+	name := options.identity.manifest_name
+	executable_name := exe_name_of(options.identity)
+	if options.scope != .User || options.install_dir == "" || !paths.is_component(name) ||
+	!paths.is_component(executable_name) || strings.contains_any(name, ":\r\n") ||
+	strings.contains_any(executable_name, ":\r\n") || same_path(name, executable_name) {
+		return {}, "", {.Bad_Options, "an update requires distinct executable and manifest file names in a user installation"}
+	}
+	path = fsx.path_join(options.install_dir, name)
+	info, stat_error := os.lstat(path, context.temp_allocator)
+	if stat_error == .Not_Found do return {}, "", {}
+	if stat_error != .None || info.type != .Regular { return {}, "", { .Io, "cannot read the installed manifest" } }
+	#if target.OS == .Windows {
+		letters_and_digits :: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+		id := options.identity
+		if id.key == "" || strings.trim(id.key, letters_and_digits) != "" ||
+		id.registry_mark == "" || strings.trim(id.registry_mark, letters_and_digits) != "" || identity_aumid(id) == "" {
+			return {}, "", {.Bad_Options, "invalid Windows installation identity"}
+		}
+	}
+	if !same_path(options.exe, fsx.path_join(options.install_dir, executable_name)) {
+		return {}, "", {.Bad_Options, "the install manifest belongs to a different executable"}
+	}
+	manifest = manifest_read(path) or { return {}, "", { .Io, "cannot read the installed manifest" } }
+	if manifest.exe_count != 1 || !same_path(manifest.exe, executable_name) ||
+	manifest.version_count != 1 || manifest.version == "" || strings.contains_any(manifest.version, "\x00") {
+		return {}, "", {.Bad_Options, "the install manifest has an inconsistent executable or version"}
+	}
+	if !update_inventory_valid(manifest) {
+		return {}, "", {.Bad_Options, "the install manifest has an invalid file list"}
+	}
+
+	for file in collections.to_slice(&manifest.files) {
+		if same_path(file, manifest.exe) do return
+	}
+
+	return {}, "", {.Bad_Options, "the installed executable is missing from its file list"}
+}
+
+@(private = "file")
+update_inventory_valid :: proc(manifest: Manifest) -> bool {
+	// Uninstall ignores entries it cannot use. Registration must not bless that partial inventory.
+	text  := manifest.text
+	count := 0
+
+	for text != "" {
+		line, _ := strings.split_by_byte_iterator(&text, '\n')
+		line     = strings.trim_space(line)
+		if !strings.has_prefix(line, "file=") do continue
+		name  := line[len("file="):]
+		count += 1
+		if strings.has_suffix(name, "/") || strings.contains_any(name, ":\r") do return false
+
+		for name != "" {
+			component, _ := strings.split_by_byte_iterator(&name, '/')
+			if !paths.is_component(component) do return false
+		}
+	}
+
+	return count == manifest.files.count
+}

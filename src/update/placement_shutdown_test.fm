@@ -1,0 +1,55 @@
+#+build !darwin
+#module update
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:testing"
+#import "../fsx"
+
+// Keep the reserved worker reference. The test selects precisely when the worker enters updater_run.
+@(private)
+delayed_updater :: proc(exe: string) -> ^Updater {
+	return updater_start_with({ .exe, current = "1.0.0" }, false, proc(_: ^Updater) -> bool { return true })
+}
+
+@(test)
+updater_stop_prevents_late_startup_cleanup :: proc(test: ^testing.T) {
+	directory, exe := program_folder(test, "late_start") or { return }
+	defer _ = fsx.remove_tree(directory)
+	partial := fmt.temp("{}.update", exe)
+	updater := delayed_updater(exe)
+	updater_stop(updater)
+	// A later process can own this path as soon as stop returns.
+	testing.expect_value(test, os.write_entire_file(partial, transmute([]u8) "later process"), os.Error.None)
+	updater_run(updater)
+	testing.expect(test, os.exists(partial), "a late worker removed another process's file")
+	testing.expect(test, !os.exists(fmt.temp("{}.update-lock", exe)))
+}
+
+@(test)
+updater_stop_releases_the_stage_before_returning :: proc(test: ^testing.T) {
+	claims := []bool {false, true}
+
+	for claimed in claims {
+		directory, exe := program_folder(test, "stop_stage") or { return }
+		defer _ = fsx.remove_tree(directory)
+		path := staged_path(exe)
+		if !testing.expect_value(test, os.write_entire_file(path, transmute([]u8) "candidate"), os.Error.None) do return
+		updater := delayed_updater(exe)
+		defer release(updater)
+		lease, problem := lock_placement(exe)
+		if !testing.expect_value(test, problem, Error.None) {
+			updater_stop(updater)
+			return
+		}
+		updater.staged_lock = lease
+		updater.phase       = .Staged
+		updater.handoff_claimed = claimed
+		updater_stop(updater)
+		defer fsx.file_unlock(&updater.staged_lock)
+		testing.expect_value(test, os.exists(path), claimed)
+		contender, result := lock_placement(exe)
+		testing.expect_value(test, result, Error.None)
+		fsx.file_unlock(&contender)
+	}
+}

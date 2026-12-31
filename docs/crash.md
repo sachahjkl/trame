@@ -75,9 +75,9 @@ crash of another instance while that session ran stays given.
 A machine with no graphics driver is not a crash: `host.host_open` returns false and says why ([getting-started.md](getting-started.md),
 "When the window cannot open"), and a program that calls `end_session` before it ends leaves no report.
 
-`begin_session` and `last_report` read and write files on the calling thread: call them at the start, before the interface's
-loop, not in a frame. `end_session` writes on a thread of its own and waits for it (as `config.user_writer_stop` waits for
-its writer): the thread that ran the interface calls it at the end and makes no disk call itself.
+`begin_session` and `last_report` access files on the calling thread. Call them at startup, before the interface loop.
+Call `end_session` on the shutdown worker. It waits for the thread that closes the session.
+If that thread cannot start, `end_session` closes the files on the calling thread.
 
 ## The report
 

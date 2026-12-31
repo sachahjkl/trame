@@ -1,0 +1,178 @@
+#module setup_test
+
+#import "base:target"
+#import "std:format"
+#import "std:os"
+#import "std:testing"
+#import "trame:desktop"
+#import "trame:fsx"
+#import "trame:setup"
+
+@(test)
+update_record_preserves_the_manifest_inventory :: proc(test: ^testing.T) {
+	#if target.OS != .Linux { return }
+	root   := fsx.temp_dir(context.temp_allocator)
+	folder := format.temp("{}/trame-update-record-{}", root, os.pid())
+	if !testing.expect_value(test, os.make_directory(folder), os.Error.None) do return
+	defer _ = fsx.remove_tree(folder)
+	executable := fsx.path_join(folder, "sample")
+	manifest   := fsx.path_join(folder, "sample_install.txt")
+	before :: "# Installed package\nversion=1.0.0\nchannel=beta\nexe=sample\nfile=sample\nfile=licenses/a.txt\nfile=helper.so\n"
+	after :: "# Installed package\nversion=1.1.0\nchannel=beta\nexe=sample\nfile=sample\nfile=licenses/a.txt\nfile=helper.so\n"
+	if !testing.expect(test, fsx.write_atomic(executable, transmute([]u8) "installed")) do return
+	if !testing.expect(test, fsx.write_atomic(manifest, transmute([]u8) before)) do return
+	options := setup.Setup_Options {
+		identity     = {name = "Sample", slug = "sample", manifest_name = "sample_install.txt", env_prefix = "TRAME_RECORD_FIXTURE_"},
+		update_roots = {machine_root = fsx.path_join(folder, "machine")},
+		prepare      = proc(_: ^desktop.Integration_Options, _: []bool, _: rawptr) { panic("recording must not prepare Setup") },
+	}
+	location := setup.update_target(options)
+	alias    := fsx.path_join(folder, "user-alias")
+	if !testing.expect_value(test, os.symlink(folder, alias), os.Error.None) do return
+	if !testing.expect_value(test, os.set_env("TRAME_RECORD_FIXTURE_INSTALL_DIR", alias), os.Error.None) do return
+	defer _ = os.unset_env("TRAME_RECORD_FIXTURE_INSTALL_DIR")
+	expect_update_scope(test, location, executable, true, true)
+	other := fsx.path_join(folder, "other")
+	if !testing.expect(test, fsx.write_atomic(other, transmute([]u8) "unrelated")) do return
+	ok, _ := setup.record_update(location, other, "1.1.0")
+	testing.expect(test, !ok, "a retained callback requires the installed executable")
+	expect_update_contents(test, manifest, before)
+	without_manifest_name := location
+	without_manifest_name.identity.manifest_name = ""
+	ok, _ = setup.record_update(without_manifest_name, executable, "1.1.0")
+	testing.expect(test, !ok, "a retained callback requires a manifest name")
+	expect_update_contents(test, manifest, before)
+	ok, _ = setup.record_update(location, executable, "bad\nfile=other")
+	testing.expect(test, !ok)
+	expect_update_contents(test, manifest, before)
+	ok, why := setup.record_update(location, executable, "1.1.0")
+	if !testing.expectf(test, ok, "record update: {}", why) do return
+	expect_update_contents(test, manifest, after)
+	expect_update_contents(test, executable, "installed")
+
+	testing.expect(test, fsx.delete_file(executable))
+	expect_update_scope(test, location, executable, false, false)
+	ok, _ = setup.record_update(location, executable, "1.2.0")
+	testing.expect(test, !ok, "a retained callback fails when the executable disappears")
+	expect_update_contents(test, manifest, after)
+	if !testing.expect(test, fsx.write_atomic(executable, transmute([]u8) "installed")) do return
+	testing.expect(test, fsx.delete_file(manifest))
+	expect_update_scope(test, location, executable, false, true)
+	ok, _ = setup.record_update(location, executable, "1.2.0")
+	testing.expect(test, !ok, "a retained callback fails when the manifest disappears")
+	testing.expect(test, !os.exists(manifest), "an absent manifest stays absent")
+}
+
+@(test)
+update_record_refuses_the_system_installation :: proc(test: ^testing.T) {
+	#if target.OS != .Linux { return }
+	root := format.temp("{}/trame-update-system-{}", fsx.temp_dir(context.temp_allocator), os.pid())
+	if !testing.expect_value(test, os.make_directory(root), os.Error.None) do return
+	defer _ = fsx.remove_tree(root)
+	identity    := desktop.Identity {name = "Sample", slug = "sample", vendor_key = "Example", manifest_name = "sample_install.txt"}
+	integration := desktop.Integration_Options {.identity, machine_root = root, scope = .System}
+	folder      := desktop.system_install_dir(&integration)
+	if !testing.expect(test, folder != "") do return
+	if !testing.expect_value(test, os.make_directory_all(folder), os.Error.None) do return
+	executable := fsx.path_join(folder, "sample")
+	manifest   := fsx.path_join(folder, "sample_install.txt")
+	before :: "version=1.0.0\nchannel=release\nexe=sample\nfile=sample\n"
+	if !testing.expect(test, fsx.write_atomic(executable, transmute([]u8) "system copy")) do return
+	if !testing.expect(test, fsx.write_atomic(manifest, transmute([]u8) before)) do return
+	alias := fsx.path_join(root, "machine-alias")
+	if !testing.expect_value(test, os.symlink(root, alias), os.Error.None) do return
+	location := setup.update_target({.identity, update_roots = {install_dir = folder, machine_root = alias}})
+	expect_update_scope(test, location, executable, false, false)
+	ok, _ := setup.record_update(location, executable, "1.1.0")
+	testing.expect(test, !ok, "a user override cannot authorize the system installation")
+	ok, _ = setup.prepare_update(location, executable, executable)
+	testing.expect(test, !ok, "preparation also refuses the machine installation")
+	expect_update_contents(test, manifest, before)
+}
+
+@(private = "file")
+expect_update_contents :: proc(test: ^testing.T, path, expected: string) {
+	bytes, found := fsx.read_all(path, context.temp_allocator)
+	if !testing.expect(test, found) do return
+	testing.expect_value(test, string(bytes), expected)
+}
+
+@(test)
+update_record_refuses_ambiguous_or_foreign_manifests :: proc(test: ^testing.T) {
+	#if target.OS != .Linux { return }
+	folder := format.temp("{}/trame-update-foreign-{}", fsx.temp_dir(context.temp_allocator), os.pid())
+	if !testing.expect_value(test, os.make_directory(folder), os.Error.None) do return
+	defer _ = fsx.remove_tree(folder)
+	executable := fsx.path_join(folder, "sample")
+	manifest   := fsx.path_join(folder, "sample_install.txt")
+	location := setup.update_target({
+			identity     = {name = "Sample", slug = "sample", manifest_name = "sample_install.txt"},
+			update_roots = {install_dir = folder, machine_root = fsx.path_join(folder, "machine")},
+		})
+	if !testing.expect(test, fsx.write_atomic(executable, transmute([]u8) "installed")) do return
+
+	for text in ([]string {
+			"version=1.0.0\r\nexe=foreign\r\nfile=sample\r\n",
+			"version=1.0.0\r\nexe=foreign\r\nexe=sample\r\nfile=sample\r\n",
+			"version=1.0.0\r\nversion=1.0.1\r\nexe=sample\r\nfile=sample\r\n",
+			"version=1.0.0\r\nfile=sample\r\n",
+			"version=1.0.0\r\nexe=sample\r\nfile=foreign\r\n",
+			"version=1.0.0\nexe=sample\nfile=sample\nfile=../foreign\n",
+			"version=1.0.0\nexe=sample\nfile=sample\nfile=licenses\\foreign\n",
+			"version=1.0.0\nexe=sample\nfile=sample\nfile=licenses/old\x00.txt\n",
+		}) {
+		if !testing.expect(test, fsx.write_atomic(manifest, transmute([]u8) text)) do return
+		expect_update_scope(test, location, executable, false, false)
+		ok, _ := setup.record_update(location, executable, "1.1.0")
+		testing.expect(test, !ok, text)
+		expect_update_contents(test, manifest, text)
+	}
+
+	if !testing.expect(test, fsx.delete_file(manifest)) do return
+	if !testing.expect_value(test, os.make_directory(manifest), os.Error.None) do return
+	expect_update_scope(test, location, executable, false, false)
+	ok, _ := setup.record_update(location, executable, "1.1.0")
+	testing.expect(test, !ok, "a directory cannot be the installation manifest")
+}
+
+@(test)
+update_eligibility_distinguishes_absent_paths_from_detection_errors :: proc(test: ^testing.T) {
+	#if target.OS != .Linux { return }
+	folder := format.temp("{}/trame-update-portable-{}", fsx.temp_dir(context.temp_allocator), os.pid())
+	if !testing.expect_value(test, os.make_directory(folder), os.Error.None) do return
+	defer _ = fsx.remove_tree(folder)
+	executable := fsx.path_join(folder, "sample")
+	manifest   := fsx.path_join(folder, "sample_install.txt")
+	location := setup.update_target({
+			identity     = {name = "Sample", slug = "sample", manifest_name = "sample_install.txt"},
+			update_roots = {install_dir = fsx.path_join(folder, "absent/user"), machine_root = fsx.path_join(folder, "absent/machine")},
+		})
+	expect_update_scope(test, location, executable, false, false)
+	if !testing.expect(test, fsx.write_atomic(executable, transmute([]u8) "portable")) do return
+	expect_update_scope(test, location, executable, false, true)
+
+	foreign := fsx.path_join(folder, "foreign")
+	if !testing.expect(test, fsx.write_atomic(foreign, transmute([]u8) "version=1.0.0\nexe=sample\nfile=sample\n")) do return
+	if !testing.expect_value(test, os.symlink(foreign, manifest), os.Error.None) do return
+	expect_update_scope(test, location, executable, false, false)
+	if !testing.expect_value(test, os.remove(manifest), os.Error.None) do return
+	if !testing.expect_value(test, os.rename(foreign, manifest), os.Error.None) do return
+	expect_update_scope(test, location, executable, false, false)
+	if !testing.expect_value(test, os.remove(manifest), os.Error.None) do return
+
+	alias := fsx.path_join(folder, "alias")
+	if !testing.expect_value(test, os.symlink(executable, alias), os.Error.None) do return
+	expect_update_scope(test, location, alias, false, false)
+	location.roots.machine_root = alias
+	expect_update_scope(test, location, executable, false, false)
+	if !testing.expect_value(test, os.remove(alias), os.Error.None) do return
+	if !testing.expect_value(test, os.symlink(foreign, alias), os.Error.None) do return
+	expect_update_scope(test, location, executable, false, false)
+}
+
+@(private = "file")
+expect_update_scope :: proc(test: ^testing.T, location: setup.Update_Target, executable: string, tracked, allowed: bool) {
+	actual_tracked, actual_allowed := setup.update_eligibility(location, executable)
+	testing.expect_value(test, actual_tracked, tracked)
+	testing.expect_value(test, actual_allowed, allowed)
+}

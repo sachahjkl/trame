@@ -21,6 +21,8 @@
 #import "../fsx"
 #import "../process"
 #import "std:collections"
+#import "std:memory"
+#import "std:binary/elf"
 
 NIX_RUNTIME_NAME :: "nix-runtime"
 
@@ -55,26 +57,102 @@ nixos_adapt :: proc(id: Identity, dir, exe_name: string, files: ^collections.Arr
 	if r := run_checked({ nix_build, "--extra-experimental-features", "nix-command flakes", "--out-link", runtime, "-E", nixos_runtime_expression(id) }); r.error != .None { return r }
 	_ = collections.append(files, NIX_RUNTIME_NAME)
 
-	// patched on a copy that then takes the place of the executable: the running program's file cannot be written
-	patched := (strings.concatenate([]string {exe, ".patch"}, context.temp_allocator) or_else "")
-	_        = os.remove(patched)
-	os.copy_file(exe, patched) or { return { .Io, (strings.concatenate([]string { "cannot copy ", exe }, context.temp_allocator) or_else "") } }
-	_         = os.chmod(patched, os.perm_number(0o755)) // (a copy of a program from the Nix store is read-only)
+	return patch_local_runtime(exe, runtime)
+}
+
+// An uncertain installation needs the preparation path, which can return a diagnostic.
+update_uses_local_runtime :: proc(options: ^Integration_Options) -> bool {
+	required, result := local_runtime_requirement(options)
+	return required || result.error != .None
+}
+
+@(private = "file")
+local_runtime_requirement :: proc(options: ^Integration_Options) -> (required: bool, result: Result) {
+	if options.scope != .User || options.identity.manifest_name == "" || !is_nixos() ||
+	options.install_dir == "" || in_nix_store(options.exe) do return false, {}
+	manifest, _, checked := update_manifest(options)
+	if checked.error != .None do return false, checked
+
+	for file in collections.to_slice(&manifest.files) {
+		if file == NIX_RUNTIME_NAME do return true, {}
+	}
+
+	runtime, error := os.lstat(fsx.path_join(options.install_dir, NIX_RUNTIME_NAME), context.temp_allocator)
+	if error == .None {
+		if runtime.type == .Symlink || runtime.type == .Directory do return true, {}
+		return false, {.Bad_Options, "NixOS: the installed runtime is neither a link nor a folder"}
+	}
+	if error != .None && error != .Not_Found { return false, { .Io, "NixOS: cannot inspect the installed runtime" } }
+	return installed_runtime_interpreter(options.exe)
+}
+
+@(private = "file")
+installed_runtime_interpreter :: proc(executable: string) -> (required: bool, result: Result) {
+	// The installed image still carries its interpreter when both the manifest and the profile link are gone.
+	allocator := os.heap_allocator()
+	image     := os.read_entire_file(executable, allocator) or { return false, { .Io, "NixOS: cannot read the installed executable" } }
+	defer memory.free(image, allocator)
+	if len(image) < 4 || string(image[:4]) != "\x7fELF" do return false, {}
+	header := elf.parse_header(image) or { return false, { .Bad_Options, "NixOS: cannot read the installed ELF header" } }
+
+	for index in 0..<int(header.program_header_count) {
+		program := elf.parse_program_header(image, header, index) or { return false, { .Bad_Options, "NixOS: cannot read the installed ELF segments" } }
+		if program.kind != elf.PT_INTERP do continue
+		bytes       := elf.program_header_bytes(image, program) or { return false, { .Bad_Options, "NixOS: cannot read the installed ELF interpreter" } }
+		interpreter := strings.trim_right(string(bytes), "\x00")
+		return strings.has_suffix(interpreter, "/" + NIX_RUNTIME_NAME + "/lib/ld-linux-x86-64.so.2"), {}
+	}
+
+	return false, {}
+}
+
+// Only the separate verified candidate is eligible. The installed profile is never built or replaced here.
+adapt_update_candidate :: proc(options: ^Integration_Options, candidate: string) -> Result {
+	required, result := local_runtime_requirement(options)
+	if result.error != .None || !required do return result
+	if same_path(options.exe, candidate) || fsx.same_entry(options.exe, candidate) {
+		return {.Bad_Options, "the update candidate is the installed executable"}
+	}
+	return patch_local_runtime(candidate, fsx.path_join(options.install_dir, NIX_RUNTIME_NAME))
+}
+
+@(private = "file")
+patch_local_runtime :: proc(exe, runtime: string) -> Result {
 	lib      := fsx.path_join(runtime, "lib")
+	loader   := fsx.path_join(lib, "ld-linux-x86-64.so.2")
 	patchelf := fsx.path_join(runtime, "bin/patchelf")
-	// the runtime's folder first: its libc must be the one of its loader. Then the program's own search path (the release's
-	// is $ORIGIN), unless an earlier install put the runtime there already.
-	said  := process.run({patchelf, "--print-rpath", patched}, {}, context.temp_allocator)
+	if !os.is_file(loader) || !os.is_file(patchelf) { return { .System, "NixOS: the installed runtime is incomplete" } }
+	info := os.lstat(exe, context.temp_allocator) or { return { .No_Executable, "NixOS: cannot read the executable to adapt" } }
+	if info.type != .Regular { return { .Bad_Options, "NixOS: adaptation requires a regular executable" } }
+
+	// The executable keeps its original bytes unless every change to the new copy succeeds.
+	file, patched, created := fsx.create_unique(process.parent_dir(exe), ".trame-runtime.patch", private = true, allocator = context.temp_allocator)
+	if !created { return { .Io, "NixOS: cannot create the adapted executable" } }
+	defer _ = os.remove(patched)
+	if os.close(file) != .None || !copy_file_flushed(exe, patched) || os.chmod(patched, os.perm_number(0o755)) != .None {
+		return {.Io, "NixOS: cannot copy the executable to adapt"}
+	}
+
+	// Keep the runtime before any release-specific search path.
+	said := process.run({patchelf, "--print-rpath", patched}, {}, context.temp_allocator)
+	if !said.ok { return { .System, "NixOS: cannot read the executable's library search path" } }
 	rpath := lib
-	if said.ok {
-		if old := strings.trim_space(said.stdout); old != "" {
-			rpath = strings.has_prefix(old, lib) ?old: (strings.concatenate([]string {lib, ":", old}, context.temp_allocator) or_else "")
+	if old := strings.trim_right(said.stdout, "\r\n"); old != "" {
+		first := old
+		if end := strings.index_byte(old, ':'); end >= 0 { first = old[:end] }
+		if first == lib {
+			rpath = old
+		} else {
+			rpath = strings.concatenate({ lib, ":", old }, context.temp_allocator) or { return { .Io, "NixOS: cannot prepare the library search path" } }
 		}
 	}
-	r := run_checked({patchelf, "--set-interpreter", fsx.path_join(lib, "ld-linux-x86-64.so.2"), "--set-rpath", rpath, patched})
-	if r.error == .None && os.rename(patched, exe) != .None { r = { .Io, (strings.concatenate([]string { "cannot replace ", exe }, context.temp_allocator) or_else "") } }
-	if r.error != .None { _ = os.remove(patched) }
-	return r
+	if result := run_checked({ patchelf, "--set-interpreter", loader, "--set-rpath", rpath, patched }); result.error != .None do return result
+	patched_file := os.open(patched, { .Read }) or { return { .Io, "NixOS: cannot open the adapted executable" } }
+	synced       := os.sync(patched_file) == .None
+	closed       := os.close(patched_file) == .None
+	if !os.is_file(loader) { return { .System, "NixOS: the installed runtime is incomplete" } }
+	if !synced || !closed || os.rename(patched, exe) != .None { return { .Io, "NixOS: cannot place the adapted executable" } }
+	return {}
 }
 
 // Runs `command` and waits; a failure carries the end of what it wrote on stderr.

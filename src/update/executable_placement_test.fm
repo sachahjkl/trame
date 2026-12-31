@@ -1,0 +1,436 @@
+#+build !darwin
+#module update
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:sync"
+#import "std:testing"
+thread :: #import "std:threads"
+time :: #import "std:temporal"
+#import "../fsx"
+handoff :: #import "../handoff"
+process :: #import "../process"
+
+@(private = "file") PLACEMENT_CURRENT :: "1.0.0"
+@(private = "file") PLACEMENT_RELEASE :: "2.0.0"
+// program_folder uses the first mark. The other marks distinguish signed and locally prepared bytes.
+@(private = "file") INSTALLED_MARK :: 1
+@(private = "file") CANDIDATE_MARK :: 2
+@(private = "file") PREPARED_MARK :: 3
+// Match the existing loopback fixture's phase wait so scheduling delays cannot hang the test.
+@(private = "file") RECORD_WAIT :: 10 * time.Second
+
+@(private = "file")
+Placement_Probe :: struct {
+	exe: string,
+	product_lock: string,
+	needs_preparation, refuse_preparation, refuse_record: bool,
+	recorded_mark: byte,
+	preparations, records, matching_records:        int,
+	prepare_under_lock, prepare_sees_verified_copy: bool,
+	record_done: ^sync.Sema,
+	record_entered, record_continue: ^sync.Sema,
+}
+
+@(private = "file")
+placement_has_bytes :: proc(path: string, mark: byte) -> bool {
+	bytes, err := os.read_entire_file(path, context.temp_allocator)
+	return err == .None && string(bytes) == string(program_bytes(mark))
+}
+
+@(private)
+probe_placement_lock :: proc(path: string) -> Error {
+	lock, err := take_placement_lock(path)
+	fsx.file_unlock(&lock)
+	return err
+}
+
+@(private = "file")
+placement_probe_hooks :: proc(probe: ^Placement_Probe) -> Executable_Placement {
+	return {
+		user = probe,
+		needs_preparation = proc(user: rawptr, _: string) -> bool {
+			return (^Placement_Probe)(user).needs_preparation
+		},
+		prepare = proc(user: rawptr, exe, candidate: string) -> bool {
+			probe := (^Placement_Probe)(user)
+			probe.preparations      += 1
+			probe.prepare_under_lock = probe_placement_lock(exe) == .Busy
+			probe.prepare_sees_verified_copy = exe == probe.exe && candidate != exe &&
+			placement_has_bytes(exe, INSTALLED_MARK) && placement_has_bytes(candidate, CANDIDATE_MARK)
+			if probe.refuse_preparation || !probe.prepare_sees_verified_copy do return false
+			return os.write_entire_file(candidate, program_bytes(PREPARED_MARK)) == .None
+		},
+		record = proc(user: rawptr, exe, version: string) -> bool {
+			probe := (^Placement_Probe)(user)
+			defer if probe.record_done != nil { sync.sema_post(probe.record_done) }
+			probe.records += 1
+			if exe == probe.exe && version == PLACEMENT_RELEASE &&
+			probe_placement_lock(exe) == .Busy && placement_has_bytes(exe, probe.recorded_mark) &&
+			(probe.product_lock == "" || placement_product_lock(probe.product_lock) == .Busy) {
+				probe.matching_records += 1
+			}
+			if probe.record_entered != nil {
+				sync.sema_post(probe.record_entered)
+				if !sync.sema_wait_with_timeout(probe.record_continue, RECORD_WAIT) do return false
+			}
+			return !probe.refuse_record
+		},
+	}
+}
+
+@(private = "file")
+placement_product_lock :: proc(path: string) -> fsx.Lock_Result {
+	lock, result := fsx.file_lock(path, 0)
+	fsx.file_unlock(&lock)
+	return result
+}
+
+@(private = "file")
+placement_updater :: proc(exe: string, server: ^Release_Server, hooks: Executable_Placement) -> ^Updater {
+	return updater_start({
+			product = updater_product(), current = PLACEMENT_CURRENT, .exe, stage_for_handoff = true,
+			folder = fmt.temp("http://127.0.0.1:{}/", server.port), placement = hooks,
+		})
+}
+
+@(private = "file")
+request_placement :: proc(test: ^testing.T, updater: ^Updater) -> (int, bool) {
+	check_now(updater)
+	before := wait_phase(updater, .Available)
+	if !testing.expect_value(test, before.phase, Phase.Available) do return 0, false
+	return before.serial, testing.expect(test, install_now(updater, before.serial), "request installation")
+}
+
+@(test)
+executable_placement_prepares_only_verified_bytes_and_cleans_up_on_refusal :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+
+	for damaged in [false, true] {
+		directory, exe := program_folder(test, damaged ?"placement-invalid": "placement-refused") or { return }
+		defer fsx.remove_tree(directory)
+		exe        = installed_path(exe)
+		candidate := program_bytes(CANDIDATE_MARK)
+		files     := release_files(PLACEMENT_RELEASE, candidate)
+		// Keep the signed size and executable header. Change only the payload served after signing.
+		if damaged { candidate[len(candidate) - 1] = PREPARED_MARK }
+		server := release_serve(test, files)
+		defer release_end(server)
+		probe   := Placement_Probe {.exe, needs_preparation = true, refuse_preparation = true}
+		updater := placement_updater(exe, server, placement_probe_hooks(&probe))
+		defer updater_stop(updater)
+
+		serial   := request_placement(test, updater) or { return }
+		result   := wait_phase(updater, .Installed, serial)
+		expected := damaged ?Error.Hash_Mismatch: .Preparation_Failed
+		if !testing.expect(test, result.failed && result.phase == .Available) do return
+		testing.expect_value(test, result.result, error_text(expected))
+		testing.expect_value(test, probe.preparations, damaged ?0: 1)
+		if !damaged {
+			testing.expect(test, probe.prepare_under_lock, "preparation holds the placement lock")
+			testing.expect(test, probe.prepare_sees_verified_copy, "preparation sees the signed copy beside the old executable")
+		}
+		testing.expect_value(test, probe.records, 0)
+		expect_program(test, exe, program_bytes(INSTALLED_MARK))
+		testing.expect(test, !os.exists(fmt.temp("{}.update", exe)) && !os.exists(fmt.temp("{}.old", exe)))
+		testing.expect(test, !os.exists(staged_path(exe)) && !os.exists(recovery_directory(exe)) && !has_recovery(exe))
+		testing.expect_value(test, probe_placement_lock(exe), Error.None)
+	}
+}
+
+@(test)
+executable_placement_required_preparation_uses_direct_placement_and_records_without_a_frame :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+
+	for refuse_record in [false, true] {
+		directory, exe := program_folder(test, refuse_record ?"placement-unrecorded": "placement-prepared") or { return }
+		defer fsx.remove_tree(directory)
+		exe     = installed_path(exe)
+		server := release_serve(test, release_files(PLACEMENT_RELEASE, program_bytes(CANDIDATE_MARK)))
+		defer release_end(server)
+		record_done: sync.Sema
+		probe := Placement_Probe {
+			.exe, needs_preparation = true, .refuse_record, recorded_mark = PREPARED_MARK, record_done = &record_done,
+		}
+		updater := placement_updater(exe, server, placement_probe_hooks(&probe))
+		retain(updater)
+		defer release(updater)
+
+		serial, requested := request_placement(test, updater)
+		if !requested { updater_stop(updater); return }
+		// Close on the worker's record signal, without reading status or building a frame.
+		recorded := sync.sema_wait_with_timeout(&record_done, RECORD_WAIT)
+		if recorded && refuse_record {
+			result := wait_phase(updater, .Installed, serial)
+			testing.expect(test, !install_now(updater, result.serial), "a record failure does not offer a reinstall")
+		}
+		updater_stop(updater)
+		if !testing.expect(test, recorded, "record runs without a frame") do return
+		result := status(updater)
+
+		testing.expect_value(test, result.phase, Phase.Installed)
+		testing.expect_value(test, result.version, PLACEMENT_RELEASE)
+		testing.expect_value(test, result.failed, refuse_record)
+		if refuse_record { testing.expect_value(test, result.result, error_text(.Record_Failed)) }
+		testing.expect_value(test, probe.preparations, 1)
+		testing.expect(test, probe.prepare_under_lock && probe.prepare_sees_verified_copy)
+		testing.expect_value(test, probe.records, 1)
+		testing.expect_value(test, probe.matching_records, 1)
+		expect_program(test, exe, program_bytes(PREPARED_MARK))
+		testing.expect_value(test, has_recovery(exe), refuse_record)
+		testing.expect(test, !os.exists(staged_path(exe)))
+		testing.expect_value(test, probe_placement_lock(exe), Error.None)
+		if refuse_record {
+			_, missing := recover_handoff(exe)
+			testing.expect_value(test, missing, Error.Record_Failed)
+			testing.expect(test, has_recovery(exe))
+			probe.record_done = nil
+			restarting       := updater_start({.exe, current = PLACEMENT_CURRENT, placement = placement_probe_hooks(&probe)})
+			restarted        := wait_phase(restarting, .Installed)
+			updater_stop(restarting)
+			testing.expect_value(test, restarted.phase, Phase.Installed)
+			testing.expect_value(test, restarted.version, PLACEMENT_RELEASE)
+			testing.expect_value(test, restarted.result, error_text(.Record_Failed))
+			testing.expect(test, has_recovery(exe))
+			probe.refuse_record, probe.record_done = false, nil
+			_, recovered := recover_handoff(exe, placement_probe_hooks(&probe))
+			testing.expect_value(test, recovered, Error.None)
+			testing.expect_value(test, probe.matching_records, 3)
+			testing.expect(test, !has_recovery(exe))
+		}
+	}
+}
+
+@(test)
+executable_placement_records_only_a_committed_handoff_and_retries_its_version :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	check_committed_placement_record(test, false)
+	check_committed_placement_record(test, true)
+}
+
+@(private = "file")
+check_committed_placement_record :: proc(test: ^testing.T, refuse_record: bool) {
+	directory, exe := program_folder(test, refuse_record ?"handoff-record-refusal": "handoff-record-success") or { return }
+	defer fsx.remove_tree(directory)
+	exe       = installed_path(exe)
+	decision := test_decision_path(test, directory) or { return }
+	server   := release_serve(test, release_files(PLACEMENT_RELEASE, program_bytes(CANDIDATE_MARK)))
+	defer release_end(server)
+	probe := Placement_Probe {.exe, product_lock = fsx.path_join(directory, "product.lock"), .refuse_record, recorded_mark = CANDIDATE_MARK}
+	hooks := placement_probe_hooks(&probe)
+	hooks.lock = proc(user: rawptr) -> (fsx.File_Lock, fsx.Lock_Result) {
+		return fsx.file_lock((^Placement_Probe)(user).product_lock, 0)
+	}
+	updater := placement_updater(exe, server, hooks)
+	defer updater_stop(updater)
+
+	serial := request_placement(test, updater) or { return }
+	if !testing.expect_value(test, wait_phase(updater, .Staged, serial).phase, Phase.Staged) do return
+	if !testing.expect_value(test, apply_handoff(updater, decision), Error.None) do return
+	expect_program(test, exe, program_bytes(CANDIDATE_MARK))
+	testing.expect_value(test, finish_handoff(updater, true), Error.Recovery_Ambiguous)
+	testing.expect_value(test, probe.records, 0)
+	if !testing.expect_value(test, finish_handoff(updater, false), Error.None) do return
+	testing.expect_value(test, probe.records, 0)
+	expect_program(test, exe, program_bytes(INSTALLED_MARK))
+	testing.expect(test, !has_recovery(exe) && !os.exists(decision))
+
+	serial = status(updater).serial
+	if !testing.expect(test, install_now(updater, serial)) do return
+	if !testing.expect_value(test, wait_phase(updater, .Staged, serial).phase, Phase.Staged) do return
+	if !testing.expect_value(test, apply_handoff(updater, decision), Error.None) do return
+	testing.expect_value(test, probe.records, 0)
+	if !testing.expect(test, fsx.write_atomic(decision, transmute([]u8) string(handoff.DECISION),
+			{private = true, flush = true})) do return
+	expected := refuse_record ?Error.Record_Failed: Error.None
+	testing.expect_value(test, finish_handoff(updater, true), expected)
+	result := status(updater)
+	testing.expect_value(test, result.phase, Phase.Installed)
+	testing.expect_value(test, result.failed, refuse_record)
+	testing.expect_value(test, result.version, PLACEMENT_RELEASE)
+	testing.expect_value(test, probe.preparations, 0)
+	testing.expect_value(test, probe.records, 1)
+	testing.expect_value(test, probe.matching_records, 1)
+	testing.expect_value(test, os.exists(recovery_record_path(exe)), refuse_record)
+	testing.expect(test, os.exists(decision))
+	expect_program(test, exe, program_bytes(CANDIDATE_MARK))
+	testing.expect_value(test, placement_product_lock(probe.product_lock), fsx.Lock_Result.Locked)
+	testing.expect_value(test, probe_placement_lock(exe), Error.None)
+	if !refuse_record do return
+
+	_, missing := recover_handoff(exe)
+	testing.expect_value(test, missing, Error.Record_Failed)
+	testing.expect(test, os.exists(recovery_record_path(exe)) && os.exists(backup_path(exe)))
+	probe.refuse_record = false
+	restored, err      := recover_handoff(exe, hooks)
+	testing.expect_value(test, err, Error.None)
+	testing.expect(test, !restored)
+	testing.expect_value(test, probe.records, 2)
+	testing.expect_value(test, probe.matching_records, 2)
+	testing.expect(test, !has_recovery(exe))
+	_, err = recover_handoff(exe, hooks)
+	testing.expect_value(test, err, Error.None)
+	testing.expect_value(test, probe.records, 2)
+}
+
+@(test)
+executable_placement_stop_waits_for_the_record_callback :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder(test, "stop-record") or { return }
+	defer fsx.remove_tree(directory)
+	exe     = installed_path(exe)
+	server := release_serve(test, release_files(PLACEMENT_RELEASE, program_bytes(CANDIDATE_MARK)))
+	defer release_end(server)
+	entered, resume: sync.Sema
+	probe   := Placement_Probe {.exe, needs_preparation = true, recorded_mark = PREPARED_MARK, record_entered = &entered, record_continue = &resume}
+	updater := placement_updater(exe, server, placement_probe_hooks(&probe))
+	retain(updater)
+	defer release(updater)
+	_, requested := request_placement(test, updater)
+	if !requested || !testing.expect(test, sync.sema_wait_with_timeout(&entered, RECORD_WAIT)) {
+		sync.sema_post(&resume)
+		updater_stop(updater)
+		return
+	}
+
+	Stop :: struct { updater: ^Updater, done: Atomic(bool) }
+	stop := Stop {.updater}
+	worker := thread.create_and_start_with_poly_data(&stop, proc(stop: ^Stop) {
+			updater_stop(stop.updater)
+			stop.done.store(true, .Release)
+		})
+	if !testing.expect(test, worker != nil) {
+		sync.sema_post(&resume)
+		updater_stop(updater)
+		return
+	}
+	deadline := time.instant_add(time.instant_now(), RECORD_WAIT)
+
+	for !updater.stop_flag.load(.Acquire) && time.instant_difference(time.instant_now(), deadline) > 0 {
+		thread.sleep(time.Millisecond)
+	}
+
+	testing.expect(test, updater.stop_flag.load(.Acquire), "stop closes placement admission")
+	testing.expect(test, !stop.done.load(.Acquire), "stop waits for the borrowed callback")
+	testing.expect_value(test, probe_placement_lock(exe), Error.Busy)
+	testing.expect(test, has_recovery(exe))
+	sync.sema_post(&resume)
+	thread.join(worker)
+	thread.destroy(worker)
+	testing.expect(test, stop.done.load(.Acquire))
+	testing.expect_value(test, probe.matching_records, 1)
+	testing.expect_value(test, status(updater).phase, Phase.Installed)
+	testing.expect(test, !has_recovery(exe))
+	testing.expect_value(test, probe_placement_lock(exe), Error.None)
+}
+
+@(test)
+direct_placement_child_fixture :: proc(test: ^testing.T) {
+	exe, child := os.lookup_env("TRAME_DIRECT_CRASH_EXE", context.temp_allocator)
+	if !child do return
+	point, _      := os.lookup_env("TRAME_DIRECT_CRASH_POINT", context.temp_allocator)
+	lock, problem := lock_placement(exe)
+	if !testing.expect_value(test, problem, Error.None) do return
+	defer fsx.file_unlock(&lock)
+	program  := program_bytes(CANDIDATE_MARK)
+	manifest := manifest_of(updater_product(), program, {version = PLACEMENT_RELEASE, platform = PLATFORM}, context.temp_allocator)
+	if point == "after" || point == "ambiguous" {
+		probe       := Placement_Probe {.exe}
+		hooks       := placement_probe_hooks(&probe)
+		hooks.record = proc(_: rawptr, exe, _: string) -> bool { return direct_crash_wait(exe) }
+		_ = place_locked(exe, program, manifest, nil, hooks)
+	} else {
+		next := direct_candidate_path(exe)
+		if !testing.expect_value(test, stage_binary(next, program, manifest, nil), Error.None) do return
+		if !testing.expect_value(test, os.write_entire_file(next, program_bytes(PREPARED_MARK)), os.Error.None) do return
+		if !testing.expect_value(test, record_direct(exe, next, manifest.version), Error.None) do return
+		if point == "gap" {
+			// Stop between the Windows renames. Run this state on Linux too.
+			if !testing.expect(test, fsx.replace(exe, fmt.temp("{}.old", exe), true)) do return
+		}
+		_ = direct_crash_wait(exe)
+	}
+	testing.errorf(test, "the owner did not interrupt the fixture")
+}
+
+@(private = "file")
+direct_crash_wait :: proc(exe: string) -> bool {
+	if os.write_entire_file(fmt.temp("{}.fixture-ready", exe), []byte { 1 }) != .None do return false
+	deadline := time.instant_add(time.instant_now(), RECORD_WAIT)
+
+	for time.instant_difference(time.instant_now(), deadline) > 0 { thread.sleep(5 * time.Millisecond) }
+
+	return false
+}
+
+@(private = "file")
+direct_crash_ready :: proc(exe: string, child: ^os.Process) -> bool {
+	path     := fmt.temp("{}.fixture-ready", exe)
+	deadline := time.instant_add(time.instant_now(), RECORD_WAIT)
+
+	for !os.exists(path) {
+		state, _ := os.process_wait(child, 0)
+		if state.exited || time.instant_difference(time.instant_now(), deadline) <= 0 do return false
+		thread.sleep(5 * time.Millisecond)
+	}
+
+	return true
+}
+
+@(test)
+executable_placement_recovers_direct_replacement_after_process_exit :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+
+	for point in ([]string { "before", "gap", "after", "ambiguous" }) {
+		directory, exe := program_folder(test, fmt.temp("direct-crash-{}", point)) or { return }
+		defer fsx.remove_tree(directory)
+		exe = installed_path(exe)
+		child, launch := process.start({
+				command = {process.executable_path()},
+				env = {"FORMULA_TEST_FILTER=direct_placement_child_fixture",
+					fmt.temp("TRAME_DIRECT_CRASH_EXE={}", exe), fmt.temp("TRAME_DIRECT_CRASH_POINT={}", point)},
+			})
+		if !testing.expect_value(test, launch, os.Error.None) do return
+		reaped := false
+		defer {
+			if !reaped {
+				_    = os.process_kill(&child)
+				_, _ = os.process_wait(&child, 2 * time.Second)
+			}
+			_ = os.process_close(&child)
+		}
+		if !testing.expectf(test, direct_crash_ready(exe, &child), "child stopped at {}", point) do return
+		_, active := recover_handoff(exe)
+		testing.expect_value(test, active, Error.Busy)
+		testing.expect_value(test, os.process_kill(&child), os.Error.None)
+		state, waited := os.process_wait(&child, 2 * time.Second)
+		reaped         = waited == .None && state.exited
+		if !testing.expect(test, reaped) do return
+
+		probe := Placement_Probe {.exe, recorded_mark = PREPARED_MARK}
+		hooks := placement_probe_hooks(&probe)
+		if point == "ambiguous" {
+			if !testing.expect_value(test, os.write_entire_file(exe, program_bytes(CANDIDATE_MARK)), os.Error.None) do return
+			_, refused := recover_handoff(exe, hooks)
+			testing.expect_value(test, refused, Error.Recovery_Ambiguous)
+			expect_program(test, exe, program_bytes(CANDIDATE_MARK))
+			testing.expect_value(test, probe.records, 0)
+			testing.expect(test, has_recovery(exe))
+			continue
+		}
+		if point == "after" {
+			_, missing := recover_handoff(exe)
+			testing.expect_value(test, missing, Error.Record_Failed)
+			testing.expect(test, has_recovery(exe))
+		}
+		restored, recovered := recover_handoff(exe, hooks)
+		testing.expect_value(test, recovered, Error.None)
+		testing.expect_value(test, restored, point == "gap")
+		expect_program(test, exe, program_bytes(point == "after" ?PREPARED_MARK: INSTALLED_MARK))
+		testing.expect_value(test, probe.matching_records, point == "after" ?1: 0)
+		testing.expect(test, !has_recovery(exe) && !os.exists(direct_candidate_path(exe)))
+		_, retry := recover_handoff(exe, hooks)
+		testing.expect_value(test, retry, Error.None)
+		testing.expect_value(test, probe.records, point == "after" ?1: 0)
+	}
+}

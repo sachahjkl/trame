@@ -1,0 +1,105 @@
+#module setup_test
+
+#import "std:format"
+#import "std:os"
+#import "std:testing"
+desktop :: #import "trame:desktop"
+fsx :: #import "trame:fsx"
+setup :: #import "trame:setup"
+
+@(test)
+update_runtime_prepares_only_the_verified_candidate :: proc(test: ^testing.T) {
+	if !desktop.is_nixos() do return
+	folder := format.temp("{}/trame-update-runtime-{}", fsx.temp_dir(context.temp_allocator), os.pid())
+	if !testing.expect_value(test, os.make_directory(folder), os.Error.None) do return
+	defer _ = fsx.remove_tree(folder)
+	executable := fsx.path_join(folder, "sample")
+	manifest   := fsx.path_join(folder, "sample_install.txt")
+	candidate  := fsx.path_join(folder, "candidate")
+	alias      := fsx.path_join(folder, "install-alias")
+	if !testing.expect_value(test, os.symlink(folder, alias), os.Error.None) do return
+	location := setup.update_target({
+			identity     = {name = "Sample", slug = "sample", manifest_name = "sample_install.txt"},
+			update_roots = {install_dir = alias, machine_root = fsx.path_join(folder, "machine")},
+		})
+	if !testing.expect(test, fsx.write_atomic(executable, transmute([]u8) "installed")) do return
+	if !testing.expect(test, fsx.write_atomic(candidate, transmute([]u8) "invalid candidate")) do return
+	testing.expect(test, !setup.update_needs_runtime(location, executable), "no installation manifest")
+	runtime := fsx.path_join(folder, "nix-runtime")
+	if !testing.expect(test, fsx.write_atomic(runtime, transmute([]u8) "invalid runtime")) do return
+	testing.expect(test, setup.update_needs_runtime(location, executable), "a runtime of the wrong type must not select handoff")
+	bad_runtime, _ := setup.prepare_update(location, executable, candidate)
+	testing.expect(test, !bad_runtime, "a runtime of the wrong type refuses preparation")
+	if !testing.expect_value(test, os.remove(runtime), os.Error.None) do return
+	if !testing.expect_value(test, os.make_directory(manifest), os.Error.None) do return
+	testing.expect(test, setup.update_needs_runtime(location, executable), "an unreadable manifest must not select handoff")
+	bad_manifest, _ := setup.prepare_update(location, executable, candidate)
+	testing.expect(test, !bad_manifest, "an unreadable manifest refuses preparation")
+	if !testing.expect_value(test, os.remove(manifest), os.Error.None) do return
+	if !testing.expect(test, fsx.write_atomic(manifest, transmute([]u8) "version=1.0.0\nexe=sample\nfile=sample\nfile=nix-runtime\n")) do return
+	testing.expect(test, setup.update_needs_runtime(location, executable), "a missing profile still requires preparation")
+	testing.expect(test, !setup.update_needs_runtime(location, fsx.path_join(folder, "elsewhere/sample")))
+	testing.expect(test, !setup.update_needs_runtime(location, "/nix/store/sample/bin/sample"))
+	ok, _ := setup.prepare_update(location, executable, candidate)
+	testing.expect(test, !ok, "a missing profile refuses preparation")
+	expect_runtime_contents(test, executable, "installed")
+	expect_runtime_contents(test, candidate, "invalid candidate")
+	ok, _ = setup.prepare_update(location, executable, executable)
+	testing.expect(test, !ok, "the current executable cannot be a candidate")
+
+	patchelf := os.get_env("TRAME_TEST_PATCHELF", context.temp_allocator)
+	loader   := os.get_env("TRAME_TEST_NIX_LOADER", context.temp_allocator)
+	if patchelf == "" || loader == "" do return
+	bin := fsx.path_join(runtime, "bin")
+	lib := fsx.path_join(runtime, "lib")
+	if !testing.expect_value(test, os.make_directory_all(bin), os.Error.None) do return
+	if !testing.expect_value(test, os.make_directory_all(lib), os.Error.None) do return
+	if !testing.expect_value(test, os.symlink(patchelf, fsx.path_join(bin, "patchelf")), os.Error.None) do return
+	runtime_loader := fsx.path_join(lib, "ld-linux-x86-64.so.2")
+	if !testing.expect_value(test, os.symlink(loader, runtime_loader), os.Error.None) do return
+	ok, _ = setup.prepare_update(location, executable, candidate)
+	testing.expect(test, !ok, "a locally available profile cannot patch an invalid candidate")
+	expect_runtime_contents(test, candidate, "invalid candidate")
+
+	source, error := os.executable_path(context.temp_allocator)
+	if !testing.expect_value(test, error, os.Error.None) do return
+	if !testing.expect(test, fsx.delete_file(candidate)) do return
+	if !testing.expect_value(test, os.copy_file(source, candidate), os.Error.None) do return
+	library_path   := format.temp("{}/lib", runtime)
+	previous_path  := format.temp("{}-extra:$ORIGIN:/other", library_path)
+	ran, set_error := os.process_run({command = {patchelf, "--set-rpath", previous_path, candidate}}, context.temp_allocator)
+	if !testing.expect_value(test, set_error, os.Error.None) || !testing.expect_value(test, ran.exit_code, 0) do return
+	ok, why := setup.prepare_update(location, executable, candidate)
+	if !testing.expectf(test, ok, "prepare with the installed profile: {}", why) do return
+	expect_runtime_contents(test, executable, "installed")
+	expect_runtime_contents(test, manifest, "version=1.0.0\nexe=sample\nfile=sample\nfile=nix-runtime\n")
+	result, run_error := os.process_run({command = {patchelf, "--print-interpreter", candidate}}, context.temp_allocator)
+	if !testing.expect_value(test, run_error, os.Error.None) do return
+	testing.expect_value(test, result.exit_code, 0)
+	testing.expect_value(test, string(result.stdout_bytes), format.temp("{}\n", runtime_loader))
+	result, run_error = os.process_run({command = {patchelf, "--print-rpath", candidate}}, context.temp_allocator)
+	if !testing.expect_value(test, run_error, os.Error.None) do return
+	testing.expect_value(test, string(result.stdout_bytes), format.temp("{}:{}\n", library_path, previous_path))
+	ok, why = setup.prepare_update(location, executable, candidate)
+	if !testing.expectf(test, ok, "prepare an existing runtime search path: {}", why) do return
+	result, run_error = os.process_run({command = {patchelf, "--print-rpath", candidate}}, context.temp_allocator)
+	if !testing.expect_value(test, run_error, os.Error.None) do return
+	testing.expect_value(test, string(result.stdout_bytes), format.temp("{}:{}\n", library_path, previous_path))
+
+	if !testing.expect_value(test, os.rename(candidate, executable), os.Error.None) do return
+	if !testing.expect(test, fsx.delete_file(manifest)) do return
+	_ = fsx.remove_tree(runtime)
+	if !testing.expect(test, fsx.write_atomic(candidate, transmute([]u8) "invalid candidate")) do return
+	testing.expect(test, setup.update_needs_runtime(location, executable), "the installed interpreter still names the missing profile")
+	tracked, allowed := setup.update_eligibility(location, executable)
+	testing.expect(test, !tracked && !allowed, "the installed interpreter prevents a portable update")
+	ok, _ = setup.prepare_update(location, executable, candidate)
+	testing.expect(test, !ok, "the preparation cannot drop a known runtime requirement")
+	expect_runtime_contents(test, candidate, "invalid candidate")
+}
+
+@(private = "file")
+expect_runtime_contents :: proc(test: ^testing.T, path, expected: string) {
+	bytes, found := fsx.read_all(path, context.temp_allocator)
+	if testing.expect(test, found) { testing.expect_value(test, string(bytes), expected) }
+}

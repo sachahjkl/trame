@@ -1,0 +1,267 @@
+#+build linux, windows
+#module prefs_page_test
+
+#import "base:target"
+#import "std:collections"
+#import "std:format"
+#import "std:memory"
+#import "std:net/address"
+#import "std:net/socket"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+time :: #import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+#import "trame:desktop"
+#import "trame:fsx"
+#import "trame:i18n"
+#import "trame:prefs_page"
+#import "trame:setup"
+#import "trame:signing"
+#import "trame:testkit/update_fixture"
+#import "trame:update"
+security :: #import "trame:update/security"
+
+@(private = "file") LOCK_WAIT :: 10 * time.Second
+
+@(private = "file")
+Update_Lock_Probe :: struct {
+	callbacks: update.Executable_Placement,
+	entered, resume, news: sync.Sema,
+	old, candidate:        []byte,
+}
+
+@(private = "file")
+update_lock_bytes :: proc(path: string, expected: []byte) -> bool {
+	bytes, problem := os.read_entire_file(path, context.temp_allocator)
+	return problem == .None && string(bytes) == string(expected)
+}
+
+@(private = "file")
+update_lock_phase :: proc(updater: ^update.Updater, news: ^sync.Sema, phase: update.Phase) -> update.Status {
+	start := time.monotonic_now()
+
+	for {
+		status := update.status(updater)
+		if status.phase == phase || status.failed || status.phase == .Refused do return status
+		remaining := LOCK_WAIT - time.monotonic_since(start)
+		if remaining <= 0 || !sync.sema_wait_with_timeout(news, remaining) do return update.status(updater)
+	}
+}
+
+@(test)
+update_preparation_excludes_setup_reinstall_and_uninstall :: proc(test: ^testing.T) {
+	#if target.OS == .Windows {
+		root := fsx.path_join(fsx.temp_dir(context.temp_allocator), format.temp("trame-update-lock-{}-{}", os.pid(), i64(time.monotonic_now())))
+		if !testing.expect(test, security.create_private_directory(root)) do return
+	} else {
+		root, problem := os.make_directory_temp("", "trame-update-lock", context.temp_allocator)
+		if !testing.expect_value(test, problem, os.Error.None) do return
+	}
+	defer _ = fsx.remove_tree(root)
+	roots    := setup.Update_Roots {install_dir = fsx.path_join(root, "installed"), machine_root = fsx.path_join(root, "machine")}
+	identity := desktop.identity_of("Fixture", "Update Lock", format.temp("trame-update-lock-{}", os.pid()))
+	#if target.OS == .Windows {
+		identity.scratch_roots      = {"Software\\TrameUpdateLockUser_", "Software\\TrameUpdateLockMachine_"}
+		roots.registry_root         = format.temp("{}{}", identity.scratch_roots[0], os.pid())
+		roots.machine_registry_root = format.temp("{}{}", identity.scratch_roots[1], os.pid())
+	}
+	defer {
+		#if target.OS == .Windows {
+			_ = desktop.delete_scratch_root(identity, roots.registry_root)
+			_ = desktop.delete_scratch_root(identity, roots.machine_registry_root)
+		}
+	}
+	if !testing.expect(test, security.ensure_private_directory(roots.install_dir)) do return
+	source := fsx.path_join(root, "download")
+	old    := transmute([]byte) string("installed fixture")
+	if !testing.expect_value(test, os.write_entire_file(source, old), os.Error.None) do return
+	options := setup.Setup_Options {
+		.identity, version = "1.0.0", executable = source, update_roots = roots, user = &roots, scopes = {.User},
+		prepare = proc(options: ^desktop.Integration_Options, _: []bool, user: rawptr) {
+			roots := (^setup.Update_Roots)(user)
+			root  := roots.install_dir
+			options.install_dir = root
+			options.machine_root, options.machine_registry_root = roots.machine_root, roots.machine_registry_root
+			options.registry_root    = roots.registry_root
+			options.applications_dir = fsx.path_join(root, "applications")
+			options.menu_dir         = fsx.path_join(root, "menu")
+			options.desktop_dir      = fsx.path_join(root, "desktop")
+			options.icons_dir        = fsx.path_join(root, "icons")
+			options.notify_system    = false
+		},
+	}
+	installed, exe := setup.install(options, false)
+	if !testing.expectf(test, installed, "install the fixture: {}", exe) do return
+
+	candidate := memory.make_slice(byte, int(update.MIN_BINARY), context.temp_allocator) or { testing.expect(test, false); return }
+	platform  := update.PLATFORM_LINUX_X64
+	#if target.OS == .Windows {
+		platform = update.PLATFORM_WINDOWS_X64
+		copy(candidate, "MZ")
+	} else {
+		copy(candidate, "\x7fELF")
+	}
+	seed        := transmute([]byte) string(update_fixture.TEST_SEED)
+	key, key_ok := signing.public_key_of(seed, context.temp_allocator)
+	if !testing.expect(test, key_ok) do return
+	product  := update.Product {name = "app", sign_context = "app-update-v1\n", public_key = key}
+	release  := update.manifest_of(product, candidate, {version = "2.0.0", .platform, published = "2026-11-10"}, context.temp_allocator)
+	manifest := update.manifest_bytes(product, release, context.temp_allocator)
+	signature, signed := update.sign(product, seed, manifest, context.temp_allocator)
+	if !testing.expect(test, signed) do return
+	name := update.manifest_name(platform, "", context.temp_allocator)
+	Release_File :: struct { request: string, bytes: []byte }
+	Server :: struct {
+		listener: socket.Tcp_Listener,
+		files:    [3]Release_File,
+		stopping: Atomic(bool),
+	}
+	listen := address.Socket_Address {address = address.IP4_LOOPBACK}
+	listener, opened := socket.tcp_listen(listen)
+	if !testing.expect(test, opened == .None) do return
+	defer socket.listener_close(&listener)
+	endpoint, bound := socket.tcp_local_address(listener)
+	if !testing.expect(test, bound == .None) do return
+	server := Server {.listener, files = {
+			{format.temp("GET /{} ", name), manifest},
+			{format.temp("GET /{}.sig ", name), transmute([]byte) signature},
+			{format.temp("GET /{} ", release.file), candidate},
+		}}
+	serving := threads.create_and_start_with_poly_data(&server, proc(server: ^Server) {
+			for {
+				client, _, accepted := socket.tcp_accept(server.listener)
+				if accepted != .None do return
+				defer socket.tcp_close(&client)
+				if server.stopping.load(.Acquire) do return
+				if socket.tcp_set_timeout(client, LOCK_WAIT) != .None do return
+				request: [4096]byte
+				count := 0
+
+				for count < len(request) && !strings.contains(string(request[:count]), "\r\n\r\n") {
+					read, problem := socket.tcp_read(client, request[count:])
+					if problem != .None || read == 0 do break
+					count += read
+				}
+
+				for file in server.files {
+					if !strings.has_prefix(string(request[:count]), file.request) do continue
+					header := format.temp("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", len(file.bytes))
+					if socket.tcp_write_all(client, transmute([]byte) header) == .None {
+						_ = socket.tcp_write_all(client, file.bytes)
+					}
+					break
+				}
+			}
+		})
+	if !testing.expect(test, serving != nil) do return
+	defer {
+		server.stopping.store(true, .Release)
+		if wake, err := socket.tcp_connect(endpoint); err == .None { socket.tcp_close(&wake) }
+		threads.join(serving)
+		threads.destroy(serving)
+	}
+
+	location      := setup.update_target(options)
+	probe         := Update_Lock_Probe {callbacks = prefs_page.executable_placement(&location), .old, .candidate}
+	placement     := probe.callbacks
+	placement.user = &probe
+	placement.lock = proc(user: rawptr) -> (fsx.File_Lock, fsx.Lock_Result) {
+		hooks := (^Update_Lock_Probe)(user).callbacks
+		return hooks.lock(hooks.user)
+	}
+	placement.eligibility = proc(user: rawptr, executable: string, restoring: bool) -> (bool, bool) {
+		hooks := (^Update_Lock_Probe)(user).callbacks
+		return hooks.eligibility(hooks.user, executable, restoring)
+	}
+	placement.record = proc(user: rawptr, executable, version: string) -> bool {
+		hooks := (^Update_Lock_Probe)(user).callbacks
+		return hooks.record(hooks.user, executable, version)
+	}
+	placement.needs_preparation = nil // Select direct placement, which prepares a verified copy on both systems.
+	placement.prepare = proc(user: rawptr, installed, candidate: string) -> bool {
+		probe := (^Update_Lock_Probe)(user)
+		hooks := probe.callbacks
+		if installed == candidate || !update_lock_bytes(installed, probe.old) ||
+		!update_lock_bytes(candidate, probe.candidate) || !hooks.prepare(hooks.user, installed, candidate) do return false
+		sync.sema_post(&probe.entered)
+		return sync.sema_wait_with_timeout(&probe.resume, LOCK_WAIT)
+	}
+	updater := update.updater_start({
+			.product, current = options.version, .exe, .placement, folder = format.temp("http://127.0.0.1:{}/", endpoint.port),
+			news = proc(user: rawptr) { sync.sema_post((^sync.Sema)(user)) }, user = &probe.news,
+		})
+	defer update.updater_stop(updater)
+	update.check_now(updater)
+	offered := update_lock_phase(updater, &probe.news, .Available)
+	if !testing.expectf(test, offered.phase == .Available && !offered.failed, "signed release offer: {}", offered.result) do return
+	if !testing.expect(test, update.install_now(updater, offered.serial)) do return
+	defer sync.sema_post(&probe.resume)
+	if !testing.expect(test, sync.sema_wait_with_timeout(&probe.entered, LOCK_WAIT), "verified candidate prepared on the updater worker") do return
+
+	Change :: struct {
+		options: setup.Setup_Options,
+		ready, begin, done: ^sync.Sema,
+		uninstall, refused: bool,
+	}
+	ready, begin, done: sync.Sema
+	changes := [2]Change {{.options, ready = &ready, begin = &begin, done = &done},
+		{.options, ready = &ready, begin = &begin, done = &done, uninstall = true}}
+	workers: [2]^threads.Thread
+	defer {
+		for worker in workers {
+			if worker == nil do continue
+			threads.join(worker)
+			threads.destroy(worker)
+		}
+	}
+
+	for &change, index in changes {
+		worker := threads.create_and_start_with_poly_data(&change, proc(change: ^Change) {
+				defer sync.sema_post(change.done)
+				sync.sema_post(change.ready)
+				if !sync.sema_wait_with_timeout(change.begin, LOCK_WAIT) do return
+				busy := i18n.tr("Another installation or update is in progress. Try again when it finishes.")
+				if change.uninstall {
+					ok, leftovers, why := setup.uninstall(change.options)
+					collections.destroy(&leftovers)
+					change.refused = !ok && why == busy
+				} else {
+					ok, why       := setup.install(change.options, false)
+					change.refused = !ok && why == busy
+				}
+			})
+		if !testing.expect(test, worker != nil) do return
+		workers[index] = worker
+	}
+
+	for _ in changes {
+		if !testing.expect(test, sync.sema_wait_with_timeout(&ready, LOCK_WAIT), "Setup worker ready") do return
+	}
+
+	sync.sema_post(&begin, len(changes))
+
+	for _ in changes {
+		if !testing.expect(test, sync.sema_wait_with_timeout(&done, LOCK_WAIT), "Setup returns while preparation is suspended") do return
+	}
+
+	testing.expect(test, changes[0].refused, "Setup refuses the simultaneous reinstall")
+	testing.expect(test, changes[1].refused, "Setup refuses the simultaneous uninstall")
+	testing.expect(test, update_lock_bytes(exe, old))
+	testing.expect_value(test, setup.facts(options).version, "1.0.0")
+	sync.sema_post(&probe.resume)
+	result := update_lock_phase(updater, &probe.news, .Installed)
+	if !testing.expectf(test, result.phase == .Installed && !result.failed, "placement and recording: {}", result.result) do return
+	testing.expect(test, update_lock_bytes(exe, candidate))
+	testing.expect_value(test, setup.facts(options).version, "2.0.0")
+
+	options.version   = "3.0.0"
+	reinstalled, why := setup.install(options, false)
+	if !testing.expectf(test, reinstalled, "reinstall after placement: {}", why) do return
+	testing.expect_value(test, setup.facts(options).version, "3.0.0")
+	removed, leftovers, refusal := setup.uninstall(options)
+	defer collections.destroy(&leftovers)
+	testing.expectf(test, removed, "uninstall after placement: {}", refusal)
+	testing.expect(test, !os.exists(exe))
+}

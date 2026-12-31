@@ -1,0 +1,193 @@
+#module setup
+
+build_target :: #import "base:target"
+#import "std:os"
+#import "std:format"
+paths :: #import "std:path"
+base :: #import "../base"
+desktop :: #import "../desktop"
+i18n :: #import "../i18n"
+
+// Explicit location overrides use stable strings. Empty fields use the program's desktop environment and defaults.
+Update_Roots :: struct {
+	install_dir:   string,
+	registry_root: string,
+	machine_root:  string,
+	machine_registry_root: string,
+}
+
+// Borrows the program's stable strings and identity. The caller keeps them valid through placement.
+Update_Target :: struct {
+	identity:       desktop.Identity,
+	install_folder: string,
+	scopes:         desktop.Scopes,
+	roots: Update_Roots,
+}
+
+// Captures only location data. It neither allocates nor reads the system.
+@(nonblocking)
+update_target :: proc(options: Setup_Options) -> Update_Target {
+	return {identity = options.identity, install_folder = options.install_folder, scopes = options.scopes, roots = options.update_roots}
+}
+
+@(private = "file")
+Update_Scope :: enum { Untracked, User, System, Managed }
+
+@(private = "file")
+locate_update :: proc(location: Update_Target, executable: string, restoring := false) -> (integration: desktop.Integration_Options, scope: Update_Scope, registered: bool, result: desktop.Result) {
+	entry, stat_error := os.lstat(executable, Allocator {})
+	#if build_target.OS == .Windows {
+		// Direct placement and handoff use separate journals and backups.
+		if restoring && stat_error == .Not_Found {
+			direct, direct_error   := os.lstat(format.temp("{}{}", executable, desktop.OLD_SUFFIX), Allocator {})
+			handoff, handoff_error := os.lstat(format.temp("{}.handoff-old", executable), Allocator {})
+			switch {
+			case direct_error == .None && handoff_error == .Not_Found:
+				entry, stat_error = direct, direct_error
+			case handoff_error == .None && direct_error == .Not_Found:
+				entry, stat_error = handoff, handoff_error
+			case direct_error == .Not_Found && handoff_error == .Not_Found:
+			case:
+				result = {.Io, "cannot identify the executable backup"}
+				return
+			}
+		}
+	}
+	if stat_error == .Not_Found {
+		result = {.No_Executable, "the executable is missing"}
+		return
+	}
+	if stat_error != .None || entry.type != .Regular {
+		result = {.Io, "cannot inspect the update executable"}
+		return
+	}
+	integration.identity = location.identity
+	desktop.roots_from_env(&integration, proc(name: string) -> string { return os.get_env(name, context.temp_allocator) })
+	if location.roots.install_dir != "" { integration.install_dir = location.roots.install_dir }
+	if location.roots.registry_root != "" { integration.registry_root = location.roots.registry_root }
+	if location.roots.machine_root != "" { integration.machine_root = location.roots.machine_root }
+	if location.roots.machine_registry_root != "" { integration.machine_registry_root = location.roots.machine_registry_root }
+
+	user_override     := integration.install_dir
+	executable_folder := paths.parent(executable, .Native)
+	integration.install_dir, result = desktop.canonical_update_folder(executable_folder)
+	if result.error != .None do return
+	if integration.install_dir == "" {
+		result = {.Io, "cannot resolve the executable folder"}
+		return
+	}
+	integration.exe = join({integration.install_dir, paths.base_name(executable, .Native)})
+	if desktop.in_nix_store(integration.exe) { scope = .Managed; return }
+	if !desktop.supported() do return
+
+	if .System in desktop.supported_scopes() {
+		machine      := integration
+		machine.scope = .System
+		default      := desktop.system_install_dir(&machine)
+		if default == "" && integration.identity.name != "" {
+			result = {.Io, "cannot locate the machine installation folder"}
+			return
+		}
+		recorded, read := desktop.update_recorded_folder(&machine)
+		if read.error != .None { result = read; return }
+
+		for folder in ([2]string { default, recorded }) {
+			canonical, checked := desktop.canonical_update_folder(folder)
+			if checked.error != .None { result = checked; return }
+			if desktop.same_path(canonical, integration.install_dir) { scope = .System; return }
+		}
+	}
+	recorded, read := desktop.update_recorded_folder(&integration)
+	if read.error != .None { result = read; return }
+	user_record, checked := desktop.canonical_update_folder(recorded)
+	if checked.error != .None { result = checked; return }
+	registered = desktop.same_path(user_record, integration.install_dir)
+	if location.scopes != {} && .User not_in location.scopes do return
+	user_folder := user_override != "" ?user_override: recorded
+	if user_folder == "" {
+		user_folder = desktop.default_install_dir(&integration)
+		if user_folder == "" && integration.identity.name != "" {
+			result = {.Io, "cannot locate the user installation folder"}
+			return
+		}
+		if user_folder != "" && location.install_folder != "" {
+			user_folder = join({paths.parent(user_folder, .Native), location.install_folder})
+		}
+	}
+	canonical, verified := desktop.canonical_update_folder(user_folder)
+	if verified.error != .None { result = verified; return }
+	if desktop.same_path(canonical, integration.install_dir) &&
+	desktop.same_path(paths.base_name(integration.exe, .Native), desktop.exe_name_of(integration.identity)) {
+		if recorded != "" && !registered {
+			result = {.Bad_Options, "the registry record belongs to a different installation"}
+			return
+		}
+		scope = .User
+	}
+	return
+}
+
+// On a worker: tracked requires a matching user manifest. Allowed also accepts a portable executable.
+// Only journaled recovery can use the regular backup in place of a missing executable.
+update_eligibility :: proc(target: Update_Target, executable: string, restoring: bool = false) -> (tracked: bool, allowed: bool) {
+	base.blocking("setup.update_eligibility")
+	if base.restricted() do return
+	integration, scope, registered, located := locate_update(target, executable, restoring)
+	if located.error != .None || scope == .System || scope == .Managed do return
+	if !desktop.supported() do return false, true
+	found, checked := desktop.update_has_manifest(&integration)
+	if checked.error != .None do return
+	if found do return scope == .User, scope == .User
+	if registered || (scope == .User && desktop.update_uses_local_runtime(&integration)) do return
+	return false, true
+}
+
+@(private = "file")
+update_scope_words :: proc() -> string {
+	return i18n.tr("An install for everyone is updated by an administrator.")
+}
+
+// After placement, with its lock held. Success confirms registration of the installed executable.
+record_update :: proc(target: Update_Target, executable, version: string) -> (ok: bool, why: string) {
+	base.blocking("setup.record_update")
+	if base.restricted() do return false, restricted_words()
+	if !desktop.supported() do return false, desktop.error_text(.Unsupported)
+	integration, scope, _, located := locate_update(target, executable)
+	if located.error != .None do return false, failure(located)
+	if scope == .System do return false, update_scope_words()
+	if scope != .User do return false, failure({ .Bad_Options, "the executable is outside the user installation" })
+	if result := desktop.record_executable_update(&integration, version); result.error != .None { return false, failure(result) }
+	return true, ""
+}
+
+// On a worker, before choosing handoff or direct placement. A missing runtime still requires preparation.
+update_needs_runtime :: proc(target: Update_Target, executable: string) -> bool {
+	#if build_target.OS != .Linux { return false } else {
+		base.blocking("setup.update_needs_runtime")
+		if base.restricted() do return false
+		integration, scope, _, located := locate_update(target, executable)
+		return located.error == .None && scope == .User && desktop.update_uses_local_runtime(&integration)
+	}
+}
+
+// On a worker, after verification and before placement. Only the verified candidate can change.
+prepare_update :: proc(target: Update_Target, executable, candidate: string) -> (ok: bool, why: string) {
+	base.blocking("setup.prepare_update")
+	if base.restricted() do return false, restricted_words()
+	if !desktop.supported() do return true, ""
+	integration, scope, registered, located := locate_update(target, executable)
+	if located.error != .None do return false, failure(located)
+	if scope == .System do return false, update_scope_words()
+	if scope == .Managed do return true, ""
+	found, checked := desktop.update_has_manifest(&integration)
+	if checked.error != .None do return false, failure(checked)
+	if (found && scope != .User) || (registered && !found) {
+		return false, failure({.Bad_Options, "the install manifest and the installation location do not match"})
+	}
+	if scope == .User {
+		if result := desktop.adapt_update_candidate(&integration, candidate); result.error != .None {
+			return false, failure(result)
+		}
+	}
+	return true, ""
+}

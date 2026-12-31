@@ -124,6 +124,13 @@ if r := desktop.apply(&o); r.error != .None { report(r.detail) }
 The installed copy goes to `%LOCALAPPDATA%\Programs\<vendor_key>\<name>` (Linux: `~/.local/opt/<vendor_key>/<name>`) unless `install_dir` says otherwise. `record_install` writes
 `Software\Microsoft\Windows\CurrentVersion\Uninstall\<key>`, which Settings > Apps lists and `install_target` reads back
 (the default folder when there is no record); `install_recorded` reads the record alone ("" when there is none).
+
+Setup and the updater use `desktop.installation_lock(identity)` to exclude concurrent changes to the same product.
+If you call the file and registration operations directly, take this lock on a worker before locating the installation.
+If the result is `Locked`, keep the lock through the last change. Then call `fsx.file_unlock(&lock)`.
+If the result is `Busy` or `Failed`, leave the installation unchanged. Never delete the lock file.
+`clean_old` takes the lock itself. It skips cleanup if another operation owns the installation.
+
 A running program's file cannot be deleted: `files_install` renames it to `.old` first, `clean_old` deletes those at the
 next start, and `cleanup_later` deletes the files a running copy holds after the process ends. `open_default_apps` opens
 `ms-settings:defaultapps`, where the user picks the default browser: a program that is not a browser does not call it.

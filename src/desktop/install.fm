@@ -190,23 +190,37 @@ is_inside :: proc(path, folder: string) -> bool {
 Manifest :: struct {
 	version, channel, exe: string,
 	files: collections.Array(string), // relative, with '/'
+	text:  string,
+	version_start, version_end: int,
+	version_count, exe_count:   int,
 }
 
 @(private)
 manifest_read :: proc(path: string, allocator: Allocator = context.temp_allocator) -> (m: Manifest, ok: bool) {
 	data   := os.read_entire_file(path, allocator) or { return {}, false }
+	m.text  = string(data)
 	m.files = collections.array_make(string, 0, allocator)
 
-	for line in (strings.split_lines(string(data), allocator) or_else nil) {
-		l := strings.trim_space(line)
+	for offset := 0; offset < len(m.text); {
+		start := offset
+		line  := m.text[start:]
+		if newline := strings.index_byte(line, '\n'); newline >= 0 { line = line[:newline] }
+		offset += len(line) + 1
+		l      := strings.trim_space(line)
 		if l == "" || l[0] == '#' do continue
 		eq := strings.index_byte(l, '=')
 		if eq < 0 do continue
 		k, v := l[:eq], l[eq + 1:]
 		switch k {
-		case "version": m.version = v
+		case "version":
+			m.version        = v
+			m.version_count += 1
+			m.version_start  = start + strings.index(line, l) + eq + 1
+			m.version_end    = m.version_start + len(v)
 		case "channel": m.channel = v
-		case "exe": m.exe = v
+		case "exe":
+			m.exe        = v
+			m.exe_count += 1
 		case "file":
 			if v != "" && !strings.contains(v, "..") && !strings.has_prefix(v, "/") && !strings.contains(v, ":") { _ = collections.append(&m.files, v) } // (a hand-edited manifest never reaches outside its folder)
 		}
@@ -331,7 +345,7 @@ place_file :: proc(src, dst: string) -> Result {
 
 // Copies `src` to `dst` in chunks, preserving file permissions and flushing buffers (FlushFileBuffers
 // on Windows, fsync on POSIX) before closing the handle.
-@(private = "file")
+@(private)
 copy_file_flushed :: proc(src, dst: string) -> bool {
 	in_f := os.open(src, { .Read }) or { return false }
 	defer _ = os.close(in_f)
@@ -372,9 +386,14 @@ copy_file_flushed :: proc(src, dst: string) -> bool {
 
 // Removes the `.old` files an earlier replacement left in `dir` (those of the manifest's files only).
 clean_old :: proc(o: ^Integration_Options, dir: string) {
+	lock, result := installation_lock(o.identity)
+	if result != .Locked do return
+	defer fsx.file_unlock(&lock)
 	m := manifest_read(fsx.path_join(dir, o.identity.manifest_name), context.temp_allocator) or { return }
 
 	for f in collections.to_slice(&m.files) {
+		// An interrupted replacement on Windows can leave the only executable at its old name.
+		if f == m.exe && !os.is_file(fsx.path_join(dir, f)) do continue
 		old := (strings.concatenate([]string {fsx.path_join(dir, f), OLD_SUFFIX}, context.temp_allocator) or_else "")
 		if os.is_file(old) { _ = os.remove(old) }
 	}

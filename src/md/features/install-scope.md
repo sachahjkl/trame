@@ -89,7 +89,7 @@ There is one install at a time. Install in the other scope is a move: the new sc
 
 ## Updates
 
-The updater runs as the person, and cannot write Program Files or `/opt`.
+The updater runs as the person. A machine installation requires an administrator even when its folder allows writes.
 
 - Decided: an elevated step per update. The updater downloads and checks as now, in the person's folders. "Restart to
   update" then starts `<installed program> --system update <file>` elevated: the installed program is the trusted one,
@@ -99,13 +99,19 @@ The updater runs as the person, and cannot write Program Files or `/opt`.
   parses from the network with every right, every day, for every account; and a request from a user to it is a door
   that a task with the highest rights keeps open. A fleet that needs silent updates uses its own tool (Intune, a Nix
   configuration).
-- Not in this first version: the step is designed, not written (ROADMAP). Until it is, the updater of a system install
-  is `Administered`: it checks and downloads nothing, writes nothing beside the program, and says that an
-  administrator updates it. `setup.updated` refuses such an install.
-- The updater knows this by the folder, not by the scope: the program's folder takes no file from this process
-  (`access` on Linux; on Windows the folder opened for the right to add a file, which the access list grants or
-  refuses). Nothing is written to find it out. Refused: the scope read from setup's facts. trame:update does not depend on
-  trame:setup, and a copy in any folder that its account cannot write has the same answer: no update can be placed there.
+- The elevated update step is still planned. An unwritable folder gives `Administered`. If the folder accepts writes,
+  the scope check still refuses an installation for everyone before cleanup. Neither case downloads an update.
+  `setup.record_update` refuses the same installation.
+- On the worker, `setup.update_eligibility` compares the executable's canonical folder with the machine and user
+  locations. Check machine locations first, including the machine record and default folder. Resolve directory aliases
+  before comparison. Never follow an executable or manifest link. Ignore absent install folders. Refuse detection errors.
+- During journaled Windows recovery, one regular backup can stand in for a missing executable. Compare the original
+  executable name and canonical folder to detect the scope before restoring the backup.
+- A matching user installation needs a valid manifest. A copy with no matching record and no manifest is portable.
+  An unexpected manifest or a record without a manifest prevents direct update. On NixOS, evidence of an adapted
+  installation still requires runtime preparation if its manifest or runtime is gone.
+- The worker also checks whether the executable's folder accepts writes. Setup does not create missing install
+  records or manifests during an update. Preparation and recording check the scope again before changing any files.
 
 ## Uninstall on Windows
 

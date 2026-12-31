@@ -609,28 +609,32 @@ prefs_page.palette_settings_add(&app.palette, &app.palette_settings, &app.prefs,
 ```formula
 prefs_page.updates_start(&app.updates, {
     product = PRODUCT, repository = "owner/app", version = APP_VERSION,
-    prefs = &app.prefs, install = &app.install, state = &app.main.state, window = app.main.win,
+    prefs = &app.prefs, install = &app.install, window = app.main.win,
 })
 // each frame
 if changed, st := prefs_page.updates_follow(&app.updates); changed {
     host.host_settle(&app.main)                                    // the badge and the settings show the new state
     if words, bad := update.notice(st); words != "" { say(app, bad, words) }
 }
-prefs_page.updates_stop(&app.updates)   // on the shutdown worker on macOS
+prefs_page.updates_stop(&app.updates)   // on the shutdown worker, before stopping chores
 ```
 
 - `updates_start(u, o)` reads the folder from `update.base_url` (`update_source`), else the repository's latest release
   (`update.latest_release_folder`); the user agent is `<product>/<version>`; at each news it wakes `o.window` (or calls
   `o.news(o.user)`, on the updater's thread, for a program with several windows to wake).
-- `updates_follow(u) -> (changed, status)` applies `update.auto` first: `Install` when the preference is on and
-  `Install.known` and `running_it` say this is the installed copy (`install_offer`'s reading), else `Off` (Check now still
-  works); a change of either is followed with no call of the program. Then `changed` is true once per change of the
-  updater. When a version is in place, the installed copy's manifest gets it (`setup.updated` with `Install.options`, on
-  a chore of `o.state`; a failure goes to the log).
+- Start chores before `updates_start`. Keep the `Updates` value at a stable address until `updates_stop` returns.
+  Its `location` holds the [installation target](setup.md#executable-updates) for the placement worker.
+- `updates_follow(u) -> (changed, status)` publishes the mode and channel together without waiting.
+  With `update.auto` on, Windows and Linux use `Install` when `Install.known` and `running_it` identify the installed copy.
+  The Mac worker checks the running bundle. With automatic updates off, the user can still check for updates.
+  If publication fails, the next call retries. `changed` is true once per new status.
+- The placement worker records the installed version even if no window remains. A failed record leaves the new program
+  installed. Check `status.failed` and display `update.notice(status)` to report the error.
 - `u.updater` is what `Page_Options.updater` and `update_badge` take; `u.folder` is the folder read (a program that reads
   more files of its release there).
 
-On macOS, the updater checks bundle eligibility on its worker. Pass no setup state if the app has no setup page.
+On macOS, omit `install` if the app has no setup page. For early recovery on Windows or Linux, pass
+`prefs_page.executable_placement(&location)` to `update.recover_handoff`. Use the same setup options at startup.
 Call `updates_stop` on the shutdown worker before releasing the callback data. It waits for active placement to finish.
 The settings and badge offer restart only in `.Installed`. Keep that condition in custom commands too.
 Restart only at the user's request. Release the app's single instance before `host.program_end` or `setup.launch`.

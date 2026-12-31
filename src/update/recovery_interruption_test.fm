@@ -1,0 +1,152 @@
+#+build linux, windows
+#module update
+
+fmt :: #import "std:format"
+#import "std:os"
+filepath :: #import "std:path"
+#import "std:testing"
+#import "../fsx"
+#import "../handoff"
+security :: #import "security"
+
+@(private = "file") RECOVERY_PREVIOUS_MARK :: 1 // Match the executable in program_folder.
+@(private = "file") RECOVERY_CANDIDATE_MARK :: 'n'
+@(private = "file") RECOVERY_CONFLICT_MARK :: 'x'
+@(private = "file") RECOVERY_VERSION :: "2.0.0"
+
+@(test)
+recovery_refuses_the_published_journal_without_registration_fields :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder(test, "published-recovery") or { return }
+	defer _ = fsx.remove_tree(directory)
+	exe        = installed_path(exe)
+	decision  := test_decision_path(test, filepath.parent(exe)) or { return }
+	previous  := program_bytes(RECOVERY_PREVIOUS_MARK)
+	candidate := program_bytes(RECOVERY_CANDIDATE_MARK)
+	backup    := backup_path(exe)
+	if !testing.expect_value(test, os.rename(exe, backup), os.Error.None) do return
+	if !testing.expect_value(test, os.write_entire_file(exe, candidate), os.Error.None) do return
+	if !testing.expect(test, security.ensure_private_directory(recovery_directory(exe))) do return
+	previous_hash  := sha256_hex(previous, context.temp_allocator)
+	candidate_hash := sha256_hex(candidate, context.temp_allocator)
+	// Trame 0.435.0 published this format without a final newline.
+	published := transmute([]byte) fmt.temp("trame-update-recovery/1\n{}\n{}\n{}", previous_hash, candidate_hash, filepath.parent(decision))
+	journal   := recovery_record_path(exe)
+	marker    := transmute([]byte) string(handoff.DECISION)
+	if !testing.expect(test, fsx.write_atomic(journal, published, { private = true, flush = true })) do return
+	if !testing.expect(test, fsx.write_atomic(decision, marker, { private = true, flush = true })) do return
+
+	restored, problem := recover_handoff(exe)
+	testing.expect_value(test, problem, Error.Recovery_Ambiguous)
+	testing.expect(test, !restored)
+	expect_program(test, journal, published)
+	expect_program(test, decision, marker)
+	expect_program(test, backup, previous)
+	expect_program(test, exe, candidate)
+}
+
+@(test)
+recovery_refuses_conflicting_backups_in_a_windows_rename_gap :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder(test, "conflicting-backups") or { return }
+	defer _ = fsx.remove_tree(directory)
+	exe        = installed_path(exe)
+	previous  := program_bytes(RECOVERY_PREVIOUS_MARK)
+	candidate := program_bytes(RECOVERY_CANDIDATE_MARK)
+	conflicting := program_bytes(RECOVERY_CONFLICT_MARK)
+	next        := direct_candidate_path(exe)
+	direct_backup  := fmt.temp("{}.old", exe)
+	handoff_backup := backup_path(exe)
+	if !testing.expect_value(test, os.write_entire_file(next, candidate), os.Error.None) do return
+	if !testing.expect_value(test, record_direct(exe, next, RECOVERY_VERSION), Error.None) do return
+	// Reproduce the gap between the Windows renames on both systems.
+	if !testing.expect_value(test, os.rename(exe, direct_backup), os.Error.None) do return
+	if !testing.expect_value(test, os.write_entire_file(handoff_backup, conflicting), os.Error.None) do return
+	journal      := recovery_record_path(exe)
+	record, read := os.read_entire_file(journal, context.temp_allocator)
+	if !testing.expect_value(test, read, os.Error.None) do return
+
+	restored, problem := recover_handoff(exe)
+	testing.expect_value(test, problem, Error.Recovery_Ambiguous)
+	testing.expect(test, !restored && !os.exists(exe))
+	expect_program(test, journal, record)
+	expect_program(test, direct_backup, previous)
+	expect_program(test, handoff_backup, conflicting)
+	expect_program(test, next, candidate)
+
+	if !testing.expect_value(test, os.remove(handoff_backup), os.Error.None) do return
+	restored, problem = recover_handoff(exe)
+	testing.expect_value(test, problem, Error.None)
+	testing.expect(test, restored)
+	expect_program(test, exe, previous)
+}
+
+@(test)
+recovery_checks_the_old_file_before_finishing_a_handoff :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	Scenario :: struct {
+		name: string,
+		committed, executable_missing, backup_moved, old_matches: bool,
+		expected: Error,
+	}
+	scenarios := []Scenario {
+		{name = "commit-conflict", committed = true, expected = .Recovery_Ambiguous},
+		{name = "abort-conflict", expected = .Recovery_Ambiguous},
+		{name = "restore-conflict", executable_missing = true, expected = .Recovery_Ambiguous},
+		{name = "commit-duplicate", committed = true, old_matches = true, expected = .Recovery_Ambiguous},
+		{name = "commit-moved-conflict", committed = true, backup_moved = true, expected = .Recovery_Ambiguous},
+		{name = "commit-moved", committed = true, backup_moved = true, old_matches = true, expected = .None},
+	}
+	previous    := program_bytes(RECOVERY_PREVIOUS_MARK)
+	candidate   := program_bytes(RECOVERY_CANDIDATE_MARK)
+	conflicting := program_bytes(RECOVERY_CONFLICT_MARK)
+	manifest    := Manifest {version = RECOVERY_VERSION, sha256 = sha256_hex(candidate, context.temp_allocator)}
+	marker      := transmute([]byte) string(handoff.DECISION)
+
+	for scenario in scenarios {
+		directory, exe := program_folder(test, scenario.name) or { return }
+		defer _ = fsx.remove_tree(directory)
+		exe       = installed_path(exe)
+		decision := test_decision_path(test, filepath.parent(exe)) or { return }
+		backup   := backup_path(exe)
+		old      := fmt.temp("{}.old", exe)
+		next     := staged_path(exe)
+		if !testing.expect_value(test, os.write_entire_file(next, candidate), os.Error.None) do return
+		if !testing.expect_value(test, record_handoff(exe, decision, manifest, record_required = true), Error.None) do return
+		if !testing.expect_value(test, apply_with_backup(exe, next, backup), Error.None) do return
+		if scenario.committed {
+			if !testing.expect(test, fsx.write_atomic(decision, marker, { private = true, flush = true })) do return
+		}
+		if scenario.executable_missing {
+			if !testing.expect_value(test, os.remove(exe), os.Error.None) do return
+		}
+		if scenario.backup_moved {
+			if !testing.expect_value(test, os.rename(backup, old), os.Error.None) do return
+		}
+		old_bytes := scenario.old_matches ?previous: conflicting
+		if !scenario.backup_moved || !scenario.old_matches {
+			if !testing.expect_value(test, os.write_entire_file(old, old_bytes), os.Error.None) do return
+		}
+		journal      := recovery_record_path(exe)
+		record, read := os.read_entire_file(journal, context.temp_allocator)
+		if !testing.expect_value(test, read, os.Error.None) do return
+
+		records := 0
+		restored, problem := recover_handoff(exe, { user = &records, record = proc(user: rawptr, _: string, version: string) -> bool {
+					(^int)(user)^ += 1
+					return version == RECOVERY_VERSION
+				}})
+		testing.expectf(test, problem == scenario.expected, "{}: expected {}, got {}", scenario.name, scenario.expected, problem)
+		testing.expectf(test, !restored, "{}: the executable must not be restored", scenario.name)
+		testing.expect_value(test, records, scenario.expected == .None ?1: 0)
+		expect_program(test, old, old_bytes)
+		if scenario.executable_missing { testing.expect(test, !os.exists(exe)) }
+		else { expect_program(test, exe, candidate) }
+		if scenario.committed { expect_program(test, decision, marker) }
+		else { testing.expect(test, !os.exists(decision)) }
+		if scenario.backup_moved { testing.expect(test, !os.exists(backup)) }
+		else { expect_program(test, backup, previous) }
+		if scenario.expected == .None { testing.expect(test, !os.exists(journal)) }
+		else { expect_program(test, journal, record) }
+	}
+}

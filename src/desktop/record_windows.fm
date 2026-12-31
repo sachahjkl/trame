@@ -15,7 +15,9 @@ fmt :: #import "std:format"
 #import "std:strings"
 win :: #import "std:sys/windows"
 base :: #import "../base"
+fsx :: #import "../fsx"
 #import "std:memory"
+paths :: #import "std:path"
 
 // (a system install's record is the machine's, HKLM's, whichever half reads it)
 @(private = "file")
@@ -62,6 +64,57 @@ windows_record :: proc(o: ^Integration_Options, dir, version: string) -> Result 
 	ok = ok && reg_set_dword(key, "NoModify", 1) && reg_set_dword(key, "NoRepair", 1)
 	if !ok do return failed(key)
 	return {}
+}
+
+// Do not use the installation writer: even the setup choices in a matching record belong to that installation.
+@(private)
+record_existing_version :: proc(o: ^Integration_Options, _, version: string) -> Result {
+	if o.scope != .User { return { .Bad_Options, "an update requires a user registry record" } }
+	key, opened := open_update_record(o, win.KEY_QUERY_VALUE | win.KEY_SET_VALUE)
+	if key == nil do return opened
+	defer win.RegCloseKey(key)
+
+	// Validate the open key, so deleting and creating a key at this path cannot redirect the write.
+	folder, read := update_record_folder(o, key)
+	if read.error != .None do return read
+	installed, checked := canonical_update_folder(folder)
+	if checked.error != .None do return checked
+	executable_folder, resolved := canonical_update_folder(paths.parent(o.exe, .Native))
+	if resolved.error != .None do return resolved
+	if !same_path(installed, executable_folder) || !same_path(paths.base_name(o.exe, .Native), exe_name_of(o.identity)) {
+		return {.Bad_Options, "the registry record belongs to a different installation"}
+	}
+	if !reg_set_open_string(key, "DisplayVersion", version) { return { .System, "cannot write the installed version record" } }
+	return {}
+}
+
+@(private)
+windows_update_recorded_folder :: proc(o: ^Integration_Options) -> (folder: string, result: Result) {
+	key, opened := open_update_record(o, win.KEY_QUERY_VALUE)
+	if key == nil do return "", opened
+	defer win.RegCloseKey(key)
+	return update_record_folder(o, key)
+}
+
+@(private = "file")
+open_update_record :: proc(o: ^Integration_Options, access: win.DWORD) -> (key: win.HKEY, result: Result) {
+	if o.identity.key == "" do return
+	hive, path := hive_of(uninstall_key(o), win.HKEY_CURRENT_USER)
+	if o.scope == .User && hive != win.HKEY_CURRENT_USER { return nil, { .Bad_Options, "an update requires a user registry record" } }
+	status := win.RegOpenKeyExW(hive, wide(path), 0, access, &key)
+	if status == win.LSTATUS(win.ERROR_FILE_NOT_FOUND) || status == win.LSTATUS(win.ERROR_PATH_NOT_FOUND) { return nil, {} }
+	if status != 0 { return nil, { .System, "cannot open the installed version record" } }
+	return
+}
+
+@(private = "file")
+update_record_folder :: proc(o: ^Integration_Options, key: win.HKEY) -> (folder: string, result: Result) {
+	mark, marked      := reg_get("", o.identity.registry_mark, key)
+	location, located := reg_get("", "InstallLocation", key)
+	if !marked || mark == "" || mark != identity_aumid(o.identity) || !located || !paths.is_absolute(location, false, .Native) {
+		return "", {.Bad_Options, "the registry record has no matching owner or installation folder"}
+	}
+	return location, {}
 }
 
 @(private)

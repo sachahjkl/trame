@@ -1,15 +1,14 @@
 # A program's updates
 
-`trame:update`'s Updater checks, downloads and places a release. Around it, five programs wrote the same glue:
-the same `updater_start` options, the rule of `update.auto`, the serial compare, and a call of `setup.updated` on a worker,
-written four ways. `prefs_page.Updates` is that glue; a program keeps its words (`update.notice` in its status line or a
-toast) and its restart (when and how it gives way to the new copy differs in each).
+`trame:update` verifies and places releases. `prefs_page.Updates` supplies the product, its policy and its installation
+target. The application decides where to show `update.notice` and when to restart.
 
 ## Why in prefs_page and not in update
 
-`update` is imported by the release tools (`toolbox`, `release`), which have no window. The glue needs `setup` (the
-installed manifest), `config` (the standard Updates set), `ui` (a chore) and the `Install` of the install page: all of
-them are `prefs_page`'s already, and `update` stays a package with no interface.
+The release tools import `update` without any window system. Only `prefs_page` knows both the setup record and the
+updater. It binds the [installation target](update-record.md) to the executable placement callbacks. The worker sees no
+mutable setup choices or window state. Keep this target at a stable address through `updates_stop`. During a network
+request the worker can outlive the application logger. Its thread owns its allocations and has no application logger.
 
 ## Decisions
 
@@ -19,22 +18,48 @@ them are `prefs_page`'s already, and `update` stays a package with no interface.
 - **Buttons submit requests to the window's chores.** A request holds the updater until delivery or rejection.
   An install names the serial of the displayed offer. A change of channel or offer cancels a stale click.
   Stop closes admission under the updater lock before releasing the program's reference.
+- **A worker that cannot start publishes `Refused`.** Keep the caller's reference so it can read the failure and stop normally.
+  Drop the reserved worker reference and close request admission. Publish the reason before returning, without calling `news`.
+  The Updates page hides commands when the updater refuses work. The failure text distinguishes startup failure from elevation.
 
-- **The rule of update.auto is read at each follow, not pushed by the program.** It is the preference and
-  `Install.known && Install.running_it`. Each program called its `updates_auto` from three places (the start, the
-  preference's change, the end of the install's reading) and one forgot a place. A map lookup and two fields a frame
-  cost nothing; `set_auto` is called only when the mode changes.
-- **The manifest is written on a chore of the window's State (`ui.task`).** Not on the updater's thread: a hook there
-  would run either under the updater's lock (the interface's `status` would wait on a disk write) or after
-  `updater_stop` returned (its data freed). The chore's data is a copy: the setup's options are constants, the version
-  is cloned.
-- **The manifest is written once per version** (`Updates.manifest`): a later change of the serial with the same
-  version installed writes nothing again.
+- **A frame publishes one update policy when the choice changes.** It reads the preference and the install facts.
+  Executable installs require `Install.known && Install.running_it`. The bundle worker checks eligibility on macOS.
+  One atomic word selects the mode and a channel from the updater's immutable startup options.
+  The initial channel is valid even without a channel list. A frame allocates no policy data and retains no preference string.
+  A command that changes only the mode or channel preserves the other part of the latest choice.
+  The updater also owns its product strings until the last network reference is released.
+- **The updater consumes policy before choosing work and after network requests.** A channel change invalidates the old
+  offer and its pending install. A check for another channel cannot publish its result. A download can only enter
+  placement if its channel is still current and, for an automatic install, the mode still permits installation.
+  Live handoff checks the channel before and after verifying the candidate, then again before replacing the executable.
+  The updater worker discards an obsolete stage only if it never gave out its path and placement has not started.
+  If it gave out the path, the caller must finish the handoff. On abort, stop and reap the child before releasing files.
+  An abort without a claim leaves any new stage alone. Cleanup never removes recovery records or backups.
+- **A wake word covers both policy and commands.** A frame advances the word and posts a reserved node to the chores.
+  Their existing ingress pass drains that node even if the ordinary ring is full. Only a worker signals the futex.
+  The node holds an updater reference until the worker takes it or the pool drops it. One queued node covers all posts
+  before the worker takes it. Bind the pool before publishing and keep it open until the updater stops.
+  A missing or already closed pool refuses publication without changing the choice.
+  Once the choice is visible, a concurrent pool close cannot turn its publication into a refusal.
+  The pool signals on delivery or discard. Stop closes policy admission and wakes the updater without joining network work.
+- **Shutdown owns the last lock.** The updater mutex orders admission of local work against stop. Resolve paths,
+  recover an earlier transaction and inspect the initial file in one admitted operation. A worker that starts after
+  stop cannot touch the installation. Keep the operation active through registration, antivirus preparation and
+  cleanup. Stop waits on the application's shutdown worker with the application's deadline. After the last operation,
+  that worker takes the staging lock, removes only unclaimed candidates without recovery state and releases the lock.
+  A detached fetch has no path back to a callback or file operation after admission closes.
+- **Record the installed version under the placement lock.** No frame or queue admission proves that the manifest
+  was written. Record after a successful swap or a confirmed handoff, before releasing the lock. A rollback leaves
+  the old version intact. A failure to record keeps the new executable installed and reports the incomplete record.
+  Recovery can retry the same record without removing the installation inventory.
+- **Adapt only a verified candidate.** A live handoff verifies the exact signed bytes again before launch and swap.
+  If a local runtime requires changes, use direct placement and a normal restart. Prepare the separate executable
+  with the installed runtime after readback. A preparation failure leaves the running file in place.
 - **The folder** is `update.base_url` when set, else `update.latest_release_folder(repository)`: the `UPDATE_FOLDER`
   string every program wrote from its repository's name.
 - **The news** wakes one window by default. A program with several windows (cliche) gives its own `news`.
 - **Channels** (opencode native's): `Updates_Options.channels` gives each channel's folder; the followed one is
-  `update.channel`'s, read at the start and followed at each change (`update.set_channel`), as the mode is. With no
+  `update.channel`'s, read at the start and published with the mode at each change. With no
   `update.base_url`, the folder is each channel's own.
 - **The running program's path is found on the updater's thread** (`Updater_Options.exe` ""): `updates_start` runs on
   the interface's thread, which makes no system call, not even the `readlink` of `/proc/self/exe`. A copy in the Nix
@@ -46,8 +71,8 @@ them are `prefs_page`'s already, and `update` stays a package with no interface.
   installed or updated executable, launcher, and thumbnail DLL flushes (`FlushFileBuffers` / `os.sync`) before close so
   immediate launches do not stall on dirty cache pages. After install or update completes on a worker thread,
   `process.warm_defender` spawns the new `.exe` with `CREATE_SUSPENDED | CREATE_NO_WINDOW` and terminates it so
-  Defender scans the image off the next click. `updater_stop` sets an atomic stop flag polled between write chunks and
-  waits (bounded) for any open `<exe>.update` write to close and delete before process exit. `setup.launch` keeps the
+  Defender scans the image off the next click. `updater_stop` sets an atomic stop flag polled between write chunks.
+  The local operation closes and removes partial files before stop returns. `setup.launch` keeps the
   child's working directory outside the install folder and strips only the installer-added
   `__COMPAT_LAYER=DetectorsAppHealth` token while keeping user compatibility layers.
 
@@ -82,14 +107,21 @@ path next to it. It must defer normal updater startup and use the canonical path
 The updater reads the candidate back after staging and checks it against the signed manifest again before launch and
 placement.
 
+If verification fails or the updater cannot copy the path, it discards the unclaimed candidate and releases the lock.
+The current channel keeps its offer and reports the failure. A channel change discards the obsolete offer.
+A second request cannot take a claimed candidate. Only its caller can finish the handoff.
+If cleanup finds recovery data, it leaves the files in place and reports that recovery is required.
+
 An exclusive file lock covers staging, placement and the handoff decision. Other instances cannot install or clean up
 those files while the lock is held. A successful placement keeps the old executable under a separate recovery name until
 the application publishes the final handoff decision. If the handoff fails, stop and reap the candidate before
 restoring the old executable. If a replacement or restore fails, keep the backup for recovery.
 
 Before placement, the updater writes a bounded recovery record in a verified private directory. It records both
-executable hashes and the location of the application's durable decision. The decision file is the only commit
-authority. The application keeps its private ticket until the updater has resolved the record.
+executable hashes, the version from the verified offer and the location of the application's durable decision.
+The decision file is the only commit authority. After a commit, check the installed bytes before recording that version.
+If recording fails, keep the recovery record and ticket for an idempotent retry. The process that recovers a handoff
+can have a different version from the installed candidate. Its own version cannot identify the release to record.
 On Windows, a new ticket or recovery directory is created with the token user's SID as owner and a protected DACL.
 The token's default owner can be an administrators group. That group does not satisfy the owner check.
 Only tighten an existing directory if the user owns it and no untrusted account can write to it.
@@ -109,3 +141,11 @@ canonical file and fail the handoff. Managed or elevated copies do not enter thi
 - `update.app_start` in `trame:update`: it would pull `setup`, `config` and `ui` into the release tools.
 - A settle in `updates_follow`: which window shows the change is the program's (cliche's settings are in a window that
   may be hidden); `changed` says when, and `host.host_settle` does it.
+
+## Choosing an offer
+
+The settings page and the update badge bind each Install button to the serial of the displayed offer.
+The interface resolves a release against the previous layout before it builds the next frame.
+If the offer changes between press and release, the new button must ignore that click.
+The version alone cannot identify the offer: two channels can publish the same version.
+After a click, the updater checks the serial again when the queued request arrives.

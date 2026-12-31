@@ -75,7 +75,8 @@ including the result of a native folder picker already running. A caller that ow
 `wake_hold(d)` gives a worker a counted wake route. Call `wake_signal` after publishing a result. Call `wake_release`
 after the last signal. The route follows the controller even if the worker starts before the transfer.
 
-`destroy_begin(d: ^Dialog)` closes the view and detaches its wake links. It does not wait for jobs or watches.
+After the last frame, call `ui.post_close` on the dialog's state. Then call `destroy_begin(d: ^Dialog)` on the interface thread.
+It closes the view and detaches its wake links without waiting for jobs or watches.
 `finish(d, cfg)` waits for an uninstall in progress and schedules removal of files that it left behind.
 `destroy_finish(d: ^Dialog)` waits for any remaining setup work and frees the dialog. Use the same allocator as when
 you opened the dialog. A standalone caller that can wait can use `destroy(d)` to run both destroy phases synchronously.
@@ -125,9 +126,7 @@ ok, exe := setup.install(cfg, shortcut, choices, scope = .System)   // what the 
   installed program. A test's scratch roots set `machine_root` (and `machine_registry_root` on Windows): the machine
   half is then written in the test's process.
 - The install folder field is offered only for "Only me": an install for everyone goes to its system's place.
-- `updated` refuses an install for everyone: its update is an elevated step (not written yet). Until then the
-  updater of a copy for everyone is `Administered` ([update.md](update.md)): it checks and downloads nothing, and says
-  that an administrator updates the program.
+- An administrator updates a copy installed for everyone. The updater refuses that copy even if the program folder accepts writes.
 - Moving from one scope to the other writes the person's half again once the old install is gone: the desktop
   shortcut, the start with the session and the defaults have the same names in both scopes, and the removal of the old
   install takes them.
@@ -185,7 +184,7 @@ args := setup.task_manager_start(os.args[1:])   // without taskmgr's path and op
 `task_manager_arguments(args)` is its pure part: the arguments without taskmgr's, and whether they were there. It
 restricts an elevated process first (`base.restrict_if_elevated`, [base.md](base.md#restricted-processes)): an
 administrator's Ctrl+Shift+Esc starts the program elevated. A restricted process installs, uninstalls and updates
-nothing, and is never offered the install: `install`, `uninstall` and `updated` return `restricted_words()`, which the
+nothing, and is never offered the install: `install`, `uninstall` and `record_update` return `restricted_words()`, which the
 dialog and the page show in place of their buttons. Its `launch` starts only a program of an administrator's folder.
 
 ```formula
@@ -306,11 +305,33 @@ record (`desktop.record_install`: on Windows, Settings > Apps, whose Uninstall r
 `desktop.cleanup_later` at the end of the process. After an install from another copy, the dialog offers to open the
 installed one (`Launched`): the program ends, then starts it (`prefs_page.install_launch`).
 
-## After an update
+## Executable updates
 
-When `update.Updater` has put a new program in place of the installed copy (`docs/update.md`), `updated(o, version)`
-makes the install say it: the install manifest names the new version, and so does the system's record (Settings > Apps on
-Windows). For a program that is not the installed copy (a build, an unzipped folder), it does nothing and returns ok.
+On Windows and Linux, `prefs_page.updates_start` connects the [updater](update.md) to the installation.
+If you start the updater directly, call `setup.update_target(options)` once. Keep the target and its strings
+at stable addresses until `update.updater_stop` returns. Pass `prefs_page.executable_placement(&target)`
+as `Updater_Options.placement`. Use the same target for recovery before the first window opens.
+
+The target borrows the product identity, folder, scopes and `update_roots`. It does not retain the dialog
+or call `Setup_Options.prepare`. If the installation uses custom roots, give the updater the same roots.
+A worker resolves aliases and checks the location while holding the product lock.
+
+`update_eligibility(target, executable)` returns `(tracked, allowed)`. A matching user installation returns
+`(true, true)`. A portable copy returns `(false, true)` and needs no registration.
+A machine installation, a managed copy or an inconsistent manifest returns `(false, false)`.
+Only recovery can pass `restoring = true` to inspect a backup when the Windows executable is missing.
+
+For a tracked copy, the updater keeps the product and executable locks through the following operations:
+
+1. If `update_needs_runtime` identifies a NixOS installation, `prepare_update` adapts the verified candidate
+   with its existing profile. A missing runtime stops placement. An adapted executable requires a normal restart.
+2. After replacement, `record_update(target, executable, version)` changes the installed version.
+   It preserves the channel and file inventory. On Windows, it changes only `DisplayVersion` on a matching key.
+   It creates no missing manifest or registry key. If registration fails, the updater keeps the journal for recovery.
+
+On macOS, the updater replaces the application bundle. The bundle contains its own version.
+
+## Launch the installed program
 
 To start another application from a gesture, pass the [activation token](platform.md#launch-another-application)
 to `launch(exe, args, activation_token = token)` on a worker. Only the child receives the token.

@@ -1,0 +1,130 @@
+#+build windows
+#module setup_test
+
+#import "std:format"
+#import "std:os"
+#import "std:testing"
+win :: #import "std:sys/windows"
+#import "trame:base"
+#import "trame:desktop"
+#import "trame:fsx"
+#import "trame:setup"
+
+@(test)
+update_scope_checks_both_windows_installation_records :: proc(test: ^testing.T) {
+	folder := format.temp("{}\\trame-update-scope-{}", fsx.temp_dir(context.temp_allocator), os.pid())
+	if !testing.expect_value(test, os.make_directory(folder), os.Error.None) do return
+	defer _ = fsx.remove_tree(folder)
+	user_root    := format.temp("Software\\TrameUpdateScopeUser_{}", os.pid())
+	machine_root := format.temp("Software\\TrameUpdateScopeMachine_{}", os.pid())
+	identity := desktop.Identity {
+		name = "Sample", key = "Sample", slug = "sample", aumid = "Fixture.Sample",
+		registry_mark = "Fixture", manifest_name = "sample_install.txt",
+		scratch_roots = {"Software\\TrameUpdateScopeUser_", "Software\\TrameUpdateScopeMachine_"},
+	}
+	defer _ = desktop.delete_scratch_root(identity, user_root)
+	defer _ = desktop.delete_scratch_root(identity, machine_root)
+	user := fsx.path_join(folder, "user")
+	options := desktop.Integration_Options {
+		.identity, install_dir = user, registry_root = user_root, machine_root = folder, machine_registry_root = machine_root,
+	}
+	location := setup.update_target({
+			.identity, update_roots = {install_dir = user, registry_root = user_root, machine_root = folder, machine_registry_root = machine_root},
+		})
+	machine := desktop.system_install_dir(&options)
+	if !testing.expect_value(test, os.make_directory_all(machine), os.Error.None) do return
+	if !testing.expect_value(test, os.make_directory(user), os.Error.None) do return
+	executable := fsx.path_join(user, "sample.exe")
+	manifest   := fsx.path_join(user, identity.manifest_name)
+	if !testing.expect(test, fsx.write_atomic(executable, transmute([]u8) "user copy")) do return
+	contents :: "version=1.0.0\nexe=sample.exe\nfile=sample.exe\n"
+	tracked, allowed := setup.update_eligibility(location, executable)
+	testing.expect(test, !tracked && allowed, "an absent record and manifest identify a portable copy")
+	ok, _ := setup.record_update(location, executable, "1.1.0")
+	testing.expect(test, !ok && !os.exists(manifest), "recording fails and leaves a missing manifest absent")
+	if !testing.expect(test, fsx.write_atomic(manifest, transmute([]u8) contents)) do return
+	tracked, allowed = setup.update_eligibility(location, executable)
+	testing.expect(test, tracked && allowed, "a user manifest works without a registry record")
+	ok, _ = setup.record_update(location, executable, "1.1.0")
+	testing.expect(test, ok)
+	key := format.temp("{}\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Sample", user_root)
+	handle: win.HKEY
+	status := win.RegOpenKeyExW(win.HKEY_CURRENT_USER, base.utf8_to_wstring(key), 0, win.KEY_QUERY_VALUE, &handle)
+	if handle != nil { _ = win.RegCloseKey(handle) }
+	testing.expect_value(test, status, win.LSTATUS(win.ERROR_FILE_NOT_FOUND))
+
+	// A spelling with dot components names the same user installation as the executable.
+	alias := fsx.path_join(machine, "..\\..\\user")
+	if !testing.expect_value(test, desktop.record_install(&options, alias, "1.1.0").error, desktop.Error.None) do return
+	location.roots.install_dir = ""
+	tracked, allowed = setup.update_eligibility(location, executable)
+	testing.expect(test, tracked && allowed, "the registry locates an installation outside the default folder")
+	ok, _ = setup.record_update(location, executable, "1.2.0")
+	testing.expect(test, ok, "the registry writer accepts the same folder alias")
+	invalid := location
+	invalid.roots.install_dir = user
+	invalid.identity.key      = ""
+	ok, _ = setup.record_update(invalid, executable, "1.3.0")
+	testing.expect(test, !ok, "a missing registry identity does not make the registry optional")
+	foreign := options
+	foreign.identity.aumid = "Fixture.Foreign"
+	if !testing.expect_value(test, desktop.record_install(&foreign, alias, "9.0.0").error, desktop.Error.None) do return
+	ok, _ = setup.record_update(location, executable, "1.3.0")
+	testing.expect(test, !ok, "a record of another identity cannot be updated")
+	testing.expect_value(test, desktop.installed_info(&options, user, context.temp_allocator).version, "1.2.0")
+	version: [16]u16
+	size := win.DWORD(size_of(version))
+	status = win.RegGetValueW(win.HKEY_CURRENT_USER, base.utf8_to_wstring(key), base.utf8_to_wstring("DisplayVersion"),
+		win.RRF_RT_REG_SZ, nil, raw_data(version[:]), &size)
+	if !testing.expect_value(test, status, win.LSTATUS(0)) do return
+	testing.expect_value(test, base.utf16_to_utf8(version[:int(size) / 2 - 1]) or_else "", "9.0.0")
+	if !testing.expect_value(test, desktop.record_install(&options, alias, "1.2.0").error, desktop.Error.None) do return
+	backup := format.temp("{}.handoff-old", executable)
+	if !testing.expect_value(test, os.rename(executable, backup), os.Error.None) do return
+	tracked, allowed = setup.update_eligibility(location, executable)
+	testing.expect(test, !tracked && !allowed, "the absent executable blocks normal updates")
+	ok, _ = setup.record_update(location, executable, "1.3.0")
+	testing.expect(test, !ok, "registration requires the installed executable, even when the backup exists")
+	tracked, allowed = setup.update_eligibility(location, executable, restoring = true)
+	testing.expect(test, tracked && allowed, "journaled recovery can use the regular backup")
+	direct_backup := format.temp("{}{}", executable, desktop.OLD_SUFFIX)
+	if !testing.expect(test, fsx.write_atomic(direct_backup, transmute([]u8) "another backup")) do return
+	tracked, allowed = setup.update_eligibility(location, executable, restoring = true)
+	testing.expect(test, !tracked && !allowed, "journaled recovery refuses two backups")
+	if !testing.expect_value(test, os.remove(backup), os.Error.None) do return
+	tracked, allowed = setup.update_eligibility(location, executable, restoring = true)
+	testing.expect(test, tracked && allowed, "journaled recovery can use the direct backup")
+	if !testing.expect_value(test, os.rename(direct_backup, executable), os.Error.None) do return
+	if !testing.expect_value(test, os.make_directory(backup), os.Error.None) do return
+	if !testing.expect_value(test, os.remove(executable), os.Error.None) do return
+	tracked, allowed = setup.update_eligibility(location, executable, restoring = true)
+	testing.expect(test, !tracked && !allowed, "the backup must be a regular file")
+	if !testing.expect(test, fsx.write_atomic(executable, transmute([]u8) "user copy")) do return
+	if !testing.expect_value(test, os.remove(manifest), os.Error.None) do return
+	tracked, allowed = setup.update_eligibility(location, executable)
+	testing.expect(test, !tracked && !allowed, "the registry record requires a corresponding manifest")
+	ok, _ = setup.record_update(location, executable, "1.3.0")
+	testing.expect(test, !ok && !os.exists(manifest), "the registry record does not replace a missing manifest")
+
+	location.roots.install_dir = fsx.path_join(machine, ".")
+	machine_executable        := fsx.path_join(machine, "sample.exe")
+	if !testing.expect(test, fsx.write_atomic(machine_executable, transmute([]u8) "machine copy")) do return
+	if !testing.expect(test, fsx.write_atomic(fsx.path_join(machine, identity.manifest_name), transmute([]u8) contents)) do return
+	tracked, allowed = setup.update_eligibility(location, machine_executable)
+	testing.expect(test, !tracked && !allowed, "a writable Program Files fixture is a machine installation")
+	ok, _ = setup.prepare_update(location, machine_executable, executable)
+	testing.expect(test, !ok, "Windows refuses preparation for a machine installation")
+
+	options.scope = .System
+	if !testing.expect_value(test, desktop.record_install(&options, user, "1.0.0").error, desktop.Error.None) do return
+	location.roots.install_dir = user
+	if !testing.expect(test, fsx.write_atomic(manifest, transmute([]u8) contents)) do return
+	tracked, allowed = setup.update_eligibility(location, executable)
+	testing.expect(test, !tracked && !allowed, "a machine registry record takes precedence over a user override")
+	ok, _ = setup.prepare_update(location, executable, machine_executable)
+	testing.expect(test, !ok)
+	if !testing.expect_value(test, os.remove(backup), os.Error.None) do return
+	if !testing.expect_value(test, os.rename(executable, backup), os.Error.None) do return
+	tracked, allowed = setup.update_eligibility(location, executable, restoring = true)
+	testing.expect(test, !tracked && !allowed, "journaled recovery still refuses the machine record")
+}

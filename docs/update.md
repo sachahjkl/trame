@@ -3,10 +3,7 @@
 `#import "trame:update"` (or the relative path of the submodule).
 Windows and Linux feeds carry an executable. The Mac arm64 feed carries a complete application in a DMG.
 The signed manifest authenticates the DMG. The [HTTP transport](http.md) on Mac uses system libcurl.
-
-
-It checks what a release publishes and puts the new program in place of the running one. The `Updater` does all of it on a
-thread of its own (below); a program with an HTTP client of its own can call the pieces instead.
+The `Updater` checks the release, downloads the file and installs the new version on its worker.
 
 ## The Updater
 
@@ -15,17 +12,26 @@ u := update.updater_start({
     product = PRODUCT,
     folder  = "https://github.com/me/app/releases/latest/download/",   // the manifest, its .sig and the program are there
     current = APP_VERSION,
-    exe     = process.executable_path(),
     news    = proc(user: rawptr) { ui.post(&(^App)(user).state, on_update_news, user) },
     user    = app,
 })
-update.set_auto(u, .Install)   // from the program's preference: .Off, .Check (offer what it finds) or .Install
+update.updater_policy_tasks(u, ui.chores())
+accepted := update.publish_policy(u, .Install, "")
 ...
 st := update.status(u)          // on the interface's thread, in on_update_news: phase, version, result, failed, asked, serial
 prefs_page.update_check(u)      // queue a check from a widget
 prefs_page.update_install(u, st.serial) // queue the displayed offer only
-update.updater_stop(u)          // at the end: no news after it; a download under way ends by itself
+update.updater_stop(u)          // on the shutdown worker, before stopping chores
 ```
+
+Start chores before binding the pool. Bind it once, before the first preference change.
+For a program with a setup page, use [the standard updates](prefs_page.md#the-updates).
+For a custom installer, supply the matching [executable placement](setup.md#executable-updates).
+
+Call `publish_policy` from the preference owner. It publishes the mode and channel together without waiting.
+`Off` leaves checks to the user. `Check` offers a new version. `Install` also downloads and installs it.
+If the pool is missing or closed, or the channel is unknown, the call returns false.
+Keep the last accepted choice until publication succeeds. A full ordinary queue still accepts the reserved wake.
 
 Each call to `update.status` copies the last published status into the requested allocator without taking the updater lock.
 The default allocator is temporary. Keep the serial with the version shown on the button.
@@ -45,14 +51,18 @@ CHANNELS := []update.Channel{
     {"beta",   "https://github.com/me/app/releases/download/channel-beta/"},
 }
 u := update.updater_start({product = PRODUCT, channels = CHANNELS, channel = "stable", ...})
-update.set_channel(u, "beta")   // the user chose another channel: followed at once
+update.updater_policy_tasks(u, ui.chores())
+accepted := update.publish_policy(u, .Check, "beta")
 ```
 
 The manifest read is `manifest_name(PLATFORM, channel)` in the channel's folder; a manifest signed for another channel is
 refused. `folder`, when set, holds every channel's files (a mirror: the manifests' names differ) and the channels' own folders
-are not read; `folder_of(options, channel)` says which folder a channel reads. `set_channel` drops what was on offer (the
-other channel's) and its result; a check under way is made again for the new channel; a download under way goes on, from
-the folder of the channel its offer came from. With `set_auto` on, the new channel is checked at once.
+are not read; `folder_of(options, channel)` says which folder a channel reads.
+
+The updater copies the initial channel and the channel list at startup. Declare every channel that the user can choose.
+Changing channels cancels the previous offer and its pending click. A download can finish, but the worker discards it
+if its channel changed before placement. Switching automatic installation off also cancels a pending automatic placement.
+An operation already admitted can finish. On a worker, `set_auto` and `set_channel` each change one part of the choice.
 
 `latest_release_folder("owner/name")` is the folder of a GitHub repository's latest release
 (`https://github.com/owner/name/releases/latest/download/`). A program with the standard settings and the install page does
@@ -61,7 +71,7 @@ manifest ([prefs_page.md](prefs_page.md), "The updates").
 
 The standard Updates set (`prefs_page`, `Standard_Defaults.update_channels`) shows `update.channel` as a choice of the
 program's channels, and only for a program that has some. `prefs_page.update_source(prefs)` reads `update.base_url` and
-`update.channel` for `updater_start`; the program calls `set_channel` when `update.channel` changes.
+`update.channel` for `updater_start`. `prefs_page.updates_follow` publishes later changes.
 
 ### What it does
 
@@ -70,13 +80,14 @@ The running executable must belong to that installed bundle. A managed copy, mou
 After a successful atomic exchange, `Installed` tells the application to offer a restart into the new bundle.
 Mac does not use the executable-only live handoff.
 
-On macOS, call `updater_stop` on the application's shutdown worker. Keep the process alive until that call
-returns. The application owns the shutdown deadline. The stop disables news and cancels placement.
-It waits for active placement to finish its cleanup and release its installation lock. It does not wait
-for networking. If the atomic exchange was already admitted, it can finish after cancellation.
+On all platforms, call `updater_stop` on the application's shutdown worker. Keep the callback data and chores alive
+until it returns. The application sets the shutdown deadline. Stop disables news and prevents new local work.
+It waits for admitted local work, cleanup and lock release. Network requests can finish independently.
 
-`updater_start` touches no disk. Its thread verifies that the installation permits updates.
-On Windows and Linux the thread removes the files from earlier updates (`remove_leftovers`), then waits. With `check` on, it
+`updater_start` touches no disk. Its worker verifies that the installation permits updates.
+On Windows and Linux, the worker recovers interrupted updates before removing leftovers.
+If another operation holds a lock, it retries on the worker. A manual check stays pending until admission.
+The worker holds neither lock during a network request. With automatic checks on, it
 checks `first_check` after the start (`FIRST_CHECK`, 20 s: the session's network may come later than the program), then every
 `every` (`CHECK_EVERY`, a day); a check that failed is made again after `retry` (`RETRY_AFTER`, an hour). With `install` on,
 what a check finds is downloaded and put in place at once. The phases:
@@ -87,10 +98,11 @@ what a check finds is downloaded and put in place at once. The phases:
 | `Checking` | the manifest and its signature are being fetched and checked (`check_release`) |
 | `Available` | a newer version, signed and checked: `install_now` installs it |
 | `Downloading` | the program is being downloaded (at most the manifest's size) and put in place (`place`) |
+| `Staged` | a verified candidate awaits live handoff on Windows or Linux |
 | `Installed` | the new program is in place: it runs at the next start. The program restarts when it likes: `host.restart_after_exit`, then it quits, and `host.program_end` starts the new copy (in front, with the keyboard) |
 | `Managed` | the program runs from `/nix/store`: its package manager updates it, nothing is asked |
 | `Administered` | this account cannot write the program's folder (an install for everyone: Program Files, `/opt`): an administrator updates it. Nothing is checked, downloaded nor written there, not even `remove_leftovers`; `check_now` says why |
-| `Refused` | the process runs with more rights than its user's files (`base.restricted`: elevated): nothing is checked nor downloaded, and `place` returns `Refused` |
+| `Refused` | the process is elevated, the worker failed to start, or the installation failed its eligibility check. Read `status_words` for the reason |
 
 `news(user)` is called on the updater's thread at each change, never after `updater_stop` returned: the program posts to its
 interface's thread and reads `status` there. `Status.serial` grows at each change, so a program says each result once;
@@ -123,20 +135,33 @@ if st.serial != app.update_serial {
 ```
 Downloads go through `http` (`docs/http.md`): WinHTTP on Windows, libcurl on Linux.
 
+### Executable placement and recovery
+
+For a tracked installation, the worker takes the product lock, checks the location, then takes the executable lock.
+It checks the installed executable again after download. A changed installation cancels placement.
+The worker verifies the candidate before local preparation. If preparation fails, the old executable stays in place.
+The worker records the version while it still holds both locks. This operation needs no window or frame.
+
+Direct replacement saves a journal with the verified version and the hashes of the previous and prepared files.
+If registration fails after replacement, the phase is `Installed` with `failed = true`. Show `notice(status)`.
+The next start retries registration. If the executable is missing during Windows recovery, only a matching backup
+can restore it. If the journal or files are ambiguous, recovery preserves them and reports `Recovery_Ambiguous`.
+
 ### Live handoff
 
 Set `Updater_Options.stage_for_handoff` to prepare a signed candidate without changing the installed file.
 Use these calls on a worker. Serialize them for one handoff.
 
 1. If the phase is `Staged`, call `candidate_executable` to get the verified candidate path.
-   If it returns an empty path, abort the handoff.
+   If it returns an empty path, do not launch a candidate. A failed first verification releases the unclaimed candidate.
+   If it returns a path, finish that handoff even if the child cannot start.
 2. Start the candidate from that path. Give it the canonical path of the installed executable.
    The candidate must delay normal installer and updater startup until commit.
 3. If the candidate is ready, call `apply_handoff(u, decision_path)`. The updater records the path before replacing
    the installed file. Use the private ticket's `commit` file from `trame:handoff`.
 4. If placement succeeds, publish the handoff decision. Then call `finish_handoff(u, true)` to publish `Installed`
-   and mark the backup for normal cleanup. If this call returns `Recovery_Required`, the handoff has committed and
-   the recovery backup remains.
+   and mark the backup for normal cleanup. If it returns `Record_Failed` or `Recovery_Required`, the handoff
+   has committed. Keep the ticket for recovery.
 5. If the handoff fails, stop and reap the candidate. Call `finish_handoff(u, false)` to restore the previous executable
    if placement ran. If restoration fails, the backup remains as `<exe>.handoff-old` and the call can be retried.
 
@@ -144,7 +169,8 @@ Keep the ticket until the updater resolves the handoff. If the owner exits first
 the lock and reads the durable decision. It restores the previous executable if there is no commit. It keeps the
 new executable if commit is valid. If the files or decision are ambiguous, it reports the error and keeps the backup.
 If recovery restored the previous executable, restart to run it. A launcher with a known installed path can call
-`recover_handoff(exe)` on a worker before launching it.
+`recover_handoff(exe, placement)` on a worker before launching it. Supply the same placement as at startup.
+An absent registration callback cannot complete a transaction that requires registration.
 
 The recovery directory and the handoff ticket must be private. The recovery record is limited to 8 KiB. Recovery
 hashes each executable in chunks and rejects files larger than 1 GiB. Live placement on Windows requires a volume
@@ -154,8 +180,7 @@ If the updater cannot verify control of the installation folder, staging fails w
 On a worker with a logger, a Windows directory refusal also logs the path and the access check that failed.
 If you run the Windows tests under Wine, keep the prefix private on the host. Wine also uses Unix permissions.
 
-The release publishes the files with `toolbox.update_command` (`docs/toolbox.md`): a manifest and its `.sig` for each
-platform, and the program alone under `expected_file_name`.
+The release publishes a manifest, its `.sig` and the file named by `expected_file_name` for each platform.
 
 ## A product
 
@@ -172,14 +197,18 @@ and checks in the program.
 
 ## What a release publishes
 
-For each platform (`PLATFORM_WINDOWS_X64`, `PLATFORM_LINUX_X64`; `PLATFORM` is this program's), and each channel for a
-product that has channels:
+Use `PLATFORM_WINDOWS_X64` and `PLATFORM_LINUX_X64` for standalone executables. `PLATFORMS` lists these two targets.
+Use `PLATFORM_MACOS_ARM64` for a Mac disk image. `PLATFORM` identifies the running target.
+Publish the following files for each supported target and channel:
 
 | File | What it is |
 |---|---|
 | `manifest_name(platform, channel)` | `update-<platform>[-<channel>].json`: schema, product, channel, version, platform, file, size, SHA-256, date |
 | the same name + `.sig` | base64url (no padding) of the Ed25519 signature of `sign_context` + the manifest's bytes |
-| `expected_file_name(product, version, platform)` | `<product>-<version>-<platform>`, `.exe` on Windows: the program alone |
+| `expected_file_name(product, version, platform)` | `<product>-<version>-<platform>` with `.exe` on Windows or `.dmg` on macOS |
+
+On macOS, sign the manifest for the complete DMG. Publish a `.dmg.sha256` file with the digest, two spaces,
+the file name and a final line feed. The updater verifies the bytes against the signed manifest.
 
 A product without channels passes channel `""`: its manifests have no `"channel"`, and a manifest of a channel is refused there.
 
@@ -196,15 +225,14 @@ channel, published})` (the manifest of the program's bytes: its file name, size 
    what the manifest says (schema, product, channel, platform, version, file name, checksum, size), the version the release
    announced (`""`: none claimed; another one is a replay), and that it is newer (`check_newer`; a version that is not `X.Y.Z`, a
    development build, never updates). `require_signature = false` reads an unsigned manifest, for a channel of the user's own.
-2. Download `m.file` (at most `m.size` bytes), then `place(exe, bytes, m)`: the length and the SHA-256 against the manifest
-   (`check_binary`), a program of this system (`is_program`), written beside the running one as `<exe>.update`, read back and
-   checked again, then put in its place. Windows renames the running program to `<exe>.old` first (a running program can be
-   renamed, not overwritten) and puts it back if the new one cannot take its name. Linux makes the new file executable and
-   renames it over the old one: the running process keeps its open file.
-3. At the next start, `remove_leftovers(exe)` deletes `<exe>.old` and a `<exe>.update` never put in place.
+2. Download `m.file` with a limit of `m.size` bytes. Check its length and SHA-256 against the manifest.
+3. Use the updater for tracked installations. For a standalone payload, call `place(exe, bytes, m)` on a worker.
+   Windows and Linux write and verify `<exe>.update` before replacement. Windows first renames the old file to `<exe>.old`.
+   Linux keeps the running executable open across the rename. On macOS, the worker mounts the DMG read-only,
+   verifies the application and exchanges the complete bundle with the installed copy.
+4. On Windows and Linux, recover unfinished work before calling `remove_leftovers(exe)`.
 
-Every refusal is an `Error`; `error_text` says it in a sentence. Nothing is written over the program before every check passed,
-and a failure leaves the program as it was.
+`error_text` describes each `Error`. A registration failure can occur after the new version is installed.
 
 `version_valid`, `version_compare`, `sha256_hex` and `hex_digest_ok` are the checks' own pieces, for a caller that needs them.
 

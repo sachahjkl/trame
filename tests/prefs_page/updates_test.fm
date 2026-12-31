@@ -5,9 +5,33 @@
 
 #import "std:testing"
 #import "base:target"
+#import "std:sync"
+#import "std:threads"
+time :: #import "std:temporal"
+#import "std:memory"
+#import "std:os"
+#import "std:format"
 config :: #import "trame:config"
+#import "trame:font"
+#import "trame:fsx"
+#import "trame:desktop"
 prefs_page :: #import "trame:prefs_page"
+#import "trame:ui"
 update :: #import "trame:update"
+
+// A headless frame only needs a nonempty layout viewport.
+@(private = "file") UPDATE_TEST_VIEWPORT :: 200
+
+@(private = "file")
+Follow_Frame :: struct {
+	updates: ^prefs_page.Updates,
+	changed: bool,
+}
+
+@(private = "file", nonblocking)
+follow_frame :: proc(frame: ^Follow_Frame) {
+	frame.changed, _ = prefs_page.updates_follow(frame.updates)
+}
 
 @(test)
 automatic_updates_follow_the_preference_and_install_policy :: proc(t: ^testing.T) {
@@ -15,34 +39,152 @@ automatic_updates_follow_the_preference_and_install_policy :: proc(t: ^testing.T
 	defer config.prefs_destroy(&p)
 	prefs_page.standard_register(&p, {.Update}, prefs_page.STANDARD_DEFAULTS, context.temp_allocator)
 	testing.expect_value(t, config.set_from_string(&p, prefs_page.UPDATE_BASE_URL_PREF, "http://127.0.0.1:9", .User), config.Set_Error.None)
+	// A real product lock and a private executable keep startup independent of the test runner.
+	folder, problem := os.make_directory_temp("", "trame-update-policy", context.temp_allocator)
+	if !testing.expect_value(t, problem, os.Error.None) do return
+	defer _ = fsx.remove_tree(folder)
+	identity := desktop.Identity {name = "Sample", slug = "sample", manifest_name = "installed.txt"}
+	exe      := fsx.path_join(folder, desktop.exe_name_of(identity))
+	if !testing.expect(t, fsx.write_atomic(exe, transmute([]u8) "installed")) do return
 	in_: prefs_page.Install
-	prefs_page.install_init(&in_, &p, {version = "1.0.0"})
+	prefs_page.install_init(&in_, &p, {
+			.identity, version = "1.0.0",
+			update_roots = {install_dir = folder, machine_root = fsx.path_join(folder, "machine")},
+		})
 	u: prefs_page.Updates
 	prefs_page.updates_start(&u, {
 			product = {name = "sample"}, repository = "owner/sample", version = "1.0.0", prefs = &p, install = &in_,
-			stage_for_handoff = true,
+			.exe, stage_for_handoff = true,
 		})
 	defer prefs_page.updates_stop(&u)
 	testing.expect_value(t, u.folder, "http://127.0.0.1:9/") // (update.base_url over the repository's release)
 	testing.expect_value(t, u.updater.options.stage_for_handoff, target.OS != .Darwin)
+	#if target.OS != .Darwin {
+		// Wait for local admission before the first frame can hide a startup failure.
+		START_BOUND :: 5 * time.Second
+		start := time.monotonic_now()
 
-	changed, _ := prefs_page.updates_follow(&u)
-	#if target.OS != .Darwin { testing.expect(t, !changed, "nothing happened yet") }
+		for {
+			sync.mutex_lock(&u.updater.mutex)
+			ready := u.updater.installed.size > 0 || u.updater.serial != 0
+			sync.mutex_unlock(&u.updater.mutex)
+			if ready do break
+			if time.monotonic_since(start) >= START_BOUND {
+				testing.expect(t, false, "the policy test did not reach local admission")
+				return
+			}
+			threads.yield()
+		}
+	}
+
+	fonts: font.State
+	font.init(&fonts)
+	defer font.destroy(&fonts)
+	state: ui.State
+	ui.init(&state, &fonts, nil)
+	defer ui.destroy(&state)
+	params := ui.Build_Params {window_size = {UPDATE_TEST_VIEWPORT, UPDATE_TEST_VIEWPORT}}
+	frame  := Follow_Frame {updates = &u}
+	ui.build_frame(&state, params, &frame, follow_frame)
+	#if target.OS != .Darwin { testing.expect(t, !frame.changed, "local admission must finish without an update or a refusal") }
 	pending_install := update.Auto_Mode.Off
 	#if target.OS == .Darwin { pending_install = .Install }
 	testing.expect_value(t, u.mode, pending_install)
 
 	in_.known, in_.running_it = true, false
-	_, _ = prefs_page.updates_follow(&u)
+	ui.build_frame(&state, params, &frame, follow_frame)
 	testing.expect_value(t, u.mode, pending_install)
 
 	in_.running_it = true
-	_, _ = prefs_page.updates_follow(&u)
+	// A frame must publish even when it cannot acquire the updater's lock.
+	sync.mutex_lock(&u.updater.mutex)
+	ui.build_frame(&state, params, &frame, follow_frame)
+	sync.mutex_unlock(&u.updater.mutex)
 	testing.expect_value(t, u.mode, update.Auto_Mode.Install)
 
 	testing.expect_value(t, config.set_from_string(&p, prefs_page.UPDATE_AUTO_PREF, "false", .User), config.Set_Error.None)
-	_, _ = prefs_page.updates_follow(&u)
+	ui.build_frame(&state, params, &frame, follow_frame)
 	testing.expect_value(t, u.mode, update.Auto_Mode.Off)
+}
+
+@(test)
+automatic_updates_own_strings_across_start_frame_and_stop :: proc(test: ^testing.T) {
+	prefs := config.prefs_make()
+	defer config.prefs_destroy(&prefs)
+	defaults := prefs_page.STANDARD_DEFAULTS
+	defaults.update_channels = {"stable", "beta"}
+	defaults.update_base_url = "https://example.invalid/releases/"
+	prefs_page.standard_register(&prefs, {.Update}, defaults, context.temp_allocator)
+	beta: [4]byte
+	copy(beta[:], "beta")
+	channels := []update.Channel {{name = "stable"}, {name = string(beta[:])}}
+	updates: prefs_page.Updates
+	heap     := os.heap_allocator()
+	startup  := memory.tracking_allocator_make(heap, heap)
+	frame    := memory.tracking_allocator_make(heap, heap)
+	shutdown := memory.tracking_allocator_make(heap, heap)
+	defer memory.tracking_allocator_destroy(&startup)
+	defer memory.tracking_allocator_destroy(&frame)
+	defer memory.tracking_allocator_destroy(&shutdown)
+	push_context (allocator = memory.tracking_allocator(&startup)) {
+		prefs_page.updates_start(&updates, {
+				product = {name = "sample"}, repository = "owner/sample", version = "1.0.0",
+				prefs = &prefs, .channels,
+			})
+	}
+	testing.expect_value(test, updates.channel, "stable")
+	beta[0] = 'x'
+	testing.expect_value(test, config.set_from_string(&prefs, prefs_page.UPDATE_CHANNEL_PREF, "beta", .User), config.Set_Error.None)
+	push_context (allocator = memory.tracking_allocator(&frame)) {
+		_, _ = prefs_page.updates_follow(&updates)
+	}
+	testing.expect_value(test, updates.channel, "beta")
+	testing.expect(test, raw_data(updates.channel) == raw_data(updates.updater.options.channels[1].name))
+	testing.expect_value(test, config.set_from_string(&prefs, prefs_page.UPDATE_CHANNEL_PREF, "stable", .User), config.Set_Error.None)
+	testing.expect_value(test, updates.channel, "beta")
+	_, _ = prefs_page.updates_follow(&updates)
+	testing.expect_value(test, updates.channel, "stable")
+	push_context (allocator = memory.tracking_allocator(&shutdown)) {
+		prefs_page.updates_stop(&updates)
+	}
+
+	for tracker in [&startup, &frame, &shutdown] {
+		testing.expect_value(test, tracker.bad_free_count, 0)
+		testing.expect_value(test, tracker.live_count, 0)
+	}
+}
+
+#if target.OS == .Linux {
+	@(test)
+	automatic_updates_record_without_a_window_or_another_frame :: proc(test: ^testing.T) {
+		folder := format.temp("{}/trame-placed-{}", fsx.temp_dir(context.temp_allocator), os.pid())
+		if !testing.expect_value(test, os.make_directory(folder), os.Error.None) do return
+		defer _ = fsx.remove_tree(folder)
+		exe      := fsx.path_join(folder, "sample")
+		manifest := fsx.path_join(folder, "installed.txt")
+		before :: "channel=preview\nversion=1.0.0\nexe=sample\nfile=sample\nfile=license\n"
+		after :: "channel=preview\nversion=2.0.0\nexe=sample\nfile=sample\nfile=license\n"
+		if !testing.expect(test, fsx.write_atomic(exe, transmute([]u8) "installed")) do return
+		if !testing.expect(test, fsx.write_atomic(manifest, transmute([]u8) before)) do return
+		install: prefs_page.Install
+		install.options = {
+			identity     = {name = "Sample", slug = "sample", manifest_name = "installed.txt"},
+			update_roots = {install_dir = folder, machine_root = fsx.path_join(folder, "machine")},
+			prepare      = proc(_: ^desktop.Integration_Options, _: []bool, _: rawptr) { panic("a placement cannot borrow setup choices") },
+		}
+		updates: prefs_page.Updates
+		prefs_page.updates_start(&updates, {
+				product = {name = "sample"}, repository = "owner/sample", version = "1.0.0", .exe, install = &install,
+			})
+		defer prefs_page.updates_stop(&updates)
+		placement := updates.updater.options.placement
+		if !testing.expect(test, placement.record != nil) do return
+		// A later window can replace every mutable setup field before the placement worker runs.
+		install = {}
+		testing.expect(test, placement.record(placement.user, exe, "2.0.0"))
+		written := os.read_entire_file(manifest, context.temp_allocator) or { testing.expect(test, false); return }
+		testing.expect_value(test, string(written), after)
+	}
 }
 
 // With no update.base_url, the folder is the repository's latest release.

@@ -1,0 +1,64 @@
+#module update
+
+#import "std:os"
+#import "../fsx"
+
+// A staged candidate can outlive the worker call that acquired the product lock.
+@(private)
+Installation :: struct {
+	lock:      fsx.File_Lock,
+	placement: Executable_Placement,
+}
+
+@(private)
+Installation_Inspection :: struct {
+	file:       os.File_Info,
+	stat_error: os.Error,
+	version:    string,
+	restored, tracked: bool,
+}
+
+// Keep the admitted scope through cleanup and the snapshot. A busy lock yields no snapshot.
+@(private)
+inspect_installation :: proc(placement: Executable_Placement, exe: string) -> (inspection: Installation_Inspection, problem: Error) {
+	installation := begin_installation(placement, exe) or e { return {}, e }
+	defer end_installation(&installation)
+	lock := take_placement_lock(exe) or e { return {}, e }
+	defer fsx.file_unlock(&lock)
+	inspection.file, inspection.stat_error = os.lstat(exe, Allocator {})
+	if inspection.stat_error != .None || inspection.file.type != .Regular {
+		if inspection.stat_error != .Not_Found || !has_recovery(exe) do return inspection, .Recovery_Required
+	}
+	inspection.tracked = installation.placement.record != nil
+	inspection.restored, problem = cleanup_locked(exe, installation.placement, &inspection.version)
+	if inspection.restored { inspection.file, inspection.stat_error = os.lstat(exe, Allocator {}) }
+	return inspection, problem
+}
+
+@(private)
+begin_installation :: proc(placement: Executable_Placement, exe: string) -> (installation: Installation, err: Error) {
+	installation.placement = placement
+	if placement.lock != nil {
+		lock, result := placement.lock(placement.user)
+		if result == .Busy do return {}, .Busy
+		if result != .Locked || !lock.held do return {}, .Not_Written
+		installation.lock = lock
+	}
+	if placement.eligibility != nil {
+		_, problem       := os.lstat(exe, Allocator {})
+		restoring        := problem == .Not_Found && has_recovery(exe)
+		tracked, allowed := placement.eligibility(placement.user, exe, restoring)
+		if !allowed || (tracked && placement.record == nil) {
+			end_installation(&installation)
+			return {}, .Untrusted_Install_Folder
+		}
+		if !tracked { installation.placement = {} }
+	}
+	return installation, .None
+}
+
+@(private)
+end_installation :: proc(installation: ^Installation) {
+	if installation.lock.held { fsx.file_unlock(&installation.lock) }
+	installation^ = {}
+}
