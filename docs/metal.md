@@ -36,12 +36,17 @@ immediately after the sample.
 | `target_ms` | Allocation of new frame attachments by the render encoder. |
 | `buffer_ms` | Frame buffer acquisition and data copies, including retained heap uploads when needed. |
 | `texture_ms` | Resolution of new or dirty sample textures, including transfers and blit encoding. Cache hits are excluded. |
+| `drawable_ms` | The `nextDrawable` call. Offscreen frames leave this field at zero. |
+| `intermediate_ms` | Creation of the intermediate texture for the final conversion. |
+| `compose_ms` | Final conversion, blit or composition, and any capture encoding. |
+| `commit_ms` | Handler registration, scheduling drawable presentation, and committing the command buffer. |
 | `targets` | Frame attachments successfully allocated in the measured encoder path. |
 | `textures` | New or dirty sample textures successfully resolved. |
 | `cpu_runs` | Runs that call the CPU rasterizer. |
 
-The time fields after `record_ms` cover parts of that total. The sample excludes GPU execution, completion waits,
-pipeline creation, export and presentation. It does not read pixels or add synchronization.
+The recording times are parts of `record_ms`. The four times from `drawable_ms` through `commit_ms` are separate
+from recording. They stay at zero if the frame skips submission or fails before commit. The sample excludes GPU
+execution, completion waits, pipeline creation and export. It does not read pixels or add synchronization.
 
 To verify the counters on a Mac, add `-D TRAME_FRAME_TIMINGS=true` to the renderer test build below.
 Run that executable with `FORMULA_TEST_FILTER=metal_frame_timing_`.
@@ -138,6 +143,12 @@ The call is nonblocking. It includes pending callbacks without consuming them or
 Metal's timestamp is host time in seconds. Zero means the drawable has not reached the display or Metal dropped it.
 A callback or a completed GPU command alone does not count as a displayed frame.
 
+On Darwin, `render.present_feedback(r)` returns `handler_checked`, `handler_installed`, `displayed` and `without_time`.
+The flags tell whether the current Metal target attempted to create a handler and whether it has one.
+The counters report callbacks with and without a positive, finite display timestamp for the window in use.
+They include callbacks that arrived since the last frame. Reading leaves the counters unchanged and does not log or wait.
+An offscreen renderer has no presentation handler. Dropping a window's surface resets the flags and keeps the totals.
+
 Trame registers the same heap block for each drawable on a surface before it schedules presentation.
 Metal holds its own block reference. The block owns the counters and does not access the surface or hold a drawable.
 If the surface closes before Metal calls the block, each late callback updates only the block's counters.
@@ -145,10 +156,10 @@ If the surface closes before Metal calls the block, each late callback updates o
 Build with a Formula compiler that supports Mach-O foreign data imports for the Blocks runtime's `_NSConcreteStackBlock`.
 
 Run the same test executable with `FORMULA_TEST_FILTER=metal_present_handler_requires_display_time`.
-This test checks the block's lifetime and verifies that a zero timestamp does not increment the display count.
+This test checks block lifetime, counter reads before and after frame accounting, and surface reset.
+It verifies that zero, negative and non-finite timestamps do not increment the display count.
 It does not ask WindowServer to display a frame.
 
-Set `TOOLKIT_RENDER_TRACE=1` to log callbacks with and without a display timestamp.
 If no callback arrives, submitted frames alone do not establish that WindowServer displayed them.
 
 ## Verify the Bento path

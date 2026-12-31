@@ -1,7 +1,6 @@
 #module render
 
 api :: #import "std:sys/darwin/metal"
-fmt :: #import "std:format"
 
 @(private) metal_blocks :: #foreign "/usr/lib/libSystem.B.dylib"
 
@@ -31,9 +30,9 @@ Metal_Present_Block :: struct {
 	invoke:        proc "c" (block: ^Metal_Present_Block, drawable: rawptr),
 	descriptor:    ^Metal_Present_Block_Descriptor,
 	time_selector: rawptr,
-	displayed, without_time, last_time_bits: Atomic(u64),
+	displayed, without_time: Atomic(u64),
 }
-#assert(size_of(Metal_Present_Block) == 64)
+#assert(size_of(Metal_Present_Block) == 56)
 
 // The block runtime retains an existing heap block on copy. Its mutable counters therefore outlive its owner
 // whenever Metal still holds the block. The callback never reads a renderer, window, or command buffer.
@@ -62,7 +61,6 @@ metal_drawable_presented :: proc "c" (block: ^Metal_Present_Block, drawable: raw
 metal_record_presented_time :: proc "contextless" (block: ^Metal_Present_Block, displayed_at: f64) {
 	// Apple's zero timestamp also covers a dropped frame. The handler alone does not prove display.
 	if displayed_at > 0 && displayed_at <= max(f64) {
-		block.last_time_bits.store(transmute(u64) displayed_at, .Relaxed)
 		_ = block.displayed.add(1, .Release)
 	} else {
 		_ = block.without_time.add(1, .Release)
@@ -74,9 +72,6 @@ metal_register_present :: proc(target: ^Metal_Target, drawable: rawptr) {
 	if !target.present_handler_checked {
 		target.present_handler_checked = true
 		target.present_handler         = metal_present_handler_new()
-		if target.present_handler == nil && render_trace() {
-			fmt.eprint("render: Metal could not allocate a presentation handler\n")
-		}
 	}
 	if target.present_handler != nil {
 		api.set_object(drawable, metal_selector("addPresentedHandler:"), target.present_handler)
@@ -91,20 +86,29 @@ metal_pending_displays :: proc(target: ^Metal_Target) -> u64 {
 	return block.displayed.load(.Acquire) - target.counted_displayed
 }
 
+// Reads cumulative feedback for the window in use. The flags describe its current Metal target.
+@(nonblocking)
+present_feedback :: proc(r: ^Renderer) -> (handler_checked, handler_installed: bool, displayed, without_time: u64) {
+	target := &r.metal_target
+	block  := (^Metal_Present_Block)(target.present_handler)
+	handler_checked   = target.present_handler_checked
+	handler_installed = block != nil
+	displayed         = r.present.displayed
+	without_time      = r.present.without_time
+	if block != nil {
+		displayed    += block.displayed.load(.Acquire) - target.counted_displayed
+		without_time += block.without_time.load(.Acquire) - target.counted_without_time
+	}
+	return
+}
+
 @(private)
 metal_observe_present :: proc(r: ^Renderer) {
 	target := &r.metal_target
-	block  := (^Metal_Present_Block)(target.present_handler)
-	if block == nil do return
-	pending      := metal_pending_displays(target)
-	without_time := block.without_time.load(.Acquire)
-	r.present.displayed += pending
+	if target.present_handler == nil do return
+	_, _, displayed, without_time := present_feedback(r)
+	target.counted_displayed      += displayed - r.present.displayed
+	target.counted_without_time   += without_time - r.present.without_time
+	r.present.displayed, r.present.without_time = displayed, without_time
 	if r.present.displayed > 0 && r.present.presents > 0 { frame_note_first_present(r) }
-	if (pending != 0 || without_time != target.counted_without_time) && render_trace() {
-		last_time := transmute(f64) block.last_time_bits.load(.Relaxed)
-		fmt.eprint("render: Metal feedback: {} submitted, {} displayed, {} callbacks without display time; last presentedTime={} s\n",
-			r.present.presents, r.present.displayed, without_time, last_time)
-	}
-	target.counted_displayed   += pending
-	target.counted_without_time = without_time
 }

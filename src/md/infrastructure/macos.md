@@ -134,7 +134,9 @@ Replay diagnostics need elapsed CPU time for Metal recording and the costs that 
 Keep one sample in frame statistics. Take clocks only when the build enables `TRAME_FRAME_TIMINGS`.
 Measure command buffer acquisition, frame attachment allocation, stream upload and texture refresh within recording.
 Count completed allocations and refreshes, and count calls to the CPU rasterizer.
-Leave texture cache hits unmeasured. Exclude presentation, export, pipeline creation and GPU execution.
+Leave texture cache hits unmeasured. Record drawable acquisition, intermediate texture allocation, final encoding
+and command submission separately from recording. Publish these four times only after commit, so a failed submission
+cannot leave a partial sample. Exclude export, pipeline creation and GPU execution.
 Sample the preceding offscreen command's status once at recording entry. The surface already owns that command.
 Keep that ownership through recording when `frame_end` records a clear without a prior submission.
 This sample needs no wait, callback or readback. The command can finish immediately after the sample.
@@ -276,8 +278,10 @@ variants of `video.bento`. Share the crop, rotation, range, matrix and HDR param
 Generate mipmaps before sampling. The render queue orders conversion and drawing without a CPU wait.
 Keep the previous target intact if validation or encoding fails. A video image must reach composition
 through its Metal texture because its pixels never enter the CPU rasterizer.
-Statistics panels can read presentation totals inside a nonblocking callback. Add the pending display count to the saved total
-without consuming it. Frame submission and surface teardown account for the callbacks and own the trace output.
+Statistics panels can read presentation feedback inside a nonblocking callback. Read both counters without consuming them.
+Keep the registration flags with the active Metal target. On a surface drop, fold both counters into the window's totals
+before releasing the handler. Late callbacks can still reach the detached block, but they no longer count for the window.
+Leave presentation feedback in counters so the interface does not write a trace.
 
 The virtual display can leave `presentedTime` at zero. Hello can also confirm the image by
 comparing the submitted pixels with the visible window's client area from WindowServer.

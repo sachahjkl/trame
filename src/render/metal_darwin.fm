@@ -5,6 +5,7 @@ fmt :: #import "std:format"
 #import "std:sys/darwin"
 #import "std:collections"
 #import "std:memory"
+time :: #import "std:temporal"
 #import "../platform"
 
 @(private) metal_selector :: api.sel_registerName
@@ -187,6 +188,10 @@ metal_resize :: proc(r: ^Renderer, size: [2]int) -> bool {
 metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 	defer metal_effect_drop(r)
 	defer recycle_targets(r)
+	#if FRAME_TIMINGS {
+		r.stats.timings.drawable_ms, r.stats.timings.intermediate_ms = 0, 0
+		r.stats.timings.compose_ms, r.stats.timings.commit_ms        = 0, 0
+	}
 	// A skipped submission must not expose the preceding frame. Captures retain their own command.
 	target   := &r.metal_target
 	previous := target.command
@@ -206,19 +211,25 @@ metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 	pool := api.objc_autoreleasePoolPush()
 	defer api.objc_autoreleasePoolPop(pool)
 	texture, drawable := target.texture, rawptr(nil)
+	drawable_ms: f64
 	if !offscreen {
 		api.set_bool(layer, metal_selector("setDisplaySyncEnabled:"), vsync)
+		start   := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
 		drawable = api.object(layer, metal_selector("nextDrawable"))
+		#if FRAME_TIMINGS { drawable_ms = time.duration_milliseconds(time.monotonic_since(start)) }
 		if drawable == nil do return
 		texture = api.object(drawable, metal_selector("texture"))
 		if api.status(texture, metal_selector("width")) != uint(size.x) ||
 		api.status(texture, metal_selector("height")) != uint(size.y) do return
 	}
-	staging := metal_make_texture(r, size, METAL_UPLOAD_USAGE | 2)
+	intermediate_start := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
+	staging         := metal_make_texture(r, size, METAL_UPLOAD_USAGE | 2)
+	intermediate_ms := time.duration_milliseconds(time.monotonic_since(intermediate_start)) #if FRAME_TIMINGS else f64(0)
 	if staging == nil do return
 	defer api.objc_release(staging)
-	command := r.metal.frame_command
-	params  := Metal_Kernel {mode = 3, src_linear = u32(r.space == .Linear)}
+	command       := r.metal.frame_command
+	params        := Metal_Kernel {mode = 3, src_linear = u32(r.space == .Linear)}
+	compose_start := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
 	if !metal_kernel_encode(&r.metal, r.metal.frame_image, staging, nil, nil, &params) do return
 	// A regular command buffer retains the staging texture and its destination until the GPU is done.
 	#if METAL_COMPOSE {
@@ -230,11 +241,18 @@ metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 		api.send(encoder, metal_selector("endEncoding"))
 	}
 	if r.capture.requested { metal_capture_encode(r, command, texture) }
+	commit_start := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
 	if drawable != nil {
 		metal_register_present(target, drawable)
 		api.set_object(command, metal_selector("presentDrawable:"), drawable)
 	}
 	api.send(command, metal_selector("commit"))
+	#if FRAME_TIMINGS {
+		commit_ms := time.duration_milliseconds(time.monotonic_since(commit_start))
+		r.stats.timings.drawable_ms, r.stats.timings.intermediate_ms = drawable_ms, intermediate_ms
+		r.stats.timings.compose_ms = time.duration_milliseconds(time.monotonic_diff(compose_start, commit_start))
+		r.stats.timings.commit_ms  = commit_ms
+	}
 	// The slot references stay with the submitted command until its status is terminal.
 	r.metal.frame_command = nil
 	defer api.objc_release(command)
