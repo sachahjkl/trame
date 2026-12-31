@@ -11,6 +11,7 @@ host :: #import "trame:host"
 #import "trame:ui"
 #import "std:collections"
 #import "std:memory"
+time :: #import "std:temporal"
 
 // The loop sleeps until the soonest of what the windows asked for, and not at all while one still moves or settles.
 @(test)
@@ -59,6 +60,15 @@ held_window :: proc(r: ^render.Renderer) -> rawptr {
 // (first-window.md), and its frame is the second's, read back; the second's close then ends what is shared.
 @(test)
 the_first_window_closes_and_the_renderer_stays :: proc(t: ^testing.T) {
+	// WARP can take several turns to finish the copy. A short pump wait lets us check it without spinning.
+	CAPTURE_TIMEOUT :: 5 * time.Second
+	PUMP_WAIT_MS :: 10
+	RGBA8_BYTES_PER_PIXEL :: 4
+	// The color check allows for backend conversion. The capture API always returns opaque alpha.
+	RED_MIN_EXCLUSIVE :: 200
+	OTHER_CHANNEL_MAX_EXCLUSIVE :: 50
+	OPAQUE_ALPHA :: 255
+
 	fmt.eprint("host: {}: begin\n", t.name)
 	defer fmt.eprint("host: {}: end\n", t.name)
 	p: Probe
@@ -74,9 +84,18 @@ the_first_window_closes_and_the_renderer_stays :: proc(t: ^testing.T) {
 		host.host_close(a)
 		testing.fail_now(t, "no second window")
 	}
+	defer {
+		fmt.eprint("host: {}: close second window\n", t.name)
+		host.host_close(b)
+		testing.expect(t, sh.main == nil, "the last close ends what is shared")
+	}
+	first_hwnd  := rawptr(a.win.hwnd)
+	second_hwnd := rawptr(b.win.hwnd)
+	testing.expect(t, first_hwnd != nil && second_hwnd != nil && first_hwnd != second_hwnd, "the hosts have distinct native windows")
+	backend := render.renderer_backend(&sh.r)
 	ui.set_clock(&a.state, &p.clock)
 	ui.set_clock(&b.state, &p.clock)
-	b.background = {1, 0, 0, 1}
+	b.background = {1, 0, 0, 1} // The red clear distinguishes the second window from the first.
 	fmt.eprint("host: {}: draw first window\n", t.name)
 	step(a)
 	fmt.eprint("host: {}: draw second window\n", t.name)
@@ -85,27 +104,46 @@ the_first_window_closes_and_the_renderer_stays :: proc(t: ^testing.T) {
 	host.host_close(a)
 	testing.expect(t, sh.main == b, "the second window is the first now")
 	testing.expect(t, b.paced, "and it is paced")
-	testing.expect_value(t, held_window(&sh.r), rawptr(b.win.hwnd))
+	testing.expect_value(t, held_window(&sh.r), second_hwnd)
+	testing.expect_value(t, render.renderer_backend(&sh.r), backend)
+	// Only step may draw from here on. The Windows pump must still dispatch messages during readback.
+	b.win.on_frame = nil
 	fmt.eprint("host: {}: request capture of second window\n", t.name)
-	testing.expect(t, render.capture_request(&sh.r), "a capture of its next frame")
+	if !testing.expect(t, render.capture_request(&sh.r), "a capture of its next frame") do return
+	before    := render.submitted_frames(&sh.r)
+	submitted := before
+	deadline  := time.monotonic_advance(time.monotonic_now(), CAPTURE_TIMEOUT)
 	pixels: []u8
+	capture_size: [2]int
 	status := render.Capture_Status.Pending
 
-	// (a bounded wait for the copy: one frame, then polls, never a fixed delay)
-	fmt.eprint("host: {}: draw and poll capture of second window\n", t.name)
+	fmt.eprint("host: {}: submit one frame and read its capture\n", t.name)
 
-	for i := 0; i < 100 && status == .Pending; i += 1 {
-		b.settle = max(b.settle, 1)
-		step(b)
-		pixels, _, status = render.capture_poll(&sh.r)
+	for time.monotonic_diff(time.monotonic_now(), deadline) > 0 {
+		if submitted == before {
+			host.host_settle(b)
+			step(b)
+			submitted = render.submitted_frames(&sh.r)
+		}
+		// A ready copy covers its own frame. Keep later submissions out of the close test.
+		if submitted != before {
+			pixels, capture_size, status = render.capture_poll(&sh.r)
+			if status != .Pending do break
+		}
+		left := time.monotonic_diff(time.monotonic_now(), deadline)
+		if left <= 0 do break
+		_ = platform.poll_events(b.win, true, clamp(int(time.duration_milliseconds(left)), 1, PUMP_WAIT_MS))
 	}
 
-	testing.expect_value(t, status, render.Capture_Status.Ready)
-	if len(pixels) >= 4 { testing.expectf(t, pixels[0] > 200 && pixels[1] < 50 && pixels[2] < 50, "the second window's red clear: {}", pixels[:4]) }
-	memory.free(pixels)
-	fmt.eprint("host: {}: close second window\n", t.name)
-	host.host_close(b)
-	testing.expect(t, sh.main == nil, "the last close ends what is shared")
+	defer memory.free(pixels)
+	testing.expect_value(t, render.submitted_frames(&sh.r) - before, u64(1))
+	if !testing.expect_value(t, status, render.Capture_Status.Ready) do return
+	testing.expect_value(t, capture_size, sh.r.size)
+	testing.expect_value(t, len(pixels), capture_size.x * capture_size.y * RGBA8_BYTES_PER_PIXEL)
+	if !testing.expect(t, len(pixels) >= RGBA8_BYTES_PER_PIXEL, "the capture contains a corner pixel") do return
+	testing.expectf(t, pixels[0] > RED_MIN_EXCLUSIVE && pixels[1] < OTHER_CHANNEL_MAX_EXCLUSIVE &&
+		pixels[2] < OTHER_CHANNEL_MAX_EXCLUSIVE && pixels[3] == OPAQUE_ALPHA,
+		"the second window's red clear: {}", pixels[:RGBA8_BYTES_PER_PIXEL])
 }
 
 // The second window: its frame draws on its own surface, and reads its input with the renderer given back (a loop of the system
