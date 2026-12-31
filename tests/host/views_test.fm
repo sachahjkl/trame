@@ -5,9 +5,14 @@
 // owner's frames; session.view_window gives it to the test; it draws no picture over the owner's; its time is the
 // owner's; view_close closes it.
 
+#import "std:sync"
 #import "std:testing"
+time :: #import "std:temporal"
+#import "std:threads"
+font :: #import "trame:font"
 host :: #import "trame:host"
 #import "trame:platform"
+#import "trame:testkit"
 #import "trame:testkit/session"
 #import "trame:ui"
 #import "std:memory"
@@ -76,4 +81,234 @@ an_offscreen_owner_s_view_has_an_offscreen_window :: proc(t: ^testing.T) {
 	testing.expect_value(t, a.sh.views.count, 0) // (the backend's close: the Host and its State gone)
 	testing.expect(t, session.view_window(s, &a.views, "aside") == nil, "in no window")
 	testing.expect(t, s.win.active, "the owner has the user back")
+}
+
+@(private = "file") FONT_CLOSE_TEST_LIMIT :: 2 * time.Second
+
+@(private = "file")
+Font_Close_Probe :: struct {
+	family:    ui.Family_Face,
+	entered:   Atomic(bool),
+	release:   sync.Futex,
+	timed_out: Atomic(bool),
+	lost:      Atomic(int),
+	done:      Atomic(int),
+}
+
+@(private = "file")
+hold_font :: proc(user: rawptr, _: string) -> font.Font_Id {
+	probe := (^Font_Close_Probe)(user)
+	probe.entered.store(true, .Release)
+	began := time.monotonic_now()
+
+	for probe.release.load(.Acquire) == 0 {
+		left := FONT_CLOSE_TEST_LIMIT - time.monotonic_since(began)
+		if left <= 0 {
+			probe.timed_out.store(true, .Release)
+			break
+		}
+		_ = sync.futex_wait_with_timeout(&probe.release, 0, left)
+	}
+
+	return 0
+}
+
+@(private = "file")
+release_font :: proc(data: rawptr, _: u64) {
+	probe := (^Font_Close_Probe)(data)
+	probe.release.store(1, .Release)
+	sync.futex_signal(&probe.release)
+}
+
+@(test)
+detached_view_close_keeps_owner_framing :: proc(t: ^testing.T) {
+	probe: Font_Close_Probe
+	defer ui.family_face_destroy(&probe.family)
+	a: Aside
+	if !testing.expect(t, host.host_open(&a.h, &a.sh, { title = "host views", size = SIZE, headless = true }, aside_build, &a)) do return
+	defer host.host_close(&a.h)
+	defer ui.views_destroy(&a.views)
+	defer release_font(&probe, 0)
+	ui.set_views(&a.h.state, &a.views)
+	ui.view_register(&a.views, "aside", aside_view, ui.View_Options {title = "Aside", first = .External})
+	ui.views_set_windows(&a.views, host.view_windows(&a.sh))
+	ui.view_open(&a.views, "aside", &a, owner = &a.h.state)
+	if !testing.expect(t, testkit.await(&a, proc(a: ^Aside) -> bool {
+				host.host_frame(&a.h)
+				return ui.view_window_state(&a.views, "aside") != nil
+			}, FONT_CLOSE_TEST_LIMIT)) do return
+	view := ui.view_window_state(&a.views, "aside")
+	ui.family_face_set(view, &probe.family, "Held test face", {user = &probe, face = hold_font})
+	if !testing.expect(t, testkit.await(&probe, proc(probe: ^Font_Close_Probe) -> bool {
+				return probe.entered.load(.Acquire)
+			}, FONT_CLOSE_TEST_LIMIT)) do return
+
+	link := ui.task_link(view)
+	defer ui.task_link_release(link)
+	reply := ui.task_reply_reserve(link)
+	if !testing.expect(t, reply != nil) do return
+	if !testing.expect(t, ui.task_reply_post(reply, proc(data: rawptr, _: u64) {
+				_ = (^Font_Close_Probe)(data).done.add(1, .Relaxed)
+			}, &probe, proc(data: rawptr) {
+				_ = (^Font_Close_Probe)(data).lost.add(1, .Relaxed)
+			})) do return
+
+	ui.view_close(&a.views, "aside")
+	host.host_frame(&a.h)
+	if !testing.expect(t, !probe.timed_out.load(.Acquire), "closing the view must return while its font source still waits") do return
+	testing.expect(t, ui.view_window_state(&a.views, "aside") == nil)
+	testing.expect_value(t, a.sh.views.count, 0)
+	host.host_frame(&a.h)
+	if !testing.expect(t, !probe.timed_out.load(.Acquire), "a later owner frame must not wait either") do return
+	testing.expect_value(t, probe.release.load(.Acquire), u32(0))
+
+	if !testing.expect(t, ui.post(&a.h.state, release_font, &probe)) do return
+	host.host_frame(&a.h)
+	testing.expect_value(t, probe.release.load(.Acquire), u32(1))
+	testing.expect(t, !probe.timed_out.load(.Acquire))
+	testing.expect_value(t, probe.lost.load(.Acquire), 1)
+	testing.expect_value(t, probe.done.load(.Acquire), 0)
+}
+
+@(test)
+embedded_host_close_keeps_shared_fonts_until_worker_barrier :: proc(t: ^testing.T) {
+	probe: Font_Close_Probe
+	defer ui.family_face_destroy(&probe.family)
+	shared: host.Shared
+	owner, closing: host.Host
+	if !testing.expect(t, host.host_open(&owner, &shared, { title = "owner", size = SIZE, headless = true }, aside_build)) do return
+	defer host.host_close(&owner)
+	if !testing.expect(t, host.host_open(&closing, &shared, { title = "closing", size = SIZE, headless = true }, aside_build)) do return
+	defer if closing.win != nil { host.host_close(&closing) }
+	defer release_font(&probe, 0)
+	ui.family_face_set(&closing.state, &probe.family, "Held test face", {user = &probe, face = hold_font})
+	if !testing.expect(t, testkit.await(&probe, proc(probe: ^Font_Close_Probe) -> bool {
+				return probe.entered.load(.Acquire)
+			}, FONT_CLOSE_TEST_LIMIT)) do return
+	host.host_close_begin(&closing)
+	testing.expect(t, !host.host_close_ready(&closing), "the font borrow still protects the closing Host")
+	if !testing.expect(t, ui.post(&owner.state, release_font, &probe)) do return
+	host.host_frame(&owner)
+	testing.expect_value(t, probe.release.load(.Acquire), u32(1))
+
+	worker := threads.create_and_start_with_data(&closing, proc(data: rawptr) { host.host_close_wait((^host.Host)(data)) })
+	if !testing.expect(t, worker != nil) do return
+	threads.join(worker)
+	threads.destroy(worker)
+	if !testing.expect(t, host.host_close_ready(&closing)) do return
+	host.host_close_finish(&closing)
+	testing.expect(t, closing.win == nil && shared.main == &owner)
+	testing.expect(t, !probe.timed_out.load(.Acquire))
+	host.host_frame(&owner)
+	testing.expect_value(t, owner.shown, SIZE)
+}
+
+@(test)
+host_close_retries_after_pump_refusal :: proc(t: ^testing.T) {
+	if !testing.expect(t, platform.is_main_thread()) do return
+	probe: Font_Close_Probe
+	defer ui.family_face_destroy(&probe.family)
+	shared: host.Shared
+	h: host.Host
+	if !testing.expect(t, host.host_open(&h, &shared, { title = "pump refusal", size = SIZE, headless = true }, aside_build)) do return
+	defer if h.win != nil { host.host_close(&h) }
+	defer release_font(&probe, 0)
+	ui.family_face_set(&h.state, &probe.family, "Held test face", {user = &probe, face = hold_font})
+	if !testing.expect(t, testkit.await(&probe, proc(probe: ^Font_Close_Probe) -> bool {
+				return probe.entered.load(.Acquire)
+			}, FONT_CLOSE_TEST_LIMIT)) do return
+	window := h.win
+	if !testing.expect(t, !host.host_close(&h, -time.Nanosecond)) do return
+	testing.expect(t, shared.hosts == &h && h.win == window, "a negative budget leaves admission open")
+
+	Gate_Probe :: struct {
+		token:   platform.Frame_Token,
+		entered: bool,
+	}
+	gate: Gate_Probe
+	link := ui.task_link(&h.state)
+	defer ui.task_link_release(link)
+	reply := ui.task_reply_reserve(link)
+	if !testing.expect(t, reply != nil) do return
+	if !testing.expect(t, ui.task_reply_post(reply, proc(_: rawptr, _: u64) {}, &gate, proc(data: rawptr) {
+				// Enter after the shortcut's first frame check so the platform pump itself refuses.
+				gate := (^Gate_Probe)(data)
+				gate.token, gate.entered = platform.frame_gate_begin(platform.frame_gate(), .Light)
+			})) do return
+	closed := host.host_close(&h, FONT_CLOSE_TEST_LIMIT)
+	if gate.entered { platform.frame_gate_end(platform.frame_gate(), gate.token) }
+	testing.expect(t, gate.entered && !closed, "the admitted frame refuses the shutdown pump")
+	if !testing.expect(t, !probe.timed_out.load(.Acquire), "refusal returns without waiting for the font") do return
+	if !testing.expect(t, h.win == window && shared.main == &h && !host.host_close_ready(&h), "refusal keeps the Host and its font borrow") do return
+
+	release_font(&probe, 0)
+	testing.expect(t, host.host_close(&h, FONT_CLOSE_TEST_LIMIT), "the Host can close after refusal")
+	testing.expect(t, h.win == nil && shared.main == nil && shared.closing_hosts == 0)
+}
+
+@(test)
+host_close_retries_after_other_owner :: proc(t: ^testing.T) {
+	shared: host.Shared
+	owner, other: host.Host
+	if !testing.expect(t, host.host_open(&owner, &shared, { title = "owner", size = SIZE, headless = true }, aside_build)) do return
+	defer if owner.win != nil { host.host_close(&owner) }
+	builds: int
+	count_build :: proc(h: ^host.Host, _: host.Vec2) { (^int)(h.user)^ += 1 }
+	if !testing.expect(t, host.host_open(&other, &shared, { title = "other", size = SIZE, headless = true }, count_build, &builds)) do return
+	defer if other.win != nil { host.host_close(&other) }
+	window := owner.win
+	testing.expect(t, !host.host_close(&owner, FONT_CLOSE_TEST_LIMIT))
+	if !testing.expect(t, owner.win == window && shared.main == &owner, "the offscreen renderer still has an owner") do return
+	host.host_frame(&other)
+	testing.expect(t, builds > 0, "the surviving Host still builds")
+	if !testing.expect(t, host.host_close(&other, FONT_CLOSE_TEST_LIMIT)) do return
+	testing.expect(t, host.host_close(&owner, FONT_CLOSE_TEST_LIMIT))
+	testing.expect(t, owner.win == nil && shared.main == nil)
+}
+
+@(test)
+one_final_reap_finishes_an_earlier_retired_child :: proc(t: ^testing.T) {
+	probe: Font_Close_Probe
+	defer ui.family_face_destroy(&probe.family)
+	a: Aside
+	if !testing.expect(t, host.host_open(&a.h, &a.sh, { title = "owner", size = SIZE, headless = true }, aside_build, &a)) do return
+	defer if a.h.win != nil { host.host_close(&a.h) }
+	defer ui.views_destroy(&a.views)
+	defer release_font(&probe, 0)
+	ui.set_views(&a.h.state, &a.views)
+	ui.views_set_windows(&a.views, host.view_windows(&a.sh))
+	ui.view_register(&a.views, "parent", aside_view, ui.View_Options {title = "Parent", first = .External})
+	ui.view_register(&a.views, "child", aside_view, ui.View_Options {title = "Child", first = .External})
+	ui.view_open(&a.views, "parent", &a, owner = &a.h.state)
+	if !testing.expect(t, testkit.await(&a, proc(a: ^Aside) -> bool {
+				host.host_frame(&a.h)
+				return ui.view_window_state(&a.views, "parent") != nil
+			}, FONT_CLOSE_TEST_LIMIT)) do return
+	parent := ui.view_window_state(&a.views, "parent")
+	ui.view_open(&a.views, "child", &a, owner = parent)
+	if !testing.expect(t, testkit.await(&a, proc(a: ^Aside) -> bool {
+				host.host_frame(&a.h)
+				return ui.view_window_state(&a.views, "child") != nil
+			}, FONT_CLOSE_TEST_LIMIT)) do return
+	child := ui.view_window_state(&a.views, "child")
+	ui.family_face_set(child, &probe.family, "Held test face", {user = &probe, face = hold_font})
+	if !testing.expect(t, testkit.await(&probe, proc(probe: ^Font_Close_Probe) -> bool {
+				return probe.entered.load(.Acquire)
+			}, FONT_CLOSE_TEST_LIMIT)) do return
+
+	ui.view_close(&a.views, "child")
+	host.host_frame(&a.h)
+	if !testing.expect(t, ui.view_window_state(&a.views, "child") == nil && a.sh.views.count == 1) do return
+	ui.views_destroy(&a.views)
+	host.host_close_begin(&a.h)
+	testing.expect(t, !host.host_close_ready(&a.h))
+	release_font(&probe, 0)
+	worker := threads.create_and_start_with_data(&a.h, proc(data: rawptr) { host.host_close_wait((^host.Host)(data)) })
+	if !testing.expect(t, worker != nil) do return
+	threads.join(worker)
+	threads.destroy(worker)
+	if !testing.expect(t, host.host_close_ready(&a.h), "one reap releases both retired views in order") do return
+	host.host_close_finish(&a.h)
+	testing.expect(t, a.h.win == nil && a.sh.main == nil)
+	testing.expect(t, !probe.timed_out.load(.Acquire))
 }

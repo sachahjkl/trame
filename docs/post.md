@@ -6,14 +6,11 @@ the interface's data: `ui.post` hands a call to the interface's thread instead. 
 (`platform.wake`) when the first call arrives after a drain: a loop asleep in `platform.wait_event` makes a frame.
 
 ```formula
-on_line :: proc(data: rawptr, word: u64) {           // on the interface's thread
-	line := strings.string_from_ptr((^u8)(data), int(word))
-	append(&app.lines, line)
+post_owned :: proc(state: ^ui.State, deliver, dispose: ui.Post_Proc, data: rawptr, word: u64) -> bool {
+	if ui.post(state, deliver, data, word) do return true
+	dispose(data, word)
+	return false
 }
-
-// on the network thread
-line := strings.clone(text)
-if !ui.post(&app.ui_state, on_line, raw_data(line), u64(len(line))) { delete(line) }   // closed: never runs
 ```
 
 Example: `examples/stream` (`trame build stream`).
@@ -22,7 +19,7 @@ Example: `examples/stream` (`trame build stream`).
 
 | Procedure | |
 |---|---|
-| `post(s: ^State, fn, data = nil, word = 0) -> bool` | from any thread; false when the queue is closed or full with `.Fail` |
+| `post(s: ^State, fn, data = nil, word = 0) -> bool` | From any thread. Returns false if the queue is closed, is full in `.Fail` mode, or cannot allocate spill storage. |
 | `post(w: ^platform.Window, fn, data, word) -> bool` | the same through the window the State is built for (`Build_Params.window`); false before the first build |
 | `post_configure(s, capacity, overflow, per_build, on_drop)` | before any thread posts: ring size (default 1024), what a full ring does (default `.Block`), calls run per build (default 512), what frees the data of calls that never run |
 | `drain_posts(s, budget = -1) -> int` | runs the calls waiting; `begin_build` calls it, an app may call it elsewhere in its loop |
@@ -32,6 +29,10 @@ Example: `examples/stream` (`trame build stream`).
 
 `fn` is `proc(data: rawptr, word: u64)`: a pointer and a word travel with it.
 A message that fits in the ring needs no allocation. The callback runs with the interface thread's context.
+The queue does not copy the payload. On false, the producer still owns it.
+On true, release it in the delivery callback or in the queue's `on_drop` callback.
+In the example, configure `dispose` as `on_drop` before producers start. Use the same payload type for all posts on that queue,
+or make the callback distinguish their types. The callback must support the thread that discards the message.
 
 `needs_frame` is true while calls wait beyond the last build's budget: a burst of ten thousand lines is spread over
 frames instead of freezing one.
@@ -45,7 +46,7 @@ when the ring fills. A closed queue or an allocation failure still refuses the p
 |---|---|---|
 | `Block` (default) | waits until the interface drained some (a futex; the window is woken again every 50 ms meanwhile) | none |
 | `Drop_Oldest` | drops the oldest message waiting (`on_drop` gets it) and goes in | the oldest |
-| `Grow` | waits in a list behind the ring (an allocation and a lock per spilled message) | none |
+| `Grow` | adds the message to a spill list (an allocation and a lock per spilled message) | none if admitted |
 | `Fail` | returns false | the refused one (the producer decides) |
 
 A `Block` push from the interface's own thread (a call that posts, on a full ring) cannot wait for itself: it spills as
@@ -62,20 +63,24 @@ An ordinary post can fail if allocation of its spill node fails.
 - A wake is asked once per drain, not once per call.
 - Reserved replies use the same order, wake and drain budget. They can spill without allocation or a wait for ring space.
   In `Drop_Oldest` mode, reserved replies always use the spill list so the ring cannot discard them.
-- Shutting down: `post_close`, join the threads that post, then `ui.destroy` (the calls left go to `on_drop`). Destroy
-  the State before the window (the window forgets the State then).
 
-If queued cleanup can block, use this shutdown sequence:
+## Close delivery
 
-1. After the last build, call `ui.post_close(s)` on the interface thread.
-2. On a worker, stop and join all direct producers that use `post_state` or `post_window`.
-3. Give the worker exclusive access to the State. Keep its fonts and callback data alive.
-4. Call `ui.post_discard_closed(s)` on the worker. A nil or open State returns `false` without changes.
-5. After the worker returns, call `ui.destroy(s)` on the interface thread.
+Direct producers that call `post_state` or `post_window` borrow the State or window. A closed queue rejects new posts
+and releases producers waiting for space. It does not stop those producers or extend the lifetime of their destination.
+Stop them before releasing either object. Use [counted links](tasks.md#uitask-the-work-there-the-result-here) for producers that can outlive a State.
 
-The worker disconnects linked producers and waits for active posts. It runs `lost` and `on_drop` for queued calls.
-It never runs `done`. Use this sequence only if the callbacks and the spill allocator support the worker thread.
-Repeated calls on the closed State discard each message once. Native hooks stay attached until `ui.destroy`.
+Follow the [Host shutdown sequence](getting-started.md#shutdown) for a Host. For a standalone State:
+
+1. After the last build, call `ui.destroy_begin(s)` on the interface thread. This closes post admission.
+2. Stop and join direct producers on the shutdown worker.
+3. Give that worker exclusive access to the retiring State. Keep its fonts and callback data alive.
+4. On that worker, call `ui.post_discard_closed(s)`, then `ui.destroy_wait(s)`.
+5. After the worker returns, call `ui.destroy_finish(s)` on the interface thread. Then destroy the native window.
+
+`post_discard_closed` returns false for a nil or open State. For a closed State it disconnects linked producers
+and waits for active linked posts to leave. It runs loss callbacks for queued messages and no delivery callbacks.
+Keep the spill allocator and loss callbacks usable on the worker. `destroy_wait` finishes retained storage and waits for font borrows.
 
 The queue itself is `ui.Post_Queue` (`post_queue_init`, `post_queue_push`, `post_queue_drain`...), usable without a
 State by a loop of its own. Tests: `tests/post`.

@@ -32,17 +32,17 @@ Every `ui.State` has a `Views`. Nothing is called to make it:
 - **The program's, shared by its windows.** A program that keeps the memory in a file, or whose windows share their
   views (a view moved from one window to another, an external window), owns one `Views` and gives it to each window's
   State with `ui.set_views(&state, &app.views)`, before the first view of that State opens.
-  `ui.views_init(&app.views, {path = ...})` reads its file (at start-up, before its first view);
-  `ui.views_destroy(&app.views)` writes which views were open and frees it after the last build.
-  To close without waiting for the disk on the interface thread, use `ui.views_destroy_begin(&app.views, &close)`.
-  This closes its windows and detaches its store. Pass the `ui.Storage_Close` list to `ui.storage_close_finish` on a worker.
+  At startup, call `ui.views_init(&app.views, {path = ...})` before the first view opens.
+  After the last build, call `ui.views_destroy_begin(&app.views, &close)` on the interface thread.
+  It records which views were open, closes their windows and moves persistence to a `ui.Storage_Close` list.
+  Follow the [storage close contract](store.md#close-ui-storage-without-waiting) to finish the list.
+  Reopening a path with a pending close reuses its cached state and writer.
+  `ui.views_destroy` combines both steps and waits for writes.
+- **A zero `Views` works.** `views_init` is only for a file and for the header's words.
 
 To apply a temporary layout, call `previous := ui.views_set_persistence(&app.views, false)`.
 Restore the previous setting with `defer _ = ui.views_set_persistence(&app.views, previous)`.
 The shared cache still receives changes. Resuming writes does not save temporary changes retroactively.
-  Keep the list if submission fails. The worker must finish before the process exits.
-  Reopening a path with a pending close uses the same cached state and writer. Finish every detached list.
-- **A zero `Views` works.** `views_init` is only for a file and for the header's words.
 
 The ready-made views (`confirm_open`, `prompt_open`, `palette_open`, `shortcuts_sheet_open`, `setup.open`) and their
 answers take no `Views`: they use `ui.views()`, the window being built.

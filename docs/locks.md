@@ -29,7 +29,7 @@ held for a few nanoseconds per glyph, and won where a whole run of glyphs or a w
 | `Conn.write` (`src/devtools/server.fm`) | a connection's socket writes | the interface thread, the connection's thread, picture encoders | per message sent | a socket send (a screencast frame: a large one) |
 | `Virtual_Machine.mutex` (`src/platform/virtual.fm`) | the virtual screen of the offscreen windows | `virtual_screen_set`, `display_info` of an offscreen window | per frame of an offscreen window | a copy of the screen's size and rate |
 | `Clip_Store.mutex` (`src/platform/clipboard.fm`) | the process's clipboard contents | the interface thread; on Linux the Wayland / X11 transfer | per copy, paste or request | string copies; a PNG encode / decode; a pipe write (Wayland) |
-| `Post_Queue.spill_lock` (`src/ui/post_queue.fm`) | calls that did not fit the lock-free ring | posting threads, the interface thread draining | only while the ring is full | an append, a chunk copied out |
+| `Post_Queue.spill_lock` (`src/ui/post_queue.fm`) | overflow and reserved replies | posting threads, the interface thread draining | a full or absent ring, or a reserved reply in `Drop_Oldest` mode | an append, a chunk copied out |
 | `owners_mu` (`src/instance/instance_linux.fm`) | the instance owners | the owner, its message pump | per pump | a scan of a short list |
 | `Ports.lock` (`src/testkit/ports.fm`) | the test port block | test code | per port asked | an environment read, a map lookup |
 

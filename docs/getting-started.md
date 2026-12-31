@@ -146,7 +146,9 @@ Each `Host` records recent frame timings in `Host.frames` (`host.FRAME_RING`) wi
 
 You can customize frame behavior through hooks on `Host` (`src/host/host.fm`): `params`, `input`, `builds` (using `host.host_build`), `hold`, `after_build`, `before_input`, `dragging`, `rest_frame`, and `close_asked`. Hide and restore windows with `host.host_hide` and `host.host_show`; when all windows in a `Shared` remain hidden for `Shared.rest_after` (30 seconds by default; negative disables), Trame releases the graphics device until the next `host_show`, or immediately via `host.rest(&shared)` ([rendering.md](rendering.md)).
 
-To support multiple windows, call `host_open` again with the same `Shared`, then drive all windows with `hosts_wait` and `hosts_frame`. For detachable views ([views.md](views.md)), register `ui.views_set_windows(&app.views, host.view_windows(&app.shared))` once and call `ui.views_destroy` before closing the final host.
+To support multiple windows, call `host_open` again with the same `Shared`. Drive all windows with `hosts_wait` and `hosts_frame`.
+For detachable views, register `ui.views_set_windows(&app.views, host.view_windows(&app.shared))` once.
+Follow the [views teardown](views.md#where-the-views-live) before closing the final Host.
 
 Use `host.host_set_title(&app.main, title)` to change the native title from a build or between frames.
 The host copies the title and sends the latest request after the build, before `after_frame`. Use `ui.view_title` for a detachable view.
@@ -158,6 +160,58 @@ When a nested callback returns, the outer callback sees its own result again.
 This flag guarantees neither GPU completion nor display.
 
 After input arrives, a window renders `Host.after_input` settling frames (`host.AFTER_INPUT` defaults to 3). When state changes without user input (such as a completed background task or file read), call `host.host_settle(&app.main)` to request the same settling frames.
+
+### Shutdown
+
+To retire a Host while other windows continue:
+
+1. Between frames, call `host.host_close_begin(h)` on the interface thread. It ends builds and closes UI admission.
+2. Stop direct producers that post to the Host's State or window. Join them off the interface thread if they can block.
+3. Between frames, call `host.host_close_ready(h)`. If it returns false, keep serving the other windows and check again later.
+4. When it returns true, call `host.host_close_finish(h)` on the interface thread.
+
+Keep the Host, its Shared, and callback data alive until finish returns. A child view can still hold a font borrow
+after it disappears. Readiness does not mean detached writes have reached disk if the chores own them.
+Do not stop the chores when only one window closes.
+
+Use `host.host_close(h, bound)` after the frame loop and after direct producers stop.
+If retirement must wait, the main thread uses the shutdown pump even when another Host remains.
+A positive bound includes close preparation. After pump admission, expiry exits the process with code 124.
+Zero waits without a deadline. Offscreen tests on a worker can use zero to wait there.
+If the bound is negative or already expired, the pump refuses admission, or another Host prevents release, close returns false.
+Keep the Host, its Shared, and callback data for a retry.
+
+At program shutdown, first end frames and begin closing on the interface thread. On macOS, close outstanding native panels
+as shown in the [desktop shutdown guide](shutdown-darwin.md). On the shutdown worker, stop direct producers and call
+`host.host_close_wait(h)` if waiting is still required. Give that worker exclusive access to the Shared's retirement list.
+After it returns, check readiness and finish on the interface thread.
+Give the same worker any [detached storage](store.md#close-ui-storage-without-waiting) and drain the chores before exit.
+
+Use `platform.run_shutdown(work, data, bound)` on the process's main thread on Linux, Windows and macOS.
+It runs `work` on a worker and pumps native completions without dispatching frames.
+If it returns false, the worker did not run. Keep the data for a retry.
+A true result publishes the worker's results. Keep application success or failure in the callback data.
+
+A positive `bound` covers startup, worker execution and the native pump. If an admitted shutdown exceeds it, the process exits with code 124.
+A zero bound waits without a deadline. A negative bound refuses admission.
+Use one application shutdown budget across phases. Pass the time remaining to each call.
+If the native pump owns the deadline, use `ui.chores_stop(bound = 0)` in its worker to drain the pool under that deadline.
+
+For example, call this on the main thread after the last frame and any native panel cleanup.
+It assumes one Host and no application post producers.
+
+```formula
+close_last_host :: proc(h: ^host.Host, bound: time.Duration) -> bool {
+	host.host_close_begin(h)
+	finish_work :: proc(data: rawptr) {
+		host.host_close_wait((^host.Host)(data))
+		_ = ui.chores_stop(bound = 0)
+	}
+	if !platform.run_shutdown(finish_work, h, bound) do return false
+	host.host_close_finish(h)
+	return true
+}
+```
 
 ### Startup logging and crash recovery
 

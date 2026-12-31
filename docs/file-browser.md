@@ -419,14 +419,13 @@ ui.file_dialog_memory(&app.ui, path)   // read on the chores; written by a store
 
 The interface's thread never touches the file. What a dialog remembered before the file came wins over the file's.
 
-To finish persistence after closing the native window:
+Normal [Host shutdown](getting-started.md#shutdown) handles picker persistence.
+`ui.destroy_begin` detaches remaining writes without doing storage I/O.
+`ui.destroy_ready` tries to submit them to the chores. If submission fails, it keeps the list for the next check.
+At shutdown, `ui.destroy_wait` finishes the retained list on the worker, even if the chores have stopped.
 
-1. On the interface thread, call `ui.file_pickers_destroy_begin(&app.ui, &close)` before `host_close`.
-2. After native teardown, pass the `ui.Storage_Close` value to a worker.
-3. On that worker, call `ui.storage_close_finish(&close)` to flush pending updates.
-
-The `ui.Storage_Close` zero value is ready to use. `ui.destroy` still releases the pickers.
-If you call `ui.destroy` without detaching persistence first, it also waits for pending writes.
+To detach the pickers yourself, call `ui.file_pickers_destroy_begin(&app.ui, &close)` on the interface thread
+before beginning State teardown. Follow the [storage close contract](store.md#close-ui-storage-without-waiting) for that list.
 
 ## System shell actions
 

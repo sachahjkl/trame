@@ -19,9 +19,11 @@
 
 // A view's window: its Host (first: a hook's ^Host is the View_Window), and the window whose views it shows.
 View_Window :: struct {
-	host:  Host,
-	owner: ^Host,
-	shown: bool, // ui's step showed it: from now on its frames draw pictures
+	host:         Host,
+	owner:        ^Host,
+	shown:        bool, // ui's step showed it: from now on its frames draw pictures
+	retired_next: ^View_Window,
+	allocator:    Allocator,
 }
 
 // The View_Window of a view's window's Host.
@@ -67,14 +69,15 @@ view_window_open :: proc(user: rawptr, ask: ui.View_Window_Ask) -> (state: ^ui.S
 	owner := host_of_state(sh, ask.owner_state)
 	if owner == nil || owner.win == nil do return
 	offscreen := platform.is_offscreen(owner.win)
-	vw        := (memory.new(View_Window, context.allocator) or_else nil)
-	vw.owner   = owner
-	h         := &vw.host
+	vw        := memory.new(View_Window, context.allocator) or { return }
+	vw.allocator = context.allocator
+	vw.owner     = owner
+	h := &vw.host
 	// (the program's decorations or the system's, as its owner's window: no frame of the system's flashes first)
 	o := Open_Options {title = ask.title, size = ask.size, under_children = ask.under_children, integrated_title = ask.integrated_title, headless = offscreen}
 	// (its user is the owner's: the program's hooks given to it read the program's data, as in its own windows)
 	if !host_open(h, sh, o, proc(h: ^Host, size: Vec2) { ui.views_window_build() }, owner.user) {
-		memory.free(vw, context.allocator)
+		memory.free(vw, vw.allocator)
 		return
 	}
 	h.owner = owner
@@ -113,14 +116,58 @@ view_window_close :: proc(_: rawptr, handle: rawptr) {
 	vw := (^View_Window)(handle)
 	sh := vw.host.shared
 	// (offscreen: the owner gets the user back, as ui's raise_window of the owner does for a window of the system)
-	if vw.host.win.offscreen && vw.host.win.active && vw.owner.win != nil { platform.set_offscreen_active(vw.owner.win, true) }
+	if vw.host.win.offscreen && vw.host.win.active {
+		platform.set_offscreen_active(vw.host.win, false)
+		if vw.owner.win != nil && vw.owner.close_phase == .Open { platform.set_offscreen_active(vw.owner.win, true) }
+	}
 
 	for x, i in collections.to_slice(&sh.views) {
 		if x == vw { collections.ordered_remove(&sh.views, i); break }
 	}
 
-	host_close(&vw.host)
-	memory.free(vw, context.allocator)
+	vw.owner.retired_children += 1
+	host_close_begin(&vw.host)
+	// Children retire before their parent, whether they closed earlier or during host_close_begin.
+	if tail := sh.retired_views_tail; tail != nil {
+		tail.retired_next = vw
+	} else {
+		sh.retired_views = vw
+	}
+	sh.retired_views_tail = vw
+}
+
+@(private)
+view_close_belongs_to :: proc(view: ^View_Window, h: ^Host) -> bool {
+	if h.shared.main == h && h.shared.hosts == nil do return true
+
+	for owner := view.owner; owner != nil; owner = owner.owner {
+		if owner == h do return true
+	}
+
+	return false
+}
+
+@(private)
+view_windows_reap :: proc(sh: ^Shared) {
+	if sh.retired_views == nil || sh.reaping_views || sh.frames_active != 0 ||
+	sh.delivering || ui.building() || platform.frame_gate().depth != 0 do return
+	sh.reaping_views = true
+	defer sh.reaping_views = false
+	previous: ^View_Window
+
+	for view := sh.retired_views; view != nil; {
+		if !host_close_ready_state(&view.host) {
+			previous, view = view, view.retired_next
+			continue
+		}
+		next := view.retired_next
+		if previous == nil { sh.retired_views = next } else { previous.retired_next = next }
+		if next == nil { sh.retired_views_tail = previous }
+		host_close_release(&view.host)
+		view.owner.retired_children -= 1
+		memory.free(view, view.allocator)
+		view = next
+	}
 }
 
 // What a view's window takes from its owner Host at each frame: its ground (the theme's), the frames owed after an

@@ -5,6 +5,7 @@
 time :: #import "std:temporal"
 #import "trame:font"
 #import "trame:tasks"
+#import "trame:testkit"
 #import "trame:ui"
 #import "std:memory"
 #import "base:target"
@@ -131,9 +132,61 @@ a_task_whose_answer_waits_when_its_state_goes_is_lost :: proc(t: ^testing.T) {
 	testing.expect_value(t, r.done, 0)
 }
 
-// Two apps in turn in one process (a program's tests, a second window after the first closed): the first ends as a
-// program ends, its chores stopped; the second's task still answers. The chores once stopped for good, every later
-// ui.task, ui.open and file dialog of the process never answered.
+@(test)
+discarding_queued_ui_tasks_releases_plain_and_shared_replies :: proc(t: ^testing.T) {
+	Gate :: struct { entered, resume: sync.Sema }
+	gate: Gate
+	state: ui.State
+	plain, shared, duplicate: Task_Run
+	first, second: ui.Task_Slot
+	if !testing.expect(t, ui.chores_stop()) do return
+	ui.init(&state, nil, nil)
+	pool := ui.chores()
+	defer ui.destroy(&state)
+	defer {
+		for _ in 0..<ui.CHORES_THREADS { sync.sema_post(&gate.resume) }
+
+		testing.expect(t, ui.chores_stop(bound = TASK_WAIT))
+	}
+	defer ui.task_cancel(&first)
+	defer ui.task_cancel(&second)
+	// With growth disabled, the held workers cannot admit either reply.
+	sync.mutex_lock(&pool.lock)
+	pool.o.grow = 0
+	sync.mutex_unlock(&pool.lock)
+
+	for _ in 0..<ui.CHORES_THREADS {
+		if !testing.expect(t, tasks.add(pool, proc(data: rawptr) {
+					gate := (^Gate)(data)
+					sync.sema_post(&gate.entered)
+					_ = sync.sema_wait_with_timeout(&gate.resume, TASK_WAIT)
+				}, &gate)) do return
+		if !testing.expect(t, sync.sema_wait_with_timeout(&gate.entered, TASK_WAIT)) do return
+	}
+
+	mark_work :: proc(data: rawptr) { (^Task_Run)(data).thread = sync.current_thread_id() }
+
+	mark_read :: proc(data: rawptr, _: ^ui.Shared_Read) { mark_work(data) }
+
+	mark_delivery :: proc(data, _: rawptr) { done(data, 0) }
+	if !testing.expect(t, ui.task(&state, mark_work, done, &plain, lost)) do return
+	ui.task_shared(&state, &first, "discarded read", mark_read, &shared, lost, mark_delivery, &shared)
+	ui.task_shared(&state, &second, "discarded read", mark_read, &duplicate, lost, mark_delivery, &duplicate)
+	if !testing.expect(t, ui.task_pending(&first) && ui.task_pending(&second)) do return
+	testing.expect_value(t, duplicate.lost, 1)
+
+	testing.expect(t, !tasks.stop(pool, proc(_: rawptr) {}, bound = time.Millisecond))
+	testing.expect(t, !ui.task_pending(&first) && !ui.task_pending(&second))
+	ui.task_cancel(&first)
+	ui.task_cancel(&second)
+	testing.expect_value(t, ui.drain_posts(&state), 0)
+
+	for result in [&plain, &shared, &duplicate] {
+		testing.expect(t, result.thread == 0 && result.done == 0 && result.lost == 1)
+	}
+}
+
+// Two apps in turn in one process: the second app can submit tasks after the first stops its chores.
 @(test)
 a_task_after_an_app_that_stopped_the_chores_answers :: proc(t: ^testing.T) {
 	for app in 0..<2 {
@@ -362,6 +415,65 @@ closing_disposes_each_posted_reservation_once :: proc(t: ^testing.T) {
 	ui.task_reply_post(late, log_reply, &value, lose_reply)
 	testing.expect_value(t, log.lost, 3)
 	testing.expect_value(t, log.count, 0)
+}
+
+@(test)
+retiring_queue_does_not_wait_for_an_in_flight_wake :: proc(t: ^testing.T) {
+	run: Task_Run
+	ui.init(&run.s, nil, nil)
+	defer ui.destroy(&run.s)
+
+	Wake_Probe :: struct {
+		reply: ^ui.Task_Reply,
+		run:   ^Task_Run,
+		entered, timed_out: Atomic(bool),
+		release: sync.Futex,
+	}
+	probe := Wake_Probe {run = &run}
+	ui.set_post_wake(&run.s, proc(data: rawptr) {
+			probe := (^Wake_Probe)(data)
+			probe.entered.store(true, .Release)
+			began := time.monotonic_now()
+
+			for probe.release.load(.Acquire) == 0 {
+				left := TASK_WAIT - time.monotonic_since(began)
+				if left <= 0 {
+					probe.timed_out.store(true, .Release)
+					break
+				}
+				_ = sync.futex_wait_with_timeout(&probe.release, 0, left)
+			}
+		}, &probe)
+	link := ui.task_link(&run.s)
+	defer ui.task_link_release(link)
+	probe.reply = ui.task_reply_reserve(link)
+	if !testing.expect(t, probe.reply != nil) do return
+	worker := threads.create_and_start_with_data(&probe, proc(data: rawptr) {
+			probe := (^Wake_Probe)(data)
+			_      = ui.task_reply_post(probe.reply, done, probe.run, lost)
+		})
+	if !testing.expect(t, worker != nil) { ui.task_reply_release(probe.reply); return }
+	defer {
+		probe.release.store(1, .Release)
+		sync.futex_signal(&probe.release)
+		threads.join(worker)
+		threads.destroy(worker)
+	}
+	if !testing.expect(t, testkit.await(&probe, proc(probe: ^Wake_Probe) -> bool {
+				return probe.entered.load(.Acquire)
+			}, TASK_WAIT)) do return
+
+	ui.destroy_begin(&run.s)
+	testing.expect(t, !ui.destroy_ready(&run.s), "the wake still borrows the queue")
+	testing.expect(t, !probe.timed_out.load(.Acquire))
+	testing.expect_value(t, run.lost, 0)
+
+	probe.release.store(1, .Release)
+	sync.futex_signal(&probe.release)
+	if !testing.expect(t, testkit.await(&run.s, ui.destroy_ready, TASK_WAIT)) do return
+	testing.expect(t, ui.destroy_ready(&run.s))
+	testing.expect_value(t, run.lost, 1)
+	testing.expect_value(t, run.done, 0)
 }
 
 @(test)

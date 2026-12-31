@@ -75,7 +75,13 @@ REST_AFTER_DEFAULT :: 30 * time.Second
 
 // What the windows of a program share. Filled by the first host_open, ended with the last host_close.
 Shared :: struct {
-	delivering: bool, // A nested frame cannot replace a borrowed input batch or change its UI state.
+	delivering:         bool, // A nested frame cannot replace a borrowed input batch or change its UI state.
+	frames_active:      int,
+	closing_hosts:      int,
+	retired_views:      ^View_Window,
+	retired_views_tail: ^View_Window,
+	reaping_views:      bool,
+	close_pumping:      bool,
 	r:     render.Renderer,
 	dc:    draw.Context,
 	fonts: font.State,
@@ -176,8 +182,13 @@ Host :: struct {
 	next:    ^Host, // the next window on the same Shared (Shared.hosts)
 	// a view's window (view_windows): the Host whose view it shows (nil: a window of the program's own). Its `user` is
 	// that Host's, so the program's hooks it is given (`input`) read the program's data as in its own windows
-	owner: ^Host,
+	owner:       ^Host,
+	close_phase: Host_Close_Phase,
+	retired_children: int,
 }
+
+@(private)
+Host_Close_Phase :: enum { Open, Preparing, Retiring }
 
 // How long the steps of the last picture took. (The builds are the application's to time: `builds` may make several.)
 Host_Times :: struct { draw, present: time.Duration }
@@ -194,7 +205,8 @@ Host_Drawable_Pace :: struct {
 // own faces): the host takes them as they are, `sh` filled. The first one adopted is the main one. Its state is the application's to
 // init (ui.init), as it was before.
 host_adopt :: proc(h: ^Host, sh: ^Shared, w: ^platform.Window, build: proc(h: ^Host, size: Vec2), user: rawptr = nil) {
-	first := sh.main == nil
+	first        := sh.main == nil
+	h.close_phase = .Open
 	h.shared, h.win, h.build, h.user, h.paced = sh, w, build, user, first
 	if h.after_input == 0 { h.after_input = AFTER_INPUT }
 	if first { sh.main = h }
@@ -220,7 +232,8 @@ Open_Failure :: enum u8 {
 // standard error and, for the first window of a Windows program without a console, in a message box. The program then
 // returns from main with its exit code.
 host_open :: proc(h: ^Host, sh: ^Shared, o: Open_Options, build: proc(h: ^Host, size: Vec2), user: rawptr = nil) -> bool {
-	first := sh.main == nil
+	first        := sh.main == nil
+	h.close_phase = .Open
 	h.shared, h.build, h.user, h.paced = sh, build, user, first
 	h.failure = .None
 	// (only when not set: a program that wants another count sets it before; one that wants none sets 0 after)
@@ -352,39 +365,149 @@ open_failed :: proc(h: ^Host, failure: Open_Failure, title: string, box: bool) {
 	if box { open_failed_box(title, why) }
 }
 
-// Closes a window. Not from inside this window's own frame. The first one (Shared.main) hands the renderer to another
-// window that has a surface, which becomes the first (first-window.md); with none, it ends what is shared.
-host_close :: proc(h: ^Host) {
+// Close after the frame loop. A failed close leaves the Host available for retry.
+host_close :: proc(h: ^Host, bound: time.Duration = 0) -> bool {
+	if bound < 0 do return false
+	started: time.Monotonic_Instant
+	if bound > 0 { started = time.monotonic_now() }
+	sh := h.shared
+	if sh.frames_active != 0 || sh.delivering || sh.reaping_views || sh.close_pumping || ui.building() ||
+	platform.frame_gate().depth != 0 do return false
+
+	host_close_begin(h)
+	ready     := host_close_ready(h)
+	remaining := bound
+	if bound > 0 {
+		remaining -= time.monotonic_since(started)
+		if remaining <= 0 do return false
+	}
+	if !ready {
+		pumped := false
+		#if target.OS == .Darwin || target.OS == .Windows || target.OS == .Linux {
+			if platform.is_main_thread() {
+				sh.close_pumping = true
+				defer sh.close_pumping = false
+				if !platform.run_shutdown(proc(data: rawptr) { host_close_wait((^Host)(data)) }, h, remaining) do return false
+				pumped = true
+			}
+		}
+		if !pumped {
+			if bound != 0 || !h.win.offscreen do return false
+			if sh.main == h {
+				if sh.hosts != nil do return false
+				// The worker can drain the retired views, but it cannot finish an independent Host.
+				closing := sh.closing_hosts
+
+				for view := sh.retired_views; view != nil; view = view.retired_next { closing -= 1 }
+
+				if closing != 1 do return false
+			}
+			host_close_wait(h)
+		}
+		if !host_close_ready(h) do return false
+	}
+	host_close_release(h)
+	return true
+}
+
+// Retire a window on the interface thread, outside its frame. Keep the Host and its Shared alive until finish.
+host_close_begin :: proc(h: ^Host) {
+	if h.close_phase != .Open do return
 	assert(!ui.file_tree_drag_running(&h.state), "host: destroy a file drag's window only after the native drag returns")
-	host_composition_release(h)
-	sh    := h.shared
-	first := sh.main == h
-	assert(!first || !ui.building(), "host: host_close inside a build")
+	sh := h.shared
+	assert(sh.main != h || !ui.building(), "host: host_close inside a build")
+	h.close_phase     = .Preparing
+	h.win.on_frame    = nil
+	sh.closing_hosts += 1
 
 	for p := &sh.hosts; p^ != nil; p = &p^.next {
 		if p^ == h { p^ = h.next; break }
 	}
 
 	h.next = nil
+	ui.destroy_begin(&h.state)
+	_ = host_close_handover(h)
+	if !h.win.offscreen && (!h.hidden || platform.is_window_visible(h.win)) {
+		if sh.main == h || h.surface.valid {
+			host_hide(h)
+		} else {
+			h.hidden = true
+			platform.hide_window(h.win)
+		}
+	}
+	h.close_phase = .Retiring
+}
+
+// Check between frames, after all direct post producers have stopped. Keep serving the surviving windows.
+host_close_ready :: proc(h: ^Host) -> bool {
+	sh := h.shared
+	if sh.frames_active != 0 || sh.delivering || sh.reaping_views || ui.building() ||
+	platform.frame_gate().depth != 0 do return false
+	view_windows_reap(sh)
+	return host_close_ready_state(h)
+}
+
+@(private)
+host_close_ready_state :: proc(h: ^Host) -> bool {
+	if h.close_phase != .Retiring do return false
+	ready := ui.destroy_ready(&h.state)
+	if !ready || h.retired_children != 0 do return false
+	sh := h.shared
+	return host_close_handover(h) || (sh.hosts == nil && sh.closing_hosts == 1)
+}
+
+// At program shutdown, call on a worker under the application's deadline. After direct post producers have
+// stopped, keep the Shared's retirement list exclusive to this worker until it returns.
+host_close_wait :: proc(h: ^Host) {
+	assert(h.close_phase == .Retiring, "host: wait before beginning close")
+	_ = ui.post_discard_closed(&h.state)
+
+	for view := h.shared.retired_views; view != nil; view = view.retired_next {
+		if view_close_belongs_to(view, h) { _ = ui.post_discard_closed(&view.host.state) }
+	}
+
+	ui.destroy_wait(&h.state)
+
+	for view := h.shared.retired_views; view != nil; view = view.retired_next {
+		if view_close_belongs_to(view, h) { ui.destroy_wait(&view.host.state) }
+	}
+}
+
+// Destroy the State and native window on the interface thread. The caller can then release this Host.
+host_close_finish :: proc(h: ^Host) {
+	if !host_close_ready(h) { panic("host: finish close before retirement is ready") }
+	host_close_release(h)
+}
+
+@(private = "file")
+host_close_handover :: proc(h: ^Host) -> bool {
+	sh := h.shared
+	if sh.main != h do return true
+	if heir := surface_heir(sh); heir != nil && render.surface_adopt(&sh.r, &heir.surface) {
+		render.set_present_wait(&sh.r, true)
+		sh.main    = heir
+		heir.paced = true
+		ui.use(&heir.state)
+		return true
+	}
+	return false
+}
+
+@(private)
+host_close_release :: proc(h: ^Host) {
+	host_composition_release(h)
+	sh   := h.shared
+	last := sh.main == h
 	if h.popup_surface.valid {
 		render.surface_destroy(&sh.r, &h.popup_surface)
 		h.popup_drawn = false
 	}
 	platform.set_native_input_shield(h.win, nil)
-	if first {
-		if heir := surface_heir(sh); heir != nil && render.surface_adopt(&sh.r, &heir.surface) {
-			// (the renderer draws on the heir's window now, and released the closing one's swap chain)
-			render.set_present_wait(&sh.r, true)
-			sh.main    = heir
-			heir.paced = true
-			first      = false
-		}
-	}
-	if !first { render.surface_destroy(&sh.r, &h.surface) } // (a first window that handed over has none: nothing)
-	ui.destroy(&h.state)
-	if first {
+	if !last { render.surface_destroy(&sh.r, &h.surface) }
+	ui.destroy_finish(&h.state)
+	sh.closing_hosts -= 1
+	if last {
 		platform.wait_deadline_clear(sh) // (what is shared ends here: no rest of it is due)
-		// (ui.destroy of its State closed the windows of its views: view_windows_close)
 		collections.destroy(&sh.views)
 		sh.views = nil
 		sh.main  = nil
@@ -392,7 +515,7 @@ host_close :: proc(h: ^Host) {
 		draw.destroy(&sh.dc)
 		render.destroy(&sh.r)
 		font.destroy(&sh.fonts)
-	} else {
+	} else if sh.main.close_phase == .Open {
 		ui.use(&sh.main.state)
 	}
 	platform.destroy_window(h.win)
@@ -411,7 +534,8 @@ surface_heir :: proc(sh: ^Shared) -> ^Host {
 	if render.is_offscreen(&sh.r) do return nil
 
 	for o := sh.hosts; o != nil; o = o.next {
-		if o.surface.valid && !o.no_picture do return o
+		// A detached view must finish before its owner, so it cannot inherit the last renderer.
+		if o.owner == nil && o.surface.valid && !o.surface.held && !o.no_picture && !platform.is_closed(o.win) do return o
 	}
 
 	return nil
@@ -457,18 +581,23 @@ host_sync_document_owner :: proc(h: ^Host) -> bool {
 
 // One frame of this window. `inner`: asked for from a loop of the system.
 host_frame :: proc(h: ^Host, inner: bool = false) {
-	if ui.building() || h.shared.delivering do return
+	if h.close_phase != .Open || ui.building() || h.shared.delivering do return
+	sh := h.shared
+	sh.frames_active += 1
+	defer {
+		sh.frames_active -= 1
+		if !inner && sh.frames_active == 0 { view_windows_reap(sh) }
+	}
 	if h.tracer != nil { h.tracer.build = 0 }
 	base.trace_zone(h.tracer, "host.frame", "host")
 	base.trace_blocking(h.tracer)
 	ctx := context
 	ctx.temp_allocator = base.trace_temp_allocator(h.tracer, ctx.temp_allocator)
 	context = ctx
-	sh     := h.shared
 	previous_tracer := sh.r.tracer
 	sh.r.tracer      = h.tracer
 	defer sh.r.tracer = previous_tracer
-	defer ui.use(&sh.main.state)
+	defer if sh.main != nil && sh.main.close_phase == .Open { ui.use(&sh.main.state) }
 	ui.use(&h.state)
 	if h.win.shown_again != h.shown_again { // (before the pace: its wait would be on the old swap chain)
 		h.shown_again   = h.win.shown_again
@@ -1088,7 +1217,7 @@ frame_stats :: proc(ring: ^Frame_Ring) -> (s: Frame_Stats) {
 // What the window calls from inside the system's loop (platform.Window.on_frame).
 host_paint :: proc(user: rawptr) {
 	h := (^Host)(user)
-	if ui.building() || h.shared.delivering do return
+	if h.close_phase != .Open || ui.building() || h.shared.delivering do return
 	if h.rest_frame != nil && h.win.size == h.shown {
 		h.rest_frame(h)
 	} else {
@@ -1117,11 +1246,11 @@ host_steps :: proc(h: ^Host) {
 // the close of one window of the connection is read in another's frame: a window skipped as soon as it was closed never
 // got that frame, and stayed on the screen.
 @(private)
-host_done :: proc(h: ^Host) -> bool { return platform.is_closed(h.win) && h.close_asked == nil }
+host_done :: proc(h: ^Host) -> bool { return h.close_phase != .Open || (platform.is_closed(h.win) && h.close_asked == nil) }
 
 // A close the window's frame has to take back now.
 @(private)
-host_close_waits :: proc(h: ^Host) -> bool { return platform.is_closed(h.win) && h.close_asked != nil }
+host_close_waits :: proc(h: ^Host) -> bool { return h.close_phase == .Open && platform.is_closed(h.win) && h.close_asked != nil }
 
 // A frame of each window still open. `inner`: from rest_frame.
 hosts_frame :: proc(hosts: []^Host, inner: bool = false) {
@@ -1147,12 +1276,21 @@ host_capture_requested :: proc(h: ^Host) -> bool {
 // Whether a frame of these windows is due now (input read for one of them, a change that settles, something that moves); else how
 // long the loop may sleep: the soonest of what they asked for (0: until input).
 hosts_due :: proc(hosts: []^Host) -> (now: bool, wake_ms: int) {
+	// A font worker can release its last borrow without waking a surviving window.
+	VIEW_CLOSE_RECHECK_MS :: 16
+	if len(hosts) > 0 && hosts[0].shared != nil {
+		sh := hosts[0].shared
+		if sh.retired_views != nil {
+			view_windows_reap(sh)
+			if sh.retired_views != nil { wake_ms = VIEW_CLOSE_RECHECK_MS }
+		}
+	}
 	// (the windows of their views count too: their frames come after their owners')
 	all := host_with_views(hosts)
 
 	#if target.OS == .Darwin {
 		// A callback assigned between frames can receive a cold batch before the loop sleeps.
-		for h in all { _ = host_sync_document_owner(h) }
+		for h in all { if h.close_phase == .Open { _ = host_sync_document_owner(h) } }
 	}
 
 	for h in all {
@@ -1203,7 +1341,7 @@ hosts_wait :: proc(hosts: []^Host) {
 	if now do return
 
 	for h in hosts {
-		if platform.is_closed(h.win) do continue
+		if h.close_phase != .Open || platform.is_closed(h.win) do continue
 		platform.wait_event(h.win, wake)
 
 		hosts_waited(hosts)

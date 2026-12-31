@@ -291,8 +291,9 @@ item: a late answer that puts rows above it does not move it to another item.
 ## Closing persistent palettes
 
 On the interface thread, call `palette_destroy_begin(&palette, &close)` with a zero `ui.Storage_Close`.
-The palette can be freed as soon as the call returns. Finish the close list with `ui.storage_close_finish(&close)` on a worker.
-If the worker refuses the request, keep the list and submit it again. The worker must finish before the process exits.
+The palette can be freed as soon as the call returns. Call `ui.storage_close_submit(&close)` between frames.
+If the chores refuse the list, keep it and retry. At shutdown, call `ui.storage_close_finish(&close)` on a worker.
+Drain the chores before the process exits.
 If a palette reopens the same path while a close is pending, it uses the same usage memory and writer.
 If it closes again, the original list still owns that pending close. Finish every detached list.
 `palette_destroy` combines both steps and waits for the disk.

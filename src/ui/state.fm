@@ -4,6 +4,7 @@ fmt :: #import "std:format"
 #import "std:sync"
 #import "std:strings"
 #import "std:math"
+#import "std:threads"
 mem :: #import "std:memory"
 time :: #import "std:temporal"
 base :: #import "../base"
@@ -81,6 +82,16 @@ use :: proc(s: ^State) { current = (^State)(rawptr(s)) }
 
 // Releases the window state after the last font job. The caller can then release its fonts and theme.
 destroy :: proc(s: ^State) {
+	destroy_begin(s)
+	_ = post_discard_closed(s)
+	destroy_wait(s)
+	destroy_finish(s)
+}
+
+// End builds and close views on the interface thread. Keep this State and its fonts alive.
+destroy_begin :: proc(s: ^State) {
+	if s.destroy_started do return
+	s.destroy_started = true
 	edit_transfer_clear(s)
 	post_close(s) // Release producers before teardown waits for work on the same pool.
 	file_tree_drag_cancel(s)
@@ -93,15 +104,38 @@ destroy :: proc(s: ^State) {
 	open_with_state_gone(s)
 	views_state_gone(s)
 	debug_hook_destroy(s) // (after the views: its window's view is closed with them)
+}
+
+// After direct post producers stop, try to discard replies and check for outstanding font borrows.
+destroy_ready :: proc(s: ^State) -> bool {
+	assert(s.destroy_started, "ui: check destruction before beginning it")
+	if !s.destroy_posts_discarded {
+		if !task_box_try_disconnect(s.task_box) do return false
+		post_discard_detached(s)
+	}
+	return storage_close_submit(&s.destroy_storage) && sync.wait_group_count(&s.font_jobs) == 0
+}
+
+// On a shutdown worker: after post_discard_closed, drain retained writes and wait for font borrows to end.
+destroy_wait :: proc(s: ^State) {
+	assert(s.destroy_started && s.destroy_posts_discarded, "ui: wait before discarding closed posts")
+	storage_close_finish(&s.destroy_storage)
+	// The final decrement must be the worker's last access to the State. Registering a waiter on this embedded
+	// group can leave the final worker with a wake still to publish after the count reaches zero.
+	for sync.wait_group_count(&s.font_jobs) != 0 { threads.sleep(time.Millisecond) }
+}
+
+// Release the State on the interface thread after destroy_ready or destroy_wait.
+destroy_finish :: proc(s: ^State) {
+	assert(s.destroy_started && s.destroy_posts_discarded && s.destroy_storage.head == nil && sync.wait_group_count(&s.font_jobs) == 0,
+		"ui: finish destruction while a task can still borrow the State")
 	box_edits_clear(s)
 	collections.destroy(&s.edits)
 	draw.damage_memory_destroy(&s.damage)
-	task_box_shut(s) // (first: a task that ends from now on posts nothing to this State)
+	task_box_shut(s)
 	overlay_text_width_destroy(s)
 	logo_destroy(&s.logo) // (before the renderer goes: host destroys the State first)
 	post_destroy(s) // (then: the threads still posting get false from now on)
-
-	sync.wait_group_wait(&s.font_jobs)
 
 	for _me0 in s.boxes.entries { if _me0.state != .Occupied do continue; b := _me0.value; mem.free(b, os.heap_allocator()) }
 
@@ -293,6 +327,7 @@ begin_build :: proc(s: ^State, p: Build_Params) {
 	base.interface_thread_mark() // (from now on, a call of the toolkit that blocks on this thread is said: base.blocking)
 	// (a frame made from a message pumped during a build: a loop of the system such as TrackPopupMenu, a modal dialog)
 	if build_of != nil { panic("ui: begin_build inside another build") }
+	assert(!s.destroy_started, "ui: build a State after beginning destruction")
 	chrome_window_prepare(s, p.window)
 	build_of = s
 	use(s)
