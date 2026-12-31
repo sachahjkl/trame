@@ -269,6 +269,10 @@ If you discard a worker result before drawing, release only the prepared image.
 
 ## The device at rest
 
+If a Direct3D 12 fence wait fails, the log identifies the wait and its duration.
+`frame slot` waits for a submitted command list. `queue idle` also waits for earlier presentations.
+Compare the target and completed fence values across messages to see whether the queue advanced.
+
 A program whose windows are all hidden lets its graphics device go: NVIDIA's Linux driver keeps a thread that wakes
 about 220 times a second for as long as a Vulkan device exists. `render.rest(&r, others)` releases the device, the
 adapter, the instance and the surfaces of the renderer's window and of each Surface in `others`; the renderer, its

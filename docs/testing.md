@@ -12,6 +12,10 @@ Run `./build/run_tests buttons_optimized` to check rounded button layout with Fo
 This step builds only `tests/scenarios/rounded_ends_test.fm` and runs it offscreen on Linux and Windows.
 The debug `scenarios` step also runs this file as part of the full package.
 
+On Windows, if `./build/run_tests host` hangs on WARP, read the last `host: <test>: <operation>` line in the test log.
+`open_main` writes the test name to stderr before it opens a headless window.
+The four real-window tests also log their start, key operations and end. Each capture loop logs once.
+
 On Windows, `./build/run_tests platform_pkg` checks theme changes with a substitute registry reader and native wake
 events. The theme tests need no windows or registry changes. They cover overlapping requests, failed work item
 creation, and a window that closes during a read. They also check that the first attachment and cache priming leave

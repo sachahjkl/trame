@@ -394,6 +394,9 @@ differs:
 - **Waiting before a release**: `d12_idle` signals the fence after the last submit and waits for it, so that the
   presents DXGI queued are done too. A resize, a destroy and a recovery go through it, a lost renderer included: a
   simulated loss leaves the GPU running. Only a device the system removed has nothing to wait for.
+  A fence timeout can leave the device active. Record each failed wait even after the first loss report.
+  The idle signal uses the current serial. A submitted frame slot always holds an earlier serial.
+  These values distinguish a stalled submit from a later wait for queued presentations.
 
 ## Counting submitted frames
 
