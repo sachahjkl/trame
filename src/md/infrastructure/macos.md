@@ -38,6 +38,28 @@ A resource with the same name must already contain those bytes. Never replace it
 Compare each signed bundle and the detached installation with the same bytes. This also detects a missing file
 when a signature is valid but the packager omitted the file before signing.
 
+## Installed update test
+
+Run the previous release as the main executable of a private Hello bundle on the isolated runner.
+The updater checks the mapped executable and the account's Applications directory. A temporary HOME or a
+tool that passes another executable's path cannot exercise this boundary. Reserve the name without replacing
+an existing installation. Keep a separate signed reference with an obsolete resource.
+
+Serve the exact Hello disk image from the installation test on loopback. Sign its manifest with the public
+test fixture seed. Reject changes to either file and a different bundle identifier. Compare the entire
+installation with the signed reference after each rejection. Require Installed before comparing with the
+published bundle, verifying its signature and launching its display check from the same path.
+
+After each refusal and the accepted exchange, reopen the installed path through `setup.launch`.
+Give each launch its own private profile and challenge. The reopened process reports its mapped executable,
+bundle identifier, version, parent and received challenge. The new Hello reports only after its display check.
+Keep the launcher alive during verification so a direct child cannot masquerade as a LaunchServices start.
+An explicit open of the installed copy also needs its visible-window marker and a normal exit.
+
+Run the placement checks separately. They exercise a replaced destination, a link and a changed signature
+without changing the real installation. Check the mapped executable and the sibling lock in native processes.
+Run the manifest tests on the release host too. Signing and verifying an image must work without mounting it.
+
 ## Native menus
 
 Finder launches need no shell locale. Read the first preferred language from Foundation and copy the tag before draining the pool.
@@ -386,8 +408,9 @@ Only isolated macOS runners can opt into the desktop test.
 Prepare the release download from the disk image that passed the installed application test.
 Rebuilding on the release runner loses the link between the test and the download.
 The release workflow verifies the signed source and supplies its exact commit.
-Use the latest master push run for that commit and require its current attempt to pass.
+Use the latest push run for the release branch and commit. Require its current attempt to pass.
+Most programs use `master`. Ivoire uses `main`. Tower tests `release/<version>` before advancing `master`.
 GitHub lists artifacts by run, so reject artifacts from before the current attempt.
 Check the run again after downloading in case a new attempt started during the transfer.
 Verify the archive against the GitHub metadata before streaming its only member to a regular file.
-Keep the ZIP outside the upload directory. The caller publishes the disk image and its checksum.
+Keep the ZIP outside the upload directory. Publish the disk image and checksum with the signed update manifest.

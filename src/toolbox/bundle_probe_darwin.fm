@@ -1,0 +1,58 @@
+#+build darwin
+#module toolbox
+
+p :: #import "../platform"
+fmt :: #import "std:format"
+#import "std:os"
+time :: #import "std:temporal"
+
+// The application reports to a private file and exits on its own. Only stop a process from the private path.
+bundle_launch_probe :: proc(bundle, identifier, report, expected: string, request: proc(rawptr) -> bool, user: rawptr) -> (why: string) {
+	a := context.temp_allocator
+	if os.get_env("GITHUB_ACTIONS", a) != "true" || os.get_env("RUNNER_OS", a) != "macOS" do return "the bundle probe requires a GitHub macOS runner"
+	resolved := os.canonical_path(bundle, a) or { return "cannot resolve the bundle probe path" }
+	pool     := p.darwin_pool_push()
+	defer p.darwin_pool_pop(pool)
+	path := p.darwin_string(resolved)
+	id   := p.darwin_string(identifier)
+	if p.darwin_unsigned(finder_instances(id), p.darwin_sel("count")) != 0 do return "an instance of the bundle probe already runs"
+
+	// Even a refused request can have started the app. Give LaunchServices time to register it before cleanup.
+	accepted := request(user)
+	limit    := PROGRAM_START_WAIT if accepted else FINDER_OPEN_LIMIT
+	start    := time.monotonic_now()
+
+	for {
+		found, failure := window_test_read_marker(report, expected)
+		if failure == "" && !found && os.exists(report) {
+			// Publication uses an atomic rename. Read again if it happened after the first read.
+			found, failure = window_test_read_marker(report, expected)
+			if failure == "" && !found { failure = "the launched bundle reported unexpected startup proof" }
+		}
+		if failure != "" {
+			why = failure if accepted else fmt.temp("the bundle launch request failed; {}", failure)
+			break
+		}
+		if found {
+			if !accepted { why = "the bundle ran despite a refused launch request" }
+			break
+		}
+		if time.monotonic_since(start) >= limit {
+			why = "the bundle did not report startup"
+			if !accepted { why = "the bundle launch request failed" }
+			break
+		}
+		finder_pump()
+	}
+
+	if running := finder_instance(id, path); running != nil {
+		_ = p.darwin_retain(running)
+		defer p.darwin_release(running)
+		if !finder_wait_terminated(running) {
+			cleanup := "the bundle probe did not exit"
+			if !finder_stop(running) { cleanup = "cannot stop the bundle probe" }
+			return cleanup if why == "" else fmt.temp("{}; {}", why, cleanup)
+		}
+	}
+	return
+}

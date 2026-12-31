@@ -1,0 +1,116 @@
+name: Publish a desktop release
+description: Verify the three stable updates and publish all fourteen files together.
+inputs:
+  tool:
+    description: Compiled application tool from the verified release commit.
+    required: true
+  directory:
+    description: Absolute path from prepare-macos-download after sign-macos-update.
+    required: true
+  version:
+    description: Stable version without the v prefix.
+    required: true
+  tag-sha:
+    description: Object ID of the signed annotated tag verified before packaging.
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Check the release source
+      id: source
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        TAG_SHA: ${{ inputs.tag-sha }}
+      run: |
+        number='(0|[1-9][0-9]*)'
+        [[ $VERSION =~ ^$number\.$number\.$number$ && $GITHUB_REF_NAME == "v$VERSION" &&
+           $GITHUB_REF == "refs/tags/$GITHUB_REF_NAME" ]]
+        [[ $GITHUB_EVENT_NAME == push && $TAG_SHA =~ ^[0-9a-f]{40}$ && $(git rev-parse HEAD) == "$GITHUB_SHA" ]]
+        jq -e --arg tag "$TAG_SHA" --arg commit "$GITHUB_SHA" '
+          .created == true and .deleted == false and .forced == false and (.after == $tag or .after == $commit)
+        ' "$GITHUB_EVENT_PATH" > /dev/null
+        slug=${GITHUB_REPOSITORY#*/}
+        printf 'slug=%s\n' "${slug,,}" >> "$GITHUB_OUTPUT"
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: ${{ steps.source.outputs.slug }}-linux-x64
+        path: dist/linux
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: ${{ steps.source.outputs.slug }}-windows-x64
+        path: dist/windows
+
+    - uses: actions/download-artifact@v4
+      with:
+        name: release-notes
+        path: dist/notes
+
+    - name: Verify the updates and create the release
+      shell: bash
+      env:
+        APP_SLUG: ${{ steps.source.outputs.slug }}
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+        VERSION: ${{ inputs.version }}
+        TAG_SHA: ${{ inputs.tag-sha }}
+        MACOS_DOWNLOAD: ${{ inputs.directory }}
+        TOOL: ${{ inputs.tool }}
+      run: |
+        linux="$APP_SLUG-$VERSION-linux-x64"
+        windows="$APP_SLUG-$VERSION-windows-x64"
+        macos="$APP_SLUG-$VERSION-macos-arm64.dmg"
+        [[ $MACOS_DOWNLOAD == /* ]]
+        assets=(
+          "dist/linux/$linux.tar.gz" "dist/linux/$linux.tar.gz.sha256" "dist/linux/$linux"
+          dist/linux/update-linux-x64.json dist/linux/update-linux-x64.json.sig
+          "dist/windows/$windows.zip" "dist/windows/$windows.zip.sha256" "dist/windows/$windows.exe"
+          dist/windows/update-windows-x64.json dist/windows/update-windows-x64.json.sig
+          "$MACOS_DOWNLOAD/$macos" "$MACOS_DOWNLOAD/$macos.sha256"
+          "$MACOS_DOWNLOAD/update-macos-arm64.json" "$MACOS_DOWNLOAD/update-macos-arm64.json.sig"
+        )
+        for asset in "${assets[@]}" dist/notes/notes.md; do
+          if [[ ! -f $asset || -L $asset || ! -s $asset ]]; then
+            printf 'Missing or invalid release file: %s\n' "$asset" >&2
+            exit 1
+          fi
+        done
+
+        # Compare the exact checksum record so a checksum cannot name another file.
+        (cd dist/linux && sha256sum -- "$linux.tar.gz" | cmp - "$linux.tar.gz.sha256")
+        (
+          cd dist/windows
+          record=$(sha256sum -- "$windows.zip")
+          # Windows checksum records can end in either LF or CRLF.
+          if ! printf '%s\n' "$record" | cmp -s - "$windows.zip.sha256" &&
+             ! printf '%s\r\n' "$record" | cmp -s - "$windows.zip.sha256"; then
+            printf 'Checksum mismatch: %s.sha256\n' "$windows.zip" >&2
+            exit 1
+          fi
+        )
+        (cd "$MACOS_DOWNLOAD" && sha256sum -- "$macos" | cmp - "$macos.sha256")
+        verify_program() {
+          local manifest=$1 program=$2 digest size
+          "$TOOL" update verify "$manifest" -
+          digest=$(sha256sum -- "$program")
+          size=$(stat -c %s -- "$program")
+          jq -e --arg version "$VERSION" --arg file "${program##*/}" --arg sha "${digest%% *}" --argjson size "$size" '
+            .version == $version and .file == $file and .sha256 == $sha and .size == $size
+          ' "$manifest" > /dev/null
+        }
+        verify_program dist/linux/update-linux-x64.json "dist/linux/$linux"
+        verify_program dist/windows/update-windows-x64.json "dist/windows/$windows.exe"
+        "$TOOL" update verify-dmg "$MACOS_DOWNLOAD/update-macos-arm64.json" "$MACOS_DOWNLOAD/$macos" "$VERSION" -
+
+        # The write token can see drafts. Refuse an incomplete or malformed listing.
+        gh api --paginate --slurp "repos/$GH_REPO/releases" |
+          jq -e --arg tag "$GITHUB_REF_NAME" '
+            type == "array" and length > 0 and all(.[]; type == "array")
+            and all(.[][]; (.tag_name | type) == "string" and .tag_name != $tag)
+          ' > /dev/null
+        current=$(gh api "repos/$GH_REPO/git/ref/tags/$GITHUB_REF_NAME" --jq '.object | select(.type == "tag") | .sha')
+        [[ $current == "$TAG_SHA" ]]
+        gh release create "$GITHUB_REF_NAME" --verify-tag --title "$APP_SLUG $VERSION" \
+          --notes-file dist/notes/notes.md --latest "${assets[@]}"

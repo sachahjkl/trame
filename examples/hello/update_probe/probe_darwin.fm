@@ -1,0 +1,66 @@
+#+build darwin
+#module update_probe
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:sys/darwin"
+#import "trame:cli"
+#import "trame:fsx"
+#import "trame:platform"
+#import "trame:process"
+
+FLAG :: "--update-launch-probe"
+DIRECTORY_PREFIX :: "trame-update-proof-"
+REPORT :: "started"
+
+libc :: #foreign "System"
+@(default_calling_convention = "c", private)
+#foreign libc {
+	getppid :: proc() -> i32 ---
+}
+
+Probe :: struct {
+	directory: string,
+	challenge: string,
+}
+
+// Run before startup to keep the launch independent of the runner's user profile.
+prepare :: proc() -> (probe: Probe, requested: bool, ok: bool) {
+	args := cli.launch_arguments(os.args[1:])
+	if len(args) == 0 || args[0] != FLAG do return {}, false, true
+	if len(args) != 3 || !path.is_absolute(args[1]) || args[2] == "" do return {}, true, false
+	directory := args[1]
+	if !strings.has_prefix(path.base_name(directory), DIRECTORY_PREFIX) do return {}, true, false
+	a := context.temp_allocator
+	if resolved, err := os.canonical_path(directory, a); err != .None || resolved != directory do return {}, true, false
+	name := strings.clone_to_cstring(directory, a) or { return {}, true, false }
+	status: darwin.File_Status
+	if darwin.lstat(name, &status) != 0 || status.st_uid != darwin.geteuid() do return {}, true, false
+	info, err := os.lstat(directory, a)
+	if err != .None || !info.is_dir || info.mode != { .Read_User, .Write_User, .Execute_User } do return {}, true, false
+
+	for key in ["HOME", "CFFIXED_USER_HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"] {
+		if os.set_env(key, directory) != .None do return {}, true, false
+	}
+
+	return {directory, args[2]}, true, true
+}
+
+proof_line :: proc(executable, identifier, version, challenge: string, parent: i32) -> string {
+	return fmt.temp("{:q} {:q} {:q} {:q} {}", executable, identifier, version, challenge, parent)
+}
+
+// Use the running image and Foundation's main bundle rather than reading the expected installation.
+report_start :: proc(probe: Probe) -> bool {
+	pool := platform.darwin_pool_push()
+	defer platform.darwin_pool_pop(pool)
+	bundle     := platform.darwin_object(platform.darwin_class("NSBundle"), platform.darwin_sel("mainBundle"))
+	identifier := platform.darwin_utf8(platform.darwin_object(bundle, platform.darwin_sel("bundleIdentifier")))
+	version    := platform.darwin_utf8(platform.darwin_with_object(bundle, platform.darwin_sel("objectForInfoDictionaryKey:"), platform.darwin_string("CFBundleShortVersionString")))
+	executable := process.executable_path()
+	if identifier == "" || version == "" || executable == "" do return false
+	proof := proof_line(executable, identifier, version, probe.challenge, getppid())
+	return fsx.write_atomic(fmt.temp("{}/{}", probe.directory, REPORT), transmute([]byte) fmt.temp("{}\n", proof))
+}

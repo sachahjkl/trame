@@ -1,0 +1,124 @@
+name: Sign the Apple Silicon update
+description: Use the product tool to sign and verify the manifest for a prepared disk image.
+inputs:
+  tool:
+    description: Path to the compiled product tool in the application checkout.
+    required: true
+  directory:
+    description: Absolute directory containing the prepared disk image and its checksum.
+    required: true
+  version:
+    description: Release version in x.y.z form, without a v prefix.
+    required: true
+  channel:
+    description: Update channel, or - for the feed with no channel.
+    default: '-'
+runs:
+  using: composite
+  steps:
+    - name: Validate the disk image and signing inputs
+      id: validate
+      shell: bash
+      env:
+        LC_ALL: C
+        UPDATE_SIGNING_KEY: ''
+        PRODUCT_TOOL: ${{ inputs.tool }}
+        DOWNLOAD_DIRECTORY: ${{ inputs.directory }}
+        VERSION: ${{ inputs.version }}
+        CHANNEL: ${{ inputs.channel }}
+      run: |
+        set +x
+        set -euo pipefail
+        unset GH_TOKEN GITHUB_TOKEN
+        fail() { printf '%s\n' "$1" >&2; exit 1; }
+
+        # Match the product tool's version field limit and the download's decimal form.
+        number='(0|[1-9][0-9]{0,5})'
+        [[ "$VERSION" =~ ^$number\.$number\.$number$ ]] || fail 'version must have the form x.y.z.'
+        # Keep each channel a bounded, lowercase name segment in the published file.
+        readonly channel_limit=64
+        [[ "$CHANNEL" == - || ( "${#CHANNEL}" -le "$channel_limit" && "$CHANNEL" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ) ]] ||
+          fail 'channel must be - or 1 to 64 lowercase letters or digits separated by single hyphens.'
+        [[ "$GITHUB_REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9-]*$ ]] ||
+          fail 'GitHub repository name cannot be used for a download path.'
+        product=${GITHUB_REPOSITORY#*/}
+
+        [[ "$DOWNLOAD_DIRECTORY" == /* && "$DOWNLOAD_DIRECTORY" != / && ! "$DOWNLOAD_DIRECTORY" =~ [[:cntrl:]] ]] ||
+          fail 'directory must be an absolute path without control characters.'
+        directory=$(realpath -e -- "$DOWNLOAD_DIRECTORY") || fail 'Cannot resolve the disk image directory.'
+        [[ "$directory" == "$DOWNLOAD_DIRECTORY" && -d "$directory" ]] ||
+          fail 'directory must be a canonical path to an existing directory.'
+
+        [[ -n "$PRODUCT_TOOL" && ! "$PRODUCT_TOOL" =~ [[:cntrl:]] ]] ||
+          fail 'tool must be a local path without control characters.'
+        workspace=$(realpath -e -- "$GITHUB_WORKSPACE") || fail 'Cannot resolve the application checkout.'
+        cd -- "$workspace"
+        tool=$(realpath -e -- "$PRODUCT_TOOL") || fail 'Cannot resolve the product tool.'
+        [[ "$tool" == "$workspace/"* && ! "$tool" =~ [[:cntrl:]] && -f "$tool" && -x "$tool" ]] ||
+          fail 'tool must be an executable file in the application checkout.'
+
+        image="${product,,}-$VERSION-macos-arm64.dmg"
+        manifest=update-macos-arm64
+        if [[ "$CHANNEL" != - ]]; then
+          manifest+="-$CHANNEL"
+        fi
+        manifest+=.json
+        image_path="$directory/$image"
+        manifest_path="$directory/$manifest"
+        [[ -f "$image_path" && ! -L "$image_path" && -s "$image_path" && -f "$image_path.sha256" && ! -L "$image_path.sha256" ]] ||
+          fail 'Expected a regular disk image and checksum for this product and version.'
+        [[ ! -e "$manifest_path" && ! -L "$manifest_path" && ! -e "$manifest_path.sig" && ! -L "$manifest_path.sig" ]] ||
+          fail 'The update manifest and signature paths must be unused.'
+        checksum=$(sha256sum < "$image_path") || fail 'Cannot read the disk image.'
+        digest=${checksum%% *}
+        printf '%s  %s\n' "$digest" "$image" | cmp -s - "$image_path.sha256" ||
+          fail 'The disk image checksum does not match the prepared checksum.'
+        printf 'tool=%s\nimage=%s\nmanifest=%s\ndigest=%s\n' \
+          "$tool" "$image_path" "$manifest_path" "$digest" >> "$GITHUB_OUTPUT"
+
+    - name: Sign and verify the disk image manifest
+      shell: bash
+      env:
+        LC_ALL: C
+        PRODUCT_TOOL: ${{ steps.validate.outputs.tool }}
+        IMAGE: ${{ steps.validate.outputs.image }}
+        MANIFEST: ${{ steps.validate.outputs.manifest }}
+        DIGEST: ${{ steps.validate.outputs.digest }}
+        VERSION: ${{ inputs.version }}
+        CHANNEL: ${{ inputs.channel }}
+      run: |
+        set +x
+        set -euo pipefail
+        unset GH_TOKEN GITHUB_TOKEN
+        export -n UPDATE_SIGNING_KEY
+        fail() { printf '%s\n' "$1" >&2; exit 1; }
+        [[ -n "${UPDATE_SIGNING_KEY:-}" ]] || fail 'UPDATE_SIGNING_KEY is required.'
+
+        cd -- "$GITHUB_WORKSPACE"
+        trap 'rm -f -- "$MANIFEST" "$MANIFEST.sig"' EXIT
+        signed=false
+        # A pipe keeps the private key out of the argument list. Discard the signer's output.
+        if printf '%s\0' "$UPDATE_SIGNING_KEY" |
+          env -i "$BASH" -c '
+            IFS= read -r -d "" UPDATE_SIGNING_KEY || exit 1
+            export UPDATE_SIGNING_KEY
+            exec "$@" </dev/null
+          ' bash "$PRODUCT_TOOL" update manifest-dmg "$IMAGE" "$VERSION" "$CHANNEL" "$MANIFEST" >/dev/null 2>&1; then
+          signed=true
+        fi
+        unset UPDATE_SIGNING_KEY
+        [[ "$signed" == true ]] || fail 'The product tool failed to sign the update manifest.'
+
+        [[ -f "$MANIFEST" && ! -L "$MANIFEST" && -s "$MANIFEST" &&
+           -f "$MANIFEST.sig" && ! -L "$MANIFEST.sig" && -s "$MANIFEST.sig" ]] ||
+          fail 'The product tool did not produce the manifest and signature.'
+        env -i "$PRODUCT_TOOL" update verify-dmg "$MANIFEST" "$IMAGE" "$VERSION" "$CHANNEL" >/dev/null 2>&1 ||
+          fail 'The product tool failed to verify the update manifest.'
+        [[ -f "$IMAGE" && ! -L "$IMAGE" && -f "$IMAGE.sha256" && ! -L "$IMAGE.sha256" ]] ||
+          fail 'The disk image or its checksum changed during signing.'
+        checksum=$(sha256sum < "$IMAGE") || fail 'Cannot read the disk image after signing.'
+        if [[ "${checksum%% *}" != "$DIGEST" ]] ||
+           ! printf '%s  %s\n' "$DIGEST" "${IMAGE##*/}" | cmp -s - "$IMAGE.sha256"; then
+          fail 'The disk image or its checksum changed during signing.'
+        fi
+        trap - EXIT

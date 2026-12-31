@@ -1,0 +1,122 @@
+#+build darwin
+#module update
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:testing"
+thread :: #import "std:threads"
+time :: #import "std:temporal"
+fsx :: #import "../fsx"
+process :: #import "../process"
+
+@(test)
+bundle_location_requires_a_direct_application_installation :: proc(t: ^testing.T) {
+	home   := "/Users/test"
+	system := bundle_location("/Applications/Test.app/Contents/MacOS/Main", home)
+	testing.expect_value(t, system.bundle, "/Applications/Test.app")
+	testing.expect_value(t, system.parent, "/Applications")
+	personal := bundle_location("/Users/test/Applications/Test App.app/Contents/MacOS/Main", home)
+	testing.expect_value(t, personal.bundle, "/Users/test/Applications/Test App.app")
+	testing.expect_value(t, personal.parent, "/Users/test/Applications")
+
+	rejected_paths := []string {
+		"/Volumes/Test/Test.app/Contents/MacOS/Main",
+		"/private/var/folders/temporary/AppTranslocation/UUID/d/Test.app/Contents/MacOS/Main",
+		"/Users/other/Applications/Test.app/Contents/MacOS/Main",
+		"/Applications/Container.app/Contents/Helpers/Test.app/Contents/MacOS/Main",
+		"/Applications/Test.app/Contents/Resources/Main",
+		"/Applications/Test.app/Contents/MacOS/Helpers/Main",
+		"/Applications/Main",
+	}
+
+	for rejected in rejected_paths { testing.expect_value(t, bundle_location(rejected, home).bundle, "") }
+}
+
+@(test)
+a_bundle_lease_excludes_a_second_open_and_refuses_a_symbolic_link :: proc(t: ^testing.T) {
+	folder := os.make_directory_temp("", "trame-update-lock-*", context.temp_allocator) or e {
+		testing.expect_value(t, e, os.Error.None)
+		return
+	}
+	defer _ = fsx.remove_tree(folder)
+	bundle := fmt.temp("{}/Test.app", folder)
+	if !testing.expect_value(t, os.make_directory(bundle), os.Error.None) do return
+	path       := fmt.temp("{}.update-lock", bundle)
+	first, err := lock_bundle(bundle)
+	if !testing.expect_value(t, err, Error.None) do return
+	defer fsx.file_unlock(&first)
+	second, busy := lock_bundle(bundle)
+	defer fsx.file_unlock(&second)
+	testing.expect_value(t, busy, Error.Busy)
+	fsx.file_unlock(&first)
+	third, again := lock_bundle(bundle)
+	testing.expect_value(t, again, Error.None)
+	fsx.file_unlock(&third)
+
+	victim := fmt.temp("{}/untouched", folder)
+	if !testing.expect_value(t, os.write_entire_file(victim, transmute([]byte) string("kept")), os.Error.None) do return
+	if !testing.expect_value(t, os.remove(path), os.Error.None) do return
+	if !testing.expect_value(t, os.symlink(victim, path), os.Error.None) do return
+	refused, problem := lock_bundle(bundle)
+	defer fsx.file_unlock(&refused)
+	testing.expect_value(t, problem, Error.Not_Written)
+	bytes := os.read_entire_file(victim, context.temp_allocator) or_else nil
+	testing.expect_value(t, string(bytes), "kept")
+}
+
+@(test)
+the_running_identity_rejects_a_copy_of_the_executable :: proc(t: ^testing.T) {
+	running := process.executable_path(context.temp_allocator)
+	testing.expect(t, sandbox_allows_updates(), "the test runner must run outside the app sandbox")
+	testing.expect(t, running_bundle_executable(running), "the kernel identifies the main Mach-O")
+	folder := os.make_directory_temp("", "trame-update-image-*", context.temp_allocator) or e {
+		testing.expect_value(t, e, os.Error.None)
+		return
+	}
+	defer _ = fsx.remove_tree(folder)
+	copy_path := fmt.temp("{}/same-bytes", folder)
+	if !testing.expect_value(t, os.copy_file(running, copy_path), os.Error.None) do return
+	testing.expect(t, !running_bundle_executable(copy_path), "equal bytes at another inode are not the running image")
+}
+
+@(test)
+a_foreign_bundle_cannot_admit_updates_or_remove_executable_leftovers :: proc(t: ^testing.T) {
+	folder := os.make_directory_temp("", "trame-update-foreign-*", context.temp_allocator) or e {
+		testing.expect_value(t, e, os.Error.None)
+		return
+	}
+	defer _ = fsx.remove_tree(folder)
+	binaries := fmt.temp("{}/Foreign.app/Contents/MacOS", folder)
+	if !testing.expect_value(t, os.make_directory_all(binaries), os.Error.None) do return
+	exe := fmt.temp("{}/Main", binaries)
+	if !testing.expect_value(t, os.write_entire_file(exe, transmute([]byte) string("program")), os.Error.None) do return
+	sentinel := fmt.temp("{}.update", exe)
+	if !testing.expect_value(t, os.write_entire_file(sentinel, transmute([]byte) string("resource")), os.Error.None) do return
+
+	remove_leftovers(exe)
+	_, recovered := recover_handoff(exe)
+	testing.expect_value(t, recovered, Error.None)
+	testing.expect(t, place(exe, nil, {platform = PLATFORM}) != .None, "direct placement rejects the foreign bundle")
+	updater := updater_start({.exe, stage_for_handoff = true})
+	check_now(updater)
+	// Bound worker startup and poll only until the initial eligibility decision.
+	START_LIMIT :: time.Second
+	STATUS_INTERVAL :: time.Millisecond
+	start  := time.monotonic_now()
+	report := status(updater)
+
+	for report.phase == .Idle && time.monotonic_since(start) < START_LIMIT {
+		thread.sleep(STATUS_INTERVAL)
+		report = status(updater)
+	}
+
+	testing.expect(t, report.phase == .Administered || report.phase == .Refused, "the foreign bundle cannot receive an offer")
+	testing.expect_value(t, candidate_executable(updater), "")
+	testing.expect_value(t, apply_handoff(updater, ""), Error.No_Candidate)
+	testing.expect_value(t, finish_handoff(updater, false), Error.No_Candidate)
+	updater_stop(updater)
+	bytes := os.read_entire_file(sentinel, context.temp_allocator) or_else nil
+	testing.expect_value(t, string(bytes), "resource")
+	testing.expect(t, !os.exists(fmt.temp("{}.update-lock", exe)), "no lock inside the installed bundle")
+	testing.expect(t, !os.exists(fmt.temp("{}/Foreign.app.update-lock", folder)), "no sibling lock for a refused installation")
+}

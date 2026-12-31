@@ -1,0 +1,107 @@
+#+build darwin
+#module update
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:testing"
+#import "std:strings"
+#import "std:sys/darwin"
+
+// Use the native test executable so the fixture has the release architecture without requiring Xcode.
+@(private)
+bundle_fixture :: proc(work: Bundle_Work, path, version: string) -> bool {
+	folder  := fmt.temp("{}/Contents/MacOS", path)
+	exe     := fmt.temp("{}/Runner", folder)
+	current := os.executable_path(context.temp_allocator) or { return false }
+	if os.make_directory_all(folder) != .None || os.copy_file(current, exe) != .None ||
+	os.chmod(exe, os.Permissions_Default_File | {.Execute_User}) != .None do return false
+	plist := fmt.temp(`<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0"><dict>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleIdentifier</key><string>software.froment.bundle-test</string>
+<key>CFBundleExecutable</key><string>Runner</string>
+<key>CFBundleShortVersionString</key><string>{}</string>
+<key>CFBundleVersion</key><string>{}</string>
+</dict></plist>`, version, version)
+	if os.write_entire_file(fmt.temp("{}/Contents/Info.plist", path), transmute([]byte) plist) != .None do return false
+	_ = bundle_tool(work, { SIGNATURE_TOOL, "--force", "--sign", "-", path }) or { return false }
+	return true
+}
+
+@(test)
+bundle_update_from_disk_image :: proc(t: ^testing.T) {
+	temp := os.make_directory_temp("", "bundle-update-*", context.temp_allocator) or { testing.expect(t, false, "temporary directory"); return }
+	root := os.canonical_path(temp, context.temp_allocator) or { testing.expect(t, false, "canonical directory"); return }
+	defer _ = os.remove_all(root)
+	work      := Bundle_Work {.root}
+	installed := fmt.temp("{}/My Copy.app", root)
+	exe       := fmt.temp("{}/Contents/MacOS/Runner", installed)
+	source    := fmt.temp("{}/image", root)
+	app       := fmt.temp("{}/Release.app", source)
+	image     := fmt.temp("{}/release.dmg", root)
+	if !bundle_fixture(work, installed, "1.0.0") || !bundle_fixture(work, app, "1.1.0") ||
+	os.symlink("/Applications", fmt.temp("{}/Applications", source)) != .None {
+		testing.expect(t, false, "signed application fixtures")
+		return
+	}
+	initial := os.lstat(exe, Allocator {}) or { testing.expect(t, false, "initial executable"); return }
+	before  := bundle_status(installed) or { testing.expect(t, false, "initial bundle"); return }
+	_ = bundle_tool(work, { IMAGE_TOOL, "create", "-format", "UDZO", "-fs", "HFS+", "-volname", "Update Test", "-srcfolder", source, image }) or {
+		testing.expect(t, false, "create disk image")
+		return
+	}
+	data     := os.read_entire_file(image, context.temp_allocator) or { testing.expect(t, false, "read disk image"); return }
+	manifest := Manifest {version = "1.2.0", platform = PLATFORM_MACOS_ARM64, size = i64(len(data)), sha256 = sha256_hex(data, context.temp_allocator)}
+	testing.expect_value(t, install_bundle(exe, data, manifest, nil, initial), Error.Version_Mismatch)
+	unchanged := bundle_status(installed) or { testing.expect(t, false, "original bundle remains"); return }
+	testing.expect_value(t, unchanged.st_ino, before.st_ino)
+	manifest.version = "1.1.0"
+	stale      := initial
+	stale.size += 1
+	testing.expect_value(t, install_bundle(exe, data, manifest, nil, stale), Error.Refused)
+	testing.expect_value(t, install_bundle(exe, data, manifest, nil, initial), Error.None)
+	after := bundle_status(installed) or { testing.expect(t, false, "installed bundle"); return }
+	testing.expect(t, after.st_ino != before.st_ino, "replace the whole directory")
+	verified := inspect_bundle(work, installed, "Runner", after.st_dev) or { testing.expect(t, false, "verify installed copy"); return }
+	testing.expect_value(t, verified.version, "1.1.0")
+	entries := os.read_directory(root, context.temp_allocator) or { testing.expect(t, false, "inspect cleanup"); return }
+	// The installed app, the source folder and the original disk image survive cleanup.
+	EXPECTED_ENTRIES :: 3
+	testing.expect_value(t, len(entries), EXPECTED_ENTRIES)
+}
+
+@(test)
+bundle_rejects_links_and_changed_destination :: proc(t: ^testing.T) {
+	temp := os.make_directory_temp("", "bundle-change-*", context.temp_allocator) or { testing.expect(t, false, "temporary directory"); return }
+	defer _ = os.remove_all(temp)
+	root      := os.canonical_path(temp, context.temp_allocator) or { testing.expect(t, false, "canonical directory"); return }
+	work      := Bundle_Work {.root}
+	current   := fmt.temp("{}/Current.app", root)
+	candidate := fmt.temp("{}/New.app", root)
+	link      := fmt.temp("{}/Contents/Link", current)
+	if !bundle_fixture(work, current, "1.0.0") || !bundle_fixture(work, candidate, "1.1.0") {
+		testing.expect(t, false, "signed applications")
+		return
+	}
+	status := bundle_status(current) or { testing.expect(t, false, "original directory"); return }
+	testing.expect_value(t, os.symlink("/", link), os.Error.None)
+	testing.expect(t, !bundle_tree(current, status.st_dev, true), "reject an external symlink")
+	testing.expect_value(t, os.remove(link), os.Error.None)
+	original := inspect_bundle(work, current, "Runner", status.st_dev) or { testing.expect(t, false, "inspect original"); return }
+	next     := inspect_bundle(work, candidate, "Runner", status.st_dev) or { testing.expect(t, false, "inspect candidate"); return }
+	place    := strings.clone_to_cstring(root, context.temp_allocator) or { testing.expect(t, false, "directory path"); return }
+	parent   := darwin.open(place, BUNDLE_DIRECTORY_FLAGS)
+	if parent < 0 { testing.expect(t, false, "open parent"); return }
+	defer _ = darwin.close(parent)
+	testing.expect_value(t, os.rename(current, fmt.temp("{}/Original.app", root)), os.Error.None)
+	testing.expect(t, bundle_fixture(work, current, "1.0.0"), "replace destination before commit")
+	testing.expect(t, !exchange_bundles(work, parent, root, "Current.app", "Runner", original, next), "reject a replacement")
+	testing.expect(t, same_bundle_entry(parent, "New.app", next.directory), "candidate remains in place")
+	plist   := fmt.temp("{}/Contents/Info.plist", candidate)
+	content := os.read_entire_file(plist, context.temp_allocator) or { testing.expect(t, false, "read sealed metadata"); return }
+	// Trailing whitespace keeps the plist valid and changes the bytes covered by the signature.
+	changed := fmt.temp("{}\n", string(content))
+	testing.expect_value(t, os.write_entire_file(plist, transmute([]byte) changed), os.Error.None)
+	testing.expect_value(t, bundle_property(work, plist, "CFBundleIdentifier"), next.identifier)
+	testing.expect(t, !bundle_signature(work, candidate, next.identifier), "reject a broken resource seal")
+}

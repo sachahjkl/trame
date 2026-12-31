@@ -10,6 +10,10 @@ fmt :: #import "std:format"
 #import "std:text/ascii"
 #import "std:testing"
 toolbox :: #import "../../src/toolbox"
+signing :: #import "../../src/signing"
+#import "../../src/update"
+#import "../../src/cli"
+fixture :: #import "../../src/testkit/update_fixture"
 
 // The one-byte download keeps the fixture independent of real packages and keys.
 site_fixture_release :: proc(names: string) -> string {
@@ -40,16 +44,18 @@ site_release_formats :: proc(t: ^testing.T) {
 	BOTH :: "update-linux-x64.json update-linux-x64.json.sig " + WINDOWS
 	STABLE :: "update-linux-x64-stable.json update-linux-x64-stable.json.sig update-windows-x64-stable.json update-windows-x64-stable.json.sig"
 	IMAGE :: "app-1.2.3-macos-arm64.dmg app-1.2.3-macos-arm64.dmg.sha256"
+	MAC_MANIFESTS :: "update-macos-arm64.json update-macos-arm64.json.sig"
+	MAC_STABLE_FEED :: "update-macos-arm64-stable.json update-macos-arm64-stable.json.sig"
 
-	for sample in ([]struct { format, names, verify, windows, linux: string } {
-			{"archives", PROGRAMS + "app-1.2.3-linux-x64.tar.gz app-1.2.3-linux-x64.tar.gz.sha256 app-1.2.3-windows-x64.zip app-1.2.3-windows-x64.zip.sha256 " + BOTH, "tool update verify manifest -", ".zip", ".tar.gz"},
-			{"installers", PROGRAMS + "app-1.2.3-linux-x64.sha256 app-1.2.3-windows-x64.exe.sha256 app-1.2.3-linux-x64.json app-1.2.3-windows-x64.json " + BOTH, "tool update verify manifest -", ".exe", ""},
-			{"channels", PROGRAMS + "app-1.2.3-linux-x64.tar.gz SHA256SUMS.txt " + STABLE, "tool update verify manifest stable", ".exe", ".tar.gz"},
-			{"windows-update", "app-1.2.3-linux-x64.tar.gz app-1.2.3-windows-x64.exe SHA256SUMS-linux.txt SHA256SUMS.txt " + WINDOWS, "tool update verify -Manifest manifest -Sig manifest.sig -Platform windows-x64", ".exe", ".tar.gz"},
+	for sample in ([]struct { format, names, verify, windows, linux: string, count: int } {
+			{"archives", PROGRAMS + "app-1.2.3-linux-x64.tar.gz app-1.2.3-linux-x64.tar.gz.sha256 app-1.2.3-windows-x64.zip app-1.2.3-windows-x64.zip.sha256 " + BOTH, "tool update verify /release/update-windows-x64.json -", ".zip", ".tar.gz", 14},
+			{"installers", PROGRAMS + "app-1.2.3-linux-x64.sha256 app-1.2.3-windows-x64.exe.sha256 app-1.2.3-linux-x64.json app-1.2.3-windows-x64.json " + BOTH, "tool update verify /release/update-windows-x64.json -", ".exe", "", 14},
+			{"channels", PROGRAMS + "app-1.2.3-linux-x64.tar.gz SHA256SUMS.txt " + STABLE, "tool update verify /release/update-windows-x64-stable.json stable", ".exe", ".tar.gz", 12},
+			{"windows-update", "app-1.2.3-linux-x64.tar.gz app-1.2.3-windows-x64.exe SHA256SUMS-linux.txt SHA256SUMS.txt " + WINDOWS, "tool update verify -Manifest /release/update-windows-x64.json -Sig /release/update-windows-x64.json.sig -Platform windows-x64", ".exe", ".tar.gz", 10},
 		}) {
 		plan, why := release_check.site_release_plan("owner/app", sample.format, "## [Unreleased]\n## [1.2.3] - 2026-01-01\n## [1.2.2]")
 		testing.expect_value(t, why, "")
-		names    := fmt.temp("{} {}", sample.names, IMAGE)
+		names    := fmt.temp("{} {} {}", sample.names, IMAGE, sample.format == "channels" ?MAC_STABLE_FEED: MAC_MANIFESTS)
 		response := site_fixture_release(names)
 		_, waiting, problem := release_check.site_release_assets(plan, response)
 		testing.expect_value(t, problem, "")
@@ -58,9 +64,19 @@ site_release_formats :: proc(t: ^testing.T) {
 		ambiguous := site_fixture_release(fmt.temp("{} extra extra", names))
 		_, _, duplicate_error := release_check.site_release_assets(plan, ambiguous)
 		testing.expect(t, duplicate_error != "")
-		command := release_check.site_verify_command("tool", "manifest", "windows-x64", plan.channel, sample.format == "windows-update")
-		text, _ := strings.join(command, " ", context.temp_allocator)
-		testing.expect_value(t, text, sample.verify)
+
+		for item in plan.downloads {
+			if item.platform != "windows-x64" do continue
+			command := release_check.site_verify_command(plan, item, "tool", "/release", sample.format == "windows-update")
+			text, _ := strings.join(command, " ", context.temp_allocator)
+			testing.expect_value(t, text, sample.verify)
+		}
+
+		if sample.format == "channels" {
+			unchannelled        := site_fixture_release(fmt.temp("{} {} {}", sample.names, IMAGE, MAC_MANIFESTS))
+			_, skipped, failure := release_check.site_release_candidate(plan, unchannelled)
+			testing.expect(t, !skipped && failure == "missing or invalid upload: update-macos-arm64-stable.json")
+		}
 
 		LINK :: `<a href="https://github.com/owner/app/releases/download/v1.2.3/{}">Download</a>`
 		others   := fmt.temp(LINK, fmt.temp("app-1.2.3-windows-x64{}", sample.windows))
@@ -75,9 +91,11 @@ site_release_formats :: proc(t: ^testing.T) {
 			testing.expectf(t, release_check.site_release_page(plan, missing) != "", "{} requires {}", sample.format, link)
 		}
 
-		rest := names
+		rest  := names
+		count := 0
 
 		for required in strings.fields_iterator(&rest) {
+			count      += 1
 			missing, _ := strings.replace_all(response, fmt.temp(`"name":"{}"`, required), `"name":"other"`, context.temp_allocator)
 			_, skipped, failure := release_check.site_release_assets(plan, missing)
 			testing.expectf(t, !skipped && failure != "", "{} requires {}", sample.format, required)
@@ -108,7 +126,7 @@ site_release_formats :: proc(t: ^testing.T) {
 				_, _, problem_asset := release_check.site_release_assets(plan, broken)
 				testing.expectf(t, problem_asset != "", "{} rejects a positive size that cannot hold the checksum line", sample.format)
 			}
-			if !strings.contains(required, ".dmg") do continue
+			if !strings.contains(required, "macos-arm64") do continue
 
 			for part in ([]string { "browser_download_url", "https://github.com", "/v1.2.3/", "/owner/app/", required }) {
 				field      := fmt.temp(`"browser_download_url":"https://github.com/owner/app/releases/download/v1.2.3/{}"`, required)
@@ -119,6 +137,8 @@ site_release_formats :: proc(t: ^testing.T) {
 				testing.expectf(t, problem_asset != "", "{} rejects malformed {} metadata for {}", sample.format, part, required)
 			}
 		}
+
+		testing.expect_value(t, count, sample.count)
 	}
 }
 
@@ -180,7 +200,8 @@ site_release_pages :: proc(t: ^testing.T) {
 		testing.expect(t, release_check.site_release_page(plan, fmt.temp("{}{}", WINDOWS + LINUX + IMAGE, bogus)) != "")
 	}
 
-	for extra in ([]string { `<a href='SHA256SUMS-linux.txt'>Extra</a>`, `<A HREF = "file%2esha256?download">Extra</A>`, `<a href=file.sha256>Extra</a>` }) {
+	for extra in ([]string { `<a href='SHA256SUMS-linux.txt'>Extra</a>`, `<A HREF = "file%2esha256?download">Extra</A>`, `<a href=file.sha256>Extra</a>`,
+			`<a href="/update-%6dacos-arm64.json">Extra</a>`, `<a href="/update-macos-arm64-stable.json.sig">Extra</a>`}) {
 		testing.expect(t, release_check.site_release_page(plan, fmt.temp("{}{}", PAGE, extra)) != "")
 	}
 
@@ -261,7 +282,7 @@ site_release_disk_image_checksum :: proc(t: ^testing.T) {
 	image := plan.downloads[len(plan.downloads) - 1]
 	testing.expect_value(t, image.file, FILE)
 	testing.expect_value(t, image.checksum, SUM)
-	testing.expect(t, image.platform == "" && image.manifest == "" && image.executable == "" && image.bundle == "")
+	testing.expect(t, image.platform == "macos-arm64" && image.manifest == "update-macos-arm64.json" && image.payload == FILE && image.bundle == "")
 	digest    := toolbox.sha256_hex(transmute([]byte) "x")
 	line      := fmt.temp("{}  {}", digest, FILE)
 	canonical := fmt.temp("{}\n", line)
@@ -309,7 +330,7 @@ site_release_channel :: proc(t: ^testing.T) {
 
 	for item in plan.downloads {
 		if item.manifest == "" do continue
-		data := fmt.temp(`{{"version":"1.2.3","channel":"stable","platform":"{}","file":"{}","size":1,"sha256":"{}"}}`, item.platform, item.executable, asset.digest)
+		data := fmt.temp(`{{"version":"1.2.3","channel":"stable","platform":"{}","file":"{}","size":1,"sha256":"{}"}}`, item.platform, item.payload, asset.digest)
 		testing.expect_value(t, release_check.site_signed_file(plan, item, asset, data), "")
 		beta, _ := strings.replace_all(data, "stable", "beta", context.temp_allocator)
 		testing.expect(t, release_check.site_signed_file(plan, item, asset, beta) != "")
@@ -319,12 +340,12 @@ site_release_channel :: proc(t: ^testing.T) {
 @(test)
 site_release_signed_metadata :: proc(t: ^testing.T) {
 	plan, _      := release_check.site_release_plan("owner/app", "windows-update", "## [1.2.3]")
-	response     := site_fixture_release("app-1.2.3-linux-x64.tar.gz app-1.2.3-windows-x64.exe SHA256SUMS-linux.txt SHA256SUMS.txt update-windows-x64.json update-windows-x64.json.sig app-1.2.3-macos-arm64.dmg app-1.2.3-macos-arm64.dmg.sha256")
+	response     := site_fixture_release("app-1.2.3-linux-x64.tar.gz app-1.2.3-windows-x64.exe SHA256SUMS-linux.txt SHA256SUMS.txt update-windows-x64.json update-windows-x64.json.sig app-1.2.3-macos-arm64.dmg app-1.2.3-macos-arm64.dmg.sha256 update-macos-arm64.json update-macos-arm64.json.sig")
 	assets, _, _ := release_check.site_release_assets(plan, response)
 
 	for item in plan.downloads {
-		if item.manifest == "" do continue
-		asset, found := release_check.site_asset(assets, item.executable)
+		if item.platform != "windows-x64" do continue
+		asset, found := release_check.site_asset(assets, item.payload)
 		testing.expect(t, found)
 		testing.expect(t, release_check.site_asset_matches(asset, "x"))
 		testing.expect(t, !release_check.site_asset_matches(asset, "y"))
@@ -337,5 +358,66 @@ site_release_signed_metadata :: proc(t: ^testing.T) {
 			other, _ := strings.replace_all(data, change[0], change[1], context.temp_allocator)
 			testing.expect(t, release_check.site_signed_file(plan, item, asset, other) != "")
 		}
+	}
+}
+
+@(test)
+site_release_verifies_signed_disk_image_bytes :: proc(t: ^testing.T) {
+	dir, err := os.make_directory_temp("", "site-release-disk-image-*", context.temp_allocator)
+	testing.expect_value(t, err, os.Error.None)
+	if err != .None do return
+	defer _ = os.remove_all(dir)
+
+	data := fixture.disk_image()
+	if !testing.expect(t, len(data) == update.MIN_BINARY) do return
+	seed       := transmute([]byte) string(fixture.TEST_SEED)
+	public_key := signing.public_key_of(seed, context.temp_allocator) or_else ""
+	product    := update.Product {name = "app", .public_key, sign_context = "site-release-test\n"}
+	other_seed := transmute([]byte) string(fixture.OTHER_SEED)
+	other_public_key := signing.public_key_of(other_seed, context.temp_allocator) or_else ""
+	wrong_product    := update.Product {name = "app", public_key = other_public_key, sign_context = product.sign_context}
+
+	for sample in ([][3]string {
+			{"archives", "update-macos-arm64.json", "-"},
+			{"installers", "update-macos-arm64.json", "-"},
+			{"channels", "update-macos-arm64-stable.json", "stable"},
+			{"windows-update", "update-macos-arm64.json", "-"},
+		}) {
+		format, expected_manifest, expected_channel := sample[0], sample[1], sample[2]
+		plan, why := release_check.site_release_plan("owner/app", format, "## [1.2.3]")
+		testing.expect_value(t, why, "")
+		item      := plan.downloads[len(plan.downloads) - 1]
+		disk_path := release_check.join({dir, "app-1.2.3-macos-arm64.dmg"})
+		manifest_path := release_check.join({dir, expected_manifest})
+
+		signature_path := fmt.temp("{}.sig", manifest_path)
+		command        := release_check.site_verify_command(plan, item, "./build/apptool", dir, format == "windows-update")
+		text, _        := strings.join(command, " ", context.temp_allocator)
+		testing.expect_value(t, text, fmt.temp("./build/apptool update verify-dmg {} {} 1.2.3 {}", manifest_path, disk_path, expected_channel))
+
+		manifest      := update.manifest_of(product, data, {version = "1.2.3", platform = "macos-arm64", channel = plan.channel}, context.temp_allocator)
+		manifest_data := update.manifest_bytes(product, manifest, context.temp_allocator)
+		signature     := update.sign(product, seed, manifest_data, context.temp_allocator) or_else ""
+		asset         := release_check.Site_Asset {size = manifest.size, digest = manifest.sha256}
+		testing.expect_value(t, release_check.site_signed_file(plan, item, asset, string(manifest_data)), "")
+		wrong_size      := asset
+		wrong_size.size += 1
+		testing.expect(t, release_check.site_signed_file(plan, item, wrong_size, string(manifest_data)) != "")
+		wrong_digest       := asset
+		wrong_digest.digest = toolbox.sha256_hex(transmute([]byte) "other image")
+		testing.expect(t, release_check.site_signed_file(plan, item, wrong_digest, string(manifest_data)) != "")
+
+		testing.expect_value(t, os.write_entire_file(disk_path, data), os.Error.None)
+		testing.expect_value(t, os.write_entire_file(manifest_path, manifest_data), os.Error.None)
+		testing.expect_value(t, os.write_entire_file(signature_path, transmute([]byte) signature), os.Error.None)
+		// Pass the exact site command arguments to the real product command dispatcher.
+		testing.expect_value(t, toolbox.update_command(product, command[2:]), cli.Exit.Done)
+		testing.expect_value(t, toolbox.update_command(wrong_product, command[2:]), cli.Exit.Failed)
+		data[0] = 1
+		testing.expect_value(t, os.write_entire_file(disk_path, data), os.Error.None)
+		testing.expect_value(t, toolbox.update_command(product, command[2:]), cli.Exit.Failed)
+		data[0] = 0
+		testing.expect_value(t, os.write_entire_file(disk_path, data[:len(data) - 1]), os.Error.None)
+		testing.expect_value(t, toolbox.update_command(product, command[2:]), cli.Exit.Failed)
 	}
 }

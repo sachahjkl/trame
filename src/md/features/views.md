@@ -709,6 +709,10 @@ draws, except the header that a dialog always had. The rules:
    header under it without the window's buttons. Refused: a title bar of the view windows' own (a second code of
    captions); the drag of the header onto the owner's dock targets with the program's decorations (the system moves
    the window there; the menu and the palette still dock it).
+   On Mac, the first integrated caption row owns AppKit's buttons. The main and detached captions share this rule.
+   Reserve the cached button width before the grip, title or tools, including when a strip replaces the title.
+   Use the laid-out row to center the buttons after the build. Repeat both steps for each layout.
+   Later caption rows reserve no space. Windows with a system title bar keep their native layout.
 3. **The view's menu, on a right click** (`view_header_menu`): New tab (a kind with `new_tab`), Detach into a window,
    Open as a floating window, Dock left, Dock right, Dock bottom, Re-attach; then the presentation's size acts (a
    panel: its stack's Minimise, or Restore its zone folded, and Maximise, or Restore its stack maximised; a resizable

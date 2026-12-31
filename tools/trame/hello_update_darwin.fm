@@ -1,0 +1,119 @@
+#+build darwin
+#module trame
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+toolbox :: #import "../../src/toolbox"
+setup :: #import "../../src/setup"
+#import "../../examples/hello/update_probe"
+
+run_hello_update_test :: proc(root: string) -> string {
+	a       := context.temp_allocator
+	release := join({root, MACOS_OUT, "Hello.app"})
+	image   := join({root, MACOS_OUT, "Hello.dmg"})
+	if why := macos_verify_signature(release); why != "" do return why
+	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "verify", image }) do return "invalid Hello disk image"
+
+	home         := os.user_home_dir(a) or { return "cannot find the runner home" }
+	applications := join({home, "Applications"})
+	_, status    := os.lstat(applications, Allocator {})
+	if status == .Not_Found && os.make_directory(applications) != .None do return "cannot prepare the runner Applications directory"
+	defer if status == .Not_Found { _ = os.remove(applications) }
+	if real, err := os.canonical_path(applications, a); err != .None || real != applications do return "expected a local Applications directory"
+	stage := os.make_directory_temp(applications, "trame-update-*", a) or { return "cannot stage the previous Hello release" }
+	defer _ = os.remove_all(stage)
+	source := join({stage, "hello"})
+	if !toolbox.formula_build_exe({ pkg = "tests/macos_update", out = source, .root },
+		{dir = root, echo = true}) do return "cannot build the previous Hello executable"
+	resources := join({stage, "resources"})
+	if os.make_directory(resources) != .None || os.copy_file(join({ root, "LICENSE" }), join({ resources, "obsolete.txt" })) != .None {
+		return "cannot prepare the obsolete Hello resource"
+	}
+	previous := MacOS_Package {
+		.source, .resources, executable = "hello", name = "Hello", version = "0.9.9",
+		id = "software.froment.trame.hello", icon = join({release, MACOS_RESOURCES, MACOS_ICON}),
+	}
+	other   := previous
+	other.id = "software.froment.trame.other"
+	if why := check_hello_update(other, stage, applications, image, release, { "identity" }); why != "" do return why
+	return check_hello_update(previous, stage, applications, image, release, {"manifest", "image", "install"})
+}
+
+check_hello_update :: proc(p: MacOS_Package, stage, applications, image, release: string, cases: []string) -> (why: string) {
+	reference := join({stage, p.id, "Hello.app"})
+	if why = macos_make_app(p, reference, stage); why != "" do return
+	copy := join({stage, "Hello.app"})
+	app  := join({applications, "Hello.app"})
+	lock := fmt.temp("{}.update-lock", app)
+	if _, err := os.lstat(lock, Allocator {}); err != .Not_Found do return "Hello already has an update lock"
+	if !toolbox.run({ "/usr/bin/ditto", reference, copy }) || os.rename_new(copy, app) != .None do return "cannot reserve the private Hello installation"
+	defer {
+		if err := os.remove_all(app); err != .None do why = "cannot remove the private Hello installation"
+		if err := os.remove(lock); err != .None && err != .Not_Found do why = "cannot remove the Hello update lock"
+	}
+	binary := join({app, MACOS_EXECUTABLES, p.executable})
+	name   := strings.clone_to_cstring(app, context.temp_allocator) or { return "cannot encode the Hello path" }
+	before, after: darwin.File_Status
+	if darwin.lstat(name, &before) != 0 do return "cannot inspect the private Hello installation"
+
+	for scenario in cases {
+		// Allow the worker to finish mounting, copying and detaching even on a busy runner.
+		if !toolbox.run({ binary, scenario, image, p.version }, { limit = 2 * time.Minute, echo = true }) {
+			return fmt.temp("Hello update failed: {}", scenario)
+		}
+		// Copying files into Contents can also pass a recursive comparison. Check the directory itself.
+		if darwin.lstat(name, &after) != 0 || before.st_dev != after.st_dev ||
+		(before.st_ino != after.st_ino) != (scenario == "install") do return fmt.temp("unexpected Hello directory identity after {}", scenario)
+		expected := release if scenario == "install" else reference
+		if !toolbox.run({ "/usr/bin/diff", "-qr", expected, app }) do return fmt.temp("unexpected Hello contents after {}", scenario)
+		if why = macos_verify_signature(app); why != "" do return
+		version := p.version
+		if scenario == "install" { version = "1.0.0" }
+		if why = check_hello_relaunch(app, binary, stage, p.id, version, scenario); why != "" do return
+		if scenario == "install" {
+			if why = macos_launch_test(app, stage, p.executable, "--check-display"); why != "" do return
+			environment, failure := toolbox.macos_test_environment(stage)
+			if failure != "" do return failure
+			return toolbox.window_test(app, arguments = {"--name=Installed Hello"}, require_ready = true, environment = environment)
+		}
+	}
+
+	return ""
+}
+
+check_hello_relaunch :: proc(bundle, executable, stage, identifier, version, scenario: string) -> string {
+	a   := context.temp_allocator
+	dir := os.make_directory_temp(stage, update_probe.DIRECTORY_PREFIX + "*", a) or { return "cannot reserve the Hello launch proof directory" }
+	defer _ = os.remove_all(dir)
+	profile   := os.canonical_path(dir, a) or { return "cannot resolve the Hello launch proof directory" }
+	challenge := fmt.temp("--Relance privée : {}", scenario)
+	report    := join({profile, update_probe.REPORT})
+	// LaunchServices starts the app through launchd. A direct child retains this live tool as its parent.
+	LAUNCHD_PID :: 1
+	expected := update_probe.proof_line(executable, identifier, version, challenge, LAUNCHD_PID)
+	Request :: struct { executable: string, arguments: [3]string }
+	request := Request {executable, {update_probe.FLAG, profile, challenge}}
+	if scenario == "identity" {
+		direct :: proc(user: rawptr) -> bool {
+			request := (^Request)(user)
+			return toolbox.run({request.executable, request.arguments[0], request.arguments[1], request.arguments[2]}, {limit = toolbox.PROGRAM_END_WAIT})
+		}
+		// The same executable and arguments cannot prove a LaunchServices start when run directly.
+		if why := toolbox.bundle_launch_probe(bundle, identifier, report, expected, direct, &request); why != "the launched bundle reported unexpected startup proof" {
+			return fmt.temp("expected the direct Hello launch proof to be refused, got {:q}", why)
+		}
+		if os.remove(report) != .None do return "cannot remove the direct Hello launch proof"
+	}
+	launch :: proc(user: rawptr) -> bool {
+		request := (^Request)(user)
+		return setup.launch(request.executable, request.arguments)
+	}
+	if why := toolbox.bundle_launch_probe(bundle, identifier, report, expected, launch, &request); why != "" {
+		return fmt.temp("Hello relaunch after {}: {}", scenario, why)
+	}
+	_ = os.write_standard_output(fmt.temp("Hello relaunch after {}: {} {} at {}\n", scenario, identifier, version, executable))
+	return ""
+}

@@ -46,6 +46,9 @@ asks for it, and `program_end` does it.
 - **The order in `program_end`.** The session ends, then the program starts again, then the log closes. A new process
   that started before the session ended could read this one's open session as a crash. A failed start is logged, so
   the log closes last.
+- **A macOS restart opens the whole bundle.** Keep the same startup path, then resolve its enclosing application
+  for LaunchServices. Request a new instance at that exact path. The old process can still be exiting, so an ordinary
+  open can activate it instead. A failed bundle open does not start the executable directly.
 - **The program still quits by itself.** The toolkit cannot end a program's loop. "Restart now"
   (`Page_Options.restart`, `update_badge`) stays the program's procedure: it calls `restart_after_exit`, then quits as
   on any quit. A `Updates_Options` field that does both was refused: it would need the program's quit as a procedure
@@ -53,6 +56,15 @@ asks for it, and `program_end` does it.
 - **`Program_Start_Options.launch`** replaces `setup.launch` for a test. `tests/host` records the path and the args of
   an end in the test's process, and starts a real program again in a child to see the order: the new process reports
   no crash.
+
+## Installed updates on macOS
+
+The updater worker owns bundle eligibility and installation. The setup page's executable install record does not apply
+to a bundle. Follow the automatic update preference without waiting for that record. Do not write a setup manifest
+after a bundle update.
+
+The settings and the badge only offer restart for `.Installed`. The app uses its normal quit path and releases
+its instance before reopening the installed bundle. Live handoff and its staged executable apply to other platforms.
 
 ## Frames after a change
 

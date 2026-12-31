@@ -4,6 +4,11 @@
 user from a dialog of its own: Install, Repair, Upgrade, Update the shortcuts, Uninstall, Open the installed copy. It is
 the layer over [desktop.md](desktop.md): the state of the install, what Install and Uninstall do, and the dialog.
 
+On macOS, the signed application bundle has no setup record. For an update restart, pass the original executable path
+to `setup.launch` after closing the windows and releasing the instance. LaunchServices opens the enclosing bundle.
+When using `host.program_start`, call `host.restart_after_exit` and quit normally. `host.program_end` uses that original
+path. Use `.Installed` as the restart condition on macOS.
+
 ```formula
 cfg := setup.Setup_Options{
 	identity = identity(),          // desktop.Identity: names, marks, manifest, uninstall_arguments ("--setup")

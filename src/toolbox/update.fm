@@ -8,10 +8,13 @@ cli :: #import "../cli"
 //   update pubkey                                         the public key of $UPDATE_SIGNING_KEY
 //   update manifest <program> <version> <channel> <out>   a manifest and its .sig, by $UPDATE_SIGNING_KEY ("-": no channel)
 //   update verify <manifest> <channel>                    a manifest and its .sig, checked with the product's key
+//   update manifest-dmg <dmg> <version> <channel> <out>   a disk image manifest and its .sig, by the same update key
+//   update verify-dmg <manifest> <dmg> <version> <channel>  checks the signed manifest and disk image bytes
 // update_earlier is the release step of a product that changed its name: its program and manifest in the earlier feed.
 
 #import "std:crypto"
 fmt :: #import "std:format"
+#import "std:memory"
 #import "std:os"
 filepath :: #import "std:path"
 #import "std:strings"
@@ -37,8 +40,13 @@ update_command :: proc(product: update.Product, args: []string) -> cli.Exit {
 		return update_done(update_manifest(product, args[1], args[2], args[3] == "-" ?"": args[3], args[4]))
 	case what == "verify" && len(args) == 3:
 		return update_done(update_verify(product, args[1], args[2] == "-" ?"": args[2]))
+	case what == "manifest-dmg" && len(args) == 5:
+		return update_done(update_manifest_image(product, args[1], args[2], args[3] == "-" ?"": args[3], args[4]))
+	case what == "verify-dmg" && len(args) == 5:
+		return update_done(update_verify_image(product, args[1], args[2], args[3], args[4] == "-" ?"": args[4]))
 	}
-	_ = os.write_standard_error("update: keygen <file> | pubkey | manifest <program> <version> <channel|-> <out.json> | verify <manifest.json> <channel|->\n")
+	_ = os.write_standard_error("update: keygen <file> | pubkey | manifest <program> <version> <channel|-> <out.json> | verify <manifest.json> <channel|->\n" +
+		"        manifest-dmg <dmg> <version> <channel|-> <out.json> | verify-dmg <manifest.json> <dmg> <version> <channel|->\n")
 	return .Usage
 }
 
@@ -63,13 +71,90 @@ update_manifest :: proc(product: update.Product, program, version, channel, out:
 
 	if platform == "" { return fmt.temp("{} is not named as the program of a release of {}", program, version) }
 	data     := os.read_entire_file(program, context.temp_allocator) or { return fmt.temp("cannot read {}", program) }
-	y, m, d  := time.date(time.instant_now())
-	manifest := update.manifest_of(product, data, {.version, .platform, .channel, published = fmt.temp("{:04d}-{:02d}-{:02d}", y, int(m), d)}, context.temp_allocator)
+	manifest := publication_manifest(product, data, version, platform, channel)
 	bytes    := update.manifest_bytes(product, manifest, context.temp_allocator)
 	sig      := update.sign(product, seed, bytes, context.temp_allocator) or { return "cannot sign" }
+	return write_update_files(out, bytes, sig, manifest)
+}
+
+@(private = "file")
+publication_manifest :: proc(product: update.Product, data: []byte, version, platform, channel: string) -> update.Manifest {
+	year, month, day := time.date(time.instant_now())
+	return update.manifest_of(product, data, {.version, .platform, .channel,
+			published = fmt.temp("{:04d}-{:02d}-{:02d}", year, int(month), day)}, context.temp_allocator)
+}
+
+@(private = "file")
+write_update_files :: proc(out: string, bytes: []byte, sig: string, manifest: update.Manifest) -> string {
 	if os.write_entire_file(out, bytes) != .None { return fmt.temp("cannot write {}", out) }
 	if os.write_entire_file(fmt.temp("{}.sig", out), transmute([]u8) sig) != .None { return "cannot write the signature" }
-	_ = os.write_standard_output(fmt.temp("{}: {} {}, {} bytes\n", out, platform, version, len(data)))
+	_ = os.write_standard_output(fmt.temp("{}: {} {}, {} bytes\n", out, manifest.platform, manifest.version, manifest.size))
+	return ""
+}
+
+@(private = "file")
+image_names_error :: proc(product: update.Product, file, image, version, channel: string) -> string {
+	if !update.version_valid(version) do return update.error_text(.Bad_Version)
+	platform       := update.PLATFORM_MACOS_ARM64
+	expected_image := update.expected_file_name(product, version, platform, context.temp_allocator)
+	if filepath.base_name(image) != expected_image do return fmt.temp("{} must be named {}", image, expected_image)
+	expected_manifest := update.manifest_name(platform, channel, context.temp_allocator)
+	if filepath.base_name(file) != expected_manifest do return fmt.temp("{} must be named {}", file, expected_manifest)
+	return ""
+}
+
+// Bound each file before allocation, then read exactly that size from the same handle.
+@(private = "file")
+read_update_file :: proc(path: string, minimum, maximum: i64) -> (data: []byte, why: string) {
+	info := os.lstat(path, Allocator {}) or { return nil, fmt.temp("cannot inspect {}", path) }
+	if info.type != .Regular do return nil, fmt.temp("{} is not a regular file", path)
+	file := os.open(path) or { return nil, fmt.temp("cannot open {}", path) }
+	defer _ = os.close(file)
+	size := os.file_size(file) or { return nil, fmt.temp("cannot determine the size of {}", path) }
+	if size < minimum || size > maximum do return nil, fmt.temp("{} must be {} to {} bytes", path, minimum, maximum)
+	data = memory.make_slice_non_zeroed(byte, int(size), context.temp_allocator) or { return nil, fmt.temp("cannot allocate a buffer for {}", path) }
+
+	for offset := 0; offset < len(data); {
+		count := os.read(file, data[offset:]) or { return nil, fmt.temp("cannot read {}", path) }
+		if count <= 0 do return nil, fmt.temp("{} ended early", path)
+		offset += count
+	}
+
+	after := os.file_size(file) or { return nil, fmt.temp("cannot recheck the size of {}", path) }
+	if after != size do return nil, fmt.temp("the size of {} changed during the read", path)
+	return data, ""
+}
+
+@(private = "file")
+update_manifest_image :: proc(product: update.Product, image, version, channel, out: string) -> string {
+	if why := image_names_error(product, out, image, version, channel); why != "" do return why
+	data, why := read_update_file(image, update.MIN_BINARY, update.payload_size_limit(product))
+	if why != "" do return why
+	platform := update.PLATFORM_MACOS_ARM64
+	if !update.is_payload(data, platform) do return update.error_text(.Bad_Disk_Image)
+	seed     := update_seed() or { return fmt.temp("no update key in {}", UPDATE_KEY_ENV) }
+	manifest := publication_manifest(product, data, version, platform, channel)
+	bytes    := update.manifest_bytes(product, manifest, context.temp_allocator)
+	sig      := update.sign(product, seed, bytes, context.temp_allocator) or { return "cannot sign" }
+	// Refuse a key or manifest that this product cannot verify before writing either output.
+	_ = update.verify(product, bytes, sig, { .platform, .channel }, context.temp_allocator) or err { return update.error_text(err) }
+	return write_update_files(out, bytes, sig, manifest)
+}
+
+@(private = "file")
+update_verify_image :: proc(product: update.Product, file, image, version, channel: string) -> string {
+	if why := image_names_error(product, file, image, version, channel); why != "" do return why
+	bytes, why := read_update_file(file, 1, update.MAX_MANIFEST)
+	if why != "" do return why
+	sig, sig_error := read_update_file(fmt.temp("{}.sig", file), 1, update.MAX_SIGNATURE_TEXT)
+	if sig_error != "" do return sig_error
+	manifest := update.verify(product, bytes, string(sig), {platform = update.PLATFORM_MACOS_ARM64, .channel},
+		context.temp_allocator) or err { return update.error_text(err) }
+	if manifest.version != version do return update.error_text(.Version_Mismatch)
+	data, image_error := read_update_file(image, manifest.size, manifest.size)
+	if image_error != "" do return image_error
+	update.check_binary(manifest, data) or err { return update.error_text(err) }
+	_ = os.write_standard_output(fmt.temp("good: {} {}\n", manifest.version, manifest.file))
 	return ""
 }
 

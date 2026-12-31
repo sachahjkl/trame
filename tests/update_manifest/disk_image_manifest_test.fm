@@ -1,0 +1,167 @@
+#module update_manifest
+
+endian :: #import "std:bytes"
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+signing :: #import "trame:signing"
+#import "trame:update"
+#import "trame:cli"
+#import "trame:toolbox"
+fixture :: #import "trame:testkit/update_fixture"
+
+@(test)
+disk_image_manifest_binds_the_release_and_its_bytes :: proc(t: ^testing.T) {
+	platform := update.PLATFORM_MACOS_ARM64
+	seed     := transmute([]byte) string(fixture.TEST_SEED)
+	public   := signing.public_key_of(seed, context.temp_allocator) or_else ""
+	product  := update.Product {name = "app", public_key = public, sign_context = "app-update-v1\n"}
+	data     := fixture.disk_image()
+	if !testing.expect(t, len(data) == update.MIN_BINARY) do return
+	testing.expect(t, update.is_payload(data, platform), "the v4 UDIF container is recognized")
+	testing.expect(t, !update.is_program(data, platform), "the disk image is not a standalone program")
+	offer     := update.manifest_of(product, data, {version = "1.2.3", .platform, channel = "stable"}, context.temp_allocator)
+	bytes     := update.manifest_bytes(product, offer, context.temp_allocator)
+	signature := update.sign(product, seed, bytes, context.temp_allocator) or_else ""
+	target    := update.Release_Target {.platform, channel = "stable", current = "1.2.2", announced = "1.2.3"}
+	manifest, error := update.check_release(product, bytes, signature, target, context.temp_allocator)
+	testing.expect_value(t, error, update.Error.None)
+	testing.expect_value(t, manifest.file, "app-1.2.3-macos-arm64.dmg")
+	_, unsigned := update.check_release(product, bytes, "", target, context.temp_allocator, require_signature = false)
+	testing.expect_value(t, unsigned, update.Error.Bad_Encoding)
+	testing.expect_value(t, update.check_binary(manifest, data), update.Error.None)
+	data[0] = 1
+	testing.expect_value(t, update.check_binary(manifest, data), update.Error.Hash_Mismatch)
+	testing.expect_value(t, update.check_binary(manifest, data[1:]), update.Error.Size_Mismatch)
+	target.announced  = "1.2.4"
+	_, wrong_version := update.check_release(product, bytes, signature, target, context.temp_allocator)
+	testing.expect_value(t, wrong_version, update.Error.Version_Mismatch)
+	target.channel    = ""
+	_, wrong_channel := update.verify(product, bytes, signature, target, context.temp_allocator)
+	testing.expect_value(t, wrong_channel, update.Error.Wrong_Channel)
+	target.channel     = "stable"
+	target.platform    = update.PLATFORM_LINUX_X64
+	_, wrong_platform := update.verify(product, bytes, signature, target, context.temp_allocator)
+	testing.expect_value(t, wrong_platform, update.Error.Wrong_Platform)
+
+	trailer := data[len(data) - fixture.TRAILER_SIZE:]
+	_        = endian.put_u64(trailer[fixture.XML_LENGTH_FIELD:], ~u64(0), .Big)
+	invalid := update.manifest_of(product, data, offer, context.temp_allocator)
+	testing.expect_value(t, update.check_binary(invalid, data), update.Error.Bad_Disk_Image)
+}
+
+@(test)
+disk_image_manifest_refuses_incorrect_signed_fields :: proc(t: ^testing.T) {
+	seed      := transmute([]byte) string(fixture.TEST_SEED)
+	public    := signing.public_key_of(seed, context.temp_allocator) or_else ""
+	product   := update.Product {name = "app", public_key = public, sign_context = "app-update-v1\n"}
+	platform  := update.PLATFORM_MACOS_ARM64
+	offer     := update.manifest_of(product, fixture.disk_image(), {version = "1.2.3", .platform}, context.temp_allocator)
+	bytes     := update.manifest_bytes(product, offer, context.temp_allocator)
+	signature := update.sign(product, seed, bytes, context.temp_allocator) or_else ""
+	target    := update.Release_Target {.platform}
+	Change :: struct {
+		before, after: string,
+		result:        update.Error,
+	}
+
+	for change in ([]Change {
+			{`"schema":1`, `"schema":2`, .Wrong_Schema},
+			{`"file":"app-1.2.3-macos-arm64.dmg"`, `"file":"../app-1.2.3-macos-arm64.dmg"`, .Bad_File_Name},
+			{`"version":"1.2.3"`, `"version":"1.2.3-beta"`, .Bad_Version},
+			{`"version":"1.2.3"`, `"channel":null,"version":"1.2.3"`, .Wrong_Channel},
+			{`"sha256":"`, `"sha256":"z`, .Bad_Hash},
+			{fmt.temp(`"size":{}`, offer.size), `"size":0`, .Bad_Size},
+		}) {
+		altered     := strings.replace(string(bytes), change.before, change.after, 1, context.temp_allocator) or_else ""
+		_, unsigned := update.verify(product, transmute([]byte) altered, signature, target, context.temp_allocator)
+		testing.expect_value(t, unsigned, update.Error.Bad_Signature)
+		altered_sig := update.sign(product, seed, transmute([]byte) altered, context.temp_allocator) or_else ""
+		_, signed   := update.verify(product, transmute([]byte) altered, altered_sig, target, context.temp_allocator)
+		testing.expect_value(t, signed, change.result)
+	}
+}
+
+@(test)
+disk_image_release_commands_on_the_publish_host :: proc(t: ^testing.T) {
+	seed    := transmute([]byte) string(fixture.TEST_SEED)
+	public  := signing.public_key_of(seed, context.temp_allocator) or_else ""
+	product := update.Product {name = "app", public_key = public, sign_context = "app-update-v1\n"}
+	version := "1.2.3"
+	directory := os.make_directory_temp("", "trame-update-release-*", context.temp_allocator) or {
+		testing.expect(t, false, "cannot make the release test directory")
+		return
+	}
+	defer _ = os.remove_all(directory)
+	key := signing.key_encode(seed, context.temp_allocator)
+	defer _ = os.unset_env(toolbox.UPDATE_KEY_ENV)
+
+	image := fmt.temp("{}/app-1.2.3-macos-arm64.dmg", directory)
+	data  := fixture.disk_image()
+	if !testing.expect(t, len(data) == update.MIN_BINARY) do return
+	testing.expect_value(t, os.write_entire_file(image, data), os.Error.None)
+
+	for entry in ([][2]string { { "-", "update-macos-arm64.json" }, { "stable", "update-macos-arm64-stable.json" } }) {
+		channel, name := entry[0], entry[1]
+		out := fmt.temp("{}/{}", directory, name)
+		testing.expect_value(t, os.set_env(toolbox.UPDATE_KEY_ENV, key), os.Error.None)
+		testing.expect_value(t, toolbox.update_command(product, {"manifest-dmg", image, version, channel, out}), cli.Exit.Done)
+		testing.expect_value(t, os.unset_env(toolbox.UPDATE_KEY_ENV), os.Error.None)
+		testing.expect_value(t, toolbox.update_command(product, {"verify-dmg", out, image, version, channel}), cli.Exit.Done)
+		testing.expect_value(t, toolbox.update_command(product, {"verify", out, channel}), cli.Exit.Failed)
+
+		sig_path := fmt.temp("{}.sig", out)
+		sig      := os.read_entire_file(sig_path, context.temp_allocator) or_else nil
+		testing.expect_value(t, os.write_entire_file(sig_path, transmute([]byte) "bad!"), os.Error.None)
+		testing.expect_value(t, toolbox.update_command(product, {"verify-dmg", out, image, version, channel}), cli.Exit.Failed)
+		testing.expect_value(t, os.write_entire_file(sig_path, sig), os.Error.None)
+
+		data[0] = 1
+		testing.expect_value(t, os.write_entire_file(image, data), os.Error.None)
+		testing.expect_value(t, toolbox.update_command(product, {"verify-dmg", out, image, version, channel}), cli.Exit.Failed)
+		data[0] = 0
+		testing.expect_value(t, os.write_entire_file(image, data), os.Error.None)
+	}
+
+	out         := fmt.temp("{}/update-macos-arm64.json", directory)
+	stable_out  := fmt.temp("{}/update-macos-arm64-stable.json", directory)
+	later_image := fmt.temp("{}/app-1.2.4-macos-arm64.dmg", directory)
+	testing.expect_value(t, os.write_entire_file(later_image, data), os.Error.None)
+	testing.expect_value(t, toolbox.update_command(product, {"verify-dmg", out, later_image, "1.2.4", "-"}), cli.Exit.Failed)
+	testing.expect_value(t, toolbox.update_command(product, {"verify-dmg", stable_out, image, version, "-"}), cli.Exit.Failed)
+	testing.expect_value(t, toolbox.update_command(product, {"manifest", image, version, "-", out}), cli.Exit.Failed)
+	testing.expect_value(t, toolbox.update_command(product, {"manifest-dmg", image, "1.2.3-rc1", "-", out}), cli.Exit.Failed)
+
+	limited := product
+	limited.max_binary = i64(update.MIN_BINARY) - 1
+	testing.expect_value(t, toolbox.update_command(limited, {"verify-dmg", out, image, version, "-"}), cli.Exit.Failed)
+	testing.expect_value(t, toolbox.update_command(limited, {"manifest-dmg", image, version, "-", out}), cli.Exit.Failed)
+	testing.expect_value(t, os.write_entire_file(image, data[:len(data) - 1]), os.Error.None)
+	testing.expect_value(t, toolbox.update_command(product, {"manifest-dmg", image, version, "-", out}), cli.Exit.Failed)
+	copy(data[len(data) - fixture.TRAILER_SIZE:], "junk")
+	testing.expect_value(t, os.write_entire_file(image, data), os.Error.None)
+	testing.expect_value(t, toolbox.update_command(product, {"manifest-dmg", image, version, "-", out}), cli.Exit.Failed)
+
+	testing.expect_value(t, os.write_entire_file(image, fixture.disk_image()), os.Error.None)
+	other_out  := fmt.temp("{}/update-macos-arm64-preview.json", directory)
+	wrong_seed := transmute([]byte) string(fixture.OTHER_SEED)
+	testing.expect_value(t, os.set_env(toolbox.UPDATE_KEY_ENV, signing.key_encode(wrong_seed, context.temp_allocator)), os.Error.None)
+	testing.expect_value(t, toolbox.update_command(product, {"manifest-dmg", image, version, "preview", other_out}), cli.Exit.Failed)
+	testing.expect(t, !os.exists(other_out), "the wrong key must not publish a manifest")
+	testing.expect(t, !os.exists(fmt.temp("{}.sig", other_out)), "the wrong key must not publish a signature")
+
+	testing.expect_value(t, os.set_env(toolbox.UPDATE_KEY_ENV, key), os.Error.None)
+
+	for entry in ([][3]string {
+			{"app-1.2.3-linux-x64", "update-linux-x64.json", "\x7fELF"},
+			{"app-1.2.3-windows-x64.exe", "update-windows-x64.json", "MZ"},
+		}) {
+		program  := fmt.temp("{}/{}", directory, entry[0])
+		manifest := fmt.temp("{}/{}", directory, entry[1])
+		copy(data, entry[2])
+		testing.expect_value(t, os.write_entire_file(program, data), os.Error.None)
+		testing.expect_value(t, toolbox.update_command(product, {"manifest", program, version, "-", manifest}), cli.Exit.Done)
+		testing.expect_value(t, toolbox.update_command(product, {"verify", manifest, "-"}), cli.Exit.Done)
+	}
+}

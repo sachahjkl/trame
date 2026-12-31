@@ -65,6 +65,7 @@ and its memory, the views, the texts in the user's language.
 - [infrastructure/site-check.md](infrastructure/site-check.md): check the published files and wait for gallery transitions.
 - [infrastructure/site-release.md](infrastructure/site-release.md): isolate the Pages release lookup from public download checks.
 - [infrastructure/prepare-release.md](infrastructure/prepare-release.md): keep the tag local until branch CI verifies the release commit.
+- [infrastructure/macos-update-publication.md](infrastructure/macos-update-publication.md): carry the verified disk image into the product's signed update feed.
 - [infrastructure/downloads.md](infrastructure/downloads.md): choose a desktop download without hiding the other files.
 - [infrastructure/third-party-notices.md](infrastructure/third-party-notices.md): match Cargo dependency graphs to the builds that share a notice file.
 
@@ -76,6 +77,7 @@ and its memory, the views, the texts in the user's language.
 - [infrastructure/offscreen-state.md](infrastructure/offscreen-state.md): immediate window state and restoration without a window server.
 
 - [infrastructure/macos.md](infrastructure/macos.md): AppKit events, Metal surfaces and the installed application test.
+- [infrastructure/bundle-update.md](infrastructure/bundle-update.md): verify and atomically replace a Mac application.
 - [features/store-access.md](features/store-access.md): read a verified, current Mac App Store entitlement on a worker.
 
 - [features/rich-paint.md](features/rich-paint.md): bounded reuse of positioned glyphs for visible rich text.
@@ -244,6 +246,7 @@ and its memory, the views, the texts in the user's language.
 - [features/chores.md](features/chores.md): the process's pool of chores (`ui.chores`, `ui.chores_stop`): a stop retires the running pool and the next use starts another (a second app in the same process got no answer), why a retired pool's struct is never freed; refused: a pool per State, a count of owners
 - [features/child-processes.md](features/child-processes.md): other programs started and run (`process.start`, `run`, `pipe`): one lock for the process around the spawn only (Linux's fork, Windows' inheritable handles), pipes inheritable only while their own child starts, the output and the error read at once and the input on a thread; refused: a lock per caller, the lock around the wait, `os.process_exec`, a timeout option
 - [features/updates.md](features/updates.md): a program's updates around its Updater (`prefs_page.Updates`): why in `prefs_page` and not `update`, update.auto read at each follow, the installed copy's manifest on a chore and why not on the updater's thread, once per version
+- [features/disk-image-manifests.md](features/disk-image-manifests.md): sign and verify a Mac update on the release host.
 - [features/quit.md](features/quit.md): a running program closed before its install: `--status`'s `quit: yes`, `--quit` through the single instance (`instance.MESSAGE_QUIT`), then the processes of the installed file ended (`process.processes_of`); why the installed copy is asked and not the new file, why by full path and never by name
 - [features/secrets.md](features/secrets.md): a secret sealed for the user's account (`trame:secrets`): DPAPI on Windows, the Secret Service on Linux; why a field with a mark and a version, why the Linux field names its item, why a locked keyring is no store, why the program decides what to do without a store; refused: a key of our own, libsecret, a cache of the service's state in the toolkit
 - [features/log-view.md](features/log-view.md): bounded worker snapshots, selection and following either edge.

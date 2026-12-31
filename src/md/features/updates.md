@@ -51,10 +51,30 @@ them are `prefs_page`'s already, and `update` stays a package with no interface.
   child's working directory outside the install folder and strips only the installer-added
   `__COMPAT_LAYER=DetectorsAppHealth` token while keeping user compatibility layers.
 
+## Installed Mac bundles
+
+The worker checks the same signed release manifest and streams the exact DMG it names.
+It accepts only the native arm64 feed. The signed size and digest cover the whole DMG.
+The installer checks the complete staged application before it exchanges that bundle with the installed one.
+
+The running Mach-O must be the canonical executable in a direct application bundle under
+`/Applications` or the current user's `Applications` folder. A symlink does not select an installation.
+The kernel's mapped executable identity protects a process that started before another instance exchanged the bundle.
+Require an unelevated, unsandboxed process, a bundle owned by that account and a writable local Applications folder.
+These rules exclude development binaries, package-managed or administrator-owned copies, mounted images and App Translocation.
+
+Only placement takes the persistent sibling file lock. Check the installation again under that lock before staging.
+Retain the lock until the installer has exchanged the bundle or returned an error. Never remove the lock file:
+an instance with an open descriptor can still hold it. No startup or shutdown cleanup touches the installed bundle.
+
+The worker reports `Installed` after the exchange. The next normal launch runs the complete new bundle.
+An executable-only candidate cannot preserve the application's signature and resources.
+Mac therefore uses normal restart even if the caller requests a live handoff.
+
 ## Live handoff
 
-The regular updater installs a signed executable. An application that supports a live handoff asks the same updater
-to stage it instead. The download and the signed manifest checks are the same in both modes. Update feeds carry raw
+On Windows and Linux the regular updater installs a signed executable. A live handoff asks the same updater to stage it.
+The download and the signed manifest checks are the same in both modes. Update feeds carry raw
 executables. A release archive belongs to the manual install path and never supplies a live candidate.
 
 The installed executable keeps its name until the application reports readiness. The candidate runs from a separate

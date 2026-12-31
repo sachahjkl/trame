@@ -77,6 +77,16 @@ Build the Host test binary with `-D TRAME_DARWIN_DESKTOP_TEST=true` to enable of
 After building the native text library, run `./build/trame desktop_tests vt` on the same runner.
 It builds the arm64 Ghostty archive and runs the terminal emulation tests against it.
 
+Use `trame:testkit/update_fixture` to test a product's release commands without mounting a disk image.
+`disk_image()` returns a fresh synthetic UDIF container in temporary memory. Use the public test seeds only for fixtures.
+The container has no mountable filesystem.
+
+After packaging Hello, run `./build/trame desktop_tests update` on the same runner.
+The test reopens the private installation with `setup.launch` after each refused update and after the signed update.
+The reopened copy reports its executable path, bundle identifier, version, received argument and LaunchServices parent.
+A direct launch with the same arguments fails this check. The new copy reports only after WindowServer shows Hello.
+The test also opens the installed bundle explicitly, checks the visible window and requires a normal exit.
+
 ## Find copied procedures
 
 Run `./build/trame hygiene` before committing a change to the toolkit or its tools.

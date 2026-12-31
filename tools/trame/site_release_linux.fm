@@ -14,13 +14,13 @@ fmt :: #import "std:format"
 #import "std:text/ascii"
 
 Site_Download :: struct {
-	platform, file, checksum, bundle, executable, manifest: string,
+	platform, file, checksum, bundle, payload, manifest: string,
 	public_checksum: bool,
 }
 
 Site_Release :: struct {
 	version, prefix, channel: string,
-	downloads: [len(update.PLATFORMS) + 1]Site_Download, // The disk image has no update platform.
+	downloads: [len(update.PLATFORMS) + 1]Site_Download, // The disk image is not a standalone program.
 }
 
 site_release_plan :: proc(repository, format, changes: string) -> (plan: Site_Release, why: string) {
@@ -53,30 +53,34 @@ site_release_plan :: proc(repository, format, changes: string) -> (plan: Site_Re
 		windows      := platform == update.PLATFORM_WINDOWS_X64
 		item         := &plan.downloads[index]
 		item.platform = platform
-		item.executable = update.expected_file_name({.name}, plan.version, platform, context.temp_allocator)
-		item.manifest   = update.manifest_name(platform, plan.channel, context.temp_allocator)
-		stem := strings.trim_suffix(item.executable, ".exe")
+		item.payload  = update.expected_file_name({.name}, plan.version, platform, context.temp_allocator)
+		item.manifest = update.manifest_name(platform, plan.channel, context.temp_allocator)
+		stem         := strings.trim_suffix(item.payload, ".exe")
 		switch format {
 		case "archives":
 			item.file     = fmt.temp("{}{}", stem, windows ?".zip": ".tar.gz")
 			item.checksum = fmt.temp("{}.sha256", item.file)
 		case "installers":
-			item.file     = item.executable
+			item.file     = item.payload
 			item.checksum = fmt.temp("{}.sha256", item.file)
 			item.bundle   = fmt.temp("{}.json", stem)
 		case "channels", "windows-update":
-			item.file     = windows ?item.executable: fmt.temp("{}.tar.gz", stem)
+			item.file     = windows ?item.payload: fmt.temp("{}.tar.gz", stem)
 			item.checksum = "SHA256SUMS.txt"
 			if !windows && format == "windows-update" {
 				item.checksum = "SHA256SUMS-linux.txt"
-				item.executable, item.manifest = "", ""
+				item.payload, item.manifest = "", ""
 			}
 		case: return {}, "unknown release format"
 		}
 	}
 
-	image := fmt.temp("{}-{}-macos-arm64.dmg", name, plan.version)
-	plan.downloads[len(update.PLATFORMS)] = {file = image, checksum = fmt.temp("{}.sha256", image), public_checksum = true}
+	platform := update.PLATFORM_MACOS_ARM64
+	image    := update.expected_file_name({.name}, plan.version, platform, context.temp_allocator)
+	plan.downloads[len(update.PLATFORMS)] = {
+		.platform, file = image, checksum = fmt.temp("{}.sha256", image), payload = image,
+		manifest = update.manifest_name(platform, plan.channel, context.temp_allocator), public_checksum = true,
+	}
 	return plan, ""
 }
 
@@ -181,7 +185,7 @@ site_release_page :: proc(plan: Site_Release, html: string) -> string {
 		basename  := path[strings.last_index_byte(path, '/') + 1:]
 		if !ascii.contains_fold(path, "/releases/download/") && !ascii.contains_fold(path, "/releases/latest/download/") &&
 		!ascii.has_suffix_fold(basename, ".sha256") && !ascii.has_prefix_fold(basename, "SHA256SUMS") &&
-		!ascii.has_suffix_fold(basename, ".dmg") do continue
+		!ascii.has_suffix_fold(basename, ".dmg") && !ascii.has_prefix_fold(basename, "update-macos-arm64") do continue
 
 		matched := false
 
@@ -281,19 +285,16 @@ site_release_assets :: proc(plan: Site_Release, response: string) -> (assets: Si
 	for item in plan.downloads {
 		signature := item.manifest == "" ?"": fmt.temp("{}.sig", item.manifest)
 
-		for name in ([]string { item.file, item.checksum, item.bundle, item.executable, item.manifest, signature }) {
+		for name in ([]string { item.file, item.checksum, item.bundle, item.payload, item.manifest, signature }) {
 			if name == "" do continue
-			if _, valid := site_asset(assets, name); !valid do return {}, false, fmt.temp("missing or invalid upload: {}", name)
+			asset, valid := site_asset(assets, name)
+			if !valid do return {}, false, fmt.temp("missing or invalid upload: {}", name)
+			if item.platform == update.PLATFORM_MACOS_ARM64 && asset.url != fmt.temp("{}{}", plan.prefix, name) {
+				return {}, false, fmt.temp("unexpected GitHub download URL for {}", name)
+			}
 		}
 
 		if item.public_checksum {
-			for name in ([]string { item.file, item.checksum }) {
-				asset := site_asset(assets, name) or_else {}
-				if asset.url != fmt.temp("{}{}", plan.prefix, name) {
-					return {}, false, fmt.temp("unexpected GitHub download URL for {}", name)
-				}
-			}
-
 			image    := site_asset(assets, item.file) or_else {}
 			checksum := site_asset(assets, item.checksum) or_else {}
 			if checksum.size != i64(len(site_checksum_line(item.file, image.digest))) {
@@ -305,22 +306,26 @@ site_release_assets :: proc(plan: Site_Release, response: string) -> (assets: Si
 	return assets, false, ""
 }
 
-site_signed_file :: proc(plan: Site_Release, item: Site_Download, executable: Site_Asset, data: string) -> string {
+site_signed_file :: proc(plan: Site_Release, item: Site_Download, payload: Site_Asset, data: string) -> string {
 	value, err := json.parse(data, allocator = context.temp_allocator)
 	if err.kind != .None do return "invalid signed JSON"
 	size, _ := (json.get(value, "size") or_else nil).(json.Integer)
 	if json.text(value, "version") != plan.version || json.text(value, "platform") != item.platform ||
-	json.text(value, "file") != item.executable || json.text(value, "channel") != plan.channel ||
-	size != executable.size || json.text(value, "sha256") != executable.digest {
-		return fmt.temp("signed manifest does not match {}", item.executable)
+	json.text(value, "file") != item.payload || json.text(value, "channel") != plan.channel ||
+	size != payload.size || json.text(value, "sha256") != payload.digest {
+		return fmt.temp("signed manifest does not match {}", item.payload)
 	}
 	return ""
 }
 
-site_verify_command :: proc(tool, path, platform, channel: string, windows_only: bool) -> []string {
-	command := []string {tool, "update", "verify", path, channel == "" ?"-": channel}
-	if windows_only {
-		command = []string {tool, "update", "verify", "-Manifest", path, "-Sig", fmt.temp("{}.sig", path), "-Platform", platform}
+site_verify_command :: proc(plan: Site_Release, item: Site_Download, tool, dir: string, windows_only: bool) -> []string {
+	path    := join({dir, item.manifest})
+	channel := plan.channel == "" ?"-": plan.channel
+	command := []string {tool, "update", "verify", path, channel}
+	if item.platform == update.PLATFORM_MACOS_ARM64 {
+		command = []string {tool, "update", "verify-dmg", path, join({dir, item.payload}), plan.version, channel}
+	} else if windows_only {
+		command = []string {tool, "update", "verify", "-Manifest", path, "-Sig", fmt.temp("{}.sig", path), "-Platform", item.platform}
 	}
 	return slice.clone(command, context.temp_allocator) or_else nil
 }
@@ -420,10 +425,13 @@ run_site_release :: proc(args: []string) -> string {
 	defer _ = os.remove_all(dir)
 
 	for item in plan.downloads {
-		url := fmt.temp("{}{}", plan.prefix, item.file)
-		status, head_code := toolbox.capture({"curl", "-q", "-fsSLI", "--proto", "=https", "--max-time", SITE_REQUEST_SECONDS, "-o", "/dev/null", "-w", "%{response_code}", url})
-		if head_code != 0 || status != "200" do return fmt.temp("public HEAD failed for {} (HTTP {})", url, status)
-		// Tower's three checksum lines fit in less than 1 KiB. Allow longer release names.
+		url        := fmt.temp("{}{}", plan.prefix, item.file)
+		disk_image := item.platform == update.PLATFORM_MACOS_ARM64
+		if !disk_image {
+			status, head_code := toolbox.capture({"curl", "-q", "-fsSLI", "--proto", "=https", "--max-time", SITE_REQUEST_SECONDS, "-o", "/dev/null", "-w", "%{response_code}", url})
+			if head_code != 0 || status != "200" do return fmt.temp("public HEAD failed for {} (HTTP {})", url, status)
+		}
+		// Allow longer release names in Tower's shared checksum file.
 		MAX_CHECKSUM_BYTES :: 4096
 		sums, sum_error := site_small_file(assets, plan.prefix, dir, item.checksum, MAX_CHECKSUM_BYTES)
 		if sum_error != "" do return sum_error
@@ -435,12 +443,18 @@ run_site_release :: proc(args: []string) -> string {
 		if manifest_error != "" do return manifest_error
 		_, signature_error := site_small_file(assets, plan.prefix, dir, fmt.temp("{}.sig", item.manifest), update.MAX_SIGNATURE_TEXT)
 		if signature_error != "" do return signature_error
-		path := join({dir, item.manifest})
+		payload := site_asset(assets, item.payload) or { return fmt.temp("missing {}", item.payload) }
+		if problem := site_signed_file(plan, item, payload, manifest); problem != "" do return problem
 
-		_, verify_code := toolbox.capture(site_verify_command(tool, path, item.platform, plan.channel, format == "windows-update"))
-		if verify_code != 0 do return fmt.temp("signature verification failed for {}", item.manifest)
-		executable := site_asset(assets, item.executable) or { return fmt.temp("missing {}", item.executable) }
-		if problem := site_signed_file(plan, item, executable, manifest); problem != "" do return problem
+		if disk_image {
+			image := join({dir, item.payload})
+			status, code := toolbox.capture({"curl", "-q", "-fsSL", "--proto", "=https", "--max-time", SITE_REQUEST_SECONDS,
+					"--max-filesize", fmt.temp("{}", payload.size), "-o", image, "-w", "%{response_code}", url})
+			if code != 0 || status != "200" do return fmt.temp("public GET failed for {} (HTTP {})", url, status)
+		}
+
+		detail, verify_code := toolbox.capture(site_verify_command(plan, item, tool, dir, format == "windows-update"))
+		if verify_code != 0 do return fmt.temp("update verification failed for {}: {}", item.manifest, strings.trim_space(detail))
 	}
 
 	fmt.println("ready")

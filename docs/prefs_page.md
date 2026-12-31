@@ -615,7 +615,6 @@ prefs_page.updates_start(&app.updates, {
 if changed, st := prefs_page.updates_follow(&app.updates); changed {
     host.host_settle(&app.main)                                    // the badge and the settings show the new state
     if words, bad := update.notice(st); words != "" { say(app, bad, words) }
-    if st.phase == .Installed && !app.visible { restart(app) }    // host.restart_after_exit(&p), then quit
 }
 prefs_page.updates_stop(&app.updates)   // at the end, before the windows go
 ```
@@ -630,6 +629,10 @@ prefs_page.updates_stop(&app.updates)   // at the end, before the windows go
   a chore of `o.state`; a failure goes to the log).
 - `u.updater` is what `Page_Options.updater` and `update_badge` take; `u.folder` is the folder read (a program that reads
   more files of its release there).
+
+On macOS, the updater checks bundle eligibility on its worker. Pass no setup state if the app has no setup page.
+The settings and badge offer restart only in `.Installed`. Keep that condition in custom commands too.
+Restart only at the user's request. Release the app's single instance before `host.program_end` or `setup.launch`.
 
 ## The update in the status bar
 

@@ -93,17 +93,36 @@ Verify the signed release source first. Pass these inputs:
   The name must match the repository name, ignoring case.
 - `version`: the verified release version, in `x.y.z` form with no `v` prefix.
 - `commit`: the verified source's full lowercase commit SHA. The default is `github.sha`.
+- `branch`: `master` by default, or `main`. For Tower, use `release/<version>` when publishing before master advances.
+- `artifact`: the exact CI artifact name. The default is `<repo>-darwin-arm64`.
+  Use up to 128 ASCII letters, digits, periods, underscores or hyphens. Start with a letter or digit.
 
-The latest `darwin.yml` master push for that commit must have succeeded.
-It must provide one unexpired `<repo>-darwin-arm64` artifact for its current attempt.
+The latest `darwin.yml` push for that commit and branch must have succeeded.
+It must provide one unexpired artifact with the selected name for its current attempt.
 For a rerun, an artifact created in the same second as the attempt started cannot establish its origin and is rejected.
 The action checks the archive's size and digest, its single member, and the disk image's UDIF footer marker.
 It does not mount the image or repeat its installation test.
 The caller supplies the version used in the filename.
 
-Use the `directory` output as the path for `actions/upload-artifact`. It contains only the disk image and its checksum,
-with the names listed below. Use the `run-id` and `artifact-id` outputs to identify the source in GitHub Actions.
-Publish the two files from a separate job with release write access.
+The `directory` output contains the disk image and its checksum, with the names listed below.
+Use the `run-id` and `artifact-id` outputs to identify the source in GitHub Actions.
+For integrated updates, sign the manifest in that directory before uploading the release assets.
+
+## Sign the macOS update manifest
+
+On Ubuntu, use `<owner>/trame/.github/actions/sign-macos-update@<commit-sha>`.
+Compile the product tool before this step. Pass these inputs:
+
+- `tool`: the path to the executable in the application checkout, for example `./build/classeurtool`.
+- `directory`: the absolute `directory` output of `prepare-macos-download`.
+- `version`: the same version passed to `prepare-macos-download`.
+- `channel`: `-` for a feed with no channel, or the channel name. For Tower's stable feed, use `stable`.
+  Channel names use up to 64 lowercase ASCII letters or digits, with single hyphens between groups.
+
+Set `UPDATE_SIGNING_KEY` in the environment of this step only.
+The action writes `update-macos-arm64.json` and `update-macos-arm64.json.sig` in the given directory.
+For a named channel, it adds `-<channel>` before `.json` in both names.
+Publish the verified pair with the disk image and checksum.
 
 ## The Pages release gate
 
@@ -117,9 +136,11 @@ Each page must also link to these two assets at `https://github.com/<owner>/<rep
 - `<repo>-<version>-macos-arm64.dmg.sha256`, the only checksum link allowed on either page.
 
 Write the checksum as the lowercase GitHub SHA-256 of the disk image, two spaces, the exact disk image basename and one LF.
-Upload both files as release assets. The disk image must return HTTP 200 after redirects on an unauthenticated HEAD request.
-The checker fetches the checksum and matches its bytes to the GitHub asset size and digest.
-The disk image has no update manifest or separate update signature. Windows and Linux keep the signed update checks for their release format.
+Publish the disk image, checksum, update manifest and detached signature together.
+Only the disk image and checksum have links on the home pages.
+The checker downloads the public disk image and compares the checksum with the GitHub asset metadata.
+The application tool verifies the manifest signature, version, channel, size and digest against the downloaded image.
+If a check fails, Pages keeps the previous site. Windows and Linux retain their checks for each release format.
 
 Pin `<owner>/trame/.github/actions/check-site-release@<signed-commit-sha>` by its full commit SHA.
 A local action at `./ext/trame/.github/actions/check-site-release` uses the same build path.

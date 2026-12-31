@@ -20,6 +20,7 @@
 // an administrator: its phase is Administered, and nothing is checked nor written there.
 
 fmt :: #import "std:format"
+#import "base:target"
 #import "std:strings"
 #import "std:sync"
 thread :: #import "std:threads"
@@ -58,7 +59,7 @@ Updater_Options :: struct {
 	current:    string, // the running version (X.Y.Z)
 	exe:        string, // the running program, the one replaced ("": its own executable, found on the updater's thread)
 	user_agent: string, // "": tk_http's
-	stage_for_handoff: bool, // retain the installed executable until a live candidate is ready
+	stage_for_handoff: bool, // retain the installed executable until a live candidate is ready (Windows and Linux)
 	every:       time.Duration, // between two checks (0: CHECK_EVERY)
 	retry:       time.Duration, // after a check that failed (0: RETRY_AFTER)
 	first_check: time.Duration, // after the start (0: FIRST_CHECK)
@@ -149,6 +150,7 @@ heap :: proc() -> Allocator { return os.heap_allocator() }
 updater_start :: proc(o: Updater_Options) -> ^Updater {
 	u, _ := memory.new(Updater, heap())
 	o    := o
+	#if target.OS == .Darwin { o.stage_for_handoff = false }
 	o.folder, _  = strings.clone(o.folder, heap())
 	channels, _ := memory.make_slice(Channel, len(o.channels), heap())
 
@@ -429,23 +431,36 @@ updater_run :: proc(u: ^Updater) {
 		updater_release(u)
 		return
 	}
-	// (an install for everyone: this process cannot write the program's folder. Nothing is downloaded that could not be
-	// put in place, and nothing there is touched, not even an earlier update's leftovers)
-	if resolved == "" || !folder_takes_files(process.parent_dir(resolved)) {
+	ineligible: Phase
+	#if target.OS == .Darwin {
+		destination, problem := bundle_destination(exe)
+		switch problem {
+		case .None: resolved = destination.exe
+		case .Refused: ineligible = .Refused
+		case .Managed: ineligible = .Managed
+		case: ineligible = .Administered
+		}
+	} else {
+		// An install for everyone must leave even an earlier update's leftovers alone.
+		if resolved == "" || !folder_takes_files(process.parent_dir(resolved)) { ineligible = .Administered }
+	}
+	if ineligible != .Idle {
 		sync.mutex_lock(&u.mutex)
-		u.phase = .Administered
+		u.phase = ineligible
 		tell(u)
 		updater_release(u) // (unlocks)
 		return
 	}
-	lock, lock_error := take_placement_lock(resolved)
 	restored: bool
 	recovery_error: Error
-	if lock_error == .None {
-		restored, recovery_error = cleanup_locked(resolved)
-		fsx.file_unlock(&lock)
-	} else if lock_error != .Busy {
-		recovery_error = lock_error
+	#if target.OS != .Darwin {
+		lock, lock_error := take_placement_lock(resolved)
+		if lock_error == .None {
+			restored, recovery_error = cleanup_locked(resolved)
+			fsx.file_unlock(&lock)
+		} else if lock_error != .Busy {
+			recovery_error = lock_error
+		}
 	}
 	info, err := os.lstat(resolved, Allocator {})
 	sync.mutex_lock(&u.mutex)
@@ -487,13 +502,17 @@ updater_run :: proc(u: ^Updater) {
 	// An off-thread handoff call can still hold its reference when stop arrives.
 	for u.placing { sync.cond_wait(&u.place_done, &u.mutex) }
 
-	lock         := u.staged_lock
-	u.staged_lock = {}
+	#if target.OS != .Darwin {
+		lock         := u.staged_lock
+		u.staged_lock = {}
+	}
 	sync.mutex_unlock(&u.mutex)
-	if lock.held {
-		// If placement ran, leave the backup available. The caller owns the candidate process.
-		if !has_recovery(u.options.exe) { _ = os.remove(staged_path(u.options.exe)) }
-		fsx.file_unlock(&lock)
+	#if target.OS != .Darwin {
+		if lock.held {
+			// If placement ran, leave the backup available. The caller owns the candidate process.
+			if !has_recovery(u.options.exe) { _ = os.remove(staged_path(u.options.exe)) }
+			fsx.file_unlock(&lock)
+		}
 	}
 	release(u)
 }

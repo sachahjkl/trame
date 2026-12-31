@@ -26,17 +26,18 @@ setup :: #import "../setup"
 update :: #import "../update"
 #import "std:memory"
 #import "std:os"
+#import "base:target"
 
 Updates_Options :: struct {
 	product: update.Product,
-	exe:     string, // canonical path after a live replacement; empty uses the running executable
-	stage_for_handoff: bool,
+	exe:     string, // canonical path after a live replacement; ignored on macOS
+	stage_for_handoff: bool, // ignored on macOS
 	repository:        string, // "owner/name": its latest release on GitHub, unless update.base_url names another folder
 	version: string, // the running version (X.Y.Z)
 	// a product with channels (update.Channel): each one's folder, the one followed being update.channel's (nil: none)
 	channels: []update.Channel,
 	prefs:    ^config.Prefs, // update.auto, update.base_url, update.channel (the standard Updates set; nil or not registered: off)
-	install:  ^Install, // which copy runs (install_offer's reading); nil: never by itself
+	install:  ^Install, // which executable install runs (install_offer's reading); unused for bundles
 	state:    ^ui.State, // the window whose chores write the installed copy's manifest (nil: not written)
 	window:   ^platform.Window, // woken at each news, for updates_follow to read it (nil: `news`)
 	// instead of waking `window`: what the updater's thread calls at each news (a program with several windows wakes
@@ -60,7 +61,7 @@ Updates :: struct {
 
 // Starts the updater, its thread waiting: nothing is checked before updates_follow finds the copy installed and
 // update.auto on, or before update.check_now. Makes no system call: the running program's path is found on the
-// updater's thread.
+// updater's thread. On macOS, the worker checks bundle eligibility instead of using the setup record.
 updates_start :: proc(u: ^Updates, o: Updates_Options) {
 	if u.updater != nil do return
 	u.options        = o
@@ -79,9 +80,12 @@ updates_start :: proc(u: ^Updates, o: Updates_Options) {
 		// (the updater's thread: the loop wakes, and updates_follow reads the state)
 		news, user = proc(user: rawptr) { platform.wake((^platform.Window)(user)) }, o.window
 	}
+	exe: string
+	stage_for_handoff: bool
+	#if target.OS != .Darwin { exe, stage_for_handoff = o.exe, o.stage_for_handoff }
 	u.updater = update.updater_start({
 			product = o.product, folder = u.folder, channels = o.channels, channel = u.channel, current = o.version,
-			exe = o.exe, stage_for_handoff = o.stage_for_handoff,
+			.exe, .stage_for_handoff,
 			user_agent = fmt.temp("{}/{}", o.product.name, o.version), .news, .user,
 		})
 	updates_auto(u)
@@ -89,15 +93,16 @@ updates_start :: proc(u: ^Updates, o: Updates_Options) {
 
 // At each turn of the loop: update.auto applied as the preference and the install say now, then whether the updater
 // changed since the last call (`changed`: the program says update.notice(st) once, and its windows show the new state).
-// Once a version is in place, the installed copy's manifest (Settings > Apps, the next start's setup) says it, written on
-// a chore of `state`.
+// For executable installs, write the version in the setup record on a chore of `state`.
 updates_follow :: proc(u: ^Updates) -> (changed: bool, st: update.Status) {
 	if u.updater == nil do return
 	updates_auto(u)
 	st = update.status(u.updater)
 	if st.serial == u.serial do return
 	u.serial = st.serial
-	if st.phase == .Installed && st.version != u.manifest { manifest_write(u, st.version) }
+	#if target.OS != .Darwin {
+		if st.phase == .Installed && st.version != u.manifest { manifest_write(u, st.version) }
+	}
 	return true, st
 }
 
@@ -156,15 +161,18 @@ updates_stop :: proc(u: ^Updates) {
 	u^ = {}
 }
 
-// What update.auto asks of the updater now: Install for the installed copy with the preference on, else Off (Check now
-// still works); and update.channel's channel, for a product with channels. Each given again only when it changes: the
-// preferences are lookups, the install a field.
+// Follow the automatic update and channel preferences. For executable installs, also require the setup record.
 @(private = "file")
 updates_auto :: proc(u: ^Updates) {
 	o      := u.options
 	mode   := update.Auto_Mode.Off
 	wanted := o.prefs != nil && config.ref_of(o.prefs, UPDATE_AUTO_PREF) != config.NO_REF && config.bool_of(o.prefs, UPDATE_AUTO_PREF)
-	if wanted && o.install != nil && o.install.known && o.install.running_it { mode = .Install }
+	#if target.OS == .Darwin {
+		// The updater's worker checks the running bundle. Setup only records executable installs.
+		if wanted do mode = .Install
+	} else {
+		if wanted && o.install != nil && o.install.known && o.install.running_it { mode = .Install }
+	}
 	if !u.mode_set || mode != u.mode {
 		u.mode, u.mode_set = mode, true
 		update.set_auto(u.updater, mode)

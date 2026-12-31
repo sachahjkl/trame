@@ -1,8 +1,8 @@
 # update: signed updates of a program
 
-`#import "trame:update"` (or the relative path of the submodule). Pure Formula (`std:` and the toolkit's nothing else), any
-target; the placement of a new program is written for Windows and Linux.
-On macOS, the [HTTP transport](http.md) uses system libcurl. This does not add a macOS update format or install path.
+`#import "trame:update"` (or the relative path of the submodule).
+Windows and Linux feeds carry an executable. The Mac arm64 feed carries a complete application in a DMG.
+The signed manifest authenticates the DMG. The [HTTP transport](http.md) on Mac uses system libcurl.
 
 
 It checks what a release publishes and puts the new program in place of the running one. The `Updater` does all of it on a
@@ -65,7 +65,13 @@ program's channels, and only for a program that has some. `prefs_page.update_sou
 
 ### What it does
 
-`updater_start` touches no disk: it starts a thread, which asks whether this account can write the program's folder (else the phase is `Administered`), removes what an earlier update left (`remove_leftovers`), then waits. With `check` on, it
+`updater_start` accepts a Mac bundle in `/Applications` or the current user's `Applications` folder.
+The running executable must belong to that installed bundle. A managed copy, mounted DMG or translocated launch cannot update.
+After a successful atomic exchange, `Installed` tells the application to offer a restart into the new bundle.
+Mac does not use the executable-only live handoff.
+
+`updater_start` touches no disk. Its thread verifies that the installation permits updates.
+On Windows and Linux the thread removes the files from earlier updates (`remove_leftovers`), then waits. With `check` on, it
 checks `first_check` after the start (`FIRST_CHECK`, 20 s: the session's network may come later than the program), then every
 `every` (`CHECK_EVERY`, a day); a check that failed is made again after `retry` (`RETRY_AFTER`, an hour). With `install` on,
 what a check finds is downloaded and put in place at once. The phases:
