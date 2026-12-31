@@ -67,3 +67,59 @@ host_drawable_first_paint_waits_without_spending_the_redraw :: proc(t: ^testing.
 	due, wait = host_drawable_due(&h, h.drawable_retry)
 	testing.expect(t, due && wait == 0, "The retry becomes due at its deadline")
 }
+
+@(test)
+host_drawable_continuation_keeps_one_cadence_slot :: proc(t: ^testing.T) {
+	BACKING_SIZE :: [8, 8]
+	// Change only the backing width to make an inner resize step.
+	RESIZED_BACKING_WIDTH :: 16
+	// Use different work times on each side of a stall long enough to span two 60 Hz refreshes.
+	BUILD_BEFORE_WAIT :: 2 * time.Millisecond
+	WORKER_STALL :: 34 * time.Millisecond
+	DRAW_AFTER_WAIT :: time.Millisecond
+	w := platform.open_window_offscreen("Paced drawable", BACKING_SIZE)
+	if !testing.expect(t, w != nil) do return
+	defer platform.destroy_window(w)
+	w.offscreen, w.visible = false, true
+	defer w.offscreen = true
+	sh: Shared
+	h         := Host {win = w, shared = &sh, paced = true}
+	h.dragging = proc(_: ^Host) -> bool { return false }
+	h.pacer.size = w.size
+	platform.cadence_adopt(&h.pacer.cadence, platform.cadence_plan(platform.display_info(w), h.pacer.choices))
+	// Count the cadence decisions and slots without sleeping or entering AppKit.
+	h.pacer.cadence.uncapped = true
+
+	at_once := host_pace(&h, false)
+	slot    := h.pacer.cadence.slots.next_ns
+	start   := time.Monotonic_Instant(h.pacer.cadence.started_ns)
+	pause   := time.monotonic_advance(start, BUILD_BEFORE_WAIT)
+	resume  := time.monotonic_advance(pause, WORKER_STALL)
+	testing.expect(t, at_once && slot != 0, "The first pass chooses a presentation mode and a slot")
+	testing.expect_value(t, h.pacer.cadence.counts[.Continuous], 1)
+
+	host_finish_drawable_pace(&h, true, now = pause)
+	continued := host_pace(&h, false, resume_at = resume)
+	testing.expect_value(t, continued, at_once)
+	testing.expect_value(t, h.pacer.cadence.slots.next_ns, slot)
+	testing.expect_value(t, h.pacer.cadence.counts[.Continuous], 1)
+
+	// Record exactly the work done on the initial and resumed passes.
+	presented := time.monotonic_advance(resume, DRAW_AFTER_WAIT)
+	platform.cadence_presented(&h.pacer.cadence, i64(presented))
+	h.pacer.presented = true
+	testing.expect_value(t, h.pacer.cadence.cost.count, 1)
+	testing.expect_value(t, h.pacer.cadence.cost.samples[0], i64(BUILD_BEFORE_WAIT + DRAW_AFTER_WAIT))
+	host_finish_drawable_pace(&h, false)
+	_ = host_pace(&h, false)
+	testing.expect_value(t, h.pacer.cadence.counts[.Continuous], 2)
+	testing.expect(t, h.pacer.cadence.slots.next_ns != slot, "The next picture reserves a new slot")
+
+	host_finish_drawable_pace(&h, true)
+	reserved := h.pacer.cadence.slots.next_ns
+	w.size.x  = RESIZED_BACKING_WIDTH
+	testing.expect(t, host_pace(&h, true) && h.pacer.cadence.state == .Resize_Step, "A resize replaces the saved decision")
+	testing.expect_value(t, h.pacer.size, w.size)
+	testing.expect_value(t, h.pacer.cadence.started_ns, 0)
+	testing.expect_value(t, h.pacer.cadence.slots.next_ns, reserved)
+}

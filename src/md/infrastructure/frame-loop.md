@@ -30,6 +30,12 @@ An expired UI timer makes a build due even while the drawable is pending.
 Take the expired wake before building so a custom build that schedules no further wake leaves the loop asleep.
 Do not use the Wayland policy of forgetting a compositor callback when input arrives.
 
+A paced Metal picture uses one cadence decision. Keep its presentation mode while the same surface waits for a drawable.
+On the next pass, read input and build as usual. Do not reserve another slot just to finish the same picture.
+Pause the cadence cost between these passes. Count work on both sides of the wait.
+Discard the decision if the surface changes, the window cannot draw, or acquisition enters a timed retry.
+An application hold ends the decision too. After a successful presentation, pace the next picture normally.
+
 A program that owns the event wait checks `hosts_due` before it waits and calls `hosts_waited` after the wait.
 Classify each window separately. A window that waited for a drawable or a compositor callback keeps its elapsed frame time.
 

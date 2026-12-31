@@ -161,6 +161,7 @@ Host :: struct {
 	// A built picture still needs to reach Metal. Wait for a wake or the retry deadline.
 	drawable_owed, drawable_wait: bool,
 	drawable_retry: time.Monotonic_Instant,
+	drawable_pace:  Host_Drawable_Pace,
 
 	rested:      bool, // this frame comes after a sleep: its dt is one refresh (host_picture)
 	times:       Host_Times, // the last picture's steps
@@ -178,6 +179,14 @@ Host :: struct {
 
 // How long the steps of the last picture took. (The builds are the application's to time: `builds` may make several.)
 Host_Times :: struct { draw, present: time.Duration }
+
+@(private)
+Host_Drawable_Pace :: struct {
+	revision:   u64,
+	at_once:    bool,
+	started_ns: i64, // Keep the cadence start if a native callback interrupts the pass.
+	paused_ns:  i64, // Zero during active work. A pending drawable leaves a pause timestamp.
+}
 
 // A window and a renderer the application made itself, in its own order of start (a device loaded on a thread while its fonts load, its
 // own faces): the host takes them as they are, `sh` filled. The first one adopted is the main one. Its state is the application's to
@@ -387,6 +396,7 @@ host_close :: proc(h: ^Host) {
 	platform.destroy_window(h.win)
 	h.win = nil
 	h.drawable_owed, h.drawable_wait, h.drawable_retry = false, false, 0
+	h.drawable_pace = {}
 	if title, ok := h.window_title.?; ok { memory.free(title, os.heap_allocator()) }
 	h.window_title, h.window_title_pending = nil, false
 	if sh.main != nil { rest_follow(sh) }
@@ -459,7 +469,8 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 	defer ui.use(&sh.main.state)
 	ui.use(&h.state)
 	if h.win.shown_again != h.shown_again { // (before the pace: its wait would be on the old swap chain)
-		h.shown_again = h.win.shown_again
+		h.shown_again   = h.win.shown_again
+		h.drawable_pace = {}
 		render.surface_scope(&sh.r, &h.surface)
 		render.surface_remake(&sh.r, platform.native_surface_handles(h.win))
 		if h.popup_surface.valid {
@@ -484,7 +495,8 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 		pending = false
 	}
 	was_occluded := host_occluded(h)
-	at_once      := !pending && !was_occluded ?host_pace(h, inner): false
+	if pending || was_occluded { h.drawable_pace = {} }
+	at_once := !pending && !was_occluded ?host_pace(h, inner): false
 	if h.paced && !inner { host_steps(h) }
 	h.rested = h.slept
 	h.slept  = false
@@ -509,6 +521,7 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 	}
 
 	if platform.is_closed(h.win) {
+		h.drawable_pace = {}
 		ui.clipboard_cancel(&h.state)
 		ui.file_tree_drag_cancel(&h.state)
 		#if target.OS == .Darwin { if h.menu_command != nil do platform.discard_menu_commands(h.win) }
@@ -548,7 +561,15 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 	}
 	ui.use(&h.state) // (a frame of another window may have run in that call)
 	// A resize read after the pacing decision is still a resize step. Do not start another slot wait.
-	if shown && h.paced && h.pacer.presented && h.win.size != h.pacer.size { at_once = host_pace(h, true) }
+	if shown && h.paced {
+		resized  := h.pacer.presented && h.win.size != h.pacer.size
+		revision := host_drawable_pace_revision(h)
+		if resized || (revision != 0 && (revision != h.drawable_pace.revision || h.drawable_pace.paused_ns != 0)) {
+			at_once = host_pace(h, true)
+		} else if revision != 0 {
+			at_once = h.drawable_pace.at_once
+		}
+	}
 	host_picture(h, events, read_at, at_once, shown, paint_req || inner, woken)
 	if h.window_title_pending {
 		h.window_title_pending = false
@@ -608,6 +629,7 @@ host_hide :: proc(h: ^Host) {
 	platform.set_native_input_shield(h.win, nil)
 	h.hidden = true
 	h.drawable_wait, h.drawable_retry = false, 0
+	h.drawable_pace = {}
 	defer rest_follow(h.shared) // (the last window shown gone: the renderer rests after Shared.rest_after)
 	if !platform.is_window_visible(h.win) && !(render.HAS_METAL && !h.win.offscreen) do return
 	if h.popup_surface.valid {
@@ -694,14 +716,51 @@ host_set_title :: proc(h: ^Host, title: string) {
 	h.settle = max(h.settle, 1)
 }
 
-// The wait of the frame, on this window's swap chain. (Its own scope: the surface goes back before the input is read.)
-@(private = "file")
-host_pace :: proc(h: ^Host, inner: bool) -> (at_once: bool) {
-	if !h.paced do return
+@(private)
+host_drawable_pace_revision :: proc(h: ^Host) -> u64 {
+	#if render.HAS_METAL {
+		if h.paced && h.win != nil && !h.win.offscreen && platform.is_window_visible(h.win) &&
+		!platform.is_minimized(h.win) && !host_occluded(h) do return platform.window_drawable_revision(h.win)
+	}
+	return 0
+}
+
+@(private)
+host_finish_drawable_pace :: proc(h: ^Host, waiting: bool, now: time.Monotonic_Instant = 0) {
+	if !waiting || h.drawable_pace.revision == 0 || h.drawable_pace.revision != host_drawable_pace_revision(h) {
+		h.drawable_pace = {}
+		return
+	}
+	h.drawable_pace.paused_ns = i64(now == 0 ?time.monotonic_now(): now)
+}
+
+// Keep the surface scope out of the input poll. A drawable continuation already has its pacing decision.
+@(private)
+host_pace :: proc(h: ^Host, inner: bool, resume_at: time.Monotonic_Instant = 0) -> (at_once: bool) {
+	if !h.paced {
+		h.drawable_pace = {}
+		return false
+	}
+	revision := host_drawable_pace_revision(h)
+	if saved := &h.drawable_pace; revision != 0 && saved.revision == revision && saved.paused_ns != 0 && h.pacer.size == h.win.size {
+		if saved.started_ns != 0 {
+			now := i64(resume_at == 0 ?time.monotonic_now(): resume_at)
+			saved.started_ns += now - saved.paused_ns
+		}
+		platform.cadence_started(&h.pacer.cadence, saved.started_ns)
+		saved.paused_ns = 0
+		return saved.at_once
+	}
+	h.drawable_pace = {}
 	render.surface_scope(&h.shared.r, &h.surface)
 	dragging := !inner && (h.dragging != nil ?h.dragging(h): ui.active_key() != 0)
-	return render.pace_frame(&h.pacer, &h.shared.r, h.win, idled = h.slept, dragging = dragging, inner = inner,
+	at_once = render.pace_frame(&h.pacer, &h.shared.r, h.win, idled = h.slept, dragging = dragging, inner = inner,
 		composing = h.composite != nil)
+	// A native resize callback during pacing can leave a newer decision.
+	if revision != 0 && h.drawable_pace.revision == 0 && revision == host_drawable_pace_revision(h) {
+		h.drawable_pace = {.revision, .at_once, started_ns = h.pacer.cadence.started_ns}
+	}
+	return
 }
 
 // Earliest timestamp among user input events in this batch (zero: none).
@@ -750,10 +809,12 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	defer r.capture.blocked = blocked
 	ordered := host_menu_pending(h)
 	if ordered || len(read) > 0 { host_settle(h) }
-	ending_composition := h.composition_draw != nil && h.composite == nil
-	metal_window       := render.HAS_METAL && !h.win.offscreen
-	force_picture      := false
-	picture_visible    := shown
+	ending_composition   := h.composition_draw != nil && h.composite == nil
+	metal_window         := render.HAS_METAL && !h.win.offscreen
+	waiting_for_drawable := false
+	defer if metal_window do host_finish_drawable_pace(h, waiting_for_drawable)
+	force_picture   := false
+	picture_visible := shown
 	if metal_window {
 		picture_visible = shown && platform.is_window_visible(h.win) && !platform.is_minimized(h.win)
 		timer_due      := picture_visible && ui.wake_due(&h.state)
@@ -825,7 +886,12 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 		ready, retry := render.window_frame_ready(r, h.win)
 		h.drawable_owed, h.drawable_wait = !ready, !ready
 		h.drawable_retry = retry > 0 ?time.monotonic_advance(time.monotonic_now(), time.Duration(retry) * time.Millisecond): 0
-		if !ready do return
+		if !ready {
+			// A retry deadline or a missing surface ends this decision.
+			waiting_for_drawable = retry < 0 && !r.hidden && r.surface_handles.backend == .Metal &&
+			r.surface_handles == platform.native_surface_handles(h.win) && r.size == h.win.size && h.pacer.size == h.win.size
+			return
+		}
 	}
 	overlay_active := has_native && ui.has_native_overlay(&h.state)
 	if overlay_active && !h.popup_surface.valid {

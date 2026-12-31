@@ -9,6 +9,11 @@ problem at a time; the real defect was that the model had no variable refresh sc
 **a clock, a state per frame, and one pure decision**. The application executes the decision; the decision never looks at a
 window or a clock.
 
+On Metal, Host keeps the pacing decision while a drawable is pending. Input and builds can run again before the picture
+is ready. Host presents that picture with the original decision and excludes the wait from the cadence cost.
+On the window thread, `platform.window_drawable_revision` reads the cached identity of the drawable geometry.
+Host discards the pacing decision if that identity changes.
+
 ## The clock
 
 `cadence_plan(display, choices)` turns the screen (`Display_Info`: the rate it reports, its top mode) and the application's
