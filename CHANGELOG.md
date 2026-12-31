@@ -5,6 +5,27 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.435.0] - 2026-12-31 17:56
+
+### Added
+- **Mac application updates.** The updater verifies the signed release and replaces the complete installed app. The next launch opens the new version.
+- **Mac update publication.** Prepare the tested Apple Silicon disk image from a selected release branch and artifact, then sign and verify its update manifest.
+- **Origin credit on Froment sites.** The shared site footer and Trame's own site show “Developed in France” with a decorative tricolour.
+- **Signed disk image manifests.** The application release tool can sign and verify the exact bytes of an Apple Silicon disk image with the product's update key.
+- **Open privacy settings on macOS.** Applications can offer a keyboard button and a draggable app icon for Screen Recording and Accessibility. The instructions also explain how to add the app with +.
+- **Pinch to zoom the content.** Trackpad gestures zoom previews, annotations, graphs and history trees around the pointer. The controls keep their size.
+
+### Fixed
+- **Mac installation test**: Verify that the disk image contains the signed staging bundle's metadata and executable before starting the installed app.
+- **Mac update shutdown**: the shutdown worker waits for active placement to finish its cleanup. If the updater cannot confirm that the disk image detached, it keeps the private work directory.
+- **macOS live resize**: Redraw the window at its new size when Metal finishes acquiring a drawable while the border is still held.
+- **Detached window captions on Mac**: AppKit's window buttons stay clear of the grip, title and header tools.
+- **Restart after a Mac update.** Restart opens the installed application bundle. Automatic updates follow the Updates preference for eligible bundles.
+- **Concurrent font loading**: Workers loading the same face share a complete font. Temporary system font failures no longer prevent a later request from loading the font.
+- **System interface font**: `font.load_system` and `font.has_system_family` recognize `system-ui` on macOS and Windows. Regular and bold requests use the matching CoreText or DirectWrite face. On Linux, system fonts and character fallback preserve the font instance selected by Fontconfig.
+- **French network share messages.** The file picker explains in French why it cannot open an SMB or NFS share on macOS.
+- **Distinguish Control and Command on Mac.** Global shortcut fields show ⌃ for Control and ⌘ for Command, including after you record a shortcut.
+
 ## [0.434.0] - 2026-12-31 11:20
 
 ### Added
@@ -6755,6 +6776,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.435.0]: https://github.com/sachahjkl/trame/releases/tag/v0.435.0
 [0.434.0]: https://github.com/sachahjkl/trame/releases/tag/v0.434.0
 [0.433.0]: https://github.com/sachahjkl/trame/releases/tag/v0.433.0
 [0.432.0]: https://github.com/sachahjkl/trame/releases/tag/v0.432.0
