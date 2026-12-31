@@ -10,6 +10,9 @@ It does not choose, download or validate the update binary. Give it a path obtai
 5. On a worker, call `wait` for `.Grant`, claim the application instance, and call `claimed`.
 6. Wait for `.Commit`. Only then resume writes and commands in the candidate. Acknowledge it with `close`.
 
+`handoff.ticket_name_valid(ticket)` checks the ticket name without opening a directory.
+It accepts exactly 48 lowercase hexadecimal digits. Use `open` to claim the ticket and read the snapshot.
+
 If a user action invalidates the snapshot, set the flag read by `Outgoing.cancelled`.
 Handle the action once in the current window. Do not forward the action to the candidate.
 In `cede`, ask the interface thread to check the flag after processing input from all windows.

@@ -69,6 +69,10 @@ ready frame, then waits for permission to claim authority. The old process ends 
 service only after readiness. It can reclaim it if the candidate fails before the final
 authorization. A candidate cannot write shared state before this authorization.
 
+The candidate receives a ticket name. Recovery reads the same name from a persisted path.
+Both use the handoff module's check for the exact lowercase encoding produced by the parent.
+Each caller still checks its own directory and authority. The parent can be gone during recovery.
+
 An immutable snapshot can become stale while the candidate starts. Discarding input during that interval
 loses edits. Replaying input in the candidate can send a command twice. Instead, the current owner handles
 the action once and cancels the transfer. Serialize the final decision with input dispatch across all windows.
