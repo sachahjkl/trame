@@ -703,6 +703,10 @@ Nix needs its cache or network access. The resulting Formula revision must match
 - Repeat the command to verify the exact staged patch. The command makes no commit and publishes nothing.
   It rejects Formula vendor projects.
 
+On Linux, run `./build/trame coordinate <tag> <checkout>... --prepare` to test several applications against one release.
+The command prints the directory of the staged clones after all checks pass. It leaves the source checkouts unchanged.
+Each application gets a private runtime directory under `/tmp`. The short path leaves room for Unix socket names in deeply nested checkouts.
+
 Run `./build/trame suite` from Trame to compare the twelve sibling checkouts with the nearest local Trame release.
 Pass folders to inspect a subset: `./build/trame suite ../tower ../classeur`.
 The columns show the Trame lock, the actual `ext/trame` checkout and the Formula lock. Comparisons use full revisions.
