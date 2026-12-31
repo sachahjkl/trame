@@ -91,22 +91,6 @@ window_test_visible :: proc(pid: i32) -> bool {
 	return false
 }
 
-// Launch Services owns the child. A process event supplies the wait status that AppKit omits.
-@(private)
-window_test_watch_exit :: proc(queue, pid: i32) -> bool {
-	change := darwin.Kevent64 {ident = u64(pid), filter = darwin.EVFILT_PROC, flags = darwin.EV_ADD,
-		fflags = darwin.NOTE_EXIT | darwin.NOTE_EXITSTATUS}
-	timeout: darwin.Timespec
-	return darwin.kevent64(queue, &change, 1, nil, 0, 0, &timeout) == 0
-}
-
-@(private)
-window_test_exit_status :: proc(event: darwin.Kevent64, pid: i32) -> (status: i64, valid: bool) {
-	if event.ident != u64(pid) || event.filter != darwin.EVFILT_PROC || event.flags & darwin.EV_ERROR != 0 do return 0, false
-	flags := darwin.NOTE_EXIT | darwin.NOTE_EXITSTATUS
-	return event.data, event.fflags & flags == flags
-}
-
 macos_test_environment :: proc(root: string) -> (environment: [8]string, why: string) {
 	a    := context.temp_allocator
 	home := os.make_directory_temp(root, "window-profile-*", a) or { return {}, "cannot create the window test profile" }
@@ -218,10 +202,9 @@ window_test :: proc(bundle: string, screenshot: string = "", arguments: []string
 	if !opened do return "Launch Services could not open the window test bundle"
 	pid := i32(p.darwin_unsigned(app, p.darwin_sel("processIdentifier")))
 	if pid <= 0 do return "the window test instance has no process ID"
-	queue := darwin.kqueue()
-	if queue < 0 do return "cannot create the window test exit queue"
+	queue, watch_failure := launch_exit_watch(pid)
+	if watch_failure != "" do return fmt.temp("window test: {}", watch_failure)
 	defer _ = darwin.close(queue)
-	if !window_test_watch_exit(queue, pid) do return "cannot watch the window test process exit status"
 	tag      := require_ready ?"trame-window-ready": "trame-window"
 	expected := fmt.temp("{} {} {}", tag, string(nonce), pid)
 	marked   := false
@@ -247,21 +230,8 @@ window_test :: proc(bundle: string, screenshot: string = "", arguments: []string
 		_ = os.write_standard_output(fmt.temp("Saved the decorated window: {}\n", screenshot))
 	}
 	if !p.darwin_bool(app, p.darwin_sel("terminate")) do return "the window test instance refused termination"
-	event: darwin.Kevent64
-	// LaunchServices delivers the quit asynchronously. Keep servicing the caller's run loop until the kernel reports exit.
-	start = time.monotonic_now()
-	timeout: darwin.Timespec
-
-	for {
-		count := darwin.kevent64(queue, nil, 0, &event, 1, 0, &timeout)
-		if count == 1 do break
-		if count < 0 && darwin.__error()^ != darwin.EINTR do return "cannot read the window test exit status"
-		if time.monotonic_since(start) >= PROGRAM_END_WAIT do return "the window test application did not terminate in time"
-		finder_pump()
-	}
-
-	status, valid := window_test_exit_status(event, pid)
-	if !valid do return "the window test process did not report its exit status"
+	status, exit_failure := launch_exit_wait(queue, pid, time.monotonic_now())
+	if exit_failure != "" do return fmt.temp("window test: {}", exit_failure)
 	exited = true
 	if status != 0 do return fmt.temp("the window test process ended with wait status {}", status)
 	_ = os.write_standard_output(fmt.temp("Verified {}: LaunchServices, visible Metal content and exit status 0 (PID {})\n", p.darwin_utf8(identifier), pid))

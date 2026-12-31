@@ -1,0 +1,45 @@
+#module toolbox
+
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+
+// Launch Services owns the child. A process event supplies the wait status that AppKit omits.
+// Register before asking the identified process to quit. The caller closes the returned queue.
+launch_exit_watch :: proc(pid: i32) -> (queue: i32, why: string) {
+	queue = darwin.kqueue()
+	if queue < 0 do return -1, "cannot create the process exit queue"
+	change := darwin.Kevent64 {ident = u64(pid), filter = darwin.EVFILT_PROC, flags = darwin.EV_ADD,
+		fflags = darwin.NOTE_EXIT | darwin.NOTE_EXITSTATUS}
+	timeout: darwin.Timespec
+	if darwin.kevent64(queue, &change, 1, nil, 0, 0, &timeout) != 0 {
+		_ = darwin.close(queue)
+		return -1, "cannot watch the process exit status"
+	}
+	return queue, ""
+}
+
+@(private)
+launch_exit_status :: proc(event: darwin.Kevent64, pid: i32) -> (status: i64, valid: bool) {
+	if event.ident != u64(pid) || event.filter != darwin.EVFILT_PROC || event.flags & darwin.EV_ERROR != 0 do return 0, false
+	flags := darwin.NOTE_EXIT | darwin.NOTE_EXITSTATUS
+	return event.data, event.fflags & flags == flags
+}
+
+// Keep the caller's run loop active while Launch Services delivers the quit asynchronously.
+// Start the deadline when the caller requests exit, even if it waits for another process first.
+launch_exit_wait :: proc(queue, pid: i32, start: time.Monotonic_Instant, limit: time.Duration = PROGRAM_END_WAIT) -> (status: i64, why: string) {
+	event: darwin.Kevent64
+	timeout: darwin.Timespec
+
+	for {
+		count := darwin.kevent64(queue, nil, 0, &event, 1, 0, &timeout)
+		if count == 1 do break
+		if count < 0 && darwin.__error()^ != darwin.EINTR do return 0, "cannot read the process exit status"
+		if time.monotonic_since(start) >= limit do return 0, "the process did not terminate in time"
+		finder_pump()
+	}
+
+	status, valid := launch_exit_status(event, pid)
+	if !valid do return 0, "the process did not report its exit status"
+	return status, ""
+}

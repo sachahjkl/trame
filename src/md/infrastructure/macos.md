@@ -57,6 +57,20 @@ and window teardown. A failure during shutdown must not leave a successful repor
 Keep the launcher alive during verification so a direct child cannot masquerade as a LaunchServices start.
 An explicit open of the installed copy also needs its visible-window marker and a normal exit.
 
+For the accepted exchange, keep the direct child that installed the update alive at a release gate.
+The child publishes its compiled version and PID after the updater reports Installed. Verify the exchange and
+the signature while the child waits. Launch the replacement at the same path, then require a report with
+its own compiled version, a distinct PID, and the same challenge. A version from bundle metadata alone
+cannot distinguish the two executable images after an exchange.
+Use the package verifier with a deadline while the old process waits at the release gate.
+
+Release the old child only after validating the replacement report and checking the child handle.
+Hold the replacement after display teardown until the controller can watch its exit by PID.
+Release both and require normal exits. The replacement removes its report when it sees the release.
+This acknowledgement prevents exit from a reused PID from counting as the replacement's exit.
+Bound the gates and only kill the direct child on failure.
+Do not require AppKit registration of the old child: it runs the updater without a window or an AppKit event loop.
+
 Run the placement checks separately. They exercise a replaced destination, a link and a changed signature
 without changing the real installation. Check the mapped executable and the sibling lock in native processes.
 Run the manifest tests on the release host too. Signing and verifying an image must work without mounting it.
@@ -272,7 +286,9 @@ Test Launch Services with two documents and one CDP connection. A fresh connecti
 Use Hello to exercise the asynchronous endpoint on the real event loop. Prepare before UI startup, submit
 once the window exists and keep pumping Finder events until the worker publishes the listener.
 Use `std:sys/darwin` for the process event ABI. Keep the Launch Services exit-status check separate from
-the RPC child watch: only the installed application test requires the status carried by the event.
+the RPC child watch: the installed window and update tests both require the status carried by the event.
+Share the observer between those tests. Keep the caller's run loop active until the original exit deadline.
+Each test identifies its own process and decides which exit status counts as success.
 Use a private copy of the signed bundle. Refuse an existing instance with the same bundle identifier.
 Keep the running application object for that exact copy, even if its DevTools server never answers.
 Only that object can receive a termination request. A port, a name or a reused PID cannot identify the owner.

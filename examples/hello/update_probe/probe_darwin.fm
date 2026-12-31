@@ -6,14 +6,28 @@ fmt :: #import "std:format"
 #import "std:path"
 #import "std:strings"
 #import "std:sys/darwin"
+time :: #import "std:temporal"
+thread :: #import "std:threads"
 #import "trame:cli"
 #import "trame:fsx"
 #import "trame:platform"
 #import "trame:process"
 
 FLAG :: "--update-launch-probe"
+OVERLAP_FLAG :: "--update-overlap-probe"
 DIRECTORY_PREFIX :: "trame-update-proof-"
 REPORT :: "started"
+PREVIOUS_REPORT :: "installed"
+RELEASE :: "verified"
+
+// Keep the existing allowance for mounting, copying and detaching on a busy runner.
+INSTALL_PROCESS_LIMIT :: 2 * time.Minute
+// Match the existing program exit limit; only the controller's acknowledgement is pending.
+EXIT_LIMIT :: 8 * time.Second
+// Match the Finder test's polling cadence for local file and process checks.
+POLL_INTERVAL :: 50 * time.Millisecond
+// Launch Services starts the app through launchd. A direct child retains the live tool as its parent.
+LAUNCHD_PID :: 1
 
 libc :: #foreign "System"
 @(default_calling_convention = "c", private)
@@ -24,43 +38,71 @@ libc :: #foreign "System"
 Probe :: struct {
 	directory: string,
 	challenge: string,
+	overlap:   bool,
 }
 
 // Run before startup to keep the launch independent of the runner's user profile.
 prepare :: proc() -> (probe: Probe, requested: bool, ok: bool) {
 	args := cli.launch_arguments(os.args[1:])
-	if len(args) == 0 || args[0] != FLAG do return {}, false, true
-	if len(args) != 3 || !path.is_absolute(args[1]) || args[2] == "" do return {}, true, false
-	directory := args[1]
-	if !strings.has_prefix(path.base_name(directory), DIRECTORY_PREFIX) do return {}, true, false
-	a := context.temp_allocator
-	if resolved, err := os.canonical_path(directory, a); err != .None || resolved != directory do return {}, true, false
-	name := strings.clone_to_cstring(directory, a) or { return {}, true, false }
-	status: darwin.File_Status
-	if darwin.lstat(name, &status) != 0 || status.st_uid != darwin.geteuid() do return {}, true, false
-	info, err := os.lstat(directory, a)
-	if err != .None || !info.is_dir || info.mode != { .Read_User, .Write_User, .Execute_User } do return {}, true, false
+	if len(args) == 0 || (args[0] != FLAG && args[0] != OVERLAP_FLAG) do return {}, false, true
+	if len(args) != 3 do return {}, true, false
+	probe, ok := validate(args[1], args[2], args[0] == OVERLAP_FLAG)
+	if !ok do return {}, true, false
 
 	for key in ["HOME", "CFFIXED_USER_HOME", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME", "XDG_RUNTIME_DIR"] {
-		if os.set_env(key, directory) != .None do return {}, true, false
+		if os.set_env(key, probe.directory) != .None do return {}, true, false
 	}
 
-	return {directory, args[2]}, true, true
+	return probe, true, true
 }
 
-proof_line :: proc(executable, identifier, version, challenge: string, parent: i32) -> string {
-	return fmt.temp("{:q} {:q} {:q} {:q} {}", executable, identifier, version, challenge, parent)
+// The updater keeps the runner's home so it still exercises the real installation policy.
+validate :: proc(directory, challenge: string, overlap: bool) -> (Probe, bool) {
+	if !path.is_absolute(directory) || challenge == "" || !strings.has_prefix(path.base_name(directory), DIRECTORY_PREFIX) do return {}, false
+	a := context.temp_allocator
+	if resolved, err := os.canonical_path(directory, a); err != .None || resolved != directory do return {}, false
+	name := strings.clone_to_cstring(directory, a) or { return {}, false }
+	status: darwin.File_Status
+	if darwin.lstat(name, &status) != 0 || status.st_uid != darwin.geteuid() do return {}, false
+	info, err := os.lstat(directory, a)
+	if err != .None || !info.is_dir || info.mode != { .Read_User, .Write_User, .Execute_User } do return {}, false
+	return {directory, challenge, overlap}, true
+}
+
+proof_line :: proc(executable, identifier, version, challenge: string, parent: i32, pid: i32 = 0) -> string {
+	line := fmt.temp("{:q} {:q} {:q} {:q} {}", executable, identifier, version, challenge, parent)
+	if pid > 0 do return fmt.temp("{} {}", line, pid)
+	return line
 }
 
 // Use the running image and Foundation's main bundle rather than reading the expected installation.
-report_start :: proc(probe: Probe) -> bool {
+startup_proof :: proc(probe: Probe, compiled_version: string) -> string {
 	pool := platform.darwin_pool_push()
 	defer platform.darwin_pool_pop(pool)
 	bundle     := platform.darwin_object(platform.darwin_class("NSBundle"), platform.darwin_sel("mainBundle"))
 	identifier := platform.darwin_utf8(platform.darwin_object(bundle, platform.darwin_sel("bundleIdentifier")))
 	version    := platform.darwin_utf8(platform.darwin_with_object(bundle, platform.darwin_sel("objectForInfoDictionaryKey:"), platform.darwin_string("CFBundleShortVersionString")))
 	executable := process.executable_path()
-	if identifier == "" || version == "" || executable == "" do return false
-	proof := proof_line(executable, identifier, version, probe.challenge, getppid())
-	return fsx.write_atomic(fmt.temp("{}/{}", probe.directory, REPORT), transmute([]byte) fmt.temp("{}\n", proof))
+	if identifier == "" || version == "" || executable == "" do return ""
+	if probe.overlap {
+		if compiled_version == "" || version != compiled_version do return ""
+		return proof_line(executable, identifier, compiled_version, probe.challenge, getppid(), darwin.getpid())
+	}
+	return proof_line(executable, identifier, version, probe.challenge, getppid())
+}
+
+publish :: proc(probe: Probe, report, proof: string) -> bool {
+	return proof != "" && fsx.write_atomic(fmt.temp("{}/{}", probe.directory, report), transmute([]byte) fmt.temp("{}\n", proof))
+}
+
+await_release :: proc(probe: Probe, start: time.Monotonic_Instant, limit: time.Duration) -> bool {
+	release := fmt.temp("{}/{}", probe.directory, RELEASE)
+
+	for time.monotonic_since(start) < limit {
+		if _, err := os.lstat(release, Allocator {}); err == .None do return true
+		else if err != .Not_Found || !os.is_dir(probe.directory) do return false
+		thread.sleep(POLL_INTERVAL)
+	}
+
+	return false
 }
