@@ -70,6 +70,11 @@ The running executable must belong to that installed bundle. A managed copy, mou
 After a successful atomic exchange, `Installed` tells the application to offer a restart into the new bundle.
 Mac does not use the executable-only live handoff.
 
+On macOS, call `updater_stop` on the application's shutdown worker. Keep the process alive until that call
+returns. The application owns the shutdown deadline. The stop disables news and cancels placement.
+It waits for active placement to finish its cleanup and release its installation lock. It does not wait
+for networking. If the atomic exchange was already admitted, it can finish after cancellation.
+
 `updater_start` touches no disk. Its thread verifies that the installation permits updates.
 On Windows and Linux the thread removes the files from earlier updates (`remove_leftovers`), then waits. With `check` on, it
 checks `first_check` after the start (`FIRST_CHECK`, 20 s: the session's network may come later than the program), then every

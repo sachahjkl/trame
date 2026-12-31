@@ -3,6 +3,7 @@
 
 fmt :: #import "std:format"
 #import "std:os"
+#import "std:sync"
 #import "std:testing"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
@@ -119,4 +120,72 @@ a_foreign_bundle_cannot_admit_updates_or_remove_executable_leftovers :: proc(t: 
 	testing.expect_value(t, string(bytes), "resource")
 	testing.expect(t, !os.exists(fmt.temp("{}.update-lock", exe)), "no lock inside the installed bundle")
 	testing.expect(t, !os.exists(fmt.temp("{}/Foreign.app.update-lock", folder)), "no sibling lock for a refused installation")
+}
+
+@(private = "file")
+Bundle_Stop_Test :: struct {
+	updater:  Updater,
+	returned: bool, // protected by the updater mutex
+}
+
+@(test)
+bundle_stop_drains_only_admitted_placement :: proc(t: ^testing.T) {
+	// The application and the simulated download or placement each own one reference.
+	INITIAL_HOLDERS :: 2
+	// Bound the worker handshake without making placement wait on a timer.
+	WAIT_LIMIT :: 2 * time.Second
+	scenarios := []bool {false, true}
+	root := os.make_directory_temp("", "bundle-stop-*", context.temp_allocator) or {
+		testing.expect(t, false, "temporary update directory")
+		return
+	}
+	defer _ = fsx.remove_tree(root)
+	bundle := fmt.temp("{}/Test.app", root)
+
+	for placing in scenarios {
+		lease, lock_error := lock_bundle(bundle)
+		if !testing.expect_value(t, lock_error, Error.None) do return
+		defer fsx.file_unlock(&lease)
+		state   := Bundle_Stop_Test {}
+		updater := &state.updater
+		updater.phase, updater.placing = .Downloading, placing
+		updater.holders.store(INITIAL_HOLDERS, .Relaxed)
+		sync.mutex_lock(&updater.mutex)
+		worker := thread.create_and_start_with_poly_data(&state, proc(state: ^Bundle_Stop_Test) {
+				updater_stop(&state.updater)
+				sync.mutex_lock(&state.updater.mutex)
+				state.returned = true
+				sync.cond_signal(&state.updater.cond)
+				sync.mutex_unlock(&state.updater.mutex)
+			})
+		if worker == nil {
+			sync.mutex_unlock(&updater.mutex)
+			testing.expect(t, false, "start shutdown worker")
+			return
+		}
+		start := time.monotonic_now()
+
+		for !updater.stopped || (!placing && !state.returned) {
+			left := WAIT_LIMIT - time.monotonic_since(start)
+			if left <= 0 do break
+			_ = sync.cond_wait_with_timeout(&updater.cond, &updater.mutex, left)
+		}
+
+		testing.expect(t, updater.stop_flag.load(.Acquire), "stop closes admission and requests cancellation")
+		testing.expect_value(t, state.returned, !placing)
+		contender, problem := lock_bundle(bundle)
+		testing.expect_value(t, problem, Error.Busy)
+		fsx.file_unlock(&contender)
+		fsx.file_unlock(&lease)
+		updater.placing = false
+		sync.cond_broadcast(&updater.place_done)
+		sync.mutex_unlock(&updater.mutex)
+		thread.join(worker)
+		thread.destroy(worker)
+		testing.expect(t, state.returned, "stop returns after the placement completion signal")
+		testing.expect_value(t, updater.holders.load(.Acquire), INITIAL_HOLDERS - 1)
+		after_stop, available := lock_bundle(bundle)
+		testing.expect_value(t, available, Error.None)
+		fsx.file_unlock(&after_stop)
+	}
 }

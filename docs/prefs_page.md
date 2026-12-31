@@ -616,7 +616,7 @@ if changed, st := prefs_page.updates_follow(&app.updates); changed {
     host.host_settle(&app.main)                                    // the badge and the settings show the new state
     if words, bad := update.notice(st); words != "" { say(app, bad, words) }
 }
-prefs_page.updates_stop(&app.updates)   // at the end, before the windows go
+prefs_page.updates_stop(&app.updates)   // on the shutdown worker on macOS
 ```
 
 - `updates_start(u, o)` reads the folder from `update.base_url` (`update_source`), else the repository's latest release
@@ -631,6 +631,7 @@ prefs_page.updates_stop(&app.updates)   // at the end, before the windows go
   more files of its release there).
 
 On macOS, the updater checks bundle eligibility on its worker. Pass no setup state if the app has no setup page.
+Call `updates_stop` on the shutdown worker before releasing the callback data. It waits for active placement to finish.
 The settings and badge offer restart only in `.Installed`. Keep that condition in custom commands too.
 Restart only at the user's request. Release the app's single instance before `host.program_end` or `setup.launch`.
 

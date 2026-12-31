@@ -2,6 +2,7 @@
 #module update
 
 #import "std:binary/macho"
+#import "std:bytes"
 fmt :: #import "std:format"
 #import "std:memory"
 #import "std:os"
@@ -27,39 +28,75 @@ Bundle_Work :: struct {
 }
 
 @(private)
+Bundle_Tool_Exit :: enum {
+	Not_Started,
+	Unconfirmed,
+	Exited,
+}
+
+@(private)
+Bundle_Tool_Output :: enum { Status, Standard, Details }
+
+@(private)
+Bundle_Tool_Options :: struct {
+	output: Bundle_Tool_Output,
+	limit:  time.Duration, // zero uses the regular tool deadline
+	exit:   ^Bundle_Tool_Exit,
+}
+
+@(private = "file")
+Bundle_Tool :: #type proc(work: Bundle_Work, command: []string, options: Bundle_Tool_Options) -> (string, bool)
+
+@(private)
 bundle_stopped :: proc(work: Bundle_Work) -> bool {
 	return work.stop != nil && work.stop.load(.Acquire)
 }
 
 // An empty input prevents prompts. File output cannot block a child on a full pipe.
 @(private)
-bundle_tool :: proc(work: Bundle_Work, command: []string, details := false) -> (output: string, ok: bool) {
+bundle_tool :: proc(work: Bundle_Work, command: []string, options: Bundle_Tool_Options = {}) -> (output: string, ok: bool) {
 	if bundle_stopped(work) do return "", false
 	input := os.open("/dev/null") or { return "", false }
 	defer _ = os.close(input)
 	sink := os.open("/dev/null", { .Write }) or { return "", false }
 	defer _ = os.close(sink)
+	// A full disk must not prevent a detach.
 	path := fmt.temp("{}/output", work.root)
-	log  := os.open(path, { .Create, .Write, .Excl }) or { return "", false }
-	defer _ = os.remove(path)
-	defer _ = os.close(log)
+	log  := sink
+	if options.output != .Status {
+		log = os.open(path, { .Create, .Write, .Excl }) or { return "", false }
+	}
+	defer if options.output != .Status {
+		_ = os.close(log)
+		_ = os.remove(path)
+	}
+	if bundle_stopped(work) do return "", false
+	limit   := options.limit if options.limit > 0 else BUNDLE_TOOL_LIMIT
+	started := time.monotonic_now()
 	child := process.tree_start({
-			.command, stdin = input, stdout = details ?sink: log, stderr = details ?log: sink,
+			.command, stdin = input, stdout = options.output == .Standard ?log: sink, stderr = options.output == .Details ?log: sink,
 			unset_env = {"DITTONORSRC"},
 			env       = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"},
 		}) or { return "", false }
 	defer process.tree_close(&child)
-	started := time.monotonic_now()
+	if options.exit != nil { options.exit^ = .Unconfirmed }
 
-	for !bundle_stopped(work) && time.monotonic_since(started) < BUNDLE_TOOL_LIMIT {
-		end := process.tree_wait(&child, BUNDLE_POLL) or_continue
-		if end.signaled || end.code != 0 do return "", false
+	for !bundle_stopped(work) {
+		left := limit - time.monotonic_since(started)
+		if left <= 0 do break
+		end := process.tree_wait(&child, min(left, BUNDLE_POLL)) or_continue
+		if end.signaled do return "", false
+		if options.exit != nil { options.exit^ = .Exited }
+		if end.code != 0 do return "", false
+		if options.output == .Status do return "", true
+		if bundle_stopped(work) do return "", false
 		size := os.file_size(log) or { return "", false }
 		if size < 0 || size > BUNDLE_OUTPUT_LIMIT do return "", false
 		data := os.read_entire_file(path, context.temp_allocator) or { return "", false }
 		return string(data), true
 	}
 
+	// tree_close signals the group and can reap a live leader asynchronously.
 	return "", false
 }
 
@@ -71,8 +108,8 @@ bundle_status :: proc(path: string) -> (status: darwin.File_Status, ok: bool) {
 }
 
 @(private)
-bundle_tree :: proc(path: string, device: i32, owned: bool, depth := 0) -> bool {
-	if depth > BUNDLE_DEPTH_LIMIT do return false
+bundle_tree :: proc(path: string, device: i32, owned: bool, depth := 0, stop: ^Atomic(bool) = nil) -> bool {
+	if depth > BUNDLE_DEPTH_LIMIT || (stop != nil && stop.load(.Acquire)) do return false
 	status := bundle_status(path) or { return false }
 	if status.st_dev != device || (owned && status.st_uid != darwin.geteuid()) do return false
 	// No set-id bits or writes by other accounts.
@@ -83,17 +120,25 @@ bundle_tree :: proc(path: string, device: i32, owned: bool, depth := 0) -> bool 
 	entries := os.read_directory(path, context.temp_allocator) or { return false }
 
 	for entry in entries {
-		if !bundle_tree(entry.fullpath, device, owned, depth + 1) do return false
+		if !bundle_tree(entry.fullpath, device, owned, depth + 1, stop) do return false
 	}
 
 	return true
 }
 
-@(private)
-image_application :: proc(mount: string) -> string {
-	point := strings.clone_to_cstring(mount, context.temp_allocator) or { return "" }
+// statfs on an empty mount directory describes the containing volume.
+@(private = "file")
+bundle_mounted :: proc(mount: string) -> bool {
+	point := strings.clone_to_cstring(mount, context.temp_allocator) or { return false }
 	volume: darwin.File_System_Status
-	if darwin.statfs(point, &volume) != 0 || volume.f_flags & darwin.MNT_RDONLY == 0 do return ""
+	if darwin.statfs(point, &volume) != 0 || volume.f_flags & darwin.MNT_RDONLY == 0 do return false
+	name := bytes.cstring_at(transmute([]u8) volume.f_mntonname[:], 0) or { return false }
+	return name == mount
+}
+
+@(private)
+image_application :: proc(work: Bundle_Work, mount: string) -> string {
+	if bundle_stopped(work) || !bundle_mounted(mount) do return ""
 	status := bundle_status(mount) or { return "" }
 	link   := os.read_link(fmt.temp("{}/Applications", mount), context.temp_allocator) or { return "" }
 	if link != "/Applications" do return ""
@@ -108,33 +153,63 @@ image_application :: proc(mount: string) -> string {
 		app = entry.fullpath
 	}
 
-	if app == "" || !bundle_tree(app, status.st_dev, false) do return ""
+	if app == "" || !bundle_tree(app, status.st_dev, false, stop = work.stop) do return ""
 	return app
 }
 
 @(private)
-copy_image_application :: proc(work: Bundle_Work, image, mount, candidate: string) -> bool {
-	_    = bundle_tool(work, { IMAGE_TOOL, "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, image }) or { return false }
-	app := image_application(mount)
-	if app == "" do return false
-	_ = bundle_tool(work, { "/usr/bin/ditto", "--rsrc", "--extattr", "--qtn", app, candidate }) or { return false }
-	_ = bundle_tool(Bundle_Work { root = work.root }, { IMAGE_TOOL, "detach", mount }) or { return false }
-	return true
+Bundle_Attachment :: enum {
+	Not_Started,
+	Attach_Uncertain,
+	Attached,
+	Detach_Uncertain,
+	Detached,
 }
 
-// A failed or cancelled attach can still leave a live filesystem at the mount point.
 @(private)
-bundle_cleanup :: proc(root, mount: string) {
-	if !remove_if_present(mount) {
-		_ = bundle_tool(Bundle_Work { .root }, { IMAGE_TOOL, "detach", "-force", mount }) or { return }
-		if !remove_if_present(mount) do return
+bundle_attach :: proc(work: Bundle_Work, image, mount: string, attachment: ^Bundle_Attachment, tool: Bundle_Tool = bundle_tool) -> bool {
+	exit: Bundle_Tool_Exit
+	_, attached := tool(work, {IMAGE_TOOL, "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, image},
+		{exit = &exit})
+	attachment^ = .Attached if attached else (.Not_Started if exit == .Not_Started else .Attach_Uncertain)
+	return attached
+}
+
+@(private)
+bundle_copy :: proc(work: Bundle_Work, app, candidate: string, copy: ^Bundle_Tool_Exit, tool: Bundle_Tool = bundle_tool) -> bool {
+	_, copied := tool(work, {"/usr/bin/ditto", "--rsrc", "--extattr", "--qtn", app, candidate}, {exit = copy})
+	return copied
+}
+
+@(private)
+bundle_detach :: proc(work: Bundle_Work, mount: string, attachment: ^Bundle_Attachment, tool: Bundle_Tool = bundle_tool,
+	mounted: proc(string) -> bool = bundle_mounted) -> bool {
+	detached := false
+	if !bundle_stopped(work) && mounted(mount) {
+		_, detached = tool(work, {IMAGE_TOOL, "detach", mount}, {})
 	}
+	attachment^ = .Detached if detached else .Detach_Uncertain
+	return detached
+}
+
+// Only a confirmed detach settles a known attachment. An unconfirmed attach can still complete later.
+@(private)
+bundle_cleanup :: proc(root, mount: string, attachment: Bundle_Attachment, copy: Bundle_Tool_Exit, tool: Bundle_Tool = bundle_tool,
+	mounted: proc(string) -> bool = bundle_mounted) {
+	if attachment != .Not_Started && attachment != .Detached {
+		if !mounted(mount) do return
+		// A forced detach is one local cleanup attempt. Do not retry or wait for the full copy budget.
+		FORCED_DETACH_LIMIT :: 2 * time.Second
+		_, detached := tool({.root}, {IMAGE_TOOL, "detach", "-force", mount}, {limit = FORCED_DETACH_LIMIT})
+		if !detached || attachment == .Attach_Uncertain do return
+	}
+	if copy == .Unconfirmed || !remove_if_present(mount) do return
 	_ = os.remove_all(root)
 }
 
 @(private)
 bundle_property :: proc(work: Bundle_Work, plist, key: string) -> string {
-	value := bundle_tool(work, { "/usr/bin/plutil", "-extract", key, "raw", "-expect", "string", "-n", plist }) or { return "" }
+	value := bundle_tool(work, { "/usr/bin/plutil", "-extract", key, "raw", "-expect", "string", "-n", plist }, { output = .Standard }) or { return "" }
 	if strings.index_byte(value, 0) >= 0 || strings.index_byte(value, '\n') >= 0 || strings.index_byte(value, '\r') >= 0 do return ""
 	return value
 }
@@ -142,7 +217,7 @@ bundle_property :: proc(work: Bundle_Work, plist, key: string) -> string {
 @(private)
 bundle_signature :: proc(work: Bundle_Work, path, identifier: string) -> bool {
 	_       = bundle_tool(work, { SIGNATURE_TOOL, "--verify", "--deep", "--strict", path }) or { return false }
-	report := bundle_tool(work, { SIGNATURE_TOOL, "-dv", path }, true) or { return false }
+	report := bundle_tool(work, { SIGNATURE_TOOL, "-dv", path }, { output = .Details }) or { return false }
 	adhoc, identified := false, false
 
 	for line in strings.lines_iterator(&report) {
@@ -181,7 +256,7 @@ Bundle_Identity :: struct {
 @(private)
 inspect_bundle :: proc(work: Bundle_Work, path, binary: string, device: i32) -> (identity: Bundle_Identity, ok: bool) {
 	identity.directory = bundle_status(path) or { return {}, false }
-	if bundle_stopped(work) || !bundle_tree(path, device, true) do return {}, false
+	if !bundle_tree(path, device, true, stop = work.stop) || bundle_stopped(work) do return {}, false
 	entries := os.read_directory(fmt.temp("{}/Contents/MacOS", path), context.temp_allocator) or { return {}, false }
 	if len(entries) != 1 || entries[0].name != binary || entries[0].type != .Regular do return {}, false
 	plist := fmt.temp("{}/Contents/Info.plist", path)
@@ -221,8 +296,9 @@ exchange_bundles :: proc(work: Bundle_Work, parent: i32, location, name, binary:
 	if darwin.fstat(parent, &original) != 0 || darwin.lstat(place, &now) != 0 ||
 	original.st_dev != now.st_dev || original.st_ino != now.st_ino ||
 	!same_bundle_entry(stage, new_exe, candidate.executable) || !same_bundle_entry(stage, "New.app", candidate.directory) ||
-	!same_bundle_entry(parent, old_exe, installed.executable) || !same_bundle_entry(parent, current, installed.directory) ||
-	bundle_stopped(work) do return false
+	!same_bundle_entry(parent, old_exe, installed.executable) || !same_bundle_entry(parent, current, installed.directory) do return false
+	// Once admitted, the exchange keeps its result even if cancellation arrives during the syscall.
+	if bundle_stopped(work) do return false
 	return darwin.renameatx_np(stage, "New.app", parent, current, darwin.RENAME_SWAP) == 0
 }
 
@@ -249,7 +325,9 @@ install_bundle :: proc(exe: string, data: []byte, m: Manifest, stop: ^Atomic(boo
 	now.modification_time != initial.modification_time || now.creation_time != initial.creation_time do return .Refused
 	root  := os.make_directory_temp(location, ".update-*", context.temp_allocator) or { return .Not_Written }
 	mount := fmt.temp("{}/volume", root)
-	defer bundle_cleanup(root, mount)
+	attachment: Bundle_Attachment
+	copy: Bundle_Tool_Exit
+	defer bundle_cleanup(root, mount, attachment, copy)
 	if !security.controlled_directory(root, true) do return .Refused
 	stage := bundle_status(root) or { return .Refused }
 	if stage.st_dev != original.st_dev do return .Refused
@@ -259,9 +337,14 @@ install_bundle :: proc(exe: string, data: []byte, m: Manifest, stop: ^Atomic(boo
 	check_newer(m, installed.version) or e { return e }
 	image     := fmt.temp("{}/release.dmg", root)
 	candidate := fmt.temp("{}/New.app", root)
-	if !write_binary_flushed(image, data, stop) do return .Not_Written
+	if bundle_stopped(work) || !write_binary_flushed(image, data, stop) || bundle_stopped(work) do return .Not_Written
 	if !verify_binary_file(image, m) do return .Not_Written_Whole
-	if os.make_directory(mount) != .None || !copy_image_application(work, image, mount, candidate) do return .Not_Placed
+	if bundle_stopped(work) || os.make_directory(mount) != .None ||
+	!bundle_attach(work, image, mount, &attachment) do return .Not_Placed
+	app_source := image_application(work, mount)
+	if app_source == "" || !bundle_copy(work, app_source, candidate, &copy) ||
+	!bundle_detach(work, mount, &attachment) do return .Not_Placed
+	if bundle_stopped(work) || !remove_if_present(mount) do return .Not_Placed
 	next := inspect_bundle(work, candidate, binary, original.st_dev) or { return .Not_A_Program }
 	if next.identifier != installed.identifier do return .Wrong_Product
 	if next.version != m.version do return .Version_Mismatch

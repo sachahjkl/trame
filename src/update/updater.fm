@@ -125,9 +125,9 @@ Updater :: struct {
 	want_asked:      bool, // the check or install wanted was asked by the user
 	next_check:      time.Instant,
 	stopped:         bool,
-	stop_flag:       Atomic(bool), // atomic mirror of stopped: polled unlocked while writing <exe>.update
-	placing:         bool, // true while place_with_stop has <exe>.update open on disk
-	place_done:      sync.Cond, // signalled when placing clears so updater_stop waits before exit
+	stop_flag:       Atomic(bool), // mirror of stopped, read during placement without the mutex
+	placing:         bool, // placement owns its files and lock until cleanup finishes
+	place_done:      sync.Cond, // signalled when placing clears
 	installed:       os.File_Info, // checked after taking the placement lock, before a stale instance can replace a newer file
 	staged_lock:     fsx.File_Lock,
 	handoff_applied: bool,
@@ -191,12 +191,9 @@ updater_start :: proc(o: Updater_Options) -> ^Updater {
 	return u
 }
 
-// How long updater_stop waits for an in-flight <exe>.update file write to close and clean up before exit.
-@(private = "file") STOP_PLACE_WAIT :: 5 * time.Second
-
-// Stops the updater: no news after it returns. If a partial binary write is currently open on disk,
-// waits (bounded) for it to close and remove `<exe>.update` so kernel process teardown never sweeps
-// a half-written executable handle.
+// Stop admission and news without waiting for the network.
+// On Darwin, call on the application's shutdown worker. The application owns the deadline.
+// Wait only for active placement to finish its cleanup. Other systems retain their bounded placement wait.
 updater_stop :: proc(u: ^Updater) {
 	if u == nil do return
 	sync.mutex_lock(&u.mutex)
@@ -204,12 +201,18 @@ updater_stop :: proc(u: ^Updater) {
 	u.stop_flag.store(true, .Release)
 	sync.cond_signal(&u.cond)
 	if u.placing {
-		deadline := time.instant_add(time.instant_now(), STOP_PLACE_WAIT)
+		#if target.OS == .Darwin {
+			for u.placing { sync.cond_wait(&u.place_done, &u.mutex) }
+		} else {
+			// Give an open partial executable time to close and remove its file.
+			STOP_PLACE_WAIT :: 5 * time.Second
+			deadline := time.instant_add(time.instant_now(), STOP_PLACE_WAIT)
 
-		for u.placing {
-			left := time.instant_difference(time.instant_now(), deadline)
-			if left <= 0 do break
-			_ = sync.cond_wait_with_timeout(&u.place_done, &u.mutex, left)
+			for u.placing {
+				left := time.instant_difference(time.instant_now(), deadline)
+				if left <= 0 do break
+				_ = sync.cond_wait_with_timeout(&u.place_done, &u.mutex, left)
+			}
 		}
 	}
 	updater_release(u) // (unlocks)
@@ -590,6 +593,7 @@ updater_install :: proc(u: ^Updater, asked: bool) {
 		// Release u.mutex while writing/flushing/swapping on disk so update.status() on the UI thread never blocks.
 		u.placing = true
 		sync.mutex_unlock(&u.mutex)
+		// Placement returns after its file cleanup and any lock release.
 		lock, place_err := updater_stage(u, data, m)
 		sync.mutex_lock(&u.mutex)
 		u.staged_lock = lock
@@ -638,6 +642,9 @@ Download :: struct {
 @(private = "file")
 download_part :: proc(user: rawptr, part: http.Body_Part) -> http.Keep_Going {
 	d := (^Download)(user)
+	#if target.OS == .Darwin {
+		if d.u.stop_flag.load(.Acquire) do return .Stop
+	}
 	_  = collections.append_slice(&d.data, part.bytes)
 	u := d.u
 	sync.mutex_lock(&u.mutex); defer sync.mutex_unlock(&u.mutex)

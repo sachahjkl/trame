@@ -6,6 +6,7 @@ fmt :: #import "std:format"
 #import "std:testing"
 #import "std:strings"
 #import "std:sys/darwin"
+time :: #import "std:temporal"
 
 // Use the native test executable so the fixture has the release architecture without requiring Xcode.
 @(private)
@@ -93,6 +94,11 @@ bundle_rejects_links_and_changed_destination :: proc(t: ^testing.T) {
 	parent   := darwin.open(place, BUNDLE_DIRECTORY_FLAGS)
 	if parent < 0 { testing.expect(t, false, "open parent"); return }
 	defer _ = darwin.close(parent)
+	stop: Atomic(bool)
+	stop.store(true, .Release)
+	cancelled := Bundle_Work {.root, stop = &stop}
+	testing.expect(t, !exchange_bundles(cancelled, parent, root, "Current.app", "Runner", original, next), "reject cancellation before exchange")
+	testing.expect(t, same_bundle_entry(parent, "Current.app", original.directory), "cancellation leaves the installed bundle in place")
 	testing.expect_value(t, os.rename(current, fmt.temp("{}/Original.app", root)), os.Error.None)
 	testing.expect(t, bundle_fixture(work, current, "1.0.0"), "replace destination before commit")
 	testing.expect(t, !exchange_bundles(work, parent, root, "Current.app", "Runner", original, next), "reject a replacement")
@@ -104,4 +110,141 @@ bundle_rejects_links_and_changed_destination :: proc(t: ^testing.T) {
 	testing.expect_value(t, os.write_entire_file(plist, transmute([]byte) changed), os.Error.None)
 	testing.expect_value(t, bundle_property(work, plist, "CFBundleIdentifier"), next.identifier)
 	testing.expect(t, !bundle_signature(work, candidate, next.identifier), "reject a broken resource seal")
+}
+
+@(private = "file")
+bundle_test_tool :: proc(work: Bundle_Work, command: []string, options: Bundle_Tool_Options) -> (string, bool) {
+	// The shortest command is hdiutil detach followed by its mount point.
+	DETACH_WORDS :: 3
+	if options.output != .Status || len(command) < DETACH_WORDS do return "", false
+	if command[0] == IMAGE_TOOL && command[1] == "attach" && options.exit != nil {
+		options.exit^ = .Exited
+		if work.stop == nil do return "", true
+		// The leader exited, but the system has not confirmed the attachment.
+		work.stop.store(true, .Release)
+		return "", false
+	}
+	if command[0] == "/usr/bin/ditto" && options.exit != nil {
+		options.exit^ = .Unconfirmed
+		work.stop.store(true, .Release)
+		return "", false
+	}
+	if command[0] != IMAGE_TOOL || command[1] != "detach" do return "", false
+	if len(command) == DETACH_WORDS && options.limit == 0 {
+		if work.stop == nil do return "", remove_if_present(fmt.temp("{}/mounted", command[2]))
+		if os.exists(fmt.temp("{}/unmount-on-detach", work.root)) {
+			_ = os.remove(fmt.temp("{}/mounted", command[2]))
+		}
+		work.stop.store(true, .Release)
+		return "", false
+	}
+	// Forced detach must leave time for the rest of application shutdown.
+	MAXIMUM_FORCE_WAIT :: 2 * time.Second
+	if len(command) != DETACH_WORDS + 1 || command[2] != "-force" ||
+	work.stop != nil || options.limit <= 0 || options.limit > MAXIMUM_FORCE_WAIT do return "", false
+	marker := fmt.temp("{}/mounted", command[len(command) - 1])
+	return "", !os.exists(fmt.temp("{}/refuse", work.root)) && remove_if_present(marker)
+}
+
+@(private = "file")
+bundle_test_mounted :: proc(mount: string) -> bool {
+	return os.exists(fmt.temp("{}/mounted", mount))
+}
+
+@(test)
+bundle_cleanup_preserves_unconfirmed_image_operations :: proc(t: ^testing.T) {
+	Operation :: enum { Attach, Detach, Copy, Success }
+	Cleanup_Case :: struct { operation: Operation, mounted, unmount_on_detach, refuse, kept: bool }
+	cases := []Cleanup_Case {
+		{operation = .Attach, kept = true},
+		{operation = .Attach, mounted = true, kept = true},
+		{operation = .Detach, mounted = true, unmount_on_detach = true, kept = true},
+		{operation = .Detach, mounted = true},
+		{operation = .Detach, mounted = true, refuse = true, kept = true},
+		{operation = .Copy, mounted = true, kept = true},
+		{operation = .Success, mounted = true},
+	}
+
+	for scenario in cases {
+		root := os.make_directory_temp("", "bundle-detach-*", context.temp_allocator) or {
+			testing.expect(t, false, "temporary update directory")
+			return
+		}
+		defer _ = os.remove_all(root)
+		mount  := fmt.temp("{}/volume", root)
+		marker := fmt.temp("{}/mounted", mount)
+		image  := fmt.temp("{}/release.dmg", root)
+		if !testing.expect_value(t, os.make_directory(mount), os.Error.None) do return
+		if !testing.expect_value(t, os.write_entire_file(image, nil), os.Error.None) do return
+		if scenario.mounted && !testing.expect_value(t, os.write_entire_file(marker, nil), os.Error.None) do return
+		if scenario.unmount_on_detach &&
+		!testing.expect_value(t, os.write_entire_file(fmt.temp("{}/unmount-on-detach", root), nil), os.Error.None) do return
+		if scenario.refuse && !testing.expect_value(t, os.write_entire_file(fmt.temp("{}/refuse", root), nil), os.Error.None) do return
+
+		stop: Atomic(bool)
+		work := Bundle_Work {.root, stop = &stop}
+		attachment: Bundle_Attachment
+		copy: Bundle_Tool_Exit
+		if scenario.operation == .Attach {
+			testing.expect(t, !bundle_attach(work, image, mount, &attachment, bundle_test_tool), "attach is interrupted")
+			testing.expect_value(t, attachment, Bundle_Attachment.Attach_Uncertain)
+		} else {
+			testing.expect(t, bundle_attach({.root}, image, mount, &attachment, bundle_test_tool), "attach is confirmed")
+			switch scenario.operation {
+			case .Attach: unreachable()
+			case .Detach:
+				testing.expect(t, !bundle_detach(work, mount, &attachment, bundle_test_tool, bundle_test_mounted), "detach is unconfirmed")
+				testing.expect_value(t, attachment, Bundle_Attachment.Detach_Uncertain)
+				testing.expect(t, stop.load(.Acquire), "the detach client started before cancellation")
+			case .Copy:
+				testing.expect(t, !bundle_copy(work, mount, root, &copy, bundle_test_tool), "copy is interrupted")
+				testing.expect_value(t, copy, Bundle_Tool_Exit.Unconfirmed)
+			case .Success:
+				testing.expect(t, bundle_detach({.root}, mount, &attachment, bundle_test_tool, bundle_test_mounted), "detach is confirmed")
+				testing.expect_value(t, attachment, Bundle_Attachment.Detached)
+			}
+		}
+		bundle_cleanup(root, mount, attachment, copy, bundle_test_tool, bundle_test_mounted)
+		testing.expect_value(t, os.exists(root), scenario.kept)
+		testing.expect_value(t, os.exists(mount), scenario.kept)
+		testing.expect_value(t, os.exists(image), scenario.kept)
+		testing.expect_value(t, os.exists(marker), scenario.refuse)
+	}
+}
+
+@(test)
+bundle_cleanup_after_exchange_preserves_the_installed_bundle :: proc(t: ^testing.T) {
+	temp := os.make_directory_temp("", "bundle-committed-*", context.temp_allocator) or {
+		testing.expect(t, false, "temporary installation directory")
+		return
+	}
+	defer _ = os.remove_all(temp)
+	location  := os.canonical_path(temp, context.temp_allocator) or { testing.expect(t, false, "canonical installation path"); return }
+	root      := fmt.temp("{}/work", location)
+	current   := fmt.temp("{}/Current.app", location)
+	candidate := fmt.temp("{}/New.app", root)
+	executable :: "/Contents/MacOS/Runner"
+	identities: [2]Bundle_Identity
+	bundles := []string {current, candidate}
+
+	for bundle, index in bundles {
+		path := fmt.temp("{}{}", bundle, executable)
+		if !testing.expect_value(t, os.make_directory_all(fmt.temp("{}/Contents/MacOS", bundle)), os.Error.None) do return
+		if !testing.expect_value(t, os.write_entire_file(path, transmute([]byte) bundle), os.Error.None) do return
+		identities[index].directory  = bundle_status(bundle) or { testing.expect(t, false, "bundle identity"); return }
+		identities[index].executable = bundle_status(path) or { testing.expect(t, false, "executable identity"); return }
+	}
+
+	parent_path := strings.clone_to_cstring(location, context.temp_allocator) or { testing.expect(t, false, "installation path"); return }
+	parent      := darwin.open(parent_path, BUNDLE_DIRECTORY_FLAGS)
+	if !testing.expect(t, parent >= 0, "open installation parent") do return
+	defer _ = darwin.close(parent)
+	stop: Atomic(bool)
+	work := Bundle_Work {.root, stop = &stop}
+	if !testing.expect(t, exchange_bundles(work, parent, location, "Current.app", "Runner", identities[0], identities[1]), "commit exchange") do return
+	stop.store(true, .Release)
+	bundle_cleanup(root, fmt.temp("{}/volume", root), .Detached, .Exited)
+	installed := bundle_status(current) or { testing.expect(t, false, "installed bundle remains"); return }
+	testing.expect_value(t, installed.st_ino, identities[1].directory.st_ino)
+	testing.expect(t, !os.exists(root), "the old bundle was removed")
 }

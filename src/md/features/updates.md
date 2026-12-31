@@ -64,7 +64,7 @@ Require an unelevated, unsandboxed process, a bundle owned by that account and a
 These rules exclude development binaries, package-managed or administrator-owned copies, mounted images and App Translocation.
 
 Only placement takes the persistent sibling file lock. Check the installation again under that lock before staging.
-Retain the lock until the installer has exchanged the bundle or returned an error. Never remove the lock file:
+Retain the lock through [placement and disk image cleanup](../infrastructure/bundle-update.md). Never remove the lock file:
 an instance with an open descriptor can still hold it. No startup or shutdown cleanup touches the installed bundle.
 
 The worker reports `Installed` after the exchange. The next normal launch runs the complete new bundle.
