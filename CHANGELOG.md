@@ -5,6 +5,224 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.432.0] - 2026-12-31 03:46
+
+### Added
+- **`Host.picture_submitted`** tells `after_frame` whether the host presented its main picture or submitted an offscreen frame to the GPU.
+- **`render.submitted_frames`** counts frames submitted to the GPU for the current window or offscreen target, independently of presentation.
+- **Check downloads before deploying a site.** On Linux, `trame site_release` checks both home pages, the release tag, public downloads, checksums and signed updates. It reports `waiting` while the latest stable release is older than the site.
+- **Metal presentation feedback**: read display callback totals without waiting. Optional frame timings now include drawable acquisition, intermediate texture creation, final encoding and command submission.
+- **Metal frame timings.** Enable `TRAME_FRAME_TIMINGS` to measure CPU time spent preparing commands, attachments, buffers and textures.
+The counters also report CPU drawing runs and whether the previous offscreen command was still pending.
+- **macOS licence files**: `package-darwin` includes the project's `LICENSE` and `THIRD-PARTY-NOTICES` when present.
+Use `-application-root:<directory>` with `trame macos` to include them. Trame checks their contents after signing and installation.
+- **Reuse one mount table on macOS.** Applications can call `location.mount_table` once for disk checks and pass its records to `location.shares_from_mounts`. Hidden shares stay out of network lists. Their paths and addresses still work.
+- **Open SMB and NFS shares on macOS.** Applications can list mounted shares and convert between paths and network addresses. For a new connection, macOS handles authentication and cancellation. The file picker omits addresses from connection errors.
+- **Draw decoded video on Apple Silicon.** Metal converts I420, NV12, P010 and I420_10 pictures into reusable image textures. It applies the visible crop, rotation, color range and matrix. It maps PQ and HLG to SDR.
+- **Confirmed HTML and image writes on Linux and Windows.** Applications can prepare text, HTML and images together on a worker. One reply confirms publication. Empty text can accompany HTML without removing it.
+- **Ordered menu commands on macOS.** `Host.menu_command` lets applications handle each command between the input events that precede and follow it. Minimized windows process commands without presenting.
+- **Menu tests on macOS.** Desktop tests can use `platform.inject_menu_command` to place a command between input events without installing a menu.
+- **Confirmed text copies.** Linux and Windows applications can use `clipboard_write_prepare` and `clipboard_write_submit` to wait for publication before removing cut text.
+- **Temporary copies on macOS.** `clipboard_clear_if_unchanged` checks the publication ID before clearing the clipboard without reading its contents.
+- **Window commands.** `platform.request_close` now reports whether the window accepted the request. On macOS, `platform.discard_menu_commands` discards unread commands without changing the menu.
+- **Mouse coordinates across macOS windows.** `Event.screen_point` keeps the global position of each native press, move and release even if the window moves before the next poll.
+- **Installed document test on macOS.** `package-darwin` can run an application tool on the installed copy after the first window exits. Set `installed-document` and enable `window-test`.
+- **AppKit window and menu order.** Applications can show a detached window without taking focus, inspect visible windows from front to back and process menu commands in order with key events.
+- **Color emoji on macOS.** Trame uses Apple Color Emoji for emoji presentation.
+The native font backend now reads PNG glyphs in sbix fonts.
+- **Screenshot checks.** `cdp.text_bands` counts bands of text-like pixels inside a rectangle.
+Tests can detect a blank document even when the window controls remain visible.
+- **Metal projections.** Layers can now turn in perspective. Mipmaps reduce aliasing as a plane recedes.
+- **Metal masks.** Layers can now use text, images and gradients as alpha or luminance masks.
+They can add, subtract, intersect or exclude coverage from another mask.
+- **Metal backdrops.** Dialogs can blur the content behind them. Text and controls drawn over the blur stay sharp.
+- **Metal layer effects.** Blurs, drop shadows and CSS blend modes now run on the GPU.
+Additive glows keep the background visible through the halo.
+- **`prefs_page.install_rebind`**: transfer Setup to another window while an offer, an installation, or a desktop preference update is in progress.
+- **Asynchronous DevTools startup.** Prepare the server on a worker and submit startup from the interface thread without waiting or allocating. Read the startup phase until the loopback endpoint is ready.
+- **Shut down DevTools on a worker.** Detach DevTools after the last frame and destroy the interface while a worker closes connections and drains captures.
+- **Inspect clipboard types on macOS.** Applications can reject a clipboard change before requesting its source or content.
+- **Darwin shutdown deadline.** Set an optional bound on `platform.run_shutdown`. If it expires, the application exits with code 124 even when AppKit is blocked.
+- **Two-phase installation shutdown.** Release the setup view and vendor mark on the interface thread. Finish setup and schedule any remaining uninstall cleanup on a worker.
+- **Interface folder watches.** Applications can follow a list of folders and receive changes on the interface thread without waiting for the file system.
+- **Folder watches on macOS**: `fsx.Watch` reports changes to local folders and their immediate entries through FSEvents.
+- **`tasks.try_submit`**: distinguish a full submission ring from closure, disabled submission and invalid arguments without blocking the caller.
+- **Per-task discard callbacks**: `tasks.add` and `tasks.submit` accept `Add_Options.on_drop` to release data when a pool discards waiting work.
+- **JSON-RPC over standard input and output on macOS.** Tower can run ACP agents with request time limits and bounded shutdown.
+- **macOS process sessions.** Start a detached service or manage a group over separate input, output and error streams. Waiting for the group leader or closing the tree stops processes that remain in the group.
+- **File picker persistence at shutdown.** Call `ui.file_pickers_destroy_begin` before closing the window to flush remembered picker settings on a worker after native teardown.
+- **Reserved task replies.** Reserve a reply before starting work on your own threads. Accepted tasks and reserved replies survive a full post queue in every overflow mode.
+- **Protect newer copies on macOS.** Applications can check the clipboard generation before publishing prepared files and confirm the result before announcing a copy or cut.
+- **Prepare large file selections on a worker.** Applications can submit a prepared clipboard copy or start a native drag without cloning each path on the window thread.
+- **Capture the second Finder document.** Application tests can save the validated editor content, including a document opened in a separate window.
+- **Embedded WebKit views on macOS.** Move a preview between windows, navigate it, and request a script result or snapshot by ID. Each view has a nonpersistent data store.
+- **Discard queued replies on a worker during shutdown.** `post_discard_closed` runs cleanup before the interface destroys its State. `task_reply_post` reports whether the queue accepted the reply.
+- **Test installed Mac applications with private settings.** The window test can pass a separate home folder, Nix configuration and local service addresses to the application.
+- **Isolate Finder test profiles.** Application tests can pass a temporary profile to the first launch and open the next document in the same instance.
+- **Check the loaded application window on macOS.** Installed application tests can wait for the requested content before saving a screenshot.
+- **Show headings only where a group starts.** Prepared lists reserve space for each heading and collapse folded groups to a single heading.
+- **Pause layout saves.** Applications can apply a temporary window layout without replacing the saved layout.
+- **Keep AppKit active during shutdown.** Applications can finish worker tasks and storage writes after the last window closes. Print requests can bind to the original window before the worker starts.
+- **Recheck Screen Recording permission on macOS.** An application can distinguish an empty list from a revoked permission without starting a capture.
+- **Drag text and images on macOS.** Drag text, HTML, titled links, PNG and private data to another app without changing the general clipboard. A single drag can still carry multiple files.
+- **Mark copies from shared controls on macOS.** A clipboard history application can identify its own writes by setting a source on each window.
+- **Select all in large fixed lists.** Ctrl+A selects every selectable row without visiting the list. Toggle individual rows or extend a range with Shift. Replacing the list clears this selection so new rows are not selected by accident.
+- **Choose the initial file dialog.** Applications can start with native file panels and keep the user's choice of file browser.
+- **Keep file lists after a clipboard event.** Applications can transfer the paths to a worker without copying them. The worker can finish a paste after another poll or window closure.
+- **Keep recording controls out of the picture on macOS.** Display and region streams can exclude specific windows. If a window is missing, recording does not start.
+- **Preview a recording region.** `capture.output_most_of` identifies the display that contains the largest part of a region.
+- **Screen capture streams on macOS.** Record a selected display, window, or region on macOS 13 or later with existing Screen Recording permission.
+- **Run local commands in a pseudo-terminal on macOS 13 and later.** The child gets a controlling terminal, input, output, resize events, and an exit status. Stopping the terminal signals the child's isolated group.
+- **Quick Look thumbnails on macOS.** Show thumbnails for local files using Quick Look without opening a preview window. Cache-only requests do not start thumbnail generation.
+- **Printing on macOS**: Print a picture or selected document pages through the system print panel. Trame draws the chosen content in bands on a worker.
+- **Open a terminal in a folder on macOS.** Open the selected folder in Terminal without passing the folder name through a shell command.
+- **Global shortcuts on macOS.** Receive shortcut events even when the window is hidden. Settings report reserved or conflicting combinations. No accessibility permission is required.
+- **Secure WebSockets on macOS**: Connect to `wss://` on macOS 13 or later. The system verifies the server name and certificate chain.
+- **Keep macOS commands available with hidden windows.** Resident applications can handle Dock reopen, menu commands and Quit before closing editors.
+- **System notifications on macOS**: A packaged app with existing permission can send notifications while its window stays hidden. Trame never asks for permission.
+- **Open with on macOS.** Open a document with an associated application or select another application in a native panel. Separate installations of the same application remain separate choices.
+- **Prepare fixed-height lists on a worker.** Lists and grids can share identifiers and an index. Changing the column count no longer requires rebuilding the row data.
+- **Selected display composition on macOS**: Capture the displays you select in one image. If a display changes, the capture returns no partial image. Cropping keeps only the part inside the captured image.
+- **Close views and palettes without waiting for the disk on the interface thread.** Applications can move final writes to a worker while keeping window teardown on the interface thread.
+- **Process actions on macOS.** Read a process's start time, signal it, or change its nice value. Trame checks its identity before each action, and macOS checks permission.
+- **Virtual selection projection.** Keep selected IDs, the cursor and the Shift anchor through changes to prepared rows. New IDs start unselected.
+- **Text recognition on macOS.** Read text from images with Apple Vision on macOS 13 and later. Recognition runs on the Mac without a separate download.
+- **WebKit host events.** macOS applications can handle Command shortcuts in a focused web view. The native menu has priority and WebKit keeps text input. New-window requests go to the host without opening a native popup.
+- **H.264 recording on macOS**: Encode frames with VideoToolbox on macOS 13 or later. Feed the packets to the MP4 muxer without an external encoder.
+- **Selected window capture on macOS**: List visible windows, find the window under the pointer, and capture the window you choose. Display and window screenshots work from macOS 13.
+- **Menu bar icons on macOS.** Native status items show app actions, menus and recording indicators, even when their window is hidden.
+- **Test Finder requests in Mac applications.** Program tests can inject document batches into offscreen windows. Ordinary builds and tool tests keep injection disabled.
+- **Transfer Finder requests to a worker.** `Host.open_batch` receives one owned batch per frame. The paths remain valid after the window closes.
+- **Take Finder open batches without copying paths.** Applications can move each batch to a worker and release it after the window closes.
+- **Check standalone Mac executables.** `toolbox.check_macos_executable` verifies the architecture, file type, minimum system, dependencies and ad hoc signature.
+- **Open Mac documents with names that resemble options.** `cli.launch_documents` keeps each path after the first `--` intact.
+- **Close launch admission before saving.** Stop new launches while the instance server keeps the profile locked. Include acknowledged launches in the final save, then release the lock.
+- **Asynchronous instance shutdown.** Stop a single-instance server without waiting on the interface thread. Run optional cleanup on the server thread before it reports completion.
+- **Transfer completed drops to a worker.** Drop events identify their offer. Applications can take each batch without copying its payload, even when two drops arrive before one poll.
+- **Stop instance delivery without blocking the window.** Call `host.instance_stop_begin` and check `host.instance_stop_done` before closing the Host. A hidden window can still receive launches through its post queue.
+- **Read arguments from a Mac launch.** `cli.launch_arguments` removes one leading LaunchServices process serial number and preserves the remaining arguments.
+- **Offscreen window state**: Set an offscreen window to normal, minimized, maximized, or fullscreen immediately. Maximized and fullscreen windows fill the virtual screen and preserve their restore rectangle.
+- **Test the installed Mac application without a document.** Set `window-test: "true"` in `package-darwin` to check startup through LaunchServices, visible Metal content and normal shutdown.
+- **Use the active shortcut in a Mac menu.** `ui.command_menu_key` follows the window's keymap and leaves standard AppKit shortcuts available.
+- **Use the Mac menu bar and native window controls.** Integrated titles keep the three AppKit buttons on the left. The active window supplies application commands in the menu bar. Shortcut labels show ⌘, ⇧ and ⌥.
+Clicking the Dock icon restores a minimized window when no document is visible.
+- **Capture a selected Mac display.** On macOS 14 or later, `capture.output` takes a still image of the chosen display. `capture.open` checks existing access without prompting.
+- **See the installed Mac window with its title bar.** Enable `window-screenshot` with `window-test` to save `build/macos/window.png`.
+- **Prepare large Mac images on a worker.** `render.metal_prepare_rgba` converts decoded pixels for Metal. `render.metal_kept_texture` shares those pixels on the first draw without copying the image.
+- **Inspect clipboard changes on macOS before recording them.** `clipboard_history_read` skips confidential, transient and generated items. Set `Clipboard_Content.source` to identify your own writes and exclude them from history.
+- **Choose files with native macOS panels.** In `.System` mode, `ui.file_dialog` opens an AppKit panel for opening files, saving a file or choosing a folder. The application stays responsive until the panel closes.
+- **Forward a second launch on macOS.** Use `instance.acquire` and `host.instance_serve` to pass arguments to the running application for the same user.
+- **Include resources in macOS applications.** Set `resources` in `package-darwin` or pass `-resources:<directory>` to `trame macos`. Both commands copy the files into `Contents/Resources` before signing.
+- **Keep annotation shadows in macOS exports.** Offscreen drawings now include drop shadows that extend across tile boundaries.
+- **Export offscreen drawings on macOS.** Use `draw.offscreen_end` and `render.readback_poll` to read annotated image tiles with their alpha channel.
+- **Write a ZIP archive to an open file.** `archive.zip_begin_file` borrows an empty file at offset zero. The caller keeps the file open after `zip_end`, even on error.
+- **Test a debug bundle before packaging the release.** Pass the application tool to `package-darwin` as `finder-test`. The action checks document opening, builds the release and verifies its macOS deployment target before creating the disk image.
+- **Capture Metal frames on macOS.** DevTools can request a full screenshot or a crop. Applications can abandon a capture without waiting for the GPU.
+- **Connect to local DevTools on macOS.** HTTP clients can use WebSocket connections to `ws://127.0.0.1` with time limits for the handshake and messages.
+- **Test document opening on macOS.** Application tools can check the first document at launch and the next one in the same window with `toolbox.finder_test`. `cdp.wait_watches` checks several values in one snapshot.
+- **Reuse the generated Lucide font.** Application build tools can call `toolbox.lucide_subset_path()` to locate the font without generating it again.
+- **Build applications on Apple Silicon.** The `build-app-darwin` action builds the application and reports its version for packaging. Applications with terminal emulation can link the arm64 Ghostty library.
+Run `trame desktop_tests vt` on an isolated macOS runner to check the library.
+- **Restrict file drops on macOS.** Use `drop_target_effects` to accept copies only, even before the first drag event reaches the application.
+- **Run Hello on Apple Silicon.** Trame opens AppKit windows and presents frames through Metal.
+Use `Host.open_documents` for Finder requests. Use `trame macos` to package a signed application and a disk image.
+
+### Changed
+- **Direct3D 12 diagnostics.** Failed fence waits now report the operation, elapsed time and queue progress.
+- **Clearer shared settings and dialogs.** Settings use shorter help, and import, export, Setup and licence messages name what to do next.
+- **Metal drawing**: macOS applications reuse drawing buffers after the GPU releases them. Optional frame statistics show allocation and copy times, reuse counts and retained bytes.
+- **Metal traces report failed GPU commands.** Set `TOOLKIT_RENDER_TRACE=1` to see why Metal rejected a frame during a capture or pixel check.
+- **Metal draws rectangles and text on macOS.** Hovering, scrolling and typing can now update supported frames without redrawing every pixel on the CPU.
+- **Window and clipboard API names.** Use `show_without_activation`, `ordered_windows`, `next_menu_index` and `Event.screen_point` on macOS. Use `Clipboard_Write` with `clipboard_write_prepare`, `clipboard_write_submit` and `clipboard_write_destroy`.
+- **Prepared clipboard writes on macOS.** Applications can publish empty text explicitly. Offscreen windows take ownership of the prepared PNG without copying it.
+- **Standalone macOS executable checks.** Packaging rejects run paths, loader environment changes, non-system libraries and required imports of selected APIs unavailable on macOS 13.
+- **Setup commands use the selected profile.** `Setup_Options.running` and `quit` now receive `Setup_Options.user` as a `rawptr`.
+Update both callbacks to accept this argument. The same profile serves the status check, quit request and final check.
+- **Identify main-frame window requests on macOS.** Web views disable automatic JavaScript windows. Applications can distinguish requests from the main frame of the sending view.
+- **Keep build details in Mac version output.** After a Finder test, packaging accepts the bundle or executable name and the exact version followed by optional build details in parentheses.
+- **Release received file lists in constant time.** A drop, a leave or a batch rejected by a worker frees at most two file allocations, regardless of the number of paths.
+- **Enable drops in offscreen windows.** Call `platform.drop_target_enable` before injecting a drop. Disabling the target ends an active offer.
+- **Build release executables by default on macOS.** `build-app-darwin` now requests `build release` explicitly. Set `debug: "true"` for the Finder test.
+
+### Fixed
+- **Pages release checks.** The action uses the job token to read GitHub release metadata. It checks all downloads anonymously.
+- **Mac frames keep their pacing while a drawable is pending.** A frame uses its original slot when Metal supplies the drawable. Input and timers can still run while the frame waits.
+- **Responsive Mac windows during Metal saturation.** Trame keeps handling input and timers while a worker waits for the next drawable. Pending redraws and captures resume when a drawable is ready. Custom event loops can call `host.hosts_waited` after waiting to preserve frame timing for each window.
+- **Message position.** The description now explains that this option only affects messages inside the window.
+- **Metal redraw statistics.** The pixel counter now reports the full frame area when an application requests partial redraw on macOS.
+- **Check files in release archives.** Packaging now checks each declared file against its source in ZIP and tar.gz archives. A missing or changed file stops signing and checksum generation.
+- **Third-party notices** now list the Rust dependencies of each supported build. Projects can select their own manifests and Trame parts per system with `Project.notice_project`.
+- **Linux clipboard.** Replacing a selection or finishing a transfer no longer frees the previous selection on the interface thread.
+- **Command-line documents on macOS.** AppKit no longer opens command arguments a second time. Finder can still open the same file explicitly.
+- **The macOS window check uses the frame drawn by Metal.** The check can verify a visible window when the driver reports no presentation time.
+- **Metal reads glyph outlines as unsigned data.** Large and rotated text now uses the integer texture format required by the Slug shader.
+- **Explain failed mount requests on macOS.** Applications now receive a reason when macOS refuses a connection or the user cancels it.
+- **Linux clipboard readers no longer hold up publication.** A window can confirm a new clipboard write while another thread copies or decodes the previous content.
+- **Cut keeps text until the clipboard confirms the write.** A refused or expired request leaves the selection intact. A late reply cannot delete text from a different field or revision. Applications can order editor commands with their own clipboard requests.
+- **Input after a logical close.** Returning false from `Host.menu_command` stops the current input batch before later shortcuts can run. A refused close can continue the batch.
+- **Windows presentation waits.** The window can answer synchronous messages from a presentation worker while waiting for a GPU fence. Posted input stays available for the next poll.
+- **X11 desktop tests.** The test runner keeps Xvfb active between startup checks and waits for Openbox before running the suite.
+- **Copying images on macOS.** The clipboard worker now allocates temporary memory for PNG compression and releases it after each operation.
+- **Deferred clipboard requests on macOS no longer wait for the pasteboard in the event loop.** Applications can request HTML, transfer replies to workers and receive confirmation for rich text and image writes.
+- **Control on macOS key releases.** Applications can distinguish physical Control from Command when a shortcut key is released.
+- **Window counts on macOS.** `platform.ordered_windows(nil)` counts visible windows. A zero-length slice of an existing buffer returns zero.
+- **Double-clicking an integrated title bar follows the macOS setting.** The window minimizes, zooms, fills the visible desktop or stays unchanged.
+- **Metal statistics.** A nonblocking interface callback can read `render.present_totals` without accessing the environment or writing a trace.
+- **Cached text on macOS.** Text stays visible when an editor reuses recorded lines after the first frame.
+- **Metal image previews.** Normal layers now apply color matrices and lookup tables on the GPU.
+Nested layers keep their opacity, clips and drawing order in the window and in captures.
+- **Desktop settings.** The menu and autostart switches now appear only when Trame manages them for the installed copy.
+On macOS, settings omit Installation and keep Messages and Language.
+- **Isolate macOS package window tests**: The installed copy uses fresh private home, temporary and XDG directories, including when a test argument selects an Atelier workspace.
+- **Finder test isolation.** Each cold launch uses a private home, temporary directory and XDG directories.
+An application that takes `--profile` keeps its own separate directory for both documents.
+- **Native file dialogs on macOS.** After a cancelled Quit, the caller receives one cancellation for its interrupted Open, Save, or folder dialog and can open it again.
+- **Worker notifications.** A concurrent folder watch can no longer suppress the notification that a worker result is ready.
+- **Finder document routing.** Only registered document windows receive Finder requests. A minimized window stays eligible, and unclaimed requests survive callback removal or window closure.
+- **POSIX file names.** Saving through a link with a backslash in its name now updates the intended file.
+Creating a private folder and syncing a replacement also use the actual parent directory.
+- **macOS capture overlays.** Overlays can join the active Space above a full-screen application without activating the document windows.
+- **WebKit new windows.** A form submission can no longer open as a GET request in another window.
+- **Windows theme changes**: Trame keeps the interface responsive while it reads the system's app theme. Opening an offscreen window does not wake its event loop.
+- **Keep newer file copies after a move on macOS.** File replies reject a changed clipboard during the read. Applications can clear only the cut they accepted.
+- **Tables use prepared rows in Details and List.** Draw worker-prepared rows without rebuilding their height index on the interface thread.
+- **Close DevTools after an encoder fails to start.** Pending screenshots can retry. A screencast no longer waits for acknowledgement of a frame that never left the application.
+- **Restore virtual selections after a rectangle drag.** Ctrl preserves the previous selection as the rectangle shrinks. Escape restores the selection, cursor and anchor. Group titles no longer select the first item.
+- **Keep the terminal exit status when the queue fills up.** Trame reserves the exit reply before it starts a child process.
+- **Confirm accepted application requests.** A running application can reject a handoff if it cannot decode or queue the request. The sender retains the request.
+- **Reserve widget replies before starting work.** The command palette, shell menus, Open With on macOS and paste on Windows can return results when the event queue fills up.
+File searches retain partial matches until they can send them.
+- **Format graph colours without temporary storage during export.** If `color_text` cannot allocate its result, it returns an empty string.
+- **Hide minimized windows on macOS.** A Dock reopen no longer restores a window that the application explicitly hid.
+- **Drag several prepared files on macOS.** AppKit now receives a valid frame for every file, including those without a preview.
+- **Enforce exclusive file locks on macOS.** Two processes can no longer claim the same service lease. The system releases the lock when its holder exits.
+- **Reject incomplete launch requests.** If the application cannot allocate the message or its argument list, Trame reports failure without opening a partial list of files.
+- **Keep accepted tasks when memory runs low.** Workers can run accepted tasks even when the ready queue cannot grow. If the interface refuses a task, it calls the supplied disposal callback once.
+- **Close the print sheet with its window on macOS.** Closing the window while the print sheet opens cancels the print request and dismisses the sheet.
+- **Open Finder documents while windows are hidden.** A resident application can receive documents without first opening a window from the Dock.
+- **Use the current monitor size on Linux.** After a display refresh, windows use the dimensions of the output that supplies their refresh rate.
+- **WebSocket subprotocols are verified.** When a connection offers a subprotocol, its server must select one offered token before Trame opens the socket. Without an offer, the server must leave the subprotocol unset.
+- **Refresh screen dimensions at unchanged refresh rates.** A display change now updates `display_info(w).serial` even when the new mode uses the same frequency.
+- **Avoid stale Metal pixels.** A failed offscreen frame now returns no pixels. Earlier submitted captures and partial frames that reached Metal remain readable.
+- **File search notices on Apple Silicon.** The notices command includes the shared licences for the Core Foundation and Core Services crates.
+- **Apple Silicon third-party notices.** The notices command includes crates linked only on macOS, regardless of the host.
+- **Close an editor's command views without selecting it.** The palette and shortcut sheet accept the editor's view registry during cleanup.
+- **Use the preferred Mac language after a Finder launch.** The standard application menus also follow the selected language.
+- **Check command views before the first frame.** Menus can query an editor's palette and shortcut sheet before selecting an interface state.
+- **macOS file panels**: Looking up the starting folder no longer stalls the interface. Closing the owner cancels the request even while the lookup is still running.
+- **Quit an idle Mac application.** A quit request wakes the window loop so the application can close without further input.
+- **Stabilize the generated application test.** The test waits for the command palette to select New document before it presses Return.
+- **Link applications that use libgit2 on macOS.** Toolbox links the SDK's `libiconv` to resolve character conversion functions.
+- **Run headless tests on macOS.** Host and Testkit use the Metal device for offscreen frames without opening a window.
+- **macOS window reactivation.** Open new file panels after cancelling a window close. Opening a second instance restores the minimized window that receives the launch request.
+- **Build application tool tests on Linux and Windows.** Importing Toolbox no longer includes a private Finder check in consumer tests on those systems.
+- **Check Hello on virtual Mac displays.** If Metal reports no presentation time, Hello verifies the pixels of its own window.
+- **Build settings pages on macOS.** Displaying a home-relative path no longer takes the environment lock during a frame.
+- **Keep unopened windows off the desktop.** On macOS, Trame waits for `show_window` before it displays a window or requests focus.
+
+### Security
+- **HTTP redirects protect caller headers.** HTTP requests, downloads and event streams drop caller headers when a redirect changes the origin. WebSocket handshakes refuse all redirects.
+
 ## [0.431.0] - 2026-12-26 13:48
 
 ### Changed
@@ -6517,6 +6735,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.432.0]: https://github.com/sachahjkl/trame/releases/tag/v0.432.0
 [0.431.0]: https://github.com/sachahjkl/trame/releases/tag/v0.431.0
 [0.430.1]: https://github.com/sachahjkl/trame/releases/tag/v0.430.1
 [0.430.0]: https://github.com/sachahjkl/trame/releases/tag/v0.430.0
