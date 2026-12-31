@@ -16,6 +16,8 @@ If you render a window without Host, poll and process input and timers as usual.
 Call `render.window_frame_ready(r, w)` when a redraw is due, before `draw.begin_frame` or `render.frame_begin`.
 If it returns false, keep the redraw due. Use the existing platform event loop before trying again.
 A negative `retry_ms` means to wait for an event. The worker wakes the window when the request finishes.
+During live resize, the same completion can run the window's frame callback in AppKit's tracking loop.
+The callback can continue the redraw even when the pointer stops moving before the border is released.
 A positive `retry_ms` sets the maximum wait, alongside your own timer deadlines.
 Record and present when readiness returns true. The check always returns true for offscreen and non-Metal rendering.
 Pass `request = false` to check without starting an acquisition. The passive check leaves a ready drawable in place.

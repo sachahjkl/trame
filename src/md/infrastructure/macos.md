@@ -233,6 +233,13 @@ Identify a drawable by the layer, backing size and a native revision. Advance th
 pixel size, display identity or visibility change. An ordinary move on the same display changes no drawable revision.
 Discard an outdated drawable. Keep its slot occupied until the old acquisition finishes, even across a hide and show.
 A stale completion releases the slot and can wake the original live loop. A destroyed target cannot wake a reused window.
+AppKit's live resize waits in event tracking mode. A drawable completion must wake that mode as well as the normal pump.
+Use one tracking-mode run loop source for the application. Coalesce completions on the retained wake target during each resize.
+AppKit tracks a single border drag. Only the main thread holds the current window and calls its frame callback.
+Forget that window when tracking ends or before destruction. A late wake cannot select the next window without a new completion.
+Use the same frame guard as a resize notification.
+Keep the normal wake pending when a nested frame, a close or the end of resizing prevents modal delivery.
+After a stale completion, the modal frame can request the current drawable without another size change.
 A nil drawable can mean the layer still cannot supply a valid image. Retry after about two refreshes at 60 Hz
 to avoid immediate repeated requests. Offscreen targets do not acquire drawables.
 Measure drawable acquisition on the worker. Measure request to recording entry separately, and publish both only after commit.

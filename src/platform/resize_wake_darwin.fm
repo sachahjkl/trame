@@ -1,0 +1,81 @@
+#+build darwin
+#module platform
+
+#import "std:os"
+
+@(private)
+Darwin_Resize_Wake :: enum u32 { Inactive, Tracking, Drawable_Ready }
+
+@(private = "file") resize_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+#foreign resize_foundation {
+	CFRunLoopGetMain :: proc "c" () -> rawptr ---
+	CFRunLoopSourceCreate :: proc "c" (allocator: rawptr, order: int, source_context: ^Darwin_Resize_Source_Context) -> rawptr ---
+	CFRunLoopAddSource :: proc "c" (loop, source, mode: rawptr) ---
+	CFRunLoopSourceSignal :: proc "c" (source: rawptr) ---
+	CFRunLoopWakeUp :: proc "c" (loop: rawptr) ---
+}
+
+@(private = "file")
+Darwin_Resize_Source_Context :: struct {
+	version: int,
+	info:    rawptr,
+	retain, release, copy_description, equal, hash, schedule, cancel: rawptr,
+	perform: proc "c" (info: rawptr),
+}
+
+@(private)
+darwin_resize_source_create :: proc() -> rawptr {
+	source_context := Darwin_Resize_Source_Context {perform = darwin_resize_source_perform}
+	source         := CFRunLoopSourceCreate(nil, 0, &source_context)
+	if source != nil { CFRunLoopAddSource(CFRunLoopGetMain(), source, NSEventTrackingRunLoopMode) }
+	return source
+}
+
+@(private)
+darwin_resize_source_signal :: proc(source: rawptr) {
+	if source == nil do return
+	CFRunLoopSourceSignal(source)
+	CFRunLoopWakeUp(CFRunLoopGetMain())
+}
+
+// Only the main thread borrows the window. A late worker still owns its wake target.
+@(private)
+darwin_resize_track :: proc(w: ^Window) {
+	if previous := darwin_app.resize_window; previous != nil {
+		if previous == w do return
+		previous.wake_target.resize_wake.store(.Inactive, .Release)
+	}
+	darwin_app.resize_window = w
+	if w != nil { w.wake_target.resize_wake.store(.Tracking, .Release) }
+}
+
+@(private)
+darwin_resize_frame :: proc(w: ^Window) {
+	if darwin_app.shutting_down || darwin_app.resize_window != w || w.closed || w.wake_target.closed.load(.Acquire) ||
+	w.on_frame == nil || darwin_app.resize_frame_active || frame_gate().stage != .Idle do return
+	darwin_app.resize_frame_active = true
+	defer {
+		darwin_app.resize_frame_active = false
+		if darwin_app.resize_wake_deferred {
+			darwin_app.resize_wake_deferred = false
+			darwin_resize_source_signal(darwin_app.resize_source)
+		}
+	}
+	w.stats.paint_frames += 1
+	w.on_frame(w.user)
+}
+
+@(private)
+darwin_resize_source_perform :: proc "c" (_: rawptr) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	if darwin_app.shutting_down do return
+	if darwin_app.resize_frame_active {
+		darwin_app.resize_wake_deferred = true
+		return
+	}
+
+	w := darwin_app.resize_window
+	if w == nil do return
+	_, ready := w.wake_target.resize_wake.compare_exchange(.Drawable_Ready, .Tracking, .Acq_Rel, .Acquire)
+	if ready && w.visible && !w.minimized { darwin_resize_frame(w) }
+}

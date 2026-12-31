@@ -1,0 +1,158 @@
+#+build darwin
+#module platform
+
+#import "std:sync"
+time :: #import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+
+@(private = "file") resize_test_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+#foreign resize_test_foundation {
+	CFRunLoopRunInMode :: proc "c" (mode: rawptr, seconds: f64, return_after_source: bool) -> i32 ---
+	CFRunLoopSourceInvalidate :: proc "c" (source: rawptr) ---
+	CFRunLoopObserverCreate :: proc "c" (allocator: rawptr, activities: uint, repeats: bool, order: int,
+		observe: proc "c" (observer: rawptr, activity: uint, info: rawptr), observer_context: ^Resize_Test_Observer_Context) -> rawptr ---
+	CFRunLoopAddObserver :: proc "c" (loop, observer, mode: rawptr) ---
+	CFRunLoopObserverInvalidate :: proc "c" (observer: rawptr) ---
+	@(link_name = "CFRelease") resize_test_release :: proc "c" (object: rawptr) ---
+}
+
+// Bound each wait even when no event reaches the native tracking loop.
+@(private = "file") TRACKING_TEST_LIMIT :: 2 * time.Second
+
+@(private = "file")
+Resize_Test_Observer_Context :: struct {
+	version: int,
+	info, retain, release, copy_description: rawptr,
+}
+
+@(private = "file")
+Resize_Wake_Test :: struct {
+	window:  ^Window,
+	target:  Wake_Target,
+	waiting: sync.Futex,
+	frames:  int,
+}
+
+@(private = "file")
+resize_test_run_tracking :: proc(state: ^Resize_Wake_Test, ready: proc(^Resize_Wake_Test) -> bool) {
+	start := time.monotonic_now()
+
+	for !ready(state) {
+		left := TRACKING_TEST_LIMIT - time.monotonic_since(start)
+		if left <= 0 do return
+		_ = CFRunLoopRunInMode(NSEventTrackingRunLoopMode, f64(left) / f64(time.Second), true)
+	}
+}
+
+@(test)
+darwin_resize_drawable_wake_without_more_motion :: proc(t: ^testing.T) {
+	pool := darwin_pool_push()
+	defer darwin_pool_pop(pool)
+	previous_source := darwin_app.resize_source
+	if previous_source == nil { darwin_app.resize_source = darwin_resize_source_create() }
+	source := darwin_app.resize_source
+	if !testing.expect(t, source != nil) do return
+	defer if previous_source == nil {
+		darwin_app.resize_source = nil
+		CFRunLoopSourceInvalidate(source)
+		resize_test_release(source)
+	}
+
+	state: Resize_Wake_Test
+	frame :: proc(user: rawptr) {
+		state        := (^Resize_Wake_Test)(user)
+		state.frames += 1
+		if state.frames == 1 { darwin_resize_frame(state.window) }
+	}
+	// No picture is drawn. Only the wake target and the frame callback participate.
+	TEST_SIZE :: [2]int {1, 1}
+	w := open_window_offscreen("Tracking mode", TEST_SIZE, user = &state, on_frame = frame)
+	if !testing.expect(t, w != nil) do return
+	defer destroy_window(w)
+	state.window = w
+	w.visible    = true
+	w.wake_target.resize_source = source
+	if !testing.expect(t, darwin_app.resize_window == nil) do return
+	darwin_resize_track(w)
+
+	state.target = wake_target_acquire(w)
+	defer wake_target_release(state.target)
+	BEFORE_WAITING :: uint(1 << 5) // kCFRunLoopBeforeWaiting.
+	observer_context := Resize_Test_Observer_Context {info = &state.waiting}
+	observer := CFRunLoopObserverCreate(nil, BEFORE_WAITING, false, 0,
+		proc "c" (_: rawptr, _: uint, info: rawptr) {
+			waiting := (^sync.Futex)(info)
+			waiting.store(1, .Release)
+			sync.futex_signal(waiting)
+		}, &observer_context)
+	if !testing.expect(t, observer != nil) do return
+	defer {
+		CFRunLoopObserverInvalidate(observer)
+		resize_test_release(observer)
+	}
+	CFRunLoopAddObserver(CFRunLoopGetMain(), observer, NSEventTrackingRunLoopMode)
+	worker := threads.create_and_start_with_data(&state, proc(data: rawptr) {
+			state := (^Resize_Wake_Test)(data)
+			// Publish only after the tracking loop prepares to wait at the final size.
+			// Allow one additional tracking interval for the main thread to enter the loop.
+			TRACKING_TEST_WORKER_LIMIT :: 2 * TRACKING_TEST_LIMIT
+			start := time.monotonic_now()
+
+			for state.waiting.load(.Acquire) == 0 {
+				left := TRACKING_TEST_WORKER_LIMIT - time.monotonic_since(start)
+				if left <= 0 do return
+				_ = sync.futex_wait_with_timeout(&state.waiting, 0, left)
+			}
+
+			wake_target_drawable_ready(state.target)
+		})
+	if !testing.expect(t, worker != nil) do return
+	resize_test_run_tracking(&state, proc(state: ^Resize_Wake_Test) -> bool { return state.frames != 0 })
+	threads.join(worker)
+	_ = threads.destroy(worker)
+
+	if !testing.expect_value(t, state.frames, 1) do return
+	testing.expect_value(t, w.stats.paint_frames, 1)
+	testing.expect(t, w.wake_target.pending.load(.Acquire) != 0, "the normal pump keeps its wake")
+
+	token, admitted := frame_gate_begin(frame_gate(), .Light)
+	if !testing.expect(t, admitted) do return
+	defer frame_gate_end(frame_gate(), token)
+	frame_gate_stage(frame_gate(), .Building)
+	wake_target_drawable_ready(state.target)
+	wake_target_drawable_ready(state.target)
+	if !testing.expect_value(t, w.wake_target.resize_wake.load(.Acquire), Darwin_Resize_Wake.Drawable_Ready) do return
+	resize_test_run_tracking(&state, proc(state: ^Resize_Wake_Test) -> bool {
+			return state.window.wake_target.resize_wake.load(.Acquire) != .Drawable_Ready
+		})
+	testing.expect_value(t, state.frames, 1)
+	testing.expect_value(t, w.wake_target.resize_wake.load(.Acquire), Darwin_Resize_Wake.Tracking)
+	testing.expect(t, w.wake_target.pending.load(.Acquire) != 0, "a blocked modal frame leaves a normal wake")
+}
+
+@(test)
+darwin_resize_ignores_a_wake_from_a_previous_window :: proc(t: ^testing.T) {
+	if !testing.expect(t, darwin_app.resize_window == nil) do return
+	// Each window only supplies a wake target. The test never submits a picture.
+	TEST_SIZE :: [2]int {1, 1}
+	first := open_window_offscreen("First drag", TEST_SIZE)
+	if !testing.expect(t, first != nil) do return
+	defer destroy_window(first)
+	frames := 0
+	next := open_window_offscreen("Next drag", TEST_SIZE, user = &frames,
+		on_frame = proc(user: rawptr) { (^int)(user)^ += 1 })
+	if !testing.expect(t, next != nil) do return
+	next.visible = true
+	darwin_resize_track(first)
+	first.wake_target.resize_wake.store(.Drawable_Ready, .Release)
+	darwin_resize_track(next)
+	darwin_resize_source_perform(nil)
+	testing.expect_value(t, first.wake_target.resize_wake.load(.Acquire), Darwin_Resize_Wake.Inactive)
+	testing.expect_value(t, frames, 0)
+	next.wake_target.resize_wake.store(.Drawable_Ready, .Release)
+	destroy_window(next)
+	if !testing.expect(t, darwin_app.resize_window == nil) do return
+	darwin_resize_source_perform(nil)
+	testing.expect_value(t, frames, 0)
+}
