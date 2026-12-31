@@ -76,6 +76,30 @@ for <label>" in `.get-main`, the detail in `.get-sub`), and `<!-- download-other
 The version mark is replaced after, so `href` and `detail` can name it. The other systems' buttons carry `hidden`: the site's
 stylesheet keeps them hidden even where a `.btn` sets its `display` (`[hidden] { display: none !important; }`).
 
+## The Pages release gate
+
+`trame site_release <owner/repo> <application-tool> <format>` checks the application checkout before Pages uploads it.
+Use `archives`, `installers`, `channels` or `windows-update` for `<format>`.
+
+Each of `_site/index.html` and `_site/classic/index.html` must link to the Windows and Linux downloads for its format.
+Each page must also link to these two assets at `https://github.com/<owner>/<repo>/releases/download/v<version>/`:
+
+- `<repo>-<version>-macos-arm64.dmg`, a disk image for Apple Silicon. The app has an ad hoc signature and no notarization.
+- `<repo>-<version>-macos-arm64.dmg.sha256`, the only checksum link allowed on either page.
+
+Write the checksum as the lowercase GitHub SHA-256 of the disk image, two spaces, the exact disk image basename and one LF.
+Upload both files as release assets. The disk image must return HTTP 200 after redirects on an unauthenticated HEAD request.
+The checker fetches the checksum and matches its bytes to the GitHub asset size and digest.
+The disk image has no update manifest or separate update signature. Windows and Linux keep the signed update checks for their release format.
+
+Pin `<owner>/trame/.github/actions/check-site-release@<signed-commit-sha>` by its full commit SHA.
+A local action at `./ext/trame/.github/actions/check-site-release` uses the same build path.
+The action builds its own checker source in the application checkout with the application's pinned Formula compiler.
+It still verifies that `ext/trame` matches the application gitlink. The source pin of the action can differ from that gitlink.
+Run on `master` with full history and tags, the built application tool and both generated pages.
+With `nix: "false"`, provide the pinned compiler on `PATH` first. Only the GitHub metadata lookup receives the job token.
+Upload the Pages artifact only when the action returns `ready: "true"`.
+
 ## The shop's pages
 
 A program that sells a licence ([licence.md](licence.md)) has a pricing page and a thank-you page. Their marks become the

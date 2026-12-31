@@ -2,23 +2,25 @@
 #module trame
 
 changelog :: #import "../../src/changelog"
-site :: #import "../../src/site"
 toolbox :: #import "../../src/toolbox"
 update :: #import "../../src/update"
 json :: #import "std:encoding/json"
 fmt :: #import "std:format"
 #import "std:collections"
+#import "std:net/address"
 #import "std:os"
 #import "std:slice"
 #import "std:strings"
+#import "std:text/ascii"
 
 Site_Download :: struct {
 	platform, file, checksum, bundle, executable, manifest: string,
+	public_checksum: bool,
 }
 
 Site_Release :: struct {
 	version, prefix, channel: string,
-	downloads: [len(update.PLATFORMS)]Site_Download,
+	downloads: [len(update.PLATFORMS) + 1]Site_Download, // The disk image has no update platform.
 }
 
 site_release_plan :: proc(repository, format, changes: string) -> (plan: Site_Release, why: string) {
@@ -73,27 +75,127 @@ site_release_plan :: proc(repository, format, changes: string) -> (plan: Site_Re
 		}
 	}
 
+	image := fmt.temp("{}-{}-macos-arm64.dmg", name, plan.version)
+	plan.downloads[len(update.PLATFORMS)] = {file = image, checksum = fmt.temp("{}.sha256", image), public_checksum = true}
 	return plan, ""
+}
+
+// Read attributes from actual tags. Comments and raw text must not satisfy the link check.
+@(private)
+site_release_tag :: proc(html: ^string) -> (tag, href: string, why: string) {
+	for {
+		start := strings.index_byte(html^, '<')
+		if start < 0 { html^ = ""; return }
+		html^ = html^[start + 1:]
+		if strings.has_prefix(html^, "!--") {
+			_, html^, _ = strings.cut(html^, "-->")
+			continue
+		}
+		name_start := 0
+		if strings.has_prefix(html^, "/") { name_start = 1 }
+		if len(html^) <= name_start || ascii.lower_byte(html^[name_start]) < 'a' || ascii.lower_byte(html^[name_start]) > 'z' do continue
+		stop := name_start
+
+		for stop < len(html^) && !strings.is_ascii_space(html^[stop]) && html^[stop] != '>' && html^[stop] != '/' { stop += 1 }
+
+		tag, html^ = html^[:stop], html^[stop:]
+		anchor    := ascii.equal_fold(tag, "a") || ascii.equal_fold(tag, "area")
+		has_href  := false
+
+		for {
+			html^ = strings.trim_left(html^, " \t\r\n\f")
+			if html^ == "" do return "", "", "unterminated HTML tag"
+			if html^[0] == '>' { html^ = html^[1:]; return }
+			if html^[0] == '/' { html^ = html^[1:]; continue }
+			stop = 0
+
+			for stop < len(html^) && !strings.is_ascii_space(html^[stop]) && !strings.contains_byte("=>/", html^[stop]) { stop += 1 }
+
+			if stop == 0 do return "", "", "invalid HTML attribute"
+			name  := html^[:stop]
+			html^  = strings.trim_left(html^[stop:], " \t\r\n\f")
+			value := ""
+			if strings.has_prefix(html^, "=") {
+				html^ = strings.trim_left(html^[1:], " \t\r\n\f")
+				if html^ == "" do return "", "", "unterminated HTML attribute"
+				quote := html^[0]
+				if quote == '"' || quote == '\'' {
+					closed := false
+					value, html^, closed = strings.cut_byte(html^[1:], quote)
+					if !closed do return "", "", "unterminated HTML attribute"
+				} else {
+					stop = 0
+
+					for stop < len(html^) && !strings.is_ascii_space(html^[stop]) && html^[stop] != '>' { stop += 1 }
+
+					value, html^ = html^[:stop], html^[stop:]
+				}
+			}
+			if !anchor || !ascii.equal_fold(name, "href") do continue
+			if has_href do return "", "", "duplicate href"
+			href, has_href = value, true
+		}
+	}
+}
+
+@(private)
+site_skip_raw_text :: proc(html: string, tag: string) -> string {
+	closing := fmt.temp("</{}", tag)
+	rest    := html
+
+	for {
+		start := strings.index_byte(rest, '<')
+		if start < 0 do return ""
+		rest = rest[start:]
+		if ascii.has_prefix_fold(rest, closing) && len(rest) > len(closing) &&
+		(strings.is_ascii_space(rest[len(closing)]) || rest[len(closing)] == '>' || rest[len(closing)] == '/') do return rest
+		rest = rest[1:]
+	}
 }
 
 site_release_page :: proc(plan: Site_Release, html: string) -> string {
 	// The same target can appear in the main button and in the manual installation instructions.
-	found: [len(update.PLATFORMS)]bool
+	found: [len(plan.downloads)]bool
+	checksum_found := false
+	rest := html
+	template_depth := 0
 
-	for link in site.action_links(html) {
-		if !strings.contains(link.href, "/releases/download/") do continue
+	for rest != "" {
+		tag, href, why := site_release_tag(&rest)
+		if why != "" do return why
+		if ascii.equal_fold(tag, "template") { template_depth += 1 }
+		if ascii.equal_fold(tag, "/template") && template_depth > 0 { template_depth -= 1 }
+
+		for raw in ([]string { "script", "style", "textarea", "title" }) {
+			if !ascii.equal_fold(tag, raw) do continue
+			rest = site_skip_raw_text(rest, raw)
+			break
+		}
+
+		if template_depth > 0 || href == "" do continue
+		path := strings.trim_space(href)
+		if decoded, ok := address.percent_decode_alloc(path, context.temp_allocator); ok { path = decoded }
+		// Query strings and fragments cannot make an extra checksum link acceptable.
+		path, _, _ = strings.cut_byte(path, '?')
+		path, _, _ = strings.cut_byte(path, '#')
+		basename  := path[strings.last_index_byte(path, '/') + 1:]
+		if !ascii.contains_fold(path, "/releases/download/") && !ascii.contains_fold(path, "/releases/latest/download/") &&
+		!ascii.has_suffix_fold(basename, ".sha256") && !ascii.has_prefix_fold(basename, "SHA256SUMS") &&
+		!ascii.has_suffix_fold(basename, ".dmg") do continue
+
 		matched := false
 
 		for item, index in plan.downloads {
-			if link.href != fmt.temp("{}{}", plan.prefix, item.file) do continue
-			found[index], matched = true, true
+			if href == fmt.temp("{}{}", plan.prefix, item.file) { found[index], matched = true, true; break }
+			if item.public_checksum && href == fmt.temp("{}{}", plan.prefix, item.checksum) { checksum_found, matched = true, true; break }
 		}
 
-		if !matched do return fmt.temp("unexpected download link {}", link.href)
+		if !matched do return fmt.temp("unexpected download link {}", href)
 	}
 
 	for item, index in plan.downloads {
 		if !found[index] do return fmt.temp("missing download link {}{}", plan.prefix, item.file)
+		if item.public_checksum && !checksum_found do return fmt.temp("missing download link {}{}", plan.prefix, item.checksum)
 	}
 
 	return ""
@@ -105,39 +207,75 @@ site_release_commit :: proc(tag, last_change: string) -> string {
 }
 
 Site_Asset :: struct {
-	size:   i64,
-	digest: string,
+	size:        i64,
+	digest, url: string,
 }
 
-Site_Assets :: collections.Map(string, json.Value)
+Site_Assets :: collections.Map(string, Site_Asset)
 
 site_asset :: proc(assets: Site_Assets, name: string) -> (asset: Site_Asset, ok: bool) {
-	value := collections.map_get(&assets, name) or_return
-	if json.text(value, "state") != "uploaded" do return {}, false
-	size := (json.get(value, "size") or_else nil).(json.Integer) or_return
-	algorithm, digest, _ := strings.cut_byte(json.text(value, "digest"), ':')
-	if size <= 0 || algorithm != "sha256" || !update.hex_digest_ok(digest) do return {}, false
-	return {size, digest}, true
+	asset = collections.map_get(&assets, name) or_return
+	return asset, asset.size > 0
+}
+
+@(private)
+site_metadata_text :: proc(tape: ^json.Tape, object: json.Value_Index, key: string) -> string {
+	field := json.tape_object_get(tape, object, key) or_else {}
+	return json.tape_string(tape, field) or_else ""
+}
+
+// The tape preserves member names that the DOM would replace on a duplicate.
+@(private)
+site_metadata_unique :: proc(tape: ^json.Tape, object: json.Value_Index) -> bool {
+	if json.tape_kind(tape, object) != .Object do return false
+	fields := collections.map_make(string, bool, json.tape_object_count(tape, object), context.temp_allocator)
+	key, value, present := json.tape_object_first(tape, object)
+
+	for present {
+		if collections.has(&fields, key) || collections.set(&fields, key, true) != .None do return false
+		key, value, present = json.tape_object_next(tape, object, value)
+	}
+
+	return true
 }
 
 site_release_assets :: proc(plan: Site_Release, response: string) -> (assets: Site_Assets, waiting: bool, why: string) {
-	value, err := json.parse(response, allocator = context.temp_allocator)
+	tape, err := json.tape_parse(response, allocator = context.temp_allocator)
 	if err.kind != .None do return {}, false, "invalid GitHub release JSON"
-	if json.boolean(value, "draft", default = true) || json.boolean(value, "prerelease", default = true) ||
-	json.text(value, "published_at") == "" do return {}, false, "expected a published stable release"
-	tag := json.text(value, "tag_name")
+	root := json.tape_root(&tape)
+	if !site_metadata_unique(&tape, root) do return {}, false, "invalid or duplicate GitHub release fields"
+
+	for field in ([]string { "draft", "prerelease" }) {
+		flag := json.tape_object_get(&tape, root, field) or_else {}
+		if json.tape_bool(&tape, flag) or_else true do return {}, false, "expected a published stable release"
+	}
+
+	if site_metadata_text(&tape, root, "published_at") == "" do return {}, false, "expected a published stable release"
+	tag := site_metadata_text(&tape, root, "tag_name")
 	if tag != fmt.temp("v{}", plan.version) {
 		order, valid := update.version_compare(strings.trim_prefix(tag, "v"), plan.version)
 		if strings.has_prefix(tag, "v") && valid && order < 0 do return {}, true, ""
 		return {}, false, fmt.temp("expected v{}, got GitHub tag {}", plan.version, tag)
 	}
-	files := json.array(value, "assets")
-	assets = collections.map_make(string, json.Value, json.array_len(&files), context.temp_allocator)
+	files := json.tape_object_get(&tape, root, "assets") or_else {}
+	if json.tape_kind(&tape, files) != .Array do return {}, false, "expected a GitHub asset list"
+	assets = collections.map_make(string, Site_Asset, json.tape_array_count(&tape, files), context.temp_allocator)
 
-	for file in json.array_slice(&files) {
-		name := json.text(file, "name")
+	file, present := json.tape_array_first(&tape, files)
+
+	for present {
+		if !site_metadata_unique(&tape, file) do return {}, false, "invalid or duplicate GitHub asset fields"
+		name := site_metadata_text(&tape, file, "name")
 		if collections.has(&assets, name) do return {}, false, fmt.temp("duplicate GitHub asset: {}", name)
-		if collections.set(&assets, name, file) != .None do return {}, false, "cannot index GitHub assets"
+		size_field := json.tape_object_get(&tape, file, "size") or_else {}
+		size       := json.tape_int(&tape, size_field) or_else 0
+		algorithm, digest, _ := strings.cut_byte(site_metadata_text(&tape, file, "digest"), ':')
+		asset := Site_Asset {}
+		if size > 0 && algorithm == "sha256" && update.hex_digest_ok(digest) && site_metadata_text(&tape, file, "state") == "uploaded" {
+			asset = {size, digest, site_metadata_text(&tape, file, "browser_download_url")}
+		}
+		if collections.set(&assets, name, asset) != .None do return {}, false, "cannot index GitHub assets"
+		file, present = json.tape_array_next(&tape, files, file)
 	}
 
 	for item in plan.downloads {
@@ -146,6 +284,21 @@ site_release_assets :: proc(plan: Site_Release, response: string) -> (assets: Si
 		for name in ([]string { item.file, item.checksum, item.bundle, item.executable, item.manifest, signature }) {
 			if name == "" do continue
 			if _, valid := site_asset(assets, name); !valid do return {}, false, fmt.temp("missing or invalid upload: {}", name)
+		}
+
+		if item.public_checksum {
+			for name in ([]string { item.file, item.checksum }) {
+				asset := site_asset(assets, name) or_else {}
+				if asset.url != fmt.temp("{}{}", plan.prefix, name) {
+					return {}, false, fmt.temp("unexpected GitHub download URL for {}", name)
+				}
+			}
+
+			image    := site_asset(assets, item.file) or_else {}
+			checksum := site_asset(assets, item.checksum) or_else {}
+			if checksum.size != i64(len(site_checksum_line(item.file, image.digest))) {
+				return {}, false, fmt.temp("invalid checksum size for {}", item.checksum)
+			}
 		}
 	}
 
@@ -192,6 +345,17 @@ site_checksum :: proc(data, file, digest: string) -> string {
 	}
 
 	if !found do return fmt.temp("missing checksum for {}", file)
+	return ""
+}
+
+@(private)
+site_checksum_line :: proc(file, digest: string) -> string {
+	return fmt.temp("{}  {}\n", digest, file)
+}
+
+site_download_checksum :: proc(item: Site_Download, data, digest: string) -> string {
+	if !item.public_checksum do return site_checksum(data, item.file, digest)
+	if data != site_checksum_line(item.file, digest) do return fmt.temp("expected the exact GitHub SHA-256 checksum line for {}", item.file)
 	return ""
 }
 
@@ -264,7 +428,7 @@ run_site_release :: proc(args: []string) -> string {
 		sums, sum_error := site_small_file(assets, plan.prefix, dir, item.checksum, MAX_CHECKSUM_BYTES)
 		if sum_error != "" do return sum_error
 		download := site_asset(assets, item.file) or { return fmt.temp("missing {}", item.file) }
-		if problem := site_checksum(sums, item.file, download.digest); problem != "" do return fmt.temp("{}: {}", item.checksum, problem)
+		if problem := site_download_checksum(item, sums, download.digest); problem != "" do return fmt.temp("{}: {}", item.checksum, problem)
 
 		if item.manifest == "" do continue
 		manifest, manifest_error := site_small_file(assets, plan.prefix, dir, item.manifest, update.MAX_MANIFEST)
