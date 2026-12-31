@@ -1,0 +1,109 @@
+#module trame
+
+#import "base:target"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+toolbox :: #import "../../src/toolbox"
+
+@(test)
+downstream_candidate_requires_an_explicit_single_build_only_selection :: proc(test: ^testing.T) {
+	name, candidate, problem := downstream_selection(nil, false)
+	testing.expect_value(test, problem, "")
+	testing.expect_value(test, name, "")
+	testing.expect(test, !candidate)
+	_, candidate, problem = downstream_selection({"tower"}, true)
+	testing.expect_value(test, problem, "")
+	testing.expect(test, !candidate)
+	_, _, problem = downstream_selection({"tower@ci"}, false)
+	testing.expect(test, problem != "")
+	_, _, problem = downstream_selection({"tower@ci", "classeur"}, true)
+	testing.expect(test, problem != "")
+	_, _, problem = downstream_selection({"other@ci"}, true)
+	testing.expect(test, problem != "")
+	#if target.OS == .Linux && target.ARCH == .amd64 {
+		name, candidate, problem = downstream_selection({"tower@ci"}, true)
+		testing.expect_value(test, problem, "")
+		testing.expect_value(test, name, "tower")
+		testing.expect(test, candidate)
+	}
+}
+
+@(test)
+downstream_candidate_header_binds_the_diff_to_its_application_base_and_target :: proc(test: ^testing.T) {
+	base :: "0123456789abcdef0123456789abcdef01234567"
+	other :: "fedcba9876543210fedcba9876543210fedcba98"
+	tree :: "aaaaaaaabbbbbbbbccccccccddddddddeeeeeeee"
+	diff :: "diff --git a/src/updates.fm b/src/updates.fm\n"
+	header :: "app: tower\nbase: " + base + "\ntarget: linux-amd64\ntree: " + tree + "\n\n"
+	parsed, patch, problem := downstream_candidate_header(header + diff, "tower", base)
+	testing.expect_value(test, problem, "")
+	testing.expect_value(test, parsed, tree)
+	testing.expect_value(test, patch, diff)
+
+	// The body is identical in each case. An applicable diff cannot override its metadata.
+	_, _, problem = downstream_candidate_header(header + diff, "classeur", base)
+	testing.expect(test, problem != "")
+	_, _, problem = downstream_candidate_header(header + diff, "tower", other)
+	testing.expect(test, problem != "")
+	wrong_target, _ := strings.replace_all(header, "linux-amd64", "darwin-arm64", context.temp_allocator)
+	_, _, problem    = downstream_candidate_header(strings.concatenate({wrong_target, diff}) or_else "", "tower", base)
+	testing.expect(test, problem != "")
+	invalid_tree, _ := strings.replace_all(header, tree, "wrong", context.temp_allocator)
+	_, _, problem    = downstream_candidate_header(strings.concatenate({invalid_tree, diff}) or_else "", "tower", base)
+	testing.expect(test, problem != "")
+	_, _, problem = downstream_candidate_header(header, "tower", base)
+	testing.expect(test, problem != "")
+}
+
+@(test)
+downstream_candidate_scope_refuses_missing_edits_and_non_update_files :: proc(test: ^testing.T) {
+	edit :: ":100644 100644 0123456 fedcba9 M\x00"
+	updates :: edit + "src/updates.fm\x00"
+	handoff :: edit + "src/live_update.fm\x00"
+	testing.expect(test, downstream_candidate_scope(updates, "classeur"))
+	testing.expect(test, downstream_candidate_scope(updates + handoff, "tower"))
+	testing.expect(test, !downstream_candidate_scope(updates + handoff, "classeur"))
+	testing.expect(test, !downstream_candidate_scope("", "tower"))
+	refused := []string {
+		updates + edit + "src/updates_test_darwin.fm\x00",
+		edit + "tools/towertool/build.fm\x00",
+		edit + "flake.lock\x00",
+		":100644 100755 0123456 fedcba9 M\x00src/updates.fm\x00",
+		":000000 100644 0000000 fedcba9 A\x00src/updates.fm\x00",
+		":100644 000000 0123456 0000000 D\x00src/updates.fm\x00",
+	}
+
+	for raw in refused { testing.expect(test, !downstream_candidate_scope(raw, "tower")) }
+}
+
+@(test)
+downstream_candidate_tree_check_rejects_index_worktree_and_untracked_changes :: proc(test: ^testing.T) {
+	if !testing.expect_value(test, migration_git_environment(), "") do return
+	root, err := unique_temp_dir("downstream-tree-test")
+	if !testing.expect_value(test, err, os.Error.None) do return
+	defer _ = os.remove_all(root)
+	run := toolbox.Run_Options {dir = root}
+	if !testing.expect(test, toolbox.run({ "git", "-c", "init.templateDir=", "init", "--quiet" }, run)) do return
+	source := join({root, "updates.fm"})
+	before :: "original\n"
+	after :: "updated\n"
+	if !testing.expect_value(test, os.write_entire_file(source, transmute([]u8) before), os.Error.None) do return
+	if !testing.expect(test, toolbox.run({ "git", "add", "--", "updates.fm" }, run)) do return
+	tree, code := toolbox.capture({"git", "write-tree"}, run)
+	if !testing.expect_value(test, code, 0) do return
+	tree = strings.trim_space(tree)
+	testing.expect_value(test, downstream_verify_index(root, tree), "")
+	testing.expect(test, downstream_verify_index(root, "0000000000000000000000000000000000000000") != "")
+
+	// Match the old tree in the index while changing the bytes the compiler reads.
+	if !testing.expect_value(test, os.write_entire_file(source, transmute([]u8) after), os.Error.None) do return
+	testing.expect_value(test, downstream_verify_index(root, tree), "application working files differ from the tested tree")
+	if !testing.expect(test, toolbox.run({ "git", "add", "--", "updates.fm" }, run)) do return
+	testing.expect_value(test, downstream_verify_index(root, tree), "application index does not match the expected tree")
+	if !testing.expect_value(test, os.write_entire_file(source, transmute([]u8) before), os.Error.None) do return
+	if !testing.expect(test, toolbox.run({ "git", "add", "--", "updates.fm" }, run)) do return
+	extra := join({root, "extra.fm"})
+	if !testing.expect_value(test, os.write_entire_file(extra, transmute([]u8) after), os.Error.None) do return
+	testing.expect_value(test, downstream_verify_index(root, tree), "cannot verify a clean application working tree")
+}

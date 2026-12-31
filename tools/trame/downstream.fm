@@ -3,6 +3,7 @@
 #import "base:target"
 fmt :: #import "std:format"
 #import "std:collections"
+git :: #import "std:net/git"
 #import "std:os"
 #import "std:path"
 #import "std:strings"
@@ -15,7 +16,7 @@ downstream_clone :: proc(source, dest: string, shared: bool = true) -> (string, 
 	return strings.trim_space(head), code == 0
 }
 
-downstream_test :: proc(root, name, expected, toolkit, compiler: string, build_only: bool) -> string {
+downstream_test :: proc(root, name, expected, toolkit, compiler: string, build_only, with_candidate: bool) -> string {
 	tmp, err := unique_temp_dir("trame-downstream")
 	if err != .None { return "cannot create the test directory" }
 	defer _ = os.remove_all(tmp)
@@ -30,16 +31,114 @@ downstream_test :: proc(root, name, expected, toolkit, compiler: string, build_o
 	mode := build_only ?"test --build-only": "test"
 	pair := fmt.temp("{} {} with Trame {} Formula pin {} target {}-{} check {}", name, revision, candidate, compiler, target.OS, target.ARCH, mode)
 	_     = os.write_standard_output(fmt.temp("Testing {}\n", pair))
-	if why := migrate_views_clone(app); why != "" { return why }
-	changes := view_migration_diff(app) or { return "cannot report the view migration" }
-	if changes != "" { _ = os.write_standard_output(changes) }
-	if why := downstream_build_test(app, kit, name, pair, build_only); why != "" { return why }
-	after := view_migration_diff(app) or { return "cannot verify the tested application" }
-	if changes != after { return "application sources changed during validation" }
-	head, code := toolbox.capture({"git", "rev-parse", "HEAD"}, {dir = root})
-	if code != 0 || strings.trim_space(head) != candidate { return "Trame HEAD changed during testing" }
+	tree, code := toolbox.capture({"git", "rev-parse", "--verify", "HEAD^{tree}"}, {dir = app})
+	if code != 0 do return "cannot read the application commit tree"
+	tree = strings.trim_space(tree)
+	if why := downstream_verify_tree(app, revision, tree); why != "" do return why
+	if with_candidate {
+		source := join({root, "tests", "downstream", fmt.temp("{}.patch", name)})
+		text   := read_text(source) or { return fmt.temp("cannot read {}", source) }
+		expected_tree, problem := downstream_apply_candidate(app, join({tmp, "candidate.patch"}), name, revision, text)
+		if problem != "" do return problem
+		tree = expected_tree
+	}
+	if !os.write_standard_output(fmt.temp("Application tree {}\n", tree)) do return "cannot report the application tree"
+	result := downstream_build_test(app, kit, name, pair, build_only)
+	if why := downstream_verify_tree(app, revision, tree); why != "" do return why
+	if migration_head(root) != candidate || migration_head(kit) != candidate || !migration_clean(kit) {
+		return "Trame changed during testing"
+	}
+	if result != "" do return result
 	_ = os.write_standard_output(fmt.temp("Passed {}\n", pair))
 	return ""
+}
+
+@(private)
+downstream_verify_tree :: proc(app, revision, expected: string) -> string {
+	if migration_head(app) != revision do return "application HEAD changed during validation"
+	return downstream_verify_index(app, expected)
+}
+
+@(private)
+downstream_verify_index :: proc(app, expected: string) -> string {
+	run := toolbox.Run_Options {dir = app}
+	if why := downstream_index_error(run, expected); why != "" do return why
+	if !toolbox.run({ "git", "diff", "--quiet", "--no-ext-diff", "--ignore-submodules=all", "--" }, run) {
+		return "application working files differ from the tested tree"
+	}
+	untracked, status := toolbox.capture({"git", "ls-files", "--others", "--exclude-standard", "-z"}, run)
+	if status != 0 || untracked != "" do return "cannot verify a clean application working tree"
+	return ""
+}
+
+@(private = "file")
+downstream_index_error :: proc(run: toolbox.Run_Options, expected: string) -> string {
+	tree, code := toolbox.capture({"git", "write-tree"}, run)
+	return code == 0 && strings.trim_space(tree) == expected ?"": "application index does not match the expected tree"
+}
+
+@(private)
+downstream_candidate_header :: proc(text, name, revision: string) -> (tree, patch, problem: string) {
+	separator := strings.index(text, "\n\n")
+	if separator < 0 do return "", "", "candidate header is missing"
+	fields := strings.split(text[:separator], "\n", context.temp_allocator) or { return "", "", "cannot read candidate header" }
+	// Each diff identifies a consumer, its immutable base, the target and the resulting tree.
+	HEADER_FIELDS :: 4
+	if len(fields) != HEADER_FIELDS || fields[0] != fmt.temp("app: {}", name) || fields[1] != fmt.temp("base: {}", revision) {
+		return "", "", "candidate does not match the application and base commit"
+	}
+	if fields[2] != "target: linux-amd64" do return "", "", "candidate does not match the Linux x86-64 target"
+	prefix :: "tree: "
+	if !strings.has_prefix(fields[3], prefix) {
+		return "", "", "candidate has no full Git tree ID"
+	}
+	tree = fields[3][len(prefix):]
+	if !git.object_id_valid(tree) do return "", "", "candidate has an invalid Git tree ID"
+
+	patch = text[separator + 2:]
+	if !strings.has_prefix(patch, "diff --git ") do return "", "", "candidate has no Git diff"
+	return
+}
+
+// Each raw entry has both file modes, the change kind and a NUL-delimited path.
+@(private)
+downstream_candidate_scope :: proc(raw, name: string) -> bool {
+	fields := strings.split(raw, "\x00", context.temp_allocator) or { return false }
+	if len(fields) < 3 || len(fields) % 2 == 0 || fields[len(fields) - 1] != "" do return false
+
+	for index := 0; index + 1 < len(fields); index += 2 {
+		change, file := fields[index], fields[index + 1]
+		if !strings.has_prefix(change, ":100644 100644 ") || !strings.has_suffix(change, " M") do return false
+		if file != "src/updates.fm" && (name != "tower" || file != "src/live_update.fm") do return false
+	}
+
+	return true
+}
+
+@(private)
+downstream_apply_candidate :: proc(app, patch_file, name, revision, text: string) -> (tree, problem: string) {
+	tree, patch, problem := downstream_candidate_header(text, name, revision)
+	if problem != "" do return "", problem
+	if migration_head(app) != revision do return "", "candidate base does not match the checked-out application"
+	// Apply the same bytes we validated, only inside this disposable checkout.
+	if os.write_entire_file(patch_file, transmute([]u8) patch) != .None do return "", "cannot copy the candidate diff"
+	run := toolbox.Run_Options {dir = app}
+	if !toolbox.run({ "git", "apply", "--cached", "--whitespace=error", "--", patch_file }, run) {
+		return "", "cannot apply the candidate diff to the disposable index"
+	}
+	raw, code := toolbox.capture({"git", "diff", "--cached", "--raw", "--no-renames", "-z", "HEAD", "--"}, run)
+	if code != 0 || !downstream_candidate_scope(raw, name) do return "", "candidate changes files outside the update API scope"
+	if why := downstream_index_error(run, tree); why != "" do return "", why
+	diff, status := toolbox.capture({"git", "diff", "--cached", "--binary", "--full-index", "--no-ext-diff",
+			"--no-textconv", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
+			"--no-indent-heuristic", "--unified=3", "HEAD", "--"}, run)
+	if status != 0 || diff != patch do return "", "candidate diff does not match the staged changes"
+	if !toolbox.run({ "git", "apply", "--whitespace=error", "--", patch_file }, run) {
+		return "", "cannot apply the verified candidate to the working files"
+	}
+	if why := downstream_verify_tree(app, revision, tree); why != "" do return "", why
+	if !os.write_standard_output(diff) do return "", "cannot report the candidate diff"
+	return tree, ""
 }
 
 downstream_build_test :: proc(app, kit, name, pair: string, build_only: bool = false,
@@ -95,20 +194,42 @@ downstream_build_locked :: proc(options: toolbox.Formula_Build_Options, run: too
 }
 
 run_downstream :: proc(args: []string) -> string {
+	if why := migration_git_environment(); why != "" do return why
 	root       := toolkit_root()
 	head, code := toolbox.capture({"git", "rev-parse", "HEAD"}, {dir = root})
 	if code != 0 do return "cannot read Trame HEAD"
 	return downstream_check(root, strings.trim_space(head), toolbox.plain_args(args), build_only = toolbox.has_flag(args, "-build-only"))
 }
 
+@(private)
+downstream_selection :: proc(consumers: []string, build_only: bool) -> (app: string, with_candidate: bool, problem: string) {
+	if len(consumers) == 0 do return "", false, ""
+	if len(consumers) != 1 do return "", false, "expected tower or classeur"
+	name := consumers[0]
+	with_candidate = strings.has_suffix(name, "@ci")
+	if with_candidate {
+		if !build_only do return "", false, "a CI candidate requires one application and --build-only"
+		#if target.OS != .Linux || target.ARCH != .amd64 {
+			return "", false, "CI candidates require Linux x86-64"
+		}
+		name = name[:len(name) - len("@ci")]
+	}
+	if name != "classeur" && name != "tower" do return "", false, "expected tower or classeur"
+	return name, with_candidate, ""
+}
+
 downstream_check :: proc(root, toolkit: string, consumers: []string, build_only: bool = false) -> string {
+	if why := migration_git_environment(); why != "" do return why
+	selected, with_candidate, problem := downstream_selection(consumers, build_only)
+	if problem != "" do return problem
 	lock, lock_code  := toolbox.capture({"git", "show", fmt.temp("{}:flake.lock", toolkit)}, {dir = root})
 	compiler, pinned := toolbox.flake_pin(lock, "formula")
 	if lock_code != 0 || !pinned do return "no Formula pin in the candidate"
-	apps := []string {"classeur", "tower"}
-	if len(consumers) > 0 {
-		if len(consumers) != 1 || (consumers[0] != "tower" && consumers[0] != "classeur") { return "expected tower or classeur" }
-		apps = consumers
+	supported := ["classeur", "tower"]
+	apps      := supported[:]
+	if selected != "" {
+		supported[0] = selected
+		apps         = supported[:1]
 	}
 	revisions: [2]string
 
@@ -119,7 +240,7 @@ downstream_check :: proc(root, toolkit: string, consumers: []string, build_only:
 	}
 
 	for name, i in apps {
-		if why := downstream_test(root, name, revisions[i], toolkit, compiler, build_only); why != "" { return why }
+		if why := downstream_test(root, name, revisions[i], toolkit, compiler, build_only, with_candidate); why != "" { return why }
 	}
 
 	for name, i in apps {

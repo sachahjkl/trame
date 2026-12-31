@@ -723,14 +723,27 @@ Run `./build/trame downstream` from Trame to test Classeur and Tower in sequence
 For one application, run `./build/trame downstream classeur` or `./build/trame downstream tower`.
 The command tests the committed HEAD of each sibling checkout, including local commits.
 It clones the application and Trame into a temporary directory, builds the application tool and runs its test command.
-Before building, it runs the [view registration migration](views.md) in the disposable clone.
-The output includes any patch applied to this revision. An ambiguous registration stops the check.
+The full check never rewrites application sources.
 On Linux, the application shell uses the candidate as its Nix input. The first run can download dependencies.
-Each result identifies both commits, the Formula pin, the target and the check.
+Each result identifies both commits, the tested application tree, the Formula pin, the target and the check.
 If a test fails or a selected commit changes during the run, the command rejects the results.
 The release command tests the exact Trame commit that passed CI and Pages.
+
 GitHub CI checks pinned commits with `./build/trame downstream tower --build-only` and the equivalent Classeur command.
-This compiles the application tests and runs each tool's fast checks. The release command runs both full suites locally.
+On Linux x86-64, use `./build/trame downstream tower@ci --build-only` to apply the reviewed Tower patch in
+`tests/downstream/tower.patch`. For Classeur, use `classeur@ci`. The patch must name the application, the exact base
+commit, the target and the expected Git tree. The tool permits changes only to existing update API call sites in the
+listed application source files. It prints the staged diff and verifies the tree before and after the test.
+To update a candidate, stage its changes in a disposable clone of the exact base commit. Read the tree with
+`git write-tree`. Put this staged diff after the header:
+
+```sh
+git diff --cached --binary --full-index --no-ext-diff --no-textconv --no-renames --no-color \
+  --src-prefix=a/ --dst-prefix=b/ --diff-algorithm=myers --no-indent-heuristic --unified=3 HEAD --
+```
+
+This mode compiles the application tests and runs each tool's fast checks. The release command rejects CI candidates
+and runs both full suites locally. Remove a candidate when CI selects a published application commit with its changes.
 
 A tool's other commands call them (`live` builds with `program_build(build_options())`), and `release.commands` takes
 the check: `check = proc() -> cli.Exit { return toolbox.ended(toolbox.program_check(build_options())) }`.

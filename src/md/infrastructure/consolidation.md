@@ -846,21 +846,25 @@ heads of the selected siblings, including local commits. They answer different q
    The release hook passes the exact commit that passed CI and Pages. Read its committed Formula pin.
    Checking only after each test allows a different toolkit to pass between the two consumers.
 2. Clone committed trees into disposable directories. Verify each clone against its captured head.
-   When a pinned consumer predates role-specific view options, run the reviewed view rewrite in its clone.
-   Print the complete patch before testing. An ambiguous site fails the check. Once the consumer migrates,
-   the same step must produce no edits.
+   The full check tests the application tree as committed. It never rewrites sources.
+   The Linux x86-64 build-only check can explicitly select one `<app>@ci` candidate.
+   Its reviewed patch names the application, the exact base commit and the expected Git tree.
+   Apply it to the disposable index first. Permit only edits to the application's existing update sources.
+   Reject an empty diff or a different tree before writing application files. Print the staged diff before testing.
 3. Replace the toolkit checkout and override the Nix input. Build the application tool against this candidate.
 4. Use each application's own development shell. Tower's capture test fails in Trame's shell.
    On a push, compile the application tests and run the fast packages with `test --build-only`.
    Before a release, run both full suites locally. The fast mode belongs only to the explicit
    downstream CI command. A build result never substitutes for the release check.
-5. Check every source again after the last result. A change to Classeur during Tower's test invalidates the run.
+5. Check the tested application tree, index and working files after testing. Check the source heads again after the
+   last result. A change to Classeur during Tower's test invalidates the run.
 6. Require CI and Pages on the exact toolkit commit. Repeat the checks after any release merge.
 7. Only then call the release writer. A failed gate must not reset or stage another person's edits.
 
 Local execution is sequential. Independent CI jobs preserve both verdicts. Expand the matrix with bounded
 concurrency, per-consumer tool names and exact input revisions. A result includes the application SHA, toolkit
 SHA, Formula SHA, target and check name. Do not reuse a green result across a changed input.
+Remove a CI candidate after the matrix selects a published application commit that contains its API changes.
 
 **Compiler edge:** build Designer with `--target windows -O -D TRAME_DEVTOOLS=false`. Debug and type checks
 missed an optimizer crash in `field_init_value_span`. In Formula's `src/ir/opt_chains.fm`, allocating a constant
