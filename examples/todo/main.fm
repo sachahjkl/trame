@@ -1,6 +1,7 @@
 // Trame example: a todo app (the Formula counterpart of apps/todo in gui_fidget).
 #module todo
 
+#import "base:target"
 fmt :: #import "std:format"
 #import "std:math"
 #import "std:os"
@@ -12,6 +13,7 @@ fmt :: #import "std:format"
 #import "trame:font"
 host :: #import "trame:host"
 #import "trame:platform"
+#import "trame:store"
 #import "trame:ui"
 #import "std:collections"
 #import "std:memory"
@@ -39,12 +41,11 @@ App :: struct {
 	dirty:      bool,
 	menu_task:  int,
 	saved_zoom: f32,
+	writer:     store.Writer,
 
 	stats_boxes: int,
 	data_in:     string, // Open_Options.data_dir
 }
-
-the_app: ^App
 
 // Icon font characters (same icons.ttf as raddebugger)
 ICON_TRASH :: "3"
@@ -54,23 +55,27 @@ ICON_X :: "x"
 // The menu of a task row (the task is app.menu_task).
 TASK_MENU :: "task_menu"
 
-data_dir :: proc() -> string {
-	if the_app.data_in != "" do return the_app.data_in
-	return platform.user_dir(.Config, "trame_todo", context.temp_allocator)
-}
+save_text :: proc(user: rawptr, allocator: Allocator) -> (data: []byte, complete: bool) {
+	app    := (^App)(user)
+	header := fmt.temp("#theme\t{}\n#zoom\t{:.3f}\n", app.dark ?1: 0, ui.zoom(&app.main.state))
+	tasks  := collections.to_slice(&app.tasks)
+	length := len(header)
 
-save :: proc(app: ^App) {
-	sb  := strings.builder_make(0, context.temp_allocator)
-	_, _ = fmt.write(&sb, "#theme\t{}\n", app.dark ?1: 0)
-	_, _ = fmt.write(&sb, "#zoom\t{:.3f}\n", ui.zoom(&app.main.state))
-	app.saved_zoom = ui.zoom(&app.main.state)
+	for task in tasks { length += len(task.title) + len("0\t\n") }
 
-	for t in collections.to_slice(&app.tasks) { _, _ = fmt.write(&sb, "{}\t{}\n", t.done ?1: 0, t.title) }
+	// Reserve the whole snapshot once so a size refusal tells the writer how much to grow.
+	bytes, error := memory.allocate_bytes_non_zeroed(length, 1, allocator)
+	if error != .None do return nil, false
+	text := strings.builder_from_bytes(bytes)
+	_, _  = strings.builder_write_string(&text, header)
 
-	dir      := data_dir()
-	_         = os.make_directory_all(dir)
-	_         = os.write_entire_file(fmt.temp("{}/todos.tsv", dir), transmute([]byte) strings.to_string(&sb))
-	app.dirty = false
+	for task in tasks {
+		_, _ = strings.builder_write_string(&text, task.done ?"1\t": "0\t")
+		_, _ = strings.builder_write_string(&text, task.title)
+		_    = strings.builder_write_byte(&text, '\n')
+	}
+
+	return bytes, true
 }
 
 add_task :: proc(app: ^App, title: string, done: bool = false) {
@@ -79,8 +84,8 @@ add_task :: proc(app: ^App, title: string, done: bool = false) {
 	app.dirty    = true
 }
 
-load :: proc(app: ^App) {
-	data, err := os.read_entire_file(fmt.temp("{}/todos.tsv", data_dir()), context.temp_allocator)
+load :: proc(app: ^App, path: string) {
+	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != .None {
 		for t in ([3]string { "Read the raddebugger UI core", "Port the box tree to Formula", "Ship Trame" }) { add_task(app, t) }
 
@@ -97,6 +102,8 @@ load :: proc(app: ^App) {
 		}
 		if i := strings.index_byte(line, '\t'); i > 0 { add_task(app, line[i + 1:], line[:i] == "1") }
 	}
+
+	app.dirty = false
 }
 
 ////////////////////////////////
@@ -163,7 +170,11 @@ build_ui :: proc(app: ^App) {
 
 			if idx >= 0 {
 				if ui.menu_item(app.tasks.data[idx].done ?"Mark as active": "Mark as done", "", false).clicked { app.tasks.data[idx].done = !app.tasks.data[idx].done; app.dirty = true }
-				if ui.menu_item("Delete", "Del", false, ICON_TRASH).clicked { collections.ordered_remove(&app.tasks, idx); app.dirty = true }
+				if ui.menu_item("Delete", "Del", false, ICON_TRASH).clicked {
+					memory.free(app.tasks.data[idx].title, context.allocator)
+					collections.ordered_remove(&app.tasks, idx)
+					app.dirty = true
+				}
 			}
 		}
 	}
@@ -332,13 +343,16 @@ todo_params :: proc(h: ^host.Host, p: ^ui.Build_Params) {
 todo_after_build :: proc(h: ^host.Host) {
 	app := (^App)(h.user)
 	if ui.needs_frame(&h.state) { h.settle = max(h.settle, 2) }
-	if ui.zoom(&h.state) != app.saved_zoom { app.dirty = true }
-	if app.dirty { save(app) }
+	zoom := ui.zoom(&h.state)
+	if (app.dirty || zoom != app.saved_zoom) && app.writer.saver.thread != nil {
+		if store.writer_put_later(&app.writer, app, save_text) { app.dirty, app.saved_zoom = false, zoom }
+		else { ui.wake_within(&h.state, 50) }
+	}
 }
 
 // What `open` starts from.
 Open_Options :: struct {
-	headless: bool, // no window of the system: offscreen, on the software renderer, with the font compiled in
+	headless: bool, // use an offscreen target and the embedded font
 	data_dir: string, // where todos.tsv is ("": the user's folder)
 }
 
@@ -347,11 +361,9 @@ WINDOW_SIZE :: [640, 860]
 // The application, up to its first frame (the caller makes the frames: `frame`). nil: it cannot start, and has said why.
 open :: proc(o: Open_Options) -> ^App {
 	app, _     := memory.new(App, context.allocator)
-	the_app     = app
 	app.data_in = o.data_dir
 	app.dark    = true
 	if !host.host_open(&app.main, &app.shared, { title = "Trame todo", size = WINDOW_SIZE, headless = o.headless }, todo_build, app) {
-		the_app = nil
 		memory.free(app, context.allocator)
 		return nil
 	}
@@ -366,23 +378,49 @@ open :: proc(o: Open_Options) -> ^App {
 	h.params       = todo_params
 	h.after_build  = todo_after_build
 	h.before_input = proc(h: ^host.Host) { app := (^App)(h.user); devtools.service(app.devtools, &h.state, &app.shared.r) }
-	load(app)
+	directory     := app.data_in
+	if directory == "" { directory = platform.user_dir(.Config, "trame_todo", context.temp_allocator) }
+	path := fmt.temp("{}/todos.tsv", directory)
+	load(app, path)
 	app.saved_zoom = ui.zoom(&h.state)
-	app.devtools   = devtools.start_from_env(h.win, "Trame todo")
+	store.writer_open(&app.writer, path, wait_ms = 80, most_ms = 500, queued = true,
+		on_failed = proc(_: rawptr, path: string) { fmt.eprintln("Trame todo: could not write {}", path) })
+	app.devtools = devtools.start_from_env(h.win, "Trame todo")
 	return app
 }
 
 // The end of what `open` made.
-close :: proc(app: ^App) {
-	devtools.stop(app.devtools)
+close :: proc(app: ^App, drain_chores: bool = false) {
+	devtools.stop_begin(app.devtools, &app.main.state)
+	#if target.OS == .Darwin { platform.darwin_close_panels(app.main.win) }
+	host.host_close_begin(&app.main)
+	Close_Work :: struct { app: ^App, drain_chores: bool }
+	work := Close_Work {.app, .drain_chores}
+	finish :: proc(data: rawptr) {
+		work := (^Close_Work)(data)
+		app  := work.app
+		if app.dirty || ui.zoom(&app.main.state) != app.saved_zoom {
+			bytes, complete := save_text(app, context.temp_allocator)
+			if !complete || !store.writer_put(&app.writer, bytes) { fmt.eprintln("Trame todo: could not save tasks") }
+		}
+		store.writer_close(&app.writer)
+		devtools.stop_finish(app.devtools)
+		host.host_close_wait(&app.main)
+		if work.drain_chores { _ = ui.chores_stop(bound = 0) }
+	}
+	if platform.is_main_thread() {
+		if !platform.run_shutdown(finish, &work) {
+			fmt.eprintln("Trame todo: could not start the shutdown worker")
+			os.exit(1)
+		}
+	} else { finish(&work) }
+	host.host_close_finish(&app.main)
 
 	for t in collections.to_slice(&app.tasks) { memory.free(t.title, context.allocator) }
 
 	collections.destroy(&app.tasks)
 	ui.line_edit_destroy(&app.input)
 	ui.line_edit_destroy(&app.search)
-	host.host_close(&app.main)
-	the_app = nil
 	memory.free(app, context.allocator)
 }
 
@@ -390,11 +428,12 @@ main :: proc() {
 	// (--headless: no window of the system, what tk screenshots runs)
 	app := open({headless = slice.contains(os.args[1:], "--headless")})
 	if app == nil do return
-	defer close(app)
+	defer close(app, drain_chores = true)
 	platform.show_window(app.main.win)
 
 	for !platform.is_closed(app.main.win) {
 		host.hosts_wait({&app.main})
+		if platform.is_closed(app.main.win) do break
 		frame(app)
 	}
 }

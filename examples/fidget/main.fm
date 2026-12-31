@@ -1,5 +1,6 @@
 #module fidget
 
+#import "base:target"
 fmt :: #import "std:format"
 #import "std:math"
 #import "std:os"
@@ -12,6 +13,7 @@ time :: #import "std:temporal"
 #import "trame:font"
 #import "trame:platform"
 #import "trame:render"
+#import "trame:store"
 #import "trame:ui"
 #import "std:text/ascii"
 #import "std:collections"
@@ -22,26 +24,21 @@ the_app: ^App
 ////////////////////////////////
 // Settings (%APPDATA%\trame_fidget\settings.txt)
 
-settings_dir :: proc() -> string {
-	if the_app.settings_in != "" do return the_app.settings_in
-	return platform.user_dir(.Config, "trame_fidget", context.temp_allocator)
-}
-
 snapshot :: proc(app: ^App) -> Saved_Settings {
 	return {palette = i32(app.palette_idx), anim = i32(app.anim_mode), status = app.show_status ?1: 0, toast_pos = i32(ui.toast_position(&app.ui_state)), zoom = ui.zoom(&app.ui_state), rounding = ui.rounding(&app.ui_state), smoothing = app.corner_smoothing, density = ui.density(&app.ui_state), blending = i32(render.blend_space(&app.r))}
 }
 
-settings_save :: proc(app: ^App) {
+settings_text :: proc(user: rawptr, allocator: Allocator) -> (data: []byte, complete: bool) {
+	app       := (^App)(user)
 	names     := [Anim_Mode]string {.System = "system", .On = "on", .Off = "off"}
 	pos_names := [ui.Toast_Position]string {.Top_Left = "top_left", .Top_Center = "top_center", .Top_Right = "top_right", .Middle_Left = "middle_left", .Middle_Right = "middle_right", .Bottom_Left = "bottom_left", .Bottom_Center = "bottom_center", .Bottom_Right = "bottom_right"}
-	text      := fmt.temp("animations={}\npalette={}\nstatus_bar={}\ntoasts={}\nzoom={:.3f}\nrounding={:.2f}\ncorners={}\ndensity={}\nblending={}\n", names[app.anim_mode], app.palette_idx, app.show_status ?1: 0, pos_names[ui.toast_position(&app.ui_state)], ui.zoom(&app.ui_state), ui.rounding(&app.ui_state), app.corner_smoothing > 0.5 ?"squircle": "circular", ui.density(&app.ui_state) < 0.99 ?"compact": "comfortable", render.blend_space(&app.r) == .Srgb ?"srgb": "linear")
-	_         = os.make_directory_all(settings_dir())
-	_         = os.write_entire_file(fmt.temp("{}/settings.txt", settings_dir()), transmute([]byte) text)
-	app.saved = snapshot(app)
+	text      := strings.builder_make(0, allocator)
+	_, error  := fmt.write(&text, "animations={}\npalette={}\nstatus_bar={}\ntoasts={}\nzoom={:.3f}\nrounding={:.2f}\ncorners={}\ndensity={}\nblending={}\n", names[app.anim_mode], app.palette_idx, app.show_status ?1: 0, pos_names[ui.toast_position(&app.ui_state)], ui.zoom(&app.ui_state), ui.rounding(&app.ui_state), app.corner_smoothing > 0.5 ?"squircle": "circular", ui.density(&app.ui_state) < 0.99 ?"compact": "comfortable", render.blend_space(&app.r) == .Srgb ?"srgb": "linear")
+	return transmute([]byte) strings.to_string(&text), error == .None
 }
 
-settings_load :: proc(app: ^App) {
-	data, err := os.read_entire_file(fmt.temp("{}/settings.txt", settings_dir()), context.temp_allocator)
+settings_load :: proc(app: ^App, path: string) {
+	data, err := os.read_entire_file(path, context.temp_allocator)
 	if err != .None do return
 	text := string(data)
 
@@ -145,10 +142,13 @@ frame :: proc(app: ^App, inner: bool = false) {
 			window = app.win, // with --integrated: the menu bar is the title bar
 		}, app, build_ui)
 	build_ms := f32(time.duration_milliseconds(time.monotonic_since(t_begin)))
-	if app.debug_dump && app.frame_index == 5 { ui.debug_dump_tall(&app.ui_state, f32(app.win.size.y) * 0.5) }
 	platform.set_cursor(app.win, ui.cursor(&app.ui_state))
 	if ui.needs_frame(&app.ui_state) { app.frames_requested = max(app.frames_requested, 2) }
-	if snapshot(app) != app.saved { settings_save(app) }
+	changed := snapshot(app)
+	if changed != app.saved && app.writer.saver.thread != nil {
+		if store.writer_put_later(&app.writer, app, settings_text) { app.saved = changed }
+		else { ui.wake_within(&app.ui_state, 50) }
+	}
 
 	// window title
 	title := fmt.temp("Trame fidget  |  {}  |  {}", page_names[int(app.page)], palettes[app.palette_idx].name)
@@ -180,7 +180,7 @@ frame :: proc(app: ^App, inner: bool = false) {
 // What `open` starts from.
 Open_Options :: struct {
 	args:         []string, // the command line, without the program's name
-	headless:     bool, // no window of the system: offscreen, on the software renderer, with the fonts compiled in
+	headless:     bool, // use an offscreen target and the embedded fonts
 	settings_dir: string, // where settings.txt is ("": the user's folder)
 }
 
@@ -200,7 +200,7 @@ open :: proc(o: Open_Options) -> ^App {
 	app.integrated = slice.contains(o.args, "--integrated")
 	if o.headless {
 		app.win = platform.open_window_offscreen("Trame fidget", WINDOW_SIZE)
-		if !render.init_offscreen(&app.r, app.win.size, software = true) { _ = os.write_standard_error("renderer init failed\n"); return nil }
+		if !render.init_offscreen(&app.r, app.win.size, software = !render.HAS_METAL) { _ = os.write_standard_error("renderer init failed\n"); return nil }
 	} else {
 		app.win = platform.open_window("Trame fidget", WINDOW_SIZE, transparent = true, integrated_title = app.integrated)
 		// (the first frame on the CPU while the device asked for above comes: docs/rendering.md)
@@ -244,7 +244,10 @@ open :: proc(o: Open_Options) -> ^App {
 	files_init(app)
 	app.tree_open[0], app.tree_open[1], app.tree_open[6], app.tree_open[10] = true, true, true, true
 	app.tree_sel = 2
-	settings_load(app)
+	directory   := app.settings_in
+	if directory == "" { directory = platform.user_dir(.Config, "trame_fidget", context.temp_allocator) }
+	settings_path := fmt.temp("{}/settings.txt", directory)
+	settings_load(app, settings_path)
 
 	for a in o.args { // flags to look at one thing: --page=N --palette=N --anim=on|off --finish=name
 		if strings.has_prefix(a, "--finish=") { app.finish = ui.finish_of(a[9:]) }
@@ -281,6 +284,13 @@ open :: proc(o: Open_Options) -> ^App {
 	}
 
 	app.saved = snapshot(app)
+	if app.bench_n > 0 && collections.array_reserve(&app.bench_ms, app.bench_n) != .None {
+		fmt.eprintln("Trame fidget: could not reserve benchmark samples")
+		app.bench_n   = 0
+		app.want_quit = true
+	}
+	store.writer_open(&app.writer, settings_path, wait_ms = 80, most_ms = 500, queued = true,
+		on_failed = proc(_: rawptr, path: string) { fmt.eprintln("Trame fidget: could not write {}", path) })
 
 	app.last_tick        = time.monotonic_now()
 	app.frames_requested = 4
@@ -291,13 +301,40 @@ open :: proc(o: Open_Options) -> ^App {
 }
 
 // The end of what `open` made.
-close :: proc(app: ^App) {
-	devtools.stop(app.devtools)
+close :: proc(app: ^App, drain_chores: bool = false) {
+	app.win.on_frame = nil
+	devtools.stop_begin(app.devtools, &app.ui_state)
+	#if target.OS == .Darwin { platform.darwin_close_panels(app.win) }
+	ui.destroy_begin(&app.ui_state)
+	if !app.win.offscreen && platform.is_window_visible(app.win) { platform.hide_window(app.win) }
+	Close_Work :: struct { app: ^App, drain_chores: bool }
+	work := Close_Work {.app, .drain_chores}
+	finish :: proc(data: rawptr) {
+		work := (^Close_Work)(data)
+		app  := work.app
+		if snapshot(app) != app.saved {
+			bytes, complete := settings_text(app, context.temp_allocator)
+			if !complete || !store.writer_put(&app.writer, bytes) { fmt.eprintln("Trame fidget: could not save settings") }
+		}
+		store.writer_close(&app.writer)
+		bench_report(app)
+		devtools.stop_finish(app.devtools)
+		_ = ui.post_discard_closed(&app.ui_state)
+		if work.drain_chores { _ = ui.chores_stop(bound = 0) }
+		ui.destroy_wait(&app.ui_state)
+	}
+	if platform.is_main_thread() {
+		if !platform.run_shutdown(finish, &work) {
+			fmt.eprintln("Trame fidget: could not start the shutdown worker")
+			os.exit(1)
+		}
+	} else { finish(&work) }
 	ui.palette_destroy(&app.palette)
 	ui.command_set_destroy(&app.commands)
-	ui.destroy(&app.ui_state)
+	ui.destroy_finish(&app.ui_state)
 	ui.keymap_destroy(&app.keymap)
 	files_destroy(app)
+	collections.destroy(&app.bench_ms)
 	ui.theme_destroy(&app.theme)
 	draw.destroy(&app.dc)
 	render.destroy(&app.r)
@@ -311,7 +348,7 @@ main :: proc() {
 	// (--headless: no window of the system, what tk screenshots runs)
 	app := open({args = os.args[1:], headless = slice.contains(os.args[1:], "--headless")})
 	if app == nil do return
-	defer close(app)
+	defer close(app, drain_chores = true)
 	platform.show_window(app.win)
 
 	for !platform.is_closed(app.win) && !app.want_quit {
@@ -324,7 +361,12 @@ main :: proc() {
 			platform.wait_event(app.win, ui.wake_in_ms(&app.ui_state))
 			app.slept = true
 		}
+		if platform.is_closed(app.win) || app.want_quit do break
 		frame(app)
+		if app.debug_dump && app.frame_index >= 6 {
+			app.debug_dump = false
+			ui.debug_dump_tall(&app.ui_state, f32(app.win.size.y) * 0.5)
+		}
 		if app.drawable_wait_ms == 0 && app.frames_requested > 0 { app.frames_requested -= 1 }
 		// (a frame drawn on the CPU while the device comes: the next one at once, which ends the stage on the GPU)
 		if owed, failed := render.cpu_stage_next(&app.r); owed {
@@ -340,10 +382,15 @@ main :: proc() {
 // (build + layout + draw, without present) and quits. Used to check that changes keep the toolkit fast.
 bench_frame :: proc(app: ^App, ms: f32) {
 	app.frames_requested = max(app.frames_requested, 2)
-	if app.frame_index < 60 do return
+	if app.frame_index < 60 || app.bench_ms.count >= app.bench_n do return
 	_ = collections.append(&app.bench_ms, ms)
-	if app.bench_ms.count < app.bench_n do return
-	s := (slice.clone(collections.to_slice(&app.bench_ms), context.temp_allocator) or_else nil)
+	if app.bench_ms.count == app.bench_n { app.want_quit = true }
+}
+
+@(private = "file")
+bench_report :: proc(app: ^App) {
+	if app.bench_n <= 0 || app.bench_ms.count != app.bench_n do return
+	s := collections.to_slice(&app.bench_ms)
 	slice.sort(s)
 	sum: f32
 
@@ -351,5 +398,4 @@ bench_frame :: proc(app: ^App, ms: f32) {
 
 	text := fmt.temp("frames={} avg={:.3f} p50={:.3f} p95={:.3f} max={:.3f} boxes={}\n", len(s), sum / f32(len(s)), s[len(s) / 2], s[len(s) * 95 / 100], s[len(s) - 1], ui.boxes_built(&app.ui_state))
 	if app.bench_out != "" { _ = os.write_entire_file(app.bench_out, transmute([]u8) text) } else { _ = os.write_standard_output(text) }
-	app.want_quit = true
 }
