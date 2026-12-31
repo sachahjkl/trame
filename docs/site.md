@@ -68,13 +68,42 @@ no `Meta.repository` is refused. A home page without the marks keeps its own nav
 
 ## The download for the reader's system
 
-`Changelog_Options.downloads` lists the systems the program is published for (`Download`: `os` "windows", "linux" or
-"macos", `label`, `href`, `detail`), the first one shown when the reader's is not known (no JavaScript, a phone). In the home
-page, `<!-- download -->` becomes one button per system (`a.btn.accent.get`, the system's mark in `.get-icon`, "Download
-for <label>" in `.get-main`, the detail in `.get-sub`), and `<!-- download-others -->` a line that offers the other systems
-("Also for Linux"; with one system, nothing). A script put before `</body>` shows the button and the line of the system the browser says it runs on.
-The version mark is replaced after, so `href` and `detail` can name it. The other systems' buttons carry `hidden`: the site's
-stylesheet keeps them hidden even where a `.btn` sets its `display` (`[hidden] { display: none !important; }`).
+Put `<div class="actions"><!-- download --></div>` in the home page's hero. Put the source link in a paragraph below it.
+List the files in `Changelog_Options.downloads` in display order. Set `Download.os`, `label`, `detail` and `href` for each file.
+For example, use `macos`, `Mac`, `Apple Silicon · .dmg` and the direct URL of the disk image.
+Use `linux-minimal` for an alternate Linux image. Both entries use the Linux icon. Only `linux` matches the desktop shortcut.
+
+The chooser lists every file in a native disclosure. On a matching desktop, the script adds a direct link beside the chooser.
+On a phone, on an unknown system or without a matching file, the visitor chooses a file.
+The chooser also works without JavaScript.
+The generator puts the shared style and script once on the modern home page, even if the template has more than one mark.
+It uses `Meta.name` for the summary and resolves the version mark in each link and detail.
+The classic home page shows plain links to the same files.
+
+Give the release version, system requirements, checksum and any first-launch instructions in the download section.
+Remove any `<!-- download-others -->` mark and old `.get` rules when migrating a template.
+
+## Prepare the macOS release download
+
+On an Ubuntu GitHub-hosted runner, use `<owner>/trame/.github/actions/prepare-macos-download@<commit-sha>`.
+Give the job `actions: read` and `contents: read` permissions. The action does not need a checkout.
+Verify the signed release source first. Pass these inputs:
+
+- `name`: the exact application name in the CI archive, for example `Socle` for `Socle.dmg`.
+  The name must match the repository name, ignoring case.
+- `version`: the verified release version, in `x.y.z` form with no `v` prefix.
+- `commit`: the verified source's full lowercase commit SHA. The default is `github.sha`.
+
+The latest `darwin.yml` master push for that commit must have succeeded.
+It must provide one unexpired `<repo>-darwin-arm64` artifact for its current attempt.
+For a rerun, an artifact created in the same second as the attempt started cannot establish its origin and is rejected.
+The action checks the archive's size and digest, its single member, and the disk image's UDIF footer marker.
+It does not mount the image or repeat its installation test.
+The caller supplies the version used in the filename.
+
+Use the `directory` output as the path for `actions/upload-artifact`. It contains only the disk image and its checksum,
+with the names listed below. Use the `run-id` and `artifact-id` outputs to identify the source in GitHub Actions.
+Publish the two files from a separate job with release write access.
 
 ## The Pages release gate
 
@@ -131,9 +160,9 @@ own. Every other mention of the PNG (a link that opens it whole) gets the WebP a
 removed. `o.keep` names the PNGs left as they are: what other sites read (the sharing card, a logo, a favicon). Run it on the
 built site, after `build_meta`.
 
-A project's `site` command does it at `site build` when its `Project_Site.images` names a folder: `images = site.images_default()`
-(img, copies at 720 and 1100 pixels, the logo, the card and the publisher's logo kept). The publishing machine needs `cwebp`
-(the Pages workflow installs Ubuntu's `webp`).
+A project's `site build` and `site check` commands do it when `Project_Site.images` names a folder.
+Use `images = site.images_default()` for `img`, with copies at 720 and 1100 pixels and the logo, card and publisher's logo kept.
+Both commands need `cwebp` for image conversion (the Pages workflow installs Ubuntu's `webp`).
 
 ## The documentation pages
 
@@ -206,11 +235,12 @@ it made.
 
 ## The check in a browser
 
-`check(o)` makes the pages with `o.generate(site, out, o.user)` into a temporary folder, serves them on 127.0.0.1, and drives Chrome or Edge with
-no window over `src/cdp`:
+`check(o)` builds the site with `o.generate(site, out, o.user)` in a temporary folder.
+Use the full publish pipeline for `o.generate`, including metadata and any project-specific assets.
+The check serves the result on 127.0.0.1 and drives Chrome or Edge with no window over `src/cdp`:
 
 - the image viewer of `gallery.js` on the home page and the classic screenshots: a click opens it, the picture loads at its
-  size, the arrows go through the captures, Esc closes and gives the keyboard back to the link;
+  size, the arrows go through the captures and wrap at the ends, Esc closes and gives the keyboard back to the link;
 - every page: the links, pictures, styles and scripts on the site are there, and the anchors they point at; the home page and
   the changelog link their classic page, and back;
 - the classic pages: a main, header, nav and footer, a text for every picture, a skip link that Tab reaches first, no sideways
@@ -220,12 +250,14 @@ no window over `src/cdp`:
   pages. A page left at an old address (a refresh) is not opened;
 - then the project's own checks (`o.extra`), with `check_go`, `check_true`, `check_text`, `check_call`, `check_expect`.
 
-For a Windows and Linux site, call `site.check_downloads(s, .Windows, "-windows-x64.zip", "-linux-x64.tar.gz")`
-from `extra`. The second argument selects the expected download on Android. Use `.Linux` for a Linux default.
-The last two arguments give the Windows and Linux URL suffixes, in that order. The check verifies the visible
-button and the alternate link under all three browser profiles. It then restores the browser's user agent.
+The standard site command checks `Project_Site.pages.downloads` before running `extra`.
+If you use a custom generator, call `site.check_downloads(s, entries)` from `extra`.
+Pass the same `[]Download` as the page generator. The optional third argument selects the version mark (`{{version}}` by default).
+The check reads the latest version from the generated changelog and compares each complete URL.
+It opens the local chooser under desktop and mobile profiles. It verifies the links, icons and focus after Escape.
+It also checks the links on the classic home page. It does not open the download URLs.
 
-`check_arguments` reads `--site folder`, `--shot file.png` and `--browser program`. What the browser leaves (its processes,
+`check_arguments` reads `--site folder` (the site source folder), `--shot file.png` and `--browser program`. What the browser leaves (its processes,
 its profile) is removed, and a run that cannot remove it fails.
 
 ## The vendor's fields
@@ -259,19 +291,25 @@ site_meta :: proc() -> site.Meta {
 
 | Line | What it does |
 |---|---|
-| `site build <site> <out>` | `build_changelog` then `build_meta` into `<out>`: what is published (`project_build`). |
-| `site check [--site folder] [--shot file.png] [--browser program]` | `check`, the pages made by `build_changelog`. |
+| `site build <site> <out>` | `project_build` builds the published site in `<out>`, including metadata and any configured image conversions. |
+| `site check [--site folder] [--shot file.png] [--browser program]` | `check` runs the same build in a temporary folder and checks the result in a browser. |
 | `site card` | `draw_card` into the site's folder, once, by hand. |
 
 Another line is refused: the command ends with `.Usage` (exit code 2).
 
 ```formula
-@(rodata) DOWNLOADS := [?]site.Download{{os = "linux", label = "Linux", href = "...", detail = "..."}}
-toolbox.tool_main("classeurtool", {..., site.command({meta = site_meta(), pages = {version_mark = "{{version}}", downloads = DOWNLOADS[:]}, extra = site_downloads})}, toolbox.ROOT_MARK_DEFAULT)
+@(rodata) DOWNLOADS := site.Download.[
+    {os = "linux", label = "Linux", detail = "x64 · .tar.gz",
+        href = "https://example.org/releases/v{{version}}/app-{{version}}-linux-x64.tar.gz"},
+]
+
+app_site :: proc() -> toolbox.Command {
+    return site.command({meta = site_meta(), pages = {version_mark = "{{version}}", downloads = DOWNLOADS[:]}})
+}
 ```
 
 ## Tests
 
-`src/site/site_test.fm` (the changelog, the classic links, what a page says when shared), `check_test.fm` (the files the
-server gives and refuses, the links and anchors, the browser's port file), `markdown_test.fm` (the Markdown and the colours of
+`src/site/site_test.fm` (the changelog, the classic links, what a page says when shared), `check_test.fm` (the published files,
+gallery navigation, the server's paths, the links and anchors, the browser's port file), `markdown_test.fm` (the Markdown and the colours of
 code), `images_test.fm` (a page pointed at its pictures in WebP), `docs_test.fm` (a documentation site made end to end in a scratch folder, checked again, its links read back).

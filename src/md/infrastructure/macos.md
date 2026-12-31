@@ -379,3 +379,12 @@ Keep the macOS 13 policy here in Trame. A hard import of a newer API can prevent
 Weak imports permit a runtime availability check. Objective-C selectors and class names resolved at runtime are data.
 Check the known address synchronization functions and ScreenCaptureKit classes, without claiming full SDK availability coverage.
 Only isolated macOS runners can opt into the desktop test.
+
+Prepare the release download from the disk image that passed the installed application test.
+Rebuilding on the release runner loses the link between the test and the download.
+The release workflow verifies the signed source and supplies its exact commit.
+Use the latest master push run for that commit and require its current attempt to pass.
+GitHub lists artifacts by run, so reject artifacts from before the current attempt.
+Check the run again after downloading in case a new attempt started during the transfer.
+Verify the archive against the GitHub metadata before streaming its only member to a regular file.
+Keep the ZIP outside the upload directory. The caller publishes the disk image and its checksum.

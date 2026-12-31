@@ -1,0 +1,151 @@
+name: Prepare the tested Apple Silicon download
+description: Verify and stage the disk image from the latest master push run for the release commit.
+inputs:
+  name:
+    description: Exact application name in the Darwin artifact, without the .dmg extension.
+    required: true
+  version:
+    description: Release version in x.y.z form, without a v prefix.
+    required: true
+  commit:
+    description: Full lowercase commit SHA of the signed source verified by the caller.
+    default: ${{ github.sha }}
+outputs:
+  directory:
+    description: Absolute runner temporary directory containing only the disk image and its checksum.
+    value: ${{ steps.prepare.outputs.directory }}
+  run-id:
+    description: GitHub Actions ID of the verified Darwin run.
+    value: ${{ steps.download.outputs.run-id }}
+  artifact-id:
+    description: GitHub Actions ID of the verified Darwin artifact.
+    value: ${{ steps.download.outputs.artifact-id }}
+runs:
+  using: composite
+  steps:
+    - name: Download the artifact for the release commit
+      id: download
+      shell: bash
+      env:
+        LC_ALL: C
+        APP_NAME: ${{ inputs.name }}
+        APP_VERSION: ${{ inputs.version }}
+        RELEASE_COMMIT: ${{ inputs.commit }}
+        REPOSITORY: ${{ github.repository }}
+        GH_TOKEN: ${{ github.token }}
+      run: |
+        set +x
+        set -euo pipefail
+        export -n GH_TOKEN
+        fail() { printf '%s\n' "$1" >&2; exit 1; }
+
+        [[ "$RELEASE_COMMIT" =~ ^[0-9a-f]{40}$ ]] || fail 'commit must be a full lowercase SHA-1.'
+        number='(0|[1-9][0-9]*)'
+        [[ "$APP_VERSION" =~ ^$number\.$number\.$number$ ]] || fail 'version must have the form x.y.z.'
+        [[ "$REPOSITORY" =~ ^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9][A-Za-z0-9-]*$ ]] ||
+          fail 'GitHub repository name cannot be used for a download path.'
+        slug=${REPOSITORY#*/}
+        slug=${slug,,}
+        [[ "${APP_NAME,,}" == "$slug" ]] || fail 'name must match the GitHub repository name.'
+        [[ "$RUNNER_TEMP" == /* ]] || fail 'RUNNER_TEMP must be an absolute path.'
+
+        actions_api="https://api.github.com/repos/$REPOSITORY/actions"
+        # Match the Pages download limit. Give gh time to close its connections on timeout.
+        readonly request_limit=60s shutdown_grace=5s
+        # Ask for GitHub's largest page so a truncated artifact list can never hide a duplicate.
+        readonly page_limit=100
+        gh_api() {
+          # A redirect error can include the signed storage URL.
+          GH_TOKEN="${GH_TOKEN:?}" GH_DEBUG='' GH_PROMPT_DISABLED=1 timeout --kill-after="$shutdown_grace" "$request_limit" \
+            gh api --hostname github.com -H 'X-GitHub-Api-Version: 2022-11-28' "$1" 2>/dev/null ||
+            fail 'GitHub Actions API request failed or timed out.'
+        }
+        latest_run() {
+          # Keep the latest matching run regardless of status. An earlier success cannot replace it.
+          gh_api "$actions_api/workflows/darwin.yml/runs?event=push&branch=master&head_sha=$RELEASE_COMMIT&per_page=1" |
+            jq -cer --arg repository "${REPOSITORY,,}" --arg commit "$RELEASE_COMMIT" '
+              def positive_integer: type == "number" and . > 0 and . == floor;
+              .workflow_runs[0] |
+              select(
+                .event == "push" and .head_branch == "master" and .head_sha == $commit
+                and .path == ".github/workflows/darwin.yml"
+                and (.repository.full_name | ascii_downcase) == $repository
+                and (.head_repository.full_name | ascii_downcase) == $repository
+                and (.repository.id | positive_integer) and .head_repository.id == .repository.id
+                and (.id | positive_integer) and (.run_attempt | positive_integer)
+                and .status == "completed" and .conclusion == "success"
+              ) | {id, run_attempt, run_started_at, repository_id: .repository.id}
+            '
+        }
+        run=$(latest_run) || fail 'The latest Darwin master push for this commit must succeed.'
+        run_id=$(jq -er '.id' <<< "$run")
+
+        artifact_name="$slug-darwin-arm64"
+        metadata=$(
+          gh_api "$actions_api/runs/$run_id/artifacts?name=$artifact_name&per_page=$page_limit" |
+            jq -er --arg name "$artifact_name" --arg commit "$RELEASE_COMMIT" --argjson run "$run" '
+              def positive_integer: type == "number" and . > 0 and . == floor;
+              select((.artifacts | type) == "array" and .total_count == (.artifacts | length)) |
+              [.artifacts[] | select(.name == $name and .expired == false)] |
+              select(length == 1) | .[0] |
+              select(
+                (.id | positive_integer) and (.size_in_bytes | positive_integer)
+                and (.digest | test("\\Asha256:[0-9a-f]{64}\\z"))
+                and (.expires_at | fromdateiso8601) > now
+                and .workflow_run.id == $run.id and .workflow_run.head_sha == $commit
+                and .workflow_run.head_branch == "master"
+                and .workflow_run.repository_id == $run.repository_id
+                and .workflow_run.head_repository_id == $run.repository_id
+                and ((.created_at | fromdateiso8601) - ($run.run_started_at | fromdateiso8601)
+                     >= (if $run.run_attempt == 1 then 0 else 1 end))
+              ) | [.id, .size_in_bytes, (.digest | ltrimstr("sha256:"))] | @tsv
+            '
+        ) || fail 'Expected one current Darwin artifact with valid GitHub metadata.'
+        read -r artifact_id archive_size archive_digest <<< "$metadata"
+
+        archive=$(mktemp "$RUNNER_TEMP/macos-download.XXXXXXXX.zip")
+        trap 'rm -f -- "$archive"' EXIT
+        gh_api "$actions_api/artifacts/$artifact_id/zip" > "$archive"
+        [[ "$(latest_run)" == "$run" ]] || fail 'The latest Darwin run changed during the download.'
+        printf 'archive=%s\narchive-size=%s\narchive-digest=%s\nslug=%s\nrun-id=%s\nartifact-id=%s\n' \
+          "$archive" "$archive_size" "$archive_digest" "$slug" "$run_id" "$artifact_id" >> "$GITHUB_OUTPUT"
+        trap - EXIT
+
+    - name: Verify the archive and stage the disk image
+      id: prepare
+      shell: bash
+      env:
+        APP_NAME: ${{ inputs.name }}
+        APP_VERSION: ${{ inputs.version }}
+        SLUG: ${{ steps.download.outputs.slug }}
+        ARCHIVE: ${{ steps.download.outputs.archive }}
+        ARCHIVE_SIZE: ${{ steps.download.outputs.archive-size }}
+        ARCHIVE_DIGEST: ${{ steps.download.outputs.archive-digest }}
+      run: |
+        set -euo pipefail
+        unset GH_TOKEN UNZIP UNZIPOPT ZIPINFO ZIPINFOOPT
+        fail() { printf '%s\n' "$1" >&2; exit 1; }
+        trap 'rm -f -- "$ARCHIVE"' EXIT
+
+        [[ "$(stat -c %s -- "$ARCHIVE")" == "$ARCHIVE_SIZE" ]] || fail 'Darwin ZIP size mismatch.'
+        printf '%s  %s\n' "$ARCHIVE_DIGEST" "$ARCHIVE" | sha256sum --check --status ||
+          fail 'Darwin ZIP checksum mismatch.'
+
+        member="$APP_NAME.dmg"
+        unzip -Z -1 "$ARCHIVE" | cmp -s - <(printf '%s\n' "$member") ||
+          fail 'Darwin ZIP must contain only the exact application disk image.'
+
+        directory=$(mktemp -d "$RUNNER_TEMP/macos-download.XXXXXXXX")
+        basename="$SLUG-$APP_VERSION-macos-arm64.dmg"
+        trap 'rm -f -- "$ARCHIVE" "$directory/$basename" "$directory/$basename.sha256"; rmdir -- "$directory"' EXIT
+        unzip -p "$ARCHIVE" "$member" > "$directory/$basename" || fail 'Cannot extract the disk image.'
+        # The UDIF trailer has a fixed length. Its signature occupies the first bytes.
+        readonly trailer_bytes=512 signature=koly
+        [[ "$(stat -c %s -- "$directory/$basename")" -gt "$trailer_bytes" ]] &&
+          [[ "$(tail -c "$trailer_bytes" -- "$directory/$basename" | head -c "${#signature}")" == "$signature" ]] ||
+          fail 'Expected a non-empty UDIF disk image.'
+        (cd -- "$directory" && sha256sum -- "$basename" > "$basename.sha256")
+
+        rm -- "$ARCHIVE"
+        printf 'directory=%s\n' "$directory" >> "$GITHUB_OUTPUT"
+        trap - EXIT

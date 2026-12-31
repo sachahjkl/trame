@@ -2,40 +2,160 @@
 
 #import "std:encoding/json"
 fmt :: #import "std:format"
+#import "std:strings"
 
-Desktop :: enum { Windows, Linux }
+@(private = "file")
+Download_Browser :: struct { name, agent, platform, hints, system: string; mobile, touch: bool }
 
-@(private)
-Download_Browser :: struct { system, agent, platform: string }
-
-@(private)
+// MacIntel is also the platform string of Safari on Apple Silicon. Touch Mac models an iPad in desktop mode.
+@(private = "file")
 DOWNLOAD_BROWSERS :: Download_Browser.[
-	{"Windows", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36", "Win32"},
-	{"Linux", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36", "Linux x86_64"},
-	{"Android", "Mozilla/5.0 (Linux; Android 15; Pixel 9) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36", "Linux armv8l"},
+	{name = "Unknown desktop", agent = "Unknown", platform = "Unknown"},
+	{name = "MacIntel", agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Version/18.0 Safari/605.1.15",
+		platform = "MacIntel", system = "macos"},
+	{name = "Windows", agent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", platform = "Win32", hints = "Windows", system = "windows"},
+	{name = "Linux", agent = "Mozilla/5.0 (X11; Linux x86_64)", platform = "Linux x86_64", hints = "Linux", system = "linux"},
+	{name = "Android phone", agent = "Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile", platform = "Linux armv8l", hints = "Android",
+		mobile = true, touch = true},
+	{name = "Touch Mac", agent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", platform = "MacIntel", touch = true},
 ]
 
-@(private)
-download_suffixes :: proc(system: string, phone: Desktop, windows, linux: string) -> (string, string) {
-	if system == "Windows" || (system == "Android" && phone == .Windows) { return windows, linux }
-	return linux, windows
+@(private = "file")
+download_quote :: proc(value: string) -> string {
+	return json.quote(value, context.temp_allocator) or_else `""`
 }
 
-check_downloads :: proc(s: ^Check, phone: Desktop, windows, linux: string) {
-	for browser in DOWNLOAD_BROWSERS {
-		primary, alternate := download_suffixes(browser.system, phone, windows, linux)
-		check_call(s, "Emulation.setUserAgentOverride", fmt.temp(
-				`{{"userAgent":{},"platform":{},"userAgentMetadata":{{"platform":{},"platformVersion":"","architecture":"x86","model":"","mobile":false}}}}`,
-				(json.quote(browser.agent, context.temp_allocator) or_else `""`), (json.quote(browser.platform, context.temp_allocator) or_else `""`), (json.quote(browser.system, context.temp_allocator) or_else `""`)))
-		if !check_go(s, "index.html") do continue
-		// (the button shown: the one with a box)
-		button :: `[...document.querySelectorAll('.hero [data-download-os]')].find((e) => e.getClientRects().length > 0)`
-		other :: `[...document.querySelectorAll('.hero [data-download-others]')].find((e) => e.getClientRects().length > 0).querySelector('a')`
-		check_expect(s, check_true(s, fmt.temp(`{}.href.endsWith({})`, button, (json.quote(primary, context.temp_allocator) or_else `""`))),
-			fmt.temp("index.html, {}: the button is {} ({})", browser.system, primary, check_text(s, button + ".href")))
-		check_expect(s, check_true(s, fmt.temp(`{}.href.endsWith({})`, other, (json.quote(alternate, context.temp_allocator) or_else `""`))),
-			fmt.temp("index.html, {}: the other is {} ({})", browser.system, alternate, check_text(s, other + ".href")))
+@(private = "file")
+download_href_matches :: proc(link, expected: string) -> string {
+	return cat(link, " === new URL(", download_quote(expected), ", location.origin + '/').href")
+}
+
+// Check downloads in each local home page's chooser and as direct links on the classic home page.
+// Never follow a download link. Read the current release from the generated changelog to expand URL expectations.
+check_downloads :: proc(s: ^Check, entries: []Download, version_mark: string = "{{version}}") {
+	if len(entries) == 0 do return
+	downloads := entries
+
+	for entry in entries {
+		if version_mark == "" do break
+		if !strings.contains(entry.href, version_mark) && !strings.contains(entry.detail, version_mark) do continue
+		if !check_go(s, CHANGELOG_PAGE) do return
+		version := check_text(s, `document.querySelector('main details.release[id^="v"]')?.id.slice(1) ?? ''`)
+		check_expect(s, version != "", "the changelog names the current release for the download URLs")
+		if version == "" do return
+		downloads = versioned_downloads(entries, version, version_mark)
+		break
 	}
 
-	check_call(s, "Emulation.setUserAgentOverride", `{"userAgent":""}`) // (the browser's own again)
+	defer check_call(s, "Emulation.setUserAgentOverride", `{"userAgent":""}`)
+	defer check_call(s, "Emulation.setTouchEmulationEnabled", `{"enabled":false}`)
+	defer check_view(s, CHECK_DESKTOP)
+
+	for browser in DOWNLOAD_BROWSERS {
+		params := cat(`{"userAgent":`, download_quote(browser.agent), `,"platform":`, download_quote(browser.platform))
+		if browser.hints != "" {
+			params = cat(params, `,"userAgentMetadata":{"platform":`, download_quote(browser.hints),
+				`,"platformVersion":"","architecture":"","model":"","mobile":`, browser.mobile ?"true": "false", "}")
+		}
+		check_call(s, "Emulation.setUserAgentOverride", cat(params, "}"))
+		// Two touch points exceed the script's touch-Mac threshold. One also describes some desktop devices.
+		TABLET_TOUCH_POINTS :: 2
+		touch := browser.touch ?fmt.temp(`{{"enabled":true,"maxTouchPoints":{}}}`, TABLET_TOUCH_POINTS): `{"enabled":false}`
+		check_call(s, "Emulation.setTouchEmulationEnabled", touch)
+		check_view(s, browser.mobile ?CHECK_PHONE: CHECK_DESKTOP)
+		if check_go(s, HOME_PAGE) { check_download_profile(s, browser, downloads) }
+	}
+
+	if check_go(s, classic_file("")) {
+		check_expect(s, check_true(s, `!document.querySelector('.split, nav[aria-label="Downloads"]')`), "classic home has plain download links")
+
+		for entry in downloads {
+			label := cat("Download for ", entry.label)
+			if entry.detail != "" { label = cat(label, " (", entry.detail, ")") }
+			url := download_href_matches("link.href", entry.href)
+			check_expect(s, check_true(s, cat(`[...document.querySelectorAll('main a[href]')].some(link => link.textContent.trim() === `,
+						download_quote(label), " && ", url, ")")), cat("classic home: ", label, " links to the expected file"))
+		}
+	}
+}
+
+@(private = "file")
+check_download_profile :: proc(s: ^Check, browser: Download_Browser, downloads: []Download) {
+	SPLITS :: `document.querySelectorAll('.split:has(> details > nav[aria-label="Downloads"])')`
+	splits := int(check_number(s, SPLITS + ".length"))
+	check_expect(s, splits > 0, cat(browser.name, ": the home page has a download chooser"))
+
+	for position in 0..<splits {
+		split := fmt.temp("{}[{}]", SPLITS, position)
+		check_download_chooser(s, split, browser, downloads)
+	}
+}
+
+// Open the summary without activating any download. Check the native keyboard order.
+@(private = "file")
+check_download_chooser :: proc(s: ^Check, split: string, browser: Download_Browser, downloads: []Download) {
+	details := cat(split, `.querySelector(':scope > details')`)
+	summary := cat(details, `.querySelector(':scope > summary')`)
+	primary := cat(split, `.querySelector(':scope > a')`)
+	items   := cat(details, `.querySelectorAll('nav > a')`)
+	visible :: `(element => !!element && element.checkVisibility({checkVisibilityCSS: true, checkOpacity: true}) &&
+		element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().height > 0)`
+	expected := ""
+
+	for entry in downloads {
+		if browser.system != "" && entry.os == browser.system {
+			expected = entry.os
+			break
+		}
+	}
+
+	check_expect(s, check_true(s, cat("!", details, ".open && ", visible, "(", summary, ")")),
+		cat(browser.name, ": the native download chooser starts closed"))
+	if expected == "" {
+		check_expect(s, check_true(s, cat("!", primary, " && !", summary, `.hasAttribute('aria-label') && `,
+					summary, `.querySelector('span')?.textContent.startsWith('Download ')`)),
+			cat(browser.name, ": choose a platform without a default"))
+	} else {
+		check_expect(s, check_true(s, cat(visible, "(", primary, ") && ", primary, ".dataset.os === ", download_quote(expected),
+					" && ", summary, `.getAttribute('aria-label') === 'Choose your platform'`)),
+			cat(browser.name, ": the matching shortcut and named chooser are visible"))
+	}
+	check_expect(s, check_true(s, cat(summary, ".click(); ", details, ".open")), cat(browser.name, ": the summary opens the chooser"))
+	check_expect(s, check_true(s, fmt.temp("{}.length === {}", items, len(downloads))), cat(browser.name, ": the chooser lists every file"))
+
+	for entry, position in downloads {
+		link   := fmt.temp("{}[{}]", items, position)
+		href   := entry.href
+		detail := entry.detail
+		icon   := download_icon(entry.os)
+		test := cat(`(() => {
+			const link = `, link, `;
+			if (!`, visible, `(link)) return false;
+			const icon = document.createElement('template');
+			icon.innerHTML = `, download_quote(icon), `;
+			const matches = a => a?.querySelector('svg')?.isEqualNode(icon.content.firstElementChild) && `,
+			visible, `(a.querySelector('svg'));
+			return link.dataset.os === `, download_quote(entry.os),
+			` && `, download_href_matches("link.href", href),
+			` && link.querySelector('span')?.firstChild?.textContent === `, download_quote(entry.label),
+			` && link.querySelector('small')?.textContent === `, download_quote(detail),
+			` && matches(link) && link.hasAttribute('aria-current') === `, expected == entry.os ?"true": "false", `;
+		})()`)
+		check_expect(s, check_true(s, test), cat(browser.name, ": visible ", entry.label, " choice, icon and URL ", href))
+		if expected == entry.os {
+			check_expect(s, check_true(s, cat("(", primary, "?.href === ", link, "?.href && ",
+						primary, "?.querySelector('svg')?.isEqualNode(", link, "?.querySelector('svg')) && ",
+						visible, "(", primary, "?.querySelector('svg')) && ",
+						primary, "?.querySelector('span')?.textContent === ", download_quote(cat("Download for ", entry.label, detail)), ")")),
+				cat(browser.name, ": the shortcut has the same URL, icon and file detail"))
+		}
+	}
+
+	_, _ = check_js(s, cat(summary, ".focus()"))
+	check_key(s, "Tab")
+	check_expect(s, check_true(s, cat("document.activeElement === ", items, "[0]")),
+		cat(browser.name, ": Tab reaches the first download link"))
+	check_key(s, "Escape")
+	check_expect(s, check_true(s, cat("!", details, ".open && document.activeElement === ", summary)),
+		cat(browser.name, ": Escape closes the chooser and restores focus"))
 }

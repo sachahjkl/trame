@@ -56,7 +56,9 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [infrastructure/site-check.md](infrastructure/site-check.md): check the published files and wait for gallery transitions.
 - [infrastructure/site-release.md](infrastructure/site-release.md): isolate the Pages release lookup from public download checks.
+- [infrastructure/downloads.md](infrastructure/downloads.md): choose a desktop download without hiding the other files.
 - [infrastructure/third-party-notices.md](infrastructure/third-party-notices.md): match Cargo dependency graphs to the builds that share a notice file.
 
 - [infrastructure/native-paths.md](infrastructure/native-paths.md): preserve local names when resolving links, creating folders and syncing directory entries.

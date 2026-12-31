@@ -38,23 +38,25 @@ CHECK_REST_MS :: "10000" // (read by the page's own clock, in its text)
 CHECK_START_LIMIT :: 30 * time.Second
 CHECK_PAGE_LIMIT :: 15 * time.Second
 CHECK_PICTURE_LIMIT :: 5 * time.Second
-CHECK_INPUT_LIMIT :: 2 * time.Second // (a key's effect is there when the call ends: this is for a viewer that does not answer)
+CHECK_INPUT_LIMIT :: 2 * time.Second // a viewer transition must reach its expected state
 CHECK_READ_LIMIT :: 5 * time.Second
 CHECK_CLOSE_LIMIT :: 5 * time.Second
 CHECK_GONE_LIMIT :: 30 * time.Second // (reached only by what a slow disk holds up: it costs nothing when all is well)
 CHECK_REMOVE_LIMIT :: 30 * time.Second // (the browser's helpers let go of the profile a moment after it ends)
 
-// The third capture: where it stays. The lazy pictures above it load as it comes into view, and move it.
-CHECK_REST :: `new Promise((ok) => {
-	const a = document.querySelectorAll('.shot a.frame')[2]
+// Lazy pictures above the target can move it while it comes into view.
+CHECK_REST :: `(index) => new Promise((ok) => {
+	const a = document.querySelectorAll('.shot a.frame')[index]
 	const end = Date.now() + ` + CHECK_REST_MS + `
+	// Give lazy layout changes time to move the click target before trusting its position.
+	const stableSamples = 6, sampleIntervalMs = 50
 	let last = '', still = 0
 	const f = () => {
 		a.scrollIntoView({ block: 'center', behavior: 'instant' })
 		const r = a.getBoundingClientRect(), now = r.x + ',' + r.y
 		still = now === last ? still + 1 : 0
 		last = now
-		still >= 6 ? ok([r.x + r.width / 2, r.y + r.height / 2]) : Date.now() > end ? ok(null) : setTimeout(f, 50)
+		still >= stableSamples ? ok([r.x + r.width / 2, r.y + r.height / 2]) : Date.now() > end ? ok(null) : setTimeout(f, sampleIntervalMs)
 	}
 	f()
 })`
@@ -526,6 +528,12 @@ check_count_is :: proc(n, of: int) -> string {
 	return fmt.temp(`{} === '{} / {}'`, CHECK_COUNT, n, of)
 }
 
+// The counter starts at one. Convert to a zero-based index to wrap one arrow step in either direction.
+@(private)
+check_capture_step :: proc(current, step, count: int) -> int {
+	return (current - 1 + step + count) % count + 1
+}
+
 check_click :: proc(s: ^Check, x, y: f64) {
 	moves := ["mouseMoved", "mousePressed", "mouseReleased"]
 
@@ -541,19 +549,24 @@ site_viewer :: proc(s: ^Check, path: string) {
 	count    := int(check_number(s, `document.querySelectorAll('.shot a.frame').length`))
 	pictures := int(check_number(s, `document.querySelectorAll('.shot img').length`))
 	check_expect(s, count > 0 && count == pictures, fmt.temp("{}: every capture is a link ({} of {})", path, count, pictures))
+	if count == 0 do return
 
-	// a real click, on the third capture
-	at, rested := check_js(s, CHECK_REST)
+	// Prefer a target below the first two captures to exercise lazy layout during a real click.
+	preferred_capture :: 3
+	first_capture :: 1 // the counter starts at one
+	coordinate_count :: 2 // the click needs both coordinates
+	clicked    := min(preferred_capture, count)
+	at, rested := check_js(s, fmt.temp("({})({})", CHECK_REST, clicked - first_capture))
 	spot, _    := at.(json.Array)
 	spot_items := json.array_slice(&spot)
-	if !rested || len(spot_items) != 2 { check_expect(s, false, fmt.temp("{}: the third capture comes to rest", path)); return }
+	if !rested || len(spot_items) != coordinate_count { check_expect(s, false, fmt.temp("{}: capture {} comes to rest", path, clicked)); return }
 	check_js(s, CHECK_CLICK_KEPT)
 	check_click(s, cdp.number(spot_items[0]), cdp.number(spot_items[1]))
 	check_expect(s, check_wait(s, CHECK_OPEN, CHECK_INPUT_LIMIT), fmt.temp("{}: a click opens the viewer", path))
 	// (that nothing follows cannot be awaited: what says so is the link's click, prevented, on a page that is still this one)
 	check_expect(s, check_true(s, fmt.temp(`location.pathname === {} && !!window.tkSiteClick && window.tkSiteClick.defaultPrevented`, (json.quote(fmt.temp("/{}", path), context.temp_allocator) or_else `""`))), fmt.temp("{}: the page stays where it is", path))
 	check_expect(s, check_wait(s, CHECK_LOADED, CHECK_PICTURE_LIMIT), fmt.temp("{}: the picture loads", path))
-	check_expect(s, check_true(s, check_count_is(3, count)), fmt.temp("{}: it is the capture clicked", path))
+	check_expect(s, check_wait(s, check_count_is(clicked, count), CHECK_INPUT_LIMIT), fmt.temp("{}: it is the capture clicked", path))
 	check_expect(s, check_number(s, `document.querySelector('.lightbox-caption').textContent.length`) > 0, fmt.temp("{}: its caption is shown", path))
 	check_expect(s, check_true(s, CHECK_FILLS), fmt.temp("{}: the picture is large and within the window", path))
 	check_expect(s, check_true(s, CHECK_NO_SIDEWAYS), fmt.temp("{}: no sideways scrolling", path))
@@ -562,21 +575,22 @@ site_viewer :: proc(s: ^Check, path: string) {
 	}
 
 	check_key(s, "ArrowRight")
-	next := check_wait(s, check_count_is(4, count), CHECK_INPUT_LIMIT)
-	check_wait(s, CHECK_LOADED, CHECK_PICTURE_LIMIT)
-	check_expect(s, next, fmt.temp("{}: Right: the next one", path))
+	next := check_capture_step(clicked, 1, count)
+	check_expect(s, check_wait(s, check_count_is(next, count), CHECK_INPUT_LIMIT), fmt.temp("{}: Right: the next one", path))
+	check_expect(s, check_wait(s, CHECK_LOADED, CHECK_PICTURE_LIMIT), fmt.temp("{}: the next picture loads", path))
 	check_key(s, "ArrowLeft")
-	check_wait(s, check_count_is(3, count), CHECK_INPUT_LIMIT)
+	check_expect(s, check_wait(s, check_count_is(clicked, count), CHECK_INPUT_LIMIT), fmt.temp("{}: Left: back to the capture clicked", path))
 	check_key(s, "ArrowLeft")
-	check_expect(s, check_wait(s, check_count_is(2, count), CHECK_INPUT_LIMIT), fmt.temp("{}: Left: the previous one", path))
+	previous := check_capture_step(clicked, -1, count)
+	check_expect(s, check_wait(s, check_count_is(previous, count), CHECK_INPUT_LIMIT), fmt.temp("{}: Left: the previous one", path))
 	check_key(s, "End")
 	check_expect(s, check_wait(s, check_count_is(count, count), CHECK_INPUT_LIMIT), fmt.temp("{}: End: the last one", path))
 	check_key(s, "ArrowRight")
-	check_expect(s, check_wait(s, check_count_is(1, count), CHECK_INPUT_LIMIT), fmt.temp("{}: Right from the last: the first one", path))
+	check_expect(s, check_wait(s, check_count_is(first_capture, count), CHECK_INPUT_LIMIT), fmt.temp("{}: Right from the last: the first one", path))
 	check_key(s, "Escape")
 	check_expect(s, check_wait(s, "!" + CHECK_OPEN, CHECK_INPUT_LIMIT), fmt.temp("{}: Esc closes", path))
-	check_expect(s, check_true(s, CHECK_FOCUS_BACK), fmt.temp("{}: the keyboard is back on the link last shown", path))
-	check_expect(s, check_true(s, CHECK_SCROLLS), fmt.temp("{}: the page scrolls again", path))
+	check_expect(s, check_wait(s, CHECK_FOCUS_BACK, CHECK_INPUT_LIMIT), fmt.temp("{}: the keyboard is back on the link last shown", path))
+	check_expect(s, check_wait(s, CHECK_SCROLLS, CHECK_INPUT_LIMIT), fmt.temp("{}: the page scrolls again", path))
 }
 
 @(private = "file")
