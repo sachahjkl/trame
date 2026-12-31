@@ -90,6 +90,15 @@ toolbox.tool_main("classeurtool", {build, test, check, release_commands[0], rele
 | `notes` | The changelog's section of a version on the standard output: a GitHub release's notes. |
 | `ship` | From a clean checkout (any branch, a worktree, a detached HEAD): the fragments checked (a malformed one stops it, and so does nothing to release), then `publish` (below): the number, the fragments assembled into `## [<version>] - <today>` with the version's link, the sources' version set, `check` run, a commit (the changelog, `changelog.d/` and the version file), the annotated tag `v<version>`, master and the tag pushed at once. `--dry-run` shows the section it would release. |
 
+Set `Release_Options.prepare_only` to keep the release commit and annotated tag local.
+Use it when branch CI and Apple Silicon tests must verify the release commit before publication.
+The same checks run before the commit. There is no command-line override.
+`--dry-run` only previews the changelog section.
+
+1. Push the release commit to master.
+2. Check branch CI and test on Apple Silicon for that exact commit.
+3. If both pass, push the verified tag.
+
 The changelog is made of fragments ([changelog.md](changelog.md)): a change adds its file to `changelog.d/`, beside
 `Release_Options.changelog`, and never edits the changelog. `ship` assembles them: the version's section, its link
 (`<repository>/releases/tag/v<version>`), the fragments deleted. A changelog that still has an `## [Unreleased]` section

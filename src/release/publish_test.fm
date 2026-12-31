@@ -1,6 +1,8 @@
 #module release
 
 fmt :: #import "std:format"
+cli :: #import "../cli"
+changelog :: #import "../changelog"
 #import "std:os"
 #import "std:strings"
 #import "std:testing"
@@ -54,6 +56,7 @@ a_release_raced_by_another_takes_the_next_number :: proc(t: ^testing.T) {
 	if !toolbox.run({ "git", "init", "-q", "--bare", "-b", "master", origin }) { testing.fail_now(t, "git init") }
 	seed := fmt.temp("{}/seed", root)
 	testing.expect(t, toolbox.run({"git", "clone", "-q", origin, seed}))
+	testing.expect(t, git_in(seed, "config", "--local", "commit.gpgSign", "false") && git_in(seed, "config", "--local", "tag.gpgSign", "false"))
 	testing.expect(t, os.write_entire_file(fmt.temp("{}/VERSION", seed), transmute([]u8) string("0.1.0\n")) == .None)
 	testing.expect(t, git_in(seed, "add", "-A") && git_in(seed, "commit", "-q", "-m", "first") && git_in(seed, "tag", "-a", "v0.1.0", "-m", "v0.1.0"))
 	testing.expect(t, git_in(seed, "push", "-q", "origin", "master", "v0.1.0"))
@@ -62,6 +65,7 @@ a_release_raced_by_another_takes_the_next_number :: proc(t: ^testing.T) {
 
 	for dir in ([]string { ours, theirs }) {
 		testing.expect(t, git_in(dir, "config", "user.name", "test") && git_in(dir, "config", "user.email", "test@example.invalid"))
+		testing.expect(t, git_in(dir, "config", "--local", "commit.gpgSign", "false") && git_in(dir, "config", "--local", "tag.gpgSign", "false"))
 	}
 
 	race := Race {.ours, other = theirs}
@@ -115,4 +119,108 @@ a_dirty_checkout_does_not_publish :: proc(t: ^testing.T) {
 	write :: proc(version: string, user: rawptr) -> (paths: []string, subject: string, why: string) { return nil, "", "never" }
 	_, why := publish({dir = root, asked = "patch", .write})
 	testing.expect_value(t, why, "the working tree is not clean")
+}
+
+@(test)
+ship_prepares_the_release_without_publishing :: proc(t: ^testing.T) {
+	// With no tags, a patch must start at the version in the source.
+	PREPARE_START_VERSION :: "1.0.0"
+	PREPARE_VERSION :: "1.0.1"
+	PREPARE_TAG :: "v" + PREPARE_VERSION
+	PREPARE_VERSION_LINE :: "APP_VERSION :: "
+	PREPARE_FRAGMENT :: "changelog.d/20261231-120000-sample.md"
+	PREPARE_ENTRY :: "**Sample change**: A test entry."
+	// Keep the marker outside the worktree so the test cannot change the release commit.
+	PREPARE_CHECK_MARKER :: "../check-ran"
+	root     := testkit.temp_folder(t, "release-prepare")
+	origin   := fmt.temp("{}/origin.git", root)
+	checkout := fmt.temp("{}/checkout", root)
+	if !toolbox.run({ "git", "init", "-q", "--bare", "-b", "master", origin }) ||
+	!toolbox.run({"git", "clone", "-q", origin, checkout}) {
+		testing.fail_now(t, "cannot create the Git fixture")
+	}
+
+	for setting in ([][2]string {
+			{"user.name", "Release Test"},
+			{"user.email", "release-test@example.invalid"},
+			{"commit.gpgSign", "false"},
+			{"tag.gpgSign", "false"},
+		}) {
+		if !git_in(checkout, "config", "--local", setting[0], setting[1]) do testing.fail_now(t, "cannot configure the Git fixture")
+	}
+
+	// Ship uses the working directory of the project tool.
+	previous, _ := os.working_directory(context.temp_allocator)
+	if os.change_directory(checkout) != .None do testing.fail_now(t, "cannot enter the Git fixture")
+	defer testing.expect_value(t, os.change_directory(previous), os.Error.None)
+
+	project := toolbox.Project {
+		name = "sample", repository = "https://example.invalid/sample",
+		changelog = "CHANGELOG.md", version_file = "version.fm", version_line = PREPARE_VERSION_LINE,
+	}
+	previous_version := fmt.temp("{}\"{}\"\n", PREPARE_VERSION_LINE, PREPARE_START_VERSION)
+	testing.expect_value(t, os.write_entire_file(project.version_file, transmute([]u8)(previous_version)), os.Error.None)
+	testing.expect_value(t, os.write_entire_file(project.changelog, transmute([]u8) string("# Changelog\n")), os.Error.None)
+	testing.expect_value(t, os.write_entire_file("ROADMAP.md", transmute([]u8) string("# Roadmap\n\n## Now\n\n## Next\n\n## Later\n")), os.Error.None)
+	testing.expect_value(t, os.make_directory_all("changelog.d"), os.Error.None)
+	testing.expect_value(t, os.write_entire_file(PREPARE_FRAGMENT, transmute([]u8) string("type: Added\n\n" + PREPARE_ENTRY + "\n")), os.Error.None)
+	if !git_in(checkout, "add", "-A") || !git_in(checkout, "commit", "-q", "-m", "Candidate") ||
+	!git_in(checkout, "push", "-q", "origin", "master") {
+		testing.fail_now(t, "cannot seed remote master")
+	}
+
+	git_output :: proc(t: ^testing.T, dir: string, args: []string, location := #caller_location) -> string {
+		command := collections.array_make(string, 0, context.temp_allocator)
+		_        = collections.append(&command, "git")
+		_        = collections.append_slice(&command, args)
+		output, code := toolbox.capture(collections.to_slice(&command), {.dir})
+		testing.expectf(t, code == 0, "git {} exited with {}", args[0], code, loc = location)
+		return strings.trim_space(output)
+	}
+	candidate   := git_output(t, checkout, {"rev-parse", "HEAD"})
+	remote_refs := git_output(t, origin, {"show-ref"})
+	testing.expect_value(t, git_output(t, origin, {"rev-parse", "refs/heads/master"}), candidate)
+
+	check := proc() -> cli.Exit {
+		checkout_version, error := os.read_entire_file("version.fm", context.temp_allocator)
+		section := changelog.section(".", PREPARE_VERSION) or { return .Failed }
+		if error != .None || toolbox.version_of(string(checkout_version), PREPARE_VERSION_LINE) != PREPARE_VERSION ||
+		!strings.contains(section, PREPARE_ENTRY) || os.exists(PREPARE_FRAGMENT) do return .Failed
+		return .Done
+	}
+	release_commands := commands({.project, .check, prepare_only = true})
+	options := (^Release_Options)(release_commands[0].user)
+	defer memory.free(options, context.allocator)
+	testing.expect(t, strings.contains(toolbox.tool_usage("sampletool", release_commands), "local release commit and annotated tag"))
+
+	// A dry run skips the project check. A real failure must restore the candidate files.
+	options.check = proc() -> cli.Exit {
+		_ = os.write_entire_file(PREPARE_CHECK_MARKER, transmute([]u8) string("check ran\n"))
+		return .Failed
+	}
+	testing.expect_value(t, toolbox.dispatch("sampletool", release_commands, {"ship", "patch", "--dry-run"}), cli.Exit.Done)
+	testing.expect(t, !os.exists(PREPARE_CHECK_MARKER))
+	testing.expect_value(t, git_output(t, checkout, {"rev-parse", "HEAD"}), candidate)
+	testing.expect_value(t, git_output(t, checkout, {"tag", "--list"}), "")
+	testing.expect_value(t, git_output(t, checkout, {"status", "--porcelain"}), "")
+	testing.expect_value(t, git_output(t, origin, {"show-ref"}), remote_refs)
+
+	testing.expect_value(t, toolbox.dispatch("sampletool", release_commands, {"ship", "patch"}), cli.Exit.Failed)
+	testing.expect(t, os.exists(PREPARE_CHECK_MARKER))
+	testing.expect_value(t, git_output(t, checkout, {"rev-parse", "HEAD"}), candidate)
+	testing.expect_value(t, git_output(t, checkout, {"tag", "--list"}), "")
+	testing.expect_value(t, git_output(t, checkout, {"status", "--porcelain"}), "")
+	testing.expect(t, os.exists(PREPARE_FRAGMENT))
+	testing.expect_value(t, git_output(t, origin, {"show-ref"}), remote_refs)
+
+	options.check = check
+	testing.expect_value(t, toolbox.dispatch("sampletool", release_commands, {"ship", "patch"}), cli.Exit.Done)
+	testing.expect_value(t, check(), cli.Exit.Done)
+	prepared := git_output(t, checkout, {"rev-parse", "HEAD"})
+	testing.expect_value(t, git_output(t, checkout, {"rev-list", "--parents", "-n", "1", "HEAD"}), fmt.temp("{} {}", prepared, candidate))
+	testing.expect_value(t, git_output(t, checkout, {"cat-file", "-t", PREPARE_TAG}), "tag")
+	testing.expect_value(t, git_output(t, checkout, {"rev-parse", PREPARE_TAG + "^{}"}), prepared)
+	testing.expect_value(t, git_output(t, checkout, {"status", "--porcelain"}), "")
+	testing.expect_value(t, git_output(t, origin, {"rev-parse", "refs/heads/master"}), candidate)
+	testing.expect_value(t, git_output(t, origin, {"show-ref"}), remote_refs)
 }
