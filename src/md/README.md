@@ -63,6 +63,7 @@ and its memory, the views, the texts in the user's language.
 - [features/trackpad-zoom.md](features/trackpad-zoom.md): keep trackpad magnification local to the content under the pointer.
 
 - [infrastructure/site-check.md](infrastructure/site-check.md): check the published files and wait for gallery transitions.
+- [infrastructure/site-footer.md](infrastructure/site-footer.md): scope the origin credit and carry it across page variants.
 - [infrastructure/site-release.md](infrastructure/site-release.md): isolate the Pages release lookup from public download checks.
 - [infrastructure/prepare-release.md](infrastructure/prepare-release.md): keep the tag local until branch CI verifies the release commit.
 - [infrastructure/macos-update-publication.md](infrastructure/macos-update-publication.md): carry the verified disk image into the product's signed update feed.

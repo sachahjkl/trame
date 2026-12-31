@@ -66,6 +66,11 @@ what `Changelog_Options.meta` says (`with_frame`). A program declares data, not 
 The shop's pages list the same pages in their own footer, with the home, GitHub (`Shop.repository`) and the seller. A mark and
 no `Meta.repository` is refused. A home page without the marks keeps its own nav and footer (the toolkit's site).
 
+The standard footer adds “Developed in France” below the publisher when `Meta.publisher` is Froment Software.
+For a custom Froment home page, put `<!-- developed-in-france -->` where the credit goes.
+For a Froment documentation or reference footer, call `developed_in_france_html()` to get the same inline credit.
+The flag is decorative. The accessible text is in English.
+
 ## The download for the reader's system
 
 Put `<div class="actions"><!-- download --></div>` in the home page's hero. Put the source link in a paragraph below it.
