@@ -430,3 +430,10 @@ inside `after_frame` and restore the caller's value when a nested callback retur
 - **SDL's GPU API.** It would take the same SPIR-V and DXIL, but it wants an `SDL_Window` over our own windows, and it
   is another layer we would debug through.
 - **Keeping wgpu with SPIR-V passthrough.** Experimental, and the pipeline cache and incremental present still missing.
+
+## Validating the cached Agility SDK
+
+The Windows build embeds `D3D12Core.dll.zlib`, so checking the raw DLL alone cannot validate a restored cache.
+Use the size of the bytes that passed the DLL's SHA-256 check as the decompression limit.
+The compressed file must decode to that size and the same SHA-256.
+If only the compressed file is invalid, regenerate it from the verified raw cache without downloading either package.

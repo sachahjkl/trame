@@ -1,10 +1,12 @@
 #module trame
 
 fmt :: #import "std:format"
+#import "std:compress/zlib"
 #import "std:os"
 #import "std:text/strconv"
 #import "std:strings"
 flate :: #import "../../src/flate"
+fsx :: #import "../../src/fsx"
 toolbox :: #import "../../src/toolbox"
 #import "std:collections"
 #import "std:memory"
@@ -16,8 +18,8 @@ toolbox :: #import "../../src/toolbox"
 // and is fetched or checked only when -debug is passed. Each package's licence sits beside its files (NOTICE.md).
 // The DXIL Shokado writes is Shader Model 6.9 (src/md/infrastructure/shaders.md): the Windows that a program meets has an
 // older runtime, and the WARP of Windows stops at 6.8. Agility SDK 1.619 and WARP 1.0.18 are the first with 6.9.
-AGILITY_VERSION :: "1.620.2"
-AGILITY_SDK_VERSION :: 620 // render.D12_AGILITY_SDK_VERSION: what the device factory is asked for
+AGILITY\       _VERSION :: "1.620.2"
+AGILITY_SDK\   _VERSION :: 620 // render.D12_AGILITY_SDK_VERSION: what the device factory is asked for
 AGILITY_MIN_SDK_VERSION :: 619
 AGILITY_DIR :: "D3D12"
 AGILITY_COMPRESSED :: "D3D12Core.dll.zlib"
@@ -34,7 +36,7 @@ AGILITY_COMPRESSED :: "D3D12Core.dll.zlib"
 @(rodata) AGILITY_LICENCE := Pinned {"LICENSE.txt", "LICENSE-Agility-SDK.txt", "c30b054818f141f016901bbb6260069bed3bdb0ee30bbad52f389258ec1a50af"}
 // (1.0.23 refuses every device on the Windows test machine, Windows 11 26H2 build 26300: DXGI_ERROR_UNSUPPORTED, with the
 // system's runtime as with the Agility SDK's; 1.0.22, the Agility SDK 1.620's, runs shader model 6.9 there)
-WARP_VERSION :: "1.0.22"
+WARP\   _VERSION :: "1.0.22"
 WARP_MIN_VERSION :: "1.0.18"
 @(rodata) WARP_NUPKG := Pinned {"microsoft.direct3d.warp.1.0.22.nupkg", "https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.warp/1.0.22/microsoft.direct3d.warp.1.0.22.nupkg", "afc058f4d1066edc4231a38f3ab3592b1930f7287d4ac700e6a056e0874bb0be"}
 @(rodata) WARP_FILES := [1]Pinned {
@@ -48,10 +50,9 @@ D3D12_EXTRACT :: "d3d12-extract"
 // Why the raw pinned files in `dest` are not the pinned ones ("": every required raw file is there with its SHA-256).
 // `debug` also checks the development-only d3d12SDKLayers.dll.
 @(private = "file")
-d3d12_raw_check :: proc(dest: string, debug: bool = false) -> string {
-	for f in AGILITY_FILES {
-		if why := pinned_file_check(join({ dest, AGILITY_DIR, f.name }), f.sha256); why != "" { return why }
-	}
+d3d12_raw_check :: proc(dest: string, debug: bool = false, core_size: ^int = nil) -> string {
+	core := AGILITY_FILES[0]
+	if why := pinned_file_check(join({ dest, AGILITY_DIR, core.name }), core.sha256, core_size); why != "" { return why }
 
 	if debug {
 		for f in AGILITY_DEBUG_FILES {
@@ -67,17 +68,33 @@ d3d12_raw_check :: proc(dest: string, debug: bool = false) -> string {
 	return pinned_file_check(join({dest, WARP_LICENCE.url}), WARP_LICENCE.sha256)
 }
 
-// Why the runtime in `dest` is not the pinned one ("": every file is there with its SHA-256, plus the compressed Agility DLL).
+// Why the runtime in `dest` is not the pinned one ("": the raw files and the decoded Agility DLL match their pins).
 d3d12_runtime_check :: proc(dest: string, debug: bool = false) -> string {
-	if why := d3d12_raw_check(dest, debug); why != "" { return why }
-	zpath     := join({dest, AGILITY_DIR, AGILITY_COMPRESSED})
-	info, err := os.stat(zpath, context.temp_allocator)
-	if err != .None || info.size <= 0 { return fmt.temp("{} is missing (tk fetch_d3d12)", zpath) }
+	core_size: int
+	if why := d3d12_raw_check(dest, debug, &core_size); why != "" { return why }
+	return check_agility_core(join({dest, AGILITY_DIR, AGILITY_COMPRESSED}), core_size, AGILITY_FILES[0].sha256)
+}
+
+@(private)
+check_agility_core :: proc(path: string, core_size: int, sha256: string) -> string {
+	// A zero limit would let the decoder allocate without a bound.
+	if core_size <= 0 { return fmt.temp("{} has no verified raw size (tk fetch_d3d12)", path) }
+	allocator := os.heap_allocator()
+	// Allow zlib framing and expansion, without accepting arbitrary padding in the cache.
+	compressed := fsx.read_all(path, allocator, max_size = i64(zlib.compress_bound(core_size))) or {
+		return fmt.temp("{} is missing, unreadable or too large (tk fetch_d3d12)", path)
+	}
+	defer memory.free(compressed, allocator)
+	decoded, problem := flate.inflate(.Zlib, compressed, core_size, allocator)
+	defer memory.free(decoded, allocator)
+	if problem != .None || len(decoded) != core_size || toolbox.sha256_hex(decoded) != sha256 {
+		return fmt.temp("{} does not decode to the pinned D3D12Core.dll (tk fetch_d3d12)", path)
+	}
 	return ""
 }
 
 // Compresses `<dest>/D3D12/D3D12Core.dll` into `<dest>/D3D12/D3D12Core.dll.zlib` with trame:flate so embedded binaries shrink.
-@(private = "file")
+@(private)
 compress_agility_core :: proc(dest: string) -> string {
 	src := join({dest, AGILITY_DIR, AGILITY_FILES[0].name})
 	dst := join({dest, AGILITY_DIR, AGILITY_COMPRESSED})
@@ -85,7 +102,7 @@ compress_agility_core :: proc(dest: string) -> string {
 	defer memory.free(raw, os.heap_allocator())
 	compressed := flate.deflate(.Zlib, raw, os.heap_allocator())
 	defer memory.free(compressed, os.heap_allocator())
-	if os.write_entire_file(dst, compressed) != .None { return fmt.temp("{} cannot be written", dst) }
+	if !fsx.write_atomic(dst, compressed) { return fmt.temp("{} cannot be written", dst) }
 	_ = os.write_standard_output(fmt.to_string("Agility SDK compressed: {} ({:.2f} MiB -> {:.2f} MiB)\n", dst, f64(len(raw)) / (1 << 20), f64(len(compressed)) / (1 << 20)))
 	return ""
 }
@@ -127,9 +144,13 @@ version_at_least :: proc(a, b: string) -> bool {
 }
 
 @(private = "file")
-pinned_file_check :: proc(path, sha256: string) -> string {
-	got := toolbox.sha256_file(path) or { return fmt.temp("{} is missing (tk fetch_d3d12)", path) }
+pinned_file_check :: proc(path, sha256: string, size: ^int = nil) -> string {
+	allocator := os.heap_allocator()
+	data      := os.read_entire_file(path, allocator) or { return fmt.temp("{} is missing (tk fetch_d3d12)", path) }
+	defer memory.free(data, allocator)
+	got := toolbox.sha256_hex(data)
 	if got != sha256 { return fmt.temp("{} is not the pinned one (SHA-256 {}; tk fetch_d3d12)", path, got) }
+	if size != nil { size^ = len(data) }
 	return ""
 }
 
