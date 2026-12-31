@@ -5,10 +5,12 @@ fmt :: #import "std:format"
 net :: #import "std:net/address"
 #import "std:os"
 #import "std:strings"
+#import "std:sync"
 #import "std:testing"
 thread :: #import "std:threads"
 time :: #import "std:temporal"
 #import "../fsx"
+#import "../tasks"
 signing :: #import "../signing"
 #import "std:collections"
 #import "std:memory"
@@ -756,6 +758,45 @@ a_channel_reads_its_own_folder :: proc(t: ^testing.T) {
 	testing.expect_value(t, st.phase, Phase.Installed)
 	back, _ := os.read_entire_file(exe, context.temp_allocator)
 	testing.expect(t, string(back) == string(beta), "the beta's program, from its folder")
+}
+
+@(test)
+updater_start_uses_the_last_channel_and_off_for_a_queued_check :: proc(test: ^testing.T) {
+	if PLATFORM == "" do return
+	directory, exe := program_folder(test, "queued-check") or { return }
+	defer fsx.remove_tree(directory)
+	// The installed fixture uses marker 1. Give the beta release different bytes.
+	BETA_MARKER :: 2
+	files := collections.map_make(string, []byte, 0, context.temp_allocator)
+	channel_files(&files, "", "beta", "2.0.0", program_bytes(BETA_MARKER))
+	server := release_serve(test, files)
+	defer release_end(server)
+
+	pool: tasks.Pool
+	gate: Start_Gate
+	tasks.start(&pool, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	defer sync.sema_post(&gate.resume)
+	if !gate_startup(test, &pool, &gate) do return
+	channels := []Channel {{name = "stable"}, {name = "beta"}}
+	u := updater_start({
+			product = updater_product(), .channels, channel = "stable", current = "1.0.0", .exe,
+			folder = fmt.temp("http://127.0.0.1:{}/", server.port),
+		}, &pool)
+	defer updater_stop(u)
+	testing.expect(test, publish_policy(u, .Install, "stable"))
+	check_now(u)
+	testing.expect(test, publish_policy(u, .Off, "beta"))
+	testing.expect_value(test, status(u).serial, 0)
+	sync.sema_post(&gate.resume)
+	st := wait_phase(u, .Available, after_serial = 0)
+	testing.expect_value(test, st.phase, Phase.Available)
+	testing.expect_value(test, st.version, "2.0.0")
+	testing.expect(test, st.asked)
+	sync.mutex_lock(&u.mutex)
+	testing.expect_value(test, u.auto, Auto_Mode.Off)
+	testing.expect_value(test, u.options.channel, "beta")
+	sync.mutex_unlock(&u.mutex)
 }
 
 // A folder given holds every channel's files (a mirror): the channels' own folders are not read.

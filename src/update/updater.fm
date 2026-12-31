@@ -7,9 +7,9 @@
 // the new program is in place, the running one goes on.
 //
 //	u := update.updater_start({product = PRODUCT, folder = "https://github.com/o/app/releases/latest/download/",
-//	                           current = APP_VERSION, news = on_news, user = app})   // (exe "": found on its thread)
-//	update.set_auto(u, .Install)
-//	...   // on_news (the updater's thread) posts to the interface's thread, which reads update.status(u)
+//	                           current = APP_VERSION, news = on_news, user = app}, pool)
+//	update.publish_policy(u, .Install, "")
+//	...   // on_news posts to the interface's thread, which reads update.status(u)
 //	update.updater_stop(u)
 //
 // A product with channels gives each one's folder (`channels`) and the one followed (`channel`); set_channel follows
@@ -64,8 +64,8 @@ Updater_Options :: struct {
 	placement:         Executable_Placement, // borrowed only while local work is admitted; unused for Mac bundles
 	every:       time.Duration, // between two checks (0: CHECK_EVERY)
 	retry:       time.Duration, // after a check that failed (0: RETRY_AFTER)
-	first_check: time.Duration, // after the start (0: FIRST_CHECK)
-	// Called on the updater's thread when status changed (never after updater_stop returned): the program posts to its
+	first_check: time.Duration, // after activation (0: FIRST_CHECK)
+	// Called on a worker when status changed (never after updater_stop returned): the program posts to its
 	// interface's thread (ui.post), which reads status. nil: the program reads status when it likes.
 	news: proc(user: rawptr),
 	user: rawptr,
@@ -113,7 +113,7 @@ Updater :: struct {
 	mutex:     sync.Mutex,
 	wake:      sync.Futex,
 	policy:    Atomic(int), // channel index and mode in one word
-	initial_channel:     string, // owned fallback when the initial channel is not listed
+	initial_channel:     string, // stable startup name, separately owned only when not listed
 	has_initial_channel: bool,
 	phase:    Phase,
 	offer:    Manifest, // Available, Downloading (owned)
@@ -141,7 +141,10 @@ Updater :: struct {
 	handoff_applied:     bool,
 	handoff_recovery:    bool,
 	recovery_blocked:    bool,
-	holders: Atomic(int), // program, updater thread and queued requests
+	holders: Atomic(int), // program, startup chore or updater thread, and queued requests
+
+	start_submission: tasks.Reserved_Submission,
+	start_worker:     proc(u: ^Updater) -> bool,
 
 	policy_tasks:       ^tasks.Pool,
 	policy_wake:        tasks.Reserved_Submission,
@@ -157,18 +160,52 @@ Published_Status :: struct {
 @(private)
 heap :: proc() -> Allocator { return os.heap_allocator() }
 
-// Starts the updater of the running program, its thread waiting. Nothing is checked before set_auto or check_now. What an
-// earlier update left beside the program is removed first, on its thread (remove_leftovers): nothing here touches the disk.
-// If the worker cannot start, the returned updater has a published Refused status and still needs updater_stop.
-updater_start :: proc(o: Updater_Options) -> ^Updater {
-	return updater_start_with(o, base.restricted(), proc(u: ^Updater) -> bool {
-			// The default thread context borrows neither the startup allocator nor the application logger.
-			return thread.create_and_start_with_poly_data(u, updater_run, self_cleanup = true) != nil
-		})
+// With a pool, queue startup without waiting. Without a pool argument, start directly on the caller's worker.
+// In either case the caller owns the returned updater through updater_stop, even if startup is refused.
+updater_start :: proc { updater_start_direct, updater_start_on }
+
+@(private = "file")
+updater_start_direct :: proc(o: Updater_Options) -> ^Updater {
+	return updater_start_with(o, base.restricted(), updater_create_thread)
+}
+
+@(private = "file", nonblocking)
+updater_start_on :: proc(o: Updater_Options, pool: ^tasks.Pool) -> ^Updater {
+	return updater_start_on_with(o, pool, base.restricted(), updater_create_thread)
+}
+
+@(private = "file")
+updater_create_thread :: proc(u: ^Updater) -> bool {
+	// The default thread context borrows neither the startup allocator nor the application logger.
+	return thread.create_and_start_with_poly_data(u, updater_run, self_cleanup = true) != nil
 }
 
 @(private)
 updater_start_with :: proc(o: Updater_Options, restricted: bool, start: proc(u: ^Updater) -> bool) -> ^Updater {
+	u := updater_make(o, restricted)
+	if u.phase != .Idle do return u
+	retain(u)
+	if !updater_activate(u, start) { release(u) }
+	return u
+}
+
+@(private, nonblocking)
+updater_start_on_with :: proc(o: Updater_Options, pool: ^tasks.Pool, restricted: bool, start: proc(u: ^Updater) -> bool) -> ^Updater {
+	u := updater_make(o, restricted)
+	if u.phase != .Idle do return u
+	updater_policy_tasks(u, pool)
+	u.start_worker     = start
+	u.start_submission = {work = updater_start_work, on_drop = updater_start_drop, data = u}
+	retain(u)
+	if !tasks.submit_reserved(pool, &u.start_submission) {
+		updater_start_refused(u)
+		release(u)
+	}
+	return u
+}
+
+@(private = "file")
+updater_make :: proc(o: Updater_Options, restricted: bool) -> ^Updater {
 	u, _ := memory.new(Updater, heap())
 	o    := o
 	#if target.OS == .Darwin { o.stage_for_handoff = false }
@@ -190,10 +227,10 @@ updater_start_with :: proc(o: Updater_Options, restricted: bool, start: proc(u: 
 	if initial_index == 0 {
 		u.has_initial_channel = true
 		u.initial_channel, _  = strings.clone(o.channel, heap())
-		o.channel = u.initial_channel
 	} else {
-		o.channel = channels[initial_index - 1].name
+		u.initial_channel = channels[initial_index - 1].name
 	}
+	o.channel = u.initial_channel
 	u.policy.store(initial_index * POLICY_MODE_COUNT, .Relaxed)
 	o.current, _    = strings.clone(o.current, heap())
 	o.exe, _        = strings.clone(o.exe, heap())
@@ -201,36 +238,60 @@ updater_start_with :: proc(o: Updater_Options, restricted: bool, start: proc(u: 
 	if o.every <= 0 { o.every = CHECK_EVERY }
 	if o.retry <= 0 { o.retry = RETRY_AFTER }
 	if o.first_check <= 0 { o.first_check = FIRST_CHECK }
-	u.options    = o
-	u.next_check = time.instant_add(time.instant_now(), o.first_check)
-	// (an elevated process, or the machine copy, never downloads nor places a program: the file it writes is one an
-	// administrator's process then runs; base.restricted)
+	u.options = o
+	u.holders.store(1, .Relaxed)
 	if restricted {
 		u.phase = .Refused
-		u.holders.store(1, .Relaxed)
-		publish_status(u)
-		return u
-	}
-	if strings.has_prefix(o.exe, "/nix/store/") { // (desktop.in_nix_store: Nix updates it)
+	} else if strings.has_prefix(o.exe, "/nix/store/") {
 		u.phase = .Managed
-		u.holders.store(1, .Relaxed)
-		publish_status(u)
-		return u
 	}
-	u.holders.store(2, .Relaxed)
-	if !start(u) {
-		// Only the caller owns a reference when no thread starts.
-		release(u)
-		u.stopped = true
-		u.stop_flag.store(true, .Relaxed)
+	if u.phase != .Idle {
+		// No worker can consume policy. Keep manual requests open to explain who manages this copy.
 		u.policy.store(POLICY_STOPPED, .Relaxed)
-		u.phase   = .Refused
-		u.failed  = true
-		u.result  = replace(u.result, i18n.tr("The update worker could not start. Restart the application to try again."))
-		u.serial += 1
 		publish_status(u)
 	}
 	return u
+}
+
+// On queued startup the mutex orders activation against stop.
+@(private = "file")
+updater_activate :: proc(u: ^Updater, start: proc(u: ^Updater) -> bool, notify: bool = false) -> bool {
+	// A manual request can already have made the new channel due.
+	if u.next_check == 0 { u.next_check = time.instant_add(time.instant_now(), u.options.first_check) }
+	if start(u) do return true
+	updater_start_refused(u, notify)
+	return false
+}
+
+// Only an asynchronous failure can send news. Stop shares the same lock as its callback.
+@(private = "file")
+updater_start_refused :: proc(u: ^Updater, notify: bool = false) {
+	u.policy.store(POLICY_STOPPED, .Release)
+	u.stop_flag.store(true, .Release)
+	u.stopped, u.phase, u.failed = true, .Refused, true
+	u.result  = replace(u.result, i18n.tr("Updates are unavailable. Restart the application to try again."))
+	u.serial += 1
+	publish_status(u)
+	if notify && u.options.news != nil { u.options.news(u.options.user) }
+}
+
+@(private = "file")
+updater_start_work :: proc(data: rawptr) {
+	u := (^Updater)(data)
+	sync.mutex_lock(&u.mutex)
+	if !u.stopped && updater_activate(u, u.start_worker, notify = true) {
+		sync.mutex_unlock(&u.mutex)
+		return
+	}
+	updater_release(u)
+}
+
+@(private = "file")
+updater_start_drop :: proc(data: rawptr) {
+	u := (^Updater)(data)
+	sync.mutex_lock(&u.mutex)
+	if !u.stopped do updater_start_refused(u, notify = true)
+	updater_release(u)
 }
 
 // Call on the shutdown worker under the application's deadline. Requests already on the network own
@@ -579,7 +640,7 @@ release :: proc(u: ^Updater) {
 	memory.free(o.product.name, heap())
 	memory.free(o.product.sign_context, heap())
 	memory.free(o.product.public_key, heap())
-	memory.free(u.initial_channel, heap())
+	if u.has_initial_channel { memory.free(u.initial_channel, heap()) }
 	memory.free(o.folder, heap()); memory.free(o.current, heap()); memory.free(o.exe, heap()); memory.free(o.user_agent, heap())
 
 	for c in o.channels { memory.free(c.name, heap()); memory.free(c.folder, heap()) }
@@ -649,6 +710,7 @@ updater_admit :: proc(u: ^Updater) -> bool {
 		}
 		if ineligible != .Idle {
 			u.phase = ineligible
+			u.policy.store(POLICY_STOPPED, .Release)
 			tell(u)
 			return false
 		}

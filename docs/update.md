@@ -14,8 +14,7 @@ u := update.updater_start({
     current = APP_VERSION,
     news    = proc(user: rawptr) { ui.post(&(^App)(user).state, on_update_news, user) },
     user    = app,
-})
-update.updater_policy_tasks(u, ui.chores())
+}, ui.chores_running())
 accepted := update.publish_policy(u, .Install, "")
 ...
 st := update.status(u)          // on the interface's thread, in on_update_news: phase, version, result, failed, asked, serial
@@ -24,14 +23,21 @@ prefs_page.update_install(u, st.serial) // queue the displayed offer only
 update.updater_stop(u)          // on the shutdown worker, before stopping chores
 ```
 
-Start chores before binding the pool. Bind it once, before the first preference change.
+Call the two-argument form after the application's chores have started.
+`ui.chores_running()` reads the existing pool without starting it.
+`updater_start(options, pool)` copies the options and returns the updater while startup is pending.
+A reserved submission starts the thread and sets the first check deadline on a worker, even if the ordinary queue is full.
+An explicit managed path or a restricted process returns its status immediately.
+If the pool is missing or closed, the reserved submission is discarded, or thread creation fails, read the `Refused` status.
+For a tool without a pool, call `updater_start(options)` directly on a worker.
 For a program with a setup page, use [the standard updates](prefs_page.md#the-updates).
 For a custom installer, supply the matching [executable placement](setup.md#executable-updates).
 
 Call `publish_policy` from the preference owner. It publishes the mode and channel together without waiting.
 `Off` leaves checks to the user. `Check` offers a new version. `Install` also downloads and installs it.
-If the pool is missing or closed, or the channel is unknown, the call returns false.
+While the updater accepts requests, the call returns false if the pool is missing or closed, or the channel is unknown.
 Keep the last accepted choice until publication succeeds. A full ordinary queue still accepts the reserved wake.
+Startup uses the latest accepted policy. The user can request a check while startup is pending, including in `Off` mode.
 
 Each call to `update.status` copies the last published status into the requested allocator without taking the updater lock.
 The default allocator is temporary. Keep the serial with the version shown on the button.
@@ -50,8 +56,7 @@ CHANNELS := []update.Channel{
     {"stable", "https://github.com/me/app/releases/latest/download/"},
     {"beta",   "https://github.com/me/app/releases/download/channel-beta/"},
 }
-u := update.updater_start({product = PRODUCT, channels = CHANNELS, channel = "stable", ...})
-update.updater_policy_tasks(u, ui.chores())
+u := update.updater_start({product = PRODUCT, channels = CHANNELS, channel = "stable", ...}, ui.chores_running())
 accepted := update.publish_policy(u, .Check, "beta")
 ```
 
@@ -83,12 +88,13 @@ Mac does not use the executable-only live handoff.
 On all platforms, call `updater_stop` on the application's shutdown worker. Keep the callback data and chores alive
 until it returns. The application sets the shutdown deadline. Stop disables news and prevents new local work.
 It waits for admitted local work, cleanup and lock release. Network requests can finish independently.
+Stop does not wait for queued startup. A startup chore delivered after stop cannot use the callback data or installation target.
 
 `updater_start` touches no disk. Its worker verifies that the installation permits updates.
 On Windows and Linux, the worker recovers interrupted updates before removing leftovers.
 If another operation holds a lock, it retries on the worker. A manual check stays pending until admission.
 The worker holds neither lock during a network request. With automatic checks on, it
-checks `first_check` after the start (`FIRST_CHECK`, 20 s: the session's network may come later than the program), then every
+checks `first_check` after activation (`FIRST_CHECK`, 20 s: the network can come later than the program), then every
 `every` (`CHECK_EVERY`, a day); a check that failed is made again after `retry` (`RETRY_AFTER`, an hour). With `install` on,
 what a check finds is downloaded and put in place at once. The phases:
 
@@ -104,8 +110,8 @@ what a check finds is downloaded and put in place at once. The phases:
 | `Administered` | this account cannot write the program's folder (an install for everyone: Program Files, `/opt`): an administrator updates it. Nothing is checked, downloaded nor written there, not even `remove_leftovers`; `check_now` says why |
 | `Refused` | the process is elevated, the worker failed to start, or the installation failed its eligibility check. Read `status_words` for the reason |
 
-`news(user)` is called on the updater's thread at each change, never after `updater_stop` returned: the program posts to its
-interface's thread and reads `status` there. `Status.serial` grows at each change, so a program says each result once;
+`news(user)` runs on a worker at each change, including an asynchronous startup failure. It never runs after `updater_stop` returns.
+Post to the interface and read `status` there. `Status.serial` grows at each change, so a program says each result once;
 `Status.asked` says the result answers `check_now` or `install_now`, which a program says even when it is "up to date";
 `Status.install` says the result is an install's, not a check's (`result` is then the reason of a failure).
 While `Downloading`, `Status.received` and `Status.size` say how far it is (the size is the signed manifest's, always

@@ -1,7 +1,11 @@
 #module update
 
+#import "std:sync"
+time :: #import "std:temporal"
 #import "std:testing"
 #import "../base"
+#import "../fsx"
+#import "../tasks"
 
 @(test)
 updater_start_failure_publishes_refusal_and_stops :: proc(test: ^testing.T) {
@@ -52,6 +56,7 @@ updater_start_skips_the_worker_for_managed_and_restricted_copies :: proc(test: ^
 		testing.expect_value(test, starts, 0)
 		testing.expect_value(test, updater.holders.load(.Acquire), 1)
 		testing.expect_value(test, status(updater).phase, scenario.phase)
+		testing.expect(test, updater.next_check == 0, "an immediate refusal does not need a deadline")
 		check_now(updater)
 		answer := status(updater)
 		testing.expect_value(test, answer.phase, scenario.phase)
@@ -59,6 +64,18 @@ updater_start_skips_the_worker_for_managed_and_restricted_copies :: proc(test: ^
 		testing.expect(test, answer.asked && !bad && words != "")
 		if scenario.restricted { testing.expect_value(test, words, base.restricted_words(.Updates)) }
 		updater_stop(updater)
+
+		// An immediate decision never needs a pool. A frame must not retry the same policy.
+		queued := updater_start_on_with({ exe = scenario.exe }, nil, scenario.restricted, proc(_: ^Updater) -> bool {
+				panic("a managed or restricted copy must not start a worker")
+			})
+		defer updater_stop(queued)
+		testing.expect_value(test, status(queued).phase, scenario.phase)
+		testing.expect(test, publish_policy(queued, .Install, ""))
+		testing.expect_value(test, queued.holders.load(.Acquire), 1)
+		check_now(queued)
+		testing.expect(test, status(queued).asked && !status(queued).failed)
+		testing.expect_value(test, queued.auto, Auto_Mode.Off)
 	}
 }
 
@@ -85,4 +102,147 @@ updater_start_keeps_product_for_a_network_request_after_stop :: proc(test: ^test
 	testing.expect_value(test, request.product.public_key, expected.public_key)
 	testing.expect_value(test, request.product.max_binary, expected.max_binary)
 	release(updater)
+}
+
+// Bound each handshake at the same limit as the policy wake tests.
+@(private) START_TEST_BOUND :: 2 * time.Second
+// One ordinary submission fills the ring while its only worker is gated.
+@(private) START_TEST_RING_CAPACITY :: 1
+
+@(private)
+Start_Gate :: struct {
+	entered, resume: sync.Sema,
+	worker: int,
+}
+
+@(private)
+gate_startup :: proc(test: ^testing.T, pool: ^tasks.Pool, gate: ^Start_Gate) -> bool {
+	if !testing.expect(test, tasks.add(pool, proc(data: rawptr) {
+				gate       := (^Start_Gate)(data)
+				gate.worker = sync.current_thread_id()
+				sync.sema_post(&gate.entered)
+				_ = sync.sema_wait_with_timeout(&gate.resume, START_TEST_BOUND)
+			}, gate)) do return false
+	return testing.expect(test, sync.sema_wait_with_timeout(&gate.entered, START_TEST_BOUND))
+}
+
+@(private = "file")
+Start_Probe :: struct {
+	created_on, notified_on: int,
+	deadline: time.Instant,
+}
+
+@(private = "file")
+probe_startup :: proc(pool: ^tasks.Pool, probe: ^Start_Probe) -> ^Updater {
+	return updater_start_on_with({
+			exe  = "unused",
+			user = probe,
+			news = proc(user: rawptr) { (^Start_Probe)(user).notified_on = sync.current_thread_id() },
+			placement = { lock = proc(_: rawptr) -> (fsx.File_Lock, fsx.Lock_Result) {
+					panic("startup must not enter placement")
+				}},
+		}, pool, false, proc(u: ^Updater) -> bool {
+			probe := (^Start_Probe)(u.options.user)
+			probe.created_on = sync.current_thread_id()
+			probe.deadline   = u.next_check
+			return false
+		})
+}
+
+@(test)
+updater_start_reserves_delivery_and_reports_thread_failure_on_the_worker :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	gate: Start_Gate
+	probe: Start_Probe
+	tasks.start(&pool, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	defer sync.sema_post(&gate.resume)
+	if !gate_startup(test, &pool, &gate) do return
+	ordinary :: proc(_: rawptr) {}
+	testing.expect(test, tasks.submit(&pool, ordinary, nil))
+	testing.expect_value(test, tasks.try_submit(&pool, ordinary, nil), tasks.Submit_Result.Full)
+
+	u := probe_startup(&pool, &probe)
+	defer updater_stop(u)
+	testing.expect_value(test, status(u).phase, Phase.Idle)
+	testing.expect(test, u.next_check == 0, "queued startup must not read the clock")
+	testing.expect_value(test, u.holders.load(.Acquire), 2)
+	sync.sema_post(&gate.resume)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect(test, gate.worker != sync.current_thread_id())
+	testing.expect_value(test, probe.created_on, gate.worker)
+	testing.expect_value(test, probe.notified_on, gate.worker)
+	testing.expect(test, probe.deadline != 0, "initialize the deadline before creating the thread")
+	refusal := status(u)
+	testing.expect(test, refusal.phase == .Refused && refusal.failed && refusal.result != "")
+	testing.expect_value(test, u.holders.load(.Acquire), 1)
+}
+
+@(test)
+updater_start_refuses_without_an_open_pool :: proc(test: ^testing.T) {
+	closed: tasks.Pool
+	tasks.start(&closed, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+	if !testing.expect(test, tasks.stop(&closed, bound = START_TEST_BOUND)) do return
+
+	for pool in ([]^tasks.Pool { nil, &closed }) {
+		probe: Start_Probe
+		u := probe_startup(pool, &probe)
+		defer updater_stop(u)
+		refusal := status(u)
+		testing.expect(test, refusal.phase == .Refused && refusal.failed && refusal.result != "")
+		testing.expect_value(test, probe.created_on, 0)
+		testing.expect_value(test, probe.notified_on, 0)
+		testing.expect_value(test, u.holders.load(.Acquire), 1)
+	}
+}
+
+@(test)
+updater_start_stop_before_delivery_or_discard_skips_borrowed_data :: proc(test: ^testing.T) {
+	for discard in ([]bool { false, true }) {
+		pool: tasks.Pool
+		gate: Start_Gate
+		probe: Start_Probe
+		tasks.start(&pool, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+		defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+		defer sync.sema_post(&gate.resume)
+		if !gate_startup(test, &pool, &gate) do return
+		u := probe_startup(&pool, &probe)
+		retain(u)
+		defer release(u)
+		updater_stop(u)
+		testing.expect_value(test, u.holders.load(.Acquire), 2)
+		if discard {
+			// Discard the reservation while its only worker is still gated.
+			_ = tasks.stop(&pool, lost = proc(_: rawptr) { panic("startup owns its discard callback") }, bound = time.Nanosecond)
+		}
+		sync.sema_post(&gate.resume)
+		testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+		testing.expect_value(test, probe.created_on, 0)
+		testing.expect_value(test, probe.notified_on, 0)
+		testing.expect(test, u.next_check == 0)
+		testing.expect_value(test, u.options.exe, "unused")
+		testing.expect_value(test, u.holders.load(.Acquire), 1)
+	}
+}
+
+@(test)
+updater_start_abandonment_refuses_before_the_worker_returns :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	gate: Start_Gate
+	probe: Start_Probe
+	tasks.start(&pool, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	defer sync.sema_post(&gate.resume)
+	if !gate_startup(test, &pool, &gate) do return
+	u := probe_startup(&pool, &probe)
+	defer updater_stop(u)
+	// Discard must finish even when the gated worker is unavailable.
+	_        = tasks.stop(&pool, lost = proc(_: rawptr) { panic("startup owns its discard callback") }, bound = time.Nanosecond)
+	refusal := status(u)
+	testing.expect(test, refusal.phase == .Refused && refusal.failed && refusal.result != "")
+	testing.expect_value(test, probe.created_on, 0)
+	testing.expect_value(test, probe.notified_on, sync.current_thread_id())
+	testing.expect_value(test, u.holders.load(.Acquire), 1)
+	check_now(u)
+	testing.expect_value(test, status(u).serial, refusal.serial)
 }

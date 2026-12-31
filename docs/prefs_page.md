@@ -621,12 +621,15 @@ prefs_page.updates_stop(&app.updates)   // on the shutdown worker, before stoppi
 
 - `updates_start(u, o)` reads the folder from `update.base_url` (`update_source`), else the repository's latest release
   (`update.latest_release_folder`); the user agent is `<product>/<version>`; at each news it wakes `o.window` (or calls
-  `o.news(o.user)`, on the updater's thread, for a program with several windows to wake).
-- Start chores before `updates_start`. Keep the `Updates` value at a stable address until `updates_stop` returns.
+  `o.news(o.user)` on a worker, for a program with several windows to wake).
+- Start chores before `updates_start`. It returns `u.updater` immediately and queues startup on the existing pool.
+  A full ordinary queue does not delay submission. If startup fails, the updater reports `Refused`.
+  Keep the `Updates` value at a stable address until `updates_stop` returns.
   Its `location` holds the [installation target](setup.md#executable-updates) for the placement worker.
 - `updates_follow(u) -> (changed, status)` publishes the mode and channel together without waiting.
   With `update.auto` on, Windows and Linux use `Install` when `Install.known` and `running_it` identify the installed copy.
   The Mac worker checks the running bundle. With automatic updates off, the user can still check for updates.
+  The latest policy and a pending check take effect when the updater starts.
   If publication fails, the next call retries. `changed` is true once per new status.
 - The placement worker records the installed version even if no window remains. A failed record leaves the new program
   installed. Check `status.failed` and display `update.notice(status)` to report the error.
@@ -635,7 +638,8 @@ prefs_page.updates_stop(&app.updates)   // on the shutdown worker, before stoppi
 
 On macOS, omit `install` if the app has no setup page. For early recovery on Windows or Linux, pass
 `prefs_page.executable_placement(&location)` to `update.recover_handoff`. Use the same setup options at startup.
-Call `updates_stop` on the shutdown worker before releasing the callback data. It waits for active placement to finish.
+Call `updates_stop` on the shutdown worker before releasing the callback data.
+It waits for active placement and prevents queued startup from using that data.
 The settings and badge offer restart only in `.Installed`. Keep that condition in custom commands too.
 Restart only at the user's request. Release the app's single instance before `host.program_end` or `setup.launch`.
 

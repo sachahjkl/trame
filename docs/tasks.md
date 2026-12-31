@@ -52,6 +52,7 @@ probe_file :: proc(state: ^ui.State, path: string, result: ^bool) -> bool {
 |---|---|
 | `task(s, work, done, data, lost = nil)` | Call on the interface thread. The worker runs `work(data)`. At a later build, the interface thread runs `done(data, 0)`. On refusal or loss, `lost(data)` runs instead. When `done` is nil, the worker posts no result. |
 | `chore_submit(work, data, options = {})` | Submit immediate work without posting a result. False leaves ownership of `data` with the caller. The submission ring can be full, disabled or closed. |
+| `chores_running()` | Get the current pool without starting it. Returns nil if there is no pool. Check whether submission succeeds because the pool can close. |
 | `chores()` | Get or start the process pool. `ui.init` starts it before the first build. During a stop it returns the stopping pool, which refuses submissions. Allocation failure can return nil. |
 | `chores_stop(bound = CHORES_STOP_BOUND)` | At application shutdown, close submissions, drain work and join the workers. A timeout returns false and does not interrupt work. After the stop returns, the next call to `chores()` can start a new pool. |
 

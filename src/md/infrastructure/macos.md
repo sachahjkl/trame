@@ -58,7 +58,9 @@ An explicit open of the installed copy also needs its visible-window marker and 
 
 For the accepted exchange, open the previous Hello as an AppKit application. Require a Metal submission
 whose client pixels match its own WindowServer window. The controller checks that the original installation
-is still in place before it lets the update worker start. Keep AppKit pumping during the update.
+is still in place before it lets the update worker start. Use the existing chores to start the updater.
+Keep automatic updates off and request a manual check immediately. Require the offer to answer that request.
+Keep AppKit pumping during the update.
 After Installed, verify the exchange and signature with a deadline before launching the replacement at the same path.
 
 The replacement reports after its own WindowServer match and keeps its window open.

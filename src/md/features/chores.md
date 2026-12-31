@@ -30,6 +30,8 @@ dialogs, the picker's reads). `ui.chores_stop` ends it at a program's end.
   the owner. A view keeps separate slots per purpose and posts to its original owner across window moves.
   Close invalidates all slots even if the answer record survives. Reopening the same instance creates new tickets.
 
+- **An interface can borrow the pool without starting it.** `chores_running` reads the published pointer.
+  Only submission decides whether the pool still accepts work. This keeps thread creation out of update startup on the interface.
 - **A stop retires the running pool; the next use starts another.** The first version started the pool once
   (`sync.Once`) and kept a `stopped` flag for good. A process that ran a second app after the first ended (a program's
   tests: galerie, feuille, papier; a window opened after the last closed) then lost every task: `ui.task` called

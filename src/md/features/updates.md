@@ -18,9 +18,18 @@ request the worker can outlive the application logger. Its thread owns its alloc
 - **Buttons submit requests to the window's chores.** A request holds the updater until delivery or rejection.
   An install names the serial of the displayed offer. A change of channel or offer cancels a stale click.
   Stop closes admission under the updater lock before releasing the program's reference.
-- **A worker that cannot start publishes `Refused`.** Keep the caller's reference so it can read the failure and stop normally.
-  Drop the reserved worker reference and close request admission. Publish the reason before returning, without calling `news`.
-  The Updates page hides commands when the updater refuses work. The failure text distinguishes startup failure from elevation.
+- **Startup uses a reserved chore.** The updater copies its options and the interface receives the reference immediately.
+  An explicit managed path or cached process restriction publishes its phase immediately. Neither needs a worker.
+  Close policy delivery in both cases so the interface does not retry on every frame. A manual check still explains the restriction.
+  The reserved chore computes the deadline and creates the updater thread. The interface takes no lock and makes no system call.
+  Tools can start the thread directly from their own worker without a pool.
+- **Policy and manual requests can precede activation.** The worker uses the latest policy, including `Off`.
+  An explicit check stays pending for the selected channel. Startup does not replace a deadline already set by a channel change.
+- **A worker that cannot start publishes `Refused`.** A missing or closed pool refuses startup immediately.
+  A discarded chore or failed thread start closes admission and publishes the reason on a worker, with news.
+  The caller keeps its reference. The chore drops its reference or passes it to the new thread.
+  If stop wins, startup cannot call news or access the installation target. Stop never waits for a queued chore.
+  The Updates page hides commands when the updater refuses work. All startup failures have the same remedy: restart the application.
 
 - **A frame publishes one update policy when the choice changes.** It reads the preference and the install facts.
   Executable installs require `Install.known && Install.running_it`. The bundle worker checks eligibility on macOS.
