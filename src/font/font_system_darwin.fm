@@ -16,6 +16,9 @@ core_text :: #foreign "/System/Library/Frameworks/CoreText.framework/CoreText"
 
 @(private) SYSTEM_FONT_SERVICE :: "coretext"
 
+// macOS smooths text in grey.
+system_subpixel_text :: proc() -> Subpixel_Text { return .Off }
+
 @(private) CF_Type :: rawptr
 @(private) CF_Range :: struct { location, length: int }
 @(private) CF_STRING_ENCODING_UTF8 :: u32(0x08000100)
@@ -247,6 +250,14 @@ ct_font :: proc(family: string, weight: int, style: Font_Style) -> (font: CF_Typ
 	return font, .Found
 }
 
+@(private = "file")
+System_Font_Result :: struct {
+	status:     System_Font_Status,
+	path:       string,
+	index:      int,
+	variations: []Axis_Value,
+}
+
 @(private)
 sys_find :: proc(family: string, weight: int, style: Font_Style, _: int) -> System_Font_Result {
 	if family == "" do return {}
@@ -264,26 +275,41 @@ sys_find :: proc(family: string, weight: int, style: Font_Style, _: int) -> Syst
 }
 
 @(private)
-sys_find_for_char :: proc(family: string, weight: int, style: Font_Style, r: rune, emoji: bool = false) -> (path: string, index: int, ok: bool) {
-	if emoji {
-		font, _ := ct_font("Apple Color Emoji", FONT_WEIGHT_NORMAL, .Normal)
-		if font == nil do return
-		defer CFRelease(font)
-		return ct_font_file(font)
-	}
-	base, _ := ct_font(family != "" ?family: "Helvetica", weight, style)
-	if base == nil { base, _ = ct_font("Helvetica", weight, style) }
-	if base == nil do return
+sys_load :: proc(s: ^State, family: string, weight: int, style: Font_Style, stretch: int, request_key: string) -> (Font_Id, System_Font_Status) {
+	source := sys_find(family, weight, style, stretch)
+	if source.status != .Found do return 0, source.status
+	key    := len(source.variations) > 0 ?request_key: ""
+	id, ok := load_file_face(s, source.path, source.index, family, weight, style, key, source.variations)
+	return id, ok ? .Found: .Unavailable
+}
+
+@(private = "file")
+ct_font_for_char :: proc(family: string, weight: int, style: Font_Style, r: rune, emoji: bool) -> (CF_Type, System_Font_Status) {
+	if emoji do return ct_font("Apple Color Emoji", FONT_WEIGHT_NORMAL, .Normal)
+	DEFAULT_FALLBACK_FAMILY :: "Helvetica"
+	base, status := ct_font(family != "" ?family: DEFAULT_FALLBACK_FAMILY, weight, style)
+	if status == .Missing && family != "" { base, status = ct_font(DEFAULT_FALLBACK_FAMILY, weight, style) }
+	if status != .Found do return nil, status
 	defer CFRelease(base)
 	buf: [4]u8
 	n := encode_utf8(buf, r)
 	s := cf_string(string(buf[:n]))
-	if s == nil do return
+	if s == nil do return nil, .Unavailable
 	defer CFRelease(s)
 	font := CTFontCreateForString(base, s, {0, CFStringGetLength(s)})
-	if font == nil do return
+	if font == nil do return nil, .Unavailable
+	return font, .Found
+}
+
+@(private)
+sys_load_for_char :: proc(s: ^State, family: string, weight: int, style: Font_Style, r: rune, emoji: bool) -> (Font_Id, System_Font_Status) {
+	font, status := ct_font_for_char(family, weight, style, r, emoji)
+	if status != .Found do return 0, status
 	defer CFRelease(font)
-	return ct_font_file(font)
+	path, index, available := ct_font_file(font)
+	if !available do return 0, .Unavailable
+	id, ok := load_from_file(s, path, index)
+	return id, ok ? .Found: .Unavailable
 }
 
 @(private)
@@ -303,7 +329,7 @@ sys_families :: proc(allocator: Allocator) -> []Family {
 }
 
 @(private)
-sys_has_family :: proc(family: string) -> bool {
+sys_has_family :: proc(_: ^State, family: string) -> bool {
 	font, _ := ct_font(family, FONT_WEIGHT_NORMAL, .Normal)
 	if font == nil do return false
 	CFRelease(font)

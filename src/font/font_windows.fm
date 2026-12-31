@@ -221,46 +221,41 @@ face_from_file :: proc(s: ^State, key: string, file: ^IDWriteFontFile, memory: ^
 	return id, id != 0
 }
 
-// A system font (DirectWrite's system collection, family names as in the Windows "font family" model: "Segoe UI",
-// "Segoe UI Semibold", "Arial Black"...) nearest to weight / style / stretch (1..9, 5 = normal). When the family has no
-// bold or no italic face, DirectWrite simulates them.
-load_system :: proc(s: ^State, family: string, weight := FONT_WEIGHT_NORMAL, style: Font_Style = Font_Style.Normal, stretch := FONT_STRETCH_NORMAL) -> (id: Font_Id, ok: bool) {
-	if s.system == nil || family == "" do return 0, false
-	family := dwrite_system_family(family)
-	req    := (strings.concatenate([]string {"sysreq:", (ascii.lower(family, context.temp_allocator) or_else ""), "|", itoa(weight), "|", itoa(int(style)), "|", itoa(stretch)}, context.temp_allocator) or_else "")
-	if id, ok = find_key(s, req); ok { return id, id != 0 }
+// DirectWrite can simulate bold or italic when the family has no matching face.
+@(private)
+sys_load :: proc(s: ^State, family: string, weight: int, style: Font_Style, stretch: int, _: string) -> (Font_Id, System_Font_Status) {
+	if s.system == nil do return 0, .Unavailable
 	wname := to_wide(family, context.temp_allocator)
+	if wname == nil do return 0, .Unavailable
 	index: u32
 	exists: BOOL
-	if s.system.FindFamilyName(s.system, raw_data(wname), &index, &exists) < 0 || !exists {
-		remember_key(s, req, 0)
-		return 0, false
-	}
+	if s.system.FindFamilyName(s.system, raw_data(wname), &index, &exists) < 0 do return 0, .Unavailable
+	if !exists do return 0, .Missing
 	fam: ^IDWriteFontFamily
-	if s.system.GetFontFamily(s.system, index, &fam) < 0 || fam == nil { return 0, false }
+	if s.system.GetFontFamily(s.system, index, &fam) < 0 || fam == nil do return 0, .Unavailable
 	defer com_release(fam)
 	dwf: ^IDWriteFont
 	if fam.GetFirstMatchingFont(fam, DWRITE_FONT_WEIGHT(clamp(weight, 1, DWRITE_WEIGHT_MAX)), DWRITE_FONT_STRETCH(clamp(stretch, 1, FONT_STRETCH_MAX)), dw_style(style), &dwf) < 0 || dwf == nil {
-		return 0, false
+		return 0, .Unavailable
 	}
 	defer com_release(dwf)
-	id = face_from_dwrite_font(s, dwf, family)
-	remember_key(s, req, id)
-	return id, id != 0
+	id := face_from_dwrite_font(s, dwf)
+	return id, id != 0 ? .Found: .Unavailable
 }
 
-// Whether the system collection has a family of this name.
-has_system_family :: proc(s: ^State, family: string) -> bool {
-	if s.system == nil || family == "" do return false
-	wname := to_wide(dwrite_system_family(family), context.temp_allocator)
+@(private)
+sys_has_family :: proc(s: ^State, family: string) -> bool {
+	if s.system == nil do return false
+	wname := to_wide(family, context.temp_allocator)
+	if wname == nil do return false
 	index: u32
 	exists: BOOL
 	return s.system.FindFamilyName(s.system, raw_data(wname), &index, &exists) >= 0 && bool(exists)
 }
 
 // Use the same family and request cache for the UI role and the literal Segoe UI name.
-@(private = "file")
-dwrite_system_family :: #force_inline proc(family: string) -> string {
+@(private)
+normalize_system_family :: #force_inline proc(family: string) -> string {
 	UI_ROLE :: "system-ui"
 	if len(family) == len(UI_ROLE) && ascii.equal_fold(family, UI_ROLE) do return "Segoe UI"
 	return family
@@ -268,21 +263,20 @@ dwrite_system_family :: #force_inline proc(family: string) -> string {
 
 // A face for a font of the system collection (or of the fallback), shared by every request that resolves to it.
 @(private)
-face_from_dwrite_font :: proc(s: ^State, dwf: ^IDWriteFont, family_hint: string = "") -> Font_Id {
-	family := family_hint
+face_from_dwrite_font :: proc(s: ^State, dwf: ^IDWriteFont) -> Font_Id {
 	fam: ^IDWriteFontFamily
-	if dwf.GetFontFamily(dwf, &fam) >= 0 && fam != nil {
-		names: ^IDWriteLocalizedStrings
-		if fam.GetFamilyNames(fam, &names) >= 0 && names != nil {
-			family = localized_string(names, context.temp_allocator)
-			com_release(names)
-		}
-		com_release(fam)
-	}
+	if dwf.GetFontFamily(dwf, &fam) < 0 || fam == nil do return 0
+	defer com_release(fam)
+	names: ^IDWriteLocalizedStrings
+	if fam.GetFamilyNames(fam, &names) < 0 || names == nil do return 0
+	defer com_release(names)
+	family := localized_string(names, context.temp_allocator)
+	if family == "" do return 0
+
 	weight, stretch, style := dwf.GetWeight(dwf), dwf.GetStretch(dwf), dwf.GetStyle(dwf)
 	sims := dwf.GetSimulations(dwf)
-	key := (strings.concatenate([]string {"sys:", (ascii.lower(family, context.temp_allocator) or_else ""), "|", itoa(int(weight)), "|", itoa(int(stretch)),
-				"|", itoa(int(style)), "|", itoa(int(sims))}, context.temp_allocator) or_else "")
+	key  := system_family_key("sys:", family, []int {int(weight), int(stretch), int(style), int(sims)})
+	if key == "" do return 0
 	if id, ok := find_key(s, key); ok { return id }
 	dw: ^IDWriteFontFace
 	if dwf.CreateFontFace(dwf, &dw) < 0 || dw == nil do return 0
@@ -392,7 +386,7 @@ localized_string :: proc(names: ^IDWriteLocalizedStrings, allocator: Allocator =
 	if names.FindLocaleName(names, &en[0], &index, &exists) < 0 || !exists { index = 0 }
 	n: u32
 	if names.GetStringLength(names, index, &n) < 0 do return ""
-	buf := (fm_memory.make_slice(u16, int(n + 1), context.temp_allocator) or_else nil)
+	buf := fm_memory.make_slice(u16, int(n + 1), context.temp_allocator) or { return "" }
 	if names.GetString(names, index, raw_data(buf), n + 1) < 0 do return ""
 	return from_wide(buf, allocator)
 }

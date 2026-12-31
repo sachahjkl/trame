@@ -17,6 +17,8 @@ fmt :: #import "std:format"
 #import "std:collections"
 #import "std:memory"
 #import "std:os"
+#import "std:slice"
+#import "std:text/ascii"
 
 // Default size of an atlas page (texels on a side); Settings.page_size overrides it.
 ATLAS_SIZE :: 2048
@@ -193,6 +195,8 @@ DEFAULT_SETTINGS :: Settings {
 @(private) MAX_CHUNKS :: 4096
 @(private) FONT_INDEX_BITS :: 20
 @(private) FONT_INDEX_MASK :: 1 << FONT_INDEX_BITS - 1
+// Keep IDs nonnegative and retire a slot before an old ID can repeat.
+@(private) FONT_GENERATION_LIMIT :: ((1 << (size_of(int) * 8 - 1)) - 1) >> FONT_INDEX_BITS
 #assert(CHUNK * MAX_CHUNKS == 1 << FONT_INDEX_BITS)
 
 @(private)
@@ -200,8 +204,7 @@ Font_Kind :: enum u8 { None, Face, Cascade }
 
 @(private)
 Font :: struct {
-	kind: Font_Kind, // None: an unloaded font's slot (in free_slots), or slot 0
-	gen:  int, // generation of the slot (atomic): the high part of the ids it has had
+	kind: Font_Kind, // None: no face or cascade to release
 	// Face
 	using platform: Platform_Face, // what the platform opened the face with
 	upem:   f32,
@@ -221,6 +224,12 @@ Font :: struct {
 	loaded_faces_only:  bool,
 }
 
+@(private)
+Font_Slot :: struct {
+	generation: Atomic(int), // Complement of the last generation while unloaded.
+	using font: Font,
+}
+
 State :: struct {
 	settings:       Settings,
 	using platform: Platform_State, // the platform's font system (DirectWrite, Direct2D)
@@ -232,7 +241,7 @@ State :: struct {
 	latin:        Script_Item, // the script analysis of ASCII text (reused: no analysis per word)
 	latin_ok:     bool,
 	mu:         sync.Mutex, // adding / removing fonts
-	chunks:     [MAX_CHUNKS]^[CHUNK]Font,
+	chunks:     [MAX_CHUNKS]^[CHUNK]Font_Slot,
 	count:      int, // slots published (atomic)
 	free_slots: collections.Array(int), // slots of unloaded fonts, to reuse (under mu)
 	keys:       collections.Map(string, Font_Id), // what made each font, for sharing
@@ -250,10 +259,8 @@ init :: proc(s: ^State, settings := DEFAULT_SETTINGS) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	s.settings = settings
 	sanitize_settings(&s.settings)
-	s.keys = collections.map_make(string, Font_Id, 0, context.allocator)
-	sync.mutex_lock(&s.mu)
-	add_font_locked(s, Font {}) // id 0 = invalid
-	sync.mutex_unlock(&s.mu)
+	s.keys  = collections.map_make(string, Font_Id, 0, context.allocator)
+	s.count = 1 // Reserve ID zero without allocating a chunk.
 	words_init(&s.words, s.settings.word_cache)
 	atlas_init(&s.atlas)
 	s.tb      = &none_backend
@@ -342,7 +349,7 @@ destroy :: proc(s: ^State) {
 	atlas_destroy(&s.atlas)
 	n := (^Atomic(int))(rawptr(&s.count)).load(.Acquire)
 
-	for i in 1..<n { release_font(slot_ptr(s, i)) }
+	for i in 1..<n { release_font(&slot_ptr(s, i).font) }
 
 	for c in s.chunks { if c != nil { memory.free(c, context.allocator) } }
 
@@ -375,7 +382,7 @@ release_font :: proc(f: ^Font) {
 	memory.free(f.entries, context.allocator)
 	memory.free(f.features, context.allocator)
 	memory.free(f.lang, context.allocator)
-	f^ = Font {gen = f.gen}
+	f^ = {}
 }
 
 // Returns the backend's native handle and design upem for `id` (for external Outline_Provider implementations).
@@ -386,7 +393,7 @@ face_native :: proc(s: ^State, id: Font_Id) -> (native: rawptr, upem: f32) {
 }
 
 @(private)
-slot_ptr :: #force_inline proc "contextless" (s: ^State, i: int) -> ^Font {
+slot_ptr :: #force_inline proc "contextless" (s: ^State, i: int) -> ^Font_Slot {
 	return &s.chunks[i / CHUNK][i % CHUNK]
 }
 
@@ -395,10 +402,10 @@ slot_ptr :: #force_inline proc "contextless" (s: ^State, i: int) -> ^Font {
 @(private)
 font_ptr :: #force_inline proc "contextless" (s: ^State, id: Font_Id) -> ^Font {
 	i := int(id) & FONT_INDEX_MASK
-	if i <= 0 || i >= (^Atomic(int))(rawptr(&s.count)).load(.Acquire) do return nil
-	f := slot_ptr(s, i)
-	if (^Atomic(int))(rawptr(&f.gen)).load(.Acquire) != int(id) >> FONT_INDEX_BITS || f.kind == .None { return nil }
-	return f
+	if id <= 0 || i == 0 || i >= (^Atomic(int))(rawptr(&s.count)).load(.Acquire) do return nil
+	slot := slot_ptr(s, i)
+	if slot.generation.load(.Acquire) != int(id) >> FONT_INDEX_BITS do return nil
+	return &slot.font
 }
 
 // The font, if it is a live face.
@@ -409,60 +416,72 @@ face_ptr :: #force_inline proc "contextless" (s: ^State, id: Font_Id) -> ^Font {
 	return f
 }
 
-// Caller holds s.mu. Publishes `f` (written completely before the count moves).
+// Caller holds s.mu. Takes ownership only after the slot and its key are ready.
 @(private)
-add_font_locked :: proc(s: ^State, f: Font) -> Font_Id {
-	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	if s.free_slots.count > 0 {
-		// the slot of an unloaded font: its generation moves first, so that the old ids stop reaching it before it is written
-		i    := (collections.pop(&s.free_slots) or_else {})
-		slot := slot_ptr(s, i)
-		gen  := slot.gen + 1
-		(^Atomic(int))(rawptr(&slot.gen)).store(gen, .Release)
-		nf    := f
-		nf.gen = gen
-		slot^  = nf
-		return Font_Id(gen << FONT_INDEX_BITS | i)
+add_font_locked :: proc(s: ^State, f: Font, key: string = "") -> Font_Id {
+	reused := s.free_slots.count > 0
+	index  := (^Atomic(int))(rawptr(&s.count)).load(.Relaxed)
+	if reused { index = s.free_slots.data[s.free_slots.count - 1] }
+	if index <= 0 || index >= CHUNK * MAX_CHUNKS do return 0
+
+	chunk_index := index / CHUNK
+	chunk       := s.chunks[chunk_index]
+	new_chunk   := chunk == nil
+	if new_chunk {
+		chunk = memory.new([CHUNK]Font_Slot, context.allocator) or { return 0 }
 	}
-	n := s.count
-	if n >= CHUNK * MAX_CHUNKS do return 0
-	if s.chunks[n / CHUNK] == nil { s.chunks[n / CHUNK] = (memory.new([CHUNK]Font, context.allocator) or_else nil) }
-	s.chunks[n / CHUNK][n % CHUNK] = f
-	(^Atomic(int))(rawptr(&s.count)).store(n + 1, .Release)
-	return Font_Id(n)
+	slot       := &chunk[index % CHUNK]
+	generation := 0
+	if reused { generation = (~slot.generation.load(.Relaxed)) + 1 }
+	id := Font_Id(generation << FONT_INDEX_BITS | index)
+	if f.kind == .Face { f.entries[0] = { font = id } }
+	if key != "" && !cache_key_locked(s, key, id) {
+		if new_chunk { memory.free(chunk, context.allocator) }
+		return 0
+	}
+
+	slot.font = f
+	if reused {
+		_ = collections.pop(&s.free_slots)
+		slot.generation.store(generation, .Release)
+	} else {
+		if new_chunk { s.chunks[chunk_index] = chunk }
+		(^Atomic(int))(rawptr(&s.count)).store(index + 1, .Release)
+	}
+	return id
 }
 
 // Publishes a face the platform made (`f.platform` filled, `f.upem` / `f.color` / `f.colr` as it knows them; takes
 // what `f` holds, released on failure): the backend opens its side, then the face gets a slot. Shares an existing font
-// made from the same `key`.
+// made from the same `key`. The allocator must return heap storage, which the face can release on any thread.
 @(private)
-publish_face :: proc(s: ^State, key: string, f: Font, family: string) -> Font_Id {
-	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	f       := f
-	f.kind   = .Face
+publish_face :: proc(s: ^State, key: string, f: Font, family: string, allocator: Allocator = os.heap_allocator()) -> Font_Id {
+	_ctx_0 := context; _ctx_0.allocator = allocator; context = _ctx_0
+	f     := f
+	f.kind = .Face
+	defer release_font(&f)
 	f.family = to_wide(family)
-	f.cmap   = (memory.make_slice(u32, int(CMAP_BMP_CHARS * CMAP_BITS_PER_CHAR / CMAP_WORD_BITS), context.allocator) or_else nil)
-	if !s.tb.face_open(s, &f) { release_font(&f); return 0 }
+	if f.family == nil do return 0
+	f.cmap = memory.make_slice(u32, int(CMAP_BMP_CHARS * CMAP_BITS_PER_CHAR / CMAP_WORD_BITS), context.allocator) or { return 0 }
+	if !s.tb.face_open(s, &f) do return 0
 	platform_face_opened(s, &f)
 	// (a face from a file or from memory says its family itself; `family` stays empty for it: see family_of)
-	f.name = family != "" ? (strings.clone(family, context.allocator) or_else ""): face_name_family(&f)
-	f.fm   = s.tb.face_metrics(s, &f)
+	if family != "" {
+		f.name = strings.clone(family, context.allocator) or { return 0 }
+	} else {
+		f.name = face_name_family(&f)
+	}
+	f.fm = s.tb.face_metrics(s, &f)
 	if f.fm.upem > 0 { f.upem = f32(f.fm.upem) }
 	if f.upem <= 0 { f.upem = FALLBACK_UPEM } // neither the platform nor the backend said: no division by zero downstream
 	sync.mutex_lock(&s.mu)
 	defer sync.mutex_unlock(&s.mu)
 	if key != "" {
-		if id, ok := collections.get(&s.keys, key); ok {
-			release_font(&f)
-			return id
-		}
+		if id, ok := collections.get(&s.keys, key); ok do return id
 	}
-	id := add_font_locked(s, f)
-	if id == 0 { release_font(&f); return 0 }
-	fp        := font_ptr(s, id)
-	fp.entries = (memory.make_slice(Cascade_Entry, 1, context.allocator) or_else nil)
-	fp.entries[0] = {font = id}
-	if key != "" { _ = collections.set(&s.keys, (strings.clone(key, context.allocator) or_else ""), id) }
+	f.entries = memory.make_slice(Cascade_Entry, 1, context.allocator) or { return 0 }
+	id       := add_font_locked(s, f, key)
+	if id != 0 { f = {} }
 	return id
 }
 
@@ -475,18 +494,70 @@ find_key :: proc(s: ^State, key: string) -> (Font_Id, bool) {
 }
 
 @(private)
+cache_key_locked :: proc(s: ^State, key: string, id: Font_Id) -> bool {
+	stored_key := strings.clone(key, context.allocator) or { return false }
+	if collections.set(&s.keys, stored_key, id) == .None do return true
+	memory.free(stored_key, context.allocator)
+	return false
+}
+
+@(private)
 remember_key :: proc(s: ^State, key: string, id: Font_Id) {
+	if key == "" do return
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	sync.mutex_lock(&s.mu)
 	defer sync.mutex_unlock(&s.mu)
-	if !collections.has(&s.keys, key) { _ = collections.set(&s.keys, (strings.clone(key, context.allocator) or_else ""), id) }
+	if !collections.has(&s.keys, key) { _ = cache_key_locked(s, key, id) }
 }
 
 ////////////////////////////////
 // Loading faces
 
-// load_from_file, load_memory, load_system, has_system_family, with_simulations, axes and with_variations are the
-// platform's.
+// load_from_file, load_memory, with_simulations, axes and with_variations are the platform's.
+
+@(private)
+System_Font_Status :: enum { Unavailable, Missing, Found }
+
+// Request and source keys use the same ASCII folding and decimal encoding.
+@(private)
+system_family_key :: proc(prefix, family: string, attributes: []int) -> string {
+	folded := ascii.lower(family, context.temp_allocator) or { return "" }
+	key    := strings.builder_make(0, context.temp_allocator)
+	_       = strings.builder_write_string(&key, prefix) or { return "" }
+	_       = strings.builder_write_string(&key, folded) or { return "" }
+
+	for attribute in attributes {
+		strings.builder_write_byte(&key, '|') or { return "" }
+		_ = strings.builder_write_i64(&key, i64(attribute)) or { return "" }
+	}
+
+	return strings.to_string(&key)
+}
+
+// A system font nearest to weight / style / stretch (1..9, 5 = normal), from the platform's font service.
+load_system :: proc(s: ^State, family: string, weight := FONT_WEIGHT_NORMAL, style: Font_Style = Font_Style.Normal, stretch := FONT_STRETCH_NORMAL) -> (id: Font_Id, ok: bool) {
+	if family == "" do return 0, false
+	family      := normalize_system_family(family)
+	request_key := system_family_key("sysreq:", family, []int {weight, int(style), stretch})
+	if request_key == "" do return 0, false
+	if id, ok = find_key(s, request_key); ok { return id, id != 0 }
+	id, status := sys_load(s, family, weight, style, stretch, request_key)
+	switch status {
+	case .Unavailable: return 0, false
+	case .Missing:
+		remember_key(s, request_key, 0)
+		return 0, false
+	case .Found:
+		remember_key(s, request_key, id)
+		return id, true
+	}
+	return 0, false
+}
+
+// Whether the platform's font service recognizes this family or role.
+has_system_family :: proc(s: ^State, family: string) -> bool {
+	return family != "" && sys_has_family(s, normalize_system_family(family))
+}
 
 // Simulated styles of a face the font lacks (CSS font-synthesis): DirectWrite draws them; the native backend shapes
 // with the regular face's advances.
@@ -574,47 +645,56 @@ with_loaded_faces :: proc(s: ^State, id: Font_Id) -> Font_Id {
 cascade_make :: proc(s: ^State, entries: []Cascade_Entry, features: []Feature, no_system_fallback: bool, language: string, loaded_faces_only: bool) -> Font_Id {
 	if len(entries) == 0 do return 0
 	if len(entries) == 1 && len(entries[0].ranges) == 0 && len(features) == 0 && !no_system_fallback && language == "" { return entries[0].font }
-	sb  := strings.builder_make(0, context.temp_allocator)
-	_, _ = strings.builder_write_string(&sb, "cas:")
+	key_builder := strings.builder_make(0, context.temp_allocator)
+	_ = strings.builder_write_string(&key_builder, "cas:") or { return 0 }
 
-	for e in entries {
-		_, _ = strings.builder_write_i64(&sb, i64(i64(int(e.font))))
+	for entry in entries {
+		_ = strings.builder_write_i64(&key_builder, i64(entry.font)) or { return 0 }
 
-		for r in e.ranges { _ = strings.builder_write_byte(&sb, '/'); _, _ = strings.builder_write_i64(&sb, i64(i64(int(r[0])))); _ = strings.builder_write_byte(&sb, '-'); _, _ = strings.builder_write_i64(&sb, i64(i64(int(r[1])))) }
+		for bounds in entry.ranges {
+			if strings.builder_write_byte(&key_builder, '/') != .None do return 0
+			_ = strings.builder_write_i64(&key_builder, i64(bounds[0])) or { return 0 }
+			if strings.builder_write_byte(&key_builder, '-') != .None do return 0
+			_ = strings.builder_write_i64(&key_builder, i64(bounds[1])) or { return 0 }
+		}
 
-		_ = strings.builder_write_byte(&sb, ',')
+		if strings.builder_write_byte(&key_builder, ',') != .None do return 0
 	}
 
-	for f in features { tag := f.tag; _ = strings.builder_write_byte(&sb, '|'); _, _ = strings.builder_write_string(&sb, string(tag[:])); _, _ = strings.builder_write_i64(&sb, i64(i64(int(f.value)))) }
+	for feature in features {
+		tag := feature.tag
+		if strings.builder_write_byte(&key_builder, '|') != .None do return 0
+		_ = strings.builder_write_string(&key_builder, string(tag[:])) or { return 0 }
+		_ = strings.builder_write_i64(&key_builder, i64(feature.value)) or { return 0 }
+	}
 
-	if no_system_fallback { _, _ = strings.builder_write_string(&sb, "|nosys") }
-	if loaded_faces_only { _, _ = strings.builder_write_string(&sb, "|loaded") }
-	if language != "" { _ = strings.builder_write_byte(&sb, '@'); _, _ = strings.builder_write_string(&sb, language) }
-	key := strings.to_string(&sb)
+	if no_system_fallback { _ = strings.builder_write_string(&key_builder, "|nosys") or { return 0 } }
+	if loaded_faces_only { _ = strings.builder_write_string(&key_builder, "|loaded") or { return 0 } }
+	if language != "" {
+		if strings.builder_write_byte(&key_builder, '@') != .None do return 0
+		_ = strings.builder_write_string(&key_builder, language) or { return 0 }
+	}
+	key := strings.to_string(&key_builder)
 	if id, ok := find_key(s, key); ok { return id }
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
-	f        := Font {kind = .Cascade, .no_system_fallback, .loaded_faces_only}
-	f.entries = (memory.make_slice(Cascade_Entry, len(entries), context.allocator) or_else nil)
+	f := Font {kind = .Cascade, .no_system_fallback, .loaded_faces_only}
+	defer release_font(&f)
+	f.entries = memory.make_slice(Cascade_Entry, len(entries), context.allocator) or { return 0 }
 
 	for e, i in entries {
 		f.entries[i].font = e.font
 		if len(e.ranges) > 0 {
-			f.entries[i].ranges = (memory.make_slice(Range, len(e.ranges), context.allocator) or_else nil)
-			copy(f.entries[i].ranges, e.ranges)
+			f.entries[i].ranges = slice.clone(e.ranges, context.allocator) or { return 0 }
 		}
 	}
 
-	if len(features) > 0 {
-		f.features = (memory.make_slice(Feature, len(features), context.allocator) or_else nil)
-		copy(f.features, features)
-	}
-	if language != "" { f.lang = (strings.clone(language, context.allocator) or_else "") }
+	if len(features) > 0 { f.features = slice.clone(features, context.allocator) or { return 0 } }
+	if language != "" { f.lang = strings.clone(language, context.allocator) or { return 0 } }
 	sync.mutex_lock(&s.mu)
 	defer sync.mutex_unlock(&s.mu)
-	if id, ok := collections.get(&s.keys, key); ok { release_font(&f); return id }
-	id := add_font_locked(s, f)
-	if id == 0 { release_font(&f); return 0 }
-	_ = collections.set(&s.keys, (strings.clone(key, context.allocator) or_else ""), id)
+	if id, ok := collections.get(&s.keys, key); ok do return id
+	id := add_font_locked(s, f, key)
+	if id != 0 { f = {} }
 	return id
 }
 
@@ -632,14 +712,20 @@ unload :: proc(s: ^State, id: Font_Id) {
 		atlas_forget_face(&s.atlas, id)
 	}
 	sync.mutex_lock(&s.mu)
-	dead := collections.array_make(string, 0, context.temp_allocator)
 
-	for _me0 in s.keys.entries { if _me0.state != .Occupied do continue; k := _me0.key; v := _me0.value; if v == id { _ = collections.append(&dead, k) } }
+	// Removal leaves a tombstone in place, so the scan needs no temporary storage.
+	for entry in s.keys.entries {
+		if entry.state != .Occupied || entry.value != id do continue
+		key := entry.key
+		collections.remove(&s.keys, key)
+		memory.free(key, context.allocator)
+	}
 
-	for k in collections.to_slice(&dead) { collections.remove(&s.keys, k); memory.free(k, context.allocator) }
-
+	index      := int(id) & FONT_INDEX_MASK
+	generation := int(id) >> FONT_INDEX_BITS
+	slot_ptr(s, index).generation.store(~generation, .Release)
 	release_font(f)
-	_ = collections.append(&s.free_slots, int(id) & FONT_INDEX_MASK)
+	if generation < FONT_GENERATION_LIMIT { _ = collections.append(&s.free_slots, index) }
 	sync.mutex_unlock(&s.mu)
 }
 
@@ -749,7 +835,7 @@ to_wide :: proc(s: string, allocator: Allocator = context.allocator) -> []u16 {
 
 	for r in s { n += r >= UTF16_SUPPLEMENTARY_FIRST ?2: 1 }
 
-	out := (memory.make_slice(u16, int(n + 1), allocator) or_else nil)
+	out := memory.make_slice(u16, int(n + 1), allocator) or { return nil }
 	i   := 0
 
 	for r in s {
@@ -777,8 +863,8 @@ from_wide :: proc(w: []u16, allocator: Allocator = context.allocator) -> string 
 			c  = UTF16_SUPPLEMENTARY_FIRST + (c - UTF16_HIGH_SURROGATE_FIRST) << 10 + (rune(w[i + 1]) - UTF16_LOW_SURROGATE_FIRST)
 			i += 1
 		}
-		_, _ = strings.builder_write_rune(&sb, c)
-		i   += 1
+		_  = strings.builder_write_rune(&sb, c) or { return "" }
+		i += 1
 	}
 
 	return strings.to_string(&sb)

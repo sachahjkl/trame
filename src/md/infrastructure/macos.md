@@ -149,8 +149,11 @@ The caller checks coverage and retries the cascade if the emoji face lacks the c
 CoreText can select a face whose color glyphs use Apple bitmap strikes (`sbix`). Read the PNG strikes alongside CBDT.
 Share the scaling and atlas path. The vertical origin in `sbix` refers to the bottom of the bitmap.
 Test both a bundled strike and a system emoji. A direct draw and a replay can agree when both omit the same glyph.
-Check the file and face selected by CoreText separately. The native text library must
-read the same PostScript name, including when several faces share a collection.
+Check the file and face selected by CoreText separately. A named face such as Helvetica must have
+the same PostScript name in both libraries, including when several faces share a collection.
+For the [system UI font](../features/system-ui-font.md), CoreText can name an instance of a variable face.
+Check the glyph and stem width in both load orders. A correct file and member alone cannot prove the weight.
+Run the slot publication tests separately. An allocation failure must leave the face invisible to readers.
 
 AppKit owns the application event queue. A window owns its view and its CAMetalLayer.
 Detaching a tab must leave focus in the source until the application commits the move. Order the new window in front

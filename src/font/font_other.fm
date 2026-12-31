@@ -11,18 +11,11 @@ base :: #import "../base"
 #import "std:memory"
 #import "std:collections"
 #import "std:sync"
-#import "base:target"
 
 // The platform part of the package off Windows. Faces come from files and memory, opened by the text backend itself
 // (the native one: Fontations). The platform's font service selects a file, face index and optional coordinates
 // for a family, weight and style. It also lists families and finds a fallback file for a character.
 // No bitmap rasterizer: text is drawn by Slug from the outlines.
-
-// What the system does with text: on Linux what fontconfig's configuration says (its `rgba` and `antialias`, as every
-// application reads them); macOS smooths in grey.
-system_subpixel_text :: proc() -> Subpixel_Text {
-	#if target.OS == .Linux { return fc_subpixel_text() } else { return .Off }
-}
 
 @(private)
 Platform_Face :: struct {
@@ -134,39 +127,7 @@ load_memory :: proc(s: ^State, data: []byte, owned: bool, index: int = 0, simula
 }
 
 @(private)
-System_Font_Status :: enum { Unavailable, Missing, Found }
-
-@(private)
-System_Font_Result :: struct {
-	status:     System_Font_Status,
-	path:       string,
-	index:      int,
-	variations: []Axis_Value,
-}
-
-// A system font nearest to weight / style / stretch (1..9, 5 = normal), from the platform's font service.
-load_system :: proc(s: ^State, family: string, weight := FONT_WEIGHT_NORMAL, style: Font_Style = Font_Style.Normal, stretch := FONT_STRETCH_NORMAL) -> (id: Font_Id, ok: bool) {
-	if family == "" do return 0, false
-	folded := ascii.lower(family, context.temp_allocator) or { return 0, false }
-	weight_text, style_text, stretch_text := itoa(weight), itoa(int(style)), itoa(stretch)
-	if weight_text == "" || style_text == "" || stretch_text == "" do return 0, false
-	req := strings.concatenate([]string { "sysreq:", folded, "|", weight_text, "|", style_text, "|", stretch_text }, context.temp_allocator) or { return 0, false }
-	if id, ok = find_key(s, req); ok { return id, id != 0 }
-	source := sys_find(family, weight, style, stretch)
-	switch source.status {
-	case .Unavailable: return 0, false
-	case .Missing:
-		remember_key(s, req, 0)
-		return 0, false
-	case .Found:
-	}
-	if len(source.variations) > 0 { return load_file_face(s, source.path, source.index, family, weight, style, req, source.variations) }
-	id, ok = load_file_face(s, source.path, source.index, family, weight, style)
-	if ok { remember_key(s, req, id) }
-	return id, ok
-}
-
-has_system_family :: proc(_: ^State, family: string) -> bool { return family != "" && sys_has_family(family) }
+normalize_system_family :: #force_inline proc(family: string) -> string { return family }
 
 // The fallback: for each character of w[a:b] no face has, the font the service picks for it near the first face's
 // family, weight and style (remembered per character and base family).
@@ -178,11 +139,27 @@ other_fallback :: proc(s: ^State, first: Font_Id, w: []u16, a, b: int, faces: []
 @(private)
 other_fallback_lookup :: proc(s: ^State, first: Font_Id, w: []u16, a, b: int, faces: []Font_Id, $cached_only: bool) -> (resolved: bool) {
 	#if !cached_only {
-		bf     := face_ptr(s, first)
-		family := bf != nil ?from_wide(bf.family, context.temp_allocator): ""
-		folded := (ascii.lower(family, context.temp_allocator) or_else "")
+		bf := face_ptr(s, first)
+		// Unnamed file and memory faces leave the service free to select the fallback family.
+		family := ""
+		if bf != nil && len(bf.family) > 0 && bf.family[0] != 0 {
+			family = bf.name
+			if family == "" do return false
+		}
+		folded := ascii.lower(family, context.temp_allocator) or { return false }
 		weight := bf != nil && bf.weight > 0 ?bf.weight: FONT_WEIGHT_NORMAL
 		style  := bf != nil ?bf.style: Font_Style.Normal
+		weight_text, style_text := itoa(weight), itoa(int(style))
+		if weight_text == "" || style_text == "" do return false
+
+		try_face :: proc(s: ^State, family: string, weight: int, style: Font_Style, r: rune, emoji: bool) -> (Font_Id, System_Font_Status) {
+			id, status := sys_load_for_char(s, family, weight, style, r, emoji)
+			if status != .Found do return 0, status
+			f := face_ptr(s, id)
+			if f == nil do return 0, .Unavailable
+			if !face_has(s, f, r) do return 0, .Missing
+			return id, .Found
+		}
 	}
 	i       := a
 	resolved = true
@@ -205,22 +182,28 @@ other_fallback_lookup :: proc(s: ^State, first: Font_Id, w: []u16, a, b: int, fa
 				if entry.known && entry.key == cache_key && (entry.face == 0 || face_ptr(s, entry.face) != nil) { id = entry.face }
 				else { resolved = false }
 			} else {
-				key := (strings.concatenate([]string {emoji ?"fbe:": "fb:", folded, "|", itoa(weight), "|", itoa(int(style)), "|", itoa(int(r))}, context.temp_allocator) or_else "")
-				known: bool
-				id, known = find_key(s, key)
+				character_text := itoa(int(r))
+				if character_text == "" do return false
+				key := strings.concatenate([emoji ?"fbe:":"fb:", folded, "|", weight_text, "|", style_text, "|", character_text],
+					context.temp_allocator) or { return false }
+				known, cacheable := false, true
+				id, known         = find_key(s, key)
 				if !known {
-					try :: proc(s: ^State, family: string, weight: int, style: Font_Style, r: rune, emoji: bool) -> (id: Font_Id) {
-						if path, index, ok := sys_find_for_char(family, weight, style, r, emoji); ok {
-							id, _ = load_from_file(s, path, index)
-							if f := face_ptr(s, id); f == nil || !face_has(s, f, r) { id = 0 }
-						}
-						return
+					status: System_Font_Status
+					if emoji {
+						id, status = try_face(s, family, weight, style, r, true)
+						cacheable  = status != .Unavailable
 					}
-					id = emoji ?try(s, family, weight, style, r, true): 0
-					if id == 0 { id = try(s, family, weight, style, r, false) }
-					remember_key(s, key, id)
+					if id == 0 {
+						id, status = try_face(s, family, weight, style, r, false)
+						// If the preferred emoji face failed to open, the text result is provisional.
+						cacheable &&= status != .Unavailable
+					}
+
+					if cacheable { remember_key(s, key, id) }
+					else { resolved = false }
 				}
-				if sync.mutex_try_lock(&s.fallback_cache_lock) {
+				if cacheable && sync.mutex_try_lock(&s.fallback_cache_lock) {
 					bucket^ = {cache_key, id, true}
 					sync.mutex_unlock(&s.fallback_cache_lock)
 				}
@@ -271,8 +254,7 @@ copy_face_source :: proc(f: ^Font, variations: []Axis_Value) -> (result: Font, o
 	return nf, true
 }
 
-// The axes of a variable face, from its 'fvar' table (OpenType: a header, then one 20-byte record per axis: tag, minimum,
-// default and maximum as 16.16 fixed). Empty for a static face.
+// The axes of a variable face from its OpenType fvar table. Empty for a static face.
 axes :: proc(s: ^State, id: Font_Id, allocator: Allocator = context.allocator) -> []Axis {
 	f := face_ptr(s, id)
 	if f == nil do return nil
@@ -282,16 +264,51 @@ axes :: proc(s: ^State, id: Font_Id, allocator: Allocator = context.allocator) -
 }
 
 @(private)
-fvar_axes :: proc(t: []u8, allocator: Allocator = context.allocator) -> []Axis {
-	fixed :: proc(b: []u8, at: int) -> f32 { return f32(i32(u32(b[at]) << 24 | u32(b[at + 1]) << 16 | u32(b[at + 2]) << 8 | u32(b[at + 3]))) / 65536 }
-	if len(t) < 16 || (proc "contextless" (_v: int, _ok: bool) -> int { return _v })(base.read_be16(t, 0)) != 1 { return nil }
-	first, count, size := (proc "contextless" (_v: int, _ok: bool) -> int { return _v })(base.read_be16(t, 4)), (proc "contextless" (_v: int, _ok: bool) -> int { return _v })(base.read_be16(t, 8)), (proc "contextless" (_v: int, _ok: bool) -> int { return _v })(base.read_be16(t, 10))
-	if count == 0 || size < 20 || first + count * size > len(t) do return nil
-	out := (memory.make_slice(Axis, count, allocator) or_else nil)
+Fvar_Axes :: struct { first, count, size: int }
 
-	for i in 0..<count {
-		at    := first + i * size
-		out[i] = {tag = {t[at], t[at + 1], t[at + 2], t[at + 3]}, min = fixed(t, at + 4), default = fixed(t, at + 8), max = fixed(t, at + 12)}
+@(private)
+fvar_axis_records :: proc(data: []u8) -> (records: Fvar_Axes, ok: bool) {
+	HEADER_SIZE :: 16
+	TABLE_MAJOR_VERSION :: 1
+	AXIS_ARRAY_OFFSET_FIELD :: 4
+	AXIS_COUNT_FIELD :: 8
+	AXIS_RECORD_SIZE_FIELD :: 10
+	AXIS_RECORD_SIZE :: 20
+	if len(data) < HEADER_SIZE do return
+	major, _ := base.read_be16(data, 0) // The major version is the first field.
+	first, _ := base.read_be16(data, AXIS_ARRAY_OFFSET_FIELD)
+	count, _ := base.read_be16(data, AXIS_COUNT_FIELD)
+	size, _  := base.read_be16(data, AXIS_RECORD_SIZE_FIELD)
+	if major != TABLE_MAJOR_VERSION || first < HEADER_SIZE || first > len(data) || count == 0 || size < AXIS_RECORD_SIZE do return
+	if count > (len(data) - first) / size do return
+	return {first, count, size}, true
+}
+
+@(private)
+fvar_tag :: proc(data: []u8, offset: int) -> [4]u8 {
+	return {data[offset], data[offset + 1], data[offset + 2], data[offset + 3]}
+}
+
+@(private)
+fvar_fixed :: proc(data: []u8, offset: int) -> f32 {
+	FIXED_SCALE :: 1 << 16 // OpenType Fixed is a signed 16.16 value.
+	value, _ := base.read_be32(data, offset)
+	return f32(i32(value)) / FIXED_SCALE
+}
+
+@(private)
+fvar_axes :: proc(data: []u8, allocator: Allocator = context.allocator) -> []Axis {
+	// An AxisRecord starts with the tag, then three consecutive Fixed coordinates.
+	MINIMUM_FIELD :: 4
+	DEFAULT_FIELD :: 8
+	MAXIMUM_FIELD :: 12
+	records := fvar_axis_records(data) or { return nil }
+	out     := memory.make_slice(Axis, records.count, allocator) or { return nil }
+
+	for i in 0..<records.count {
+		offset := records.first + i * records.size
+		out[i] = {tag = fvar_tag(data, offset), min = fvar_fixed(data, offset + MINIMUM_FIELD),
+			default = fvar_fixed(data, offset + DEFAULT_FIELD), max = fvar_fixed(data, offset + MAXIMUM_FIELD)}
 	}
 
 	return out

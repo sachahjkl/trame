@@ -1,10 +1,220 @@
 #+build linux
 #module font
 
+#import "std:bytes"
 #import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/c"
 #import "std:testing"
+base :: #import "../base"
+
+test_fontconfig :: #foreign "system:fontconfig"
+
+@(default_calling_convention = "c", private)
+#foreign test_fontconfig {
+	FcConfigCreate :: proc() -> ^Fc_Config ---
+	FcConfigDestroy :: proc(config: ^Fc_Config) ---
+	FcConfigAppFontAddFile :: proc(config: ^Fc_Config, file: cstring) -> c.int ---
+	FcFreeTypeQuery :: proc(file: cstring, index: c.uint, blanks: rawptr, count: ^c.int) -> ^Fc_Pattern ---
+}
 
 #if NATIVE_TEXT {
+	@(private = "file") INTER_COLLECTION_MEMBER_COUNT :: 2
+	@(private = "file") INTER_COLLECTION_FIRST_MEMBER :: 0
+	@(private = "file") INTER_COLLECTION_SECOND_MEMBER :: 1 // Collection member indices are zero-based.
+
+	// Both member directories can reference the same tables. TTC table offsets are relative to the file.
+	@(private = "file")
+	inter_collection :: proc(font: []u8) -> []u8 {
+		TTC_VERSION_1 :: 0x00010000 // The major and minor version words are 1 and 0.
+		TTC_OFFSETS_FIELD :: 12 // Tag, version and member count precede the member offsets.
+		TTC_HEADER_SIZE :: TTC_OFFSETS_FIELD + INTER_COLLECTION_MEMBER_COUNT * size_of(u32)
+		SFNT_HEADER_SIZE :: 12
+		TABLE_COUNT_FIELD :: 4 // The SFNT version precedes the table count.
+		TABLE_RECORD_SIZE :: 16
+		TABLE_OFFSET_FIELD :: 8 // The tag and checksum precede the table offset.
+		table_count    := base.read_be16(font, TABLE_COUNT_FIELD) or { return nil }
+		directory_size := SFNT_HEADER_SIZE + table_count * TABLE_RECORD_SIZE
+		first, second  := int(TTC_HEADER_SIZE), TTC_HEADER_SIZE + directory_size
+		if directory_size > len(font) do return nil
+		data   := memory.make_slice(u8, second + len(font), context.temp_allocator) or { return nil }
+		header := bytes.writer_make(data[:first])
+		_       = bytes.write_bytes(&header, transmute([]u8) "ttcf")
+		_       = bytes.write_u32_be(&header, TTC_VERSION_1)
+		_       = bytes.write_u32_be(&header, INTER_COLLECTION_MEMBER_COUNT)
+		_       = bytes.write_u32_be(&header, u32(first))
+		_       = bytes.write_u32_be(&header, u32(second))
+		copy(data[first:second], font[:directory_size])
+		copy(data[second:], font)
+
+		for member in [first, second] {
+			for i in 0..<table_count {
+				field  := SFNT_HEADER_SIZE + i * TABLE_RECORD_SIZE + TABLE_OFFSET_FIELD
+				offset := base.read_be32(font, field) or { return nil }
+				writer := bytes.writer_make(data[member + field:])
+				_       = bytes.write_u32_be(&writer, u32(second + offset))
+			}
+		}
+
+		return data
+	}
+
+	@(test)
+	linux_fontconfig_opens_selected_named_instance :: proc(t: ^testing.T) {
+		INTER :: #load("../../tests/color_native/data/inter-variable-hm.ttf")
+		INTER_BOLD_INSTANCE :: 7 // One-based Bold record in the fixture's fvar table.
+		INTER_INSTANCE_COUNT :: 9 // Thin through Black, including Regular.
+		INTER_OPTICAL_DEFAULT :: 14 // Default optical size in points for both Regular and Bold.
+		INTER_DYNAMIC_WEIGHT :: 550 // Between the Medium and SemiBold named instances.
+		INTER_AXIS_COUNT :: 2 // Weight and optical size.
+		OPTICAL_SIZE_TAG :: [4]u8 {'o', 'p', 's', 'z'}
+		SHAPE_SIZE :: 40 // Pixels per em for comparing advances.
+		temp, temp_error := os.temp_directory(context.temp_allocator)
+		if !testing.expect(t, temp_error == .None, "find the temporary directory") do return
+		folder, folder_error := os.make_directory_temp(temp, "trame-fontconfig-*", context.temp_allocator)
+		if !testing.expect(t, folder_error == .None, "create a private Fontconfig fixture directory") do return
+		defer _ = os.remove(folder)
+		file := strings.concatenate([folder, "/inter.ttf"], context.temp_allocator) or { testing.fail_now(t, "allocate fixture path"); return }
+		if !testing.expect(t, os.write_entire_file(file, INTER) == .None, "write the Inter fixture") do return
+		defer _ = os.remove(file)
+		name   := strings.clone_to_cstring(file, context.temp_allocator) or { testing.fail_now(t, "allocate Fontconfig fixture path"); return }
+		config := FcConfigCreate()
+		if !testing.expect(t, config != nil, "create an isolated Fontconfig configuration") do return
+		defer FcConfigDestroy(config)
+		if !testing.expect(t, FcConfigAppFontAddFile(config, name) != 0, "scan the Inter fixture") do return
+		s := memory.new(State) or { testing.fail_now(t, "cannot allocate the font state"); return }
+		defer memory.free(s)
+		init(s)
+		defer destroy(s)
+
+		weights   := [FONT_WEIGHT_NORMAL, FONT_WEIGHT_BOLD]
+		instances := [0, INTER_BOLD_INSTANCE]
+		ids: [2]Font_Id
+
+		for weight, i in weights {
+			pattern := fc_pattern("Inter Variable", weight, .Normal, FONT_STRETCH_NORMAL)
+			if !testing.expect(t, pattern != nil, "create Inter request") do return
+			defer FcPatternDestroy(pattern)
+			FcDefaultSubstitute(pattern)
+			result: Fc_Result
+			match := FcFontMatch(config, pattern, &result)
+			if !testing.expect(t, match != nil, "match Inter") do return
+			defer FcPatternDestroy(match)
+			packed: c.int
+			if !testing.expect(t, FcPatternGetInteger(match, "index", 0, &packed) == .Match &&
+				packed == c.int(instances[i] << FC_MEMBER_BITS), "Fontconfig selects the base face and named Bold instance") do return
+			source, available := fc_file(match)
+			if !testing.expect(t, available && source.path == file && source.index == 0, "select the fixture file") do return
+			id, status := fc_load_source(s, source, "Inter Variable", weight, .Normal)
+			if !testing.expect(t, status == .Found, "open the matched face") do return
+			ids[i] = id
+		}
+
+		expected_bold := with_variations(s, ids[0], [Axis_Value {WEIGHT_AXIS_TAG, FONT_WEIGHT_BOLD}])
+		regular_width := text_width(s, ids[0], SHAPE_SIZE, "HmHm")
+		bold_width    := text_width(s, expected_bold, SHAPE_SIZE, "HmHm")
+		if !testing.expect(t, bold_width > regular_width, "Inter Bold widens the shaped run") do return
+		testing.expect(t, text_width(s, ids[1], SHAPE_SIZE, "HmHm") == bold_width, "Fontconfig Bold shapes at weight 700")
+		testing.expect(t, ids[0] != ids[1], "the named instance has its own face identity")
+		coordinates := face_ptr(s, ids[1]).variations
+		if !testing.expect(t, len(coordinates) == INTER_AXIS_COUNT, "the named instance keeps both axes") do return
+		testing.expect(t, coordinates[0] == {OPTICAL_SIZE_TAG, INTER_OPTICAL_DEFAULT} || coordinates[1] == {OPTICAL_SIZE_TAG, INTER_OPTICAL_DEFAULT},
+			"the named instance keeps Inter's optical size")
+		testing.expect(t, coordinates[0] == {WEIGHT_AXIS_TAG, FONT_WEIGHT_BOLD} || coordinates[1] == {WEIGHT_AXIS_TAG, FONT_WEIGHT_BOLD},
+			"the named instance keeps Inter's weight")
+
+		for character in ['H', 'm'] {
+			fallback, loaded := sys_load_for_char(s, "Inter Variable", FONT_WEIGHT_BOLD, .Normal, rune(character), false, config)
+			testing.expect(t, loaded == .Found && fallback == ids[1], "both characters reuse the named face")
+		}
+
+		dynamic_pattern := fc_pattern("Inter Variable", INTER_DYNAMIC_WEIGHT, .Normal, FONT_STRETCH_NORMAL)
+		if !testing.expect(t, dynamic_pattern != nil, "create a dynamic Inter request") do return
+		defer FcPatternDestroy(dynamic_pattern)
+		if !testing.expect(t, FcPatternAddBool(dynamic_pattern, "variable", 1) != 0, "request the variable pattern") do return
+		FcDefaultSubstitute(dynamic_pattern)
+		dynamic_result: Fc_Result
+		dynamic_match := FcFontMatch(config, dynamic_pattern, &dynamic_result)
+		if !testing.expect(t, dynamic_match != nil, "match dynamic Inter") do return
+		defer FcPatternDestroy(dynamic_match)
+		dynamic_source, dynamic_found := fc_file(dynamic_match)
+		if !testing.expect(t, dynamic_found && dynamic_source.settings != "" && dynamic_source.instance == 0,
+			"Fontconfig selects explicit coordinates between named instances") do return
+		dynamic, loaded := fc_load_source(s, dynamic_source, "", INTER_DYNAMIC_WEIGHT, .Normal)
+		if !testing.expect(t, loaded == .Found && dynamic != ids[0] && dynamic != ids[1], "the dynamic match has a distinct face") do return
+		dynamic_width := text_width(s, dynamic, SHAPE_SIZE, "HmHm")
+		testing.expect(t, regular_width < dynamic_width && dynamic_width < bold_width, "the dynamic match shapes between Regular and Bold")
+		expected_dynamic := with_variations(s, ids[0], [Axis_Value {WEIGHT_AXIS_TAG, INTER_DYNAMIC_WEIGHT}])
+		testing.expect(t, dynamic_width == text_width(s, expected_dynamic, SHAPE_SIZE, "HmHm"), "Fontconfig sets the dynamic weight to 550")
+
+		broken := dynamic_source
+		broken.instance, broken.settings = INTER_INSTANCE_COUNT + 1, ""
+		rejected, status := fc_load_source(s, broken, "", FONT_WEIGHT_BOLD, .Normal)
+		testing.expect(t, status == .Unavailable && rejected == 0, "an unreadable instance never opens as the base face")
+
+		collection := strings.concatenate([folder, "/inter.ttc"], context.temp_allocator) or { testing.fail_now(t, "allocate collection path"); return }
+		unwritten  := Fc_Source {path = collection, index = INTER_COLLECTION_SECOND_MEMBER, instance = INTER_BOLD_INSTANCE}
+		missing, missing_status := fc_load_source(s, unwritten, "", FONT_WEIGHT_BOLD, .Normal)
+		if !testing.expect(t, missing == 0 && missing_status == .Unavailable, "a failed open can be retried") do return
+		data := inter_collection(INTER)
+		if !testing.expect(t, len(data) > 0 && os.write_entire_file(collection, data) == .None, "write the Inter collection") do return
+		defer _ = os.remove(collection)
+		collection_name := strings.clone_to_cstring(collection, context.temp_allocator) or { testing.fail_now(t, "allocate Fontconfig collection path"); return }
+		member_count: c.int
+		packed_member    := c.uint(INTER_BOLD_INSTANCE << FC_MEMBER_BITS | INTER_COLLECTION_SECOND_MEMBER)
+		collection_match := FcFreeTypeQuery(collection_name, packed_member, nil, &member_count)
+		if !testing.expect(t, collection_match != nil && member_count == INTER_COLLECTION_MEMBER_COUNT, "query the named instance of the second member") do return
+		defer FcPatternDestroy(collection_match)
+		selection, selected := fc_file(collection_match)
+		if !testing.expect(t, selected && selection == unwritten, "Fontconfig supplies both indices") do return
+		member, member_status := fc_load_source(s, selection, "", FONT_WEIGHT_BOLD, .Normal)
+		if !testing.expect(t, member_status == .Found && face_ptr(s, member).index == INTER_COLLECTION_SECOND_MEMBER, "retry opens the second member") do return
+		testing.expect(t, text_width(s, member, SHAPE_SIZE, "HmHm") == bold_width, "the second member shapes at the named weight")
+		first_source      := selection
+		first_source.index = INTER_COLLECTION_FIRST_MEMBER
+		first_member, first_status := fc_load_source(s, first_source, "", FONT_WEIGHT_BOLD, .Normal)
+		testing.expect(t, first_status == .Found && first_member != member, "the two members have distinct keys for the same instance number")
+
+		if !testing.expect(t, os.remove(file) == .None, "remove the fixture after publishing the faces") do return
+
+		for character in ['m', 'H'] {
+			fallback, fallback_status := sys_load_for_char(s, "Inter Variable", FONT_WEIGHT_BOLD, .Normal, rune(character), false, config)
+			testing.expect(t, fallback_status == .Found && fallback == ids[1], "the named face serves fallback without reopening the fixture")
+		}
+
+		cached_dynamic, dynamic_status := fc_load_source(s, dynamic_source, "", INTER_DYNAMIC_WEIGHT, .Normal)
+		testing.expect(t, dynamic_status == .Found && cached_dynamic == dynamic, "the dynamic face stays cached after the fixture is removed")
+	}
+
+	@(test)
+	linux_fontconfig_fallback_retries_after_key_allocation_failure :: proc(t: ^testing.T) {
+		s := memory.new(State) or { testing.fail_now(t, "cannot allocate the font state"); return }
+		defer memory.free(s)
+		init(s)
+		defer destroy(s)
+		if !testing.expect(t, fc_init(), "Fontconfig starts") do return
+
+		// U+FFFF is a BMP noncharacter. An empty base family can query Fontconfig without a name allocation.
+		NONCHARACTER :: 0xFFFF
+		text := [u16(NONCHARACTER)]
+		faces: [1]Font_Id
+		{
+			exhausted: memory.Arena
+			test_context := context
+			test_context.temp_allocator = memory.fixed_arena_allocator(&exhausted)
+			context = test_context
+			other_fallback(s, 0, text, 0, len(text), faces)
+		}
+		_, empty_key := find_key(s, "")
+		testing.expect(t, !empty_key, "a failed key allocation does not store an empty key")
+		testing.expect(t, !other_fallback_lookup(s, 0, text, 0, len(text), faces, true),
+			"a failed key allocation does not populate the ready cache")
+		other_fallback(s, 0, text, 0, len(text), faces)
+		testing.expect(t, faces[0] == 0 && other_fallback_lookup(s, 0, text, 0, len(text), faces, true),
+			"retry caches the confirmed absence of a glyph")
+	}
+
 	@(test)
 	linux_fontconfig_caches_missing_family :: proc(t: ^testing.T) {
 		s := memory.new(State) or { testing.fail_now(t, "cannot allocate the font state"); return }
@@ -15,8 +225,8 @@
 		MISSING_FAMILY :: "Trame Test Invented Family 64d903" // A name outside the installed families and aliases.
 		// The default request uses CSS weight 400, style Normal (0) and stretch 5.
 		MISSING_KEY :: "sysreq:trame test invented family 64d903|400|0|5"
-		missing := sys_find(MISSING_FAMILY, FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
-		if !testing.expect(t, missing.status == .Missing, "Fontconfig confirms that the literal family is missing") do return
+		_, status := fc_find(MISSING_FAMILY, FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
+		if !testing.expect(t, status == .Missing, "Fontconfig confirms that the literal family is missing") do return
 		id, ok := load_system(s, MISSING_FAMILY)
 		if !testing.expect(t, !ok && id == 0, "an unknown literal family has no face") do return
 		cached, known := find_key(s, MISSING_KEY)
@@ -28,8 +238,8 @@
 
 	// Read Fontconfig's answer directly, without Trame's family resolution or caches.
 	@(private = "file")
-	fontconfig_default_source :: proc(family: string) -> (path: string, index: int, ok: bool) {
-		pattern := fc_pattern(family, FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
+	fontconfig_default_source :: proc(family: string, weight: int) -> (path: string, index: int, ok: bool) {
+		pattern := fc_pattern(family, weight, .Normal, FONT_STRETCH_NORMAL)
 		if pattern == nil do return
 		defer FcPatternDestroy(pattern)
 		FcConfigSubstitute(nil, pattern, FC_MATCH_PATTERN)
@@ -38,7 +248,12 @@
 		match := FcFontMatch(nil, pattern, &result)
 		if match == nil do return
 		defer FcPatternDestroy(match)
-		return fc_file(match)
+		name: cstring
+		packed: c.int
+		if FcPatternGetString(match, "file", 0, &name) != .Match || name == nil ||
+		FcPatternGetInteger(match, "index", 0, &packed) != .Match do return
+		path = strings.clone(string(name), context.temp_allocator) or { return }
+		return path, int(packed), true
 	}
 
 	@(test)
@@ -50,28 +265,34 @@
 		if !testing.expect(t, fc_init(), "Fontconfig starts") do return
 
 		families := ["system-ui", "serif"]
-		unavailable: System_Font_Result
+		// The high word has 15 instance bits; the remaining bit identifies a variable pattern.
+		NAMED_INSTANCE_MASK :: FC_VARIABLE_INDEX_MARKER - 1
+		unavailable: System_Font_Status
 		{
 			exhausted: memory.Arena
 			test_context := context
 			test_context.temp_allocator = memory.fixed_arena_allocator(&exhausted)
-			context     = test_context
-			unavailable = sys_find(families[0], FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
+			context        = test_context
+			_, unavailable = fc_find(families[0], FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
 		}
-		if !testing.expect(t, unavailable.status == .Unavailable, "allocation failure leaves the UI role open for retry") do return
+		if !testing.expect(t, unavailable == .Unavailable, "allocation failure leaves the UI role open for retry") do return
 		ids: [2]Font_Id
 		paths: [2]string
 		indices: [2]int
 
 		for family, i in families {
-			path, index, available := fontconfig_default_source(family)
+			path, packed, available := fontconfig_default_source(family, FONT_WEIGHT_NORMAL)
+			index := packed & FC_MEMBER_MASK
 			if !testing.expect(t, available && path != "", family) do return
-			source := sys_find(family, FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
-			if !testing.expect(t, source.status == .Found && source.path == path && source.index == index, family) do return
+			source, status := fc_find(family, FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
+			if !testing.expect(t, status == .Found && source.path == path && source.index == index, family) do return
 			id, ok := load_system(s, family)
 			if !testing.expect(t, ok, family) do return
 			face := face_ptr(s, id)
 			if !testing.expect(t, face != nil && face.path == path && face.index == u32(index), family) do return
+			if u32(packed) >> FC_MEMBER_BITS & NAMED_INSTANCE_MASK != 0 {
+				if !testing.expect(t, len(face.variations) > 0, "a named UI selection keeps its coordinates") do return
+			}
 			ids[i], paths[i], indices[i] = id, path, index
 		}
 
@@ -79,13 +300,60 @@
 			testing.expect(t, ids[0] != ids[1], "the UI and serif roles keep distinct faces when Fontconfig selects different sources")
 		}
 		file, ok := load_from_file(s, paths[0], indices[0])
-		testing.expect(t, ok && file == ids[0], "the UI role shares the face loaded by file and index")
-		bold := sys_find(families[0], FONT_WEIGHT_BOLD, .Normal, FONT_STRETCH_NORMAL)
-		if !testing.expect(t, bold.status == .Found && bold.path != "", "Fontconfig supplies the bold UI source") do return
+		if len(face_ptr(s, ids[0]).variations) == 0 {
+			testing.expect(t, ok && file == ids[0], "the UI role without coordinates shares the face loaded by file and index")
+		} else {
+			testing.expect(t, ok && file != ids[0], "the UI role with coordinates has a distinct face")
+		}
+		bold, status := fc_find(families[0], FONT_WEIGHT_BOLD, .Normal, FONT_STRETCH_NORMAL)
+		if !testing.expect(t, status == .Found && bold.path != "", "Fontconfig supplies the bold UI source") do return
 		bold_id, bold_ok := load_system(s, families[0], FONT_WEIGHT_BOLD)
 		bold_face        := face_ptr(s, bold_id)
-		testing.expect(t, bold_ok && bold_face != nil && bold_face.path == bold.path && bold_face.index == u32(bold.index),
-			"the bold UI request opens the selected source")
+		if !testing.expect(t, bold_ok && bold_face != nil && bold_face.path == bold.path && bold_face.index == u32(bold.index),
+			"the bold UI request opens the selected source") do return
+		regular_path, regular_index, _        := fontconfig_default_source(families[0], FONT_WEIGHT_NORMAL)
+		bold_path, bold_index, bold_available := fontconfig_default_source(families[0], FONT_WEIGHT_BOLD)
+		if has_named_bold := u32(bold_index) >> FC_MEMBER_BITS & NAMED_INSTANCE_MASK != 0; bold_available && has_named_bold {
+			testing.expect(t, len(bold_face.variations) > 0, "a named bold UI selection keeps its coordinates")
+			if regular_path == bold_path && regular_index != bold_index {
+				testing.expect(t, ids[0] != bold_id, "named instances from the same file have distinct faces")
+			}
+		}
+	}
+
+	@(test)
+	linux_fontconfig_opens_installed_noto_collection_instances :: proc(t: ^testing.T) {
+		FAMILY :: "Noto Sans CJK KR"
+		if !testing.expect(t, fc_init(), "Fontconfig starts") do return
+		// The CI fonts omit this collection. The host configuration exercises the installed file.
+		if fc_installed(FAMILY) == .Missing do return
+		regular, regular_status := fc_find(FAMILY, FONT_WEIGHT_NORMAL, .Normal, FONT_STRETCH_NORMAL)
+		bold, bold_status       := fc_find(FAMILY, FONT_WEIGHT_BOLD, .Normal, FONT_STRETCH_NORMAL)
+		if !testing.expect(t, regular_status == .Found && bold_status == .Found, "Fontconfig selects both Noto weights") do return
+		// An installation with separate static files still runs the portable Inter regression.
+		if regular.instance == 0 || bold.instance == 0 do return
+		if !testing.expect(t, regular.path == bold.path && regular.index == bold.index && regular.instance != bold.instance,
+			"the host selects distinct named instances of the same collection member") do return
+		s := memory.new(State) or { testing.fail_now(t, "cannot allocate the font state"); return }
+		defer memory.free(s)
+		init(s)
+		defer destroy(s)
+		regular_id, regular_ok := load_system(s, FAMILY)
+		bold_id, bold_ok       := load_system(s, FAMILY, FONT_WEIGHT_BOLD)
+		if !testing.expect(t, regular_ok && bold_ok && regular_id != bold_id, "Trame opens both named instances") do return
+
+		for weight, i in [FONT_WEIGHT_NORMAL, FONT_WEIGHT_BOLD] {
+			id   := [regular_id, bold_id][i]
+			face := face_ptr(s, id)
+			if !testing.expect(t, face != nil && face.index == u32(regular.index), "Trame opens the selected collection member") do return
+			weight_matches := false
+
+			for axis in face.variations {
+				if axis == { WEIGHT_AXIS_TAG, f32(weight) } { weight_matches = true; break }
+			}
+
+			testing.expect(t, weight_matches, "the named instance passes the weight coordinate to the native face")
+		}
 	}
 
 	@(test)

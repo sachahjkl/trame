@@ -1,7 +1,8 @@
 # Trame
 
-A native, immediate-mode GUI toolkit in Formula: Win32 and Direct3D 12 on Windows, X11 or Wayland and Vulkan on
-Linux. The library's modules are in `src/` (a program passes `--collection trame=<toolkit>/src --collection vendor=<toolkit>/vendor`); the
+Trame is a native, immediate-mode GUI toolkit in Formula. It uses AppKit and Metal on macOS, Win32 and Direct3D 12
+on Windows, and X11 or Wayland with Vulkan on Linux.
+The library's modules are in `src/` (a program passes `--collection trame=<toolkit>/src --collection vendor=<toolkit>/vendor`); the
 examples, tests, tools and docs are beside it. The examples and the tests import the modules as a program does
 (`#import "trame:ui"`, never `"../../src/ui"`); `run_tests` and `trame ci` pass them the collections. Twelve programs use it as their
 `ext/trame` submodule: papier, classeur, inspecteur, cliche, atelier, feuille, socle, plume, galerie, ardoise, Tower and Wren.

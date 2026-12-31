@@ -51,12 +51,15 @@ It checks that a copy-only destination accepts Copy or Move as a copy and reject
 This test needs no gestures or Accessibility permission. Separate processes drive ordinary and prepared file drags between two windows.
 Each process waits for the source view to receive the press before it posts the drag through WindowServer.
 It runs Hello with a Metal blit and again with the Bento shaders.
-The CoreText test opens the regular and bold Helvetica faces and compares their PostScript names with the native library.
 Each run must display a frame with interface content within ten seconds.
 If Metal gives no presentation time, Hello compares the submitted frame with its own window in WindowServer.
 After the GPU finishes, a worker reads the reference pixels from the submitted Metal texture.
 It checks foreground detail separately so a solid background cannot pass. It never saves the image.
 The [installation test](macos-package.md) repeats this check after ejecting the disk image.
+
+The CoreText tests compare the PostScript names of both Helvetica faces with the names from the native library.
+They also check the regular and bold strokes of the system UI font and the colour of emoji glyphs.
+The `font-slots` tests interrupt font loading during allocation and check that readers cannot see a partial face.
 
 On the same runner, run `./build/trame desktop_tests finder` to check document delivery through Launch Services.
 Hello starts its DevTools listener through the worker pool. The test needs the same connection for both documents.

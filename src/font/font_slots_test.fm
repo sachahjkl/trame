@@ -1,0 +1,213 @@
+#module font
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:testing"
+
+@(private = "file")
+Slot_Probe :: struct {
+	state:    ^State,
+	id:       Font_Id,
+	observed: bool,
+	visible:  bool,
+	refuse:   bool,
+}
+
+@(private = "file")
+slot_probe_allocate :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old_memory: rawptr,
+	old_size: int, location: Source_Place) -> ([]byte, memory.Allocator_Error) {
+	probe := (^Slot_Probe)(data)
+	if mode == .Allocate && size == size_of(Cascade_Entry) {
+		probe.observed = true
+		probe.visible  = valid(probe.state, probe.id)
+		if probe.refuse do return nil, .Out_Of_Memory
+	}
+	heap     := os.heap_allocator()
+	allocate := transmute(memory.Allocator_Proc) heap.procedure
+	return allocate(heap.data, mode, size, alignment, old_memory, old_size, location)
+}
+
+@(test)
+face_slot_is_hidden_during_entry_allocation :: proc(t: ^testing.T) {
+	state := memory.new(State) or { testing.fail_now(t, "cannot allocate font state"); return }
+	defer memory.free(state)
+	init(state)
+	defer destroy(state)
+	original_backend := state.tb
+	defer state.tb = original_backend
+	backend := none_backend
+	backend.face_open = proc(_: ^State, _: ^Font) -> bool { return true }
+	state.tb = &backend
+
+	KEY :: "slot-test:face"
+	first     := Font_Id(1) // Zero is reserved.
+	probe     := Slot_Probe {.state, id = first}
+	allocator := Allocator {procedure = transmute(rawptr) slot_probe_allocate, data = &probe}
+	id        := publish_face(state, KEY, {}, "Slot Test", allocator)
+	if !testing.expect(t, probe.observed && !probe.visible, "a new ID is hidden during entry allocation") do return
+	if !testing.expect(t, id == first && !valid(state, 0), "the first face does not use ID zero") do return
+	face := face_ptr(state, id)
+	if !testing.expect(t, face != nil && len(face.entries) == 1 && face.entries[0].font == id, "the new entry names its face") do return
+
+	duplicate := publish_face(state, KEY, {}, "Slot Test")
+	if !testing.expect(t, duplicate == id && !valid(state, id + 1), "a duplicate uses the published ID") do return
+	unload(state, id)
+	expected := Font_Id(1 << FONT_INDEX_BITS | int(id))
+	probe     = {.state, id = expected, refuse = true}
+	failed   := publish_face(state, KEY, {}, "Slot Test", allocator)
+	_, known := find_key(state, KEY)
+	if !testing.expect(t, probe.observed && !probe.visible && failed == 0 && !known && !valid(state, expected),
+		"a refused entry leaves the recycled slot and key unpublished") do return
+
+	probe   = {.state, id = expected}
+	reused := publish_face(state, KEY, {}, "Slot Test", allocator)
+	face    = face_ptr(state, reused)
+	testing.expect(t, probe.observed && !probe.visible && reused == expected && !valid(state, id),
+		"retry publishes the same slot with the next generation")
+	testing.expect(t, face != nil && len(face.entries) == 1 && face.entries[0].font == reused,
+		"the recycled entry names the new generation")
+}
+
+@(test)
+face_slot_unload_removes_keys_without_temporary_memory :: proc(t: ^testing.T) {
+	state := memory.new(State) or { testing.fail_now(t, "cannot allocate font state"); return }
+	defer memory.free(state)
+	init(state)
+	defer destroy(state)
+	original_backend := state.tb
+	defer state.tb = original_backend
+	backend := none_backend
+	backend.face_open = proc(_: ^State, _: ^Font) -> bool { return true }
+	state.tb = &backend
+
+	SOURCE :: "slot-test:source"
+	ALIASES :: ["slot-test:first-alias", "slot-test:second-alias"]
+	OTHER :: "slot-test:other"
+	MISSING :: "slot-test:missing"
+	id    := publish_face(state, SOURCE, {}, "Slot Test")
+	other := publish_face(state, OTHER, {}, "Other Slot Test")
+	if !testing.expect(t, id != 0 && other != 0 && id != other, "two distinct faces are published") do return
+
+	for alias in ALIASES { remember_key(state, alias, id) }
+
+	remember_key(state, MISSING, 0)
+
+	for key in [SOURCE, ALIASES[0], ALIASES[1]] {
+		cached, known := find_key(state, key)
+		if !testing.expect(t, known && cached == id, key) do return
+	}
+
+	{
+		exhausted: memory.Arena
+		test_context := context
+		test_context.temp_allocator = memory.fixed_arena_allocator(&exhausted)
+		context = test_context
+		unload(state, id)
+	}
+
+	testing.expect(t, !valid(state, id), "unload retires the old ID")
+
+	for key in [SOURCE, ALIASES[0], ALIASES[1]] {
+		_, known := find_key(state, key)
+		testing.expect(t, !known, key)
+	}
+
+	cached_other, other_known := find_key(state, OTHER)
+	testing.expect(t, other_known && cached_other == other && valid(state, other), "unload keeps the other face and its key")
+	cached_missing, missing_known := find_key(state, MISSING)
+	testing.expect(t, missing_known && cached_missing == 0, "unload keeps the confirmed absence")
+
+	expected      := Font_Id(1 << FONT_INDEX_BITS | int(id))
+	reused        := publish_face(state, SOURCE, {}, "Slot Test")
+	cached, known := find_key(state, SOURCE)
+	testing.expect(t, reused == expected && known && cached == reused && valid(state, reused) && !valid(state, id),
+		"the source publishes the recycled slot with its next generation")
+}
+
+@(test)
+font_chunk_allocation_failure_keeps_slot_unpublished :: proc(t: ^testing.T) {
+	state := memory.new(State) or { testing.fail_now(t, "cannot allocate font state"); return }
+	defer memory.free(state)
+	init(state)
+	defer destroy(state)
+
+	heap_context := context
+	heap_context.allocator = os.heap_allocator()
+	context = heap_context
+	sync.mutex_lock(&state.mu)
+	defer sync.mutex_unlock(&state.mu)
+	cascade := Font {kind = .Cascade}
+
+	for index in 1..<CHUNK {
+		if !testing.expect(t, add_font_locked(state, cascade) == Font_Id(index), "the first chunk fills in order") do return
+	}
+
+	id: Font_Id
+	{
+		exhausted: memory.Arena
+		test_context := context
+		test_context.allocator = memory.fixed_arena_allocator(&exhausted)
+		context = test_context
+		id      = add_font_locked(state, cascade)
+	}
+	testing.expect(t, id == 0 && state.chunks[1] == nil && !valid(state, Font_Id(CHUNK)),
+		"a refused chunk does not extend the published count")
+	testing.expect(t, add_font_locked(state, cascade) == Font_Id(CHUNK) && valid(state, Font_Id(CHUNK)),
+		"retry publishes the first slot of the next chunk")
+}
+
+@(test)
+face_key_allocation_failure_keeps_slot_unpublished :: proc(t: ^testing.T) {
+	state := memory.new(State) or { testing.fail_now(t, "cannot allocate font state"); return }
+	defer memory.free(state)
+	init(state)
+	defer destroy(state)
+	original_backend := state.tb
+	defer state.tb = original_backend
+	backend := none_backend
+	backend.face_open = proc(_: ^State, _: ^Font) -> bool { return true }
+	state.tb = &backend
+
+	KEY :: "slot-test:refused-key"
+	exhausted: memory.Arena
+	state.keys.allocator = memory.fixed_arena_allocator(&exhausted)
+	failed   := publish_face(state, KEY, {}, "Slot Test")
+	_, known := find_key(state, KEY)
+	testing.expect(t, failed == 0 && !known && !valid(state, 1), "a refused cache insertion does not publish an ID")
+
+	state.keys.allocator = os.heap_allocator()
+	retried         := publish_face(state, KEY, {}, "Slot Test")
+	cached, present := collections.get(&state.keys, KEY)
+	testing.expect(t, retried == 1 && present && cached == retried, "retry can publish the first face and its key")
+}
+
+@(test)
+cascade_key_preparation_failure_keeps_slot_unpublished :: proc(t: ^testing.T) {
+	state := memory.new(State) or { testing.fail_now(t, "cannot allocate font state"); return }
+	defer memory.free(state)
+	init(state)
+	defer destroy(state)
+
+	ranges   := []Range {{'A', 'Z'}}
+	entries  := [1]Cascade_Entry {{font = 1, .ranges}}
+	features := [1]Feature {{tag = {'l', 'i', 'g', 'a'}, value = 1}}
+	id: Font_Id
+	{
+		exhausted: memory.Arena
+		test_context := context
+		test_context.temp_allocator = memory.fixed_arena_allocator(&exhausted)
+		context = test_context
+		id      = cascade(state, entries, features, language = "en")
+	}
+	if !testing.expect(t, id == 0 && !valid(state, 1), "a failed key leaves the first cascade slot unpublished") do return
+
+	retried := cascade(state, entries, features, language = "en")
+	copied  := font_ptr(state, retried)
+	if !testing.expect(t, retried == 1 && copied != nil, "retry publishes the first cascade") do return
+	testing.expect(t, copied.lang == "en" && len(copied.features) == 1 && copied.features[0] == features[0],
+		"retry keeps the cascade language and features")
+	testing.expect(t, len(copied.entries) == 1 && len(copied.entries[0].ranges) == 1 && copied.entries[0].ranges[0] == ranges[0],
+		"retry keeps the cascade ranges")
+}

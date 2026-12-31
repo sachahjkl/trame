@@ -6,7 +6,11 @@
 #import "std:sync"
 #import "std:text/ascii"
 #import "std:collections"
+#import "std:math"
+#import "std:memory"
+#import "std:text/strconv"
 #import "base:intrinsics"
+base :: #import "../base"
 
 // The system's fonts on Linux: fontconfig (libfontconfig.so.1, present wherever there is a desktop). A family / weight /
 // style is matched with FcFontMatch after the configuration's substitutions. A family that is not installed stands for
@@ -78,8 +82,7 @@ fc_init :: proc() -> bool {
 
 // What the configuration asks of text in general (an empty pattern, its substitutions and defaults applied): stripes in the
 // order of `rgba` when it is smoothed; grey when it is not smoothed, its stripes unknown, vertical or none.
-@(private)
-fc_subpixel_text :: proc() -> Subpixel_Text {
+system_subpixel_text :: proc() -> Subpixel_Text {
 	if !fc_init() do return .Off
 	p := FcPatternCreate()
 	if p == nil do return .Off
@@ -121,14 +124,126 @@ fc_pattern :: proc(family: string, weight: int, style: Font_Style, stretch: int)
 	return p
 }
 
-// The file and face index of a matched pattern (temp memory).
 @(private)
-fc_file :: proc(m: ^Fc_Pattern) -> (path: string, index: int, ok: bool) {
+Fc_Source :: struct {
+	path:     string,
+	index:    int,
+	instance: int,
+	settings: string,
+}
+
+// FC_INDEX follows FreeType: bits 0–15 select the collection member, bits 16–30 select a
+// one-based named instance. Fontconfig uses bit 31 to identify its variable pattern.
+@(private) FC_MEMBER_BITS :: 16
+@(private) FC_MEMBER_MASK :: (1 << FC_MEMBER_BITS) - 1
+@(private) FC_VARIABLE_INDEX_MARKER :: 1 << (FC_MEMBER_BITS - 1) // Bit 31 after shifting out the member.
+
+// Keep the member and instance separate: the native backend opens only the member of a collection.
+@(private)
+fc_file :: proc(m: ^Fc_Pattern) -> (source: Fc_Source, ok: bool) {
 	file: cstring
 	if FcPatternGetString(m, "file", 0, &file) != .Match || file == nil do return
-	idx: c.int
-	if FcPatternGetInteger(m, "index", 0, &idx) != .Match { idx = 0 }
-	return (strings.clone(string(file), context.temp_allocator) or_else ""), int(idx & 0xFFFF), true // high bits: a named instance
+	packed: c.int
+	if FcPatternGetInteger(m, "index", 0, &packed) != .Match do return
+	instance := int(u32(packed) >> FC_MEMBER_BITS)
+	variable: c.int
+	switch FcPatternGetBool(m, "variable", 0, &variable) {
+	case .Match, .No_Match, .No_Id:
+	case: return
+	}
+	is_variable := variable == 1
+	if instance >= FC_VARIABLE_INDEX_MARKER {
+		if instance != FC_VARIABLE_INDEX_MARKER || !is_variable do return
+		instance = 0
+	}
+	path := strings.clone(string(file), context.temp_allocator) or { return }
+	if path == "" do return
+	settings: string
+	if instance == 0 && is_variable {
+		value: cstring
+		switch FcPatternGetString(m, "fontvariations", 0, &value) {
+		case .Match:
+			if value == nil do return
+			settings = strings.clone(string(value), context.temp_allocator) or { return }
+		case .No_Match, .No_Id:
+		case: return
+		}
+	}
+	return {path, int(u32(packed) & FC_MEMBER_MASK), instance, settings}, true
+}
+
+@(private)
+fc_instance_coordinates :: proc(source: Fc_Source) -> (coordinates: []Axis_Value, ok: bool) {
+	#if NATIVE_TEXT {
+		face := trame_face_open_file(raw_data(source.path), uint(len(source.path)), u32(source.index), nil, 0)
+		if face == nil do return
+		defer trame_face_close(face)
+		font := Font {native = face}
+		data, table_context := face_table_read(&font, "fvar")
+		defer face_table_release(&font, table_context)
+		records := fvar_axis_records(data) or { return }
+		INSTANCE_COUNT_FIELD :: 12
+		INSTANCE_RECORD_SIZE_FIELD :: 14
+		count, _ := base.read_be16(data, INSTANCE_COUNT_FIELD)
+		size, _  := base.read_be16(data, INSTANCE_RECORD_SIZE_FIELD)
+		// InstanceRecord starts with the subfamily name ID and flags, followed by one Fixed value per axis.
+		COORDINATE_OFFSET :: 4
+		FIXED_SIZE :: 4
+		first := records.first + records.count * records.size
+		if source.instance < 1 || source.instance > count || size < COORDINATE_OFFSET + records.count * FIXED_SIZE do return
+		if count > (len(data) - first) / size do return
+		record := first + (source.instance - 1) * size + COORDINATE_OFFSET
+		out    := memory.make_slice(Axis_Value, records.count, context.temp_allocator) or { return }
+
+		for i in 0..<records.count {
+			out[i] = {fvar_tag(data, records.first + i * records.size), fvar_fixed(data, record + i * FIXED_SIZE)}
+		}
+
+		return out, true
+	} else {
+		return nil, false
+	}
+}
+
+@(private)
+fc_variable_coordinates :: proc(settings: string) -> (coordinates: []Axis_Value, ok: bool) {
+	// FcFontRenderPrepare writes comma-separated tag=value coordinates in OpenType user units.
+	count     := strings.count(settings, ",") + 1
+	out       := memory.make_slice(Axis_Value, count, context.temp_allocator) or { return }
+	remaining := settings
+
+	for i in 0..<count {
+		pair, rest, _      := strings.cut_byte(remaining, ',')
+		tag, number, found := strings.cut_byte(pair, '=')
+		tag = strings.trim_space(tag)
+		if !found || len(tag) != 4 do return
+		value := strconv.parse_f32(strings.trim_space(number)) or { return }
+		if math.is_nan(value) || math.is_inf(value) do return
+		out[i]    = {{tag[0], tag[1], tag[2], tag[3]}, value}
+		remaining = rest
+	}
+
+	return out, true
+}
+
+@(private)
+fc_load_source :: proc(s: ^State, source: Fc_Source, family: string, weight: int, style: Font_Style) -> (Font_Id, System_Font_Status) {
+	key: string
+	coordinates: []Axis_Value
+	if source.instance != 0 || source.settings != "" {
+		member, instance, settings_length := itoa(source.index), itoa(source.instance), itoa(len(source.settings))
+		if member == "" || instance == "" || settings_length == "" do return 0, .Unavailable
+		key = strings.concatenate(["fc:", member, ":", instance, ":", settings_length, ":", source.settings, source.path],
+			context.temp_allocator) or { return 0, .Unavailable }
+		if id, found := find_key(s, key); found { return id, .Found }
+		if source.instance != 0 {
+			coordinates = fc_instance_coordinates(source) or { return 0, .Unavailable }
+		} else {
+			coordinates = fc_variable_coordinates(source.settings) or { return 0, .Unavailable }
+		}
+	}
+	id, ok := load_file_face(s, source.path, source.index, family, weight, style, key, coordinates)
+	return id, ok ? .Found: .Unavailable
 }
 
 // fontconfig's generic families: the configuration picks their font, whatever its name (fc-match monospace).
@@ -211,49 +326,69 @@ fc_installed :: proc(family: string) -> System_Font_Status {
 }
 
 @(private)
-sys_find :: proc(family: string, weight: int, style: Font_Style, stretch: int) -> System_Font_Result {
+fc_find :: proc(family: string, weight: int, style: Font_Style, stretch: int) -> (Fc_Source, System_Font_Status) {
 	target, status := fc_resolve_family(family)
-	if status != .Found do return { .status }
+	if status != .Found do return {}, status
 	p := fc_pattern(target, weight, style, stretch)
-	if p == nil do return {}
+	if p == nil do return {}, .Unavailable
 	defer FcPatternDestroy(p)
-	if FcConfigSubstitute(nil, p, FC_MATCH_PATTERN) == 0 do return {}
+	if FcConfigSubstitute(nil, p, FC_MATCH_PATTERN) == 0 do return {}, .Unavailable
 	FcDefaultSubstitute(p)
 	res: Fc_Result
 	m := FcFontMatch(nil, p, &res)
-	if m == nil do return {}
+	if m == nil do return {}, .Unavailable
 	defer FcPatternDestroy(m)
 	// fontconfig always answers (its default font): the family must be the one resolved, unless it is a generic one
 	got: cstring
-	if FcPatternGetString(m, "family", 0, &got) != .Match || got == nil do return {}
-	if !fc_is_generic(target) && !ascii.equal_fold(string(got), target) do return {}
-	path, index, ok := fc_file(m)
-	if !ok || path == "" do return {}
-	return {status = .Found, .path, .index}
+	if FcPatternGetString(m, "family", 0, &got) != .Match || got == nil do return {}, .Unavailable
+	if !fc_is_generic(target) && !ascii.equal_fold(string(got), target) do return {}, .Unavailable
+	source := fc_file(m) or { return {}, .Unavailable }
+	return source, .Found
 }
 
 @(private)
-sys_find_for_char :: proc(family: string, weight: int, style: Font_Style, r: rune, emoji: bool = false) -> (path: string, index: int, ok: bool) {
-	if !fc_init() do return
+sys_load :: proc(s: ^State, family: string, weight: int, style: Font_Style, stretch: int, _: string) -> (Font_Id, System_Font_Status) {
+	source, status := fc_find(family, weight, style, stretch)
+	if status != .Found do return 0, status
+	return fc_load_source(s, source, family, weight, style)
+}
+
+@(private)
+sys_load_for_char :: proc(s: ^State, family: string, weight: int, style: Font_Style, r: rune, emoji: bool,
+	config: ^Fc_Config = nil) -> (Font_Id, System_Font_Status) {
+	source, status := fc_find_for_char(family, weight, style, r, emoji, config)
+	if status != .Found do return 0, status
+	// Keep the file face's fallback attributes when the selection has no coordinates.
+	if source.instance == 0 && source.settings == "" {
+		return fc_load_source(s, source, "", FONT_WEIGHT_NORMAL, .Normal)
+	}
+	return fc_load_source(s, source, "", weight, style)
+}
+
+@(private)
+fc_find_for_char :: proc(family: string, weight: int, style: Font_Style, r: rune, emoji: bool,
+	config: ^Fc_Config) -> (Fc_Source, System_Font_Status) {
+	if !fc_init() do return {}, .Unavailable
 	// an emoji: a color font, before any other that has the character (DejaVu Sans has its own plain 😀)
 	p := fc_pattern(emoji ?"emoji": family, weight, style, FONT_STRETCH_NORMAL)
-	if p == nil do return
+	if p == nil do return {}, .Unavailable
 	defer FcPatternDestroy(p)
-	if emoji { FcPatternAddBool(p, "color", 1) }
+	if emoji && FcPatternAddBool(p, "color", 1) == 0 do return {}, .Unavailable
 	cs := FcCharSetCreate()
-	if cs == nil do return
-	FcCharSetAddChar(cs, u32(r))
-	FcPatternAddCharSet(p, "charset", cs)
-	FcCharSetDestroy(cs)
-	FcConfigSubstitute(nil, p, FC_MATCH_PATTERN)
+	if cs == nil do return {}, .Unavailable
+	defer FcCharSetDestroy(cs)
+	if FcCharSetAddChar(cs, u32(r)) == 0 || FcPatternAddCharSet(p, "charset", cs) == 0 do return {}, .Unavailable
+	if FcConfigSubstitute(config, p, FC_MATCH_PATTERN) == 0 do return {}, .Unavailable
 	FcDefaultSubstitute(p)
 	res: Fc_Result
-	m := FcFontMatch(nil, p, &res)
-	if m == nil do return
+	m := FcFontMatch(config, p, &res)
+	if m == nil { return {}, res == .No_Match ? .Missing: .Unavailable }
 	defer FcPatternDestroy(m)
 	has: ^Fc_Char_Set
-	if FcPatternGetCharSet(m, "charset", 0, &has) != .Match || has == nil || FcCharSetHasChar(has, u32(r)) == 0 { return }
-	return fc_file(m)
+	if FcPatternGetCharSet(m, "charset", 0, &has) != .Match || has == nil do return {}, .Unavailable
+	if FcCharSetHasChar(has, u32(r)) == 0 do return {}, .Missing
+	source := fc_file(m) or { return {}, .Unavailable }
+	return source, .Found
 }
 
 // The picker needs every family. The presence check above only needs a name, without spacing or weight.
@@ -303,7 +438,7 @@ sys_families :: proc(allocator: Allocator) -> []Family {
 }
 
 @(private)
-sys_has_family :: proc(family: string) -> bool {
+sys_has_family :: proc(_: ^State, family: string) -> bool {
 	_, status := fc_resolve_family(family)
 	return status == .Found
 }
