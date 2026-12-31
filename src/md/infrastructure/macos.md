@@ -112,6 +112,11 @@ Automated checks use synthetic images and callbacks. They never request permissi
 
 ## Rendering and packaging
 
+AppKit tests share one runner with a fixed time budget. Within a run, build each package once for each
+ordered set of compiler definitions. A different set can change the test list or the renderer.
+Keep a separate process, log and deadline for every filter. AppKit state must not leak between tests.
+Never reuse an executable from a previous run or a failed build.
+
 The terminal test must exercise the same handoff as the editor. Send input through the terminal widget,
 check the child's reply in the emulated grid and wait for its workers to release the terminal.
 Use a local command with fixed input and an offscreen session. This tests the PTY and Ghostty together.
