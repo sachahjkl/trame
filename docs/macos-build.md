@@ -51,14 +51,31 @@ Rust archive.
 
 ## Build an application in GitHub Actions
 
-Use the `build-formula-darwin` action in a Linux job to build Formula from the Trame lock file.
-Make the `macos-26` job depend on that job.
-Check out the application and its submodules before you run the macOS actions.
+Build Formula on Linux from the Trame lock file. Pass the compiler artifact ID to the macOS job.
+If you rerun only the macOS job, the compiler job retains its original artifact ID.
+The compiler archive stays available for 30 days.
 
-Run these steps from the application repository:
+Check out the application and its submodules in both jobs. Set up Nix before the Linux build.
+For example, add these steps to a job named `compiler`:
+
+```yaml
+outputs:
+  artifact-id: ${{ steps.formula.outputs.artifact-id }}
+steps:
+  # Check out the sources and set up Nix here.
+  - uses: ./ext/trame/.github/actions/build-formula-darwin
+    id: formula
+    with:
+      trame: ext/trame
+```
+
+In the `macos-26` job, set `needs: compiler` and grant `actions: read` and `contents: read`.
+After checkout, run these steps:
 
 ```yaml
 - uses: ./ext/trame/.github/actions/setup-formula-darwin
+  with:
+    artifact-id: ${{ needs.compiler.outputs.artifact-id }}
 - uses: ./ext/trame/.github/actions/build-app-darwin
   id: app
   with:
