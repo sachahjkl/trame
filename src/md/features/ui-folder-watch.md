@@ -16,6 +16,11 @@ The [native watch](folder-watch.md) still owns event grouping and the first repo
   This retains the activation report for paths that stay, and suppresses reports from an earlier activation.
 - At most one change report is in flight. Reserve the reply before clearing pending changes. If report allocation fails,
   keep the changes for a later attempt. The reserved reply can spill when the State's post ring is full.
+- Native waits can return a retained path during the removal pass, then return new activations in a later batch.
+  A native callback after a batch is taken can report the same path again. The bridge merges changes while they are
+  pending. Each later batch can mark the path dirty again, including while a previous report is in flight.
+- Test report identity and queue admission with controlled native batches. Use real watches to check activation,
+  reactivation and shutdown. A native report for one path does not prove that the interface has drained all changes.
 
 ## Ownership
 

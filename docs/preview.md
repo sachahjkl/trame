@@ -1,5 +1,9 @@
 # preview: content that zooms and pans
 
+Pinch on the trackpad to zoom around the pointer. The window and controls keep their size.
+Custom canvases with `.Scroll_Self` receive `Signal.pinch_scale` and `Signal.pinch_at` in client pixels.
+Multiply the content zoom by each positive ratio. A zero ratio means no pinch occurred.
+
 `ui.preview` shows content (a picture, a page, a diagram) in a box: it fits there first, then the user zooms and moves
 it. Every program that shows a picture or a document has the same gestures, and none draws them again.
 

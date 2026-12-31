@@ -56,6 +56,10 @@ and its memory, the views, the texts in the user's language.
 
 ## File Index
 
+- [features/shortcut-labels.md](features/shortcut-labels.md): distinguish physical shortcuts from application commands on Mac.
+
+- [features/trackpad-zoom.md](features/trackpad-zoom.md): keep trackpad magnification local to the content under the pointer.
+
 - [infrastructure/site-check.md](infrastructure/site-check.md): check the published files and wait for gallery transitions.
 - [infrastructure/site-release.md](infrastructure/site-release.md): isolate the Pages release lookup from public download checks.
 - [infrastructure/prepare-release.md](infrastructure/prepare-release.md): keep the tag local until branch CI verifies the release commit.
@@ -158,6 +162,7 @@ and its memory, the views, the texts in the user's language.
 - [features/tray-menu.md](features/tray-menu.md): D-Bus layout and property reads share one item index per revision.
 - [features/wallpaper.md](features/wallpaper.md): the desktop's background (`platform.set_wallpaper`, `ui.wallpaper_set`): Linux's portal only (a descriptor, no preview, the background), Windows' SystemParametersInfo, a blocking call on the chores, four results and no words; refused: per-desktop commands, IDesktopWallpaper
 - [features/lut.md](features/lut.md): a table per channel (`image.Lut`, `draw.filter_lut`): one table for the preview and the file, a 1D texture read as the pass's second source, straight sRGB values, linear between entries, the texture the program's and never released by the chain, a monotone curve; refused: uniforms, a 3D table
+- [features/permission-settings.md](features/permission-settings.md): permission panes, application identity and keyboard access
 - [features/drag-out.md](features/drag-out.md): a box dragged out to another program (`ui.Drag_Out`): the system's threshold from the press, one drag a press (a refused drag started again every frame), an offscreen window records, the data made at the start only; refused: a headless flag, a callback
 - [features/drag-autoscroll.md](features/drag-autoscroll.md): a selecting drag held near or past the edge of a scroll view scrolls it: one mark per build, the innermost view that can still scroll, the speed curve shared with the middle click
 - [features/interaction-exits.md](features/interaction-exits.md): drag ownership, rejected edits, deletion and live command feedback

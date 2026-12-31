@@ -126,6 +126,26 @@ Call `dragdrop_thread_init()` first thing on each interface thread (Windows: OLE
 which a decoder library joining the multithreaded one first would make impossible). OLE is initialized once per thread:
 `drop_target_enable` and `drag_start` ask the same, and a thread in the multithreaded apartment does not stop another.
 
+### Permission settings
+
+On a worker, call `platform.application_bundle_path(allocator)`. Free the returned string with the same allocator.
+On macOS this checks the main application bundle, including the executable location. A bare executable returns `""`.
+`platform.permission_settings_url(permission)` selects the Screen & System Audio Recording or Accessibility pane.
+Other systems return `""` for both paths. If the URL is empty, omit the controls.
+
+In a column, give the controls the available width. Use `ui.set_logo` once for the window.
+
+```fm
+if ui.permission_help(.Screen_Recording, app.bundle) {
+    ui.open_permission_settings(.Screen_Recording)
+}
+```
+
+The button responds to clicks, keyboard activation and accessibility actions. `ui.open_permission_settings` queues
+the URL on the launch worker. Apple can change these settings URLs. Check access again on the next explicit request.
+When the logo and path are available, the logo offers the bundle as a file for copy. System Settings can refuse
+a drop. Use the + button to add the application to the list.
+
 ### The drag image
 
 `Drag_Image{rgba, size, offset}` takes straight RGBA. Give both the size and the hot spot in physical pixels

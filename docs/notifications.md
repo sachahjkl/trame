@@ -151,7 +151,7 @@ A program says what it just did (copied, saved, deleted) with `ui.announce(&anno
 notification of the system (`notify_async`: nothing waits on the interface's thread; the next one replaces the last), a
 toast of the window where the system shows none, or where the person chose it. `Announcer.mode` comes from
 prefs_page's standard preference `general.messages` (`prefs_page.announce_mode`): System, Window or Off. A failure
-(kind .Bad) is said even with Off. A message with an `action` (a button: install, open the report) is always a toast of
+(kind .Bad) is said even with Off. A message with only a local `action` is always a toast of
 the window, as is one with `in_window = true`: a hint about the window itself ("press Esc to leave full screen"), which a
 notification would show away from it and which Off must not hide.
 
@@ -163,9 +163,10 @@ ui.announce(&app.announcer, .Info, "Version 2 is ready", "Click to install it", 
 ```
 
 `announce` is the one call a program says something with: a toast of the window is always announce's.
-A toast with a `body` has its title in bold on its line and the body under it. A message with an `action` (an update to
-install, a report to open) is a toast of the window whatever the mode, since a notification of the system does not call
-back here. Click the toast body to run `action(user)` and dismiss the toast.
+A toast with a `body` shows the title in bold. Click the toast body to run `action(user)` and dismiss it.
+Pass `system_actions` to offer buttons in system notifications. Handle their IDs in `Notification_Action` events.
+For a privacy button, use `ui.permission_settings_label(permission)` and call `ui.open_permission_settings(permission)` on activation.
+If you supply both kinds of action, the message follows the selected mode. Keep an accessible control in the window if the system omits buttons.
 
 The toast fits its wrapped message on the first frame.
 

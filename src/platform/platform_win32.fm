@@ -12,6 +12,7 @@ base :: #import "../base"
 i18n :: #import "../i18n"
 #import "std:collections"
 #import "std:memory"
+#import "std:math"
 
 Native_Window :: struct {
 	hotkeys_apply: proc(user: rawptr),
@@ -84,6 +85,7 @@ Native_Window :: struct {
 // another window of the thread is left to the app's own loop (see WM_PAINT).
 @(private)
 Windows_Pump :: struct {
+	register_touchpad_thread: Register_Touchpad_Thread,
 	completing:   bool,
 	depth:        int,
 	wake:         ^Windows_Wake_Event,
@@ -105,7 +107,6 @@ MODAL_FRAME_MS :: 16
 @(private = "file") WINDOW_MAX_WORK_HEIGHT :: 0.92 // and for the title bar
 @(private = "file") WINDOW_MIN_WIDTH_PX :: 320 // at a scale of 1
 @(private = "file") WINDOW_MIN_HEIGHT_PX :: 240
-@(private = "file") WHEEL_NOTCH_UNITS :: 120 // WHEEL_DELTA
 @(private = "file") KEYDOWN_WAS_DOWN_BIT :: 1 << 30 // lParam of WM_KEYDOWN: the key was already down (auto-repeat)
 @(private = "file") KEY_EXTENDED_BIT :: 1 << 24 // lParam of WM_KEY*: Right Ctrl / Right Alt / nav keys
 @(private = "file") SURROGATE_HIGH_FIRST :: 0xD800
@@ -171,6 +172,11 @@ open_window :: proc(title: string, size: [2]int, user: rawptr = nil, on_frame: p
 	if w.hwnd == nil { // out of resources (USER handles, memory): no window
 		memory.free(w, context.allocator)
 		return nil
+	}
+	// Resolve the optional Windows 11 export outside the wheel handler.
+	user32 := win.GetModuleHandleW(base.utf8_to_wstring("user32.dll", context.temp_allocator))
+	if user32 != nil {
+		pumping.register_touchpad_thread = Register_Touchpad_Thread(win.GetProcAddress(user32, "RegisterTouchpadCapableThread"))
 	}
 	wake_target_prepare(w)
 	taskbar_listen(w)
@@ -927,8 +933,8 @@ update_client_size :: proc(w: ^Window) {
 }
 
 @(private)
-current_mods :: proc(w: ^Window = nil) -> Modifiers {
-	k := Key_Mod_State {
+key_mod_state :: proc() -> Key_Mod_State {
+	return {
 		lctrl  = win.GetKeyState(win.VK_LCONTROL) < 0,
 		rctrl  = win.GetKeyState(win.VK_RCONTROL) < 0,
 		lshift = win.GetKeyState(win.VK_LSHIFT) < 0,
@@ -936,23 +942,61 @@ current_mods :: proc(w: ^Window = nil) -> Modifiers {
 		lalt   = win.GetKeyState(win.VK_LMENU) < 0,
 		ralt   = win.GetKeyState(win.VK_RMENU) < 0,
 	}
-	state := w != nil ?w.altgr: AltGr_State {}
-	return altgr_filter_mods(state, k)
 }
 
-// Wheel messages carry MK_CONTROL / MK_SHIFT as of message time; AltGr must still not appear as Ctrl+Alt.
 @(private)
-wheel_mods :: proc(w: ^Window, wparam: win.WPARAM) -> Modifiers {
-	m := current_mods(w)
-	if (wparam & MK_SHIFT) != 0 { m += { .Shift } }
-	// If Ctrl was held at wheel time and AltGr is not suppressing synthetic Left Ctrl, keep .Ctrl.
-	if (wparam & MK_CONTROL) != 0 {
-		state := w != nil ?w.altgr: AltGr_State {}
-		if !state.altgr_down || state.lctrl_physical || win.GetKeyState(win.VK_RCONTROL) < 0 {
-			m += {.Ctrl}
-		}
-	}
-	return m
+current_mods :: proc(w: ^Window = nil) -> Modifiers {
+	state := w != nil ?w.altgr: AltGr_State {}
+	return altgr_filter_mods(state, key_mod_state())
+}
+
+@(private = "file") Register_Touchpad_Thread :: proc "system" (enable: win.BOOL) -> win.BOOL
+@(private = "file") Input_Message_Source :: struct { device, origin: u32 }
+
+@(default_calling_convention = "system", private)
+#foreign user32_chrome {
+	GetCurrentInputMessageSource :: proc(source: ^Input_Message_Source) -> win.BOOL ---
+}
+
+// Only thread registration affects this query. Scope it to the query so Windows keeps
+// recognising gestures for every window, including the input shield.
+@(private = "file")
+wheel_from_touchpad :: proc() -> bool {
+	IMDT_TOUCHPAD :: 0x10 // INPUT_MESSAGE_DEVICE_TYPE in WinUser.h
+	register   := pumping.register_touchpad_thread
+	registered := register != nil && register(true)
+	defer if registered { _ = register(false) }
+	source: Input_Message_Source
+	return GetCurrentInputMessageSource(&source) && source.device == IMDT_TOUCHPAD
+}
+
+@(private)
+wheel_message :: proc(w: ^Window, msg: win.UINT, wparam: win.WPARAM, lparam: win.LPARAM) -> Event {
+	touchpad := wheel_from_touchpad()
+	pt       := win.POINT {win.GET_X_LPARAM(lparam), win.GET_Y_LPARAM(lparam)}
+	win.ScreenToClient(w.hwnd, &pt)
+	return wheel_event({f32(pt.x), f32(pt.y)}, w.altgr, key_mod_state(), wparam, i16(win.HIWORD(u32(wparam))), msg == win.WM_MOUSEWHEEL, touchpad)
+}
+
+@(private)
+wheel_event :: proc(pos: [2]f32, state: AltGr_State, keys: Key_Mod_State, flags: win.WPARAM, units: i16, vertical, touchpad: bool) -> Event {
+	// Check both keys before filtering: AltGr can hold synthetic Left Ctrl even before focus.
+	control := (flags & win.MK_CONTROL) != 0
+	held    := keys.lctrl || keys.rctrl || state.altgr_down || state.synthetic_ctrl
+	mods    := altgr_filter_mods(state, keys)
+	if (flags & win.MK_SHIFT) != 0 { mods += { .Shift } }
+	if control && !held { mods += { .Ctrl } }
+
+	e       := Event {kind = .Scroll, .pos, .mods}
+	notches := f32(units) / f32(win.WHEEL_DELTA)
+	if touchpad || i32(units) % win.WHEEL_DELTA != 0 { e.scroll_source = .Finger }
+	if touchpad && vertical && control && !held && units != 0 {
+		e.mods -= {.Ctrl}
+		// Wheel messages carry no distances. Use ten percent per notch so split messages compose.
+		LOG_SCALE_PER_NOTCH :: 0.09531018 // ln(1.1)
+		e.pinch_scale = math.exp(notches * LOG_SCALE_PER_NOTCH)
+	} else if vertical { e.delta.y = -notches } else { e.delta.x = notches }
+	return e
 }
 
 // True when a non-extended VK_CONTROL message is immediately followed in the thread queue by an
@@ -1404,15 +1448,8 @@ window_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WPARAM,
 		return 1
 
 	case win.WM_MOUSEWHEEL, win.WM_MOUSEHWHEEL:
-		units   := i16(win.HIWORD(u32(wparam)))
-		notches := f32(units) / WHEEL_NOTCH_UNITS
-		pt      := win.POINT {win.GET_X_LPARAM(lparam), win.GET_Y_LPARAM(lparam)}
-		win.ScreenToClient(hwnd, &pt)
-		e := Event {kind = .Scroll, pos = {f32(pt.x), f32(pt.y)}, mods = wheel_mods(w, wparam)}
-		// (Windows does not say what made it: a precision touchpad sends parts of a notch, a plain wheel whole ones)
-		if units % WHEEL_NOTCH_UNITS != 0 { e.scroll_source = .Finger }
-		if msg == win.WM_MOUSEWHEEL { e.delta.y = -notches } else { e.delta.x = notches }
-		push(w, e)
+		push(w, wheel_message(w, msg, wparam, lparam))
+		return 0
 
 		// fingers and pens: their own events, then the system's mouse emulation (DefWindowProc) as before
 	case win.WM_POINTERDOWN, win.WM_POINTERUPDATE, win.WM_POINTERUP, win.WM_POINTERCAPTURECHANGED:

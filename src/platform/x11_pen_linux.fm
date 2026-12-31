@@ -45,9 +45,20 @@ x11_xi_init :: proc() {
 	}
 	op := x11_extension_opcode(xi.id)
 	if op == 0 do return
-	reply := xi.query_version_reply(x11c.c, xi.query_version(x11c.c, 2, 0), nil)
+	// XI 2.4 introduced GesturePinch. Older XI2 servers still serve pen input.
+	XI_MAJOR :: 2
+	XI_PINCH_MINOR :: 4
+	reply := xi.query_version_reply(x11c.c, xi.query_version(x11c.c, XI_MAJOR, XI_PINCH_MINOR), nil)
 	if reply == nil do return
+	version := ([^]u8)(reply)
+	// xXIQueryVersionReply starts with the standard X11 reply prefix.
+	MAJOR_OFFSET :: 8
+	MINOR_OFFSET :: MAJOR_OFFSET + size_of(u16)
+	major, _ := endian.get_u16(version[MAJOR_OFFSET:MINOR_OFFSET], .Little)
+	minor, _ := endian.get_u16(version[MINOR_OFFSET:MINOR_OFFSET + size_of(u16)], .Little)
 	free_c(reply)
+	if major != XI_MAJOR do return
+	x11c.xi_pinch  = minor >= XI_PINCH_MINOR
 	x11c.xi_opcode = op
 	x11c.xi_atoms = {
 		pressure = u32(x11_atom("Abs Pressure")),
@@ -76,16 +87,30 @@ x11_xi_refresh_devices :: proc() {
 	x11c.xi_pens = fresh
 }
 
-// Selects XI2 pointer events on `id` when at least one pen device is attached; clears the mask otherwise so core X11
-// pointer delivery runs untouched.
+// XI2.h event numbers double as bit positions in XISelectEvents.
 @(private)
-x11_xi_select :: proc(id: Xcb_Window) {
+XI_PINCH_BEGIN :: u16(27)
+@(private)
+XI_PINCH_UPDATE :: u16(28)
+@(private)
+XI_PINCH_END :: u16(29)
+
+// XISelectEvents replaces the whole mask. Keep gestures selected across pen hot-plug.
+@(private)
+xi_window_mask :: proc(pen, pinch: bool) -> u32 {
+	bits: u32
+	if pen { bits = XI_MASK_BUTTON_PRESS | XI_MASK_BUTTON_RELEASE | XI_MASK_MOTION | XI_MASK_LEAVE }
+	if pinch { bits |= (1 << XI_PINCH_BEGIN) | (1 << XI_PINCH_UPDATE) | (1 << XI_PINCH_END) }
+	return bits
+}
+
+@(private)
+x11_xi_select :: proc(id: Xcb_Window, refresh: bool = false) {
 	if x11c.xi_opcode == 0 || xi.select_events == nil do return
-	if len(x11c.xi_pens) == 0 && !x11c.xi_selected do return
-	mask_bits: u32 = len(x11c.xi_pens) > 0 ? (XI_MASK_BUTTON_PRESS | XI_MASK_BUTTON_RELEASE | XI_MASK_MOTION | XI_MASK_LEAVE): 0
+	mask_bits := xi_window_mask(len(x11c.xi_pens) > 0, x11c.xi_pinch)
+	if mask_bits == 0 && !refresh do return
 	m := Xi_Select_Mask {deviceid = XI_ALL_MASTER_DEVICES, mask_len = 1, mask = mask_bits}
 	xi.select_events(x11c.c, id, 1, &m)
-	x11c.xi_selected = len(x11c.xi_pens) > 0
 }
 
 @(private = "file")
@@ -106,19 +131,69 @@ x11_xi_window :: proc(id: Xcb_Window) -> ^Window {
 	return nil
 }
 
+// xXIGesturePinchEvent (XI2proto.h), with XCB's full_sequence before root_x.
+@(private = "file")
+x11_xi_pinch :: proc(b: []u8, kind: u16) {
+	EVENT_WINDOW :: 24
+	EVENT_X :: 44
+	EVENT_Y :: 48
+	SCALE :: 68
+	SOURCE_ID :: 76
+	EFFECTIVE_MODS :: 92
+	FLAGS :: 100
+	CANCELLED :: 1 << 0 // XIGesturePinchEventCancelled
+	if len(b) < FLAGS + size_of(u32) do return
+	id, _ := endian.get_u32(b[EVENT_WINDOW:], .Little)
+	w     := x11_xi_window(Xcb_Window(id))
+	if w == nil do return
+	st        := x11_state(w)
+	source, _ := endian.get_u16(b[SOURCE_ID:], .Little)
+	if kind == XI_PINCH_BEGIN {
+		st.pinch_source = source
+		st.pinch_scale  = 1
+		return
+	}
+	if st.pinch_source != source || st.pinch_scale == 0 do return
+	flags, _ := endian.get_u32(b[FLAGS:], .Little)
+	if kind == XI_PINCH_END || flags & CANCELLED != 0 {
+		st.pinch_scale = 0
+		return
+	}
+	raw_scale, _ := endian.get_i32(b[SCALE:], .Little)
+	scale        := xi_fp1616_to_f32(raw_scale)
+	if scale <= 0 || scale == st.pinch_scale do return
+	ratio         := scale / st.pinch_scale
+	st.pinch_scale = scale
+	x, _    := endian.get_i32(b[EVENT_X:], .Little)
+	y, _    := endian.get_i32(b[EVENT_Y:], .Little)
+	mods, _ := endian.get_u32(b[EFFECTIVE_MODS:], .Little)
+	x11_push(w, {kind = .Scroll, scroll_source = .Finger, pinch_scale = ratio,
+			pos = {xi_fp1616_to_f32(x), xi_fp1616_to_f32(y)}, mods = x11_mods(u16(mods))})
+}
+
 // Handles an XCB_GE_GENERIC event belonging to XInput 2. Returns true when consumed.
 @(private)
 x11_xi_event :: proc(raw: ^Xcb_Generic_Event) -> bool {
 	if x11c.xi_opcode == 0 do return false
 	b := ([^]u8)(raw)
-	if b[1] != x11c.xi_opcode do return false
-	ev_type, _ := endian.get_u16(b[8:10], .Little)
+	EXTENSION :: 1
+	LENGTH :: 4
+	EVENT_TYPE :: 8
+	if b[EXTENSION] != x11c.xi_opcode do return false
+	ev_type, _ := endian.get_u16(b[EVENT_TYPE:EVENT_TYPE + size_of(u16)], .Little)
+	// XGE counts words after the wire header. XCB also stores full_sequence in memory.
+	len_words, _ := endian.get_u32(b[LENGTH:EVENT_TYPE], .Little)
+	total        := size_of(Xcb_Generic_Event) + int(len_words) * size_of(u32)
+	if ev_type >= XI_PINCH_BEGIN && ev_type <= XI_PINCH_END {
+		if x11c.xi_pinch { x11_xi_pinch(b[:total], ev_type) }
+		return true
+	}
 	if ev_type == XI_EVENT_HIERARCHY {
 		had := len(x11c.xi_pens) > 0
 		x11_xi_refresh_devices()
 		has := len(x11c.xi_pens) > 0
 		if had != has {
-			for w in collections.to_slice(&x11c.windows) { x11_xi_select(x11_state(w).id) }
+			for w in collections.to_slice(&x11c.windows) { x11_xi_select(x11_state(w).id, refresh = true) }
 
 			xcb.flush(x11c.c)
 		}
@@ -143,8 +218,6 @@ x11_xi_event :: proc(raw: ^Xcb_Generic_Event) -> bool {
 		if w.buttons_down == {} { x11_push(w, { kind = .Mouse_Leave }) }
 		return true
 	}
-	len_words, _ := endian.get_u32(b[4:8], .Little)
-	total        := 32 + int(len_words) * 4
 	if total < XI_DEVICE_EVENT_HEADER_BYTES do return true
 	sourceid, _ := endian.get_u16(b[56:58], .Little)
 	pen         := x11_xi_find_pen(sourceid)

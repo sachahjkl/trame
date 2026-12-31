@@ -67,6 +67,8 @@ A conflicting registration gives `Taken`. A reserved system shortcut or a key wi
 The low-level `platform.hotkey_register` returns false in both cases.
 
 `Ctrl` is physical Control, `Alt` is Option, and `Win` or `Super` is Command.
+Use `platform.key_text(hotkey)` for registered shortcuts. On Mac, Control–Shift–2 displays as `⌃⇧2` and Command–Shift–2 as `⇧⌘2`.
+Use `ui.chord_text` for application commands. Their Ctrl bindings display as Command on Mac.
 Printable keys use the keyboard layout at registration. Rebind the shortcuts after a layout change.
 Use a key other than Print Screen on macOS. The low-level API also accepts a temporary bare Escape, for scrolling capture.
 

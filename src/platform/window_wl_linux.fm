@@ -72,8 +72,9 @@ Wl_Conn :: struct {
 	toplevels:       collections.Array(Wl_Toplevel),
 	toplevel_serial: u64, // the last toplevel's id
 	pointer:         Wl_Proxy,
-	keyboard:        Wl_Proxy,
-	fd: i32,
+	pinch:    Wl_Pinch,
+	keyboard: Wl_Proxy,
+	fd:       i32,
 	output_scale:   i32, // integer buffer scale from wl_output (1, 2...)
 	output_px:      [2]i32, // the current output mode's pixel size (wl_output mode; 0 until one arrives)
 	last_preferred: u32, // the last preferred_scale a window got (120ths; 0: none yet): a new window opens near it
@@ -353,6 +354,13 @@ registry_global :: proc "c" (_: rawptr, _: Wl_Proxy, name: u32, iface: cstring, 
 	case "zxdg_decoration_manager_v1": wlc.decoration_manager = bind(name, &zxdg_decoration_manager_iface, 1, version)
 	case "zwp_text_input_manager_v3": wlc.ti_manager = bind(name, &zwp_ti_manager_iface, 1, version)
 	case "wp_cursor_shape_manager_v1": wlc.cursor_shape_manager = bind(name, &wp_cursor_shape_manager_iface, 1, version)
+	case "zwp_pointer_gestures_v1":
+		if wlc.pinch.manager == nil {
+			wl_pinch_tables(&wlc.pinch)
+			wlc.pinch.name    = name
+			wlc.pinch.manager = bind(name, &wlc.pinch.manager_iface, u32(wlc.pinch.manager_iface.version), version)
+			wl_pinch_attach()
+		}
 	case "xdg_toplevel_drag_manager_v1": wlc.toplevel_drag_manager = bind(name, &xdg_toplevel_drag_manager_iface, 1, version)
 	case "zwp_tablet_manager_v2": wlc.tablet_manager = bind(name, &zwp_tablet_manager_iface, 1, version)
 	case "wp_fractional_scale_manager_v1": wlc.fractional_manager = bind(name, &wp_fractional_manager_iface, 1, version)
@@ -373,6 +381,17 @@ registry_global :: proc "c" (_: rawptr, _: Wl_Proxy, name: u32, iface: cstring, 
 registry_global_remove :: proc "c" (_: rawptr, _: Wl_Proxy, name: u32) {
 	context = wl_ctx_real()
 	wl_output_remove(name)
+	if name == wlc.pinch.name && wlc.pinch.manager != nil {
+		wl_pinch_detach()
+		manager := wlc.pinch.manager
+		version := wl.proxy_get_version(manager)
+		if version >= WL_GESTURES_RELEASE_SINCE {
+			wl.proxy_marshal_flags(manager, WL_GESTURES_RELEASE, nil, version, WL_MARSHAL_FLAG_DESTROY)
+		} else {
+			wl.proxy_destroy(manager)
+		}
+		wlc.pinch = {}
+	}
 }
 
 ////////////////////////////////
@@ -449,7 +468,10 @@ seat_capabilities :: proc "c" (_: rawptr, seat: Wl_Proxy, caps: u32) {
 	if caps & WL_SEAT_POINTER != 0 && wlc.pointer == nil {
 		wlc.pointer = wl.proxy_marshal_flags(seat, WL_SEAT_GET_POINTER, wl.pointer_interface, wl.proxy_get_version(seat), 0, nil)
 		wl.proxy_add_listener(wlc.pointer, &pointer_listener, nil)
+		wl_pinch_attach()
 	} else if caps & WL_SEAT_POINTER == 0 && wlc.pointer != nil {
+		wl_pinch_detach()
+		wlc.pointer_surface = nil
 		if w := wlc.pointer_focus; w != nil { buttons_released(w, wlc.pointer_pos, wl_mods()); wl_push(w, { kind = .Mouse_Leave }) }
 		wlc.pointer_focus = nil
 		if wlc.cursor_shape_device != nil {
@@ -509,7 +531,8 @@ window_of_surface :: proc "contextless" (surface: Wl_Proxy) -> ^Window {
 
 @(private)
 ptr_enter :: proc "c" (_: rawptr, _: Wl_Proxy, serial: u32, surface: Wl_Proxy, sx, sy: Wl_Fixed) {
-	context = wl_ctx_real()
+	context         = wl_ctx_real()
+	wlc.pinch.scale = 0
 	wlc.pointer_focus   = window_of_surface(surface)
 	wlc.pointer_surface = surface
 	// (as ptr_motion: a click before any motion lands here)
@@ -521,7 +544,8 @@ ptr_enter :: proc "c" (_: rawptr, _: Wl_Proxy, serial: u32, surface: Wl_Proxy, s
 
 @(private)
 ptr_leave :: proc "c" (_: rawptr, _: Wl_Proxy, _: u32, _: Wl_Proxy) {
-	context = wl_ctx_real()
+	context         = wl_ctx_real()
+	wlc.pinch.scale = 0
 	if w := wlc.pointer_focus; w != nil {
 		buttons_released(w, wlc.pointer_pos, wl_mods()) // (the compositor took the pointer: the release will not come here)
 		wl_push(w, {kind = .Mouse_Leave})
@@ -1429,7 +1453,7 @@ wl_hide :: proc(w: ^Window) {
 	st := wl_state(w)
 	if st == nil || st.surface == nil do return
 	// what the seat keeps of the window: its leave may name a surface that is gone
-	if wlc.pointer_focus == w { wlc.pointer_focus = nil }
+	if wlc.pointer_focus == w { wlc.pointer_focus = nil; wlc.pointer_surface = nil; wlc.pinch.scale = 0 }
 	wl_tablet_forget_window(w)
 	if wlc.keyboard_focus == w { wlc.keyboard_focus = nil; wlc.key_repeat.held = false }
 	window_focus(w, false, {})
@@ -1447,7 +1471,7 @@ wl_destroy :: proc(w: ^Window) {
 	for x, i in collections.to_slice(&wlc.windows) { if x == w { collections.ordered_remove(&wlc.windows, i); break } }
 
 	// what the seat keeps of the window: the compositor's leave for it may still be on its way
-	if wlc.pointer_focus == w { wlc.pointer_focus = nil }
+	if wlc.pointer_focus == w { wlc.pointer_focus = nil; wlc.pointer_surface = nil; wlc.pinch.scale = 0 }
 	wl_tablet_forget_window(w)
 	if wlc.keyboard_focus == w { wlc.keyboard_focus = nil; wlc.key_repeat.held = false }
 	if wlc.dnd_window == w { wlc.dnd_window = nil }

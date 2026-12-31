@@ -10,6 +10,7 @@
 #import "../fsx"
 
 @(private = "file") FOLDER_WATCH_THREAD :: "trame folder watch"
+// Bound the delay before the worker checks requests and stop when no native changes are pending.
 @(private = "file") FOLDER_WATCH_IDLE_MS :: 50
 
 // A folder watch owned by the interface thread. Release it with folder_watch_stop.
@@ -33,7 +34,7 @@ Folder_Watch_Path :: struct {
 	dirty:      bool, // worker only; shared readers access only generation
 }
 
-@(private = "file")
+@(private)
 Folder_Watch_Paths :: struct {
 	refs:      int,
 	allocator: Allocator,
@@ -49,6 +50,13 @@ Folder_Watch_Report :: struct {
 	watch:   ^Folder_Watch,
 	active:  ^Folder_Watch_Paths,
 	changed: collections.Map(string, bool),
+}
+
+@(private)
+Folder_Watch_Source :: struct {
+	data: rawptr,
+	set:  proc(data: rawptr, paths: []string),
+	wait: proc(data: rawptr, idle_timeout_ms: i32) -> (changed: []string, closed: bool),
 }
 
 // Start on the State's interface thread. Nil means the request was refused.
@@ -192,29 +200,45 @@ folder_watch_run :: proc(data: rawptr) {
 	native: fsx.Watch
 	if !fsx.watch_open(&native) { failed = true; return }
 	defer fsx.watch_close(&native)
+	source := Folder_Watch_Source {
+		data = &native,
+		set  = proc(data: rawptr, paths: []string) { fsx.watch_set((^fsx.Watch)(data), paths) },
+		wait = proc(data: rawptr, idle_timeout_ms: i32) -> ([]string, bool) {
+			return fsx.watch_wait((^fsx.Watch)(data), idle_timeout_ms = idle_timeout_ms)
+		},
+	}
 	active: ^Folder_Watch_Paths
 	defer { folder_watch_paths_release(active) }
 
 	for folder_watch_running(watch) {
-		if wanted := intrinsics.atomic_exchange(&watch.wanted, nil); wanted != nil {
-			failed = !folder_watch_apply(&native, active, wanted)
-			folder_watch_paths_release(active)
-			active = wanted
-			if failed do return
-		}
-		changed, closed := fsx.watch_wait(&native, idle_timeout_ms = FOLDER_WATCH_IDLE_MS)
-		if closed { failed = true; return }
-		if intrinsics.atomic_load(&watch.stopping) do return
-		folder_watch_collect(active, changed)
-		if active != nil && active.dirty != 0 && !intrinsics.atomic_load(&watch.posted) {
-			if !folder_watch_publish(watch, active) do return
-		}
+		running: bool
+		running, failed = folder_watch_poll(watch, source, &active)
+		if !running do return
 		memory.free_all(context.temp_allocator)
 	}
 }
 
+@(private)
+folder_watch_poll :: proc(watch: ^Folder_Watch, source: Folder_Watch_Source, active_slot: ^^Folder_Watch_Paths) -> (running, failed: bool) {
+	active := active_slot^
+	if wanted := intrinsics.atomic_exchange(&watch.wanted, nil); wanted != nil {
+		applied := folder_watch_apply(source, active, wanted)
+		folder_watch_paths_release(active)
+		active, active_slot^ = wanted, wanted
+		if !applied do return false, true
+	}
+	changed, closed := source.wait(source.data, FOLDER_WATCH_IDLE_MS)
+	if closed do return false, true
+	if intrinsics.atomic_load(&watch.stopping) do return false, false
+	folder_watch_collect(active, changed)
+	if active != nil && active.dirty != 0 && !intrinsics.atomic_load(&watch.posted) {
+		return folder_watch_publish(watch, active), false
+	}
+	return true, false
+}
+
 @(private = "file")
-folder_watch_apply :: proc(native: ^fsx.Watch, active, wanted: ^Folder_Watch_Paths) -> bool {
+folder_watch_apply :: proc(source: Folder_Watch_Source, active, wanted: ^Folder_Watch_Paths) -> bool {
 	readded := false
 	kept    := wanted.kept[:0]
 	if active != nil {
@@ -236,12 +260,12 @@ folder_watch_apply :: proc(native: ^fsx.Watch, active, wanted: ^Folder_Watch_Pat
 	}
 	if readded {
 		// Native set keeps a watch on a path still in the list. Apply the removal first.
-		fsx.watch_set(native, kept)
-		changed, closed := fsx.watch_wait(native, idle_timeout_ms = 0)
+		source.set(source.data, kept)
+		changed, closed := source.wait(source.data, 0)
 		if closed do return false
 		folder_watch_collect(wanted, changed)
 	}
-	fsx.watch_set(native, wanted.paths[:wanted.count])
+	source.set(source.data, wanted.paths[:wanted.count])
 	return true
 }
 
@@ -318,7 +342,7 @@ folder_watch_report_free :: proc(data: rawptr) {
 	folder_watch_release(watch)
 }
 
-@(private = "file", nonblocking)
+@(private, nonblocking)
 folder_watch_paths_release :: proc(wanted: ^Folder_Watch_Paths) {
 	if wanted == nil || intrinsics.atomic_sub(&wanted.refs, 1) != 1 do return
 	allocator := wanted.allocator

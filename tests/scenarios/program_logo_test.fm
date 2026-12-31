@@ -7,6 +7,11 @@
 paint :: #import "trame:paint"
 #import "trame:testkit/session"
 #import "trame:ui"
+#import "trame:font"
+#import "trame:i18n"
+#import "trame:platform"
+#import "std:math"
+#import "std:strings"
 fmt :: #import "std:format"
 
 @(private = "file")
@@ -96,4 +101,122 @@ closest_native_logo_size_is_picked :: proc(t: ^testing.T) {
 	img := session.capture(s)
 	c   := session.pixel(img, int(b.rect.min.x) + 10, int(b.rect.min.y) + 10)
 	testing.expectf(t, c[1] > 200 && c[0] < 60 && c[2] < 60, "exact 20 px green logo picked over 16 px red: {}", fmt.to_string("[{}, {}, {}, {}]", c[0], c[1], c[2], c[3]))
+}
+
+@(test)
+permission_help_keeps_keyboard_access_and_drags_only_the_bundle :: proc(t: ^testing.T) {
+	// Leave room for both wrapped paragraphs at twice the normal text size.
+	window :: [320, 600]
+	// A single decoded image suffices to enable dragging at either size.
+	logo_side :: session.BASE_ROW_HEIGHT
+	Example :: struct {
+		file:        []u8,
+		bundle:      string,
+		permission:  platform.Permission,
+		size:        f32,
+		activations: int,
+	}
+	french, _ := i18n.load("fr", nil)
+	// Keep the catalogue alive until the session releases its boxes.
+	testing.cleanup(t, proc(data: rawptr) { i18n.destroy((^i18n.Language)(data)) }, french)
+	previous := i18n.current()
+	defer i18n.use(previous)
+	i18n.use(nil)
+	app := Example {file = logo_png(logo_side, {1, 0, 0, 1}), size = session.BASE_FONT_SIZE}
+	s := session.start(t, { size = window, user = &app, no_renderer = true, build = proc(s: ^session.Session) {
+				app := (^Example)(s.user)
+				if app.file != nil {
+					ui.set_logo(s.state, {app.file})
+					app.file = nil
+				}
+				if ui.style({ font_size = app.size }) {
+					ui.next({width = ui.fill(), height = ui.children_sum()})
+					if ui.column(id = "###help") {
+						if ui.permission_help(app.permission, app.bundle) { app.activations += 1 }
+					}
+				}
+			}})
+	session.wait_until(s, proc(s: ^session.Session) -> bool { return ui.logo_ready(s.state) }, "the logo decoded")
+
+	check_help :: proc(s: ^session.Session, app: ^Example) {
+		t := s.t
+		session.frame(s)
+		session.wait_idle(s)
+		button := session.get(s, "permission_settings")
+		label  := session.get(s, "t", button)
+		icon   := session.find(s, "permission_app")
+		hint   := session.get(s, "permission_instructions").last
+		testing.expect_value(t, icon != nil, app.bundle != "")
+		if icon != nil {
+			testing.expect(t, icon.rect.min.y >= button.rect.max.y && icon.rect.max.x <= hint.rect.min.x)
+		}
+		testing.expect(t, strings.contains(hint.text, "+"))
+		testing.expect_value(t, label.text, ui.permission_settings_label(app.permission))
+		testing.expect(t, button.rect.min.x >= 0 && button.rect.max.x <= f32(window.x))
+		testing.expect(t, label.rect.min.x >= button.rect.min.x && label.rect.max.x <= button.rect.max.x)
+		testing.expect(t, label.rect.min.y >= button.rect.min.y && label.rect.max.y <= button.rect.max.y)
+		testing.expect(t, hint.rect.min.y >= button.rect.max.y && hint.rect.max.y <= f32(window.y))
+		testing.expect(t, hint.rect.max.x <= f32(window.x))
+
+		for box in ([2]^ui.Box { label, hint }) {
+			testing.expect_value(t, box.font_size, app.size)
+			testing.expect(t, .Text_Wrap in box.flags && .No_Text_Trunc in box.flags)
+			room        := box.size.x - 2 * box.text_pad
+			ranges      := ui.wrap_lines(box.font, app.size, box.text, room)
+			line_height := math.ceiling(font.metrics(s.state.fonts, box.font, app.size).line_height)
+			testing.expect(t, box.size.y >= line_height * f32(len(ranges)))
+
+			for span in ranges {
+				line := box.text[span.x:span.y]
+				testing.expectf(t, ui.text_width(box.font, app.size, line) <= room, "line {} exceeds {} px", line, room)
+				if span.y < len(box.text) { testing.expectf(t, box.text[span.y] == ' ', "split word after {}", line) }
+			}
+		}
+
+		// Adding the icon must leave the button focused without another Tab.
+		if icon == nil { session.key(s, .Tab) }
+		testing.expect_value(t, session.focused_name(s), "permission_settings")
+		before := app.activations
+		session.key(s, .Return)
+		testing.expect_value(t, app.activations, before + 1)
+	}
+
+	english := ui.permission_settings_label(.Screen_Recording)
+
+	for language in ([2]^i18n.Language { nil, french }) {
+		i18n.use(language)
+		testing.expect_value(t, ui.permission_settings_label(.Screen_Recording) == english, language == nil)
+		testing.expect(t, ui.permission_settings_label(.Screen_Recording) != ui.permission_settings_label(.Accessibility))
+
+		for permission in ([2]platform.Permission { .Accessibility, .Screen_Recording }) {
+			app.permission = permission
+
+			for size in ([2]f32 { session.BASE_FONT_SIZE, 2 * session.BASE_FONT_SIZE }) {
+				app.size   = size
+				app.bundle = ""
+				check_help(s, &app)
+				app.bundle = "/Users/Test/My Apps/Cliché.app"
+				check_help(s, &app)
+			}
+		}
+	}
+
+	session.wait_idle(s)
+	from := session.center(session.get(s, "permission_app"))
+	// Crossing the button exceeds the drag threshold and must not press it.
+	before := app.activations
+	session.drag(s, from, session.center(session.get(s, "permission_settings")))
+	drag := &s.state.permission_drag
+	if testing.expect_value(t, drag.recorded.count, 1) { testing.expect_value(t, drag.recorded.data[0], app.bundle) }
+	testing.expect_value(t, app.activations, before)
+	testing.expect_value(t, session.focused_name(s), "permission_settings")
+	session.key(s, .Return)
+	testing.expect_value(t, app.activations, before + 1)
+	// Replacing the permission must not redirect a pending keyboard action.
+	session.click(s, "permission_settings")
+	prior         := app.activations
+	app.permission = .Accessibility
+	session.frame(s)
+	session.key(s, .Return)
+	testing.expect_value(t, app.activations, prior)
 }
