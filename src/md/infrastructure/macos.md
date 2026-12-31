@@ -52,7 +52,8 @@ published bundle, verifying its signature and launching its display check from t
 
 After each refusal and the accepted exchange, reopen the installed path through `setup.launch`.
 Give each launch its own private profile and challenge. The reopened process reports its mapped executable,
-bundle identifier, version, parent and received challenge. The new Hello reports only after its display check.
+bundle identifier, version, parent and received challenge. The new Hello reports only after its display check
+and window teardown. A failure during shutdown must not leave a successful report.
 Keep the launcher alive during verification so a direct child cannot masquerade as a LaunchServices start.
 An explicit open of the installed copy also needs its visible-window marker and a normal exit.
 

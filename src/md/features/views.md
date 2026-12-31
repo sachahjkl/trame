@@ -8,6 +8,8 @@ An internal window with the square option keeps all four corners square.
 An external window can use its header tools as a tab strip. Keep the system caption and window buttons.
 Use the same baseline as an attached strip. A dark dialog header separates a tab from its content.
 Only the visible title gives way. The window and its accessibility tree still identify the view.
+On macOS, the first layout must use the owner's font and the detached window's backing scale.
+Check the native button frames after AppKit applies the header center. A queued center alone cannot prove placement.
 
 When screen positions are unknown, an external panel's dedicated grip normally starts Trame's native drag.
 A program with its own drag can take over this grip. Pass its signal on every build so the program can track
