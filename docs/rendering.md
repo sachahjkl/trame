@@ -380,6 +380,13 @@ region covers and the pixels of the whole frame, and whether a region is in effe
 
 ## Frame statistics and GPU profiling
 
+`render.submitted_frames(&r)` counts final GPU submissions for the active window or offscreen target.
+Read it before and after `frame_end` inside the same `surface_scope`. Each target starts at zero.
+An offscreen clear counts. CPU frames, uploads, intermediate flushes and skipped frames without rendering do not count.
+If the window cannot acquire a back buffer, an intermediate image alone does not count.
+A rejected presentation leaves the count unchanged after submission. The count guarantees neither GPU completion nor display.
+Use `render.present_totals(&r)` for presentation and display statistics.
+
 `render.frame_stats(&r)` returns `render.Frame_Stats` for the last `frame_submit`: instance counts (`insts`, `insts_uploaded`, `slug_insts`, `opaque_insts`), polygon clip vertices (`clip_points`), draw batches and draw calls, and upload traffic in bytes (`inst_bytes`, `table_bytes`, `const_bytes`, `upload_bytes`).
 
 On Metal, build with `-D TRAME_FRAME_TIMINGS=true` to sample CPU recording costs.

@@ -395,6 +395,22 @@ differs:
   presents DXGI queued are done too. A resize, a destroy and a recovery go through it, a lost renderer included: a
   simulated loss leaves the GPU running. Only a device the system removed has nothing to wait for.
 
+## Counting submitted frames
+
+Tower uses `--frames=N` to stop after N GPU frames on its own target. A CPU startup frame or another
+window on the same device must not consume that budget. Keep the count in `Window_Target` across surface exchanges.
+
+Count the final queue submission once, including an offscreen clear. Uploads and intermediate flushes can
+advance a device serial without finishing a frame. An unchanged frame can flush unrelated work.
+For a window, count the commands that write the swap image. For an offscreen target, count the final
+commands that render its image. A failed acquisition can still flush intermediate work.
+Use Vulkan queue success, Direct3D 12 execution of the command list before the fence signal, or Metal's
+frame command commit. A later presentation failure leaves the count intact. Completion and display require separate evidence.
+
+The offscreen test exercises Metal in the AppKit plan and Vulkan on Linux. On Windows the default test
+requires Direct3D 12 on WARP. A silent switch to Vulkan leaves the Direct3D 12 submission path untested.
+Run the Vulkan-only Windows configuration to check Vulkan there.
+
 ## Refused
 
 - **SDL's GPU API.** It would take the same SPIR-V and DXIL, but it wants an `SDL_Window` over our own windows, and it

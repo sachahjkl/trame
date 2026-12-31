@@ -1,0 +1,93 @@
+#module render
+
+#import "std:testing"
+#import "std:memory"
+
+@(test)
+submitted_frames_follow_the_active_target :: proc(t: ^testing.T) {
+	r: Renderer
+	s: Surface
+	s.valid = true
+	r.lost  = true // Exchange targets without creating a device or refreshing their resources.
+	#if HAS_D3D12 {
+		r.backend = .D3D12
+	} else #if HAS_VULKAN {
+		backing: Vk_Window
+		s.vk_backing = &backing
+		r.backend    = .Vulkan
+	} else {
+		r.backend = .Metal
+	}
+	r.submitted_frames = 1 // Only the original target has submitted a frame.
+	{
+		surface_scope(&r, &s)
+		testing.expect_value(t, submitted_frames(&r), 0)
+	}
+	testing.expect_value(t, submitted_frames(&r), 1)
+}
+
+@(test)
+submitted_frames_count_only_final_gpu_work :: proc(t: ^testing.T) {
+	// One pixel suffices to record a real clear without opening a window.
+	SIZE :: [2]int {1, 1}
+	r: Renderer
+	if !testing.expect(t, init_offscreen(&r, SIZE, software = !HAS_METAL), "offscreen device") do return
+	defer destroy(&r)
+	#if HAS_D3D12 {
+		// The Windows test runner supplies WARP. A fallback repeats the Vulkan test.
+		testing.expect_value(t, renderer_backend(&r), Backend.D3D12)
+		testing.expect(t, adapter_info(&r).software, "Direct3D 12 software adapter")
+	} else #if HAS_VULKAN {
+		testing.expect_value(t, renderer_backend(&r), Backend.Vulkan)
+	} else {
+		testing.expect_value(t, renderer_backend(&r), Backend.Metal)
+	}
+	testing.expect_value(t, submitted_frames(&r), 0)
+	frame_begin(&r, {})
+	frame_end(&r)
+	testing.expect_value(t, submitted_frames(&r), 1)
+	presents, _, _ := present_totals(&r)
+	testing.expect_value(t, presents, 0)
+
+	frame_begin(&r, {})
+	#if HAS_METAL {
+		r.hidden = true // Refuse the frame before commit.
+	} else {
+		// The empty region leaves the first image intact, even if the backend flushes its tables.
+		set_partial_redraw(&r, true)
+		damage_begin(&r)
+		frame_submit(&r, {})
+		testing.expect(t, r.damage.skip_present, "unchanged image")
+	}
+	frame_end(&r)
+	testing.expect_value(t, submitted_frames(&r), 1)
+	r.hidden = false
+	frame_begin(&r, {})
+	frame_end(&r)
+	testing.expect_value(t, submitted_frames(&r), 2)
+
+	#if !HAS_METAL {
+		// Readback forces an intermediate flush. Only an unrelated upload remains for frame_end.
+		frame_begin(&r, {})
+		damage_begin(&r)
+		damage_add(&r, {0, 0, i32(SIZE.x), i32(SIZE.y)})
+		frame_submit(&r, {})
+		pixels := read_pixels(&r)
+		defer memory.free(pixels, context.allocator)
+		if !testing.expect(t, len(pixels) > 0, "readback completed") do return
+		testing.expect_value(t, submitted_frames(&r), 2)
+		texture := create_texture_rgba(&r, SIZE.x, SIZE.y, mips = false)
+		if !testing.expect(t, texture != 0, "upload destination") do return
+		defer destroy_texture(&r, texture)
+		update_texture_rgba(&r, texture, 0, 0, SIZE.x, SIZE.y, pixels)
+		frame_end(&r)
+		testing.expect_value(t, submitted_frames(&r), 2)
+	}
+
+	// Losing the device after recording must not count an unsubmitted command.
+	frame_begin(&r, {})
+	frame_submit(&r, {})
+	simulate_device_loss(&r)
+	frame_end(&r)
+	testing.expect_value(t, submitted_frames(&r), 2)
+}
