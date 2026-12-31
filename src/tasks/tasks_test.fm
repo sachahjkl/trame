@@ -251,8 +251,103 @@ task_ownership_drain_runs_ring_priorities_and_timers :: proc(t: ^testing.T) {
 }
 
 @(test)
+task_ownership_drop_callbacks_reenter_after_detachment :: proc(t: ^testing.T) {
+	Probe :: struct {
+		pool: ^Pool,
+		entered, resume, late_done: sync.Sema,
+		dropped, unlocked, detached, refused, fallback, ran: int,
+	}
+	Entry :: struct { probe: ^Probe, drops: int }
+	hold_worker :: proc(data: rawptr) {
+		probe := (^Probe)(data)
+		sync.sema_post(&probe.entered)
+		_ = sync.sema_wait_with_timeout(&probe.resume, WAIT)
+	}
+
+	run :: proc(data: rawptr) { (^Entry)(data).probe.ran += 1 }
+
+	drop :: proc(data: rawptr) {
+		entry         := (^Entry)(data)
+		probe         := entry.probe
+		entry.drops   += 1
+		probe.dropped += 1
+		// Fail without deadlocking if stop calls back while it still owns the mutex.
+		if !sync.mutex_try_lock(&probe.pool.lock) do return
+		no_reservations := probe.pool.reserved_ready == nil && !reserved_available(probe.pool)
+		sync.mutex_unlock(&probe.pool.lock)
+		probe.unlocked += 1
+		observed       := counts(probe.pool)
+		if no_reservations && observed.ready == 0 && observed.timed == 0 && observed.running == 1 { probe.detached += 1 }
+		if !add(probe.pool, run, entry) { probe.refused += 1 }
+	}
+
+	fallback :: proc(data: rawptr) {
+		probe := (^Entry)(data).probe
+		probe.fallback += 1
+		drop(data)
+		sync.sema_post(&probe.late_done)
+	}
+	pool: Pool
+	probe := Probe {pool = &pool}
+	entries: [6]Entry
+
+	for &entry in entries { entry.probe = &probe }
+
+	first  := Reserved_Submission {work = run, on_drop = drop, data = &entries[0]}
+	second := Reserved_Submission {work = run, on_drop = drop, data = &entries[1]}
+	start(&pool, {threads = 1, submission_capacity = 2})
+	defer {
+		sync.sema_post(&probe.resume)
+		_ = stop(&pool, bound = WAIT)
+	}
+	if !testing.expect(t, add(&pool, hold_worker, &probe)) do return
+	if !testing.expect(t, sync.sema_wait_with_timeout(&probe.entered, WAIT)) do return
+
+	// Put one reservation in each list. Leave normal work in the ready queue, timer list and ring.
+	// The worker cannot take any of it before stop.
+	seed := Reserved_Submission { work = proc(_: rawptr) {} }
+	testing.expect(t, submit_reserved(&pool, &first))
+	testing.expect(t, submit_reserved(&pool, &seed))
+	sync.mutex_lock(&pool.lock)
+	taken := reserved_take(&pool)
+	sync.mutex_unlock(&pool.lock)
+	if !testing.expect(t, taken.work == seed.work) do return
+	taken.work(taken.data)
+	testing.expect(t, submit_reserved(&pool, &second))
+	testing.expect(t, add(&pool, run, &entries[2], {on_drop = drop}))
+	testing.expect(t, add(&pool, run, &entries[3], {after_ms = 1, on_drop = drop}))
+	testing.expect(t, submit(&pool, run, &entries[4], {on_drop = drop}))
+	// Pause a second producer before publishing its slot. Only the worker will see the late publication.
+	head := intrinsics.atomic_load(&pool.submission_head)
+	intrinsics.atomic_store(&pool.submission_head, head + 1)
+	slot     := &pool.submissions[head % u64(len(pool.submissions))]
+	slot.item = {work = run, data = &entries[5]}
+	testing.expect(t, !stop(&pool, fallback, bound = time.Millisecond))
+	testing.expect_value(t, probe.dropped, 5)
+	testing.expect_value(t, probe.unlocked, 5)
+	testing.expect_value(t, probe.detached, 5)
+	testing.expect_value(t, probe.refused, 5)
+	testing.expect_value(t, probe.fallback, 0)
+	testing.expect_value(t, probe.ran, 0)
+	testing.expect(t, !reserved_available(&pool))
+
+	intrinsics.atomic_store(&slot.ready, true)
+	sync.sema_post(&probe.resume)
+	testing.expect(t, sync.sema_wait_with_timeout(&probe.late_done, WAIT))
+	if !testing.expect(t, stop(&pool, bound = WAIT)) do return
+	testing.expect_value(t, probe.dropped, 6)
+	testing.expect_value(t, probe.unlocked, 6)
+	testing.expect_value(t, probe.detached, 6)
+	testing.expect_value(t, probe.refused, 6)
+	testing.expect_value(t, probe.fallback, 1)
+	testing.expect_value(t, probe.ran, 0)
+
+	for entry in entries { testing.expect_value(t, entry.drops, 1) }
+}
+
+@(test)
 task_ownership_discard_passes_the_job_record_to_fallback :: proc(t: ^testing.T) {
-	Job_Data :: struct { ran, dropped, settled: bool, found: ^Job }
+	Job_Data :: struct { ran, dropped, settled, refused_stop: bool, found: ^Job }
 	work :: proc(data: rawptr) { (^Job_Data)(data).ran = true }
 
 	wrong_drop :: proc(_: rawptr) { panic("job_ask must ignore on_drop") }
@@ -263,6 +358,9 @@ task_ownership_discard_passes_the_job_record_to_fallback :: proc(t: ^testing.T) 
 		result.found = job
 		result.dropped = true
 		result.settled = !job.queued
+		if !sync.mutex_try_lock(&job.pool.lock) do return
+		sync.mutex_unlock(&job.pool.lock)
+		result.refused_stop = !stop(job.pool)
 	}
 	result: Job_Data
 	job := Job {.work, data = &result}
@@ -273,6 +371,7 @@ task_ownership_discard_passes_the_job_record_to_fallback :: proc(t: ^testing.T) 
 	testing.expect(t, job_busy(&pool, &job))
 	testing.expect(t, stop(&pool, fallback))
 	testing.expect(t, result.found == &job && result.dropped && result.settled && !result.ran)
+	testing.expect(t, result.refused_stop)
 	testing.expect(t, !job_busy(&pool, &job))
 	next: Pool
 	start(&next, {})

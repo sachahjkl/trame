@@ -69,15 +69,45 @@ Item :: struct { work: Work, data: rawptr, due_ms: i64, priority: ^Priority, on_
 
 @(private)
 drop_item :: proc(item: Item, lost: Work) {
-	if item.is_job { (^Job)(item.data).queued = false }
 	if item.on_drop != nil { item.on_drop(item.data) }
 	else { lost(item.data) }
+}
+
+// Clear job flags while the queue still owns them. Only the stop can see the detached array.
+@(private)
+detach_items :: proc(queue: ^collections.Array(Item)) -> collections.Array(Item) {
+	items := queue^
+	queue^ = {}
+
+	for item in collections.to_slice(&items) {
+		if item.is_job { (^Job)(item.data).queued = false }
+	}
+
+	return items
+}
+
+@(private)
+drop_items :: proc(items: collections.Array(Item), lost: Work) {
+	items := items
+
+	for item in collections.to_slice(&items) { drop_item(item, lost) }
+
+	collections.destroy(&items)
 }
 
 @(private)
 Submission :: struct {
 	item:  Item,
 	ready: bool,
+}
+
+// The producer owns the node until submission succeeds. The pool owns it until work or on_drop starts.
+// Either callback can release or reuse the node. Keep work and data valid until that callback.
+// Drop callbacks run after the pool releases the node and its lock.
+Reserved_Submission :: struct {
+	work, on_drop: Work,
+	data: rawptr,
+	next: ^Reserved_Submission,
 }
 
 @(private) SUBMISSION_CLOSED :: u64(1) << 63
@@ -97,16 +127,20 @@ Pool :: struct {
 	extras:   int, // threads added that run
 	moved:    time.Monotonic_Instant, // the last time a thread took or ended a work
 	stopping: bool,
-	alive:    int, // worker threads not ended (a bounded stop waits for 0)
-	looks:    int, // times a thread looked at what is due (a test sees that it looked)
-	origin:   time.Monotonic_Instant,
-	watch:    ^thread.Thread, // starts the threads added (nil: the pool does not grow)
+	stop_active: bool, // a stop still owns detached work or worker handles
+	alive:       int, // worker threads not ended (a bounded stop waits for 0)
+	looks:       int, // times a thread looked at what is due (a test sees that it looked)
+	origin:      time.Monotonic_Instant,
+	watch:       ^thread.Thread, // starts the threads added (nil: the pool does not grow)
 	watch_wake:  sync.Cond, // the stop, for the watcher (its own: a signal for a work must reach a worker)
 	submissions: []Submission,
 	submission_allocator: Allocator,
 	submission_head, submission_tail: u64,
 	submission_polling: bool, // protected by lock
 	submission_lost:    Work,
+	reserved_head:      Atomic(^Reserved_Submission),
+	reserved_ready:     ^Reserved_Submission,
+	reserved_closed:    Reserved_Submission,
 }
 
 // How much work and how many threads a pool has now (counts).
@@ -132,6 +166,7 @@ start :: proc(p: ^Pool, o: Pool_Options) {
 	if p.alive == 0 {
 		p.stopping = true
 		intrinsics.atomic_or(&p.submission_head, SUBMISSION_CLOSED)
+		p.reserved_head.store(&p.reserved_closed, .Release)
 		return
 	}
 	if o.grow > 0 { p.watch = thread.create_and_start_with_poly_data(p, watcher, context) }
@@ -183,12 +218,47 @@ try_submit :: proc(p: ^Pool, work: Work, data: rawptr, o: Add_Options = {}) -> S
 	return .Accepted
 }
 
-@(private)
-submissions_pending :: proc(p: ^Pool) -> bool {
-	return intrinsics.atomic_load(&p.submission_head) & ~SUBMISSION_CLOSED != p.submission_tail
+// Publish a caller-owned reservation independently of ring space. Use the pool's existing ingress pass.
+// False leaves the node with the caller. Do not submit a node already owned by a pool.
+@(nonblocking)
+submit_reserved :: proc(p: ^Pool, node: ^Reserved_Submission) -> bool {
+	if node == nil || node.work == nil || !reserved_available(p) do return false
+	head := p.reserved_head.load(.Acquire)
+
+	for head != &p.reserved_closed {
+		node.next = head
+		previous, claimed := p.reserved_head.compare_exchange(head, node, .Acq_Rel, .Acquire)
+		if claimed do return true
+		head = previous
+	}
+
+	return false
 }
 
-// Workers admit a bounded batch under the pool lock. A reserved but unpublished slot keeps the pool busy.
+// Report whether this pool can accept a reservation. The pool can still close before submission.
+@(nonblocking)
+reserved_available :: proc(p: ^Pool) -> bool {
+	return p != nil && p.o.threads > 0 && p.o.submission_capacity > 0 && p.reserved_head.load(.Acquire) != &p.reserved_closed
+}
+
+@(private)
+reserved_take :: proc(p: ^Pool) -> Item {
+	if p.reserved_ready == nil && !p.stopping { p.reserved_ready = p.reserved_head.exchange(nil, .Acq_Rel) }
+	node := p.reserved_ready
+	if node == nil do return {}
+	p.reserved_ready = node.next
+	return {work = node.work, data = node.data, on_drop = node.on_drop}
+}
+
+@(private)
+submissions_pending :: proc(p: ^Pool) -> bool {
+	head := p.reserved_head.load(.Acquire)
+	return intrinsics.atomic_load(&p.submission_head) & ~SUBMISSION_CLOSED != p.submission_tail ||
+	p.reserved_ready != nil || (head != nil && head != &p.reserved_closed)
+}
+
+// Admit a bounded batch under the pool lock. A reserved but unpublished slot keeps the pool busy.
+// During a discard, return a published item to the caller for disposal outside the lock.
 @(private)
 submissions_admit :: proc(p: ^Pool, direct: ^Item = nil) {
 	head := intrinsics.atomic_load(&p.submission_head) & ~SUBMISSION_CLOSED
@@ -198,7 +268,8 @@ submissions_admit :: proc(p: ^Pool, direct: ^Item = nil) {
 		if !intrinsics.atomic_load(&slot.ready) do break
 		item := slot.item
 		if p.submission_lost != nil {
-			drop_item(item, p.submission_lost)
+			if direct == nil do break
+			direct^ = item
 		} else if !queue(p, item, item.due_ms < 0) {
 			// A watcher cannot run work. A worker first drains any older ready items.
 			if direct == nil || p.ready.count != 0 do break
@@ -247,35 +318,72 @@ poke :: proc(p: ^Pool) {
 pump :: proc(p: ^Pool, all_timed: bool = false) -> (ran: int) {
 	for {
 		sync.mutex_lock(&p.lock)
-		it, _ := next_item(p, all_timed)
+		it, _, lost := next_item(p, all_timed)
 		sync.mutex_unlock(&p.lock)
 		if it.work == nil do return
-		it.work(it.data)
-		ran += 1
+		if lost != nil {
+			drop_item(it, lost)
+		} else {
+			it.work(it.data)
+			ran += 1
+		}
 	}
 }
 
 // Without `lost`, drain waiting work, including timers. With `lost`, discard waiting work using its own callback or
 // this fallback. The first non-nil fallback also applies to ring slots published after closure. `bound` limits the
-// wait for workers. If the wait expires, a later stop can join them.
+// wait for workers. If it expires or another stop is active, a later stop can join them.
 stop :: proc(p: ^Pool, lost: Work = nil, bound: time.Duration = 0) -> (all: bool) {
 	sync.mutex_lock(&p.lock)
+	if p.stop_active { sync.mutex_unlock(&p.lock); return false }
+	p.stop_active = true
+	defer {
+		sync.mutex_lock(&p.lock)
+		p.stop_active = false
+		sync.mutex_unlock(&p.lock)
+	}
 	intrinsics.atomic_or(&p.submission_head, SUBMISSION_CLOSED)
+	if !p.stopping {
+		head := p.reserved_head.exchange(&p.reserved_closed, .Acq_Rel)
+
+		for head != nil {
+			next := head.next
+			head.next, p.reserved_ready = p.reserved_ready, head
+			head = next
+		}
+	}
 	if p.submission_lost == nil { p.submission_lost = lost }
+	discard   := p.submission_lost
 	p.stopping = true
-	if p.submission_lost != nil {
-		for it in collections.to_slice(&p.ready) { drop_item(it, p.submission_lost) }
-
-		for it in collections.to_slice(&p.timed) { drop_item(it, p.submission_lost) }
-
-		collections.clear(&p.ready)
-		collections.clear(&p.timed)
+	ready, timed: collections.Array(Item)
+	reserved: ^Reserved_Submission
+	if discard != nil {
+		ready, timed = detach_items(&p.ready), detach_items(&p.timed)
+		reserved, p.reserved_ready = p.reserved_ready, nil
 		p.promotable = 0
-		submissions_admit(p)
 	}
 	sync.cond_broadcast(&p.changed)
 	sync.cond_broadcast(&p.watch_wake)
 	sync.mutex_unlock(&p.lock)
+	if discard != nil {
+		drop_items(ready, discard)
+		drop_items(timed, discard)
+
+		for {
+			item: Item
+			sync.mutex_lock(&p.lock)
+			submissions_admit(p, &item)
+			sync.mutex_unlock(&p.lock)
+			if item.work == nil do break
+			drop_item(item, discard)
+		}
+
+		for reserved != nil {
+			node    := reserved
+			reserved = node.next
+			drop_item({work = node.work, data = node.data, on_drop = node.on_drop}, discard)
+		}
+	}
 	if p.watch != nil { thread.join(p.watch); thread.destroy(p.watch); p.watch = nil }
 	if bound > 0 {
 		// (a work that hangs holds its thread for good: its thread and the pool's memory are left to the process's end)
@@ -438,9 +546,11 @@ now :: proc(p: ^Pool) -> i64 {
 
 // Keep accepted work in its original storage until a worker or the ready queue owns it.
 @(private)
-next_item :: proc(p: ^Pool, all: bool) -> (item: Item, soonest: i64) {
+next_item :: proc(p: ^Pool, all: bool) -> (item: Item, soonest: i64, lost: Work) {
+	item = reserved_take(p)
+	if item.work != nil do return item, -1, nil
 	submissions_admit(p, &item)
-	if item.work != nil do return item, -1
+	if item.work != nil do return item, -1, p.submission_lost
 	t      := now(p)
 	soonest = -1
 
@@ -459,12 +569,12 @@ next_item :: proc(p: ^Pool, all: bool) -> (item: Item, soonest: i64) {
 		if !queue(p, it, false) {
 			if p.ready.count > 0 do break
 			collections.unordered_remove(&p.timed, at)
-			return it, -1
+			return it, -1, nil
 		}
 		collections.unordered_remove(&p.timed, at)
 	}
 
-	if p.ready.count > 0 do return take_ready(p), -1
+	if p.ready.count > 0 do return take_ready(p), -1, nil
 
 	for it in collections.to_slice(&p.timed) { if soonest < 0 || it.due_ms < soonest { soonest = it.due_ms } }
 
@@ -485,8 +595,8 @@ work_loop :: proc(p: ^Pool, extra: bool) {
 	sync.mutex_lock(&p.lock)
 
 	for {
-		it, soonest := next_item(p, false)
-		p.looks     += 1
+		it, soonest, lost := next_item(p, false)
+		p.looks += 1
 		sync.cond_broadcast(&p.rested)
 		if it.work != nil {
 			if p.waiting > 0 && len(p.submissions) > 0 && (!p.submission_polling || p.ready.count > 0) {
@@ -495,7 +605,8 @@ work_loop :: proc(p: ^Pool, extra: bool) {
 			p.running += 1
 			p.moved    = time.monotonic_now()
 			sync.mutex_unlock(&p.lock)
-			it.work(it.data)
+			if lost != nil { drop_item(it, lost) }
+			else { it.work(it.data) }
 			memory.growing_arena_clear(&temp)
 			sync.mutex_lock(&p.lock)
 			p.running -= 1

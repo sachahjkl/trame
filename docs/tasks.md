@@ -17,31 +17,54 @@ the callback, even between frames. If a test already built a frame, use `testkit
 ## ui.task: the work there, the result here
 
 ```formula
-Save :: struct { path: string, text: string, ok: bool }
-
-save_work :: proc(d: rawptr) {                         // on a thread of the chores
-	s := (^Save)(d)
-	s.ok = os.write_entire_file(s.path, s.text) == nil
+Probe :: struct {
+	path: string,
+	result: ^bool,
+	found: bool,
 }
-save_done :: proc(d: rawptr, word: u64) {              // on the interface's thread, at the start of a build
-	s := (^Save)(d)
-	if !s.ok { ui.announce(&app.announcer, .Bad, "Not saved") }
-	free(s)
-}
-save_lost :: proc(d: rawptr) { free((^Save)(d)) }     // the State was destroyed meanwhile: done does not run
 
-ui.task(&app.ui, save_work, save_done, new_clone(Save{path = path, text = text}), save_lost)
+probe_free :: proc(data: rawptr) {
+	job := (^Probe)(data)
+	memory.free(job.path, os.heap_allocator())
+	memory.free(job, os.heap_allocator())
+}
+
+probe_file :: proc(state: ^ui.State, path: string, result: ^bool) -> bool {
+	heap := os.heap_allocator()
+	job := memory.new(Probe, heap) or_else nil
+	if job == nil do return false
+	job.path = strings.clone(path, heap) or { memory.free(job, heap); return false }
+	job.result = result
+	work :: proc(data: rawptr) {
+		job := (^Probe)(data)
+		job.found = os.exists(job.path)
+	}
+	done :: proc(data: rawptr, _: u64) {
+		job := (^Probe)(data)
+		job.result^ = job.found
+		probe_free(job)
+	}
+	return ui.task(state, work, done, job, probe_free)
+}
 ```
 
 | Procedure | |
 |---|---|
-| `task(s, work, done, data, lost = nil)` | Submit `work(data)` to the chores. `done(data, 0)` runs on the interface thread at the start of the State's next build. If submission fails or the State closes before delivery, `lost(data)` runs instead. When `done` is nil, the job posts no result. |
+| `task(s, work, done, data, lost = nil)` | Call on the interface thread. The worker runs `work(data)`. At a later build, the interface thread runs `done(data, 0)`. On refusal or loss, `lost(data)` runs instead. When `done` is nil, the worker posts no result. |
 | `chore_submit(work, data, options = {})` | Submit immediate work without posting a result. False leaves ownership of `data` with the caller. The submission ring can be full, disabled or closed. |
-| `chores()` | Get or start the program's pool. `ui.init` starts it before the first build. If the pool is stopping or allocation fails, the call returns `nil`. |
-| `chores_stop(bound = CHORES_STOP_BOUND)` | Close submissions, drain accepted work and join the workers. False means a worker exceeded the time limit. A later `chores()` starts a new pool. |
+| `chores()` | Get or start the process pool. `ui.init` starts it before the first build. During a stop it returns the stopping pool, which refuses submissions. Allocation failure can return nil. |
+| `chores_stop(bound = CHORES_STOP_BOUND)` | At application shutdown, close submissions, drain work and join the workers. A timeout returns false and does not interrupt work. After the stop returns, the next call to `chores()` can start a new pool. |
 
-Allocate the data on a heap that the worker can use. Keep it alive until `done` or `lost` runs.
+Give the job its own inputs and use an allocator that supports the threads involved.
+Keep the result destination alive until delivery, or close delivery before freeing it.
+The worker and `lost` must not use that destination. In the example, only `done` uses `result`.
 If `ui.task` returns false, it has already called `lost` when supplied. Do not free the same data again.
+If `done` is nil, release the job's data from `work` on success and from `lost` if work never starts.
+Use `lost` for refused submissions, tasks discarded by the pool, and replies that cannot reach the State.
+It can run on the submitting thread, a worker or the thread that discards replies.
+
+Stop the chores only at application shutdown. Closing one window must not wait for the process pool.
+If the application uses the [portable shutdown budget](getting-started.md#shutdown), let that budget cover the drain.
 
 A thread of the program's own (a reader that lives as long as a child, [terminal.md](terminal.md)) posts through a link:
 
@@ -88,6 +111,8 @@ Keep one zero-initialised `ui.Task_Slot` per purpose. Call `ui.task_latest` on t
 ui.task_latest(&app.main.state, &app.project_read, work, done, job, load_project_job_free, urgent = true)
 ```
 
+The slot and request share a ticket. The worker borrows the ticket and job data. It does not borrow the slot.
+Trame checks the ticket before work and at delivery, so an already queued answer can lose its right to deliver.
 Only the latest answer reaches `done`. Call `ui.task_cancel(&app.project_read)` before freeing the owner.
 Do not copy a live slot. Cancellation can skip pending work. It does not interrupt a running call or undo a write.
 Use `urgent` for visible results. It moves the job ahead of queued work.
@@ -196,8 +221,9 @@ dark (`platform.dark_mode_preferred`, read by `host_open`, then told by the port
 
 ## trame:tasks: pools and jobs
 
-After `add` or `submit` returns true, or `try_submit` returns `.Accepted`, the pool owns the work. If the ready queue cannot grow, a worker can take
-the work directly from the submission ring or the timer list. The work runs once unless `stop` discards it.
+After `add` or `submit` returns true, or `try_submit` returns `.Accepted`, the pool owns the work.
+If the ready queue cannot grow, a worker can take the work directly from the submission ring or timer list.
+The work runs once unless `stop` discards it.
 If the pool refuses the work, the caller keeps the data and no callback runs.
 Always call `stop` to release the pool.
 
@@ -210,8 +236,9 @@ own order (a pool per connection; the pictures last asked for first).
 | `add(p, work, data, Add_Options{after_ms, urgent, priority, on_drop})` | Queue work in arrival order or newest first. Give urgent work priority. Delay work with `after_ms`. If the pool stops or cannot allocate the queue entry, the call returns false. |
 | `try_submit(p, work, data, Add_Options{urgent, priority, on_drop})` | Submit immediate work without locking or waking a worker on the caller's thread. Set `Pool_Options.submission_capacity` to enable it. Returns a `Submit_Result`. |
 | `submit(p, work, data, options)` | Calls the same admission path as `try_submit`. Returns true only for `.Accepted`. |
+| `submit_reserved(p, node)` | Submit a caller-owned `Reserved_Submission` without using ring capacity. True transfers the node to the pool. False leaves the node with the caller. |
 | `Pool_Options.submission_capacity` | Maximum pending submissions. One idle worker checks the ring every 4 ms. A busy pool admits work when a worker becomes available. |
-| `stop(p, lost = nil, bound = 0)` | Close the pool and join its workers. With `lost`, discard waiting work. Without `lost`, drain waiting work, including timers. If the worker wait exceeds a positive `bound`, return false. A later call can join the workers. |
+| `stop(p, lost = nil, bound = 0)` | Close the pool and join its workers. With `lost`, discard waiting work. Without `lost`, drain waiting work, including timers. A positive `bound` limits the worker wait. If it returns false, keep the pool and live job data for a later join. |
 | `job_ask(p, &job, Add_Options{})` | a run of a `Job{work, data}`: asked while one waits, nothing more; asked while it runs, one more run after it |
 | `job_busy(p, &job)` | a run waits or goes on |
 | `counts(p) -> Counts`, `wait_rest(p, bound)` | for tests: how much waits and runs, how many threads; until it rests |
@@ -224,10 +251,14 @@ own order (a pool per connection; the pictures last asked for first).
 - `.Disabled`: the pool has no submission ring or no configured workers.
 - `.Full`: the ring has no space for another submission. Retry when a slot is available.
 
+Keep an accepted reservation alive until its work or discard callback starts. Do not submit the same node again before then.
+Use `reserved_available(p)` as a preliminary check. It cannot guarantee that the pool stays open until submission.
+
 When stop discards accepted work, the pool calls `on_drop(data)` if supplied and `lost(data)` otherwise.
 Exactly one runs. Work already taken by a worker still calls `work(data)`. With a drain, `work(data)` also runs for waiting work.
 The first non-nil `lost` also applies to ring slots published after closure, even after a bounded stop returns false.
-The stopping thread or a worker calls the discard callback under the pool lock. Do not call back into the pool from it.
+The stopping thread or a worker detaches the work and releases the pool lock before calling its discard callback.
+The callback can inspect the pool or submit again. A closing pool refuses the new work.
 
 A reader asked again and again (a folder read again each time it changes, a scan of every process) is a `Job`: its work
 reads into a result of its own, then posts it (`ui.post`) or swaps it in under a lock of its own.
