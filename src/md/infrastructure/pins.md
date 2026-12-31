@@ -34,6 +34,10 @@ Run the downstream tool build and tests from each migrated clone's locked Nix sh
 its Nix locks must match the release before and after each check. Strip display and compiler overrides.
 The batch must still match its original tag and source commits after the last check.
 
+Give each consumer a fresh private directory under `/tmp` for its home and runtime files. The absolute parent
+keeps Unix socket paths short even in nested clones or with a long `TMPDIR`. Linux counts the terminating NUL
+against the socket address capacity. Remove the directory when the consumer check returns.
+
 Preview discards the clones. Preparation retains a single directory of staged clones under Trame's build folder.
 Publish that directory with one no-replace rename after every check passes. The clones have independent Git objects,
 so a prepared change does not depend on the source checkout or share its index.
