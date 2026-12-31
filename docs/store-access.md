@@ -37,8 +37,12 @@ xcrun swiftc -target arm64-apple-macos13.0 -parse-as-library -emit-object \
 Use the Swift linker driver for the final link, with the Formula and Swift objects, StoreKit and the app's other libraries.
 Without the define, and on other platforms, `read` returns false. The default build has no StoreKit dependency.
 
-The Apple Silicon CI job runs the policy test with `trame desktop_tests appkit`.
-To run it separately on a Mac, use the commands below. The test makes no StoreKit requests and needs no account:
+On an isolated `macos-26` runner, `trame desktop_tests appkit` runs the Swift policy test and the Formula CLI ABI test.
+The CLI enables `TRAME_STORE_ACCESS` and links the real Swift reader. It checks refusal without a reply for an invalid identity.
+It then checks one `.Wrong_App` reply with the original data pointer. The test identity does not match the CLI's bundle.
+Neither test makes StoreKit requests or needs an account.
+
+To run the Swift policy test separately on a Mac, use these commands:
 
 ```sh
 xcrun swiftc -target arm64-apple-macos13.0 \

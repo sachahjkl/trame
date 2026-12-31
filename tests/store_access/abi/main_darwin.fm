@@ -1,0 +1,57 @@
+#+build darwin
+#module abi
+
+#import "base:intrinsics"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+time :: #import "std:temporal"
+#import "trame:store_access"
+
+main :: proc() {
+	// This CLI has no bundle ID. Nonempty test identifiers exercise the local mismatch, not StoreKit.
+	TEST_IDENTITY :: store_access.Config {
+		bundle_id  = "invalid.trame.store-access-abi",
+		app_id     = 1, // The bridge requires a nonzero ID. The bundle check runs before it uses the ID.
+		product_id = "invalid.trame.store-access-abi.product",
+	}
+	REPLY_LIMIT :: 5 * time.Second // Allow the detached task to start on a busy runner.
+	EXTRA_REPLY_LIMIT :: 100 * time.Millisecond // Observe unexpected replies after the expected reply.
+
+	Completion :: struct {
+		ready, unexpected: sync.Sema,
+		reply_count:       Atomic(u32),
+		data:   rawptr,
+		status: store_access.Status,
+	}
+
+	// Keep the state alive until process exit, even if a callback violates the wait bound.
+	completion := memory.new(Completion, os.heap_allocator()) or_else nil
+	assert(completion != nil, "cannot allocate Store access test state")
+
+	reject_reply :: proc "c" (data: rawptr, _: store_access.Status) {
+		if data == nil do intrinsics.trap()
+		completion := (^Completion)(data)
+		sync.sema_post(&completion.unexpected)
+	}
+	invalid       := TEST_IDENTITY
+	invalid.app_id = 0 // An absent app ID must fail Swift's input check without starting a task.
+	assert(!store_access.read(invalid, reject_reply, completion), "invalid Store access read started")
+
+	receive :: proc "c" (data: rawptr, status: store_access.Status) {
+		if data == nil do intrinsics.trap()
+		completion := (^Completion)(data)
+		if completion.reply_count.add(1, .Relaxed) != 0 {
+			sync.sema_post(&completion.unexpected)
+			return
+		}
+		completion.data   = data
+		completion.status = status
+		sync.sema_post(&completion.ready)
+	}
+	assert(store_access.read(TEST_IDENTITY, receive, completion), "Store access read did not start")
+	assert(sync.sema_wait_with_timeout(&completion.ready, REPLY_LIMIT), "Store access reply did not arrive")
+	assert(completion.data == rawptr(completion), "Store access reply changed the data pointer")
+	assert(completion.status == .Wrong_App, "Store access reply did not report Wrong_App")
+	assert(!sync.sema_wait_with_timeout(&completion.unexpected, EXTRA_REPLY_LIMIT), "unexpected Store access reply")
+}
