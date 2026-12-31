@@ -222,6 +222,7 @@ and its memory, the views, the texts in the user's language.
 - [features/ocr-darwin.md](features/ocr-darwin.md): text recognition with Vision.
 - [features/h264-darwin.md](features/h264-darwin.md): H.264 encoding with VideoToolbox.
 - [features/ui-storage-close.md](features/ui-storage-close.md): close native views on the interface thread and finish pending writes on a worker.
+- [features/writer-snapshots.md](features/writer-snapshots.md): publish a complete file while a worker finishes an earlier write.
 - [features/drag-data-darwin.md](features/drag-data-darwin.md): native pasteboard items for outgoing drags.
 - [features/file-transfers.md](features/file-transfers.md): ownership of large outgoing clipboard and drag selections.
 - [features/open-with-darwin.md](features/open-with-darwin.md): choose a handler for a document with NSWorkspace.

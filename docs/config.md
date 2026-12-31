@@ -111,6 +111,8 @@ config.save_user(&p, profile_path)           // export then write_user_file, on 
 
 On Unix, a failed rename leaves the old profile in place. If the directory sync fails after a successful rename,
 the new profile is visible and its durability is unconfirmed. In both cases, `save_user` returns false.
+Run `load_file` before the frame loop or on a startup worker with exclusive access to the registry.
+Run `write_user_file` on a worker. It needs only the supplied text.
 
 `load_text(p, text, source, origin := "", change := false)` reads the text of such a file, read elsewhere: a task reads the
 file (the disk is not the interface's thread's), the interface's thread sets the values (the registry is its own). It
@@ -118,25 +120,51 @@ answers as `load_file`, whose `origin` names the file in the problems. With `cha
 user's layer and `user_version` moves, so the program saves it: an import of settings exported on another machine
 (`prefs_page`'s Import). Without it, as `load_file`: the profile file already holds what it reads.
 
-A program writes its file off its loop with a `User_Writer`: a disk write there froze the window at each change.
+### Save changes from the frame loop
 
-```formula
-config.user_writer_start(&writer, &p, profile_path)   // after the file was read: it has what p holds
-config.user_writer_save(&writer, &p)                  // once per round of the loop: serializes when user_version moved,
-                                                      // the writer's thread writes; a newer text replaces one not written
-if config.user_writer_failed(&writer) { ... }         // a write failed (told once); the next change tries again
-config.user_writer_stop(&writer, &p)                  // at the end: the last changes written, the thread joined
-```
+Keep a `config.User_Writer` at a stable address. Call `config.user_writer_start(&writer, &p, profile_path)` before the frame loop,
+after loading the profile. The writer treats the current user layer as already saved. An empty path disables persistence.
+
+Call `config.user_writer_save(&writer, &p)` once per frame. It copies only changed names and values.
+The saver sorts and formats the file. If the queue is full or needs more space, the next frame retries.
+`store.writer_flush(&writer.file)` waits for accepted changes. Call it on a worker.
+Call `config.user_writer_failed(&writer)` to read and clear the error flag.
+
+Before handing off a profile, call `user_writer_save` and check `writer.version == p.user_version`.
+If the writer is open and the revision is nonzero, stop publication, reload and close.
+Call `config.user_writer_verify(&writer)` on a worker before resuming.
+It drains accepted batches and compares the disk file with the exact `.Own` bytes of the mirror.
+It returns false for a failed write, unavailable saver, invalid mirror, unreadable file or mismatch.
+It never creates a missing profile or clears the error flag.
+
+After the last frame, give the shutdown worker exclusive access to the writer and registry.
+Call `config.user_writer_stop(&writer, &p)` on that worker. It attempts to submit any version the frame did not publish,
+then joins the saver. A false result means the saver was unavailable, work remains unsaved, or the last write failed.
+Reading the error notification does not change this result. A successful retry supersedes an earlier failure.
+Closing with no edits does not create a profile file.
+Handle this result before a restart that depends on the new preferences. Keep both objects alive until the call returns.
+See [Shutdown](getting-started.md#shutdown) for the native event pump.
 
 A value read before its definition is registered (the profile file and the command line are read early) is remembered per
 layer and applied when `register` arrives, and survives a round trip even if no definition ever registers it. A user's value
 the definition refuses, in `register` (which counts them) or in `load_file` (a problem), leaves the default in place and stays
 in the profile: another version may take it.
 
-`p.user_version` counts the changes of the user's layer: a change under a higher layer counts, reading a file does not. A
-program keeps the version it last serialized and saves when `p.user_version` differs; a change made while a worker writes the
-file moves it again, so the next save has it. If a write fails, the program forgets the version it recorded, so the next save
-tries again.
+`p.user_version` counts user edits, including edits under a higher layer. Loading a profile preserves the counter.
+
+### Replace a running profile
+
+1. On the interface thread, call `config.user_writer_reload_begin(&writer, &p)` once.
+2. On the reader, call `store.writer_reload_wait(&writer.file)` before reading the file.
+3. Use the same durable allocator and definitions for `next`. Register all application preferences.
+4. On the reader, call `config.user_writer_reload_prepare(&writer, &next)`.
+5. If preparation succeeds, call `config.user_writer_reload_adopt(&writer, &p, &next)` on the interface thread.
+6. If adoption succeeds, call `config.user_writer_reload_notify(&p, &next)`. The observers keep their IDs.
+7. If submission, preparation or adoption fails, stop the reader's access. Call `config.user_writer_reload_cancel(&writer)`.
+8. Destroy `next` on a worker. After successful adoption it holds the old registry.
+
+Adoption preserves edits made during the read. It can refuse an incompatible edited type or layer, or too many new unknown names.
+Finish or cancel the read before shutdown. Keep only the newest reply if several reads share a barrier.
 
 ## Observers (apply without a restart)
 

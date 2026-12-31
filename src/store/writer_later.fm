@@ -1,0 +1,185 @@
+#module store
+
+#import "std:memory"
+#import "std:os"
+
+// Reserve enough for a small preferences file and its formatting scratch without reserving space for large files.
+@(private) WRITER_LATER_INITIAL_BYTES :: 16 * 1024
+// One buffer each for a write in progress, the latest publication, and its replacement.
+@(private) WRITER_LATER_BUFFER_COUNT :: 3
+
+@(private)
+Writer_Buffer :: struct {
+	busy:    Atomic(bool),
+	storage: []byte,
+	content: []byte,
+}
+
+@(private)
+Writer_Inbox :: struct {
+	buffers: [WRITER_LATER_BUFFER_COUNT]Writer_Buffer,
+	wanted:  Atomic(int),
+	pending: Atomic(^Writer_Buffer),
+	sealed:  Writer_Buffer,
+	ready:   ^Writer_Buffer, // held under the saver mutex until taken for a write
+}
+
+// Publish the complete next text on a writer opened with queued = true. No system allocation, lock, or wake is needed.
+// False transfers nothing: the caller keeps the text for retry. The saver grows the buffers after a size refusal.
+// True supersedes any earlier text still pending, including a merge not yet taken by the saver.
+// The byte overload copies data. The formatter returns bytes in the supplied fixed allocator and whether they are complete.
+// Keep the writer alive through publication. Stop the producer before writer_close destroys its storage.
+writer_put_later :: proc { writer_put_later_bytes, writer_put_later_build }
+
+@(private, nonblocking)
+writer_put_later_bytes :: proc(w: ^Writer, data: []byte) -> bool {
+	inbox := w.saver.inbox
+	if w.saver.thread == nil || inbox == nil || w.saver.reloading.load(.Acquire) ||
+	inbox.pending.load(.Acquire) == &inbox.sealed do return false
+	buffer := writer_buffer_acquire(inbox, len(data))
+	if buffer == nil do return false
+	buffer.content = buffer.storage[:len(data)]
+	_ = memory.bytes_copy(buffer.content, data)
+	return writer_buffer_publish(inbox, buffer)
+}
+
+// Format directly in the writer's fixed storage. The callback returns bytes in that storage and must not block.
+// If the allocator refuses any request, no text is published, even if the formatter returns partial text.
+@(private, nonblocking)
+writer_put_later_build :: proc(w: ^Writer, user: rawptr, build: proc(user: rawptr, allocator: Allocator) -> (data: []byte, complete: bool)) -> bool {
+	inbox := w.saver.inbox
+	if w.saver.thread == nil || inbox == nil || w.saver.reloading.load(.Acquire) ||
+	inbox.pending.load(.Acquire) == &inbox.sealed do return false
+	buffer := writer_buffer_acquire(inbox, inbox.wanted.load(.Acquire))
+	if buffer == nil do return false
+	scratch      := Writer_Scratch {arena = memory.arena_make(buffer.storage)}
+	scratch.fixed = memory.fixed_arena_allocator(&scratch.arena)
+	content, complete := build(user, {procedure = transmute(rawptr) writer_scratch_allocate, data = &scratch})
+	if !complete || scratch.refused {
+		writer_buffer_request(inbox, scratch.required)
+		writer_buffer_release(buffer)
+		return false
+	}
+	if len(content) > 0 {
+		offset := uintptr(raw_data(content)) - uintptr(raw_data(buffer.storage))
+		if offset > uintptr(scratch.arena.used) || len(content) > scratch.arena.used - int(offset) {
+			writer_buffer_release(buffer)
+			return false
+		}
+	}
+	buffer.content = content
+	return writer_buffer_publish(inbox, buffer)
+}
+
+@(private = "file")
+Writer_Scratch :: struct {
+	arena:    memory.Arena,
+	fixed:    Allocator,
+	refused:  bool,
+	required: int,
+}
+
+@(private = "file")
+writer_scratch_allocate :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int,
+	old: rawptr, old_size: int, location: Source_Place) -> ([]byte, memory.Allocator_Error) {
+	scratch      := (^Writer_Scratch)(data)
+	bytes, error := (transmute(memory.Allocator_Proc) scratch.fixed.procedure)(scratch.fixed.data, mode, size, alignment, old, old_size, location)
+	if error == .Out_Of_Memory {
+		scratch.refused = true
+		// Leave room for alignment, even when the failed resize cannot extend in place.
+		used := scratch.arena.used
+		if size <= max(int) - used - alignment { scratch.required = max(scratch.required, used + alignment + size) }
+	}
+	return bytes, error
+}
+
+@(private = "file")
+writer_buffer_request :: proc(inbox: ^Writer_Inbox, bytes: int) {
+	wanted := inbox.wanted.load(.Relaxed)
+
+	for wanted < bytes {
+		current, stored := inbox.wanted.compare_exchange(wanted, bytes, .Release, .Relaxed)
+		if stored do return
+		wanted = current
+	}
+}
+
+@(private = "file")
+writer_buffer_acquire :: proc(inbox: ^Writer_Inbox, bytes: int) -> ^Writer_Buffer {
+	for &buffer in inbox.buffers {
+		_, acquired := buffer.busy.compare_exchange(false, true, .Acquire, .Relaxed)
+		if !acquired do continue
+		if len(buffer.storage) >= bytes do return &buffer
+		buffer.busy.store(false, .Release)
+	}
+
+	writer_buffer_request(inbox, bytes)
+	return nil
+}
+
+@(private = "file")
+writer_buffer_publish :: proc(inbox: ^Writer_Inbox, buffer: ^Writer_Buffer) -> bool {
+	previous := inbox.pending.load(.Acquire)
+
+	for previous != &inbox.sealed {
+		current, stored := inbox.pending.compare_exchange(previous, buffer, .Acq_Rel, .Acquire)
+		if stored {
+			writer_buffer_release(previous)
+			return true
+		}
+		previous = current
+	}
+
+	writer_buffer_release(buffer)
+	return false
+}
+
+@(private)
+writer_buffer_release :: proc(buffer: ^Writer_Buffer) {
+	if buffer != nil { buffer.busy.store(false, .Release) }
+}
+
+@(private)
+writer_inbox_grow :: proc(inbox: ^Writer_Inbox) {
+	// Doubling amortizes repeated growth when successive files increase a little at a time.
+	GROWTH_FACTOR :: 2
+	wanted := inbox.wanted.load(.Acquire)
+	heap   := os.heap_allocator()
+
+	for &buffer in inbox.buffers {
+		if len(buffer.storage) >= wanted do continue
+		_, acquired := buffer.busy.compare_exchange(false, true, .Acquire, .Relaxed)
+		if !acquired do continue
+		size := wanted
+		if len(buffer.storage) <= max(int) / GROWTH_FACTOR { size = max(size, GROWTH_FACTOR * len(buffer.storage)) }
+		if bytes, error := memory.make_slice(byte, size, heap); error == .None {
+			memory.free(buffer.storage, heap)
+			buffer.storage = bytes
+		}
+		buffer.busy.store(false, .Release)
+	}
+}
+
+// The saver mutex serializes consumers, direct puts, and retirement. Publishers only use the atomic slot.
+@(private)
+writer_inbox_take :: proc(inbox: ^Writer_Inbox) -> ^Writer_Buffer {
+	pending := inbox.pending.load(.Acquire)
+	if pending == nil || pending == &inbox.sealed do return nil
+	return inbox.pending.exchange(nil, .Acq_Rel)
+}
+
+@(private)
+writer_inbox_clear :: proc(inbox: ^Writer_Inbox) {
+	if inbox == nil do return
+	writer_buffer_release(writer_inbox_take(inbox))
+	writer_buffer_release(inbox.ready)
+	inbox.ready = nil
+}
+
+@(private)
+writer_inbox_destroy :: proc(inbox: ^Writer_Inbox) {
+	if inbox == nil do return
+	heap := os.heap_allocator()
+
+	for &buffer in inbox.buffers { memory.free(buffer.storage, heap) }
+}

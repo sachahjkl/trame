@@ -1,0 +1,242 @@
+#module store_test
+
+fmt :: #import "std:format"
+time :: #import "std:temporal"
+thread :: #import "std:threads"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:testing"
+#import "trame:fsx"
+#import "trame:store"
+
+@(private = "file")
+publish_after_saver_start :: proc(writer: ^store.Writer, text: string) -> bool {
+	// Allow worker scheduling and the first buffer allocation. Never wait indefinitely for startup.
+	START_BOUND :: 2 * time.Second
+	started := time.monotonic_now()
+
+	for time.monotonic_since(started) < START_BOUND {
+		if store.writer_put_later(writer, transmute([]byte) text) do return true
+		thread.yield()
+	}
+
+	return false
+}
+
+@(test)
+later_writer_refuses_publications_when_startup_fails :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-writer-refused-start", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/text", root)
+	// Deny the path copy that the saver needs before starting a thread.
+	scratch: memory.Arena
+	writer: store.Writer
+	store.writer_open(&writer, path, queued = true, allocator = memory.fixed_arena_allocator(&scratch))
+	defer store.writer_close(&writer)
+	testing.expect(t, writer.saver.thread == nil)
+	testing.expect(t, !store.writer_put_later(&writer, transmute([]byte) string("not accepted")))
+	testing.expect(t, !store.writer_put(&writer, transmute([]byte) string("not accepted")))
+	store.writer_flush(&writer)
+	testing.expect(t, !os.exists(path))
+}
+
+@(test)
+later_writer_deposits_replace_older_content_in_order :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-writer-order", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/text", root)
+	writer: store.Writer
+	testing.expect(t, !store.writer_put_later(&writer, transmute([]byte) string("unopened")))
+	// Only explicit flushes and close should take a snapshot in this test.
+	store.writer_open(&writer, path, wait_ms = WAIT_LONG_MS, queued = true)
+	defer store.writer_close(&writer)
+
+	merge :: proc(_: rawptr, disk, data: []byte, output: ^strings.Builder) {
+		_, _ = strings.builder_write_bytes(output, disk)
+		_, _ = strings.builder_write_bytes(output, data)
+	}
+
+	expect_file :: proc(t: ^testing.T, path, expected: string) {
+		bytes, found := fsx.read_all(path, context.temp_allocator)
+		testing.expect(t, found)
+		testing.expect_value(t, string(bytes), expected)
+	}
+
+	if !testing.expect(t, publish_after_saver_start(&writer, "superseded")) do return
+	store.writer_put(&writer, transmute([]byte) string("first"))
+	store.writer_flush(&writer)
+	expect_file(t, path, "first")
+
+	testing.expect(t, store.writer_put_later(&writer, transmute([]byte) string("superseded")))
+	store.writer_put_merged(&writer, transmute([]byte) string("+merged"), merge, nil)
+	store.writer_flush(&writer)
+	expect_file(t, path, "first+merged")
+
+	store.writer_put_merged(&writer, transmute([]byte) string("+superseded"), merge, nil)
+	payload := [4]byte {'l', 'a', 's', 't'}
+	testing.expect(t, store.writer_put_later(&writer, payload[:]))
+	payload[0] = 'p'
+	store.writer_close(&writer)
+	expect_file(t, path, "last")
+}
+
+@(test)
+later_writer_finishes_an_in_flight_write_before_the_latest_text :: proc(t: ^testing.T) {
+	// Bound both semaphore waits so a failure releases the in-flight write.
+	GATE_BOUND :: 2 * time.Second
+	root, err := os.make_directory_temp("", "trame-writer-in-flight", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/text", root)
+	Gate :: struct { started, finish: sync.Sema, released: bool }
+	gate: Gate
+	writer: store.Writer
+	store.writer_open(&writer, path, queued = true)
+	defer store.writer_close(&writer)
+	store.writer_put_merged(&writer, transmute([]byte) string("in flight"), proc(user: rawptr, _: []byte, data: []byte, output: ^strings.Builder) {
+			gate := (^Gate)(user)
+			sync.sema_post(&gate.started)
+			gate.released = sync.sema_wait_with_timeout(&gate.finish, GATE_BOUND)
+			_, _ = strings.builder_write_bytes(output, data)
+		}, &gate)
+	started := sync.sema_wait_with_timeout(&gate.started, GATE_BOUND)
+	if started {
+		testing.expect(t, store.writer_put_later(&writer, transmute([]byte) string("earlier pending")))
+		testing.expect(t, store.writer_put_later(&writer, transmute([]byte) string("latest")))
+	}
+	sync.sema_post(&gate.finish)
+	store.writer_flush(&writer)
+	testing.expect(t, started && gate.released)
+	bytes, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, string(bytes), "latest")
+}
+
+@(test)
+later_writer_reload_discards_pending_and_reopens :: proc(t: ^testing.T) {
+	// Leave time for saver startup, reload and the final flush on a busy runner.
+	RELOAD_BOUND :: 6 * time.Second
+	testing.set_fail_timeout(t, RELOAD_BOUND)
+	root, err := os.make_directory_temp("", "trame-writer-reload", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/text", root)
+	writer: store.Writer
+	store.writer_open(&writer, path, wait_ms = WAIT_LONG_MS, queued = true)
+	defer store.writer_close(&writer)
+	if !testing.expect(t, publish_after_saver_start(&writer, "old")) do return
+
+	sync.mutex_lock(&writer.saver.mutex)
+	store.writer_reload_begin(&writer)
+	sync.mutex_unlock(&writer.saver.mutex)
+	testing.expect(t, !store.writer_put_later(&writer, transmute([]byte) string("refused")))
+	store.writer_reload_wait(&writer)
+	testing.expect(t, !os.exists(path))
+	store.writer_reload_end(&writer)
+	testing.expect(t, store.writer_put_later(&writer, transmute([]byte) string("new")))
+	store.writer_flush(&writer)
+	bytes, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, string(bytes), "new")
+}
+
+@(test)
+later_writer_prepare_close_drains_then_seals_admission :: proc(t: ^testing.T) {
+	root, err := os.make_directory_temp("", "trame-writer-retire", context.temp_allocator)
+	if !testing.expect(t, err == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/text", root)
+	writer: store.Writer
+	store.writer_open(&writer, path, wait_ms = WAIT_LONG_MS, queued = true)
+	defer store.writer_close(&writer)
+	if !testing.expect(t, publish_after_saver_start(&writer, "first")) do return
+	testing.expect(t, !store.writer_prepare_close(&writer, proc(_: rawptr) -> bool { return false }, nil))
+	testing.expect(t, store.writer_put_later(&writer, transmute([]byte) string("latest")))
+	testing.expect(t, store.writer_prepare_close(&writer, proc(_: rawptr) -> bool { return true }, nil))
+	testing.expect(t, !store.writer_put_later(&writer, transmute([]byte) string("retired")))
+	testing.expect(t, !store.writer_put(&writer, transmute([]byte) string("retired")))
+	bytes, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, string(bytes), "latest")
+}
+
+@(test)
+later_writer_retirement_reports_suspended_work :: proc(t: ^testing.T) {
+	TEXT :: "pending"
+	Stage :: enum { Empty, Pending, Taken }
+	store.writes_suspend()
+	defer store.writes_resume()
+
+	for stage in ([]Stage { .Empty, .Pending, .Taken }) {
+		// Keep the worker from taking the pending slot before retirement inspects it.
+		// Only the producer and the retirement code run against this inbox.
+		writer: store.Writer
+		heap := os.heap_allocator()
+		store.writer_open(&writer, "", allocator = heap)
+		writer.saver.thread = thread.create_and_start_with_data(nil, proc(_: rawptr) {})
+		if !testing.expect(t, writer.saver.thread != nil) do return
+		writer.saver.inbox = &writer.inbox
+		if stage == .Pending {
+			writer.inbox.buffers[0].storage = memory.make_slice(byte, len(TEXT), heap) or_else nil
+			testing.expect(t, store.writer_put_later(&writer, transmute([]byte) string(TEXT)))
+		} else if stage == .Taken {
+			testing.expect(t, store.writer_put(&writer, transmute([]byte) string(TEXT)))
+		}
+
+		pending := writer.inbox.pending.load(.Acquire)
+		testing.expect(t, !store.writer_prepare_close(&writer, proc(_: rawptr) -> bool { return false }, nil))
+		testing.expect(t, writer.inbox.pending.load(.Acquire) == pending)
+		testing.expect(t, store.writer_prepare_close(&writer, proc(_: rawptr) -> bool { return true }, nil))
+		testing.expect_value(t, store.writer_close(&writer), stage == .Empty)
+	}
+}
+
+@(test)
+later_writer_retirement_refuses_reload_and_can_retry :: proc(t: ^testing.T) {
+	RETIREMENT_BOUND :: 2 * time.Second
+	TEXT :: "held during reload"
+	root, error := os.make_directory_temp("", "trame-writer-retire-reload", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/text", root)
+	writer: store.Writer
+	store.writer_open(&writer, path, wait_ms = WAIT_LONG_MS, queued = true)
+	defer store.writer_close(&writer)
+	// Warm the snapshot buffers before holding the saver out of the inbox.
+	if !testing.expect(t, publish_after_saver_start(&writer, "warmup")) do return
+	store.writer_flush(&writer)
+	if !testing.expect(t, os.remove(path) == .None) do return
+	sync.mutex_lock(&writer.saver.mutex)
+	queued := store.writer_put_later(&writer, transmute([]byte) string(TEXT))
+	store.writer_reload_begin(&writer)
+	sync.mutex_unlock(&writer.saver.mutex)
+	if !testing.expect(t, queued) do return
+
+	Attempt :: struct { writer: ^store.Writer, done: sync.Sema, retired, called: bool }
+	attempt := Attempt {writer = &writer}
+	worker := thread.create_and_start_with_data(&attempt, proc(data: rawptr) {
+			attempt := (^Attempt)(data)
+			attempt.retired = store.writer_prepare_close(attempt.writer, proc(data: rawptr) -> bool {
+					(^Attempt)(data).called = true
+					return true
+				}, attempt)
+			sync.sema_post(&attempt.done)
+		})
+	if !testing.expect(t, worker != nil) do return
+	returned := sync.sema_wait_with_timeout(&attempt.done, RETIREMENT_BOUND)
+	// Reopen before joining even on the old implementation.
+	store.writer_reload_end(&writer)
+	thread.join(worker)
+	thread.destroy(worker)
+	if !testing.expect(t, returned, "preparation must return during reload") do return
+	testing.expect(t, !attempt.retired && !attempt.called)
+	testing.expect(t, store.writer_prepare_close(&writer, proc(_: rawptr) -> bool { return true }, nil))
+	testing.expect(t, store.writer_close(&writer))
+	text, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, string(text), TEXT)
+}

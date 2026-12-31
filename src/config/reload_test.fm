@@ -1,0 +1,179 @@
+#module config
+
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:testing"
+fmt :: #import "std:format"
+#import "../fsx"
+#import "../store"
+
+@(test)
+preference_reload_replaces_pending_generation_and_preserves_late_edits :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-preferences-generation", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/preferences", root)
+	p    := prefs_make()
+	defer prefs_destroy(&p)
+	defs := []Def {{name = "old", kind = .String}, {name = "local", kind = .String}, {name = "removed", kind = .Int},
+		{name = "command", kind = .String}, {name = "policy", kind = .String}}
+	register(&p, defs)
+	_ = set_int(&p, "removed", 1)
+	_ = set_string(&p, "command", "forced", .Command_Line)
+	_ = set_string(&p, "policy", "initial", .Policy)
+	writer: User_Writer
+	user_writer_start(&writer, &p, path)
+	defer user_writer_stop(&writer, &p)
+	notifications := 0
+	id := watch(&p, "", proc(data: rawptr, name: string, _: ^Prefs) {
+			if name == "old" || name == "policy" { (^int)(data)^ += 1 }
+		}, &notifications)
+	sync.mutex_lock(&writer.file.saver.mutex)
+	_ = set_string(&p, "old", "obsolete")
+	user_writer_save(&writer, &p)
+	_ = set_string(&p, "local", "before")
+	user_writer_reload_begin(&writer, &p)
+	sync.mutex_unlock(&writer.file.saver.mutex)
+	store.writer_reload_wait(&writer.file)
+	loaded := "wbprefs 1\nold\tdisk\nlocal\tdisk\nremoved\t2\ncommand\tbefore\nunknown\tkept\n"
+	testing.expect(t, write_user_file(path, loaded))
+	replacement := prefs_make(p.allocator)
+	defer prefs_destroy(&replacement)
+	register(&replacement, defs)
+	load_text(&replacement, loaded, .User)
+	_ = set_string(&replacement, "command", "forced", .Command_Line)
+	replacement.user_version = writer.version
+	if !testing.expect(t, user_writer_reload_prepare(&writer, &replacement)) do return
+	_ = set_string(&p, "local", "late")
+	_ = reset(&p, "removed")
+	_ = set_string(&p, "command", "late hidden")
+	_ = set_string(&p, "new", "late unknown")
+	_ = set_string(&p, "unknown", "changed")
+	user_writer_save(&writer, &p)
+	empty     := memory.arena_make(nil)
+	allocator := memory.fixed_arena_allocator(&empty)
+	adopted   := false
+	push_context (allocator = allocator, temp_allocator = allocator) {
+		adopted = user_writer_reload_adopt(&writer, &p, &replacement)
+		user_writer_save(&writer, &p)
+	}
+	if !testing.expect(t, adopted) do return
+	notifications = 0
+	user_writer_reload_notify(&p, &replacement)
+	testing.expect_value(t, notifications, 2)
+	unwatch(&p, id)
+	testing.expect_value(t, writer.version, p.user_version)
+	store.writer_flush(&writer.file)
+	text, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, string(text), "wbprefs 1\ncommand\tlate hidden\nlocal\tlate\nold\tdisk\nnew\tlate unknown\nunknown\tchanged\n")
+	testing.expect_value(t, string(text), export(&p, .Own, false, context.temp_allocator))
+}
+
+@(test)
+preference_reload_cancel_keeps_unaccepted_and_queued_changes :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-preferences-cancel", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/preferences", root)
+	p    := prefs_make()
+	defer prefs_destroy(&p)
+	register(&p, []Def {{name = "a", kind = .String}, {name = "b", kind = .String}})
+	writer: User_Writer
+	user_writer_start(&writer, &p, path)
+	defer user_writer_stop(&writer, &p)
+	sync.mutex_lock(&writer.file.saver.mutex)
+	_ = set_string(&p, "a", "queued")
+	user_writer_save(&writer, &p)
+	user_writer_reload_begin(&writer, &p)
+	user_writer_reload_cancel(&writer)
+	user_writer_reload_begin(&writer, &p)
+	sync.mutex_unlock(&writer.file.saver.mutex)
+	store.writer_reload_wait(&writer.file)
+	empty   := memory.arena_make(nil)
+	refused := prefs_make(memory.fixed_arena_allocator(&empty))
+	defer prefs_destroy(&refused)
+	testing.expect(t, !user_writer_reload_prepare(&writer, &refused))
+	replacement := prefs_make()
+	defer prefs_destroy(&replacement)
+	register(&replacement, []Def {{name = "b", kind = .Int}})
+	if !testing.expect(t, user_writer_reload_prepare(&writer, &replacement)) do return
+	_ = set_string(&p, "first", "preserve")
+	_ = set_string(&p, "b", "unaccepted")
+	testing.expect(t, !user_writer_reload_adopt(&writer, &p, &replacement))
+	_, moved := user_text(&replacement, "first")
+	testing.expect(t, !moved)
+	user_writer_reload_cancel(&writer)
+	user_writer_save(&writer, &p)
+	store.writer_flush(&writer.file)
+	text, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, string(text), "wbprefs 1\na\tqueued\nb\tunaccepted\nfirst\tpreserve\n")
+}
+
+@(test)
+preference_reload_keeps_disk_value_after_late_registration :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-reload-registration", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/preferences", root)
+	p    := prefs_make()
+	defer prefs_destroy(&p)
+	load_text(&p, "wbprefs 1\nlate\tbefore\nlocal\told\n", .User)
+	writer: User_Writer
+	user_writer_start(&writer, &p, path)
+	defer user_writer_stop(&writer, &p)
+	user_writer_reload_begin(&writer, &p)
+	_     = set_string(&p, "local", "edit")
+	defs := []Def {{name = "late", kind = .String}, {name = "local", kind = .String}}
+	register(&p, defs)
+	store.writer_reload_wait(&writer.file)
+	next := prefs_make(p.allocator)
+	defer prefs_destroy(&next)
+	register(&next, defs)
+	load_text(&next, "wbprefs 1\nlate\tdisk\nlocal\tdisk\n", .User)
+	if !testing.expect(t, user_writer_reload_prepare(&writer, &next)) do return
+	if !testing.expect(t, user_writer_reload_adopt(&writer, &p, &next)) do return
+	testing.expect_value(t, string_of(&p, "late"), "disk")
+	testing.expect_value(t, string_of(&p, "local"), "edit")
+	user_writer_save(&writer, &p)
+	testing.expect(t, user_writer_verify(&writer))
+	text, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, string(text), "wbprefs 1\nlate\tdisk\nlocal\tedit\n")
+}
+
+@(test)
+preference_reload_preserves_reset_under_new_policy :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-reload-policy", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/preferences", root)
+	p    := prefs_make()
+	defer prefs_destroy(&p)
+	defs := []Def {{name = "choice", kind = .String}}
+	register(&p, defs)
+	_ = set_string(&p, "choice", "before")
+	writer: User_Writer
+	user_writer_start(&writer, &p, path)
+	defer user_writer_stop(&writer, &p)
+	user_writer_reload_begin(&writer, &p)
+	store.writer_reload_wait(&writer.file)
+	next := prefs_make(p.allocator)
+	defer prefs_destroy(&next)
+	register(&next, defs)
+	load_text(&next, "wbprefs 1\nchoice\tdisk\n", .User)
+	_ = set_string(&next, "choice", "forced", .Policy)
+	if !testing.expect(t, user_writer_reload_prepare(&writer, &next)) do return
+	testing.expect_value(t, reset(&p, "choice"), Set_Error.None)
+	if !testing.expect(t, user_writer_reload_adopt(&writer, &p, &next)) do return
+	testing.expect_value(t, string_of(&p, "choice"), "forced")
+	_, present := user_text(&p, "choice")
+	testing.expect(t, !present)
+	user_writer_save(&writer, &p)
+	testing.expect(t, user_writer_verify(&writer))
+	text, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, string(text), "wbprefs 1\n")
+}

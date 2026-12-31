@@ -1,0 +1,162 @@
+#module config
+
+#import "std:collections"
+#import "../store"
+
+// Call once before submitting a read. A second request can reuse the same barrier.
+@(nonblocking)
+user_writer_reload_begin :: proc(wr: ^User_Writer, p: ^Prefs) {
+	store.writer_reload_begin(&wr.file)
+	wr.reload += 1
+	p.reload   = wr.reload
+}
+
+// Only cancel once the reader has stopped using the old journal.
+@(nonblocking)
+user_writer_reload_cancel :: proc(wr: ^User_Writer) {
+	store.writer_reload_end(&wr.file)
+}
+
+@(private)
+reload_candidate :: proc(p: ^Prefs, name: string) {
+	index := collections.get(&p.index, name) or { return }
+	e     := &p.entries.data[index]
+	if e.candidate do return
+	e.candidate = true
+	_ = collections.append(&p.candidates, e.def.name)
+}
+
+// On the reader after writer_reload_wait, register the complete application schema first.
+// The replacement owns its prepared journal until adoption. Destroy discarded replies normally.
+@(contract = "blocking")
+user_writer_reload_prepare :: proc(wr: ^User_Writer, replacement: ^Prefs) -> bool {
+	if wr.journal == nil || !wr.file.saver.reloading.load(.Acquire) || replacement.prepared != nil do return false
+	replacement.prepared = journal_start(replacement)
+	if replacement.prepared == nil || replacement.tracking_failed || !reload_room(replacement) do return false
+	replacement.candidates.allocator = replacement.allocator
+	if collections.array_reserve(&replacement.candidates, replacement.entries.count) != .None do return false
+	old := wr.journal
+
+	for &e in collections.to_slice(&replacement.entries) {
+		name        := e.def.name
+		before, had := collections.get(&old.registered, name)
+		after, has  := collections.get(&replacement.prepared.registered, name)
+		if had != has || before != after || e.source > .User {
+			reload_candidate(replacement, name)
+		}
+	}
+
+	for name in collections.to_slice(&old.overrides) { reload_candidate(replacement, name) }
+
+	// The barrier can leave accepted batches outside the old mirror.
+	end := old.published.load(.Acquire)
+
+	for index := old.consumed.load(.Relaxed); index != end; index += 1 {
+		for change in old.batches[index % len(old.batches)].changes { reload_candidate(replacement, change.name) }
+	}
+
+	replacement.reload = wr.reload
+	return true
+}
+
+// Reserve the same burst capacity for new unknown names as for ordinary edits.
+@(private)
+reload_room :: proc(p: ^Prefs) -> bool {
+	capacity := p.pending.count + len(p.prepared.batches)
+	return collections.map_reserve(&p.pending, capacity) == .None &&
+	collections.array_reserve(&p.changed_names, p.entries.count + capacity) == .None
+}
+
+// Check the entire replay before moving any owned strings. A rejected reply leaves both
+// registries intact so the old queue and its unaccepted edits can resume together.
+@(private)
+can_replay :: proc(p, replacement: ^Prefs) -> bool {
+	insertions := 0
+
+	for item in collections.to_slice(&p.changed_names) {
+		if item.reload != p.reload do continue
+		old, known       := collections.get(&p.index, item.name)
+		next, registered := collections.get(&replacement.index, item.name)
+		if known != registered do return false
+		if known {
+			a, b := &p.entries.data[old], &replacement.entries.data[next]
+			if a.def.kind != b.def.kind do return false
+			// A reset can clear the hidden user value without changing the new override.
+			if (a.source > .User) != (b.source > .User) && a.source != .Default do return false
+		} else if !collections.has(&replacement.pending, item.name) {
+			insertions += 1
+		}
+	}
+
+	return insertions <= len(replacement.prepared.batches)
+}
+
+@(private)
+replay_change :: proc(p, replacement: ^Prefs, name: string) {
+	if index, found := collections.get(&p.index, name); found {
+		a := &p.entries.data[index]
+		b := &replacement.entries.data[collections.get(&replacement.index, name) or_else {}]
+		if b.source <= .User {
+			a.value, b.value   = b.value, a.value
+			a.source, b.source = b.source, a.source
+			b.replayed         = true
+		}
+		a.has_user, b.has_user   = b.has_user, a.has_user
+		a.user_text, b.user_text = b.user_text, a.user_text
+		record_change(replacement, b.def.name, &b.change)
+	} else {
+		a := collections.get_ptr(&p.pending, name)
+		b := collections.get_ptr(&replacement.pending, name)
+		if b == nil {
+			key, value, _ := collections.remove_kv(&p.pending, name)
+			value.change   = 0
+			_ = collections.set(&replacement.pending, key, value)
+			b = collections.get_ptr(&replacement.pending, name)
+		} else {
+			a.has[.User], b.has[.User]     = b.has[.User], a.has[.User]
+			a.value[.User], b.value[.User] = b.value[.User], a.value[.User]
+		}
+		record_change(replacement, b.name, &b.change)
+	}
+	replacement.user_version += 1
+}
+
+// Use the same durable allocator for both registries. On failure cancel and discard the reply.
+// On success replacement holds the old registry. Destroy it on a worker after notification.
+@(nonblocking)
+user_writer_reload_adopt :: proc(wr: ^User_Writer, p, replacement: ^Prefs) -> bool {
+	if !wr.file.saver.reloading.load(.Acquire) || replacement.prepared == nil || p.tracking_failed || replacement.tracking_failed do return false
+	if replacement.reload != wr.reload || p.allocator.data != replacement.allocator.data ||
+	p.allocator.procedure != replacement.allocator.procedure do return false
+	if !can_replay(p, replacement) do return false
+	version := replacement.user_version
+
+	for item in collections.to_slice(&p.changed_names) {
+		reload_candidate(replacement, item.name)
+		if item.reload == p.reload { replay_change(p, replacement, item.name) }
+	}
+
+	p.observers, replacement.observers = replacement.observers, p.observers
+	replacement.next_observer = p.next_observer
+	replacement.version       = p.version + 1
+	wr.version = version
+	p.prepared, wr.journal, replacement.prepared = wr.journal, replacement.prepared, nil
+	p^, replacement^ = replacement^, p^
+	store.writer_reload_end(&wr.file)
+	return true
+}
+
+// Call once after adoption. Observers see the complete new registry at the original address.
+user_writer_reload_notify :: proc(p, previous: ^Prefs) {
+	for name in collections.to_slice(&p.candidates) {
+		index := collections.get(&p.index, name) or { continue }
+		e     := &p.entries.data[index]
+		if e.replayed do continue
+		if old, found := collections.get(&previous.index, name); found {
+			before := &previous.entries.data[old]
+			a, b   := before.value, e.value
+			if before.source == e.source && a.b == b.b && a.i == b.i && a.f == b.f && a.s == b.s do continue
+		}
+		notify(p, name)
+	}
+}

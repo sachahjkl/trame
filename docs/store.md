@@ -3,8 +3,8 @@
 `#import "trame:store"`. Pure Formula (`std:` and the toolkit's `fsx`), any target.
 
 A program remembers small things outside its preferences: the last session, the server chosen, what a list ranks first, a
-zoom per item. Each is a file of lines. `store` reads such a file once, keeps it in memory, and writes it later on a thread
-of its own, atomically. The interface's thread never waits on the disk, and a crash never leaves a part of a file.
+zoom per item. `store` reads the file on the caller's thread and writes it atomically on its worker.
+Use the queued procedures during frames.
 
 Preferences with a type, bounds and a settings page are `config`'s ([config.md](config.md)); `store` is for the rest.
 
@@ -29,25 +29,28 @@ store.close(&s)                            // flushes, ends the worker, frees
 | `remove(s, key)` | |
 | `replace(s, entries: []Entry)` | every entry at once, in that order (a list rewritten whole) |
 | `list(s, allocator)`, `keys(s, allocator)`, `count(s)` | copies, in the file's order |
-| `flush(s)` | writes what changed now and waits for it |
-| `close(s)` | flushes, ends the worker; the store is zero after |
+| `flush(s)` | Wait for pending writes to finish. Returns without writing if publication is suspended. |
+| `close(s)` | Finish pending writes if enabled, join the worker and clear the store. |
 
-Every procedure can be called from any thread: the entries are behind a mutex, and `get`, `list` and `keys` return copies.
+The direct access procedures take the store mutex. Use them outside frames. `get`, `list` and `keys` return copies.
 
 A zero `Store` is in memory only (no path, no worker): a test's, or a program run without a profile.
 
 For an interface that keeps its current values, use `open_queued` at startup.
 It accepts the same `separator`, `wait_ms`, `most_ms`, `on_failed` and `user` options as `open`.
 Read the initial values with `list`. Then use `set_later` and `remove_later`.
-These procedures copy the request and return without taking the store mutex or waking the worker.
-The worker applies accepted requests in order. A false result means the worker did not accept the request.
-Call `flush` outside the frame before reading back queued changes. Call `close` after the last producer stops.
+These procedures allocate and copy the request without taking the store mutex or waking the worker.
+The worker applies accepted requests in order. If allocation fails, retain the edit for retry.
+An invalid request or unavailable worker also returns false. An empty path accepts without storing the request.
+Call `flush` on a worker before reading back queued changes.
+Stop producers before calling `close` on a worker.
 
 On a worker, `prepare_close(s, claim, user)` waits for publication and asks `claim(user)` to retire the store.
 The claim must only check and update in-memory ownership. It runs under the saver mutex.
 Return true only when no producer can submit another change.
 If the claim succeeds, the saver starts no more writes. Call `close` to join and release it.
 If the claim fails, the store stays open. Use `writer_prepare_close` with a `Writer`.
+If writes are suspended, retirement can discard a pending snapshot. `writer_close` reports that loss.
 
 ## When it reads, when it writes
 
@@ -59,8 +62,8 @@ Do not copy an open store. If a window is already open, use a background task an
 for `wait_ms` (default `WAIT_MS`, 1 s), and at most `most_ms` (default `MOST_MS`, 5 s) after the first change that is
 not written: a value that changes without end still reaches the disk. A `set` of the value already there changes nothing.
 
-The worker takes the whole content under the mutex, then writes it without the mutex: a `set` never waits on the disk. It
-writes through `fsx.write_atomic` with `flush`: a temporary file beside the file, synced, renamed over it. It makes the
+The worker takes the whole content under the mutex, then releases the mutex before writing.
+It writes through `fsx.write_atomic` with `flush`: a temporary file beside the file, synced, renamed over it. It makes the
 file's folder first, so the first start needs no folder. `private` creates the file readable by its user only (a file
 that holds a password, even sealed: [fsx.md](fsx.md)).
 
@@ -97,28 +100,82 @@ store.kept_destroy(&k)                                       // (the store is th
 
 ## A Writer: a file the program formats
 
-A file that is no list of lines (JSON, several lines per entry) has the same worker through a `Writer`. The program hands
-it the whole content.
+A `Writer` accepts complete snapshots, such as JSON or a preference file. Give it a stable address.
+Call `writer_open(&w, path, queued = true)` before the frame loop or on a startup worker.
+It starts the saver without reading the file. The default `wait_ms = 0` adds no debounce.
+
+### Publish from a frame
 
 ```formula
-w: store.Writer
-store.writer_open(&w, path)                // nothing is read; wait_ms 0: written at once, on the worker
-store.writer_put(&w, data)                 // copied; the last content put is the one written
-store.writer_flush(&w)
-store.writer_close(&w)
+publish :: proc(writer: ^store.Writer, text: []byte, version: u64, accepted: ^u64) {
+	if version != accepted^ && store.writer_put_later(writer, text) {
+		accepted^ = version
+	}
+}
 ```
 
-`writer_open` takes the same `wait_ms`, `most_ms`, `private` and `on_failed` as `open`.
+`writer_put_later` copies the bytes before it returns. The formatter overload takes `user` and a callback
+of type `proc(user: rawptr, allocator: Allocator) -> (data: []byte, complete: bool)`.
+It calls the formatter on the publishing thread. Use the supplied fixed allocator for the result and any formatting scratch.
+Return only complete bytes from that storage. The callback must not wait or read data owned by another thread.
 
-A content that must not replace what the file holds, while the program never read the file (it quits before its read
-came), goes with `writer_put_merged`. The worker reads the file just before it writes, off the interface's thread, and
-writes what `merge` makes of both. The `user` pointer lives until that write. A `writer_put` after it replaces both.
+Publication takes no saver mutex, does not wake the saver, and uses no system allocation.
+The saver allocates and grows the reusable buffers on its worker. Startup, a busy buffer or a large snapshot can cause refusal.
+An unopened, failed or sealed writer also refuses publication.
+If publication fails, keep the current edit and retry from a later frame. If frames end first, give the last edit to the shutdown worker.
+Success transfers the snapshot and needs no further frame. It does not report a successful disk write.
 
-```formula
-merge :: proc(user: rawptr, disk: []byte, data: []byte, b: ^strings.Builder) { ... }   // disk: empty when no file
-store.writer_put_merged(&w, data, merge, &state)
-store.writer_close(&w)                     // waits for that write
-```
+### Finish on a worker
+
+Stop the frame publisher before using the regular writer or closing it at shutdown.
+If the latest edit was refused, format it on the shutdown worker and call `writer_put`.
+It copies the bytes under the saver mutex and returns false if it cannot accept them.
+Report a failed final put. Call `writer_close` to drain pending writes, join the saver and release the writer.
+`writer_flush` includes the queued snapshot and does not report disk status.
+`writer_close` returns false if the saver was absent, the last write failed, or work remains unsaved.
+Use `on_failed(user, path)` to track write errors. Keep its data alive through close.
+
+Use `writer_put_merged(&w, data, merge, user)` when a write must preserve data the program has not yet read.
+The saver reads the disk file and calls `merge(user, disk, data, output)` just before the write.
+It borrows `user` until the merge runs or is replaced. Keep it alive through flush or close if the merge can still run.
+A later accepted snapshot replaces earlier pending bytes and any pending merge. A write already in progress finishes first.
+
+### Supply changes from a journal
+
+Use `writer_open(source = ...)` for a `Writer_Source` instead of `queued = true`.
+The producer owns admission, capacity and the bytes for each accepted change.
+The saver polls `pending(user)` under its mutex. A drain can also call `pending`.
+Only the saver calls `take(user, output)`. Consume complete batches and encode one complete file.
+If encoding fails, return false. The saver reports the failure and leaves the file intact.
+Keep the source and `user` alive through close. Neither callback can call back into the writer.
+
+After stopping publication, call `writer_drain` on a worker to check the last write result.
+It returns false during suspension, reload or close, or if the saver is absent.
+It does not check the file contents.
+
+If unpublished edits remain at shutdown, build a complete replacement on the worker.
+Call `writer_put_final` to copy it and detach the source under the same mutex.
+A refusal keeps the source attached. An authorized write finishes before the final write.
+Call `writer_close` to join the saver. The caller still owns the detached source.
+
+### Reload from disk
+
+If the owner reloads the file, stop publishing snapshots. Call `writer_reload_begin` on the queued writer.
+This closes admission without waiting. On the reader worker, call `writer_reload_wait` before opening the file.
+It drops pending text and waits for a write that the saver already authorized.
+After the owner adopts the result, call `writer_reload_end` before publishing again.
+Keep the writer alive through the read. Do not flush the writer during a reload.
+During a reload, `writer_prepare_close` returns false without calling the claim or dropping pending text.
+Retry retirement after `writer_reload_end`.
+
+## Close UI storage without waiting
+
+Pass a zero `ui.Storage_Close` to a UI storage detach procedure on the interface thread.
+The detached list owns its data and does not borrow the window.
+Between frames, call `ui.storage_close_submit(&close)` to transfer the whole list to the regular chores queue.
+If it returns true, the caller's list is empty. If it returns false, keep the list and retry.
+At shutdown, call `ui.storage_close_finish(&close)` on the shutdown worker for any list you still own.
+Drain the chores before process exit so accepted close jobs also finish.
 
 ## Recent lists
 

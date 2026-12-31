@@ -72,9 +72,12 @@ Def :: struct {
 Source :: enum u8 { Default, User, Command_Line, Policy }
 
 Entry :: struct {
-	def:    Def,
-	value:  Value,
-	source: Source, // the layer that decides the value; .Policy locks it (is_locked)
+	candidate: bool,
+	replayed:  bool,
+	change:    int, // one-based position in changed_names
+	def:       Def,
+	value:     Value,
+	source:    Source, // the layer that decides the value; .Policy locks it (is_locked)
 	// the user layer's value (text, owned) while a higher layer (command line, policy) decides the effective one: it is
 	// what the profile file keeps, so a run with --pref or under a policy does not erase it
 	user_text: string,
@@ -93,7 +96,13 @@ Observer :: struct {
 }
 
 Prefs :: struct {
-	entries:       collections.Array(Entry),
+	changed_names: collections.Array(Changed_Name),
+	reload:        u64,
+	prepared:      ^Journal,
+	candidates:    collections.Array(string),
+	tracking:      bool,
+	tracking_failed: bool,
+	entries:         collections.Array(Entry),
 	index:         collections.Map(string, int),
 	pending:       collections.Map(string, Pending), // values read before their definition was registered
 	observers:     collections.Array(Observer),
@@ -109,8 +118,10 @@ Prefs :: struct {
 
 @(private)
 Pending :: struct {
-	value: [Source]string, // owned; one slot per layer so none is lost when several arrive before registration
-	has:   [Source]bool,
+	name:   string, // borrowed from the map key
+	change: int,
+	value:  [Source]string, // owned; one slot per layer so none is lost when several arrive before registration
+	has:    [Source]bool,
 }
 
 Set_Error :: enum u8 {
@@ -148,6 +159,9 @@ prefs_destroy :: proc(p: ^Prefs) {
 	for &e in collections.to_slice(&p.entries) { memory.free(e.value.s, a); memory.free(e.user_text, a) }
 
 	collections.destroy(&p.entries)
+	collections.destroy(&p.changed_names)
+	collections.destroy(&p.candidates)
+	journal_destroy(p.prepared)
 	collections.destroy(&p.index)
 
 	for _me0 in p.pending.entries { if _me0.state != .Occupied do continue; k := _me0.key; v := _me0.value; memory.free(k, a); for s in v.value { memory.free(s, a) } }
@@ -188,6 +202,12 @@ register :: proc(p: ^Prefs, defs: []Def) -> (refused: int) {
 		// a value waiting for this definition (profile file or command line read before registration)
 		if pv, found := collections.get(&p.pending, d.name); found {
 			key, _, _ := collections.remove_kv(&p.pending, d.name)
+			edit_reload: u64
+			if pv.change != 0 {
+				edit_reload = p.changed_names.data[pv.change - 1].reload
+				p.changed_names.data[pv.change - 1].name = d.name
+				p.entries.data[idx].change = pv.change
+			}
 			memory.free(key, p.allocator)
 			// (the file has these values, or not, as it had when they came)
 			user_version := p.user_version
@@ -205,6 +225,12 @@ register :: proc(p: ^Prefs, defs: []Def) -> (refused: int) {
 			}
 
 			p.user_version = user_version
+			// Registration changes the export group but does not turn a loaded value into a local edit.
+			if position := p.entries.data[idx].change; position != 0 {
+				p.changed_names.data[position - 1].reload = edit_reload
+			}
+		} else {
+			reserve_changes(p)
 		}
 	}
 
@@ -317,10 +343,15 @@ set_from_string :: proc(p: ^Prefs, name: string, text: string, source: Source) -
 		// not registered (yet): remember it per layer, it applies when the definition arrives
 		if source != .Default {
 			pv, had := collections.get(&p.pending, name)
-			if !had { _ = collections.set(&p.pending, (strings.clone(name, p.allocator) or_else ""), Pending {}) }
+			if !had {
+				pv.name = strings.clone(name, p.allocator) or_else ""
+				_       = collections.set(&p.pending, pv.name, pv)
+				reserve_changes(p)
+			}
 			memory.free(pv.value[source], p.allocator)
 			pv.value[source] = (strings.clone(text, p.allocator) or_else "")
 			pv.has[source]   = true
+			if source == .User { record_change(p, pv.name, &pv.change) }
 			_ = collections.set(&p.pending, name, pv)
 			if source == .User { p.user_version += 1 }
 		}
@@ -347,6 +378,7 @@ keep_user_text :: proc(p: ^Prefs, e: ^Entry, text: string) {
 	s := (strings.clone(text, p.allocator) or_else "")
 	memory.free(e.user_text, p.allocator)
 	e.user_text, e.has_user = s, true
+	record_change(p, e.def.name, &e.change)
 }
 
 @(private)
@@ -361,6 +393,7 @@ assign :: proc(p: ^Prefs, i: int, v: Value, source: Source) {
 		e.source   = source
 		p.version += 1
 		if source == .User { p.user_version += 1 }
+		record_change(p, e.def.name, &e.change)
 		notify(p, e.def.name)
 	}
 }
@@ -391,7 +424,8 @@ reset :: proc(p: ^Prefs, name: string) -> Set_Error {
 	if e.has_user {
 		memory.free(e.user_text, p.allocator)
 		e.user_text, e.has_user = "", false
-		p.user_version         += 1
+		record_change(p, e.def.name, &e.change)
+		p.user_version += 1
 	}
 	if e.source == .Command_Line do return .None // this run keeps the command line's value
 	if e.source == .Default do return .None
@@ -540,7 +574,8 @@ write_user_file :: proc(path: string, text: string, loc := #caller_location) -> 
 // does not matter (a settings page's Save). A program that saves often serializes on its loop and writes on a worker.
 save_user :: proc(p: ^Prefs, path: string, loc := #caller_location) -> bool {
 	base.blocking("config.save_user", loc)
-	return write_user_file(path, export(p, .Own, allocator = context.temp_allocator))
+	text, complete := own_text(p, false, context.temp_allocator)
+	return complete && write_user_file(path, text)
 }
 
 // Reads a preference file as `source` (User for the profile, Policy for the enterprise file), whose first line must be that
@@ -624,23 +659,6 @@ user_text :: proc(p: ^Prefs, name: string, allocator: Allocator = context.temp_a
 	}
 	if pv, found := collections.get(&p.pending, name); found && pv.has[.User] { return (strings.clone(pv.value[.User], allocator) or_else ""), true }
 	return "", false
-}
-
-@(private)
-escape :: proc(s: string) -> string {
-	sb := strings.builder_make(0, context.temp_allocator)
-
-	for c in transmute([]u8) s {
-		switch c {
-		case '\\': _, _ = strings.builder_write_string(&sb, "\\\\")
-		case '\n': _, _ = strings.builder_write_string(&sb, "\\n")
-		case '\r': _, _ = strings.builder_write_string(&sb, "\\r")
-		case '\t': _, _ = strings.builder_write_string(&sb, "\\t")
-		case: _ = strings.builder_write_byte(&sb, c)
-		}
-	}
-
-	return strings.to_string(&sb)
 }
 
 @(private)

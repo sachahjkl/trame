@@ -1,53 +1,67 @@
 #module config
 
-// The user's file, written off the program's loop. A write is a disk call (and a flush), which may take long on a slow
-// or busy disk: on the loop it froze the window, at each column dragged or theme picked. The loop calls
-// user_writer_save once per round: when the user's values changed since the last text (`Prefs.user_version`), it
-// serializes them (cheap, and it reads the registry, so on the loop) and hands the text to the writer's thread, which
-// writes it (write_user_file). A text not written yet is replaced by a newer one: many changes, one write.
-//
-//	config.user_writer_start(&app.writer, &app.prefs, path)   // after the file was read
-//	for running {
-//		...
-//		config.user_writer_save(&app.writer, &app.prefs)
-//		if config.user_writer_failed(&app.writer) { show("The preferences cannot be written") }
-//	}
-//	config.user_writer_stop(&app.writer, &app.prefs)          // the last changes written, the thread ended
-
 store :: #import "../store"
+#import "../fsx"
 #import "std:os"
+#import "std:strings"
 
-// (A store.Writer of the user's file: its thread, its atomic write, the newest text winning; the prefs' part is the
-// version and the text.)
+// One producer and one saver per registry generation. Keep the writer at a stable address.
 User_Writer :: struct {
 	file:    store.Writer,
-	version: u64, // the user_version of the last text handed over (or read from the file)
+	version: u64, // last accepted user_version, or the version read at startup
 	open:    bool,
-	failed:  Atomic(bool), // (atomic) a write failed since user_writer_failed last said so
+	failed:  Atomic(bool),
+	journal: ^Journal,
+	reload:  u64,
 }
 
-// Starts the writer of `path`. The file has the values `p` holds now (just read): nothing to write until they change.
+// Start on the loading worker after reading the file. The initial mirror does not trigger a write.
+@(contract = "blocking")
 user_writer_start :: proc(wr: ^User_Writer, p: ^Prefs, path: string) {
-	wr.version, wr.open = p.user_version, true
-	store.writer_open(&wr.file, path, on_failed = proc(user: rawptr, path: string) { (^User_Writer)(user).failed.store(true, .Release) }, user = wr, allocator = os.heap_allocator())
+	wr.version, wr.open = p.user_version, path != ""
+	if !wr.open do return
+	wr.journal = journal_start(p)
+	if wr.journal == nil { wr.failed.store(true, .Release); return }
+	store.writer_open(&wr.file, path, on_failed = proc(user: rawptr, path: string) { (^User_Writer)(user).failed.store(true, .Release) },
+		user = wr, allocator = os.heap_allocator(), source = {pending = journal_pending, take = journal_take})
+	if wr.file.saver.thread == nil { wr.failed.store(true, .Release) }
 }
 
-// The user's values, handed to the thread when they changed since the last text. On the loop, once per round.
+// Offer changed names once per frame. A refusal keeps the changes and version for retry.
+@(nonblocking)
 user_writer_save :: proc(wr: ^User_Writer, p: ^Prefs) {
-	if !wr.open || p.user_version == wr.version do return
-	wr.version = p.user_version
-	store.writer_put(&wr.file, transmute([]u8) export(p, .Own, allocator = context.temp_allocator))
+	if !wr.open || p.user_version == wr.version || wr.file.saver.thread == nil || wr.file.saver.reloading.load(.Acquire) do return
+	if publish_changes(wr.journal, p) { wr.version = p.user_version }
 }
 
-// Whether a write failed since the last call (a full disk, a folder that cannot be made); the next change tries again.
 user_writer_failed :: proc(wr: ^User_Writer) -> bool { return wr.failed.exchange(false, .Acq_Rel) }
 
-// The last changes written, then the thread ends (when the program closes). False: a write failed and was not told.
+// After save accepts the current version, stop publication, reload and close until this
+// worker returns. Compare with the accepted mirror without borrowing the live registry.
+@(contract = "blocking")
+user_writer_verify :: proc(wr: ^User_Writer) -> bool {
+	if !wr.open || wr.journal == nil || !store.writer_drain(&wr.file) do return false
+	expected := strings.builder_make(0, context.temp_allocator)
+	defer strings.destroy(&expected)
+	if !mirror_encode(wr.journal, &expected) do return false
+	actual, read := fsx.read_all(wr.file.saver.path, context.temp_allocator, max_size = i64(expected.length))
+	return read && string(actual) == strings.to_string(&expected)
+}
+
+// Finish or cancel any reload first. On the closing worker, replace unaccepted batches
+// with a complete authoritative export. Flush alone only covers accepted batches.
 user_writer_stop :: proc(wr: ^User_Writer, p: ^Prefs) -> bool {
 	if !wr.open do return true
-	user_writer_save(wr, p)
-	store.writer_close(&wr.file)
-	ok := !wr.failed.load(.Acquire)
-	wr^ = {}
+	ok := wr.file.saver.thread != nil
+	if wr.file.saver.reloading.load(.Acquire) { user_writer_reload_cancel(wr) }
+	if ok && (p.user_version != wr.version || wr.journal.invalid.load(.Acquire)) {
+		text, complete := own_text(p, false, context.temp_allocator)
+		ok = complete && store.writer_put_final(&wr.file, transmute([]byte) text)
+	}
+	ok = store.writer_close(&wr.file) && ok
+	journal_destroy(wr.journal)
+	clear_changes(p)
+	p.tracking = false
+	wr^        = {}
 	return ok
 }

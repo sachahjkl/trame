@@ -1,0 +1,269 @@
+#module config
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:slice"
+#import "std:strings"
+
+@(private)
+Changed_Name :: struct { name: string, reload: u64 }
+
+// Reserve with the schema. Mutating a known key adds at most one borrowed name.
+@(private)
+reserve_changes :: proc(p: ^Prefs) {
+	if !p.tracking do return
+	if collections.array_reserve(&p.changed_names, p.entries.count + p.pending.count) != .None { p.tracking_failed = true }
+}
+
+@(private)
+record_change :: proc(p: ^Prefs, name: string, position: ^int) {
+	if !p.tracking || p.tracking_failed do return
+	if position^ != 0 {
+		p.changed_names.data[position^ - 1].reload = p.reload
+		return
+	}
+	p.changed_names.data[p.changed_names.count] = {name, p.reload}
+	p.changed_names.count += 1
+	position^ = p.changed_names.count
+}
+
+@(private)
+clear_changes :: proc(p: ^Prefs) {
+	for item in collections.to_slice(&p.changed_names) {
+		name := item.name
+		if index, found := collections.get(&p.index, name); found { p.entries.data[index].change = 0 }
+		else { collections.get_ptr(&p.pending, name).change = 0 }
+	}
+
+	collections.clear(&p.changed_names)
+}
+
+@(private)
+Change :: struct {
+	name:  string,
+	value: Value,
+	kind:  Kind,
+	present, pending: bool,
+}
+
+@(private)
+registered_change :: proc(e: ^Entry) -> Change {
+	if e.source == .User { return { name = e.def.name, value = e.value, kind = e.def.kind, present = true } }
+	return {name = e.def.name, value = {s = e.user_text}, kind = .String, present = e.has_user}
+}
+
+@(private)
+pending_change :: proc(name: string, value: Pending) -> Change {
+	return {.name, value = {s = value.value[.User]}, kind = .String, present = value.has[.User], pending = true}
+}
+
+@(private)
+current_change :: proc(p: ^Prefs, name: string) -> Change {
+	if index, found := collections.get(&p.index, name); found { return registered_change(&p.entries.data[index]) }
+	return pending_change(name, collections.get(&p.pending, name) or_else {})
+}
+
+// Keep the inline storage within 32 KiB. Share one larger allocation across all slots.
+@(private) BATCH_INLINE_BYTES :: 512
+@(private) JOURNAL_BATCH_COUNT :: 64
+
+// Release a slot only after the consumer has copied its strings into the mirror.
+@(private)
+Batch :: struct {
+	storage: [BATCH_INLINE_BYTES]byte,
+	changes: []Change,
+	large:   bool,
+}
+
+@(private)
+Journal :: struct {
+	batches: [JOURNAL_BATCH_COUNT]Batch,
+	published, consumed: Atomic(u64),
+	large:  []byte,
+	busy:   Atomic(bool),
+	wanted: Atomic(int),
+	registered, pending: collections.Map(string, string),
+	overrides: collections.Array(string),
+	invalid:   Atomic(bool),
+}
+
+@(private)
+publish_changes :: proc(j: ^Journal, p: ^Prefs) -> bool {
+	if p.tracking_failed || !p.tracking || j.invalid.load(.Acquire) do return false
+	next := j.published.load(.Relaxed)
+	if next - j.consumed.load(.Acquire) == len(j.batches) do return false
+	batch    := &j.batches[next % len(j.batches)]
+	names    := collections.to_slice(&p.changed_names)
+	required := len(names) * size_of(Change)
+
+	for item in names { required += len(item.name) + len(current_change(p, item.name).value.s) }
+
+	storage    := batch.storage[:]
+	batch.large = required > len(storage)
+	if batch.large {
+		_, acquired := j.busy.compare_exchange(false, true, .Acquire, .Relaxed)
+		if !acquired do return false
+		if len(j.large) < required {
+			j.wanted.store(required, .Release)
+			j.busy.store(false, .Release)
+			return false
+		}
+		storage = j.large
+	}
+	arena     := memory.arena_make(storage)
+	allocator := memory.fixed_arena_allocator(&arena)
+	accepted  := false
+	defer if !accepted && batch.large { j.busy.store(false, .Release) }
+	batch.changes = memory.make_slice(Change, len(names), allocator) or { return false }
+
+	for item, index in names {
+		name       := item.name
+		change     := current_change(p, name)
+		change.name = strings.clone(name, allocator) or { return false }
+		change.value.s       = strings.clone(change.value.s, allocator) or { return false }
+		batch.changes[index] = change
+	}
+
+	accepted = true
+	j.published.store(next + 1, .Release)
+	clear_changes(p)
+	return true
+}
+
+@(private)
+journal_pending :: proc(user: rawptr) -> bool {
+	j := (^User_Writer)(user).journal
+	if j.wanted.load(.Acquire) != 0 {
+		_, acquired := j.busy.compare_exchange(false, true, .Acquire, .Relaxed)
+		if acquired {
+			wanted := j.wanted.load(.Acquire)
+			heap   := os.heap_allocator()
+			if storage, error := memory.make_slice(byte, wanted, heap); error == .None {
+				memory.free(j.large, heap)
+				j.large = storage
+				j.wanted.store(0, .Release)
+			}
+			j.busy.store(false, .Release)
+		}
+	}
+	return j.published.load(.Acquire) != j.consumed.load(.Relaxed)
+}
+
+@(private)
+mirror_apply :: proc(j: ^Journal, change: Change) -> bool {
+	heap := os.heap_allocator()
+
+	for group in ([]^collections.Map(string, string) { &j.registered, &j.pending }) {
+		if name, value, found := collections.remove_kv(group, change.name); found {
+			memory.free(name, heap)
+			memory.free(value, heap)
+		}
+	}
+
+	if !change.present do return true
+	text := value_text(Def {kind = change.kind}, change.value)
+	if text == "" && change.kind != .String do return false
+	name  := strings.clone(change.name, heap) or { return false }
+	value := strings.clone(text, heap) or { memory.free(name, heap); return false }
+	group := change.pending ? & j.pending: &j.registered
+	if collections.set(group, name, value) == .None do return true
+	memory.free(name, heap)
+	memory.free(value, heap)
+	return false
+}
+
+@(private)
+journal_start :: proc(p: ^Prefs) -> ^Journal {
+	heap := os.heap_allocator()
+	j    := memory.new(Journal, heap) or { return nil }
+	j.registered = collections.map_make(string, string, 0, heap)
+	j.pending    = collections.map_make(string, string, 0, heap)
+	j.overrides.allocator = heap
+
+	for &e in collections.to_slice(&p.entries) {
+		if e.source > .User {
+			name := strings.clone(e.def.name, heap) or { journal_destroy(j); return nil }
+			if collections.append(&j.overrides, name) != .None { memory.free(name, heap); journal_destroy(j); return nil }
+		}
+		if (e.source == .User || e.has_user) && !mirror_apply(j, registered_change(&e)) { journal_destroy(j); return nil }
+	}
+
+	for slot in p.pending.entries {
+		if slot.state == .Occupied && slot.value.has[.User] && !mirror_apply(j, pending_change(slot.key, slot.value)) {
+			journal_destroy(j)
+			return nil
+		}
+	}
+
+	p.changed_names.allocator     = p.allocator
+	p.tracking, p.tracking_failed = true, false
+	reserve_changes(p)
+	return j
+}
+
+@(private)
+journal_destroy :: proc(j: ^Journal) {
+	if j == nil do return
+	heap := os.heap_allocator()
+
+	for group in ([]^collections.Map(string, string) { &j.registered, &j.pending }) {
+		for slot in group.entries {
+			if slot.state != .Occupied do continue
+			memory.free(slot.key, heap)
+			memory.free(slot.value, heap)
+		}
+
+		collections.destroy(group)
+	}
+
+	for name in collections.to_slice(&j.overrides) { memory.free(name, heap) }
+
+	collections.destroy(&j.overrides)
+	memory.free(j.large, heap)
+	memory.free(j, heap)
+}
+
+@(private)
+journal_take :: proc(user: rawptr, output: ^strings.Builder) -> bool {
+	j   := (^User_Writer)(user).journal
+	end := j.published.load(.Acquire)
+
+	for index := j.consumed.load(.Relaxed); index != end; index += 1 {
+		batch := &j.batches[index % len(j.batches)]
+
+		for change in batch.changes {
+			if !mirror_apply(j, change) { j.invalid.store(true, .Release); break }
+		}
+
+		if batch.large { j.busy.store(false, .Release) }
+		j.consumed.store(index + 1, .Release)
+	}
+
+	return mirror_encode(j, output)
+}
+
+@(private)
+mirror_encode :: proc(j: ^Journal, output: ^strings.Builder) -> bool {
+	if j.invalid.load(.Acquire) do return false
+	if _, error := strings.builder_write_string(output, USER_MAGIC + "\n"); error != .None do return false
+
+	for group in ([]^collections.Map(string, string) { &j.registered, &j.pending }) {
+		names := memory.make_slice(string, group.count, context.temp_allocator) or { return false }
+		count := 0
+
+		for slot in group.entries {
+			if slot.state != .Occupied do continue
+			names[count] = slot.key
+			count       += 1
+		}
+
+		slice.sort(names)
+
+		for name in names {
+			if !own_line(output, name, collections.get(group, name) or_else "") do return false
+		}
+	}
+
+	return true
+}

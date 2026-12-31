@@ -21,8 +21,7 @@
 //
 //   - Own: a tag line (USER_MAGIC), then `name<TAB>value` sorted by name, with `\\`, `\n`, `\r`, `\t` escapes. With
 //     `all = false` it is the profile file's text: the user's changes (and only those), with the values a higher layer
-//     hides and those no definition registers in this run. Pure and cheap (a few KiB): the loop calls it, then hands the
-//     text to write_user_file on any thread, and records `p.user_version` as the version this text has.
+//     hides and those no definition registers in this run. Export visits the registry. Use user_writer_save in a frame.
 //   - Json: one flat object, a key per preference, as the settings.json of Zed or VS Code (`{"appearance.theme": "dark"}`).
 //     A Float always has a decimal point or an exponent, so a reader keeps its type.
 //   - Toml: a table per group, a key per preference (its name's last segment): `[appearance.text]` then `gamma = 1.8`. A
@@ -37,25 +36,29 @@ Export_Format :: enum u8 { Json, Toml, Ini, Own }
 // The preferences as the text of `format`.
 export :: proc(p: ^Prefs, format: Export_Format, all: bool = false, allocator: Allocator = context.allocator) -> string {
 	switch format {
-	case .Own: return own_text(p, all, allocator)
+	case .Own: return own_text(p, all, allocator) or_else ""
 	case .Json: return json_export(p, all, allocator)
 	case .Toml, .Ini: return export_tables(p, all, format, allocator)
 	}
 	return ""
 }
 
-@(private = "file")
-own_text :: proc(p: ^Prefs, all: bool, allocator: Allocator) -> string {
-	sb  := strings.builder_make(0, allocator)
-	_, _ = strings.builder_write_string(&sb, USER_MAGIC)
-	_    = strings.builder_write_byte(&sb, '\n')
+@(private)
+own_text :: proc(p: ^Prefs, all: bool, allocator: Allocator) -> (text: string, complete: bool) {
+	sb := strings.builder_make(0, allocator)
+	defer { if !complete { strings.destroy(&sb) } }
+	if _, error := strings.builder_write_string(&sb, USER_MAGIC + "\n"); error != .None do return "", false
+	names := sorted_names(p)
+	if len(names) != p.entries.count do return "", false
 
-	for name in sorted_names(p) {
+	for name in names {
 		e := &p.entries.data[(collections.get(&p.index, name) or_else {})]
 		if all || e.source == .User {
-			own_line(&sb, name, value_text(e.def, e.value))
+			value := value_text(e.def, e.value)
+			if value == "" && e.def.kind != .String do return "", false
+			if !own_line(&sb, name, value) do return "", false
 		} else if e.has_user {
-			own_line(&sb, name, e.user_text)
+			if !own_line(&sb, name, e.user_text) do return "", false
 		}
 	}
 
@@ -63,13 +66,19 @@ own_text :: proc(p: ^Prefs, all: bool, allocator: Allocator) -> string {
 	// gives the same bytes whatever the map's order
 	waiting := collections.array_make(string, 0, context.temp_allocator)
 
-	for _me0 in p.pending.entries { if _me0.state != .Occupied do continue; name := _me0.key; pv := _me0.value; if pv.has[.User] { _ = collections.append(&waiting, name) } }
+	for slot in p.pending.entries {
+		if slot.state == .Occupied && slot.value.has[.User] {
+			if collections.append(&waiting, slot.key) != .None do return "", false
+		}
+	}
 
 	slice.sort(collections.to_slice(&waiting))
 
-	for name in collections.to_slice(&waiting) { own_line(&sb, name, (collections.get(&p.pending, name) or_else {}).value[.User]) }
+	for name in collections.to_slice(&waiting) {
+		if !own_line(&sb, name, (collections.get(&p.pending, name) or_else {}).value[.User]) do return "", false
+	}
 
-	return strings.to_string(&sb)
+	return strings.to_string(&sb), true
 }
 
 @(private = "file")
@@ -237,12 +246,28 @@ ini_needs_quotes :: proc(s: string) -> bool {
 	return false
 }
 
-@(private = "file")
-own_line :: proc(sb: ^strings.Builder, name, value: string) {
-	_, _ = strings.builder_write_string(sb, name)
-	_    = strings.builder_write_byte(sb, '\t')
-	_, _ = strings.builder_write_string(sb, escape(value))
-	_    = strings.builder_write_byte(sb, '\n')
+@(private)
+own_line :: proc(sb: ^strings.Builder, name, value: string) -> bool {
+	if _, error := strings.builder_write_string(sb, name); error != .None do return false
+	if strings.builder_write_byte(sb, '\t') != .None do return false
+	start := 0
+
+	for character, index in transmute([]byte) value {
+		escaped: string
+		switch character {
+		case '\\': escaped = "\\\\"
+		case '\n': escaped = "\\n"
+		case '\r': escaped = "\\r"
+		case '\t': escaped = "\\t"
+		case: continue
+		}
+		if _, error := strings.builder_write_string(sb, value[start:index]); error != .None do return false
+		if _, error := strings.builder_write_string(sb, escaped); error != .None do return false
+		start = index + 1
+	}
+
+	if _, error := strings.builder_write_string(sb, value[start:]); error != .None do return false
+	return strings.builder_write_byte(sb, '\n') == .None
 }
 
 // The shortest text that reads back as the same f64 (parse_value), in temp memory.
