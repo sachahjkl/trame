@@ -5,18 +5,22 @@ time :: #import "std:temporal"
 #import "std:testing"
 #import "../platform"
 
+// Keep the backing size small and identical so size cannot explain a stale result.
+@(private = "file") DRAWABLE_TEST_SIZE :: [8, 8]
+@(private = "file") DRAWABLE_WAIT_FOR_EVENT :: -1
+
 @(test)
 metal_drawable_requests_follow_two_surfaces :: proc(t: ^testing.T) {
 	pool := api.objc_autoreleasePoolPush()
 	defer api.objc_autoreleasePoolPop(pool)
-	first  := platform.open_window_offscreen("First", {8, 8})
-	second := platform.open_window_offscreen("Second", {8, 8})
+	first  := platform.open_window_offscreen("First", DRAWABLE_TEST_SIZE)
+	second := platform.open_window_offscreen("Second", DRAWABLE_TEST_SIZE)
 	defer platform.destroy_window(second)
 	if !testing.expect(t, first != nil && second != nil) {
 		platform.destroy_window(first)
 		return
 	}
-	defer if first != nil do platform.destroy_window(first)
+	defer platform.destroy_window(first)
 	first_layer  := api.object(api.objc_getClass("CAMetalLayer"), metal_selector("new"))
 	second_layer := api.object(api.objc_getClass("CAMetalLayer"), metal_selector("new"))
 	defer api.objc_release(first_layer)
@@ -59,11 +63,15 @@ metal_drawable_requests_follow_two_surfaces :: proc(t: ^testing.T) {
 	surface_drop(&r)
 	first.visible = false
 	ready, wait  := window_frame_ready(&r, first, request = false)
-	testing.expect(t, !ready && wait == -1 && r.metal_target.drawable_request == a, "Hide keeps the pending slot")
+	testing.expect(t, !ready && wait == DRAWABLE_WAIT_FOR_EVENT && r.metal_target.drawable_request == a, "Hide keeps the pending slot")
 	first.visible = true
 	surface_remake(&r, platform.native_surface_handles(first))
-	ready, _ = window_frame_ready(&r, first)
-	testing.expect(t, !ready && r.metal_target.drawable_request == a, "Show cannot start a second request")
+	ready, wait = window_frame_ready(&r, first, request = false)
+	testing.expect(t, !ready && wait == DRAWABLE_WAIT_FOR_EVENT && r.metal_target.drawable_request == a,
+		"Show still waits for the request that owns the slot")
+	ready, wait = window_frame_ready(&r, first)
+	testing.expect(t, !ready && wait == DRAWABLE_WAIT_FOR_EVENT && r.metal_target.drawable_request == a,
+		"An active redraw cannot start a second request after restore")
 	metal_drawable_complete(a, metal_retain(drawable_token))
 	testing.expect(t, a.drawable == nil && platform.events_waiting(first), "A stale completion releases the slot and wakes its owner")
 	metal_drawable_release(a)
@@ -76,19 +84,91 @@ metal_drawable_requests_follow_two_surfaces :: proc(t: ^testing.T) {
 	metal_target_drop(&r.metal_target)
 	metal_drawable_complete(late, metal_retain(drawable_token))
 	testing.expect(t, late.drawable == nil && !platform.events_waiting(first), "A destroyed surface does not post a late wake")
-	platform.destroy_window(first)
-	first = nil
-	testing.expect_value(t, platform.wake_target_drawable_revision(late.wake), 0)
 	metal_drawable_release(late)
 }
 
 @(test)
-metal_drawable_nil_and_hidden_keep_the_capture_due :: proc(t: ^testing.T) {
+metal_drawable_rejects_an_obsolete_revision_before_observation :: proc(t: ^testing.T) {
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+	w := platform.open_window_offscreen("Revision", DRAWABLE_TEST_SIZE)
+	if !testing.expect(t, w != nil) do return
+	defer platform.destroy_window(w)
+	layer := api.object(api.objc_getClass("CAMetalLayer"), metal_selector("new"))
+	defer api.objc_release(layer)
+	// Inject publication without calling nextDrawable or sending Metal selectors to the token.
+	token := api.object(api.objc_getClass("NSObject"), metal_selector("new"))
+	defer api.objc_release(token)
+	if !testing.expect(t, layer != nil && token != nil) do return
+	w.layer, w.visible = layer, true
+	r: Renderer
+	r.size, r.surface_handles = w.size, platform.native_surface_handles(w)
+	defer metal_target_drop(&r.metal_target)
+
+	for publish_before_change in [true, false] {
+		job := metal_drawable_request_new(w, layer, w.size)
+		if !testing.expect(t, job != nil) do return
+		defer metal_drawable_release(job)
+		r.metal_target.drawable_request = job
+		if publish_before_change {
+			metal_drawable_complete(job, metal_retain(token))
+			testing.expect(t, job.done.load(.Acquire) && job.drawable == token, "The old drawable was ready before observation")
+		}
+
+		// Geometry invalidation is private to platform. A cancelled close advances the same revision without changing this surface.
+		if !testing.expect(t, platform.request_close(w)) do return
+		_ = platform.poll_events(w, false)
+		if !testing.expect(t, platform.is_closed(w), "The poll delivers the close request") do return
+		platform.cancel_close(w)
+		testing.expect(t, platform.wake_target_drawable_revision(job.wake) != job.revision, "The drawable revision changed")
+		testing.expect(t, !job.obsolete.load(.Acquire) && job.layer == w.layer && job.size == w.size,
+			"Only the revision made this request stale")
+		if !publish_before_change {
+			metal_drawable_complete(job, metal_retain(token))
+			testing.expect(t, job.drawable == nil && platform.events_waiting(w), "A stale worker result wakes without publishing a drawable")
+		}
+
+		ready, retry := window_frame_ready(&r, w, request = false)
+		if !testing.expect(t, !ready && retry == 0 && r.metal_target.drawable_request == nil,
+			"An unobserved result for an old revision leaves the surface idle") do return
+	}
+}
+
+@(test)
+metal_drawable_completion_outlives_window_destruction :: proc(t: ^testing.T) {
+	pool := api.objc_autoreleasePoolPush()
+	defer api.objc_autoreleasePoolPop(pool)
+	w := platform.open_window_offscreen("Late completion", DRAWABLE_TEST_SIZE)
+	if !testing.expect(t, w != nil) do return
+	defer if w != nil do platform.destroy_window(w)
+	layer := api.object(api.objc_getClass("CAMetalLayer"), metal_selector("new"))
+	if !testing.expect(t, layer != nil) do return
+	job := metal_drawable_request_new(w, layer, w.size)
+	api.objc_release(layer)
+	if !testing.expect(t, job != nil) do return
+	defer metal_drawable_release(job)
+	wake := platform.wake_target_acquire(w)
+	defer platform.wake_target_release(wake)
+	target := Metal_Target {drawable_request = job}
+	metal_target_drop(&target)
+	platform.destroy_window(w)
+	w = nil
+
+	testing.expect_value(t, platform.wake_target_drawable_revision(wake), 0)
+	token := api.object(api.objc_getClass("NSObject"), metal_selector("new"))
+	if !testing.expect(t, token != nil) do return
+	metal_drawable_complete(job, token)
+	testing.expect(t, job.done.load(.Acquire) && job.drawable == nil, "The worker finishes without publishing after window destruction")
+	testing.expect_value(t, platform.wake_target_drawable_revision(wake), 0)
+}
+
+@(test)
+metal_drawable_retry_and_surface_loss_preserve_capture :: proc(t: ^testing.T) {
 	// Advance the retry clock once without reaching the deadline.
 	RETRY_CLOCK_STEP_MS :: 1
 	pool := api.objc_autoreleasePoolPush()
 	defer api.objc_autoreleasePoolPop(pool)
-	w := platform.open_window_offscreen("Capture", {8, 8})
+	w := platform.open_window_offscreen("Capture", DRAWABLE_TEST_SIZE)
 	if !testing.expect(t, w != nil) do return
 	defer platform.destroy_window(w)
 	layer := api.object(api.objc_getClass("CAMetalLayer"), metal_selector("new"))
@@ -104,7 +184,7 @@ metal_drawable_nil_and_hidden_keep_the_capture_due :: proc(t: ^testing.T) {
 	job := metal_drawable_request_new(w, layer, w.size)
 	r.metal_target.drawable_request = job
 	ready, retry := window_frame_ready(&r, w, request = false)
-	testing.expect(t, !ready && retry == -1, "The worker still owns the slot")
+	testing.expect(t, !ready && retry == DRAWABLE_WAIT_FOR_EVENT, "The worker still owns the slot")
 	testing.expect(t, capture_request(&r))
 	metal_frame_end(&r, vsync = true)
 	_, status := capture_poll_raw(&r)
@@ -115,11 +195,17 @@ metal_drawable_nil_and_hidden_keep_the_capture_due :: proc(t: ^testing.T) {
 	now         := time.Monotonic_Instant(1)
 	ready, retry = metal_window_frame_ready(&r, w, request = false, now = now)
 	testing.expect(t, !ready && retry == METAL_DRAWABLE_RETRY_MS, "Nil starts a delayed retry")
+	testing.expect(t, r.metal_target.drawable_request == nil, "Nil cannot enqueue a replacement immediately")
 	ready, retry = metal_window_frame_ready(&r, w, request = false, now = time.monotonic_advance(now, RETRY_CLOCK_STEP_MS * time.Millisecond))
 	testing.expect(t, !ready && retry == METAL_DRAWABLE_RETRY_MS - RETRY_CLOCK_STEP_MS, "A passive recheck keeps the retry deadline")
 	ready, retry = metal_window_frame_ready(&r, w, request = false, now = r.metal_target.drawable_retry)
 	testing.expect(t, !ready && retry == 0, "A passive check reports idle when the deadline expires")
-	testing.expect(t, r.metal_target.drawable_request == nil, "Nil cannot enqueue a replacement immediately")
+	w.layer      = nil
+	ready, retry = window_frame_ready(&r, w, request = false)
+	testing.expect(t, !ready && retry == DRAWABLE_WAIT_FOR_EVENT, "Losing the native surface does not queue a drawable")
+	_, status = capture_poll_raw(&r)
+	testing.expect_value(t, status, Capture_Status.Pending)
+	w.layer, w.visible = layer, false
 	surface_drop(&r)
 	_, status = capture_poll_raw(&r)
 	testing.expect_value(t, status, Capture_Status.Pending)
