@@ -5,6 +5,20 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.433.0] - 2026-12-31 10:00
+
+### Added
+- **Prepare the tested macOS download**: release workflows can stage the exact Apple Silicon disk image tested on master and its SHA-256 checksum.
+
+### Changed
+- **Website download chooser.** Get the file for your desktop directly, or open the chooser to see every file. The classic page lists the same files as plain links.
+- **Check Mac downloads before publishing a site.** Both home pages must link to the Apple Silicon DMG and its SHA-256 checksum.
+The Pages action builds the release checker from its own Trame revision with the application's pinned compiler.
+
+### Fixed
+- **Site check uses the published files**: the browser sees the generated feed and images. Gallery checks follow the number of screenshots and verify that the arrows wrap.
+- **Consumer qualification on Linux.** `trame coordinate` uses short private runtime paths so consumer socket names fit even from deeply nested checkouts.
+
 ## [0.432.0] - 2026-12-31 03:46
 
 ### Added
@@ -6735,6 +6749,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.433.0]: https://github.com/sachahjkl/trame/releases/tag/v0.433.0
 [0.432.0]: https://github.com/sachahjkl/trame/releases/tag/v0.432.0
 [0.431.0]: https://github.com/sachahjkl/trame/releases/tag/v0.431.0
 [0.430.1]: https://github.com/sachahjkl/trame/releases/tag/v0.430.1
