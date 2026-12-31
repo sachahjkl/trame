@@ -1,0 +1,91 @@
+#+build linux, windows, darwin
+#module platform
+
+#import "std:format"
+#import "std:os"
+#import "std:testing"
+time :: #import "std:temporal"
+
+// Simulated preparation is much longer than the parent's wait for the child.
+@(private = "file") PREPARATION_BUDGET :: time.Hour
+// Give the child time to start, run the simulated deadline and report its exit.
+@(private = "file") PREPARATION_CHILD_LIMIT :: 5 * time.Second
+// The parent can distinguish an incorrect success from a failure in the fixture.
+@(private = "file") PREPARATION_RETURNED_SUCCESS :: 42
+
+@(private = "file")
+Shutdown_Preparation_Probe :: struct {
+	marker:   string,
+	prepared: bool,
+}
+
+@(private = "file")
+shutdown_preparation_clock :: proc(data: rawptr) -> time.Monotonic_Instant {
+	probe := (^Shutdown_Preparation_Probe)(data)
+	now   := time.monotonic_now()
+	// Simulate preparation using the whole budget, without waiting for real time to pass.
+	return probe.prepared ?now: time.monotonic_advance(now, -PREPARATION_BUDGET)
+}
+
+@(test)
+shutdown_rejects_an_active_frame :: proc(test: ^testing.T) {
+	token, admitted := frame_gate_begin(frame_gate(), .Light)
+	if !testing.expect(test, admitted) do return
+	defer frame_gate_end(frame_gate(), token)
+	frame_gate_stage(frame_gate(), .Building)
+	called: bool
+	mark :: proc(data: rawptr) { (^bool)(data)^ = true }
+	testing.expect(test, !run_shutdown(mark, &called))
+	testing.expect(test, !called)
+}
+
+@(test)
+shutdown_budget_includes_worker_preparation :: proc(test: ^testing.T) {
+	child_arg :: "--trame-shutdown-preparation"
+	child_env :: "TRAME_SHUTDOWN_PREPARATION"
+	if len(os.args) == 3 && os.args[1] == child_arg && os.get_env(child_env, context.temp_allocator) == "1" {
+		probe := Shutdown_Preparation_Probe {marker = os.args[2]}
+		work :: proc(data: rawptr) {
+			probe := (^Shutdown_Preparation_Probe)(data)
+			if os.write_entire_file(probe.marker, nil) != .None do os.exit(1)
+		}
+
+		refuse :: proc(data: rawptr, _: proc(rawptr)) -> bool {
+			probe         := (^Shutdown_Preparation_Probe)((^Shutdown_Job)(data).data)
+			probe.prepared = true
+			return false
+		}
+		if shutdown_run(work, &probe, PREPARATION_BUDGET, refuse, shutdown_preparation_clock) || os.exists(probe.marker) do os.exit(1)
+		probe.prepared = false
+		start :: proc(data: rawptr, worker: proc(rawptr)) -> bool {
+			probe         := (^Shutdown_Preparation_Probe)((^Shutdown_Job)(data).data)
+			probe.prepared = true
+			// Publish before admission completes so the deadline must reject even a completed callback.
+			worker(data)
+			return true
+		}
+		if shutdown_run(work, &probe, PREPARATION_BUDGET, start, shutdown_preparation_clock) {
+			os.exit(PREPARATION_RETURNED_SUCCESS)
+		}
+		os.exit(1)
+	}
+
+	exe, err := os.executable_path(context.temp_allocator)
+	if !testing.expect_value(test, err, os.Error.None) do return
+	dir, dir_err := os.make_directory_temp("", "trame-shutdown-preparation-", context.temp_allocator)
+	if !testing.expect_value(test, dir_err, os.Error.None) do return
+	defer _ = os.remove_all(dir)
+	marker := format.temp("{}/admitted", dir)
+	child, spawn_err := os.process_start({command = {exe, child_arg, marker},
+			env = {format.temp("{}={}", testing.TEST_FILTER_VARIABLE, test.name), child_env + "=1"}})
+	if !testing.expect_value(test, spawn_err, os.Error.None) do return
+	defer _ = os.process_close(&child)
+	result, wait_err := os.process_wait(&child, PREPARATION_CHILD_LIMIT)
+	if wait_err == .Timeout {
+		_    = os.process_kill(&child)
+		_, _ = os.process_wait(&child, PREPARATION_CHILD_LIMIT)
+	}
+	if !testing.expect_value(test, wait_err, os.Error.None) do return
+	testing.expect(test, os.is_file(marker), "The callback ran after preparation used the budget.")
+	testing.expect_value(test, result.exit_code, int(SHUTDOWN_TIMEOUT_EXIT))
+}

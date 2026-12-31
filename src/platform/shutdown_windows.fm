@@ -1,0 +1,93 @@
+#+build windows
+#module platform
+
+time :: #import "std:temporal"
+win :: #import "std:sys/windows"
+
+// Win32 does not identify a process's initial thread. Formula's startup runs here before main.
+@(private = "file", thread_local) shutdown_main_thread: bool
+
+@(private = "file", init)
+shutdown_mark_main_thread :: proc "contextless" () { shutdown_main_thread = true }
+
+@(private) Shutdown_Event :: win.HANDLE
+
+// Reports whether the caller is the process's main thread, even before a window exists.
+is_main_thread :: proc() -> bool { return shutdown_main_thread }
+
+@(private)
+shutdown_enter :: proc() -> bool {
+	if !is_main_thread() || pumping.depth != 0 || pumping.completing || frame_gate().depth != 0 do return false
+	pumping.completing = true
+	return true
+}
+
+@(private)
+shutdown_leave :: proc() { pumping.completing = false }
+
+@(private)
+shutdown_exit :: proc() -> ! {
+	// ExitProcess runs DLL detach callbacks that can wait for locks held by the stopped threads.
+	_ = win.TerminateProcess(win.GetCurrentProcess(), u32(SHUTDOWN_TIMEOUT_EXIT))
+	win.ExitProcess(u32(SHUTDOWN_TIMEOUT_EXIT))
+}
+
+@(private)
+shutdown_event_open :: proc() -> (Shutdown_Event, bool) {
+	event := win.CreateEventW(nil, true, false, nil)
+	return event, event != nil
+}
+
+@(private)
+shutdown_event_signal :: proc(event: Shutdown_Event) { _ = win.SetEvent(event) }
+
+@(private)
+shutdown_event_close :: proc(event: Shutdown_Event) { _ = win.CloseHandle(event) }
+
+@(private)
+shutdown_pump :: proc(job: ^Shutdown_Job, _: ^Shutdown_Watchdog) {
+	// Only the process watchdog owns the deadline here.
+	_ = windows_wait_for_shutdown(job.event, {}, bounded = false)
+}
+
+Shutdown_Wait :: enum { Completed, Timed_Out, Failed }
+
+// Dispatch messages until the worker signals completion. The caller owns the event through this call.
+wait_for_shutdown :: proc(event: win.HANDLE, deadline: time.Monotonic_Instant) -> Shutdown_Wait {
+	if event == nil || !shutdown_enter() do return .Failed
+	defer shutdown_leave()
+	return windows_wait_for_shutdown(event, deadline, bounded = true)
+}
+
+@(private = "file")
+windows_wait_for_shutdown :: proc(event: win.HANDLE, deadline: time.Monotonic_Instant, bounded: bool) -> Shutdown_Wait {
+	quit_received: bool
+	quit_code: i32
+	defer if quit_received { win.PostQuitMessage(quit_code) }
+
+	// Input already seen by a previous peek must still wake the loop.
+	MWMO_INPUTAVAILABLE :: 4
+
+	for {
+		milliseconds := win.INFINITE
+		if bounded {
+			left := time.monotonic_diff(time.monotonic_now(), deadline)
+			if left <= 0 do return .Timed_Out
+			milliseconds = u32(max(1, min(time.duration_milliseconds(left), f64(win.INFINITE - 1))))
+		}
+		result := MsgWaitForMultipleObjectsEx(1, &event, milliseconds, win.QS_ALLINPUT, MWMO_INPUTAVAILABLE)
+		if result == win.WAIT_OBJECT_0 do return .Completed
+		if result == win.WAIT_TIMEOUT do continue
+		if result != win.WAIT_OBJECT_0 + 1 do return .Failed
+
+		// Check the deadline again after each message, even when input never stops.
+		message: win.MSG
+		if !win.PeekMessageW(&message, nil, 0, 0, win.PM_REMOVE) do continue
+		if message.message == win.WM_QUIT {
+			if !quit_received { quit_received, quit_code = true, i32(message.wParam) }
+		} else {
+			win.TranslateMessage(&message)
+			win.DispatchMessageW(&message)
+		}
+	}
+}

@@ -1,0 +1,171 @@
+#+build linux, windows, darwin
+#module platform
+
+#import "base:target"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+time :: #import "std:temporal"
+#import "std:threads"
+
+// Match the timeout command's exit status to distinguish expiry from application failure.
+@(private) SHUTDOWN_TIMEOUT_EXIT :: i32(124)
+
+@(private)
+Shutdown_Job :: struct {
+	work:   proc(data: rawptr),
+	data:   rawptr,
+	done:   sync.Futex,
+	owners: Atomic(int),
+	event:  Shutdown_Event,
+}
+
+@(private)
+Shutdown_Phase :: enum u32 { Pending, Armed, Finished, Expired }
+
+@(private)
+Shutdown_Watchdog :: struct {
+	phase:   sync.Futex,
+	owners:  Atomic(int),
+	started: time.Monotonic_Instant,
+	bound:   time.Duration,
+}
+
+// Keep the native pump active while a detached worker finishes. Call after the main loop.
+// False leaves data with the caller for a retry. True publishes the worker's writes.
+// A positive bound includes preparation. After admission, expiry exits the process with code 124.
+run_shutdown :: proc(work: proc(data: rawptr), data: rawptr, bound: time.Duration = 0) -> bool {
+	return shutdown_run(work, data, bound, shutdown_start_worker)
+}
+
+@(private)
+shutdown_run :: proc(work: proc(data: rawptr), data: rawptr, bound: time.Duration, start: proc(data: rawptr, work: proc(rawptr)) -> bool,
+	clock: proc(data: rawptr) -> time.Monotonic_Instant = proc(_: rawptr) -> time.Monotonic_Instant { return time.monotonic_now() }) -> bool {
+	if bound < 0 || work == nil do return false
+	started: time.Monotonic_Instant
+	if bound > 0 { started = clock(data) }
+	if !shutdown_enter() do return false
+	defer shutdown_leave()
+
+	job := memory.new(Shutdown_Job, os.heap_allocator()) or { return false }
+	#if target.OS != .Darwin {
+		event, opened := shutdown_event_open()
+		if !opened { memory.free(job, os.heap_allocator()); return false }
+		job.event = event
+	}
+	job.work, job.data = work, data
+	job.owners.store(1, .Relaxed)
+	defer shutdown_job_release(job)
+
+	watchdog: ^Shutdown_Watchdog
+	if bound > 0 {
+		watchdog = memory.new(Shutdown_Watchdog, os.heap_allocator()) or { return false }
+		watchdog.started, watchdog.bound = started, bound
+		watchdog.owners.store(2, .Relaxed)
+		if !shutdown_start_worker(watchdog, shutdown_watch) {
+			memory.free(watchdog, os.heap_allocator())
+			return false
+		}
+	}
+	defer if watchdog != nil {
+		sync.futex_signal(&watchdog.phase)
+		shutdown_watchdog_release(watchdog)
+	}
+
+	job.owners.store(2, .Relaxed)
+	if !start(job, shutdown_worker) {
+		shutdown_job_release(job)
+		if watchdog != nil { watchdog.phase.store(u32(Shutdown_Phase.Finished), .Release) }
+		return false
+	}
+	if watchdog != nil {
+		// Arm only after admission, using the budget measured before preparation.
+		watchdog.phase.store(u32(Shutdown_Phase.Armed), .Release)
+		sync.futex_signal(&watchdog.phase)
+		shutdown_check_bound(watchdog)
+	}
+	if job.done.load(.Acquire) == 0 { shutdown_pump(job, watchdog) }
+
+	// An unexpected native wait failure cannot return while the callback still borrows data.
+	for job.done.load(.Acquire) == 0 { sync.futex_wait(&job.done, 0) }
+
+	if watchdog != nil { shutdown_disarm(watchdog) }
+	return true
+}
+
+@(private)
+shutdown_check_bound :: proc(watchdog: ^Shutdown_Watchdog) {
+	if time.monotonic_since(watchdog.started) >= watchdog.bound do shutdown_exit()
+}
+
+@(private)
+shutdown_disarm :: proc(watchdog: ^Shutdown_Watchdog) {
+	old := watchdog.phase.exchange(u32(Shutdown_Phase.Finished), .Acq_Rel)
+	if Shutdown_Phase(old) != .Armed do shutdown_exit()
+	// A late wake cannot extend the deadline.
+	shutdown_check_bound(watchdog)
+}
+
+@(private)
+shutdown_expire :: proc(watchdog: ^Shutdown_Watchdog) {
+	_, expired := watchdog.phase.compare_exchange(u32(Shutdown_Phase.Armed), u32(Shutdown_Phase.Expired), .Acq_Rel, .Acquire)
+	if expired do shutdown_exit()
+}
+
+@(private = "file")
+shutdown_watch :: proc(data: rawptr) {
+	watchdog := (^Shutdown_Watchdog)(data)
+	defer shutdown_watchdog_release(watchdog)
+
+	for {
+		phase := Shutdown_Phase(watchdog.phase.load(.Acquire))
+		switch phase {
+		case .Pending:
+			sync.futex_wait(&watchdog.phase, u32(phase))
+		case .Armed:
+			remaining := watchdog.bound - time.monotonic_since(watchdog.started)
+			if remaining <= 0 {
+				shutdown_expire(watchdog)
+				return
+			}
+			_ = sync.futex_wait_with_timeout(&watchdog.phase, u32(phase), remaining)
+		case .Finished, .Expired:
+			return
+		}
+	}
+}
+
+@(private = "file")
+shutdown_watchdog_release :: proc(watchdog: ^Shutdown_Watchdog) {
+	if watchdog.owners.sub(1, .Acq_Rel) == 1 { memory.free(watchdog, os.heap_allocator()) }
+}
+
+@(private = "file")
+shutdown_job_release :: proc(job: ^Shutdown_Job) {
+	if job.owners.sub(1, .Acq_Rel) != 1 do return
+	#if target.OS != .Darwin { shutdown_event_close(job.event) }
+	memory.free(job, os.heap_allocator())
+}
+
+@(private = "file")
+shutdown_start_worker :: proc(data: rawptr, work: proc(rawptr)) -> bool {
+	worker_context := Context {allocator = os.heap_allocator()}
+	return threads.create_and_start_with_data(data, work, worker_context, self_cleanup = true, name = "trame shutdown") != nil
+}
+
+@(private = "file")
+shutdown_worker :: proc(data: rawptr) {
+	job := (^Shutdown_Job)(data)
+	defer shutdown_job_release(job)
+	#if target.OS == .Darwin {
+		pool := darwin_pool_push()
+		job.work(job.data)
+		darwin_pool_pop(pool)
+	} else {
+		job.work(job.data)
+	}
+	// The callback data is no longer borrowed. The worker still owns a reference to the wake event.
+	job.done.store(1, .Release)
+	#if target.OS != .Darwin { shutdown_event_signal(job.event) }
+	sync.futex_signal(&job.done)
+}

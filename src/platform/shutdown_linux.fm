@@ -1,0 +1,75 @@
+#+build linux
+#module platform
+
+#import "std:sys/linux"
+#import "std:sys/posix"
+
+@(private) Shutdown_Event :: i32
+
+// Linux gives the initial thread and its process the same identifier.
+is_main_thread :: proc() -> bool { return i64(linux.gettid()) == linux.process_identifier() }
+
+@(private)
+shutdown_enter :: proc() -> bool {
+	if !is_main_thread() || pumping != 0 || frame_gate().depth != 0 do return false
+	pumping += 1
+	return true
+}
+
+@(private)
+shutdown_leave :: proc() { pumping -= 1 }
+
+@(private)
+shutdown_exit :: proc() -> ! { posix._exit(SHUTDOWN_TIMEOUT_EXIT) }
+
+@(private)
+shutdown_event_open :: proc() -> (Shutdown_Event, bool) {
+	event, err := linux.eventfd(0, {.CLOEXEC, .NONBLOCK})
+	return event, err == .NONE
+}
+
+@(private)
+shutdown_event_signal :: proc(event: Shutdown_Event) {
+	one: u64 = 1
+
+	for {
+		if posix.write(posix.FD(event), &one, size_of(one)) >= 0 || posix.errno() != .EINTR do return
+	}
+}
+
+@(private)
+shutdown_event_close :: proc(event: Shutdown_Event) { _ = posix.close(posix.FD(event)) }
+
+@(private)
+shutdown_pump :: proc(job: ^Shutdown_Job, _: ^Shutdown_Watchdog) {
+	for job.done.load(.Acquire) == 0 {
+		wayland_events := linux.Fd_Poll_Events {.IN}
+		if wl_fd(nil) >= 0 {
+			wl_read_available()
+			if wl_fd(nil) >= 0 && wl.display_flush(wlc.display) < 0 {
+				wl_check_link()
+				// A full socket needs write readiness to send replies queued by dispatch.
+				wayland_events += {.OUT}
+			}
+		}
+		if x11_fd(nil) >= 0 {
+			window := x11c.windows.count > 0 ?x11c.windows.data[0]: nil
+			_       = x11_drain(window)
+			if x11_fd(nil) >= 0 { _ = xcb.flush(x11c.c) }
+		}
+		dbus_pump()
+		if job.done.load(.Acquire) != 0 do return
+
+		// Negative descriptors are ignored. The completion event is sufficient without a display or bus.
+		sources := [4]linux.Poll_Fd {
+			{fd = job.event, events = {.IN}},
+			{fd = wl_fd(nil), events = wayland_events},
+			{fd = x11_fd(nil), events = {.IN}},
+			{fd = dbus_fd(), events = {.IN}},
+		}
+		_, err := linux.poll(sources, -1)
+		if err != .NONE && err != .EINTR do return
+
+		for source in sources { if .NVAL in source.revents do return }
+	}
+}

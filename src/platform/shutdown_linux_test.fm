@@ -1,0 +1,53 @@
+#+build linux
+#module platform
+
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:sys/linux"
+#import "std:testing"
+dbus :: #import "../dbus"
+
+@(private = "file") shutdown_socket_test :: #foreign "system:c"
+@(private = "file", default_calling_convention = "c")
+#foreign shutdown_socket_test {
+	socketpair :: proc(domain, kind, protocol: i32, pair: ^[2]i32) -> i32 ---
+}
+
+@(test)
+shutdown_linux_delivers_bus_events_without_a_window :: proc(test: ^testing.T) {
+	pair: [2]i32
+	if !testing.expect_value(test, socketpair(linux.AF_UNIX, linux.SOCK_STREAM | linux.SOCK_NONBLOCK | linux.SOCK_CLOEXEC, 0, &pair), 0) do return
+	defer _ = linux.close(pair[1])
+	allocator     := os.heap_allocator()
+	receiver, err := memory.new(dbus.Conn, allocator)
+	if !testing.expect(test, err == .None) { _ = linux.close(pair[0]); return }
+	receiver^ = {.allocator, fd = pair[0], serial = 1, state = .Ready,
+		msg_arena = memory.growing_arena_make(os.page_allocator())}
+	defer dbus.conn_close(receiver)
+	previous    := session.conn
+	session.conn = receiver
+	defer session.conn = previous
+
+	Probe :: struct {
+		peer:      i32,
+		delivered: sync.Futex,
+		nested, answered: bool,
+	}
+	probe := Probe {peer = pair[1]}
+	id := dbus.subscribe(receiver, "", "/shutdown", "org.trame.Shutdown", "Ready", proc(user: rawptr, _: ^dbus.Message) {
+			probe       := (^Probe)(user)
+			probe.nested = run_shutdown(proc(_: rawptr) {}, nil)
+			probe.delivered.store(1, .Release)
+			sync.futex_signal(&probe.delivered)
+		}, &probe)
+	if !testing.expect(test, id != 0) do return
+	if !testing.expect(test, run_shutdown(proc(data: rawptr) {
+				probe  := (^Probe)(data)
+				sender := dbus.Conn {fd = probe.peer, serial = 1, state = .Ready}
+				if !dbus.emit_signal(&sender, "/shutdown", "org.trame.Shutdown", "Ready", "", nil) do return
+				_ = sync.futex_wait_with_timeout(&probe.delivered, 0, SHUTDOWN_TEST_LIMIT)
+				probe.answered = probe.delivered.load(.Acquire) != 0
+			}, &probe, 2 * SHUTDOWN_TEST_LIMIT)) do return
+	testing.expect(test, probe.answered && !probe.nested)
+}

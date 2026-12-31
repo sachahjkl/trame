@@ -1,36 +1,50 @@
-# Shutdown on Darwin
+# Desktop shutdown
 
 Use `platform.run_shutdown(work: proc(data: rawptr), data: rawptr, bound: time.Duration = 0) -> bool` after the application loop returns.
-Call it on the process's main thread. It works after the last window is hidden, closed or destroyed.
+Call it on the process's main thread on Linux, Windows or macOS.
+It works after the last window is hidden, closed or destroyed, and for offscreen programs.
+If a headless client can start on a worker, use `platform.is_main_thread()` to identify the process's main thread.
+`run_shutdown` also checks for an active pump and can refuse a nested call.
 
 1. Stop accepting new application work before leaving the interface.
-2. On the main thread, call `platform.darwin_close_panels(w)` for each remaining window before calling `run_shutdown`.
+2. On macOS, call `platform.darwin_close_panels(w)` on the main thread for each remaining window.
 3. Pass the worker callback and its data to `run_shutdown`.
 4. If the call returns `true`, read the callback's result from the data.
 5. If the call returns `false`, keep the data for a retry.
 
-The callback runs on a worker with its own Formula context and autorelease pool.
-Keep the data and anything it borrows valid until the call returns. Keep cleanup that touches AppKit windows on the main thread.
+The callback runs on a worker with its own Formula context. On macOS it also has an autorelease pool.
+Keep the data and anything it borrows valid until the call returns. Keep window cleanup on the main thread.
 
-AppKit can finish native work while the callback runs. Trame does not call `on_frame` or `ui.build`.
-The shutdown pump does not start new native file or print panels. Close or discard outstanding requests before the call.
-Closing or destroying a platform window invalidates its panel ownership. Hiding a window keeps that ownership.
+The platform can finish native work while the callback runs. Trame does not call `on_frame` or `ui.build`.
+On macOS, the pump does not start new native file or print panels. Close or discard outstanding requests before the call.
+Closing or destroying an AppKit window invalidates its panel ownership. Hiding a window keeps that ownership.
 
 A `true` result means the callback returned and the calling thread can see its writes.
 Record the application's result separately. A `false` result means the callback did not run.
-Trame returns `false` for a nil callback, a call from another thread, or re-entry during a native pump or shutdown.
-Trame also returns `false` if the bound is negative or if the worker or watchdog cannot start.
+Trame returns `false` for a nil callback or a call from another thread.
+An active frame, a native pump or a shutdown in progress also prevents admission.
+Trame also returns `false` if the bound is negative or if it cannot prepare the wait or start a worker.
 
 ## Deadline
 
 A zero bound lets the callback run without a deadline.
-If the bound is positive, Trame measures it from worker admission with a monotonic clock.
-If the deadline expires before shutdown returns, Trame exits the current process immediately with code 124.
-The watchdog runs independently of AppKit, so a blocked native callback cannot prevent the exit.
+If the bound is positive, Trame measures it from entry with a monotonic clock. The budget includes starting both threads.
+If Trame refuses the callback, it returns `false` even if preparation used the whole budget.
+After admission, expiry ends the current process with code 124, the conventional `timeout` exit code.
+The watchdog runs independently of the event pump, so a blocked native callback cannot prevent the exit.
 This exit skips normal process cleanup.
+
+## Windows event wait
+
+After the last frame, call `platform.wait_for_shutdown(event, deadline)` on the main thread.
+It pumps Win32 messages until the caller's event signals or the monotonic deadline expires.
+It returns `Completed`, `Timed_Out` or `Failed`. It restores the first `WM_QUIT` and its exit code.
+It never terminates the process. Keep the handle alive until every producer has finished, even after a timeout.
+Trame does not close the handle.
 
 ## Verification
 
-Run the `darwin_shutdown_` platform tests on the isolated macOS CI desktop with `TRAME_DARWIN_DESKTOP_TEST=true`.
+Run the `shutdown_` platform tests on Linux and Windows.
+Use the same filter on the isolated macOS CI desktop with `TRAME_DARWIN_DESKTOP_TEST=true`.
 The tests bound the worker's wait for a native run loop callback.
 Only isolated children test process exit. The parent bounds each child run and checks its exit code.

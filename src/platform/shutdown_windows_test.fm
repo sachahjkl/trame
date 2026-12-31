@@ -1,0 +1,97 @@
+#+build windows
+#module platform
+
+#import "std:os"
+#import "std:sync"
+#import "std:testing"
+time :: #import "std:temporal"
+win :: #import "std:sys/windows"
+base :: #import "../base"
+
+@(private = "file")
+Shutdown_Message_Probe :: struct {
+	delivered: sync.Futex,
+	frames:    int,
+	nested, answered: bool,
+}
+
+@(private = "file")
+shutdown_message_proc :: proc "system" (window: win.HWND, message: win.UINT, param: win.WPARAM, data: win.LPARAM) -> win.LRESULT {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	if message == win.WM_PAINT do return window_proc(window, message, param, data)
+	if message == win.WM_APP {
+		state       := (^Window)(uintptr(win.GetWindowLongPtrW(window, win.GWLP_USERDATA)))
+		probe       := (^Shutdown_Message_Probe)(state.user)
+		probe.nested = run_shutdown(proc(_: rawptr) {}, nil)
+		// Check paint suppression before allowing the worker to signal completion.
+		_ = win.SendMessageW(window, win.WM_PAINT, 0, 0)
+		probe.delivered.store(1, .Release)
+		sync.futex_signal(&probe.delivered)
+		return 0
+	}
+	return win.DefWindowProcW(window, message, param, data)
+}
+
+@(test)
+shutdown_windows_dispatches_messages_without_painting :: proc(test: ^testing.T) {
+	probe: Shutdown_Message_Probe
+	// Give the synthetic paint a nonempty client area.
+	client_side :: 128
+	state := Window {user = &probe, size = {client_side, client_side},
+		on_frame = proc(user: rawptr) { (^Shutdown_Message_Probe)(user).frames += 1 } }
+	name     := base.utf8_to_wstring("trame_shutdown_test", context.temp_allocator)
+	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
+	class := win.WNDCLASSEXW {cbSize = size_of(win.WNDCLASSEXW),
+		lpfnWndProc = shutdown_message_proc, hInstance = instance, lpszClassName = name}
+	if !testing.expect(test, win.RegisterClassExW(&class) != 0) do return
+	// A message-only window has no surface or desktop presence.
+	window := win.CreateWindowExW(0, name, nil, 0, 0, 0, 0, 0, win.HWND_MESSAGE, nil, instance, nil)
+	if !testing.expect(test, window != nil) do return
+	defer {
+		_ = win.SetWindowLongPtrW(window, win.GWLP_USERDATA, 0)
+		_ = win.DestroyWindow(window)
+	}
+	_ = win.SetWindowLongPtrW(window, win.GWLP_USERDATA, win.LONG_PTR(uintptr(&state)))
+	if !testing.expect(test, bool(win.PostMessageW(window, win.WM_APP, 0, 0))) do return
+	if !testing.expect(test, run_shutdown(proc(data: rawptr) {
+				probe := (^Shutdown_Message_Probe)(data)
+				_      = sync.futex_wait_with_timeout(&probe.delivered, 0, SHUTDOWN_TEST_LIMIT)
+				probe.answered = probe.delivered.load(.Acquire) != 0
+			}, &probe, 2 * SHUTDOWN_TEST_LIMIT)) do return
+	testing.expect(test, probe.answered && !probe.nested && state.paint_requested)
+	testing.expect_value(test, probe.frames, 0)
+}
+
+@(test)
+shutdown_windows_event_timeout_keeps_the_handle_and_quit :: proc(test: ^testing.T) {
+	event := win.CreateEventW(nil, true, false, nil)
+	if !testing.expect(test, event != nil) do return
+	defer _ = win.CloseHandle(event)
+	{
+		token, admitted := frame_gate_begin(frame_gate(), .Light)
+		if !testing.expect(test, admitted) do return
+		defer frame_gate_end(frame_gate(), token)
+		frame_gate_stage(frame_gate(), .Building)
+		testing.expect_value(test, wait_for_shutdown(event, time.monotonic_now()), Shutdown_Wait.Failed)
+	}
+	quit_code :: 73 // Distinct from the process watchdog's exit code.
+	win.PostQuitMessage(quit_code)
+	wait_bound :: 50 * time.Millisecond // The event cannot signal before the wait returns.
+	deadline := time.monotonic_advance(time.monotonic_now(), wait_bound)
+	testing.expect_value(test, wait_for_shutdown(event, deadline), Shutdown_Wait.Timed_Out)
+	message: win.MSG
+	if testing.expect(test, bool(win.PeekMessageW(&message, nil, win.WM_QUIT, win.WM_QUIT, win.PM_REMOVE))) {
+		testing.expect_value(test, message.message, win.WM_QUIT)
+		testing.expect_value(test, i32(message.wParam), quit_code)
+	}
+	if !testing.expect(test, bool(win.SetEvent(event))) do return
+	Worker_Wait :: struct { event: win.HANDLE, result: Shutdown_Wait }
+	worker := Worker_Wait {.event}
+	if !testing.expect(test, run_shutdown(proc(data: rawptr) {
+				worker       := (^Worker_Wait)(data)
+				worker.result = wait_for_shutdown(worker.event, time.monotonic_advance(time.monotonic_now(), SHUTDOWN_TEST_LIMIT))
+			}, &worker, SHUTDOWN_TEST_LIMIT)) do return
+	testing.expect_value(test, worker.result, Shutdown_Wait.Failed)
+	testing.expect_value(test, wait_for_shutdown(event, time.monotonic_advance(time.monotonic_now(), SHUTDOWN_TEST_LIMIT)),
+		Shutdown_Wait.Completed)
+}
