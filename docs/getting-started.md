@@ -137,7 +137,10 @@ Your `build :: proc(h: ^host.Host, size: host.Vec2)` procedure builds the widget
 
 1. **`host_open`**: preloads the graphics device on a worker thread (`render.preload_device`), initializes `font.init`, opens the window (`platform.open_window(..., transparent = true)`), creates the renderer surface (`render.init_window`), sets a fixed composition surface (`render.set_fixed_surface`) so live resizes clip instead of stretching, loads the UI font (`font.load_system_or_embedded(..., platform.system_font_path("segoeui.ttf"), font.FALLBACK_UI_DATA)`), initializes `draw.init` and `ui.init`, and wires `win.on_frame` so frames continue painting during Win32 modal resize and menu loops.
 2. **`host_frame`**: runs `render.pace_frame`, `platform.poll_events`, `render.resize`, `ui.begin_build`, your `build` callback, `ui.end_build`, `draw.begin_frame`, `render.frame_begin`, `ui.draw_tree`, `draw.end_frame`, `render.frame_end`, `render.paced_present`, and `free_all(context.temp_allocator)` ([pacing.md](pacing.md)).
-3. **`hosts_wait`**: sleeps in `platform.wait_event(win, ui.wake_in_ms(&s))` whenever `ui.needs_frame(&s)` is false, keeping idle CPU usage at 0% while still waking for input, caret blinks, and tooltips.
+3. **`hosts_wait`**: checks `hosts_due` and waits for input, a timer, or the renderer when no frame is ready.
+
+If your loop calls `platform.wait_event` directly, call `host.hosts_due(hosts)` before the wait.
+Call `host.hosts_waited(hosts)` after the wait so each window keeps the correct elapsed frame time.
 
 Each `Host` records recent frame timings in `Host.frames` (`host.FRAME_RING`) with zero per-frame allocation. Call `host.frame_stats(&h.frames)` on demand (for example once per second in a diagnostics view) to compute median and 95th-percentile times and partial-redraw pixel ratios. Applications with a custom loop can maintain their own `host.Frame_Ring` and call `host.frame_add(&ring, sample)`.
 

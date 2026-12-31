@@ -8,14 +8,24 @@ The experimental Bento path renders the upload into the target instead. Both pat
 
 AppKit owns the `CAMetalLayer` and sets its size in backing pixels.
 Trame sets the layer's Metal device and pixel format, and enables blit access to the drawable.
-If the layer returns no drawable or returns one at a different size, the renderer skips that presentation.
+Trame requests a drawable on a worker when a window owes a frame. The AppKit thread stays available while Metal waits.
+The host retains the redraw and any pending capture until the drawable is ready.
 Destroy the rendering surface before the AppKit window.
+
+If you render a window without Host, poll and process input and timers as usual. Resize the renderer to the current window size.
+Call `render.window_frame_ready(r, w)` when a redraw is due, before `draw.begin_frame` or `render.frame_begin`.
+If it returns false, keep the redraw due. Use the existing platform event loop before trying again.
+A negative `retry_ms` means to wait for an event. The worker wakes the window when the request finishes.
+A positive `retry_ms` sets the maximum wait, alongside your own timer deadlines.
+Record and present when readiness returns true. The check always returns true for offscreen and non-Metal rendering.
+Pass `request = false` to check without starting an acquisition. The passive check leaves a ready drawable in place.
+If it returns `false, 0`, a visible surface can request a drawable now. Pending, hidden and retry results are the same in both modes.
 
 Use `render.init_offscreen` for a BGRA8 framebuffer. Keep the `software` and `half_float` options off.
 Use `render.read_pixels` to read RGBA8 bytes from the Metal texture after the copy completes.
 Each `frame_end` replaces the previous offscreen result. If submission fails, `read_pixels` returns `nil`.
 If `render.cpu_frame_exact` is false, a successful submission still exposes the pixels that the CPU drew.
-The same rule applies to captures. A skipped frame fails its requested capture. An earlier submitted capture remains available.
+A skipped offscreen submission fails its requested capture. An earlier submitted capture remains available.
 Run readback on the renderer's worker thread. Readback waits up to five seconds for the command.
 
 ## Measure frame recording
@@ -36,7 +46,8 @@ immediately after the sample.
 | `target_ms` | Allocation of new frame attachments by the render encoder. |
 | `buffer_ms` | Frame buffer acquisition and data copies, including retained heap uploads when needed. |
 | `texture_ms` | Resolution of new or dirty sample textures, including transfers and blit encoding. Cache hits are excluded. |
-| `drawable_ms` | The `nextDrawable` call. Offscreen frames leave this field at zero. |
+| `drawable_ms` | The `nextDrawable` call on the worker. |
+| `request_to_render_ms` | From drawable request to `frame_begin`, including worker and event loop delays. |
 | `intermediate_ms` | Creation of the intermediate texture for the final conversion. |
 | `compose_ms` | Final conversion, blit or composition, and any capture encoding. |
 | `commit_ms` | Handler registration, scheduling drawable presentation, and committing the command buffer. |
@@ -44,8 +55,9 @@ immediately after the sample.
 | `textures` | New or dirty sample textures successfully resolved. |
 | `cpu_runs` | Runs that call the CPU rasterizer. |
 
-The recording times are parts of `record_ms`. The four times from `drawable_ms` through `commit_ms` are separate
-from recording. They stay at zero if the frame skips submission or fails before commit. The sample excludes GPU
+The recording times are parts of `record_ms`. The times from `drawable_ms` through `commit_ms` are separate
+from recording. `request_to_render_ms` includes `drawable_ms`; do not add them. Both stay at zero for offscreen frames.
+All five stay at zero if the frame skips submission or fails before commit. The sample excludes GPU
 execution, completion waits, pipeline creation and export. It does not read pixels or add synchronization.
 
 To verify the counters on a Mac, add `-D TRAME_FRAME_TIMINGS=true` to the renderer test build below.

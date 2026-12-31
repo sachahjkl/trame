@@ -1,0 +1,145 @@
+#module render
+
+api :: #import "std:sys/darwin/metal"
+time :: #import "std:temporal"
+#import "std:memory"
+#import "std:os"
+#import "std:sys/darwin"
+#import "../platform"
+
+// Back off for about two 60 Hz refreshes when the layer cannot supply a valid image.
+@(private) METAL_DRAWABLE_RETRY_MS :: 32
+@(private) METAL_DRAWABLE_SURFACE_REFERENCE :: 1
+@(private) METAL_DRAWABLE_WORKER_REFERENCE :: 1
+
+@(private)
+metal_drawable_release :: proc(job: ^Metal_Drawable_Request) {
+	if job == nil || job.references.sub(1, .Acq_Rel) != 1 do return
+	api.objc_release(job.drawable)
+	api.objc_release(job.layer)
+	platform.wake_target_release(job.wake)
+	memory.free(job, os.heap_allocator())
+}
+
+@(private)
+metal_drawable_current :: proc(job: ^Metal_Drawable_Request) -> bool {
+	return !job.obsolete.load(.Acquire) && job.revision != 0 &&
+	job.revision == platform.wake_target_drawable_revision(job.wake)
+}
+
+@(private)
+metal_drawable_complete :: proc(job: ^Metal_Drawable_Request, drawable: rawptr) {
+	if metal_drawable_current(job) { job.drawable = drawable } else { api.objc_release(drawable) }
+	job.done.store(true, .Release)
+	// Even a stale request can release the slot for the latest picture.
+	if !job.closed.load(.Acquire) { platform.wake_target_signal(job.wake) }
+}
+
+@(private)
+metal_drawable_work :: proc "c" (user: rawptr) {
+	context = Context {allocator = os.heap_allocator()}
+	job    := (^Metal_Drawable_Request)(user)
+	defer metal_drawable_release(job)
+	drawable: rawptr
+	if metal_drawable_current(job) {
+		pool  := api.objc_autoreleasePoolPush()
+		start := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
+		found := api.object(job.layer, metal_selector("nextDrawable"))
+		#if FRAME_TIMINGS { job.drawable_ms = time.duration_milliseconds(time.monotonic_since(start)) }
+		if found != nil {
+			texture := api.object(found, metal_selector("texture"))
+			if api.status(texture, metal_selector("width")) == uint(job.size.x) &&
+			api.status(texture, metal_selector("height")) == uint(job.size.y) {
+				drawable = metal_retain(found)
+			}
+		}
+		api.objc_autoreleasePoolPop(pool)
+	}
+	metal_drawable_complete(job, drawable)
+}
+
+@(private)
+metal_drawable_discard :: proc(target: ^Metal_Target, closing: bool = false) {
+	job := target.drawable_request
+	if job == nil do return
+	if closing { job.closed.store(true, .Release) }
+	job.obsolete.store(true, .Release)
+	if !closing && !job.done.load(.Acquire) do return
+	target.drawable_request = nil
+	metal_drawable_release(job)
+}
+
+@(private)
+metal_drawable_request_new :: proc(w: ^platform.Window, layer: rawptr, size: [2]int) -> ^Metal_Drawable_Request {
+	job     := memory.new(Metal_Drawable_Request, os.heap_allocator()) or { return nil }
+	job.wake = platform.wake_target_acquire(w)
+	job.layer, job.size = metal_retain(layer), size
+	job.revision        = platform.wake_target_drawable_revision(job.wake)
+	#if FRAME_TIMINGS { job.requested = time.monotonic_now() }
+	// The surface keeps the result until consumption. The worker keeps the request alive after teardown.
+	job.references.store(METAL_DRAWABLE_SURFACE_REFERENCE + METAL_DRAWABLE_WORKER_REFERENCE, .Relaxed)
+	return job
+}
+
+@(private)
+metal_drawable_queue :: proc(target: ^Metal_Target, w: ^platform.Window, layer: rawptr, size: [2]int) -> bool {
+	queue := darwin.dispatch_get_global_queue(darwin.DISPATCH_QUEUE_PRIORITY_DEFAULT, 0)
+	if queue == nil do return false
+	job := metal_drawable_request_new(w, layer, size)
+	if job == nil do return false
+	target.drawable_request = job
+	darwin.dispatch_async_f(queue, job, metal_drawable_work)
+	return true
+}
+
+@(private)
+metal_window_frame_ready :: proc(r: ^Renderer, w: ^platform.Window, request: bool, now: time.Monotonic_Instant = 0) -> (ready: bool, retry_ms: int) {
+	target  := &r.metal_target
+	clock   := now
+	layer   := r.surface_handles.surface
+	handles := platform.native_surface_handles(w)
+	visible := !r.hidden && !platform.is_closed(w) && platform.is_window_visible(w) && !platform.is_minimized(w)
+	matches := visible && layer != nil && handles.surface == layer && handles.hwnd == r.surface_handles.hwnd &&
+	w.size == r.size && metal_size_valid(r.size)
+	if job := target.drawable_request; job != nil {
+		if !matches || !platform.wake_target_matches_window(job.wake, w) || job.layer != layer ||
+		job.size != r.size || !metal_drawable_current(job) {
+			metal_drawable_discard(target)
+		} else if !job.done.load(.Acquire) {
+			return false, -1
+		} else if job.drawable != nil {
+			return true, 0
+		} else {
+			metal_drawable_discard(target)
+			if clock == 0 { clock = time.monotonic_now() }
+			target.drawable_retry = time.monotonic_advance(clock, METAL_DRAWABLE_RETRY_MS * time.Millisecond)
+		}
+	}
+	if !matches || target.drawable_request != nil do return false, -1
+	if target.drawable_retry != 0 {
+		if clock == 0 { clock = time.monotonic_now() }
+		left := time.monotonic_diff(clock, target.drawable_retry)
+		if left > 0 do return false, int((left + time.Millisecond - 1) / time.Millisecond)
+		target.drawable_retry = 0
+	}
+	if !request do return false, 0
+	if !metal_drawable_queue(target, w, layer, r.size) {
+		target.drawable_retry = time.monotonic_advance(time.monotonic_now(), METAL_DRAWABLE_RETRY_MS * time.Millisecond)
+		return false, METAL_DRAWABLE_RETRY_MS
+	}
+	return false, -1
+}
+
+@(private)
+metal_drawable_take :: proc(r: ^Renderer) -> ^Metal_Drawable_Request {
+	target := &r.metal_target
+	job    := target.drawable_request
+	if job == nil || !job.done.load(.Acquire) do return nil
+	if job.drawable == nil do return nil // The next readiness check schedules the retry.
+	if !metal_drawable_current(job) || job.layer != r.surface_handles.surface || job.size != r.size {
+		metal_drawable_discard(target)
+		return nil
+	}
+	target.drawable_request = nil
+	return job
+}

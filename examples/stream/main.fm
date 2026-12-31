@@ -34,6 +34,8 @@ App :: struct {
 	worker:       ^thread.Thread,
 	pacer:        render.Pacer,
 	slept:        bool,
+
+	drawable_wait_ms: int
 }
 
 KEEP_LINES :: 2000
@@ -126,6 +128,10 @@ frame :: proc(app: ^App, inner: bool = false) {
 	at_once  := render.pace_frame(&app.pacer, &app.r, app.win, idled = app.slept, dragging = ui.active_key() != 0, inner = inner)
 	app.slept = false
 	events   := platform.poll_events(app.win, false)
+	#if render.HAS_METAL {
+		_ = platform.take_paint_request(app.win)
+		_ = platform.take_wake(app.win)
+	}
 	render.mark_input(&app.r)
 	if len(events) > 0 { app.frames_requested = max(app.frames_requested, 2) }
 	render.resize(&app.r, app.win.size)
@@ -142,6 +148,12 @@ frame :: proc(app: ^App, inner: bool = false) {
 			dpi_scale = app.win.dpi_scale, .base, window = app.win,
 		}, app, build_ui)
 	platform.set_cursor(app.win, ui.cursor(&app.ui_state))
+	ready, retry        := render.window_frame_ready(&app.r, app.win)
+	app.drawable_wait_ms = retry
+	if !ready {
+		memory.free_all(context.temp_allocator)
+		return
+	}
 	draw.begin_frame(&app.dc, size)
 	render.frame_begin(&app.r, {0, 0, 0, 1})
 	ui.draw_tree(&app.ui_state, &app.dc)
@@ -181,9 +193,13 @@ main :: proc() {
 	thread.start(app.worker)
 
 	for !platform.is_closed(app.win) {
-		if app.frames_requested == 0 && !ui.needs_frame(&app.ui_state) { platform.wait_event(app.win, ui.wake_in_ms(&app.ui_state)); app.slept = true }
+		if app.drawable_wait_ms != 0 {
+			wait := ui.wake_in_ms(&app.ui_state)
+			if app.drawable_wait_ms > 0 && (wait == 0 || app.drawable_wait_ms < wait) { wait = app.drawable_wait_ms }
+			platform.wait_event(app.win, wait)
+		} else if app.frames_requested == 0 && !ui.needs_frame(&app.ui_state) { platform.wait_event(app.win, ui.wake_in_ms(&app.ui_state)); app.slept = true }
 		frame(app)
-		if app.frames_requested > 0 { app.frames_requested -= 1 }
+		if app.drawable_wait_ms == 0 && app.frames_requested > 0 { app.frames_requested -= 1 }
 		// (a frame drawn on the CPU while the device comes: the next one at once, which ends the stage on the GPU)
 		if owed, failed := render.cpu_stage_next(&app.r); owed {
 			app.frames_requested = max(app.frames_requested, 1)

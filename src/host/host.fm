@@ -156,7 +156,12 @@ Host :: struct {
 	slept:   bool, // the loop slept before this frame (hosts_wait)
 	// a frame is due but waits for the compositor's word that the last picture is shown (hosts_due): the loop's wait for
 	// it is no rest, so the frame keeps its real dt
-	word_due:    bool,
+	word_due: bool,
+
+	// A built picture still needs to reach Metal. Wait for a wake or the retry deadline.
+	drawable_owed, drawable_wait: bool,
+	drawable_retry: time.Monotonic_Instant,
+
 	rested:      bool, // this frame comes after a sleep: its dt is one refresh (host_picture)
 	times:       Host_Times, // the last picture's steps
 	shown:       [2]int, // the size of the last picture
@@ -381,6 +386,7 @@ host_close :: proc(h: ^Host) {
 	}
 	platform.destroy_window(h.win)
 	h.win = nil
+	h.drawable_owed, h.drawable_wait, h.drawable_retry = false, false, 0
 	if title, ok := h.window_title.?; ok { memory.free(title, os.heap_allocator()) }
 	h.window_title, h.window_title_pending = nil, false
 	if sh.main != nil { rest_follow(sh) }
@@ -543,7 +549,7 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 	ui.use(&h.state) // (a frame of another window may have run in that call)
 	// A resize read after the pacing decision is still a resize step. Do not start another slot wait.
 	if shown && h.paced && h.pacer.presented && h.win.size != h.pacer.size { at_once = host_pace(h, true) }
-	host_picture(h, events, read_at, at_once, shown)
+	host_picture(h, events, read_at, at_once, shown, paint_req || inner, woken)
 	if h.window_title_pending {
 		h.window_title_pending = false
 		platform.set_title(h.win, h.window_title.? or_else "")
@@ -558,7 +564,7 @@ host_frame :: proc(h: ^Host, inner: bool = false) {
 	// (the windows of its views: opened, shown, closed between two frames, then their frames, after this one's)
 	if !inner { host_views_frames(h) }
 	// (a frame that drew no picture, held for the compositor's word, owes it still: the patience above draws it)
-	if !inner && h.settle > 0 && shown { h.settle -= 1 }
+	if !inner && h.settle > 0 && shown && !h.drawable_owed { h.settle -= 1 }
 	// (a first frame drawn on the CPU: the next one, at once, ends the stage and is the GPU's. Nothing else may ask for it)
 	if owed, _ := render.cpu_stage_next(&sh.r); owed { h.settle = max(h.settle, 1) }
 	memory.free_all(context.temp_allocator)
@@ -601,13 +607,9 @@ host_hide :: proc(h: ^Host) {
 	ui.views_windows_follow(&h.state, false)
 	platform.set_native_input_shield(h.win, nil)
 	h.hidden = true
+	h.drawable_wait, h.drawable_retry = false, 0
 	defer rest_follow(h.shared) // (the last window shown gone: the renderer rests after Shared.rest_after)
-	if !platform.is_window_visible(h.win) {
-		#if target.OS == .Darwin {
-			if platform.is_minimized(h.win) do platform.hide_window(h.win)
-		}
-		return
-	}
+	if !platform.is_window_visible(h.win) && !(render.HAS_METAL && !h.win.offscreen) do return
 	if h.popup_surface.valid {
 		render.surface_scope(&h.shared.r, &h.popup_surface)
 		render.surface_drop(&h.shared.r)
@@ -736,9 +738,9 @@ host_event_build :: proc(h: ^Host, size: Vec2, events: []platform.Event, dt: f32
 	if h.after_build != nil { h.after_build(h) }
 }
 
-@(private = "file")
+@(private)
 // `shown`: the last picture was shown (else this frame reads and builds, and draws nothing).
-host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_Instant, at_once, shown: bool) {
+host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_Instant, at_once, shown, paint, woken: bool) {
 	sh := h.shared
 	r  := &sh.r
 	render.surface_scope(r, &h.surface)
@@ -749,7 +751,20 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	ordered := host_menu_pending(h)
 	if ordered || len(read) > 0 { host_settle(h) }
 	ending_composition := h.composition_draw != nil && h.composite == nil
-	if !ordered && !ending_composition && h.still != nil && h.still(h, read) do return
+	metal_window       := render.HAS_METAL && !h.win.offscreen
+	force_picture      := false
+	picture_visible    := shown
+	if metal_window {
+		picture_visible = shown && platform.is_window_visible(h.win) && !platform.is_minimized(h.win)
+		timer_due      := picture_visible && ui.wake_due(&h.state)
+		// A custom build can handle the timer without opening a new UI build.
+		if timer_due { h.state.wake_ms = 0 }
+		force_picture = paint || timer_due || (picture_visible && (h.drawable_owed || h.shown != h.win.size || r.capture.requested))
+		scheduled    := picture_visible && (h.settle > 0 || ui.needs_frame(&h.state))
+		if !force_picture && !scheduled && !woken && !ordered && len(read) == 0 && !ending_composition do return
+	}
+	still := !ordered && !ending_composition && h.still != nil && h.still(h, read)
+	if still && !force_picture && !(metal_window && r.capture.requested) do return
 	if first := host_input_stamp(read); first != 0 {
 		// Preserve the earliest stamp if a prior frame was held waiting for the compositor's word.
 		if r.present.input == 0 || first < r.present.input { render.set_frame_input(r, first) }
@@ -785,18 +800,33 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	host_update_native_shield(h)
 	if left := h.hold != nil ?h.hold(h, size): 0; left > 0 {
 		ui.wake_within(&h.state, left)
+		if metal_window && picture_visible {
+			h.drawable_owed, h.drawable_wait = true, true
+			h.drawable_retry = time.monotonic_advance(time.monotonic_now(), time.Duration(left) * time.Millisecond)
+		}
 		return
 	}
 	if h.no_picture do return
 	// (the input was read and built; the word that the last picture is shown asks for the next, drawn against the last one
 	// drawn)
-	if !shown {
-		platform.frame_shown_held(h.win) // (the word, when it comes, asks for the picture)
+	if !picture_visible {
+		if metal_window {
+			h.drawable_owed = true
+			_, _ = render.window_frame_ready(r, h.win, request = false)
+		} else {
+			platform.frame_shown_held(h.win) // (the word, when it comes, asks for the picture)
+		}
 		return
 	}
 	// (the swap chain at the window's size only for a picture drawn: a resize's sizes that no picture showed (held, or the
 	// last one not shown yet) cost a reconfigure each, three for every one presented)
 	render.resize(r, h.win.size)
+	if metal_window {
+		ready, retry := render.window_frame_ready(r, h.win)
+		h.drawable_owed, h.drawable_wait = !ready, !ready
+		h.drawable_retry = retry > 0 ?time.monotonic_advance(time.monotonic_now(), time.Duration(retry) * time.Millisecond): 0
+		if !ready do return
+	}
 	overlay_active := has_native && ui.has_native_overlay(&h.state)
 	if overlay_active && !h.popup_surface.valid {
 		if render.surface_init(r, &h.popup_surface, platform.native_surface_handles(h.win), h.win.size, transparent = true,
@@ -843,7 +873,13 @@ host_picture :: proc(h: ^Host, read: []platform.Event, read_at: time.Monotonic_I
 	render.frame_end(r, h.paced && !at_once)
 	_ = base.trace_end(h.tracer, "host.present", "host")
 	// (nothing presented: nothing changed on screen, or no image. The word would come with a later commit, or never)
-	if after, _, _ := render.present_totals(r); after == presents { platform.frame_shown_forget(h.win) }
+	if after, _, _ := render.present_totals(r); after == presents {
+		if metal_window {
+			h.drawable_owed = true
+			return
+		}
+		platform.frame_shown_forget(h.win)
+	}
 	if h.popup_surface.valid && (split_overlay || h.popup_drawn) {
 		host_draw_popup_overlay(h, size, split_overlay)
 	}
@@ -1013,6 +1049,22 @@ hosts_frame :: proc(hosts: []^Host, inner: bool = false) {
 	for h in hosts { if !host_done(h) { host_frame(h, inner) } }
 }
 
+@(private)
+host_drawable_due :: proc(h: ^Host, now: time.Monotonic_Instant) -> (due: bool, retry_ms: int) {
+	if !h.drawable_wait do return true, 0
+	if h.drawable_retry == 0 do return false, 0
+	left := time.monotonic_diff(now, h.drawable_retry)
+	if left <= 0 do return true, 0
+	return false, int((left + time.Millisecond - 1) / time.Millisecond)
+}
+
+@(private)
+host_capture_requested :: proc(h: ^Host) -> bool {
+	if h.no_picture do return false
+	if h.surface.valid do return h.surface.capture.requested
+	return h.shared.r.capture.requested
+}
+
 // Whether a frame of these windows is due now (input read for one of them, a change that settles, something that moves); else how
 // long the loop may sleep: the soonest of what they asked for (0: until input).
 hosts_due :: proc(hosts: []^Host) -> (now: bool, wake_ms: int) {
@@ -1028,6 +1080,19 @@ hosts_due :: proc(hosts: []^Host) -> (now: bool, wake_ms: int) {
 		h.word_due = false // (as of this look: an early answer below leaves no stale one)
 		if host_done(h) do continue
 		if host_close_waits(h) || platform.events_waiting(h.win) || host_menu_pending(h) do return true, 0
+		#if render.HAS_METAL {
+			if !h.win.offscreen {
+				if !platform.is_window_visible(h.win) || platform.is_minimized(h.win) || host_occluded(h) do continue
+				if h.win.shown_again != h.shown_again || ui.wake_due(&h.state) do return true, 0
+				if w := ui.wake_in_ms(&h.state); w > 0 && (wake_ms == 0 || w < wake_ms) { wake_ms = w }
+				if h.drawable_owed || h.shown != h.win.size || h.settle > 0 || ui.needs_frame(&h.state) || host_capture_requested(h) {
+					due, retry := host_drawable_due(h, time.monotonic_now())
+					if due do return true, 0
+					if retry > 0 && (wake_ms == 0 || retry < wake_ms) { wake_ms = retry }
+				}
+				continue
+			}
+		}
 		// Fully occluded, minimized, or hidden windows do not tick animations or timers until uncovered (unless a capture waits).
 		if host_occluded(h) && !render.capture_pending(&h.shared.r) do continue
 		// (its last picture not shown yet: what moves or settles waits for the compositor's word, which wakes the loop; a
@@ -1062,10 +1127,13 @@ hosts_wait :: proc(hosts: []^Host) {
 		if platform.is_closed(h.win) do continue
 		platform.wait_event(h.win, wake)
 
-		// (a window that waited for the compositor's word with a frame due did not rest: its next dt is the real one, not
-		// one refresh, else every frame of an animation on Wayland counted as after a rest and moved by 1/60 s)
-		for o in hosts { o.slept = !o.word_due }
-
+		hosts_waited(hosts)
 		return
 	}
+}
+
+// Call after a custom loop waits in platform.wait_event. Check hosts_due before the wait.
+// Windows that waited for a drawable or a compositor callback keep the elapsed frame time.
+hosts_waited :: proc(hosts: []^Host) {
+	for h in hosts { h.slept = !h.word_due && !h.drawable_wait }
 }

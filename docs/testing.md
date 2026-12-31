@@ -36,6 +36,10 @@ The RPC tests check both framing formats, deadlines and cancellation when anothe
 `offscreen_annotation_tiles` reads three tiles in reverse order. It checks the source image, annotation, alpha and a shadow crossing a tile edge.
 The archive tests check that the caller can synchronize and close a borrowed file after `zip_end` succeeds or fails.
 Headless Host and Testkit sessions use the Mac's Metal device without opening a window. Metal has no software adapter.
+The `metal_drawable_`, `host_drawable_` and `darwin_drawable_revision_` tests do not need a visible window.
+They inject completions to check the first paint, independent wakes for two surfaces, stale requests, hiding, retries and pending captures.
+The renderer tests use real Metal layers without attaching them to a window. The Host test advances a synthetic UI clock to check timer delivery while the drawable waits.
+The AppKit runs of Hello also exercise a real drawable and verify that the first picture reaches the window.
 The instance tests check message delivery between processes. The Host test forwards a launch to the window thread and then sends a quit request.
 The native panel tests run on the isolated desktop. The clipboard history tests use a private pasteboard.
 `darwin_file_drop_destination_selectors` sends drag messages to the native view with a private pasteboard.

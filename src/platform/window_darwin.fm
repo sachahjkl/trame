@@ -15,8 +15,9 @@ Native_Window :: struct {
 	hotkeys_apply:      proc(user: rawptr),
 	hotkeys_user:       rawptr,
 	hotkeys_service_id: int,
-	menu:     Darwin_Window_Menu,
-	display:  Display_Info,
+	menu:    Darwin_Window_Menu,
+	display: Display_Info,
+	drawable_geometry: Darwin_Drawable_Geometry,
 	injected: collections.Array(Event),
 	returned: int,
 	keep_events, in_poll, closed, paint_requested: bool,
@@ -54,6 +55,23 @@ Native_Window :: struct {
 	clip_write_status: Darwin_Clipboard_Write_Status,
 }
 
+@(private)
+Darwin_Drawable_Geometry :: struct {
+	layer:   rawptr,
+	size:    [2]int,
+	scale:   f32,
+	display: uint,
+	visible, minimized: bool,
+}
+
+@(private)
+darwin_drawable_geometry_update :: proc(w: ^Window, geometry: Darwin_Drawable_Geometry) {
+	if w.drawable_geometry == geometry do return
+	w.drawable_geometry = geometry
+	_ = w.wake_target.drawable_revision.add(1, .Release)
+	w.paint_requested = true
+}
+
 // NSWindowStyleMask, NSBackingStoreType and NSWindowOcclusionState in NSWindow.h.
 DARWIN_TITLED :: 1 << 0
 DARWIN_CLOSABLE :: 1 << 1
@@ -73,6 +91,7 @@ darwin_make_window :: proc(size: [2]int, user: rawptr, on_frame: proc(user: rawp
 	w    := memory.new(Window, heap) or { return nil }
 	w.wake_target = memory.new(Darwin_Wake, heap) or { memory.free(w, heap); return nil }
 	w.wake_target.refs.store(1, .Relaxed)
+	w.wake_target.drawable_revision.store(1, .Relaxed)
 	w.user, w.on_frame = user, on_frame
 	w.size      = {max(size.x, 1), max(size.y, 1)}
 	w.dpi_scale = 1
@@ -170,6 +189,7 @@ open_window_offscreen :: proc(title: string, size: [2]int, dpi_scale: f32 = 1, u
 
 destroy_window :: proc(w: ^Window) {
 	if w == nil do return
+	w.wake_target.closed.store(true, .Release)
 	darwin_set_document_owner(w, false)
 	if darwin_app.resident == w do _ = set_resident_window(nil)
 	darwin_hotkeys_destroy(w)
@@ -245,19 +265,21 @@ darwin_refresh_window :: proc(w: ^Window, invalidate_display: bool = false) {
 	size   := darwin_rect_rect(w.view, darwin_sel("convertRectToBacking:"), darwin_rect(w.view, darwin_sel("bounds"))).size
 	pixels := [2]int {max(int(size.width + 0.5), 1), max(int(size.height + 0.5), 1)}
 	scale  := f32(max(darwin_double(w.window, darwin_sel("backingScaleFactor")), 1))
-	if pixels != w.size || scale != w.dpi_scale || !w.drawable_set {
+	backing_changed := pixels != w.size || scale != w.dpi_scale || !w.drawable_set
+	if backing_changed {
 		w.size, w.dpi_scale, w.drawable_set = pixels, scale, true
 		darwin_set_double(w.layer, darwin_sel("setContentsScale:"), f64(scale))
 		darwin_set_size(w.layer, darwin_sel("setDrawableSize:"), {f64(pixels.x), f64(pixels.y)})
 		w.paint_requested = true
 	}
-	darwin_refresh_geometry(w, invalidate_display)
+	display := darwin_refresh_geometry(w, invalidate_display)
 	was_visible, was_occluded := w.visible, w.occluded
 	w.visible    = darwin_bool(w.window, darwin_sel("isVisible"))
 	w.occluded   = darwin_unsigned(w.window, darwin_sel("occlusionState")) & DARWIN_OCCLUSION_VISIBLE == 0
 	w.minimized  = darwin_bool(w.window, darwin_sel("isMiniaturized"))
 	w.maximized  = !w.overlay && darwin_bool(w.window, darwin_sel("isZoomed"))
 	w.fullscreen = darwin_unsigned(w.window, darwin_sel("styleMask")) & DARWIN_FULLSCREEN != 0
+	darwin_drawable_geometry_update(w, {layer = w.layer, size = pixels, .scale, .display, visible = w.visible, minimized = w.minimized})
 	darwin_caption_refresh(w)
 	if !w.minimized && !w.maximized && !w.fullscreen && !w.fullscreen_transition do w.restore_rect = w.frame_rect
 	if w.visible && (!was_visible || (was_occluded && !w.occluded)) do w.paint_requested = true
@@ -555,6 +577,7 @@ toggle_maximize :: proc(w: ^Window) {
 darwin_request_close :: proc(w: ^Window) {
 	if w.closed do return
 	w.closed = true
+	_        = w.wake_target.drawable_revision.add(1, .Release)
 	darwin_set_document_owner(w, false)
 	darwin_menu_close(w)
 	darwin_panel_close_owner(w)

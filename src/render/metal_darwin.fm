@@ -77,6 +77,7 @@ metal_window_setup :: proc(r: ^Renderer, handles: platform.Surface_Handles, tran
 	api.set_object(layer, metal_selector("setDevice:"), r.metal.gpu)
 	api.set_unsigned(layer, metal_selector("setPixelFormat:"), api.MTLPixelFormatBGRA8Unorm)
 	api.set_unsigned(layer, metal_selector("setMaximumDrawableCount:"), METAL_MAX_DRAWABLES)
+	api.set_bool(layer, metal_selector("setAllowsNextDrawableTimeout:"), true)
 	// A screenshot can read the drawable after either pass.
 	api.set_bool(layer, metal_selector("setFramebufferOnly:"), false)
 	api.set_bool(layer, metal_selector("setOpaque:"), !transparent)
@@ -109,12 +110,13 @@ metal_init :: proc(r: ^Renderer, handles: platform.Surface_Handles, size: [2]int
 }
 
 @(private)
-metal_target_drop :: proc(target: ^Metal_Target) {
+metal_target_drop :: proc(target: ^Metal_Target, closing: bool = true) {
+	metal_drawable_discard(target, closing)
 	metal_window_proof_cancel(target)
 	if target.present_handler != nil { metal_block_release(target.present_handler) }
 	api.objc_release(target.command)
 	api.objc_release(target.texture)
-	target^ = {}
+	target^ = {drawable_request = target.drawable_request}
 }
 
 @(private)
@@ -190,7 +192,8 @@ metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 	defer recycle_targets(r)
 	#if FRAME_TIMINGS {
 		r.stats.timings.drawable_ms, r.stats.timings.intermediate_ms = 0, 0
-		r.stats.timings.compose_ms, r.stats.timings.commit_ms        = 0, 0
+		r.stats.timings.request_to_render_ms = 0
+		r.stats.timings.compose_ms, r.stats.timings.commit_ms = 0, 0
 	}
 	// A skipped submission must not expose the preceding frame. Captures retain their own command.
 	target   := &r.metal_target
@@ -200,27 +203,26 @@ metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 	// A clear-only recording can still sample the preceding command after removing it from readback.
 	defer { #if FRAME_TIMINGS { api.objc_release(previous) } }
 	metal_observe_present(r)
+	offscreen := is_offscreen(r)
+	job: ^Metal_Drawable_Request
+	if !offscreen {
+		job = metal_drawable_take(r)
+		if job == nil do return
+	}
+	defer metal_drawable_release(job)
 	defer metal_capture_unserved(&r.capture)
 	size := r.size
 	if r.hidden || r.lost || !metal_size_valid(size) || r.cpu.drawn != size do return
-	layer     := r.surface_handles.surface
-	offscreen := is_offscreen(r)
-	if !offscreen && layer == nil do return
+	layer := r.surface_handles.surface
 	if r.metal.frame_command == nil && !r.metal.effect_failed { metal_effect_submit(r, {}, previous #if FRAME_TIMINGS else nil) }
 	if r.metal.effect_failed do return
 	pool := api.objc_autoreleasePoolPush()
 	defer api.objc_autoreleasePoolPop(pool)
 	texture, drawable := target.texture, rawptr(nil)
-	drawable_ms: f64
 	if !offscreen {
 		api.set_bool(layer, metal_selector("setDisplaySyncEnabled:"), vsync)
-		start   := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
-		drawable = api.object(layer, metal_selector("nextDrawable"))
-		#if FRAME_TIMINGS { drawable_ms = time.duration_milliseconds(time.monotonic_since(start)) }
-		if drawable == nil do return
-		texture = api.object(drawable, metal_selector("texture"))
-		if api.status(texture, metal_selector("width")) != uint(size.x) ||
-		api.status(texture, metal_selector("height")) != uint(size.y) do return
+		drawable = job.drawable
+		texture  = api.object(drawable, metal_selector("texture"))
 	}
 	intermediate_start := time.monotonic_now() #if FRAME_TIMINGS else time.Monotonic_Instant(0)
 	staging         := metal_make_texture(r, size, METAL_UPLOAD_USAGE | 2)
@@ -249,9 +251,13 @@ metal_frame_end :: proc(r: ^Renderer, vsync: bool) {
 	api.send(command, metal_selector("commit"))
 	#if FRAME_TIMINGS {
 		commit_ms := time.duration_milliseconds(time.monotonic_since(commit_start))
-		r.stats.timings.drawable_ms, r.stats.timings.intermediate_ms = drawable_ms, intermediate_ms
-		r.stats.timings.compose_ms = time.duration_milliseconds(time.monotonic_diff(compose_start, commit_start))
-		r.stats.timings.commit_ms  = commit_ms
+		if job != nil {
+			r.stats.timings.drawable_ms = job.drawable_ms
+			r.stats.timings.request_to_render_ms = time.duration_milliseconds(time.monotonic_diff(job.requested, job.render_started))
+		}
+		r.stats.timings.intermediate_ms = intermediate_ms
+		r.stats.timings.compose_ms      = time.duration_milliseconds(time.monotonic_diff(compose_start, commit_start))
+		r.stats.timings.commit_ms       = commit_ms
 	}
 	// The slot references stay with the submitted command until its status is terminal.
 	r.metal.frame_command = nil

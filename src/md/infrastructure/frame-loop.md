@@ -20,6 +20,19 @@ A program's loop (`host.hosts_wait`, then `host.host_frame`) sleeps until a fram
 that moves or settles (`ui.needs_frame`, `Host.settle`). Docs: [docs/platform.md](../../../docs/platform.md), "A window
 not shown".
 
+## A drawable that is not ready
+
+On Mac, finish input delivery, timer work and builds while the surface waits for a Metal drawable.
+Keep the newest picture due across subsequent builds, including when a still hook skips a build.
+The first paint and a requested capture also keep a picture due. Never start recording while the drawable is unavailable.
+Do not count the wait as rest or spend a settle frame on it. Wait for the worker wake, an input event or a retry deadline.
+An expired UI timer makes a build due even while the drawable is pending.
+Take the expired wake before building so a custom build that schedules no further wake leaves the loop asleep.
+Do not use the Wayland policy of forgetting a compositor callback when input arrives.
+
+A program that owns the event wait checks `hosts_due` before it waits and calls `hosts_waited` after the wait.
+Classify each window separately. A window that waited for a drawable or a compositor callback keeps its elapsed frame time.
+
 ## The word that the last picture was shown
 
 On Wayland the compositor says when it showed a window's picture (`wl_surface.frame`). While that word is pending, a

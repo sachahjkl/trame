@@ -1,0 +1,63 @@
+#module host
+
+#import "std:testing"
+time :: #import "std:temporal"
+#import "../platform"
+#import "../ui"
+
+@(test)
+host_drawable_first_paint_waits_without_spending_the_redraw :: proc(t: ^testing.T) {
+	UI_WAKE_DELAY_MS :: 10
+	// Use a synthetic deadline, independent of the renderer's retry interval.
+	RETRY_DELAY_MS :: 40
+	w := platform.open_window_offscreen("First paint", {8, 8})
+	if !testing.expect(t, w != nil) do return
+	defer platform.destroy_window(w)
+	// Exercise native Host scheduling with cached visibility. Do not enter the AppKit event pump.
+	w.offscreen, w.visible = false, true
+	defer w.offscreen = true
+	_ = platform.take_paint_request(w)
+	sh: Shared
+	builds: int
+	ui_clock_ms: f64
+	h        := Host {win = w, shared = &sh, user = &builds}
+	h.still   = proc(_: ^Host, _: []platform.Event) -> bool { return true }
+	h.builds  = proc(h: ^Host, _: Vec2, _: []platform.Event, _: f32) { (^int)(h.user)^ += 1 }
+	sh.r.size = w.size
+	ui.set_clock(&h.state, &ui_clock_ms)
+
+	due, _ := hosts_due({&h})
+	testing.expect(t, due, "The first picture is due without settle frames")
+	host_picture(&h, nil, 0, false, true, false, false)
+	testing.expect(t, h.drawable_owed && h.drawable_wait && h.shown == {}, "A missing drawable holds the first paint")
+	testing.expect_value(t, builds, 1)
+	h.settle = 2
+	sh.r.capture.requested = true
+	due, wait := hosts_due({&h})
+	testing.expect(t, !due && wait == 0, "Settle and capture wait for a wake")
+
+	ui.wake_within(&h.state, UI_WAKE_DELAY_MS)
+	due, wait = hosts_due({&h})
+	testing.expect(t, !due && wait == UI_WAKE_DELAY_MS, "A future UI timer bounds the wait")
+	ui_clock_ms = UI_WAKE_DELAY_MS
+	due, _      = hosts_due({&h})
+	testing.expect(t, due, "An expired UI timer makes a build due while the drawable waits")
+	host_picture(&h, nil, 0, false, true, false, false)
+	testing.expect_value(t, builds, 2)
+	due, wait = hosts_due({&h})
+	testing.expect(t, !due && wait == 0, "The expired timer cannot keep the loop awake")
+
+	platform.wake(w)
+	due, _ = hosts_due({&h})
+	testing.expect(t, due, "Input and worker signals can run the host while the picture is held")
+	host_picture(&h, nil, 0, false, true, false, true)
+	testing.expect(t, h.drawable_owed && sh.r.capture.requested, "The still hook cannot drop the latest picture or capture")
+	testing.expect_value(t, builds, 3)
+
+	now := time.Monotonic_Instant(0)
+	h.drawable_retry = time.monotonic_advance(now, RETRY_DELAY_MS * time.Millisecond)
+	due, wait        = host_drawable_due(&h, now)
+	testing.expect(t, !due && wait == RETRY_DELAY_MS, "A failed acquisition waits until the retry deadline")
+	due, wait = host_drawable_due(&h, h.drawable_retry)
+	testing.expect(t, due && wait == 0, "The retry becomes due at its deadline")
+}

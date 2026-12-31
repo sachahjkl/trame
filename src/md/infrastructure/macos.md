@@ -184,6 +184,19 @@ Each platform poll drains AppKit events for all windows, then returns only the c
 Trame drives the event loop itself. Flush implicit Core Animation transactions before waiting
 so the compositor receives layer changes even when the application has no more input.
 A worker posts one application-defined wake event per pending window wake.
+
+Acquire a drawable only when a visible surface owes a picture. The layer can block when the drawable pool is full.
+Use a dispatch worker with a retained layer, independent request storage and a retained wake target.
+Keep one request or one ready drawable per surface. Publish the outcome before waking the loop.
+The interface thread owns layer configuration, recording and presentation. It never waits for acquisition or teardown.
+Identify a drawable by the layer, backing size and a native revision. Advance the revision on a backing scale,
+pixel size, display identity or visibility change. An ordinary move on the same display changes no drawable revision.
+Discard an outdated drawable. Keep its slot occupied until the old acquisition finishes, even across a hide and show.
+A stale completion releases the slot and can wake the original live loop. A destroyed target cannot wake a reused window.
+A nil drawable can mean the layer still cannot supply a valid image. Retry after about two refreshes at 60 Hz
+to avoid immediate repeated requests. Offscreen targets do not acquire drawables.
+Measure drawable acquisition on the worker. Measure request to recording entry separately, and publish both only after commit.
+
 Closing a native window and quitting from the application menu request closure from the host.
 On a Dock reopen, unhide the application first. If no window is visible, restore one minimized document.
 An explicit hide removes a minimized window from the Dock candidates until the host shows it again.
