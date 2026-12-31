@@ -90,6 +90,25 @@ Explicit state machine per `Session`:
 - **Formula code generator (`blueprint_emit_formula`, `project_emit_formula`):** emits idiomatic `trame:ui` Formula code for a single screen (`#module designed_view`, `View_State`, `build_view`) or a full multi-screen application (`#module designed_app`, `Screen_Id`, `App_State`, per-screen `build_screen_*`, and `build_app` switch). `examples/designer` caches the emitted text, `trame:syntax` spans, and palette search results so frames perform no redundant work.
 - **Standalone release app (`examples/designer`):** ships as `trame-designer-linux-x64` and `trame-designer-windows-x64.exe` (with embedded `data/icon.ico` via `@(identity)` `pe.Program_Identity`) via `tools/trame/designer_package.fm` and `.github/workflows/release.yml`. It uses Trame's full product shell: self-rendered integrated title bar (`platform.set_integrated_title` + `prefs_page.SYSTEM_TITLE_PREF`), full Settings page (`trame:prefs_page` + `trame:config` + `prefs_page.Standard_Watch`), crash reporting (`host.program_start`, `trame:crash`, `trame:crash_bar`), background updater (`trame:update`), diagnostics and lock-free log tail (`trame:log`), and `ui.about_modal`.
 
+### Application shutdown and update policy
+
+The Designer checks for updates on request or follows the automatic check preference. It publishes only Check or Off,
+on the same unchannelled feed. Both startup and preference changes use the same policy. A frame reads the published
+status and can change the policy while the update worker holds its mutex.
+Bind the running chore pool before the first publication. The reserved wake can pass a full regular queue.
+The interface publishes changed preferences directly to the shared writer. The saver writes accepted snapshots even
+when no other event needs a frame. If publication refuses the last version, the shutdown worker writes it.
+
+After the last frame, detach DevTools, cancel pending delivery and close native panel ownership on macOS. Pump native
+events while the worker stops updates, drains DevTools, writes preferences and waits for window retirement.
+For the standalone app, stop the updater before draining its chore pool. The window retirement worker finishes the
+persistence batch detached from the file pickers.
+Keep the window and application data alive until the worker returns. Destroy the window on the main thread.
+The updater stops delivering window wakes before teardown. Its detached network worker does not use the program logger.
+The standalone app ends the program session after it releases the Designer instance.
+It relaunches only if the user requested a restart and the final preference save succeeded.
+Both worker phases use the time left in one application deadline.
+
 ### Layer 6: Node-based Actions workflow definer (`actions.fm`)
 
 - **Typed catalog (`ACTION_CATALOG`):** 19 pre-built `flowgraph.Node_Def` entries across 4 groups (`Triggers`, `State & UI`, `Feedback`, `Logic`) including `Navigate_Screen` using 4 typed port kinds (`ACTION_PORT_FLOW` Yellow, `ACTION_PORT_TEXT` Blue, `ACTION_PORT_NUMBER` Green, `ACTION_PORT_BOOL` Purple). `Param_Def` schemas drive `ui.node_inspector` directly, with dynamic `.List` callbacks supplying live matching widget targets from `Blueprint.nodes`, project screen names, and built-in `ui.THEMES` names.

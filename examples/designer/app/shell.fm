@@ -13,6 +13,7 @@ fmt :: #import "std:format"
 config :: #import "trame:config"
 crash_bar :: #import "trame:crash_bar"
 #import "trame:designer"
+#import "trame:devtools"
 #import "trame:fsx"
 host :: #import "trame:host"
 tk_log :: #import "trame:log"
@@ -130,13 +131,22 @@ shell_window_bind :: proc(app: ^App) {
 	}
 }
 
+// Stop everything that can still borrow the shell before its main-thread teardown.
+// False means the final preferences could not be saved.
+shell_stop :: proc(app: ^App) -> bool {
+	devtools.stop_finish(app.devtools)
+	app.devtools = nil
+	update.updater_stop(app.updater)
+	app.updater = nil
+	if app.persist_prefs && !config.user_writer_stop(&app.prefs_writer, &app.prefs) {
+		fmt.eprintln("Trame Live Designer: could not save preferences")
+		return false
+	}
+	return true
+}
+
 shell_close :: proc(app: ^App) {
 	a := os.heap_allocator()
-	prefs_page.updates_stop(&app.updates)
-	if app.persist_prefs {
-		config.user_writer_save(&app.prefs_writer, &app.prefs)
-		_ = config.user_writer_stop(&app.prefs_writer, &app.prefs)
-	}
 	prefs_page.standard_unwatch(&app.standard_watch)
 	prefs_page.themes_file_destroy(&app.themes_file)
 	prefs_page.destroy(&app.settings_page)
@@ -149,25 +159,37 @@ shell_close :: proc(app: ^App) {
 
 // Background update checker (trame:update) targeting GitHub Releases of sachahjkl/trame.
 shell_updates_start :: proc(app: ^App) {
-	prefs_page.updates_start(&app.updates, {
-			product    = DESIGNER_PRODUCT,
-			repository = APP_REPO,
-			version    = ui.VERSION,
-			prefs      = &app.prefs,
-			window     = app.main.win,
+	folder, _ := prefs_page.update_source(&app.prefs)
+	if folder == "" { folder = update.latest_release_folder(APP_REPO, context.temp_allocator) }
+	app.updater = update.updater_start({
+			product = DESIGNER_PRODUCT,
+			.folder,
+			current    = ui.VERSION,
+			user_agent = APP_NAME + "/" + ui.VERSION,
+			news       = proc(user: rawptr) { platform.wake((^platform.Window)(user)) },
+			user       = app.main.win,
 		})
-	if app.updates.updater != nil && config.bool_of(&app.prefs, prefs_page.UPDATE_AUTO_PREF) {
-		update.set_auto(app.updates.updater, .Check)
-	}
+	update.updater_policy_tasks(app.updater, ui.chores())
+	shell_updates_publish(app)
 }
 
+@(private = "file", nonblocking)
+shell_updates_publish :: proc(app: ^App) {
+	if app.updater == nil do return
+	mode := config.bool_of(&app.prefs, prefs_page.UPDATE_AUTO_PREF) ?update.Auto_Mode.Check: .Off
+	if mode == app.update_mode do return
+	// The Designer has one feed and never installs a release automatically.
+	if update.publish_policy(app.updater, mode, "") { app.update_mode = mode }
+}
+
+@(nonblocking)
 shell_updates_follow :: proc(app: ^App) {
-	if app.persist_prefs {
-		config.user_writer_save(&app.prefs_writer, &app.prefs)
-	}
-	changed, st := prefs_page.updates_follow(&app.updates)
-	if !changed do return
-	app.update_phase = st.phase
+	config.user_writer_save(&app.prefs_writer, &app.prefs)
+	if app.updater == nil do return
+	shell_updates_publish(app)
+	st := update.status_since(app.updater, app.update_serial)
+	if st.serial == app.update_serial do return
+	app.update_serial = st.serial
 	host.host_settle(&app.main)
 	if words, bad := update.notice(st); words != "" {
 		ui.announce(&app.announcer, bad ? .Bad: .Good, words, "", in_window = true)
@@ -211,7 +233,7 @@ settings_options :: proc(app: ^App) -> prefs_page.Page_Options {
 		themes       = collections.to_slice(&app.themes_file.all),
 		themes_light = app.shown.light,
 		themes_file  = &app.themes_file,
-		updater      = app.updates.updater,
+		updater      = app.updater,
 		restart      = proc(user: rawptr) { shell_restart((^App)(user)) },
 		diagnostics  = prefs_page.diagnostics_of(&app.main),
 		changelog    = &app.changelog,
@@ -247,9 +269,6 @@ settings_changed :: proc(user: rawptr, name: string) {
 			sess.doc.rounding  = rnd
 			sess.doc.serial   += 1
 		}
-	} else if name == prefs_page.UPDATE_AUTO_PREF && app.updates.updater != nil {
-		on := config.bool_of(&app.prefs, prefs_page.UPDATE_AUTO_PREF)
-		update.set_auto(app.updates.updater, on ? .Check: .Off)
 	}
 }
 

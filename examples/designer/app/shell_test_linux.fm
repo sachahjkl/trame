@@ -1,0 +1,198 @@
+#+build linux
+#module designer_app
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+#import "std:memory"
+#import "std:sync"
+time :: #import "std:temporal"
+#import "std:testing"
+#import "std:threads"
+config :: #import "trame:config"
+#import "trame:fsx"
+#import "trame:host"
+prefs_page :: #import "trame:prefs_page"
+#import "trame:store"
+#import "trame:tasks"
+#import "trame:ui"
+#import "trame:update"
+
+// Allow scheduling delays on a shared runner, but release any held mutex if the frame waits.
+@(private = "file") TEST_LIMIT :: 3 * time.Second
+// The shell tests need a real host frame but no desktop or large render surface.
+@(private = "file") TEST_WINDOW_SIZE :: [480, 320]
+
+@(private = "file")
+Frame_Locks :: struct {
+	app:    ^App,
+	chores: ^tasks.Pool,
+	held, frame_returned: sync.Sema,
+	observed_return:      bool,
+}
+
+@(test)
+designer_frame_publishes_policy_and_preferences_with_a_full_chore_queue :: proc(test: ^testing.T) {
+	dir, error := os.make_directory_temp("", "designer-policy-*", context.temp_allocator)
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = fsx.remove_tree(dir)
+	executable := fmt.temp("{}/designer", dir)
+	if !testing.expect_value(test, os.write_entire_file(executable, []byte { 0 }), os.Error.None) do return
+
+	app := open({headless = true, size = TEST_WINDOW_SIZE})
+	if !testing.expect(test, app != nil) do return
+	defer shutdown(app, nil)
+	_ = config.set_bool(&app.prefs, prefs_page.UPDATE_AUTO_PREF, false, .User)
+	app.persist_prefs = true
+	config.user_writer_start(&app.prefs_writer, &app.prefs, fmt.temp("{}/settings.txt", dir))
+	// Complete one write so the saver has allocated its publication buffers before the test holds its mutex.
+	if !testing.expect(test, store.writer_put(&app.prefs_writer.file, nil)) do return
+	store.writer_flush(&app.prefs_writer.file)
+	// Keep the real worker idle and off the network while the test changes its policy.
+	CHECK_DELAY :: time.Hour
+	app.updater = update.updater_start({exe = executable, first_check = CHECK_DELAY})
+	if !testing.expect(test, app.updater != nil && update.status(app.updater).phase == .Idle) do return
+
+	chores := ui.chores()
+	if !testing.expect(test, chores != nil) do return
+	update.updater_policy_tasks(app.updater, chores)
+	locks := Frame_Locks {.app, .chores}
+	holder := threads.create_and_start_with_poly_data(&locks, proc(locks: ^Frame_Locks) {
+			updater_mutex := &locks.app.updater.mutex
+			writer_mutex  := &locks.app.prefs_writer.file.saver.mutex
+			sync.mutex_lock(updater_mutex)
+			sync.mutex_lock(writer_mutex)
+			sync.mutex_lock(&locks.chores.lock)
+			sync.sema_post(&locks.held)
+			locks.observed_return = sync.sema_wait_with_timeout(&locks.frame_returned, TEST_LIMIT)
+			sync.mutex_unlock(&locks.chores.lock)
+			sync.mutex_unlock(writer_mutex)
+			sync.mutex_unlock(updater_mutex)
+		})
+	if !testing.expect(test, holder != nil) do return
+	defer threads.destroy(holder)
+
+	if testing.expect(test, sync.sema_wait_with_timeout(&locks.held, TEST_LIMIT)) {
+		nothing :: proc(_: rawptr) {}
+
+		for _ in 0..<chores.o.submission_capacity { _ = ui.chore_submit(nothing, nil) }
+
+		testing.expect_value(test, tasks.try_submit(chores, nothing, nil), tasks.Submit_Result.Full)
+		_ = config.set_bool(&app.prefs, prefs_page.UPDATE_AUTO_PREF, true, .User)
+		frame(app)
+		testing.expect_value(test, app.update_mode, update.Auto_Mode.Check)
+		testing.expect_value(test, app.prefs_writer.version, app.prefs.user_version)
+	}
+	sync.sema_post(&locks.frame_returned)
+	threads.join(holder)
+	testing.expect(test, locks.observed_return, "the frame must return while the mutexes are still held")
+
+	// No command or new frame can consume or republish the first policy for the worker.
+	expect_worker_policy(test, app.updater, .Check)
+	_ = config.set_bool(&app.prefs, prefs_page.UPDATE_AUTO_PREF, false, .User)
+	shell_updates_follow(app)
+	expect_worker_policy(test, app.updater, .Off)
+}
+
+@(private = "file")
+expect_worker_policy :: proc(test: ^testing.T, updater: ^update.Updater, wanted: update.Auto_Mode) {
+	started := time.monotonic_now()
+
+	for time.monotonic_since(started) < TEST_LIMIT {
+		if sync.mutex_try_lock(&updater.mutex) {
+			mode, channel := updater.auto, updater.options.channel
+			sync.mutex_unlock(&updater.mutex)
+			if mode == wanted {
+				testing.expect_value(test, channel, "")
+				return
+			}
+		}
+		threads.yield()
+	}
+
+	testing.expect(test, false, "the reserved chore must wake the updater to consume the policy")
+}
+
+@(test)
+designer_shutdown_saves_the_refused_snapshot_before_relaunch :: proc(test: ^testing.T) {
+	dir, error := os.make_directory_temp("", "designer-shutdown-*", context.temp_allocator)
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = fsx.remove_tree(dir)
+	settings, marker := fmt.temp("{}/settings.txt", dir), fmt.temp("{}/relaunched", dir)
+	discarded        := fmt.temp("{}/posts-discarded", dir)
+
+	app := open({headless = true, size = TEST_WINDOW_SIZE})
+	if !testing.expect(test, app != nil) do return
+	app.persist_prefs = true
+	config.user_writer_start(&app.prefs_writer, &app.prefs, settings)
+	if !testing.expect(test, store.writer_put(&app.prefs_writer.file, nil)) { shutdown(app, nil); return }
+	store.writer_flush(&app.prefs_writer.file)
+	// Exceed the shared writer's initial capacity even without formatting scratch.
+	LARGE_PREFERENCE_BYTES :: 96 * 1024
+	payload := memory.make_slice(byte, LARGE_PREFERENCE_BYTES, context.temp_allocator) or { shutdown(app, nil); return }
+
+	for &value in payload { value = 'a' }
+
+	_ = config.set_string(&app.prefs, prefs_page.THEME_PREF, "older theme", .User)
+	shell_updates_follow(app)
+	accepted := app.prefs_writer.version
+	testing.expect_value(test, accepted, app.prefs.user_version)
+	_ = config.set_string(&app.prefs, prefs_page.THEME_PREF, string(payload), .User)
+	shell_updates_follow(app)
+	testing.expect(test, accepted != app.prefs.user_version)
+	testing.expect_value(test, app.prefs_writer.version, accepted)
+
+	start := host.Program_Start {
+		executable = strings.clone(marker, os.heap_allocator()) or_else "",
+		allocator  = os.heap_allocator(),
+		launch = proc(marker: string, args: []string) -> bool {
+			if !os.exists(args[1]) do return false
+			bytes, error := os.read_entire_file(args[0], context.temp_allocator)
+			if error != .None do return false
+			return os.write_entire_file(marker, bytes) == .None
+		},
+	}
+	host.restart_after_exit(&start, {settings, discarded})
+	ui.post_configure(&app.main.state, on_drop = proc(data: rawptr, _: u64) {
+			_ = os.write_entire_file((^string)(data)^, {})
+		})
+	testing.expect(test, ui.post(&app.main.state, proc(_: rawptr, _: u64) {
+				panic("shutdown dispatched a frame")
+			}, &discarded))
+
+	// No frame can retry the refused publication before shutdown.
+	shutdown(app, &start)
+
+	bytes, read_error := os.read_entire_file(marker, context.temp_allocator)
+	testing.expect_value(test, read_error, os.Error.None)
+	testing.expect(test, strings.contains(string(bytes), fmt.temp("{}\t{}\n", prefs_page.THEME_PREF, string(payload))),
+		"the relaunched program sees the entire last preference")
+	testing.expect(test, !start.restart && start.executable == "" && start.launch == nil)
+}
+
+@(test)
+designer_shutdown_cancels_relaunch_when_the_final_save_fails :: proc(test: ^testing.T) {
+	dir, error := os.make_directory_temp("", "designer-writer-*", context.temp_allocator)
+	if !testing.expect_value(test, error, os.Error.None) do return
+	defer _ = fsx.remove_tree(dir)
+	// A regular file used as the parent prevents a write even when the tests run as root.
+	parent := fmt.temp("{}/not-a-directory", dir)
+	if !testing.expect_value(test, os.write_entire_file(parent, {}), os.Error.None) do return
+	settings := fmt.temp("{}/settings.txt", parent)
+	app      := open({headless = true, size = TEST_WINDOW_SIZE})
+	if !testing.expect(test, app != nil) do return
+	app.persist_prefs = true
+	config.user_writer_start(&app.prefs_writer, &app.prefs, settings)
+	_ = config.set_bool(&app.prefs, prefs_page.UPDATE_AUTO_PREF, false, .User)
+	testing.expect(test, app.prefs_writer.version != app.prefs.user_version)
+	start := host.Program_Start {
+		executable = strings.clone("designer", os.heap_allocator()) or_else "",
+		allocator  = os.heap_allocator(),
+		launch = proc(_: string, _: []string) -> bool {
+			panic("the Designer relaunched after a failed preference save")
+		},
+	}
+	host.restart_after_exit(&start)
+	shutdown(app, &start)
+	testing.expect(test, !start.restart && start.executable == "" && start.launch == nil)
+}

@@ -16,6 +16,7 @@
 //   ./build/designer --size=1280x720                   custom window size
 #module designer_app
 
+#import "base:target"
 #import "std:collections"
 fmt :: #import "std:format"
 #import "std:math"
@@ -23,6 +24,7 @@ fmt :: #import "std:format"
 #import "std:os"
 #import "std:text/strconv"
 #import "std:strings"
+time :: #import "std:temporal"
 #import "std:text/ascii"
 config :: #import "trame:config"
 crash_bar :: #import "trame:crash_bar"
@@ -131,8 +133,9 @@ App :: struct {
 	settings_page:  prefs_page.Page,
 	settings_open:  bool,
 	changelog:      prefs_page.Changelog,
-	updates:        prefs_page.Updates,
-	update_phase:   update.Phase,
+	updater:        ^update.Updater,
+	update_mode:    update.Auto_Mode,
+	update_serial:  int,
 	about_open:     bool,
 
 	view_mode:         View_Mode,
@@ -3820,6 +3823,12 @@ parse_size :: proc(s: string) -> (sz: [2]int, ok: bool) {
 
 // Opens a Live Designer application instance (also callable by `tools/film` for headless recordings).
 open :: proc(o: Open_Options = {}) -> ^App {
+	failure_started: time.Monotonic_Instant
+	return open_app(o, &failure_started)
+}
+
+@(private = "file")
+open_app :: proc(o: Open_Options, failure_started: ^time.Monotonic_Instant) -> ^App {
 	heap     := os.heap_allocator()
 	app, _   := memory.new(App, context.allocator)
 	app.start = o.start
@@ -3897,6 +3906,8 @@ open :: proc(o: Open_Options = {}) -> ^App {
 
 	platform.set_app_id(APP_NAME)
 	if !host.host_open(&app.main, &app.shared, { title = APP_TITLE, size = win_size, .headless, headless_gpu = o.gpu, integrated_title = !sys_title }, build, app) {
+		failure_started^ = time.monotonic_now()
+		shutdown_work(proc(data: rawptr) { _ = shell_stop((^App)(data)) }, app, failure_started^)
 		shell_close(app)
 		collections.destroy(&app.code_spans)
 		collections.destroy(&app.preview_edits)
@@ -3958,11 +3969,51 @@ frame :: proc(app: ^App) {
 	host.host_frame(&app.main)
 }
 
+// Give native cleanup and durable writes one budget without leaving a hung app after the window closes.
+@(private = "file") SHUTDOWN_BOUND :: 10 * time.Second
+// Match platform.run_shutdown when the budget expires between worker phases.
+@(private = "file") SHUTDOWN_TIMEOUT_EXIT :: 124
+
+// Each worker phase spends the time remaining in the application's shutdown budget.
+@(private = "file")
+shutdown_work :: proc(work: proc(data: rawptr), data: rawptr, started: time.Monotonic_Instant) {
+	remaining := SHUTDOWN_BOUND - time.monotonic_since(started)
+	if remaining <= 0 do os.exit(SHUTDOWN_TIMEOUT_EXIT)
+	if !platform.run_shutdown(work, data, remaining) {
+		fmt.eprintln("Trame Live Designer: could not start the shutdown worker")
+		os.exit(1)
+	}
+}
+
+// Closes an embedded Designer without stopping the embedding program's chores.
 close :: proc(app: ^App) {
 	if app == nil do return
+	_ = close_before_deadline(app, time.monotonic_now(), false)
+}
+
+@(private)
+close_before_deadline :: proc(app: ^App, started: time.Monotonic_Instant, drain_chores: bool) -> (prefs_saved: bool) {
 	a := os.heap_allocator()
-	devtools.stop(app.devtools)
+	devtools.stop_begin(app.devtools, &app.main.state)
 	ui.task_cancel(&app.project_read)
+	#if target.OS == .Darwin {
+		for h := app.shared.hosts; h != nil; h = h.next { platform.darwin_close_panels(h.win) }
+	}
+	host.host_close_begin(&app.main)
+
+	Close_Work :: struct { app: ^App, drain_chores: bool, prefs_saved: bool }
+	work := Close_Work {.app, .drain_chores}
+	shutdown_work(proc(data: rawptr) {
+			work := (^Close_Work)(data)
+			work.prefs_saved = shell_stop(work.app)
+			// The native shutdown watchdog owns the deadline, including the chore drain.
+			if work.drain_chores && !ui.chores_stop(bound = 0) {
+				fmt.eprintln("Trame Live Designer: could not stop the interface chores")
+				os.exit(1)
+			}
+			host.host_close_wait(&work.app.main)
+		}, &work, started)
+
 	shell_close(app)
 	designer.project_destroy(&app.project)
 	app.bp = nil
@@ -4000,11 +4051,12 @@ close :: proc(app: ^App) {
 	}
 
 	collections.destroy(&app.preview_areas)
-	host.host_close(&app.main)
+	host.host_close_finish(&app.main)
 
 	for p in app.logo_pngs { memory.free(p, context.allocator) }
 
 	memory.free(app, context.allocator)
+	return work.prefs_saved
 }
 
 run :: proc() {
@@ -4033,13 +4085,13 @@ run :: proc() {
 		context    = ctx
 		start_ptr  = &start
 	}
-	defer if start_ptr != nil { host.program_end(start_ptr) }
-
-	app := open({args = os.args[1:], start = start_ptr})
+	failure_started: time.Monotonic_Instant
+	app := open_app({args = os.args[1:], start = start_ptr}, &failure_started)
 	if app == nil {
+		if start_ptr != nil { finish_program(start_ptr, failure_started) }
 		os.exit(1)
 	}
-	defer close(app)
+	defer shutdown(app, start_ptr)
 
 	h := &app.main
 	if frames >= 0 {
@@ -4059,6 +4111,28 @@ run :: proc() {
 
 	for !platform.is_closed(h.win) {
 		host.hosts_wait({h})
+		if platform.is_closed(h.win) do break
 		frame(app)
 	}
+}
+
+@(private)
+shutdown :: proc(app: ^App, start: ^host.Program_Start) {
+	started     := time.monotonic_now()
+	prefs_saved := close_before_deadline(app, started, true)
+	if start != nil {
+		start.restart = start.restart && prefs_saved
+		finish_program(start, started)
+	}
+}
+
+@(private = "file")
+finish_program :: proc(start: ^host.Program_Start, started: time.Monotonic_Instant) {
+	shutdown_work(proc(data: rawptr) {
+			start := (^host.Program_Start)(data)
+			worker_context       := context
+			worker_context.logger = start.logger
+			context = worker_context
+			host.program_end(start)
+		}, start, started)
 }
