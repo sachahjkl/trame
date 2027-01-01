@@ -152,6 +152,8 @@ a fresh profile for each attempt separates launch state from the settings that a
 Replay the application tests and the seven section captures before testing the installed copy.
 Most launches exit within one second. Sample slower exits in parallel with the exit watch.
 Keep the original eight-second deadline and collect the sampler only after recording the result.
+Resolving system symbols can outlast the application. Keep the sampler alive until the report is ready
+or its separate collection deadline expires. Preserve the private launch log on failure.
 The diagnostic runner never publishes an image.
 An installed application must see the test's private home, configuration and fixture services.
 Pass only the requested fixture variables to `open` as separate `--env` arguments before `--args`.
