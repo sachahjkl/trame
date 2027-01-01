@@ -154,9 +154,10 @@ Most launches exit within one second. Sample slower exits in parallel with the e
 Keep the original eight-second deadline and collect the sampler only after recording the result.
 Resolving system symbols can outlast the application. Keep the sampler alive until the report is ready
 or its separate collection deadline expires. Preserve the private launch log on failure.
-The first two system profiles returned empty call graphs. Apply a diagnostic patch to the pinned application
-on the runner to time each join. Record the verifier's request against the same monotonic clock.
-Keep the profile for a fast exit as a control. The diagnostic runner never publishes an image.
+The slow exit sample showed two IconServices requests blocking the pool that the application had to join.
+Apply the proposed product change to the pinned revision and verify the resulting Git tree before building.
+Measure the exit from the verifier only. Extra markers in the application can change the order of callbacks.
+Keep the section captures and the first and last installed windows for visual review. Never publish this disk image.
 An installed application must see the test's private home, configuration and fixture services.
 Pass only the requested fixture variables to `open` as separate `--env` arguments before `--args`.
 Reject duplicate names and keep the window marker, screenshot path and readiness flag under the harness's control.
