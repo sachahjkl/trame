@@ -2,14 +2,15 @@
 
 ## Temporary Ardoise verification
 
-The installed window and the headless shell can fail independently. Use separate Apple runners.
-Read only the stage names from the installed application's log before the verifier removes its profile.
-Keep the original readiness marker, three launches, pixel comparison and normal exit checks.
+The first probe showed that Rex received the full command, but the shell had a different home directory.
+The previous window failure was intermittent. Exercise the installed application and the shell together
+on independent Apple runners. Use the same verified helper, release build and assertions as the application.
+Check the source tree after applying the proposed change. Keep the application and its toolkit free of
+tracing so that instrumentation cannot change the timing of the first frame.
 
-For the shell, compare the input bytes and the selected route. Check the same block in Rex when the
-displayed text is missing. A second run distinguishes a different home directory from a path alias.
+Check the shell's home directory at creation, after transfer and when starting in a requested folder.
 Never print a terminal buffer or environment value. Keep the original time limit and cleanup checks.
-Only the unmodified desktop workflow can qualify the disk image for publication.
+Only the application's own workflow can qualify the disk image for publication.
 
 ## Shared application services
 
