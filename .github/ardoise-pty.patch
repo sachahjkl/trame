@@ -1,0 +1,191 @@
+diff --git a/src/connection.fm b/src/connection.fm
+index 62477e4..1c447f1 100644
+--- a/src/connection.fm
++++ b/src/connection.fm
+@@ -816,0 +817,3 @@ lane_send :: proc(l: ^Write_Lane) {
++	#if PTY_235_TRACE {
++		pty_235_note_write(l.conn, l.session_rex_id, l.block_rex_id, l.connection_identity, string(collections.to_slice(&l.pending)))
++	}
+diff --git a/src/navigation_test.fm b/src/navigation_test.fm
+index e0ee939..07fa9f2 100644
+--- a/src/navigation_test.fm
++++ b/src/navigation_test.fm
+@@ -646 +646,3 @@ transfer_keeps_the_shell_and_routes_new_input :: proc(t: ^testing.T) {
+-	session.type_text(s, "echo $MARKER-here")
++	command :: "echo $MARKER-here"
++	#if PTY_235_TRACE { transfer_proof := pty_235_begin(app, "first-after-transfer", command, "kept-here") }
++	session.type_text(s, command)
+@@ -648,3 +650,7 @@ transfer_keeps_the_shell_and_routes_new_input :: proc(t: ^testing.T) {
+-	session.wait_until(s, app, proc(s: ^session.Session, app: ^App) -> bool {
+-			return pane_says(s, app, "kept-here")
+-		}, "same running shell receives input after transfer")
++	#if PTY_235_TRACE {
++		session.wait_until(s, &transfer_proof, pty_235_wait, "same running shell receives input after transfer")
++	} else {
++		session.wait_until(s, app, proc(s: ^session.Session, app: ^App) -> bool {
++				return pane_says(s, app, "kept-here")
++			}, "same running shell receives input after transfer")
++	}
+diff --git a/src/pty_235_probe_test.fm b/src/pty_235_probe_test.fm
+new file mode 100644
+index 0000000..97eff90
+--- /dev/null
++++ b/src/pty_235_probe_test.fm
+@@ -0,0 +1,121 @@
++#module ardoise
++
++json :: #import "std:encoding/json"
++fmt :: #import "std:format"
++#import "std:memory"
++#import "std:os"
++#import "std:strings"
++#import "std:sync"
++time :: #import "std:temporal"
++session :: #import "trame:testkit/session"
++#import "trame:ui"
++
++PTY_235_TRACE :: #config(ARDOISE_PTY_235_TRACE, false)
++
++Pty_235_Proof :: struct {
++	app: ^App,
++	phase, marker: string,
++	start:         time.Monotonic_Instant,
++	sampled:       bool,
++	sequence:      uint,
++}
++
++@(private) pty_235_lock: sync.Mutex
++@(private) pty_235_sequence: uint
++@(private) pty_235_wire: struct {
++	conn: ^Conn,
++	session_id, block_id, expected: string,
++	generation: u64,
++	bytes, batches, other_bytes: int,
++	first_difference: Maybe(int),
++}
++
++pty_235_begin :: proc(app: ^App, phase, command, marker: string) -> Pty_235_Proof {
++	pane     := focused_pane(app)
++	selected := shown_session(app)
++	tab      := shown_tab(app)
++	if pane == nil || selected == nil || tab == nil {
++		fmt.println("pty-235: {} no selected route", phase)
++		return {.app, .phase, .marker}
++	}
++	generation := app.conn.paste_connection.load(.Acquire)
++	ui_box     := ui.box_of(&app.main.state, ui.focus_key_of(&app.main.state))
++	sync.mutex_lock(&pane.size_lock)
++	owned, size_pending, size_in_flight := pane.owned, pane.size_pending, pane.size_in_flight
++	sync.mutex_unlock(&pane.size_lock)
++	fmt.println("pty-235: {} begin loaded={} shown_session={} shown_tab={} built_focus={} keyboard_box={} generation={} cols={} rows={} owned={} resize_pending={} resize_in_flight={} command_bytes={}",
++		phase, pane.loaded.load(.Acquire), pane.session_rex_id == selected.rex_id, tab_pane(tab, pane.id) != nil,
++		app.focus_built == pane.id, ui_box != nil && ui_box.custom_user == &pane.view,
++		generation != 0 && pane.connection_identity == generation, pane.size_cols.load(.Acquire), pane.size_rows.load(.Acquire),
++		owned, size_pending, size_in_flight, len(command))
++	heap := os.heap_allocator()
++	sync.mutex_lock(&pty_235_lock)
++	defer sync.mutex_unlock(&pty_235_lock)
++	memory.free(pty_235_wire.session_id, heap)
++	memory.free(pty_235_wire.block_id, heap)
++	memory.free(pty_235_wire.expected, heap)
++	pty_235_wire = {conn = app.conn, .generation}
++	pty_235_wire.session_id, _ = strings.clone(selected.rex_id, heap)
++	pty_235_wire.block_id, _   = strings.clone(pane.rex_id, heap)
++	pty_235_wire.expected      = fmt.to_string("{}\r", command, allocator = heap)
++	pty_235_sequence += 1
++	return {.app, .phase, .marker, start = time.monotonic_now(), sequence = pty_235_sequence}
++}
++
++pty_235_note_write :: proc(conn: ^Conn, session_id, block_id: string, generation: u64, data: string) {
++	sync.mutex_lock(&pty_235_lock)
++	defer sync.mutex_unlock(&pty_235_lock)
++	wire := &pty_235_wire
++	if wire.conn != conn do return
++	if wire.session_id != session_id || wire.block_id != block_id || wire.generation != generation {
++		wire.other_bytes += len(data)
++		return
++	}
++
++	for byte, index in transmute([]u8) data {
++		position := wire.bytes + index
++		if position >= len(wire.expected) || byte != wire.expected[position] {
++			if _, found := wire.first_difference.?; !found { wire.first_difference = position }
++		}
++	}
++
++	wire.bytes   += len(data)
++	wire.batches += 1
++}
++
++@(private)
++pty_235_report :: proc(proof: ^Pty_235_Proof, marker_seen: bool) {
++	sync.mutex_lock(&pty_235_lock)
++	wire := pty_235_wire
++	sync.mutex_unlock(&pty_235_lock)
++	difference := wire.first_difference.? or_else min(wire.bytes, len(wire.expected))
++	exact      := difference == len(wire.expected) && wire.bytes == len(wire.expected)
++	fmt.println("pty-235: {} local_marker={} expected_bytes={} routed_bytes={} batches={} other_route_bytes={} exact_input={} matched_prefix_bytes={}",
++		proof.phase, marker_seen, len(wire.expected), wire.bytes, wire.batches, wire.other_bytes,
++		exact, difference)
++}
++
++pty_235_wait :: proc(s: ^session.Session, proof: ^Pty_235_Proof) -> bool {
++	if pane_says(s, proof.app, proof.marker) {
++		pty_235_report(proof, true)
++		return true
++	}
++	// Take one read-only sample while the original test continues to wait.
++	if proof.sequence == 0 || proof.sampled || time.monotonic_since(proof.start) < 2 * time.Second do return false
++	proof.sampled = true
++	pty_235_report(proof, false)
++	sync.mutex_lock(&pty_235_lock)
++	wire := pty_235_wire
++	sync.mutex_unlock(&pty_235_lock)
++	payload := fmt.temp(`{{"session_id":{},"block_id":{},"args":{{"format":"text","trim":true,"unwrap":true,"max_bytes":16384}}}}`,
++		json_quoted(wire.session_id), json_quoted(wire.block_id))
++	conn_call(proof.app.conn, "com.superlogical.terminal.format", payload, proc(_: rawptr, result, code, _: string) {
++			value, error := json.parse(result, allocator = context.temp_allocator)
++			content      := json_text(value, "content")
++			fmt.println("pty-235: Rex capture ok={} kept_marker={} home_ok={} home_alias={} home_different={}",
++				code == "" && error.kind == .None, strings.contains(content, "kept-here"),
++				strings.contains(content, "ardoise-rex-private-shell"), strings.contains(content, "pty-235-home-alias"),
++				strings.contains(content, "pty-235-home-different"))
++		}, connection_identity = wire.generation)
++	return false
++}
+diff --git a/src/rex_fixture_test.fm b/src/rex_fixture_test.fm
+index 3f60433..b505ae0 100644
+--- a/src/rex_fixture_test.fm
++++ b/src/rex_fixture_test.fm
+@@ -198,2 +198,18 @@ test_rex_prove_private_shell :: proc(t: ^testing.T, s: ^session.Session, app: ^A
+-	home := fmt.temp("{}/home", strings.trim_suffix(app.conn.endpoints[0], "/rex.sock"))
+-	session.type_text(s, fmt.temp(`test "$HOME" = {} && printf '%s\n' ardoise-rex-''private-shell`, shell_quote_paths({home})))
++	home        := fmt.temp("{}/home", strings.trim_suffix(app.conn.endpoints[0], "/rex.sock"))
++	quoted_home := shell_quote_paths({home})
++	command     := fmt.temp(`test "$HOME" = {} && printf '%s\n' ardoise-rex-''private-shell`, quoted_home)
++	#if PTY_235_TRACE {
++		home_report := os.get_env("ARDOISE_PTY_235_REPORT_HOME", context.temp_allocator) == "1"
++		if home_report {
++			script :: `if test "$HOME" = "$1"; then printf "%s\n" ardoise-rex-"private-shell"; else
++				actual=${HOME%/.}; expected=${1%/.};
++				case "$actual" in /private/tmp/*) actual=${actual#/private};; esac;
++				case "$expected" in /private/tmp/*) expected=${expected#/private};; esac;
++				if test "$actual" = "$expected"; then echo pty-235-home-"alias"; else echo pty-235-home-"different"; fi; fi`
++			line, _ := strings.replace_all(script, "\n", " ", context.temp_allocator)
++			line, _  = strings.replace_all(line, "\t", " ", context.temp_allocator)
++			command  = fmt.temp("/bin/sh -c {} sh {}", shell_quote_paths({line}), quoted_home)
++		}
++		home_proof := pty_235_begin(app, "private-home", command, "ardoise-rex-private-shell")
++	}
++	session.type_text(s, command)
+@@ -201,3 +217,7 @@ test_rex_prove_private_shell :: proc(t: ^testing.T, s: ^session.Session, app: ^A
+-	session.wait_until(s, app, proc(s: ^session.Session, app: ^App) -> bool {
+-			return pane_says(s, app, "ardoise-rex-private-shell")
+-		}, "the PTY executes input with its private HOME")
++	#if PTY_235_TRACE {
++		session.wait_until(s, &home_proof, pty_235_wait, "the PTY executes input with its private HOME")
++	} else {
++		session.wait_until(s, app, proc(s: ^session.Session, app: ^App) -> bool {
++				return pane_says(s, app, "ardoise-rex-private-shell")
++			}, "the PTY executes input with its private HOME")
++	}

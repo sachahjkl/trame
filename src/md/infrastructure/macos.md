@@ -1,5 +1,16 @@
 # Trame on Apple Silicon
 
+## Temporary Ardoise verification
+
+The installed window and the headless shell can fail independently. Use separate Apple runners.
+Read only the stage names from the installed application's log before the verifier removes its profile.
+Keep the original readiness marker, three launches, pixel comparison and normal exit checks.
+
+For the shell, compare the input bytes and the selected route. Check the same block in Rex when the
+displayed text is missing. A second run distinguishes a different home directory from a path alias.
+Never print a terminal buffer or environment value. Keep the original time limit and cleanup checks.
+Only the unmodified desktop workflow can qualify the disk image for publication.
+
 ## Shared application services
 
 Strip a LaunchServices process serial number only at the start of the arguments after the executable.
