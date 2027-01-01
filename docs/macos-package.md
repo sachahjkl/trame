@@ -117,6 +117,7 @@ Trame checks the bytes after signing and again after installation when you use `
 
 On an isolated `macos-26` runner, add `-install-test` to verify and mount the image read-only.
 The command checks the `Applications` link and copies the app into a private, temporary `Applications` directory.
+The device reported by `hdiutil attach` must match the device mounted at the requested point.
 It detaches the image before checking the installed copy's signature.
 If the mount or a write cannot be confirmed, the command fails and reports the paths it kept.
 The command requires a successful normal detach before it converts or publishes an image.

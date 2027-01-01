@@ -2,6 +2,7 @@
 #module disk_image
 
 #import "std:bytes"
+#import "std:memory"
 #import "std:os"
 #import "std:strings"
 #import "std:sys/darwin"
@@ -9,36 +10,98 @@ time :: #import "std:temporal"
 #import "../process"
 
 native_backend :: proc() -> Backend {
-	return {run, observe}
+	return {run, observe, attach_source}
 }
 
 // A child that exits normally has a status. Timeout, cancellation and signals leave its work uncertain.
 run :: proc(command: []string, options: Command = {}) -> Exit {
-	if options.limit < 0 || stopped(options.stop) do return .Not_Started
+	exit, _ := run_tool(command, options, nil)
+	return exit
+}
+
+@(private = "file")
+attach_source :: proc(command: []string, options: Command, point: string) -> (Exit, string) {
+	// A single image reports a few partition records. Leave room for long paths and reject excess output.
+	RESPONSE_LIMIT :: 64 * 1024
+	// The extra byte distinguishes an exact fit from a truncated response.
+	capture, allocation_error := memory.make_slice(u8, RESPONSE_LIMIT + 1, context.allocator)
+	if allocation_error != nil do return .Not_Started, ""
+	defer memory.free(capture, context.allocator)
+	exit, size := run_tool(command, options, capture)
+	if exit != .Succeeded do return exit, ""
+	return exit, response_source(capture[:size], point)
+}
+
+@(private)
+run_tool :: proc(command: []string, options: Command, capture: []u8) -> (Exit, int) {
+	if options.limit < 0 || stopped(options.stop) do return .Not_Started, 0
 	limit   := TOOL_LIMIT if options.limit == 0 else options.limit
 	output  := options.output if os.file_is_valid(options.output) else os.null_file
 	details := options.details if os.file_is_valid(options.details) else os.null_file
+	reader, writer: os.File
+	complete := capture == nil
+	if !complete {
+		error: os.Error
+		reader, writer, error = process.pipe()
+		if error != .None do return .Not_Started, 0
+		output = writer
+	}
+	defer if capture != nil do _ = os.close(reader)
+
+	// Keep reading inside the process deadline even if a writer leaves the pipe open.
+	ready := complete || darwin.fcntl(reader.descriptor, darwin.F_SETFL, darwin.O_NONBLOCK) == 0
+	if !ready {
+		_ = os.close(writer)
+		return .Not_Started, 0
+	}
+	if stopped(options.stop) {
+		if capture != nil do _ = os.close(writer)
+		return .Not_Started, 0
+	}
 	started := time.monotonic_now()
-	child := process.tree_start({
+	child, start_error := process.tree_start({
 			.command, stdin = os.null_file, stdout = output, stderr = details,
 			unset_env = {"DITTONORSRC"},
 			env       = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"},
-		}) or { return .Not_Started }
+		})
+	if capture != nil do _ = os.close(writer)
+	if start_error != .None do return .Not_Started, 0
 	defer process.tree_close(&child)
 
 	// A long tool call must not delay cancellation of the updater.
 	POLL :: 100 * time.Millisecond
 
+	size   := 0
+	exited := false
+
 	for !stopped(options.stop) {
 		left := limit - time.monotonic_since(started)
 		if left <= 0 do break
+		if !complete {
+			count := darwin.read(reader.descriptor, &capture[size], len(capture) - size)
+			if count > 0 {
+				size += count
+				if size == len(capture) do break
+				continue
+			}
+			if count == 0 {
+				complete = true
+			} else {
+				error := darwin.__error()^
+				if error == darwin.EINTR do continue
+				if error != darwin.EAGAIN || exited do break
+			}
+		}
+		if exited do return .Succeeded, size
 		end := process.tree_wait(&child, min(left, POLL)) or_continue
-		if end.signaled do return .Unconfirmed
-		return .Succeeded if end.code == 0 else .Failed
+		if end.signaled do return .Unconfirmed, 0
+		if end.code != 0 do return .Failed, 0
+		if complete do return .Succeeded, size
+		exited = true
 	}
 
 	// tree_close kills the group and can reap a live leader asynchronously.
-	return .Unconfirmed
+	return .Unconfirmed, 0
 }
 
 @(private)

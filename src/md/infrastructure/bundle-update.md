@@ -10,6 +10,7 @@ The Applications shortcut must point to `/Applications`. Never follow links insi
 Use the [shared disk image cycle](finder-layout.md) before committing. Normal detach observes
 cancellation like attach and copy. If cancellation prevents normal detach from starting, the worker
 can use the same short recovery attempt as for a refusal. Recovery cannot admit the exchange.
+Before copying, require the device from this attach response to match the mount observation.
 
 Track attachment separately from the copy process. Keep the work directory and the image when the
 attachment is uncertain. Also keep the candidate when a cancelled copy can still write to it.

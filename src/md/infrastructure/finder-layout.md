@@ -21,13 +21,17 @@ store its size exponent. The free lists describe the remaining splits of the ini
 Use a zero-initialized allocation for unused table entries, reserved fields and padding.
 Check the padding with an arena backed by dirty memory.
 
-The packager and updater share one mount cycle. A successful attach must identify a volume at
-the exact canonical mount point in the requested access mode. Record its filesystem ID and
-mount source. Check all four values before using the volume and before each detach.
+The packager and updater share one mount cycle. Read the attach client's `-plist` response
+from a private pipe with a byte limit. Require a complete response from a successful
+client. CoreFoundation reads the property list. Exactly one system entity must name the
+canonical mount point and its device. That device must be unique in the response.
+`statfs` must report the same point and device in the requested access mode. Record its
+filesystem ID. Check all four values before using the volume and before each detach.
 
 If the attach client never starts, the caller can remove the empty point. A normal exit reports
-the client's result, but can leave a system request in progress. Only success followed by the
-exact volume observation confirms the attach. If attach is uncertain or the volume disappears,
+the client's result, but can leave a system request in progress. A volume already at the point
+cannot confirm the request by itself, even on the first observation. If the response is absent,
+truncated or ambiguous, the attach stays uncertain. If attach is uncertain or the volume disappears,
 changes identity or has the wrong access mode, keep the mount and image.
 Do not infer ownership of a volume from a failed directory removal.
 

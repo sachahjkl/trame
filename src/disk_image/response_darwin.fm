@@ -1,0 +1,105 @@
+#+build darwin
+#module disk_image
+
+#import "std:bytes"
+#import "std:strings"
+#import "std:sys/darwin"
+
+@(private = "file") foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
+
+@(private = "file")
+CF_Range :: struct { location, length: int }
+
+#foreign foundation {
+	@(private = "file") CFDataCreate :: proc "c" (allocator: rawptr, data: [^]u8, length: int) -> rawptr ---
+	@(private = "file") CFPropertyListCreateWithData :: proc "c" (allocator, data: rawptr, options: uint, format: ^int, error: ^rawptr) -> rawptr ---
+	@(private = "file") CFRelease :: proc "c" (object: rawptr) ---
+	@(private = "file") CFEqual :: proc "c" (left, right: rawptr) -> bool ---
+	@(private = "file") CFGetTypeID :: proc "c" (object: rawptr) -> uint ---
+	@(private = "file") CFDictionaryGetTypeID :: proc "c" () -> uint ---
+	@(private = "file") CFDictionaryGetValue :: proc "c" (dictionary, key: rawptr) -> rawptr ---
+	@(private = "file") CFArrayGetTypeID :: proc "c" () -> uint ---
+	@(private = "file") CFArrayGetCount :: proc "c" (array: rawptr) -> int ---
+	@(private = "file") CFArrayGetValueAtIndex :: proc "c" (array: rawptr, index: int) -> rawptr ---
+	@(private = "file") CFStringGetTypeID :: proc "c" () -> uint ---
+	@(private = "file") CFStringCreateWithCString :: proc "c" (allocator: rawptr, text: cstring, encoding: u32) -> rawptr ---
+	@(private = "file") CFStringGetLength :: proc "c" (text: rawptr) -> int ---
+	@(private = "file") CFStringGetBytes :: proc "c" (text: rawptr, range: CF_Range, encoding: u32, loss_byte: u8,
+		external: bool, buffer: [^]u8, capacity: int, used: ^int) -> int ---
+}
+
+@(private = "file") UTF8_ENCODING :: u32(0x0800_0100) // kCFStringEncodingUTF8 in CFString.h.
+
+@(private)
+response_source :: proc(response: []u8, point: string) -> string {
+	if len(response) == 0 do return ""
+	data := CFDataCreate(nil, raw_data(response), len(response))
+	if data == nil do return ""
+	defer CFRelease(data)
+	IMMUTABLE :: uint(0) // kCFPropertyListImmutable in CFPropertyList.h.
+	XML_FORMAT :: 100 // kCFPropertyListXMLFormat_v1_0 in CFPropertyList.h; hdiutil emits XML.
+	format: int
+	root := CFPropertyListCreateWithData(nil, data, IMMUTABLE, &format, nil)
+	if root == nil do return ""
+	defer CFRelease(root)
+	if format != XML_FORMAT do return ""
+	dictionary_type := CFDictionaryGetTypeID()
+	if CFGetTypeID(root) != dictionary_type do return ""
+
+	entities_key := CFStringCreateWithCString(nil, "system-entities", UTF8_ENCODING)
+	if entities_key == nil do return ""
+	defer CFRelease(entities_key)
+	entities := CFDictionaryGetValue(root, entities_key)
+	if entities == nil || CFGetTypeID(entities) != CFArrayGetTypeID() do return ""
+
+	point_key := CFStringCreateWithCString(nil, "mount-point", UTF8_ENCODING)
+	if point_key == nil do return ""
+	defer CFRelease(point_key)
+	device_key := CFStringCreateWithCString(nil, "dev-entry", UTF8_ENCODING)
+	if device_key == nil do return ""
+	defer CFRelease(device_key)
+
+	// Refuse names that do not fit in the corresponding kernel fields, including the NUL.
+	point_buffer, device_buffer: [darwin.PATH_MAX]u8
+	count       := CFArrayGetCount(entities)
+	string_type := CFStringGetTypeID()
+	selected: rawptr
+
+	for index in 0..<count {
+		entity := CFArrayGetValueAtIndex(entities, index)
+		if CFGetTypeID(entity) != dictionary_type do return ""
+		device := CFDictionaryGetValue(entity, device_key)
+		if device == nil || CFGetTypeID(device) != string_type do return ""
+		mount := CFDictionaryGetValue(entity, point_key)
+		// Partition records need a device but do not necessarily name a mounted filesystem.
+		if mount == nil do continue
+		if CFGetTypeID(mount) != string_type do return ""
+		name := response_name(mount, point_buffer) or { return "" }
+		if name != point do continue
+		if selected != nil do return ""
+		selected = device
+	}
+
+	if selected == nil do return ""
+	source := response_name(selected, device_buffer) or { return "" }
+	if !strings.has_prefix(source, "/dev/") do return ""
+
+	matches := 0
+
+	for index in 0..<count {
+		device := CFDictionaryGetValue(CFArrayGetValueAtIndex(entities, index), device_key)
+		if CFEqual(selected, device) do matches += 1
+	}
+
+	if matches != 1 do return ""
+	return strings.clone(source, context.temp_allocator) or { return "" }
+}
+
+@(private = "file")
+response_name :: proc(text: rawptr, buffer: []u8) -> (string, bool) {
+	length := CFStringGetLength(text)
+	used: int
+	converted := CFStringGetBytes(text, {0, length}, UTF8_ENCODING, 0, false, raw_data(buffer), len(buffer) - 1, &used)
+	if converted != length || used == 0 || bytes.index_byte(buffer[:used], 0) >= 0 do return "", false
+	return string(buffer[:used]), true
+}
