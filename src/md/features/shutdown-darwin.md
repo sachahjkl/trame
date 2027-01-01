@@ -31,10 +31,19 @@ The return value describes execution and publication. Only the application can r
 
 ## Deadline
 
-A zero bound keeps the unbounded wait. A negative bound rejects admission.
-A positive bound starts at entry. It covers preparation of both threads, publication and the return from the native pump.
-The watchdog stays pending until the worker is admitted. A refusal returns without terminating the process, even after the deadline.
-A native callback can block even after the worker publishes its writes.
+An application can alternate native teardown and worker phases. Arm one watchdog before the first native call.
+Keep it armed until the last worker and the final native destructor return. A window destructor can block
+between two successful worker calls. Recomputing the time left at the next call cannot interrupt that destructor.
+
+The main thread owns one absolute deadline. Reject a nested scope, an active frame or pump, and a deadline already past.
+Open the native completion pump only for each admitted worker. This lets the application perform native teardown
+between calls and preserves the platform's own rules for synchronous completions. A refused worker leaves the
+outer watchdog armed. Retrying the work cannot extend the deadline.
+
+With no outer scope, zero leaves the wait unbounded. A negative bound always rejects admission.
+A positive bound starts at entry and can shorten the outer deadline. Reuse the outer watchdog for a later deadline.
+For an individual worker, keep its own watchdog pending until admission. A refusal cannot arm that watchdog.
+The deadline includes preparation, publication and the return from the native pump.
 
 The watchdog runs on a dedicated thread. It shares heap state with the main thread and has no pointer to the worker or its data.
 It recomputes the remaining time after a wake or scheduling delay. A late start does not restart the deadline.

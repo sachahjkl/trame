@@ -3,15 +3,12 @@
 
 #import "std:format"
 #import "std:os"
+#import "std:sync"
 #import "std:testing"
 time :: #import "std:temporal"
 
 // Simulated preparation is much longer than the parent's wait for the child.
 @(private = "file") PREPARATION_BUDGET :: time.Hour
-// Give the child time to start, run the simulated deadline and report its exit.
-@(private = "file") PREPARATION_CHILD_LIMIT :: 5 * time.Second
-// The parent can distinguish an incorrect success from a failure in the fixture.
-@(private = "file") PREPARATION_RETURNED_SUCCESS :: 42
 
 @(private = "file")
 Shutdown_Preparation_Probe :: struct {
@@ -33,6 +30,7 @@ shutdown_rejects_an_active_frame :: proc(test: ^testing.T) {
 	if !testing.expect(test, admitted) do return
 	defer frame_gate_end(frame_gate(), token)
 	frame_gate_stage(frame_gate(), .Building)
+	testing.expect(test, !shutdown_begin(time.monotonic_advance(time.monotonic_now(), PREPARATION_BUDGET)))
 	called: bool
 	mark :: proc(data: rawptr) { (^bool)(data)^ = true }
 	testing.expect(test, !run_shutdown(mark, &called))
@@ -43,6 +41,10 @@ shutdown_rejects_an_active_frame :: proc(test: ^testing.T) {
 shutdown_budget_includes_worker_preparation :: proc(test: ^testing.T) {
 	child_arg :: "--trame-shutdown-preparation"
 	child_env :: "TRAME_SHUTDOWN_PREPARATION"
+	// Give the child time to start, run the simulated deadline and report its exit.
+	child_limit :: 5 * time.Second
+	// Distinguish an incorrect success from a failure in the fixture.
+	unexpected_success :: 42
 	if len(os.args) == 3 && os.args[1] == child_arg && os.get_env(child_env, context.temp_allocator) == "1" {
 		probe := Shutdown_Preparation_Probe {marker = os.args[2]}
 		work :: proc(data: rawptr) {
@@ -65,27 +67,91 @@ shutdown_budget_includes_worker_preparation :: proc(test: ^testing.T) {
 			return true
 		}
 		if shutdown_run(work, &probe, PREPARATION_BUDGET, start, shutdown_preparation_clock) {
-			os.exit(PREPARATION_RETURNED_SUCCESS)
+			os.exit(unexpected_success)
 		}
 		os.exit(1)
 	}
 
-	exe, err := os.executable_path(context.temp_allocator)
-	if !testing.expect_value(test, err, os.Error.None) do return
-	dir, dir_err := os.make_directory_temp("", "trame-shutdown-preparation-", context.temp_allocator)
-	if !testing.expect_value(test, dir_err, os.Error.None) do return
-	defer _ = os.remove_all(dir)
-	marker := format.temp("{}/admitted", dir)
-	child, spawn_err := os.process_start({command = {exe, child_arg, marker},
-			env = {format.temp("{}={}", testing.TEST_FILTER_VARIABLE, test.name), child_env + "=1"}})
-	if !testing.expect_value(test, spawn_err, os.Error.None) do return
-	defer _ = os.process_close(&child)
-	result, wait_err := os.process_wait(&child, PREPARATION_CHILD_LIMIT)
-	if wait_err == .Timeout {
-		_    = os.process_kill(&child)
-		_, _ = os.process_wait(&child, PREPARATION_CHILD_LIMIT)
+	expect_shutdown_expiry(test, child_arg, child_env, child_limit, "The callback ran after preparation used the budget.")
+}
+
+@(test)
+shutdown_budget_covers_window_destruction_between_workers :: proc(test: ^testing.T) {
+	child_arg :: "--trame-shutdown-destroy"
+	child_env :: "TRAME_SHUTDOWN_DESTROY"
+	// The parent allows for process startup. A missing watchdog releases the hook before that limit.
+	destruction_limit :: time.Second
+	hook_limit :: 3 * destruction_limit
+	child_limit :: 3 * hook_limit
+	if len(os.args) == 3 && os.args[1] == child_arg && os.get_env(child_env, context.temp_allocator) == "1" {
+		// The smallest nonempty offscreen window runs the same destruction hook on every desktop.
+		window := open_window_offscreen("Shutdown", {1, 1})
+		if window == nil do os.exit(1)
+		_ = window_on_destroy(window, proc(_: ^Window, _: rawptr) {
+				if os.write_entire_file(os.args[2], nil) != .None do os.exit(1)
+				// A spurious futex wake must not release the destructor before the watchdog runs.
+				blocked: sync.Sema
+				_ = sync.sema_wait_with_timeout(&blocked, hook_limit)
+			}, nil)
+		mark :: proc(data: rawptr) { (^bool)(data)^ = true }
+		drained: bool
+		if !shutdown_begin(time.monotonic_advance(time.monotonic_now(), destruction_limit)) do os.exit(1)
+		defer shutdown_end()
+		if !run_shutdown(mark, &drained) || !drained do os.exit(1)
+		destroy_window(window)
+		os.exit(1)
 	}
-	if !testing.expect_value(test, wait_err, os.Error.None) do return
-	testing.expect(test, os.is_file(marker), "The callback ran after preparation used the budget.")
+
+	expect_shutdown_expiry(test, child_arg, child_env, child_limit, "The worker returned before the window entered its destruction hook.")
+}
+
+// Require the marker as well as the exit code: an earlier timeout cannot prove that the target phase ran.
+@(private = "file")
+expect_shutdown_expiry :: proc(test: ^testing.T, child_arg, child_env: string, child_limit: time.Duration, evidence: string) {
+	executable, error := os.executable_path(context.temp_allocator)
+	if !testing.expect_value(test, error, os.Error.None) do return
+	folder, create_error := os.make_directory_temp("", "trame-shutdown-", context.temp_allocator)
+	if !testing.expect_value(test, create_error, os.Error.None) do return
+	defer _ = os.remove_all(folder)
+	marker := format.temp("{}/entered", folder)
+	child, spawn_error := os.process_start({command = {executable, child_arg, marker},
+			env = {format.temp("{}={}", testing.TEST_FILTER_VARIABLE, test.name), format.temp("{}=1", child_env)}})
+	if !testing.expect_value(test, spawn_error, os.Error.None) do return
+	defer _ = os.process_close(&child)
+	result, wait_error := os.process_wait(&child, child_limit)
+	if wait_error == .Timeout {
+		_    = os.process_kill(&child)
+		_, _ = os.process_wait(&child, child_limit)
+	}
+	if !testing.expect_value(test, wait_error, os.Error.None) do return
+	testing.expect(test, os.is_file(marker), evidence)
 	testing.expect_value(test, result.exit_code, int(SHUTDOWN_TIMEOUT_EXIT))
+}
+
+@(test)
+shutdown_budget_survives_refusal_and_rejects_nesting :: proc(test: ^testing.T) {
+	// Both runs must finish within the test runner's normal allowance.
+	limit :: 5 * time.Second
+	deadline := time.monotonic_advance(time.monotonic_now(), limit)
+	testing.expect(test, !shutdown_begin(time.monotonic_now()))
+	if !testing.expect(test, shutdown_begin(deadline)) do return
+	{
+		defer shutdown_end()
+		outer := shutdown_scope
+		testing.expect(test, !shutdown_begin(deadline))
+		refuse :: proc(_: rawptr, _: proc(rawptr)) -> bool { return false }
+		count: int
+		work :: proc(data: rawptr) { (^int)(data)^ += 1 }
+		testing.expect(test, !shutdown_run(work, &count, limit, refuse))
+		// A shorter worker deadline has a separate pending watchdog. Its refusal must not disarm the outer one.
+		worker_limit :: time.Second
+		testing.expect(test, !shutdown_run(work, &count, worker_limit, refuse))
+		testing.expect_value(test, count, 0)
+		testing.expect(test, run_shutdown(work, &count))
+		testing.expect(test, run_shutdown(work, &count, limit))
+		testing.expect_value(test, count, 2)
+		testing.expect(test, shutdown_scope == outer && outer.deadline == deadline)
+		testing.expect_value(test, Shutdown_Phase(outer.phase.load(.Acquire)), Shutdown_Phase.Armed)
+	}
+	if testing.expect(test, shutdown_begin(deadline)) { shutdown_end() }
 }

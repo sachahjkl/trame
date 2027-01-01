@@ -27,9 +27,19 @@ Trame also returns `false` if the bound is negative or if it cannot prepare the 
 
 ## Deadline
 
-A zero bound lets the callback run without a deadline.
-If the bound is positive, Trame measures it from entry with a monotonic clock. The budget includes starting both threads.
-If Trame refuses the callback, it returns `false` even if preparation used the whole budget.
+For several phases, set one deadline with `time.monotonic_advance(time.monotonic_now(), budget)`.
+Call `platform.shutdown_begin(deadline)` on the main thread before any native cleanup.
+An active frame, a pump, an existing scope or an expired deadline prevents admission.
+If admission fails, Trame returns `false` and leaves the application in control.
+
+After admission, use `defer platform.shutdown_end()` in the same procedure.
+Keep this scope open through the last worker and the final native destructor.
+Between worker calls, the watchdog remains active even if a native window destructor blocks.
+If Trame refuses a worker, retry within the same deadline. A refusal leaves its callback data with the caller.
+
+With the default zero bound, `run_shutdown` inherits the scope's deadline. Outside a scope it waits without a deadline.
+If the bound is positive, Trame measures it from entry with a monotonic clock. The earlier deadline applies.
+The worker budget includes thread preparation. A refused worker cannot arm a separate watchdog.
 After admission, expiry ends the current process with code 124, the conventional `timeout` exit code.
 The watchdog runs independently of the event pump, so a blocked native callback cannot prevent the exit.
 This exit skips normal process cleanup.

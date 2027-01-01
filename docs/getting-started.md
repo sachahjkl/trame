@@ -176,9 +176,10 @@ Do not stop the chores when only one window closes.
 
 Use `host.host_close(h, bound)` after the frame loop and after direct producers stop.
 If retirement must wait, the main thread uses the shutdown pump even when another Host remains.
-A positive bound includes close preparation. After pump admission, expiry exits the process with code 124.
-Zero waits without a deadline. Offscreen tests on a worker can use zero to wait there.
-If the bound is negative or already expired, the pump refuses admission, or another Host prevents release, close returns false.
+A positive bound starts a shutdown scope before retirement and covers native destruction. After admission, expiry exits with code 124.
+Inside an application shutdown scope, use zero to inherit its deadline. Otherwise zero waits without a deadline.
+Offscreen tests on a worker can use zero to wait there.
+If the bound is negative, admission fails or another Host prevents release, close returns false.
 Keep the Host, its Shared, and callback data for a retry.
 
 At program shutdown, first end frames and begin closing on the interface thread. On macOS, close outstanding native panels
@@ -193,21 +194,23 @@ If it returns false, the worker did not run. Keep the data for a retry.
 A true result publishes the worker's results. Keep application success or failure in the callback data.
 
 A positive `bound` covers startup, worker execution and the native pump. If an admitted shutdown exceeds it, the process exits with code 124.
-A zero bound waits without a deadline. A negative bound refuses admission.
-Use one application shutdown budget across phases. Pass the time remaining to each call.
-If the native pump owns the deadline, use `ui.chores_stop(bound = 0)` in its worker to drain the pool under that deadline.
+A negative bound refuses admission. A zero bound inherits the application deadline, if one exists.
+For several phases, start one shutdown scope before closing panels or windows. End it after the last native call and worker.
+Use `ui.chores_stop(bound = 0)` in the worker to drain the pool under the same deadline.
 
-For example, call this on the main thread after the last frame and any native panel cleanup.
-It assumes one Host and no application post producers.
+For example, call this on the main thread after the last frame. Pass the same absolute deadline on each retry.
+It assumes one Host, no open panels and no application post producers.
 
 ```formula
-close_last_host :: proc(h: ^host.Host, bound: time.Duration) -> bool {
+close_last_host :: proc(h: ^host.Host, deadline: time.Monotonic_Instant) -> bool {
+	if !platform.shutdown_begin(deadline) do return false
+	defer platform.shutdown_end()
 	host.host_close_begin(h)
 	finish_work :: proc(data: rawptr) {
 		host.host_close_wait((^host.Host)(data))
 		_ = ui.chores_stop(bound = 0)
 	}
-	if !platform.run_shutdown(finish_work, h, bound) do return false
+	if !platform.run_shutdown(finish_work, h) do return false
 	host.host_close_finish(h)
 	return true
 }

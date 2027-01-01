@@ -3823,12 +3823,11 @@ parse_size :: proc(s: string) -> (sz: [2]int, ok: bool) {
 
 // Opens a Live Designer application instance (also callable by `tools/film` for headless recordings).
 open :: proc(o: Open_Options = {}) -> ^App {
-	failure_started: time.Monotonic_Instant
-	return open_app(o, &failure_started)
+	return open_app(o, false)
 }
 
 @(private = "file")
-open_app :: proc(o: Open_Options, failure_started: ^time.Monotonic_Instant) -> ^App {
+open_app :: proc(o: Open_Options, standalone: bool) -> ^App {
 	heap     := os.heap_allocator()
 	app, _   := memory.new(App, context.allocator)
 	app.start = o.start
@@ -3906,14 +3905,16 @@ open_app :: proc(o: Open_Options, failure_started: ^time.Monotonic_Instant) -> ^
 
 	platform.set_app_id(APP_NAME)
 	if !host.host_open(&app.main, &app.shared, { title = APP_TITLE, size = win_size, .headless, headless_gpu = o.gpu, integrated_title = !sys_title }, build, app) {
-		failure_started^ = time.monotonic_now()
-		shutdown_work(proc(data: rawptr) { _ = shell_stop((^App)(data)) }, app, failure_started^)
+		if standalone { begin_shutdown() }
+		defer if standalone { platform.shutdown_end() }
+		shutdown_work(proc(data: rawptr) { _ = shell_stop((^App)(data)) }, app)
 		shell_close(app)
 		collections.destroy(&app.code_spans)
 		collections.destroy(&app.preview_edits)
 		collections.destroy(&app.preview_areas)
 		collections.destroy(&app.actions_selected)
 		memory.free(app, context.allocator)
+		if standalone && o.start != nil { finish_program(o.start) }
 		return nil
 	}
 
@@ -3971,15 +3972,19 @@ frame :: proc(app: ^App) {
 
 // Give native cleanup and durable writes one budget without leaving a hung app after the window closes.
 @(private = "file") SHUTDOWN_BOUND :: 10 * time.Second
-// Match platform.run_shutdown when the budget expires between worker phases.
-@(private = "file") SHUTDOWN_TIMEOUT_EXIT :: 124
 
-// Each worker phase spends the time remaining in the application's shutdown budget.
 @(private = "file")
-shutdown_work :: proc(work: proc(data: rawptr), data: rawptr, started: time.Monotonic_Instant) {
-	remaining := SHUTDOWN_BOUND - time.monotonic_since(started)
-	if remaining <= 0 do os.exit(SHUTDOWN_TIMEOUT_EXIT)
-	if !platform.run_shutdown(work, data, remaining) {
+begin_shutdown :: proc() {
+	if !platform.shutdown_begin(time.monotonic_advance(time.monotonic_now(), SHUTDOWN_BOUND)) {
+		fmt.eprintln("Trame Live Designer: could not start the shutdown watchdog")
+		os.exit(1)
+	}
+}
+
+@(private = "file")
+shutdown_work :: proc(work: proc(data: rawptr), data: rawptr) {
+	// The standalone deadline takes precedence. An embedded Designer still bounds its own worker.
+	if !platform.run_shutdown(work, data, SHUTDOWN_BOUND) {
 		fmt.eprintln("Trame Live Designer: could not start the shutdown worker")
 		os.exit(1)
 	}
@@ -3988,11 +3993,11 @@ shutdown_work :: proc(work: proc(data: rawptr), data: rawptr, started: time.Mono
 // Closes an embedded Designer without stopping the embedding program's chores.
 close :: proc(app: ^App) {
 	if app == nil do return
-	_ = close_before_deadline(app, time.monotonic_now(), false)
+	_ = close_app(app, false)
 }
 
 @(private)
-close_before_deadline :: proc(app: ^App, started: time.Monotonic_Instant, drain_chores: bool) -> (prefs_saved: bool) {
+close_app :: proc(app: ^App, drain_chores: bool) -> (prefs_saved: bool) {
 	a := os.heap_allocator()
 	devtools.stop_begin(app.devtools, &app.main.state)
 	ui.task_cancel(&app.project_read)
@@ -4012,7 +4017,7 @@ close_before_deadline :: proc(app: ^App, started: time.Monotonic_Instant, drain_
 				os.exit(1)
 			}
 			host.host_close_wait(&work.app.main)
-		}, &work, started)
+		}, &work)
 
 	shell_close(app)
 	designer.project_destroy(&app.project)
@@ -4085,12 +4090,8 @@ run :: proc() {
 		context    = ctx
 		start_ptr  = &start
 	}
-	failure_started: time.Monotonic_Instant
-	app := open_app({args = os.args[1:], start = start_ptr}, &failure_started)
-	if app == nil {
-		if start_ptr != nil { finish_program(start_ptr, failure_started) }
-		os.exit(1)
-	}
+	app := open_app({args = os.args[1:], start = start_ptr}, true)
+	if app == nil do os.exit(1)
 	defer shutdown(app, start_ptr)
 
 	h := &app.main
@@ -4118,21 +4119,22 @@ run :: proc() {
 
 @(private)
 shutdown :: proc(app: ^App, start: ^host.Program_Start) {
-	started     := time.monotonic_now()
-	prefs_saved := close_before_deadline(app, started, true)
+	begin_shutdown()
+	defer platform.shutdown_end()
+	prefs_saved := close_app(app, true)
 	if start != nil {
 		start.restart = start.restart && prefs_saved
-		finish_program(start, started)
+		finish_program(start)
 	}
 }
 
 @(private = "file")
-finish_program :: proc(start: ^host.Program_Start, started: time.Monotonic_Instant) {
+finish_program :: proc(start: ^host.Program_Start) {
 	shutdown_work(proc(data: rawptr) {
 			start := (^host.Program_Start)(data)
 			worker_context       := context
 			worker_context.logger = start.logger
 			context = worker_context
 			host.program_end(start)
-		}, start, started)
+		}, start)
 }

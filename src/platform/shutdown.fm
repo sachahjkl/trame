@@ -25,15 +25,39 @@ Shutdown_Phase :: enum u32 { Pending, Armed, Finished, Expired }
 
 @(private)
 Shutdown_Watchdog :: struct {
-	phase:   sync.Futex,
-	owners:  Atomic(int),
-	started: time.Monotonic_Instant,
-	bound:   time.Duration,
+	phase:    sync.Futex,
+	owners:   Atomic(int),
+	deadline: time.Monotonic_Instant,
+	pumping:  bool, // Only the main thread can end the scope, outside a worker call.
+}
+
+// Keep the process deadline across native destructors without keeping a native event pump open.
+@(private, thread_local) shutdown_scope: ^Shutdown_Watchdog
+
+// Arm one process deadline before the first teardown operation. Pair each success with shutdown_end.
+shutdown_begin :: proc(deadline: time.Monotonic_Instant) -> bool {
+	if shutdown_scope != nil || !shutdown_enter() do return false
+	defer shutdown_leave()
+	if time.monotonic_now() >= deadline do return false
+	watchdog := shutdown_watchdog_start(deadline)
+	if watchdog == nil do return false
+	shutdown_scope = watchdog
+	shutdown_arm(watchdog)
+	return true
+}
+
+// Call on the main thread after the final native and worker phases have returned.
+shutdown_end :: proc() {
+	watchdog := shutdown_scope
+	assert(watchdog != nil && !watchdog.pumping, "platform: no completed shutdown scope on this thread")
+	shutdown_disarm(watchdog)
+	shutdown_scope = nil
+	shutdown_watchdog_stop(watchdog)
 }
 
 // Keep the native pump active while a detached worker finishes. Call after the main loop.
 // False leaves data with the caller for a retry. True publishes the worker's writes.
-// A positive bound includes preparation. After admission, expiry exits the process with code 124.
+// The earlier of the process and worker deadlines applies. After admission, expiry exits with code 124.
 run_shutdown :: proc(work: proc(data: rawptr), data: rawptr, bound: time.Duration = 0) -> bool {
 	return shutdown_run(work, data, bound, shutdown_start_worker)
 }
@@ -42,10 +66,20 @@ run_shutdown :: proc(work: proc(data: rawptr), data: rawptr, bound: time.Duratio
 shutdown_run :: proc(work: proc(data: rawptr), data: rawptr, bound: time.Duration, start: proc(data: rawptr, work: proc(rawptr)) -> bool,
 	clock: proc(data: rawptr) -> time.Monotonic_Instant = proc(_: rawptr) -> time.Monotonic_Instant { return time.monotonic_now() }) -> bool {
 	if bound < 0 || work == nil do return false
-	started: time.Monotonic_Instant
-	if bound > 0 { started = clock(data) }
+	deadline: time.Monotonic_Instant
+	if bound > 0 { deadline = time.monotonic_advance(clock(data), bound) }
 	if !shutdown_enter() do return false
 	defer shutdown_leave()
+
+	scope := shutdown_scope
+	if scope != nil {
+		shutdown_check_bound(scope)
+		scope.pumping = true
+	}
+	defer if scope != nil {
+		scope.pumping = false
+		shutdown_check_bound(scope)
+	}
 
 	job := memory.new(Shutdown_Job, os.heap_allocator()) or { return false }
 	#if target.OS != .Darwin {
@@ -57,45 +91,57 @@ shutdown_run :: proc(work: proc(data: rawptr), data: rawptr, bound: time.Duratio
 	job.owners.store(1, .Relaxed)
 	defer shutdown_job_release(job)
 
-	watchdog: ^Shutdown_Watchdog
-	if bound > 0 {
-		watchdog = memory.new(Shutdown_Watchdog, os.heap_allocator()) or { return false }
-		watchdog.started, watchdog.bound = started, bound
-		watchdog.owners.store(2, .Relaxed)
-		if !shutdown_start_worker(watchdog, shutdown_watch) {
-			memory.free(watchdog, os.heap_allocator())
-			return false
-		}
+	watchdog     := scope
+	own_deadline := bound > 0 && (scope == nil || deadline < scope.deadline)
+	if own_deadline {
+		watchdog = shutdown_watchdog_start(deadline)
+		if watchdog == nil do return false
 	}
-	defer if watchdog != nil {
-		sync.futex_signal(&watchdog.phase)
-		shutdown_watchdog_release(watchdog)
-	}
+	defer if own_deadline { shutdown_watchdog_stop(watchdog) }
 
 	job.owners.store(2, .Relaxed)
 	if !start(job, shutdown_worker) {
 		shutdown_job_release(job)
-		if watchdog != nil { watchdog.phase.store(u32(Shutdown_Phase.Finished), .Release) }
+		if own_deadline { watchdog.phase.store(u32(Shutdown_Phase.Finished), .Release) }
 		return false
 	}
-	if watchdog != nil {
-		// Arm only after admission, using the budget measured before preparation.
-		watchdog.phase.store(u32(Shutdown_Phase.Armed), .Release)
-		sync.futex_signal(&watchdog.phase)
-		shutdown_check_bound(watchdog)
-	}
+	if own_deadline { shutdown_arm(watchdog) }
 	if job.done.load(.Acquire) == 0 { shutdown_pump(job, watchdog) }
 
 	// An unexpected native wait failure cannot return while the callback still borrows data.
 	for job.done.load(.Acquire) == 0 { sync.futex_wait(&job.done, 0) }
 
-	if watchdog != nil { shutdown_disarm(watchdog) }
+	if own_deadline { shutdown_disarm(watchdog) }
 	return true
+}
+
+@(private = "file")
+shutdown_watchdog_start :: proc(deadline: time.Monotonic_Instant) -> ^Shutdown_Watchdog {
+	watchdog         := memory.new(Shutdown_Watchdog, os.heap_allocator()) or { return nil }
+	watchdog.deadline = deadline
+	// The caller and the detached watchdog each retain the phase word until their final signal or wait.
+	watchdog.owners.store(2, .Relaxed)
+	if shutdown_start_worker(watchdog, shutdown_watch) do return watchdog
+	memory.free(watchdog, os.heap_allocator())
+	return nil
+}
+
+@(private = "file")
+shutdown_watchdog_stop :: proc(watchdog: ^Shutdown_Watchdog) {
+	sync.futex_signal(&watchdog.phase)
+	shutdown_watchdog_release(watchdog)
+}
+
+@(private = "file")
+shutdown_arm :: proc(watchdog: ^Shutdown_Watchdog) {
+	watchdog.phase.store(u32(Shutdown_Phase.Armed), .Release)
+	sync.futex_signal(&watchdog.phase)
+	shutdown_check_bound(watchdog)
 }
 
 @(private)
 shutdown_check_bound :: proc(watchdog: ^Shutdown_Watchdog) {
-	if time.monotonic_since(watchdog.started) >= watchdog.bound do shutdown_exit()
+	if time.monotonic_now() >= watchdog.deadline do shutdown_exit()
 }
 
 @(private)
@@ -123,7 +169,7 @@ shutdown_watch :: proc(data: rawptr) {
 		case .Pending:
 			sync.futex_wait(&watchdog.phase, u32(phase))
 		case .Armed:
-			remaining := watchdog.bound - time.monotonic_since(watchdog.started)
+			remaining := time.monotonic_diff(time.monotonic_now(), watchdog.deadline)
 			if remaining <= 0 {
 				shutdown_expire(watchdog)
 				return

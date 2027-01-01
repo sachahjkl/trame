@@ -107,7 +107,8 @@ Keep the window and application data alive until the worker returns. Destroy the
 The updater stops delivering window wakes before teardown. Its detached network worker does not use the program logger.
 The standalone app ends the program session after it releases the Designer instance.
 It relaunches only if the user requested a restart and the final preference save succeeded.
-Both worker phases use the time left in one application deadline.
+The standalone app arms its shutdown watchdog before detaching the interface. It covers both worker phases
+and native destruction between them. An embedded Designer leaves the process deadline to its owner.
 
 ### Layer 6: Node-based Actions workflow definer (`actions.fm`)
 

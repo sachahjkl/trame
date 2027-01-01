@@ -20,10 +20,11 @@ post producers before it checks `host_close_ready`. It keeps the Host and its ca
 Use the application's existing deadline and native completion pump. Keep the Shared's retirement list
 exclusive to the worker until it returns, then finish the Hosts on the interface thread.
 The `host_close` shortcut is for the end of the frame loop. On the main thread, it uses the program's shutdown
-pump whenever retirement needs to wait, even if another Host remains. A positive bound includes close preparation.
-Only the pump watchdog handles expiry after admission. Zero leaves the wait unbounded.
+pump whenever retirement needs to wait, even if another Host remains. A positive bound admits one shutdown
+scope before close preparation. Keep the watchdog armed through native window destruction even when no borrow remains.
+Inside an application shutdown scope, use the default bound to inherit its deadline.
 
-An invalid or expired budget, refused pump admission or another Host that blocks final release leaves the Host
+An invalid budget, refused admission or another Host that blocks final release leaves the Host
 available for retry. Keep its storage, callback data and shared resources until close succeeds. Offscreen tests on
 a worker can wait directly with an unbounded close. They cannot start the main thread's pump.
 While the pump runs, the shortcut refuses another close on the same Shared. The shutdown worker owns the
