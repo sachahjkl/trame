@@ -1,0 +1,89 @@
+#+build windows
+#module font_memory_test
+
+#import "std:memory"
+#import "std:testing"
+#import "trame:font"
+
+// A typical editor font size in pixels.
+@(private = "file") PREVIEW_SIZE :: 16
+
+@(private = "file", nonblocking)
+preview :: proc(s: ^font.State, face: font.Font_Id, text: string) -> (font.Shaped, bool) {
+	return font.shape_memory(s, face, PREVIEW_SIZE, text, context.temp_allocator)
+}
+
+@(test)
+dwrite_preview_uses_resident_glyph_indices :: proc(t: ^testing.T) {
+	s := memory.new(font.State) or { testing.fail_now(t, "allocate font state"); return }
+	defer memory.free(s)
+	settings        := font.DEFAULT_SETTINGS
+	settings.backend = .Dwrite
+	font.init(s, settings)
+	defer font.destroy(s)
+	face, loaded := font.load_embedded(s, font.FALLBACK_UI_DATA)
+	if !testing.expect(t, loaded) do return
+
+	// A cold non-ASCII letter exercises coverage and script analysis on the old path.
+	PREFIX :: "a"
+	ACCENT :: "é"
+	SUFFIX :: "b"
+	TEXT :: PREFIX + ACCENT + SUFFIX
+	LETTER_COUNT :: 3
+	start      := len(PREFIX)
+	end        := len(PREFIX + ACCENT)
+	shaped, ok := preview(s, face, TEXT)
+	if !testing.expect(t, ok && len(shaped.glyphs) == LETTER_COUNT && len(shaped.clusters) == LETTER_COUNT, "one glyph and cluster per letter") do return
+	exact   := font.shape(s, face, PREVIEW_SIZE, TEXT, allocator = context.temp_allocator)
+	accent  := shaped.glyphs[1]
+	cluster := shaped.clusters[1]
+	if !testing.expect(t, len(exact.glyphs) == len(shaped.glyphs)) do return
+	testing.expect(t, accent.face == face && accent.id == exact.glyphs[1].id && accent.id != 0)
+	testing.expect(t, accent.advance > 0 && accent.cluster == i32(start))
+	testing.expect(t, cluster.start == i32(start) && cluster.end == i32(end))
+	testing.expect_value(t, shaped.width, shaped.glyphs[2].x + shaped.glyphs[2].advance)
+	testing.expect_value(t, font.caret_x(shaped, TEXT, end), shaped.glyphs[2].x)
+	testing.expect_value(t, font.hit_index(shaped, TEXT, cluster.x1), end)
+	spans := font.selection_spans(shaped, TEXT, start, end)
+	if testing.expect(t, len(spans) == 1) { testing.expect_value(t, spans[0], [2]f32 { cluster.x0, cluster.x1 }) }
+
+	// A combining mark keeps the preceding letter's byte range. A tab uses the space glyph and the normal tab advance.
+	GRAPHEME :: "e\u0301"
+	combined, combined_ok := preview(s, face, GRAPHEME + "\t")
+	blank, blank_ok       := preview(s, face, " ")
+	if !testing.expect(t, combined_ok && blank_ok && len(combined.clusters) == 2 && len(blank.glyphs) == 1) do return
+	testing.expect_value(t, combined.clusters[0].end, i32(len(GRAPHEME)))
+	testing.expect_value(t, font.hit_index(combined, GRAPHEME + "\t", combined.clusters[0].x1), len(GRAPHEME))
+	last := combined.glyphs[len(combined.glyphs) - 1]
+	testing.expect_value(t, last.id, blank.glyphs[0].id)
+	testing.expect_value(t, last.advance, font.TAB_SPACES * blank.width)
+
+	// Bidi text must keep estimated clusters until the worker has its visual order.
+	_, bidi_ok := preview(s, face, "aא")
+	testing.expect(t, !bidi_ok)
+
+	// This variable face has TrueType outlines, but the parser cannot adjust metrics by axis.
+	variable, variable_loaded := font.load_embedded(s, font.FALLBACK_MONO_DATA)
+	if !testing.expect(t, variable_loaded) do return
+	_, variable_ok := preview(s, variable, TEXT)
+	testing.expect(t, !variable_ok)
+}
+
+@(test)
+dwrite_preview_does_not_shape_with_com :: proc(t: ^testing.T) {
+	s := memory.new(font.State) or { testing.fail_now(t, "allocate font state"); return }
+	defer memory.free(s)
+	settings        := font.DEFAULT_SETTINGS
+	settings.backend = .Dwrite
+	font.init(s, settings)
+	defer font.destroy(s)
+	face, loaded := font.load_embedded(s, font.FALLBACK_UI_DATA)
+	if !testing.expect(t, loaded) do return
+
+	// A worker shape warms coverage for each letter. The guarded call then reaches GetGlyphs on the old path.
+	TEXT :: "office"
+	exact := font.shape(s, face, PREVIEW_SIZE, TEXT, allocator = context.temp_allocator)
+	if !testing.expect(t, len(exact.glyphs) > 0) do return
+	shaped, ok := preview(s, face, TEXT)
+	testing.expect(t, ok && len(shaped.glyphs) == len(TEXT), "use nominal glyphs without applying the fi ligature")
+}

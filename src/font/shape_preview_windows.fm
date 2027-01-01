@@ -1,0 +1,61 @@
+#+build windows
+#module font
+
+#import "std:collections"
+sfnt :: #import "std:media/font"
+#import "std:text/utf8"
+
+@(private)
+preview_font_parse :: proc(data: []byte) -> sfnt.Font_Face {
+	// The parser reads base metrics. It does not apply OpenType variation deltas.
+	VARIATIONS_TAG :: #run sfnt.font_make_tag('f', 'v', 'a', 'r')
+	face := sfnt.font_parse(data) or { return {} }
+	if _, variable := sfnt.font_find_table(data, VARIATIONS_TAG); variable do return {}
+	return face
+}
+
+@(private)
+shape_resident :: proc(s: ^State, id: Font_Id, size: f32, text: string, allocator: Allocator) -> (shaped: Shaped, ok: bool) {
+	face := face_ptr(s, id)
+	if face == nil || face.preview.units_per_em == 0 do return {}, false
+	if len(text) == 0 || size <= 0 do return {}, true
+	// Let the worker resolve visual order. Until then, the caller keeps its estimated clusters.
+	if maybe_rtl(text) do return {}, false
+
+	glyphs   := collections.array_make(Glyph_Pos, len(text), allocator)
+	clusters := collections.array_make(Cluster, len(text), allocator)
+	defer if !ok {
+		collections.destroy(&glyphs)
+		collections.destroy(&clusters)
+	}
+	if glyphs.capacity < len(text) || clusters.capacity < len(text) do return {}, false
+	scale    := size / f32(face.preview.units_per_em)
+	iterator := utf8.decode_grapheme_iterator_make(text)
+	pen: f32
+
+	for {
+		piece, grapheme := utf8.decode_grapheme_iterate(&iterator) or_break
+		start := i32(grapheme.byte_index)
+		left  := pen
+
+		for character in piece {
+			// The worker will resolve presentation and joining. These characters have no visible glyph of their own.
+			if character == CP_ZWJ || character == CP_ZWNJ ||
+			(character >= CP_VS_FIRST && character <= CP_VS_LAST) ||
+			(character >= CP_VS_SUPP_FIRST && character <= CP_VS_SUPP_LAST) ||
+			(character >= CP_TAG_FIRST && character <= CP_TAG_LAST) do continue
+			tab       := character == '\t'
+			codepoint := tab ?u32(' '): u32(character)
+			glyph     := sfnt.glyph_index(&face.preview, codepoint)
+			metrics   := sfnt.glyph_metrics(&face.preview, glyph) or { return {}, false }
+			advance   := f32(metrics.advance_width) * scale
+			if tab { advance *= TAB_SPACES }
+			_    = collections.append(&glyphs, {face = id, id = glyph, x = pen, .advance, cluster = start})
+			pen += advance
+		}
+
+		_ = collections.append(&clusters, {.start, end = start + i32(len(piece)), x0 = left, x1 = pen})
+	}
+
+	return {glyphs = collections.to_slice(&glyphs), clusters = collections.to_slice(&clusters), width = pen}, true
+}

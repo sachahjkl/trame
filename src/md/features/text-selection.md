@@ -23,6 +23,13 @@ when the font source changes, for example when a face in a cascade is unloaded.
 DirectWrite also runs shaping and line-break analysis on a worker. Until its result arrives, use estimated advances
 and preserve grapheme boundaries for carets. A line-break result invalidates provisional wrapping.
 
+An editable field can paint a provisional DirectWrite line from a resident TrueType face. Parse the font at face
+creation. The parsed tables borrow the bytes the face already owns. The build reads nominal glyphs and advances
+from those tables, with UTF-8 grapheme clusters for carets and selection. It does not enter the text analyzer.
+Only a single static TrueType face without simulations is eligible. An ineligible face uses the resident Roboto face.
+The parser rejects collections and fonts without TrueType outlines. Text that needs bidi analysis keeps its estimated clusters.
+The exact result still comes from the worker, including script analysis, substitutions and system fallback.
+
 With native shaping on Windows, only system font fallback needs DirectWrite for missing characters.
 Keep its answer for a short UTF-16 span, including missing faces. A following key can then reuse the
 same symbol without another provisional line break. Cache complete spans because variation selectors
