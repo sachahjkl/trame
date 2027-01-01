@@ -1,0 +1,118 @@
+#+build linux
+#module platform
+
+#import "std:memory"
+#import "std:sys/linux"
+#import "std:testing"
+
+// Offscreen delivery needs a nonempty client area without a desktop connection.
+@(private = "file") WAKE_TEST_SIZE :: [16, 16]
+// All signals precede their waits. A lost signal must fail the test without hanging it.
+@(private = "file") WAKE_TEST_TIMEOUT_MS :: 200
+
+@(test)
+wake_target_linux_offscreen_delivery :: proc(t: ^testing.T) {
+	first := open_window_offscreen("First offscreen window", WAKE_TEST_SIZE)
+	if !testing.expect(t, first != nil) do return
+	defer destroy_window(first)
+	second := open_window_offscreen("Second offscreen window", WAKE_TEST_SIZE)
+	if !testing.expect(t, second != nil) do return
+	defer destroy_window(second)
+	target := wake_target_acquire(second)
+	if !testing.expect(t, target != nil) do return
+	defer wake_target_release(target)
+
+	wake_target_signal(target)
+	testing.expect(t, events_waiting(second))
+	testing.expect(t, !events_waiting(first))
+	_ = poll_events(first, false)
+	testing.expect(t, !take_wake(first))
+	wait_event(second, WAKE_TEST_TIMEOUT_MS)
+	_ = poll_events(second, true, WAKE_TEST_TIMEOUT_MS)
+	testing.expect(t, take_wake(second))
+	testing.expect(t, !take_wake(second))
+	testing.expect(t, !events_waiting(second))
+
+	wake(second)
+	wake(second)
+	_ = poll_events(second, true, WAKE_TEST_TIMEOUT_MS)
+	testing.expect(t, take_wake(second))
+	testing.expect(t, !take_wake(second))
+
+	handle := wake_handle(second)
+	if !testing.expect(t, handle != nil) do return
+	wake_signal(handle)
+	testing.expect(t, wait_handle(first, handle, WAKE_TEST_TIMEOUT_MS))
+	_ = poll_events(second, false)
+	testing.expect(t, take_wake(second))
+	testing.expect(t, !take_wake(second))
+	inject_event(second, {kind = .Close})
+	testing.expect(t, wait_handle(first, handle, WAKE_TEST_TIMEOUT_MS))
+	testing.expect_value(t, len(poll_events(second, true, WAKE_TEST_TIMEOUT_MS)), 1)
+	testing.expect(t, !take_wake(second))
+}
+
+@(test)
+wake_target_linux_shared_wait_and_retirement :: proc(t: ^testing.T) {
+	first, second: Window
+	if !testing.expect(t, wake_target_acquire(&first) == nil) do return
+	_, stdin_error := linux.fcntl_getfl(0, linux.F_GETFL)
+	if !testing.expect(t, wake_target_prepare(&first)) do return
+	defer wake_target_close_window(&first)
+	if !testing.expect(t, wake_target_prepare(&second)) do return
+	defer wake_target_close_window(&second)
+	descriptor := wake_fd(&first)
+	if stdin_error != .NONE { testing.expect_value(t, descriptor, 0) }
+	testing.expect_value(t, wake_fd(&second), descriptor)
+	target := wake_target_acquire(&second)
+	if !testing.expect(t, target != nil) do return
+	defer if target != nil { wake_target_release(target) }
+
+	wake_target_signal(target)
+	testing.expect(t, poll_fd_wait(descriptor, 0) > 0)
+	_ = poll_events(&first, false)
+	testing.expect_value(t, poll_fd_wait(descriptor, 0), 0)
+	testing.expect(t, !take_wake(&first))
+	testing.expect(t, wait_is_over(&second))
+	_ = poll_events(&second, true, WAKE_TEST_TIMEOUT_MS)
+	testing.expect(t, take_wake(&second))
+	testing.expect(t, !take_wake(&second))
+
+	wake_target_close_window(&second)
+	wake_target_signal(target)
+	testing.expect_value(t, poll_fd_wait(descriptor, 0), 0)
+	wake_target_close_window(&first)
+	_, retained := linux.fcntl_getfl(descriptor, linux.F_GETFL)
+	testing.expect(t, retained == .NONE)
+	testing.expect_value(t, wake_fd(&first), -1)
+	if !testing.expect(t, wake_target_prepare(&first)) do return
+	testing.expect(t, wake_fd(&first) != descriptor)
+	wake_target_signal(target)
+	testing.expect_value(t, poll_fd_wait(wake_fd(&first), 0), 0)
+	wake_target_release(target)
+	target     = nil
+	_, closed := linux.fcntl_getfl(descriptor, linux.F_GETFL)
+	testing.expect(t, closed != .NONE)
+}
+
+@(test)
+wake_target_linux_window_allocation_refusal :: proc(t: ^testing.T) {
+	refuse :: proc(_: rawptr, _: memory.Allocator_Mode, _: int, _: int, _: rawptr, _: int, _: Source_Place) -> ([]u8, memory.Allocator_Error) {
+		return nil, .Out_Of_Memory
+	}
+	keeper := open_window_offscreen("Keep the clipboard reserved", WAKE_TEST_SIZE)
+	if !testing.expect(t, keeper != nil) do return
+	defer destroy_window(keeper)
+	push_context (allocator = Allocator { procedure = rawptr(refuse) }) {
+		refused := open_window_offscreen("Refused wake window", WAKE_TEST_SIZE)
+		testing.expect(t, refused == nil)
+		if refused != nil do destroy_window(refused)
+	}
+
+	window := open_window_offscreen("Retry after refusal", WAKE_TEST_SIZE)
+	if !testing.expect(t, window != nil) do return
+	defer destroy_window(window)
+	wake(window)
+	_ = poll_events(window, true, WAKE_TEST_TIMEOUT_MS)
+	testing.expect(t, take_wake(window))
+}

@@ -17,29 +17,37 @@ Keep the data and anything it borrows valid until the call returns. Keep window 
 
 The platform can finish native work while the callback runs. Trame does not call `on_frame` or `ui.build`.
 On macOS, the pump does not start new native file or print panels. Close or discard outstanding requests before the call.
-Closing or destroying an AppKit window invalidates its panel ownership. Hiding a window keeps that ownership.
+A Close request invalidates the window's panel ownership and cancels outstanding requests immediately.
+After the client receives Close, its next poll of that window can dismiss the native sheet.
+Call `platform.darwin_close_panels(w)` after arming the watchdog to dismiss the sheet explicitly, even after Close invalidates ownership.
+Destroying the window or calling `cancel_close(w)` also dismisses the sheet. Hiding a window keeps its panel ownership.
 
 A `true` result means the callback returned and the calling thread can see its writes.
 Record the application's result separately. A `false` result means the callback did not run.
 Trame returns `false` for a nil callback or a call from another thread.
-An active frame, a native pump or a shutdown in progress also prevents admission.
-Trame also returns `false` if the bound is negative or if it cannot prepare the wait or start a worker.
+An active frame, a native pump or a shutdown phase in progress also prevents admission. A native or scripted drag counts as a pump.
+Trame also returns `false` if the bound is negative or if it cannot prepare resources for the call.
 
 ## Deadline
 
 For several phases, set one deadline with `time.monotonic_advance(time.monotonic_now(), budget)`.
 Call `platform.shutdown_begin(deadline)` on the main thread before any native cleanup.
 An active frame, a pump, an existing scope or an expired deadline prevents admission.
-If admission fails, Trame returns `false` and leaves the application in control.
+Trame reserves the worker and any native completion event before it admits the scope.
+If admission fails, Trame returns `false`. Keep the windows and their data for another attempt.
 
 After admission, use `defer platform.shutdown_end()` in the same procedure.
 Keep this scope open through the last worker and the final native destructor.
+Trame defers paint and resize frames until the scope ends, including between worker calls.
+End the scope from the caller outside a frame or pump. A callback in the pump cannot end it.
 Between worker calls, the watchdog remains active even if a native window destructor blocks.
-If Trame refuses a worker, retry within the same deadline. A refusal leaves its callback data with the caller.
+Every worker phase uses the reserved resources, including after the last window is destroyed.
+A shorter bound can require a separate watchdog. If that watchdog cannot start, retry within the same scope.
+Every refusal leaves its callback data with the caller.
 
 With the default zero bound, `run_shutdown` inherits the scope's deadline. Outside a scope it waits without a deadline.
 If the bound is positive, Trame measures it from entry with a monotonic clock. The earlier deadline applies.
-The worker budget includes thread preparation. A refused worker cannot arm a separate watchdog.
+The worker budget includes thread preparation. Trame arms a separate watchdog only after preparation succeeds and before the callback can start.
 After admission, expiry ends the current process with code 124, the conventional `timeout` exit code.
 The watchdog runs independently of the event pump, so a blocked native callback cannot prevent the exit.
 This exit skips normal process cleanup.
@@ -49,6 +57,7 @@ This exit skips normal process cleanup.
 After the last frame, call `platform.wait_for_shutdown(event, deadline)` on the main thread.
 It pumps Win32 messages until the caller's event signals or the monotonic deadline expires.
 It returns `Completed`, `Timed_Out` or `Failed`. It restores the first `WM_QUIT` and its exit code.
+If a native callback calls `wait_handle` during shutdown, that wait leaves the message queue alone.
 It never terminates the process. Keep the handle alive until every producer has finished, even after a timeout.
 Trame does not close the handle.
 

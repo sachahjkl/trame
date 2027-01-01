@@ -12,8 +12,12 @@ base :: #import "../base"
 Shutdown_Message_Probe :: struct {
 	delivered: sync.Futex,
 	frames:    int,
-	nested, answered: bool,
+	event:     win.HANDLE,
+	nested, answered, handle_ready, ended_scope, frame_admitted: bool,
 }
+
+// Distinguish the handler's quit from the watchdog exit code.
+@(private = "file") SHUTDOWN_MESSAGE_QUIT_CODE :: 73
 
 @(private = "file")
 shutdown_message_proc :: proc "system" (window: win.HWND, message: win.UINT, param: win.WPARAM, data: win.LPARAM) -> win.LRESULT {
@@ -23,6 +27,13 @@ shutdown_message_proc :: proc "system" (window: win.HWND, message: win.UINT, par
 		state       := (^Window)(uintptr(win.GetWindowLongPtrW(window, win.GWLP_USERDATA)))
 		probe       := (^Shutdown_Message_Probe)(state.user)
 		probe.nested = run_shutdown(proc(_: rawptr) {}, nil)
+		shutdown_end()
+		probe.ended_scope    = shutdown_scope.job == nil
+		token, admitted     := frame_gate_begin(frame_gate(), .Light)
+		probe.frame_admitted = admitted
+		frame_gate_end(frame_gate(), token)
+		win.PostQuitMessage(SHUTDOWN_MESSAGE_QUIT_CODE)
+		probe.handle_ready = wait_handle(state, probe.event)
 		// Check paint suppression before allowing the worker to signal completion.
 		_ = win.SendMessageW(window, win.WM_PAINT, 0, 0)
 		probe.delivered.store(1, .Release)
@@ -34,11 +45,19 @@ shutdown_message_proc :: proc "system" (window: win.HWND, message: win.UINT, par
 
 @(test)
 shutdown_windows_dispatches_messages_without_painting :: proc(test: ^testing.T) {
-	probe: Shutdown_Message_Probe
+	event := win.CreateEventW(nil, true, true, nil)
+	if !testing.expect(test, event != nil) do return
+	defer _ = win.CloseHandle(event)
+	probe := Shutdown_Message_Probe {.event}
 	// Give the synthetic paint a nonempty client area.
 	client_side :: 128
 	state := Window {user = &probe, size = {client_side, client_side},
-		on_frame = proc(user: rawptr) { (^Shutdown_Message_Probe)(user).frames += 1 } }
+		on_frame = proc(user: rawptr) {
+			probe        := (^Shutdown_Message_Probe)(user)
+			probe.frames += 1
+			// This callback draws without starting its own frame gate.
+			probe.nested = run_shutdown(proc(_: rawptr) {}, nil)
+		}}
 	name     := base.utf8_to_wstring("trame_shutdown_test", context.temp_allocator)
 	instance := win.HINSTANCE(win.GetModuleHandleW(nil))
 	class := win.WNDCLASSEXW {cbSize = size_of(win.WNDCLASSEXW),
@@ -52,14 +71,36 @@ shutdown_windows_dispatches_messages_without_painting :: proc(test: ^testing.T) 
 		_ = win.DestroyWindow(window)
 	}
 	_ = win.SetWindowLongPtrW(window, win.GWLP_USERDATA, win.LONG_PTR(uintptr(&state)))
-	if !testing.expect(test, bool(win.PostMessageW(window, win.WM_APP, 0, 0))) do return
-	if !testing.expect(test, run_shutdown(proc(data: rawptr) {
-				probe := (^Shutdown_Message_Probe)(data)
-				_      = sync.futex_wait_with_timeout(&probe.delivered, 0, SHUTDOWN_TEST_LIMIT)
-				probe.answered = probe.delivered.load(.Acquire) != 0
-			}, &probe, 2 * SHUTDOWN_TEST_LIMIT)) do return
-	testing.expect(test, probe.answered && !probe.nested && state.paint_requested)
-	testing.expect_value(test, probe.frames, 0)
+	// Allow one native reply and finish before the shared watchdog.
+	deadline := time.monotonic_advance(time.monotonic_now(), 2 * SHUTDOWN_TEST_LIMIT)
+	{
+		if !testing.expect(test, shutdown_begin(deadline)) do return
+		defer shutdown_end()
+		if !testing.expect(test, run_shutdown(proc(_: rawptr) {}, nil)) do return
+		// Native teardown can send a paint when neither phase owns the pump.
+		_ = win.SendMessageW(window, win.WM_PAINT, 0, 0)
+		testing.expect(test, state.paint_requested)
+		testing.expect_value(test, probe.frames, 0)
+		// The phase must dispatch WM_APP even when a previous completion wake is already pending.
+		shutdown_event_signal(shutdown_scope.job.event)
+		if !testing.expect(test, bool(win.PostMessageW(window, win.WM_APP, 0, 0))) do return
+		if !testing.expect(test, run_shutdown(proc(data: rawptr) {
+					probe         := (^Shutdown_Message_Probe)(data)
+					probe.answered = shutdown_test_wait_delivered(&probe.delivered)
+				}, &probe)) do return
+		testing.expect(test, probe.answered && probe.handle_ready && !probe.nested && !probe.ended_scope && !probe.frame_admitted)
+		testing.expect(test, !state.keep_events, "the handle wait left the input batch alone")
+		testing.expect_value(test, probe.frames, 0)
+		message: win.MSG
+		if testing.expect(test, bool(win.PeekMessageW(&message, nil, win.WM_QUIT, win.WM_QUIT, win.PM_REMOVE))) {
+			testing.expect_value(test, i32(message.wParam), SHUTDOWN_MESSAGE_QUIT_CODE)
+		}
+	}
+	testing.expect(test, take_paint_request(&state))
+	testing.expect(test, !take_paint_request(&state))
+	_ = win.SendMessageW(window, win.WM_PAINT, 0, 0)
+	testing.expect_value(test, probe.frames, 1)
+	testing.expect(test, !probe.nested)
 }
 
 @(test)

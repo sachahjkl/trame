@@ -40,6 +40,106 @@ darwin_file_dialog_owner_lifetime :: proc(t: ^testing.T) {
 	testing.expect_value(t, darwin_file_panel_owner_status(after), Darwin_File_Panel_Owner_Status.Gone)
 }
 
+// Panel tests need a real event queue but only a small offscreen client area.
+@(private = "file") PANEL_OWNER_SIZE :: [80, 60]
+
+@(test)
+darwin_file_panel_retirement_waits_for_the_owners_next_poll :: proc(t: ^testing.T) {
+	first := open_window_offscreen("First panel owner", PANEL_OWNER_SIZE)
+	last  := open_window_offscreen("Last panel owner", PANEL_OWNER_SIZE)
+	defer destroy_window(first)
+	defer destroy_window(last)
+	if !testing.expect(t, first != nil && last != nil && darwin_panels.active == nil) do return
+	darwin_panel_register_owner(first)
+	darwin_panel_register_owner(last)
+	registration := last.panel_id
+
+	waiter: Darwin_Panel_Waiter
+	request := memory.new(Darwin_Panel_Request, os.heap_allocator()) or { testing.expect(t, false); return }
+	request^ = {waiter = &waiter, handling_panel = true}
+	darwin_panels.active = request
+	defer {
+		request.handling_panel = false
+		darwin_panel_finish(request, {status = .Cancelled})
+	}
+
+	// The panel has no owner. Only revoking the last owner retires it.
+	darwin_request_close(first)
+	_ = poll_events(first, false)
+	_ = poll_events(first, false)
+	testing.expect(t, waiter.done.load(.Acquire) == 0 && !request.cancelled)
+	darwin_request_close(last)
+	testing.expect_value(t, last.panel_id, u64(0))
+	testing.expect_value(t, waiter.done.load(.Acquire), u32(1))
+	testing.expect_value(t, waiter.result.status, Dialog_Status.Cancelled)
+	testing.expect(t, request.retired_owner == registration && !request.retire_native)
+
+	events := poll_events(last, false)
+	testing.expect(t, len(events) == 1 && events[0].kind == .Close)
+	_ = poll_events(first, false)
+	testing.expect(t, request.retired_owner == registration && !request.retire_native)
+	_ = poll_events(last, false)
+	testing.expect(t, request.retired_owner == 0 && request.retire_native)
+}
+
+@(test)
+darwin_file_panel_native_reply_can_precede_explicit_retirement :: proc(t: ^testing.T) {
+	selected_filter :: 3 // A default reply cannot satisfy the result check.
+	owner := open_window_offscreen("Panel reply owner", PANEL_OWNER_SIZE)
+	defer destroy_window(owner)
+	if !testing.expect(t, owner != nil && darwin_panels.active == nil) do return
+	darwin_panel_register_owner(owner)
+
+	waiter: Darwin_Panel_Waiter
+	request := memory.new(Darwin_Panel_Request, os.heap_allocator()) or { testing.expect(t, false); return }
+	request^ = {options = {.owner}, waiter = &waiter, filter = selected_filter}
+	darwin_panels.active = request
+	darwin_request_close(owner)
+	darwin_panel_finish(request, {status = .Cancelled})
+
+	// A later explicit retirement must not act on a different request.
+	other := memory.new(Darwin_Panel_Request, os.heap_allocator()) or { testing.expect(t, false); return }
+	darwin_panels.active = other
+	defer darwin_panel_finish(other, { status = .Cancelled })
+	darwin_close_panels(owner)
+	testing.expect(t, darwin_panels.active == other && !other.cancelled && !other.retire_native)
+	testing.expect_value(t, waiter.result.filter, selected_filter)
+	testing.expect_value(t, waiter.done.load(.Acquire), u32(1))
+}
+
+@(test)
+darwin_file_panel_explicit_close_allows_synchronous_completion :: proc(t: ^testing.T) {
+	selected_filter :: 4 // A second cancellation must not replace the first reply.
+	owner := open_window_offscreen("Synchronous panel reply", PANEL_OWNER_SIZE)
+	defer destroy_window(owner)
+	if !testing.expect(t, owner != nil && darwin_panels.active == nil) do return
+	darwin_panel_register_owner(owner)
+
+	cancel :: proc "c" (_: rawptr, _: rawptr, _: rawptr) {
+		context = {}
+		if request := darwin_panel_active(); request != nil do darwin_panel_finish(request, { status = .Cancelled })
+	}
+	class := objc_allocateClassPair(darwin_class("NSObject"), "TrameTestSynchronousPanel", 0)
+	if !testing.expect(t, class != nil) do return
+	defer objc_disposeClassPair(class)
+	if !testing.expect(t, darwin_method(class, "cancel:", rawptr(cancel), "v@:@")) do return
+	objc_registerClassPair(class)
+	panel := darwin_object(class, darwin_sel("new"))
+	if !testing.expect(t, panel != nil) do return
+	defer darwin_release(panel)
+
+	waiter: Darwin_Panel_Waiter
+	request := memory.new(Darwin_Panel_Request, os.heap_allocator()) or { testing.expect(t, false); return }
+	request^ = {options = {.owner}, waiter = &waiter, panel = darwin_retain(panel), filter = selected_filter}
+	darwin_panels.active = request
+	defer if darwin_panels.active == request do darwin_panel_finish(request, { status = .Cancelled })
+	darwin_request_close(owner)
+	testing.expect(t, darwin_panels.active == request && waiter.done.load(.Acquire) == 1)
+	darwin_close_panels(owner)
+	testing.expect(t, darwin_panels.active == nil)
+	testing.expect_value(t, waiter.result.filter, selected_filter)
+}
+
 @(test)
 darwin_file_dialog_late_panel_response :: proc(t: ^testing.T) {
 	if !testing.expect(t, darwin_panel_active() == nil) do return
@@ -287,14 +387,20 @@ darwin_file_dialog_late_panel_response :: proc(t: ^testing.T) {
 			if reopened && visible {
 				darwin_set_object(panel, darwin_sel("cancel:"), nil)
 			} else {
-				request_close(owner)
+				testing.expect(t, !darwin_bool_object(owner.delegate, darwin_sel("windowShouldClose:"), owner.window))
+				if visible {
+					testing.expect_value(t, darwin_object(owner.window, darwin_sel("attachedSheet")), panel)
+				}
 				close := false
 
 				for event in poll_events(owner, false) { if event.kind == .Close do close = true }
 
 				testing.expect(t, close && is_closed(owner), "the host receives a close request")
+				if visible {
+					testing.expect_value(t, darwin_object(owner.window, darwin_sel("attachedSheet")), panel)
+				}
 			}
-			darwin_test_panel_join(&test, worker, owner)
+			darwin_test_panel_join(&test, worker, reopened ?owner: nil)
 			testing.expect_value(t, test.result.status, Dialog_Status.Cancelled)
 			dialog_result_destroy(&test.result, os.heap_allocator())
 			if !visible do return

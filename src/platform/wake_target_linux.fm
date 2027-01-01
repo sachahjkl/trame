@@ -6,33 +6,110 @@
 
 @(private)
 Linux_Wake :: struct {
-	refs: Atomic(int),
-	fd:   posix.FD,
+	refs:    Atomic(int),
+	active:  Atomic(bool),
+	pending: Atomic(bool),
+	signal:  ^Linux_Wake_Event,
 }
 
 @(private)
-wake_target_prepare :: proc(w: ^Window) {
-	if w.off_event <= 0 do return
-	wake := memory.new(Linux_Wake, os.heap_allocator()) or { return }
+Linux_Wake_Event :: struct {
+	refs:    Atomic(int),
+	windows: int,
+	fd:      i32,
+}
+
+@(private, thread_local) real_wake_event: ^Linux_Wake_Event
+
+@(private = "file")
+wake_event_open :: proc() -> ^Linux_Wake_Event {
+	heap     := os.heap_allocator()
+	signal   := memory.new(Linux_Wake_Event, heap) or { return nil }
+	signal.fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)
+	if signal.fd < 0 {
+		memory.free(signal, heap)
+		return nil
+	}
+	return signal
+}
+
+@(private)
+wake_target_prepare :: proc(w: ^Window) -> bool {
+	if w.wake_target != nil do return true
+	heap   := os.heap_allocator()
+	wake   := memory.new(Linux_Wake, heap) or { return false }
+	signal := w.offscreen ? nil: real_wake_event
+	if signal == nil { signal = wake_event_open() }
+	if signal == nil {
+		memory.free(wake, heap)
+		return false
+	}
+	signal.refs.add(1, .Relaxed)
+	if !w.offscreen {
+		signal.windows += 1
+		real_wake_event = signal
+	}
 	wake.refs.store(1, .Relaxed)
-	wake.fd       = w.off_event
+	wake.active.store(true, .Relaxed)
+	wake.signal   = signal
 	w.wake_target = wake
+	return true
 }
 
 wake_target_signal :: proc(target: Wake_Target) {
 	wake := (^Linux_Wake)(rawptr(target))
-	if wake != nil { wake_signal(rawptr(uintptr(wake.fd))) }
+	if wake == nil || !wake.active.load(.Acquire) do return
+	wake.pending.store(true, .Release)
+	wake_event_signal(wake.signal)
+}
+
+@(private)
+wake_event_signal :: proc(signal: ^Linux_Wake_Event) {
+	one: u64 = 1
+
+	// If the counter is full, the eventfd is already readable.
+	for sys_write(signal.fd, &one, size_of(one)) < 0 && posix.errno() == .EINTR {}
 }
 
 wake_target_release :: proc(target: Wake_Target) {
 	wake := (^Linux_Wake)(rawptr(target))
 	if wake == nil || wake.refs.sub(1, .Acq_Rel) != 1 do return
-	posix.close(wake.fd)
-	memory.free(wake, os.heap_allocator())
+	heap   := os.heap_allocator()
+	signal := wake.signal
+	if signal.refs.sub(1, .Acq_Rel) == 1 {
+		_ = posix.close(posix.FD(signal.fd))
+		memory.free(signal, heap)
+	}
+	memory.free(wake, heap)
 }
 
 @(private)
 wake_target_close_window :: proc(w: ^Window) {
-	if w.wake_target != nil { wake_target_release(Wake_Target(rawptr(w.wake_target))) }
-	else if w.off_event > 0 { posix.close(w.off_event) }
+	wake := w.wake_target
+	if wake == nil do return
+	w.wake_target = nil
+	wake.active.store(false, .Release)
+	if !w.offscreen {
+		wake.signal.windows -= 1
+		if wake.signal.windows == 0 { real_wake_event = nil }
+	}
+	wake_target_release(Wake_Target(rawptr(wake)))
+}
+
+@(private)
+wake_target_pending :: proc(w: ^Window) -> bool {
+	return w.wake_target != nil && w.wake_target.pending.load(.Acquire)
+}
+
+// Drain the notification before taking this window's bit. A concurrent signal for this
+// target is either taken here or leaves the descriptor readable for the next poll.
+@(private)
+wake_target_drain :: proc(w: ^Window) {
+	wake := w.wake_target
+	if wake == nil do return
+	count: u64
+
+	for sys_read(wake.signal.fd, &count, size_of(count)) < 0 && posix.errno() == .EINTR {}
+
+	if wake.pending.exchange(false, .Acq_Rel) { w.woken = true }
 }

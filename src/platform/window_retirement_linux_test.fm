@@ -1,0 +1,146 @@
+#+build linux
+#module platform
+
+#import "std:collections"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+
+@(test)
+wayland_withdraw_discards_the_composition_before_the_next_enter :: proc(t: ^testing.T) {
+	saved := wlc
+	defer { wlc = saved }
+	owner, other: Window
+	first, second: Wl_Window_State
+	owner.wl, other.wl = &first, &second
+	first.surface, second.surface = Wl_Proxy(&first), Wl_Proxy(&second)
+	wlc = {ti_window = &owner}
+	wl_ime_set_enabled(&owner, true)
+	wl_ime_set_cursor_rect(&owner, 0, 0, 1, 1)
+	testing.expect(t, first.ti_enabled && first.ti_rect != {} && !second.ti_enabled && second.ti_rect == {})
+	defer {
+		context = wl_ctx_real()
+		ime_compose_destroy(&wlc.ime)
+		collections.destroy(&owner.events)
+		collections.destroy(&other.events)
+	}
+	// Committed text, marked text and a pending edit all belong to the same seat focus.
+	MARKED :: "marked"
+	ti_preedit(nil, nil, MARKED, 0, 0)
+	ti_done(nil, nil, 0)
+	ti_commit(nil, nil, "pending")
+	ti_delete(nil, nil, 1, 0)
+	if !testing.expect(t, wlc.ime.preedit == MARKED && wlc.ime.pending_commit == "pending") do return
+	wl_forget_window(&other)
+	testing.expect(t, wlc.ime.preedit == MARKED && wlc.ti_window == &owner)
+	wl_forget_window(&owner)
+	testing.expect(t, wlc.ti_window == nil && wlc.ime.preedit == "" && wlc.ime.pending_commit == "" && wlc.ime.pending_delete == 0)
+	// The compositor can still have events from the old role in its queue.
+	ti_preedit(nil, nil, "late", 0, 0)
+	ti_commit(nil, nil, "late")
+	ti_delete(nil, nil, 1, 0)
+	wlc.ti_window = &other
+	wl_ime_set_enabled(&other, true)
+	ti_leave(nil, nil, first.surface)
+	testing.expect(t, wlc.ti_window == &other)
+	ti_done(nil, nil, 0)
+	testing.expect(t, other.events.count == 0 && wlc.ime.preedit == "", "no edit crosses window ownership")
+	ti_commit(nil, nil, "x")
+	ti_done(nil, nil, 0)
+	testing.expect(t, other.events.count == 1 && other.events.data[0].text == 'x')
+}
+
+@(test)
+wayland_withdraw_keeps_the_new_seat_focus_on_late_leave :: proc(t: ^testing.T) {
+	saved := wlc
+	defer { wlc = saved }
+	previous, current: Wl_Window_State
+	previous.surface, current.surface = Wl_Proxy(&previous), Wl_Proxy(&current)
+	owner: Window
+	owner.wl, owner.active, owner.focused = &current, true, true
+	defer {
+		context = wl_ctx_real()
+		collections.destroy(&owner.events)
+	}
+	wlc = {pointer_focus = &owner, pointer_surface = current.surface, keyboard_focus = &owner}
+	wlc.key_repeat.held = true
+	wl_pinch_begin(nil, nil, 0, 0, current.surface, 0)
+	if !testing.expect(t, wlc.pinch.scale > 0) do return
+	ptr_leave(nil, nil, 0, previous.surface)
+	kb_leave(nil, nil, 0, previous.surface)
+	testing.expect(t, wlc.pointer_focus == &owner && wlc.pointer_surface == current.surface && wlc.pinch.scale > 0)
+	testing.expect(t, wlc.keyboard_focus == &owner && wlc.key_repeat.held && owner.active)
+	testing.expect_value(t, owner.events.count, 0)
+	ptr_leave(nil, nil, 0, current.surface)
+	kb_leave(nil, nil, 0, current.surface)
+	testing.expect(t, wlc.pointer_focus == nil && wlc.pointer_surface == nil && wlc.pinch.scale == 0)
+	testing.expect(t, wlc.keyboard_focus == nil && !wlc.key_repeat.held && !owner.active)
+}
+
+@(test)
+wayland_withdraw_releases_buttons_once_on_temporary_hide :: proc(t: ^testing.T) {
+	saved := wlc
+	defer { wlc = saved }
+	owner: Window
+	defer collections.destroy(&owner.events)
+	surface := Wl_Proxy(&owner)
+	wlc      = {pointer_focus = &owner, pointer_surface = surface}
+	_        = button_changes(&owner, .Left, true)
+	wl_forget_window(&owner, temporary = true)
+	ptr_leave(nil, nil, 0, surface)
+	testing.expect(t, owner.buttons_down == {} && wlc.pointer_focus == nil)
+	if !testing.expect_value(t, owner.events.count, 2) do return
+	release := owner.events.data[0]
+	testing.expect(t, release.kind == .Mouse_Release && release.button == .Left && release.lost)
+	testing.expect(t, owner.events.data[1].kind == .Mouse_Leave)
+}
+
+@(test)
+wayland_withdraw_drops_activation_before_the_next_mapping :: proc(t: ^testing.T) {
+	state := Wl_Window_State {activate_pending = true, frame_held = true, presented = true}
+	owner: Window
+	owner.wl  = &state
+	state.win = &owner
+	state.activate_token = strings.clone("old mapping", os.heap_allocator()) or_else ""
+	if !testing.expect(t, state.activate_token != "") do return
+	defer memory.free(state.activate_token, os.heap_allocator())
+	wl_role_destroy(&state)
+	testing.expect(t, state.activate_token == "" && !state.activate_pending)
+	testing.expect(t, !state.frame_held && !state.presented)
+}
+
+@(test)
+wayland_withdraw_forgets_the_offer_without_a_synchronous_drop :: proc(t: ^testing.T) {
+	saved := wlc
+	defer { wlc = saved }
+	owner, other: Window
+	d := dnd_state(&owner)
+	defer dnd_destroy(&owner)
+	defer collections.destroy(&owner.events)
+	d.enabled   = true
+	d.sending   = true
+	called     := false
+	d.sync_user = &called
+	d.sync = proc(user: rawptr, _: ^Window, _: Event) -> Maybe(Drop_Effect) {
+		(^bool)(user)^ = true
+		return nil
+	}
+	drop_begin(d, {})
+	wlc = {dnd_window = &owner, dnd_hover_ready = true, dnd_answer_pending = true, dnd_typed = true, dnd_local = true}
+	wl_forget_window(&other)
+	testing.expect(t, d.over && wlc.dnd_window == &owner && wlc.dnd_answer_pending)
+	wl_forget_window(&owner)
+	testing.expect(t, !d.over && wlc.dnd_window == nil && !wlc.dnd_hover_ready && !wlc.dnd_answer_pending)
+	testing.expect(t, !wlc.dnd_typed && !wlc.dnd_local)
+	wl_dnd_leave()
+	wl_dnd_drop()
+	testing.expect(t, !called && owner.events.count == 0)
+	// On show the window must receive the matching leave for an earlier enter.
+	drop_begin(d, {})
+	wlc.dnd_window = &owner
+	wl_forget_window(&owner, temporary = true)
+	wl_dnd_leave()
+	testing.expect(t, !called && !d.over && owner.events.count == 1)
+	testing.expect(t, owner.events.count == 1 && owner.events.data[0].kind == .Drop_Leave && owner.events.data[0].drop_offer == d.data.offer)
+}

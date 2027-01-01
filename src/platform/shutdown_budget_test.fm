@@ -2,6 +2,7 @@
 #module platform
 
 #import "std:format"
+#import "std:memory"
 #import "std:os"
 #import "std:sync"
 #import "std:testing"
@@ -9,20 +10,6 @@ time :: #import "std:temporal"
 
 // Simulated preparation is much longer than the parent's wait for the child.
 @(private = "file") PREPARATION_BUDGET :: time.Hour
-
-@(private = "file")
-Shutdown_Preparation_Probe :: struct {
-	marker:   string,
-	prepared: bool,
-}
-
-@(private = "file")
-shutdown_preparation_clock :: proc(data: rawptr) -> time.Monotonic_Instant {
-	probe := (^Shutdown_Preparation_Probe)(data)
-	now   := time.monotonic_now()
-	// Simulate preparation using the whole budget, without waiting for real time to pass.
-	return probe.prepared ?now: time.monotonic_advance(now, -PREPARATION_BUDGET)
-}
 
 @(test)
 shutdown_rejects_an_active_frame :: proc(test: ^testing.T) {
@@ -38,6 +25,53 @@ shutdown_rejects_an_active_frame :: proc(test: ^testing.T) {
 }
 
 @(test)
+shutdown_budget_rejects_scripted_drag_reentry :: proc(test: ^testing.T) {
+	// A scripted drag needs a client area but no surface or input session.
+	side :: 16
+	window := open_window_offscreen("Shutdown drag", {side, side})
+	if !testing.expect(test, window != nil) do return
+	defer destroy_window(window)
+	if !testing.expect(test, drop_target_enable(window, true)) do return
+	Probe :: struct {
+		limit:         time.Monotonic_Instant,
+		drops, frames: int,
+		started, ran, borrowed: bool,
+	}
+	// Leave time to close an accidentally admitted scope and report the failure.
+	cleanup_budget :: 5 * time.Second
+	probe := Probe {limit = time.monotonic_advance(time.monotonic_now(), cleanup_budget)}
+	drop_sync_set(window, proc(data: rawptr, _: ^Window, event: Event) -> Maybe(Drop_Effect) {
+			probe := (^Probe)(data)
+			if event.kind == .Drop { probe.drops += 1 }
+			if shutdown_begin(probe.limit) {
+				probe.started = true
+				shutdown_end()
+			}
+			if run_shutdown(proc(data: rawptr) { (^Probe)(data).borrowed = true }, probe) {
+				probe.ran = true
+			}
+			gate := frame_gate()
+			token, admitted := frame_gate_begin(gate, .Light)
+			if admitted {
+				probe.frames += 1
+				frame_gate_end(gate, token)
+			}
+			return .Copy
+		}, &probe)
+	if !testing.expect(test, drag_script(window, { { pos = { 1, 1 } }, { pos = { 2, 2 } } })) do return
+	effect, dragged := drag_start(window, {text = "save"}, {.Copy})
+	testing.expect(test, dragged)
+	chosen, dropped := effect.?
+	testing.expect(test, dropped && chosen == .Copy)
+	testing.expect_value(test, probe.drops, 1)
+	testing.expect(test, probe.frames > 0 && !probe.started && !probe.ran && !probe.borrowed)
+	if !testing.expect(test, shutdown_begin(probe.limit)) do return
+	defer shutdown_end()
+	testing.expect(test, run_shutdown(proc(data: rawptr) { (^bool)(data)^ = true }, &probe.borrowed))
+	testing.expect(test, probe.borrowed)
+}
+
+@(test)
 shutdown_budget_includes_worker_preparation :: proc(test: ^testing.T) {
 	child_arg :: "--trame-shutdown-preparation"
 	child_env :: "TRAME_SHUTDOWN_PREPARATION"
@@ -46,33 +80,28 @@ shutdown_budget_includes_worker_preparation :: proc(test: ^testing.T) {
 	// Distinguish an incorrect success from a failure in the fixture.
 	unexpected_success :: 42
 	if len(os.args) == 3 && os.args[1] == child_arg && os.get_env(child_env, context.temp_allocator) == "1" {
-		probe := Shutdown_Preparation_Probe {marker = os.args[2]}
-		work :: proc(data: rawptr) {
-			probe := (^Shutdown_Preparation_Probe)(data)
-			if os.write_entire_file(probe.marker, nil) != .None do os.exit(1)
+		work :: proc(_: rawptr) {}
+
+		clock :: proc() -> time.Monotonic_Instant {
+			// Simulate preparation using the whole budget without waiting for the clock.
+			now := time.monotonic_now()
+			if os.is_file(os.args[2]) do return now
+			return time.monotonic_advance(now, -PREPARATION_BUDGET)
 		}
 
-		refuse :: proc(data: rawptr, _: proc(rawptr)) -> bool {
-			probe         := (^Shutdown_Preparation_Probe)((^Shutdown_Job)(data).data)
-			probe.prepared = true
-			return false
-		}
-		if shutdown_run(work, &probe, PREPARATION_BUDGET, refuse, shutdown_preparation_clock) || os.exists(probe.marker) do os.exit(1)
-		probe.prepared = false
+		refuse :: proc(_: rawptr, _: proc(rawptr)) -> bool { return false }
+		if shutdown_run(work, nil, PREPARATION_BUDGET, refuse, clock) do os.exit(1)
 		start :: proc(data: rawptr, worker: proc(rawptr)) -> bool {
-			probe         := (^Shutdown_Preparation_Probe)((^Shutdown_Job)(data).data)
-			probe.prepared = true
-			// Publish before admission completes so the deadline must reject even a completed callback.
-			worker(data)
-			return true
+			if os.write_entire_file(os.args[2], nil) != .None do os.exit(1)
+			return shutdown_start_worker(data, worker)
 		}
-		if shutdown_run(work, &probe, PREPARATION_BUDGET, start, shutdown_preparation_clock) {
+		if shutdown_run(work, nil, PREPARATION_BUDGET, start, clock) {
 			os.exit(unexpected_success)
 		}
 		os.exit(1)
 	}
 
-	expect_shutdown_expiry(test, child_arg, child_env, child_limit, "The callback ran after preparation used the budget.")
+	expect_shutdown_expiry(test, child_arg, child_env, child_limit, "The worker reached preparation before expiry.")
 }
 
 @(test)
@@ -137,21 +166,125 @@ shutdown_budget_survives_refusal_and_rejects_nesting :: proc(test: ^testing.T) {
 	if !testing.expect(test, shutdown_begin(deadline)) do return
 	{
 		defer shutdown_end()
-		outer := shutdown_scope
+		outer := shutdown_scope.watchdog
 		testing.expect(test, !shutdown_begin(deadline))
 		refuse :: proc(_: rawptr, _: proc(rawptr)) -> bool { return false }
 		count: int
 		work :: proc(data: rawptr) { (^int)(data)^ += 1 }
-		testing.expect(test, !shutdown_run(work, &count, limit, refuse))
 		// A shorter worker deadline has a separate pending watchdog. Its refusal must not disarm the outer one.
 		worker_limit :: time.Second
 		testing.expect(test, !shutdown_run(work, &count, worker_limit, refuse))
 		testing.expect_value(test, count, 0)
-		testing.expect(test, run_shutdown(work, &count))
-		testing.expect(test, run_shutdown(work, &count, limit))
-		testing.expect_value(test, count, 2)
-		testing.expect(test, shutdown_scope == outer && outer.deadline == deadline)
+		// Once admitted, neither inherited phase can try to start another thread.
+		testing.expect(test, shutdown_run(work, &count, 0, refuse))
+		testing.expect(test, shutdown_run(work, &count, limit, refuse))
+		testing.expect(test, run_shutdown(work, &count, worker_limit))
+		testing.expect_value(test, count, 3)
+		testing.expect(test, shutdown_scope.watchdog == outer && outer.deadline == deadline)
 		testing.expect_value(test, Shutdown_Phase(outer.phase.load(.Acquire)), Shutdown_Phase.Armed)
 	}
 	if testing.expect(test, shutdown_begin(deadline)) { shutdown_end() }
+}
+
+@(test)
+shutdown_budget_reserves_before_window_destruction :: proc(test: ^testing.T) {
+	// Allow the offscreen window to close and both callbacks to finish on a loaded runner.
+	limit :: 5 * time.Second
+	window := open_window_offscreen("Shutdown retry", {1, 1})
+	if !testing.expect(test, window != nil) do return
+	defer if window != nil { destroy_window(window) }
+	deadline := time.monotonic_advance(time.monotonic_now(), limit)
+	refuse :: proc(_: rawptr, _: proc(rawptr)) -> bool { return false }
+
+	no_event :: proc() -> (Shutdown_Event, bool) { return {}, false }
+
+	no_start :: proc(_: rawptr, _: proc(rawptr)) -> bool { panic("event creation failed before worker start") }
+	testing.expect(test, !shutdown_prepare(deadline, no_start, no_event))
+	testing.expect(test, !shutdown_prepare(deadline, refuse))
+	testing.expect(test, shutdown_scope.job == nil && !is_closed(window))
+	if !testing.expect(test, shutdown_begin(deadline)) do return
+	defer shutdown_end()
+
+	Phase :: struct { thread: int, seen: int, fresh_context: bool }
+	work :: proc(data: rawptr) {
+		phase       := (^Phase)(data)
+		phase.thread = os.current_thread_id()
+		scratch, error     := memory.new(int, context.temp_allocator)
+		phase.fresh_context = error == .None && context.logger.data == nil
+		if error == .None {
+			scratch^   = phase.seen + 1
+			phase.seen = scratch^
+		}
+		context = Context {logger = Logger {.data}}
+	}
+	reserved := shutdown_scope.job
+	thread: int
+	{
+		first: Phase
+		push_context (logger = Logger { data = &first }) {
+			if !testing.expect(test, run_shutdown(work, &first)) do return
+			testing.expect(test, context.logger.data == &first)
+		}
+		testing.expect(test, reserved.work == nil && reserved.data == nil)
+		testing.expect(test, first.fresh_context && first.thread != os.current_thread_id())
+		testing.expect_value(test, first.seen, 1)
+		thread = first.thread
+	}
+	destroy_window(window)
+	window  = nil
+	second := Phase {seen = 1}
+	if !testing.expect(test, shutdown_run(work, &second, 0, refuse)) do return
+	testing.expect(test, shutdown_scope.job == reserved && reserved.work == nil && reserved.data == nil)
+	testing.expect(test, second.fresh_context)
+	testing.expect_value(test, second.thread, thread)
+	testing.expect_value(test, second.seen, 2)
+}
+
+@(test)
+shutdown_budget_shorter_phase_expires_before_scope :: proc(test: ^testing.T) {
+	child_arg :: "--trame-shutdown-shorter"
+	child_env :: "TRAME_SHUTDOWN_SHORTER"
+	// The phase expires before the callback's safety bound and the parent wins over the outer watchdog.
+	phase_limit :: time.Second
+	child_limit :: 5 * phase_limit
+	if len(os.args) == 3 && os.args[1] == child_arg && os.get_env(child_env, context.temp_allocator) == "1" {
+		if !shutdown_begin(time.monotonic_advance(time.monotonic_now(), 2 * child_limit)) do os.exit(1)
+		defer shutdown_end()
+		Probe :: struct {
+			watchdog: ^Shutdown_Watchdog,
+			armed_before_publish: bool,
+		}
+		probe: Probe
+		start :: proc(data: rawptr, worker: proc(rawptr)) -> bool {
+			probe := (^Probe)(context.logger.data)
+			if probe.watchdog != nil do os.exit(1)
+			probe.watchdog = (^Shutdown_Watchdog)(data)
+			return shutdown_start_worker(data, worker)
+		}
+
+		clock :: proc() -> time.Monotonic_Instant {
+			probe := (^Probe)(context.logger.data)
+			if probe.watchdog != nil {
+				// This check runs at arm time, even if the worker has not been scheduled.
+				armed := probe.watchdog.phase.load(.Acquire) == u32(Shutdown_Phase.Armed)
+				idle  := shutdown_scope.job.state.load(.Acquire) == u32(Shutdown_Job_State.Idle)
+				if !armed || !idle do os.exit(1)
+				probe.armed_before_publish = true
+			}
+			return time.monotonic_now()
+		}
+
+		work :: proc(data: rawptr) {
+			probe := (^Probe)(data)
+			if !probe.armed_before_publish do os.exit(1)
+			if os.write_entire_file(os.args[2], nil) != .None do os.exit(1)
+			blocked: sync.Sema
+			_ = sync.sema_wait_with_timeout(&blocked, child_limit)
+		}
+		push_context (logger = Logger { data = &probe }) {
+			_ = shutdown_run(work, &probe, phase_limit, start, clock)
+		}
+		os.exit(1)
+	}
+	expect_shutdown_expiry(test, child_arg, child_env, child_limit, "The shorter phase started before expiry.")
 }

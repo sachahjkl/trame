@@ -204,6 +204,102 @@ embedded_host_close_keeps_shared_fonts_until_worker_barrier :: proc(t: ^testing.
 }
 
 @(test)
+hosts_withdraw_stops_views_before_destroying_their_state :: proc(t: ^testing.T) {
+	a: Aside
+	if !testing.expect(t, host.host_open(&a.h, &a.sh, { title = "owner", size = SIZE, headless = true }, aside_build, &a)) do return
+	defer if a.h.win != nil { host.host_close(&a.h) }
+	defer ui.views_destroy(&a.views)
+	ui.set_views(&a.h.state, &a.views)
+	ui.view_register(&a.views, "aside", aside_view, ui.View_Options {title = "Aside", first = .External})
+	ui.views_set_windows(&a.views, host.view_windows(&a.sh))
+	ui.view_open(&a.views, "aside", &a, owner = &a.h.state)
+	if !testing.expect(t, testkit.await(&a, proc(a: ^Aside) -> bool {
+				host.host_frame(&a.h)
+				return ui.view_window_state(&a.views, "aside") != nil
+			}, FONT_CLOSE_TEST_LIMIT)) do return
+	view   := &a.sh.views.data[0].host
+	window := view.win
+	top    := a.sh.hosts
+	callback :: proc(user: rawptr, _: u64) { (^bool)(user)^ = true }
+	delivered: bool
+	if !testing.expect(t, ui.post(&a.h.state, callback, &delivered)) do return
+	host.hosts_withdraw(&a.sh)
+	host.hosts_withdraw(&a.sh)
+	testing.expect(t, a.sh.hosts == top && a.sh.main == &a.h && a.sh.closing_hosts == 0, "the owner keeps its producers and views")
+	testing.expect(t, ui.view_window_state(&a.views, "aside") == &view.state && view.win == window)
+
+	for h := a.sh.hosts; h != nil; h = h.next {
+		testing.expect(t, h.win.on_frame == nil && !h.state.destroy_started)
+		testing.expect(t, !ui.post(&h.state, callback, &delivered), "no new work during withdrawal")
+		host.host_show(h)
+		host.host_frame(h)
+		testing.expect(t, h.hidden && !host.host_visible(h) && !delivered, "a withdrawn window cannot resume")
+	}
+
+	ui.views_destroy(&a.views)
+	testing.expect(t, host.host_close(&a.h))
+	testing.expect(t, !delivered && a.h.win == nil && a.sh.main == nil && a.sh.hosts == nil)
+}
+
+@(test)
+hosts_withdraw_keeps_the_device_until_the_last_window_is_gone :: proc(t: ^testing.T) {
+	shared: host.Shared
+	owner, other, late: host.Host
+	options := host.Open_Options {title = "shutdown", size = SIZE, headless = true}
+	if !testing.expect(t, host.host_open(&owner, &shared, options, aside_build)) do return
+	defer if owner.win != nil { host.host_close(&owner) }
+	if !testing.expect(t, host.host_open(&other, &shared, options, aside_build)) do return
+	defer if other.win != nil { host.host_close(&other) }
+	host.hosts_withdraw(&shared)
+	if !testing.expect(t, host.host_close(&other)) do return
+	testing.expect(t, !platform.wait_deadline_pending(), "closing a peer must not schedule device rest")
+	testing.expect(t, !host.rest(&shared), "the shutdown worker can still borrow renderer resources")
+	opened := host.host_open(&late, &shared, options, aside_build)
+	testing.expect(t, !opened, "a late request cannot add another producer during withdrawal")
+	if opened { host.host_close(&late); return }
+	if !testing.expect(t, host.host_close(&owner)) do return
+	if testing.expect(t, host.host_open(&late, &shared, options, aside_build), "the empty Shared can start again") {
+		testing.expect(t, host.host_close(&late))
+	}
+}
+
+@(test)
+hosts_withdraw_refuses_a_second_release_from_a_callback :: proc(t: ^testing.T) {
+	Probe :: struct {
+		window: host.Host,
+		discarded, destroyed, nested, covered: bool,
+	}
+	probe: Probe
+	shared: host.Shared
+	h := &probe.window
+	if !testing.expect(t, host.host_open(h, &shared, { title = "callbacks", size = SIZE, headless = true }, aside_build)) do return
+	defer if h.win != nil { host.host_close(h) }
+	link := ui.task_link(&h.state)
+	defer ui.task_link_release(link)
+	reply := ui.task_reply_reserve(link)
+	if !testing.expect(t, reply != nil) do return
+	if !testing.expect(t, ui.task_reply_post(reply, proc(_: rawptr, _: u64) {}, &probe, proc(data: rawptr) {
+				probe := (^Probe)(data)
+				probe.discarded = true
+				probe.nested    = host.host_close_ready(&probe.window)
+				probe.covered   = !platform.shutdown_begin(time.monotonic_advance(time.monotonic_now(), FONT_CLOSE_TEST_LIMIT))
+				if !probe.covered { platform.shutdown_end() }
+			})) do return
+	// No frame has installed the post queue's own destruction hook.
+	_ = platform.window_on_destroy(h.win, proc(_: ^platform.Window, data: rawptr) {
+			probe := (^Probe)(data)
+			probe.destroyed = true
+			probe.nested    = host.host_close_ready(&probe.window) || probe.nested
+		}, &probe)
+	host.hosts_withdraw(&shared)
+	testing.expect(t, host.host_close(h, FONT_CLOSE_TEST_LIMIT))
+	testing.expect(t, probe.covered, "the deadline covers the first reply discarded before the pump starts")
+	testing.expect(t, probe.discarded && probe.destroyed, "both application callbacks ran")
+	testing.expect(t, !probe.nested, "neither callback can release the same Host")
+	testing.expect(t, shared.closing_hosts == 0 && shared.main == nil && h.win == nil)
+}
+
+@(test)
 host_close_retries_after_pump_refusal :: proc(t: ^testing.T) {
 	if !testing.expect(t, platform.is_main_thread()) do return
 	probe: Font_Close_Probe
@@ -224,7 +320,6 @@ host_close_retries_after_pump_refusal :: proc(t: ^testing.T) {
 	Gate_Probe :: struct {
 		token:   platform.Frame_Token,
 		entered: bool,
-		covered: bool,
 	}
 	gate: Gate_Probe
 	link := ui.task_link(&h.state)
@@ -233,14 +328,12 @@ host_close_retries_after_pump_refusal :: proc(t: ^testing.T) {
 	if !testing.expect(t, reply != nil) do return
 	if !testing.expect(t, ui.task_reply_post(reply, proc(_: rawptr, _: u64) {}, &gate, proc(data: rawptr) {
 				// Enter after the shortcut's first frame check so the platform pump itself refuses.
-				gate        := (^Gate_Probe)(data)
-				gate.covered = !platform.shutdown_begin(time.monotonic_advance(time.monotonic_now(), FONT_CLOSE_TEST_LIMIT))
-				if !gate.covered { platform.shutdown_end() }
+				gate := (^Gate_Probe)(data)
 				gate.token, gate.entered = platform.frame_gate_begin(platform.frame_gate(), .Light)
 			})) do return
-	closed := host.host_close(&h, FONT_CLOSE_TEST_LIMIT)
+	// A bounded shortcut would already hold the frame gate while discarding the reply.
+	closed := host.host_close(&h)
 	if gate.entered { platform.frame_gate_end(platform.frame_gate(), gate.token) }
-	testing.expect(t, gate.covered, "the deadline covers the first reply discarded before the pump starts")
 	testing.expect(t, gate.entered && !closed, "the admitted frame refuses the shutdown pump")
 	if !testing.expect(t, !probe.timed_out.load(.Acquire), "refusal returns without waiting for the font") do return
 	if !testing.expect(t, h.win == window && shared.main == &h && !host.host_close_ready(&h), "refusal keeps the Host and its font borrow") do return
@@ -254,13 +347,21 @@ host_close_retries_after_pump_refusal :: proc(t: ^testing.T) {
 host_close_retries_after_scope_refusal :: proc(t: ^testing.T) {
 	shared: host.Shared
 	h: host.Host
-	if !testing.expect(t, host.host_open(&h, &shared, { title = "shutdown", size = SIZE, headless = true }, aside_build)) do return
+	builds: int
+	count_build :: proc(h: ^host.Host, _: host.Vec2) { (^int)(h.user)^ += 1 }
+	if !testing.expect(t, host.host_open(&h, &shared, { title = "shutdown", size = SIZE, headless = true }, count_build, &builds)) do return
 	defer if h.win != nil { host.host_close(&h) }
 	window := h.win
 	if !testing.expect(t, platform.shutdown_begin(time.monotonic_advance(time.monotonic_now(), FONT_CLOSE_TEST_LIMIT))) do return
 	defer platform.shutdown_end()
 	if !testing.expect(t, !host.host_close(&h, FONT_CLOSE_TEST_LIMIT), "a nested deadline leaves the Host untouched") do return
 	testing.expect(t, shared.hosts == &h && h.win == window)
+	host.host_frame(&h)
+	window.on_frame(window.user)
+	h.shown      = window.size
+	h.rest_frame = proc(h: ^host.Host) { (^int)(h.user)^ += 1 }
+	window.on_frame(window.user)
+	testing.expect(t, builds == 0, "direct calls and native paint hooks respect the shutdown scope")
 	testing.expect(t, host.host_close(&h), "the default bound inherits the application deadline")
 	testing.expect(t, h.win == nil && shared.main == nil)
 }
@@ -287,6 +388,16 @@ host_close_retries_after_other_owner :: proc(t: ^testing.T) {
 
 @(test)
 one_final_reap_finishes_an_earlier_retired_child :: proc(t: ^testing.T) {
+	nested_view_retirement(t, close_child_first = true)
+}
+
+@(test)
+hosts_withdraw_keeps_nested_owners_during_a_font_borrow :: proc(t: ^testing.T) {
+	nested_view_retirement(t, close_child_first = false)
+}
+
+@(private = "file")
+nested_view_retirement :: proc(t: ^testing.T, close_child_first: bool) {
 	probe: Font_Close_Probe
 	defer ui.family_face_destroy(&probe.family)
 	a: Aside
@@ -315,12 +426,21 @@ one_final_reap_finishes_an_earlier_retired_child :: proc(t: ^testing.T) {
 				return probe.entered.load(.Acquire)
 			}, FONT_CLOSE_TEST_LIMIT)) do return
 
-	ui.view_close(&a.views, "child")
-	host.host_frame(&a.h)
-	if !testing.expect(t, ui.view_window_state(&a.views, "child") == nil && a.sh.views.count == 1) do return
+	if close_child_first {
+		ui.view_close(&a.views, "child")
+		host.host_frame(&a.h)
+		if !testing.expect(t, ui.view_window_state(&a.views, "child") == nil && a.sh.views.count == 1) do return
+	} else {
+		host.hosts_withdraw(&a.sh)
+		testing.expect(t, ui.view_window_state(&a.views, "parent") == parent && ui.view_window_state(&a.views, "child") == child)
+		testing.expect(t, !parent.destroy_started && !child.destroy_started)
+	}
 	ui.views_destroy(&a.views)
 	host.host_close_begin(&a.h)
 	testing.expect(t, !host.host_close_ready(&a.h))
+	// The root, its detached view and the view's child all remain alive until the font returns.
+	hosts_in_chain :: 3
+	testing.expect_value(t, a.sh.closing_hosts, hosts_in_chain)
 	release_font(&probe, 0)
 	worker := threads.create_and_start_with_data(&a.h, proc(data: rawptr) { host.host_close_wait((^host.Host)(data)) })
 	if !testing.expect(t, worker != nil) do return
@@ -328,6 +448,6 @@ one_final_reap_finishes_an_earlier_retired_child :: proc(t: ^testing.T) {
 	threads.destroy(worker)
 	if !testing.expect(t, host.host_close_ready(&a.h), "one reap releases both retired views in order") do return
 	host.host_close_finish(&a.h)
-	testing.expect(t, a.h.win == nil && a.sh.main == nil)
+	testing.expect(t, a.h.win == nil && a.sh.main == nil && a.sh.closing_hosts == 0)
 	testing.expect(t, !probe.timed_out.load(.Acquire))
 }

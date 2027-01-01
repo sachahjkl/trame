@@ -144,6 +144,48 @@ capture_in_background :: proc(cmd: string) { sh("(", cmd, " > /tmp/trame_out.tmp
 // a window, its input
 
 @(test)
+retained_wake_reaches_the_secondary_window :: proc(t: ^testing.T) {
+	if desktop() == "" do return
+	// Each mapped window needs a client area. Neither test wait needs a frame.
+	client_size :: [100, 100]
+	// Both waits already have pending work. The deadline only catches a lost wake.
+	lost_wake_ms :: 200
+	desktop_context := context
+	desktop_context.allocator = os.heap_allocator()
+	context  = desktop_context
+	primary := platform.open_window("Primary wake window", client_size)
+	if !testing.expect(t, primary != nil) do return
+	defer platform.destroy_window(primary)
+	secondary := platform.open_window("Secondary wake window", client_size)
+	if !testing.expect(t, secondary != nil) do return
+	defer platform.destroy_window(secondary)
+	target := platform.wake_target_acquire(secondary)
+	if !testing.expect(t, target != nil) do return
+	defer platform.wake_target_release(target)
+	_ = platform.poll_events(primary, false)
+	_ = platform.poll_events(secondary, false)
+
+	expired: bool
+	expire :: proc(user: rawptr) { (^bool)(user)^ = true }
+	platform.wait_deadline_set(lost_wake_ms, expire, &expired)
+	defer platform.wait_deadline_clear(&expired)
+	platform.wake_target_signal(target)
+	platform.wait_event(primary)
+	testing.expect(t, !expired)
+	// A poll on the other window can drain the shared descriptor.
+	_ = platform.poll_events(primary, false)
+	testing.expect(t, !platform.take_wake(primary))
+	testing.expect(t, platform.events_waiting(secondary))
+	expired = false
+	platform.wait_deadline_set(lost_wake_ms, expire, &expired)
+	_ = platform.poll_events(secondary, true)
+	testing.expect(t, !expired)
+	testing.expect(t, platform.take_wake(secondary))
+	testing.expect(t, !platform.take_wake(secondary))
+	testing.expect(t, !platform.events_waiting(secondary))
+}
+
+@(test)
 keys_and_pointer_reach_the_window :: proc(t: ^testing.T) {
 	if desktop() == "" do return
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0 // (the connection's state outlives a test)
@@ -500,6 +542,55 @@ the_first_window_closes_and_the_renderer_stays :: proc(t: ^testing.T) {
 	memory.free(pixels)
 	host.host_close(second)
 	testing.expect(t, sh.main == nil, "the last close ends what is shared")
+}
+
+// A close event makes is_window_visible false before the compositor removes the window.
+@(test)
+host_close_withdraws_the_native_window_before_release :: proc(t: ^testing.T) {
+	if desktop() == "" do return
+	// The compositor connection outlives the test.
+	c := context
+	c.allocator = os.heap_allocator()
+	context     = c
+	title :: "trame window withdrawal"
+	// A mapped tile needs enough space for its label and native controls.
+	size :: [2]int {320, 200}
+	// Bound compositor configuration and unmapping separately on busy virtual desktops.
+	transition_limit_ms :: 5000
+	shared: host.Shared
+	builds: int
+	h := memory.new(host.Host) or { testing.expect(t, false, "allocate Host"); return }
+	defer memory.free(h)
+	if !testing.expect(t, host.host_open(h, &shared, { .title, .size }, host_build, &builds)) do return
+	defer if h.win != nil { host.host_close(h) }
+	host.host_show(h)
+	shown :: proc(_: ^Seen, data: rawptr) -> bool {
+		h       := (^host.Host)(data)
+		h.settle = max(h.settle, 1)
+		host.host_frame(h)
+		return on_screen(h.win, title)
+	}
+	if !testing.expect(t, pump_until(h.win, transition_limit_ms, nil, h, shown), "the server mapped the window") do return
+	before := platform.native_surface_handles(h.win)
+	if !testing.expect(t, platform.request_close(h.win)) do return
+	seen: Seen
+	defer collections.destroy(&seen.events)
+	if !testing.expect(t, wait_kind(h.win, &seen, .Close, transition_limit_ms) && platform.is_closed(h.win)) do return
+	host.host_close_begin(h)
+	off_screen :: proc(_: ^Seen, data: rawptr) -> bool {
+		return !on_screen((^platform.Window)(data), title)
+	}
+	testing.expect(t, pump_until(h.win, transition_limit_ms, nil, h.win, off_screen), "the server removed the window before final teardown")
+	testing.expect(t, platform.is_closed(h.win) && h.win.on_frame == nil, "withdrawal preserves the close request")
+	after := platform.native_surface_handles(h.win)
+	if wayland() {
+		testing.expect(t, before.surface != nil && before.surface == after.surface && before.display == after.display,
+			"the rendering surface remains valid until the renderer releases it")
+	} else {
+		testing.expect(t, before.window != 0 && before.window == after.window, "the native window still belongs to the Host")
+	}
+	testing.expect(t, host.host_close(h))
+	testing.expect(t, h.win == nil && shared.main == nil)
 }
 
 // A host's window with its renderer, hidden and shown again between frames, several times: no frame waits for a screen

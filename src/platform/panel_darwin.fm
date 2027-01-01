@@ -15,10 +15,12 @@ Darwin_Panel_Request :: struct {
 	kind:    File_Dialog_Kind,
 	options: File_Dialog,
 	panel, filter_menu: rawptr,
-	filter:     int,
-	cancelled:  bool,
-	waiter:     ^Darwin_Panel_Waiter,
-	callback:   proc(data: rawptr, result: Dialog_Result),
+	filter:    int,
+	cancelled: bool,
+	handling_panel, retire_native: bool,
+	retired_owner: u64,
+	waiter:        ^Darwin_Panel_Waiter,
+	callback:      proc(data: rawptr, result: Dialog_Result),
 	data:       rawptr,
 	resolution: ^Darwin_Panel_Resolution,
 }
@@ -57,6 +59,7 @@ darwin_panel_active :: proc() -> ^Darwin_Panel_Request { return darwin_panels.ac
 darwin_panel_register_owner :: proc(w: ^Window) {
 	sync.mutex_lock(&darwin_panels.lock)
 	defer sync.mutex_unlock(&darwin_panels.lock)
+	if w.panel_id != 0 do return
 	darwin_panels.app      = darwin_app.object
 	darwin_panels.next_id += 1
 	w.panel_id = darwin_panels.next_id
@@ -74,9 +77,12 @@ darwin_panel_owner_find :: proc(w: ^Window, id: u64) -> bool {
 	return false
 }
 
-// Retire a hidden window before workers start to drain. Closing an already retired owner is harmless.
+// Revoke panel ownership and dismiss any pending sheet, even after Close revokes ownership.
 darwin_close_panels :: proc(w: ^Window) {
-	if w != nil && darwin_file_panel_owner(w) != 0 do darwin_panel_close_owner(w)
+	if w == nil do return
+	registration := w.panel_id != 0 ?w.panel_id: w.panel_retired
+	darwin_panel_close_owner(w)
+	darwin_panel_finish_close(w, registration)
 }
 
 // Capture the owner's identity on the main thread. Zero means no native owner is registered.
@@ -221,6 +227,13 @@ darwin_panel_publish :: proc(request: ^Darwin_Panel_Request, result: Dialog_Resu
 @(private = "file")
 darwin_panel_deliver :: proc(request: ^Darwin_Panel_Request, result: Dialog_Result) {
 	darwin_panel_reply(request, result)
+	darwin_panel_free(request)
+}
+
+@(private = "file")
+darwin_panel_free :: proc(request: ^Darwin_Panel_Request) {
+	darwin_panel_resolution_release(request.resolution)
+	if request.panel != nil do darwin_release(request.panel)
 	heap := os.heap_allocator()
 	file_dialog_free(&request.options, heap)
 	memory.free(request, heap)
@@ -284,7 +297,8 @@ darwin_panel_remove_owner :: proc(first, last: ^^Darwin_Panel_Request, w: ^Windo
 
 @(private)
 darwin_panel_close_owner :: proc(w: ^Window) {
-	if w.panel_id == 0 do return
+	registration := w.panel_id
+	if registration == 0 do return
 	sync.mutex_lock(&darwin_panels.lock)
 	link := &darwin_panels.owners
 
@@ -293,36 +307,72 @@ darwin_panel_close_owner :: proc(w: ^Window) {
 	if link^ == w { link^ = w.panel_owner_next }
 	w.panel_owner_next = nil
 	w.panel_id         = 0
-	match := darwin_panels.owners == nil ? nil: w
+	w.panel_retired    = registration
+	w.panel_close_handed = false
+	last_owner := darwin_panels.owners == nil
+	match      := last_owner ? nil: w
 	worker_cancelled := darwin_panel_remove_owner(&darwin_panels.worker_first, &darwin_panels.worker_last, match)
 	sync.mutex_unlock(&darwin_panels.lock)
-	darwin_print_close_owner(w)
+	darwin_print_close_owner(registration)
 
 	ui_cancelled := darwin_panel_remove_owner(&darwin_panels.ui_first, &darwin_panels.ui_last, match)
 
-	for first in [worker_cancelled, ui_cancelled] {
-		for request := first; request != nil; {
-			next := request.next
-			darwin_panel_deliver(request, {status = .Cancelled})
-			request = next
-		}
+	for request := worker_cancelled; request != nil; {
+		next := request.next
+		darwin_panel_deliver(request, {status = .Cancelled})
+		request = next
 	}
 
 	request := darwin_panels.active
-	if request != nil && (request.options.owner == w || match == nil) do darwin_panel_cancel(request)
+	if request != nil && (request.options.owner == w || (last_owner && request.options.owner == nil)) {
+		darwin_panel_cancel(request, registration)
+	}
+
+	for cancelled := ui_cancelled; cancelled != nil; {
+		next := cancelled.next
+		darwin_panel_deliver(cancelled, {status = .Cancelled})
+		cancelled = next
+	}
+}
+
+// Use the captured registration because native calls can re-enter the application.
+@(private)
+darwin_panel_finish_close :: proc(w: ^Window, registration: u64) {
+	if registration == 0 do return
+	if w.panel_retired == registration {
+		w.panel_retired      = 0
+		w.panel_close_handed = false
+	}
+	request := darwin_panels.active
+	if request != nil && request.retired_owner == registration {
+		request.retired_owner = 0
+		request.retire_native = true
+		darwin_panel_retire(request)
+	}
+	darwin_print_finish_close(registration)
 }
 
 @(private)
-darwin_panel_cancel :: proc(request: ^Darwin_Panel_Request) {
+darwin_panel_cancel :: proc(request: ^Darwin_Panel_Request, registration: u64 = 0) {
 	if request.cancelled do return
-	request.cancelled = true
+	request.cancelled     = true
+	request.retired_owner = registration
 	if request.resolution != nil {
 		darwin_panel_finish(request, {status = .Cancelled})
 		return
 	}
 	// AppKit keeps the request until completion. The caller no longer needs it.
-	panel := darwin_retain(request.panel)
 	darwin_panel_reply(request, {status = .Cancelled, filter = request.filter})
+	if registration != 0 || darwin_panels.active != request do return
+	request.retire_native = true
+	darwin_panel_retire(request)
+}
+
+@(private = "file")
+darwin_panel_retire :: proc(request: ^Darwin_Panel_Request) {
+	if request.handling_panel do return
+	request.retire_native = false
+	panel := darwin_retain(request.panel)
 	if panel == nil do return
 	pool := darwin_pool_push()
 	defer darwin_pool_pop(pool)
@@ -358,12 +408,23 @@ darwin_panel_pump :: proc(lookup: Darwin_Panel_Lookup = darwin_panel_known_path,
 		darwin_panel_resolution_release(resolution)
 	}
 
+	request.handling_panel = true
+	// A synchronous completion can retire the active request before the native call returns.
+	defer {
+		request.handling_panel = false
+		if darwin_panels.active != request do darwin_panel_free(request)
+		else if request.retire_native do darwin_panel_retire(request)
+	}
 	owner := request.options.owner
 	if owner != nil && darwin_object(owner.window, darwin_sel("attachedSheet")) != nil {
 		darwin_panel_finish(request, {status = .Failed})
 		return
 	}
-	darwin_panel_configure(request)
+	if !request.cancelled do darwin_panel_configure(request)
+	if request.cancelled {
+		darwin_panel_finish(request, {status = .Cancelled})
+		return
+	}
 	if request.panel == nil {
 		darwin_panel_finish(request, {status = .Failed})
 		return
@@ -374,9 +435,8 @@ darwin_panel_pump :: proc(lookup: Darwin_Panel_Lookup = darwin_panel_known_path,
 @(private)
 darwin_panel_finish :: proc(request: ^Darwin_Panel_Request, result: Dialog_Result) {
 	darwin_panels.active = nil
-	darwin_panel_resolution_release(request.resolution)
-	darwin_release(request.panel)
-	darwin_panel_deliver(request, result)
+	darwin_panel_reply(request, result)
+	if !request.handling_panel do darwin_panel_free(request)
 	sync.mutex_lock(&darwin_panels.lock)
 	pending := darwin_panels.worker_first != nil
 	sync.mutex_unlock(&darwin_panels.lock)

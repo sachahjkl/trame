@@ -63,8 +63,7 @@ Native_Window :: struct {
 	// offscreen window (open_window_offscreen): no surface at all, so it runs with no display server (a service, an SSH
 	// login, a CI runner). Input comes only through inject_event; an eventfd stands in for the message queue.
 	offscreen:   bool,
-	off_event:   posix.FD, // eventfd: the loop waits on it, wake (any window) and inject_event (offscreen) write to it
-	wake_target: ^Linux_Wake, // owns off_event when a producer needs to outlive the window
+	wake_target: ^Linux_Wake,
 	off_place:   [4]int,
 	// drag and drop (Wayland or X11 drag and drop), made on first use
 	dnd: ^Dnd_State,
@@ -212,16 +211,16 @@ window_output_name :: proc(w: ^Window) -> string {
 }
 
 @(private = "file")
-window_make :: proc(kind: Backend_Kind, user: rawptr, on_frame: proc(user: rawptr)) -> ^Window {
+window_make :: proc(kind: Backend_Kind, user: rawptr, on_frame: proc(user: rawptr), offscreen: bool = false) -> ^Window {
 	if !clip_reserve() do return nil
-	w, _       := memory.new(Window, context.allocator)
-	w.user      = user
-	w.on_frame  = on_frame
-	w.dpi_scale = 1
+	w         := memory.new(Window, context.allocator) or { clip_unreserve(); return nil }
+	w.user     = user
+	w.on_frame = on_frame
+	w.dpi_scale     = 1
 	w.display_stale = true
 	w.backend       = kind
-	if fd := eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK); fd > 0 { w.off_event = posix.FD(fd) }
-	wake_target_prepare(w)
+	w.offscreen     = offscreen
+	if !wake_target_prepare(w) { window_discard(w); return nil }
 	return w
 }
 
@@ -236,18 +235,12 @@ window_discard :: proc(w: ^Window) {
 
 // A window with no surface: it renders to an offscreen target and never appears, so it runs where there is no display
 // server at all. `size` is the client area in physical pixels (`dpi_scale` is the emulated scale). Mirrors the Win32
-// offscreen path exactly; pair with render.init_offscreen. Free with destroy_window.
+// offscreen path; pair with render.init_offscreen. Returns nil if the window or its wake source cannot be made.
+// Free with destroy_window.
 open_window_offscreen :: proc(title: string, size: [2]int, dpi_scale: f32 = 1, user: rawptr = nil, on_frame: proc(user: rawptr) = nil) -> ^Window {
-	_   = title
-	fd := eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)
-	if fd < 0 do return nil
-	if !clip_reserve() { posix.close(posix.FD(fd)); return nil }
-	w, _       := memory.new(Window, context.allocator)
-	w.user      = user
-	w.on_frame  = on_frame
-	w.offscreen = true
-	w.off_event = posix.FD(fd)
-	wake_target_prepare(w)
+	_  = title
+	w := window_make(.None, user, on_frame, offscreen = true)
+	if w == nil do return nil
 	w.dpi_scale = dpi_scale > 0 ?dpi_scale: 1
 	w.focused   = true
 	w.active    = true
@@ -343,6 +336,16 @@ hide_window :: proc(w: ^Window) {
 	if w.offscreen do return // (never on a screen)
 	switch w.backend {
 	case .Wayland: wl_hide(w)
+	case .X11: x11_hide(w)
+	case .None:
+	}
+}
+
+// Remove the role now. Vulkan can still reference the native surface until destroy_window.
+withdraw_window :: proc(w: ^Window) {
+	if w.offscreen do return
+	switch w.backend {
+	case .Wayland: wl_hide(w, keep_surface = true)
 	case .X11: x11_hide(w)
 	case .None:
 	}
@@ -585,15 +588,27 @@ is_dark_title :: proc(w: ^Window) -> bool { return w.dark_title }
 ////////////////////////////////
 // Event loop
 
-// An opaque wake handle an offscreen window waits on, for a thread that wants to wake the loop (host.post). Pass it
-// back to wake_signal. nil for a real window (wake it with `wake`). The eventfd is held for the window's life.
-wake_handle :: proc(w: ^Window) -> rawptr { return w != nil && w.offscreen ?rawptr(uintptr(w.off_event)): nil }
+// A raw descriptor passed to wait_handle is a nonnegative i32. Tag borrowed wake handles
+// so they can identify a target (including one using descriptor zero).
+@(private = "file") WAKE_HANDLE_TAG :: uintptr(1) << 63
 
-// Signals a wake handle got from wake_handle, from any thread. The neutral form of SetEvent.
+// Returns a borrowed wake handle for an offscreen window. Pass it to wake_signal or
+// wait_handle while the window lives. Real windows return nil.
+wake_handle :: proc(w: ^Window) -> rawptr {
+	if w == nil || !w.offscreen || w.wake_target == nil do return nil
+	return rawptr(uintptr(w.wake_target) | WAKE_HANDLE_TAG)
+}
+
+@(private = "file")
+wake_handle_target :: proc(h: rawptr) -> ^Linux_Wake {
+	bits := uintptr(h)
+	if bits & WAKE_HANDLE_TAG == 0 do return nil
+	return (^Linux_Wake)(rawptr(bits & ~WAKE_HANDLE_TAG))
+}
+
+// Signals a wake handle got from wake_handle, from any thread.
 wake_signal :: proc(h: rawptr) {
-	if h == nil do return
-	one: u64 = 1
-	sys_write(i32(uintptr(h)), &one, size_of(one))
+	wake_target_signal(Wake_Target(rawptr(wake_handle_target(h))))
 }
 
 // Shows a picture drawn on the CPU on the window, until the renderer presents its own: the renderer's CPU stage, before its
@@ -631,22 +646,19 @@ drop_pixels :: proc(w: ^Window) {
 	}
 }
 
-// Requests a wake-up for the loop (a timer, an animation, another thread): the loop polls this fd with its connection. It
-// is the loop of `w` that wakes: a thread that waits in the poll of another window is woken through that one.
+// Requests a wake for this window. A wait on any real window of its thread ends.
 wake :: proc(w: ^Window) {
-	if w.off_event <= 0 do return
-	one: u64 = 1
-	sys_write(i32(w.off_event), &one, size_of(one))
+	if w != nil { wake_target_signal(Wake_Target(rawptr(w.wake_target))) }
 }
 
-// The fd a backend's loop polls for wake (-1 when the eventfd could not be made).
+// The fd a backend's loop polls for wake (-1 when the window has no wake target).
 @(private)
-wake_fd :: proc(w: ^Window) -> i32 { return w.off_event > 0 ?i32(w.off_event): -1 }
+wake_fd :: proc(w: ^Window) -> i32 { return w.wake_target != nil ?w.wake_target.signal.fd: -1 }
 
 // Collects pending events. With `wait` the call blocks until at least one arrives (idle = 0 % CPU) or `timeout_ms`
 // elapsed (> 0). The returned slice is valid until the next call. Re-entrant calls return nil.
 poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
-	if w.in_poll do return nil
+	if w.in_poll || frame_gate().suspended do return nil
 	w.in_poll = true
 	pumping  += 1
 	defer {
@@ -657,7 +669,7 @@ poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
 
 	if !w.keep_events { drop_returned(w) }
 	w.keep_events = false
-	wait         := wait && w.commands.count == 0 && w.clip_commands.count == 0 && !clipboard_write_ready(w) && w.notify_commands.count == 0
+	wait         := wait && !wake_target_pending(w) && w.commands.count == 0 && w.clip_commands.count == 0 && !clipboard_write_ready(w) && w.notify_commands.count == 0
 	limit        := wait ?wait_deadline_bound(timeout_ms): timeout_ms
 	window_commands_pump(w)
 	clip_commands_pump(w)
@@ -668,7 +680,7 @@ poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
 		// (notifications, portals: an offscreen window hears the buses its wait watched, as a shown one does)
 		dbus_pump()
 		a11y_pump(w)
-		off_drain(w)
+		wake_target_drain(w)
 		take_injected(w)
 		return hand_out(w)
 	}
@@ -680,7 +692,7 @@ poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
 	}
 	a11y_pump(w)
 	clip_reads_pump(w) // (what came on a clipboard pipe, or an owner silent too long)
-	if w.off_event > 0 { off_drain(w) }
+	wake_target_drain(w)
 	take_injected(w)
 	return hand_out(w)
 }
@@ -689,6 +701,7 @@ poll_events :: proc(w: ^Window, wait: bool, timeout_ms: int = 0) -> []Event {
 // render.wait_for_frame then poll_events(w, false), as the Win32 path does).
 // The thread's deadline (wait_deadline_set) bounds the wait, and its procedure runs after it once it is past.
 wait_event :: proc(w: ^Window, timeout_ms: int = 0) {
+	if frame_gate().suspended do return
 	defer wait_deadline_run()
 	limit := wait_deadline_bound(timeout_ms)
 	if w.offscreen {
@@ -710,17 +723,18 @@ wait_event :: proc(w: ^Window, timeout_ms: int = 0) {
 // and so does another Wayland window's step of a resize.
 wait_handle :: proc(w: ^Window, handle: rawptr, timeout_ms: int = 0, until_press: bool = false) -> bool {
 	if handle == nil do return true
-	if w.in_poll {
+	fd := i32(uintptr(handle))
+	if target := wake_handle_target(handle); target != nil { fd = target.signal.fd }
+	if w.in_poll || frame_gate().suspended {
 		// a nested call (a frame callback): just wait on the handle, take no input
-		return poll_fd_wait(i32(uintptr(handle)), timeout_ms > 0 ?timeout_ms: -1) > 0
+		return poll_fd_wait(fd, timeout_ms > 0 ?timeout_ms: -1) > 0
 	}
 	w.in_poll = true
 	pumping  += 1
 	defer { w.in_poll = false; pumping -= 1 }
 	if !w.keep_events { drop_returned(w) }
 	w.keep_events = true
-	fd    := i32(uintptr(handle))
-	start := time.monotonic_now()
+	start        := time.monotonic_now()
 
 	for {
 		switch w.backend {
@@ -862,7 +876,7 @@ vblank_timing :: proc(h: Surface_Handles) -> (v: Vblank_Timing, ok: bool) {
 @(private)
 wait_is_over :: proc(w: ^Window) -> bool {
 	// (a repaint of a hidden window shows nothing: its request waits for the show)
-	return w.commands.count > 0 || w.clip_commands.count > 0 || clipboard_write_ready(w) || w.notify_commands.count > 0 || w.events.count > w.returned || w.injected.count > 0 || (w.paint_requested && w.show != .Hidden)
+	return wake_target_pending(w) || w.commands.count > 0 || w.clip_commands.count > 0 || clipboard_write_ready(w) || w.notify_commands.count > 0 || w.events.count > w.returned || w.injected.count > 0 || (w.paint_requested && w.show != .Hidden)
 }
 
 @(private) Pollfd :: struct { fd: i32, events: i16, revents: i16 }
@@ -889,19 +903,12 @@ window_focus :: proc(w: ^Window, on: bool, mods: Modifiers) {
 // Queues an event as if the system had delivered it (tests, remote control, macros). Call from the thread that polls.
 inject_event :: proc(w: ^Window, e: Event) {
 	_ = collections.append(&w.injected, e)
-	if w.offscreen { one: u64 = 1; sys_write(i32(w.off_event), &one, size_of(one)) }
+	if w.offscreen && w.wake_target != nil { wake_event_signal(w.wake_target.signal) }
 }
 
 @(private)
 off_wait :: proc(w: ^Window, timeout_ms: int) {
 	poll_sources(w, -1, timeout_ms > 0 ?timeout_ms: -1)
-}
-
-@(private)
-off_drain :: proc(w: ^Window) {
-	buf: u64
-
-	for sys_read(i32(w.off_event), &buf, size_of(buf)) == size_of(u64) {} // clear the counter
 }
 
 ////////////////////////////////

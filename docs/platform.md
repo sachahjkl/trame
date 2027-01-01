@@ -47,6 +47,13 @@ and the surface go, and `show_window` makes new ones and waits for their first c
 focuses it as a new window. (The role alone is not enough: the last frames' content updates may wait in the surface's
 queue behind a FIFO barrier of `wp_fifo_v1` that an unmapped surface never clears, and every later commit with them.)
 X11: unmapped (withdrawn). Windows: `SW_HIDE`.
+
+For a final close, `withdraw_window(w)` removes the window even if `is_closed(w)` is already true.
+Stop frame callbacks first. On macOS, withdrawal relinquishes Finder requests and dismisses native panels.
+On Wayland it removes the role and retains the native surface for the renderer.
+Release the renderer's target before `destroy_window(w)`. Never show or draw a withdrawn window again.
+If you use a Host, follow the [Host shutdown sequence](getting-started.md#shutdown).
+
 A window opened and not yet shown is hidden too, and gets no frame either. Wayland: it is a surface with no role (the
 renderer makes its surface on it); its toplevel is made at the first `show_window`, so a window never shown is in no
 task bar (ShojiWM lists every toplevel, even one with no picture yet). `set_maximized` and `set_fullscreen` asked before
@@ -118,6 +125,11 @@ Check for `nil` before starting the producer. Call `wake_target_signal(target)` 
 After the last signal, call `wake_target_release(target)` once for each successful acquisition.
 The target retains only the wake resources. It gives the producer no access to the window.
 The window prepares its wake resources at creation. Acquiring a target only increments a reference count.
+
+On Linux, a wake for any real window can end the wait on another window of the same thread.
+Check `events_waiting` for each window before waiting. A poll on another window leaves the target's wake pending.
+Poll the target window, then call `take_wake` to consume the wake. Each offscreen window has a private wait source.
+Pass a borrowed `wake_handle` to `wake_signal` or `wait_handle` only while the offscreen window lives.
 
 **Placement** — `outer_rect`, `client_origin`, `move_window`, `get_placement`, `set_placement`. `positions_known(w)`:
 whether the system gives this window its place and the pointer's on the screen (Windows, X11, offscreen: yes; Wayland:

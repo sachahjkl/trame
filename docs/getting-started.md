@@ -163,9 +163,18 @@ After input arrives, a window renders `Host.after_input` settling frames (`host.
 
 ### Shutdown
 
+If all windows share a shutdown worker, save their positions before withdrawal.
+After shutdown admission, call `host.hosts_withdraw(&shared)` between frames on the interface thread.
+It closes every post queue and detaches every frame callback before dismissing native panels and removing windows from the screen.
+This operation is final. `host_show` cannot bring these windows back.
+Until the last window is destroyed, `host_open` returns `false` on this Shared and device rest is disabled.
+Do not adopt a new window during this interval.
+The list, windows, views and States stay alive while you stop their producers.
+Then retire each Host. Finish the main Host last.
+
 To retire a Host while other windows continue:
 
-1. Between frames, call `host.host_close_begin(h)` on the interface thread. It ends builds and closes UI admission.
+1. Between frames, call `host.host_close_begin(h)` on the interface thread. It withdraws the window and starts retirement.
 2. Stop direct producers that post to the Host's State or window. Join them off the interface thread if they can block.
 3. Between frames, call `host.host_close_ready(h)`. If it returns false, keep serving the other windows and check again later.
 4. When it returns true, call `host.host_close_finish(h)` on the interface thread.
@@ -238,11 +247,13 @@ crash_bar.init(&app.crash_bar, p.last_crash)     // holds the previous crash rep
 | `no_session` | Disables session markers and crash checks for auxiliary helper processes. |
 | `launch` | Custom relaunch hook called by `program_end` (`nil` defaults to `setup.launch`). |
 
-`program_start` initializes the log and installs the crash handlers on the initial thread.
-It joins a worker that creates the session marker and then reads the previous crash report.
+Each `program_start` opens its own log. The first call owns crash state until process exit, even with `no_session`.
+On macOS, the system keeps its native crash handler.
+If the owner enables sessions, it joins a worker that creates the marker and reads the previous report.
+Later calls leave the owner's marker, log and reports alone.
 The report path is ready in `Program_Start.last_crash` when `program_start` returns.
 If the worker cannot complete, the program prints a diagnostic to standard error and exits with status 1.
-`program_end` frees `last_crash`, clears the session marker, and closes the log.
+`program_end` frees `last_crash` and closes the log. Only the owner ends the session.
 
 To restart after an update, call `host.restart_after_exit(&p, args)` (passing `nil` or flags such as `{"--hidden"}`) and exit normally. `program_end` relaunches `Program_Start.executable` after releasing single-instance locks and `prefs_page.install_launch`.
 

@@ -118,9 +118,7 @@ Wl_Conn :: struct {
 	// IME: the text-input manager and the per-seat text-input object
 	ti_manager: Wl_Proxy,
 	text_input: Wl_Proxy,
-	ti_enabled: bool,
-	ti_window:  ^Window, // the window the text-input is enabled for
-	ti_rect:    [4]i32, // the cursor rectangle told last (surface units)
+	ti_window:  ^Window, // the seat's current text-input focus
 	ime:        Ime_Compose, // what the input method sent, applied on `done`
 	// cursor shapes: the compositor draws them from a named shape (wp_cursor_shape_v1)
 	cursor_shape_manager: Wl_Proxy,
@@ -173,6 +171,8 @@ Wl_Window_State :: struct {
 	fractional:    Wl_Proxy, // wp_fractional_scale_v1 and wp_viewport: the buffer has w.size pixels, the surface
 	viewport:      Wl_Proxy, // `logical` on the output (nil: an integer buffer scale)
 	logical:       [2]int, // the surface's size, in the compositor's units
+	ti_enabled:    bool,
+	ti_rect:       [4]i32, // the caret belongs to this window even while another window has focus
 	launch_serial: Maybe(u32),
 	launches:      ^Launch_Token,
 	activation_token: Wl_Proxy, // an xdg_activation_token_v1 waiting for its `done` (wl_activate)
@@ -471,9 +471,7 @@ seat_capabilities :: proc "c" (_: rawptr, seat: Wl_Proxy, caps: u32) {
 		wl_pinch_attach()
 	} else if caps & WL_SEAT_POINTER == 0 && wlc.pointer != nil {
 		wl_pinch_detach()
-		wlc.pointer_surface = nil
-		if w := wlc.pointer_focus; w != nil { buttons_released(w, wlc.pointer_pos, wl_mods()); wl_push(w, { kind = .Mouse_Leave }) }
-		wlc.pointer_focus = nil
+		wl_pointer_leave()
 		if wlc.cursor_shape_device != nil {
 			wl.proxy_marshal_flags(wlc.cursor_shape_device, WP_CURSOR_SHAPE_DEVICE_DESTROY, nil, wl.proxy_get_version(wlc.cursor_shape_device), WL_MARSHAL_FLAG_DESTROY)
 			wlc.cursor_shape_device = nil
@@ -526,6 +524,8 @@ window_of_surface :: proc "contextless" (surface: Wl_Proxy) -> ^Window {
 	ud := wl.proxy_get_user_data(surface)
 	if ud == nil do return nil
 	st := (^Wl_Window_State)(ud)
+	// A queued seat event can still name a surface after its role has gone.
+	if st.xdg_toplevel == nil && st.layer_surface == nil do return nil
 	return st.win
 }
 
@@ -543,10 +543,16 @@ ptr_enter :: proc "c" (_: rawptr, _: Wl_Proxy, serial: u32, surface: Wl_Proxy, s
 }
 
 @(private)
-ptr_leave :: proc "c" (_: rawptr, _: Wl_Proxy, _: u32, _: Wl_Proxy) {
-	context         = wl_ctx_real()
+ptr_leave :: proc "c" (_: rawptr, _: Wl_Proxy, _: u32, surface: Wl_Proxy) {
+	if wlc.pointer_surface != surface do return
+	context = wl_ctx_real()
+	wl_pointer_leave()
+}
+
+@(private)
+wl_pointer_leave :: proc(notify := true) {
 	wlc.pinch.scale = 0
-	if w := wlc.pointer_focus; w != nil {
+	if w := wlc.pointer_focus; notify && w != nil {
 		buttons_released(w, wlc.pointer_pos, wl_mods()) // (the compositor took the pointer: the release will not come here)
 		wl_push(w, {kind = .Mouse_Leave})
 	}
@@ -715,9 +721,12 @@ kb_enter :: proc "c" (_: rawptr, _: Wl_Proxy, serial: u32, surface: Wl_Proxy, _:
 }
 
 @(private)
-kb_leave :: proc "c" (_: rawptr, _: Wl_Proxy, _: u32, _: Wl_Proxy) {
+kb_leave :: proc "c" (_: rawptr, _: Wl_Proxy, _: u32, surface: Wl_Proxy) {
 	context = wl_ctx_real()
-	if w := wlc.keyboard_focus; w != nil { window_focus(w, false, {}) }
+	if w := wlc.keyboard_focus; w != nil {
+		if wl_state(w).surface != surface do return
+		window_focus(w, false, {})
+	}
 	wlc.key_repeat.held = false
 	wlc.keyboard_focus  = nil
 }
@@ -1110,23 +1119,17 @@ wl_surface_make :: proc(w: ^Window, st: ^Wl_Window_State, role: bool) -> bool {
 	return true
 }
 
-// The surface and its scale objects go (wl_surface_make makes them again), and a request of the focus for it.
+// The scale and feedback objects belong to the rendering surface, even after its role has gone.
 @(private)
 wl_surface_destroy :: proc(st: ^Wl_Window_State) {
-	launch_drop(st)
-	wl_activation_drop(st)
-	wl_attention_drop(st)
-	wl_outside_bands_destroy(st)
-	if st.win != nil { st.win.outside_band = 0 }
 	if st.fractional != nil { wl.proxy_marshal_flags(st.fractional, WP_FRACTIONAL_DESTROY, nil, wl.proxy_get_version(st.fractional), WL_MARSHAL_FLAG_DESTROY) }
 	if st.viewport != nil { wl.proxy_marshal_flags(st.viewport, WP_VIEWPORT_DESTROY, nil, wl.proxy_get_version(st.viewport), WL_MARSHAL_FLAG_DESTROY) }
 	if st.surface != nil { wl.proxy_marshal_flags(st.surface, WL_SURFACE_DESTROY, nil, wl.proxy_get_version(st.surface), WL_MARSHAL_FLAG_DESTROY) }
-	if st.frame_cb != nil { wl.proxy_destroy(st.frame_cb) }
 
 	// (their listeners' data is `st`, which a closed window frees: no answer may reach them after)
 	for &f in st.feedbacks { if f != nil { wl.proxy_destroy(f); f = nil } }
 
-	st.fractional, st.viewport, st.surface, st.frame_cb = nil, nil, nil, nil
+	st.fractional, st.viewport, st.surface = nil, nil, nil
 }
 
 // Where the compositor shows the surface: the output it entered last is the window's (window_output_name).
@@ -1442,23 +1445,39 @@ wl_role_destroy :: proc(st: ^Wl_Window_State) {
 	if st.xdg_toplevel != nil { wl.proxy_marshal_flags(st.xdg_toplevel, XDG_TOPLEVEL_DESTROY, nil, wl.proxy_get_version(st.xdg_toplevel), WL_MARSHAL_FLAG_DESTROY) }
 	if st.xdg_surface != nil { wl.proxy_marshal_flags(st.xdg_surface, XDG_SURFACE_DESTROY, nil, wl.proxy_get_version(st.xdg_surface), WL_MARSHAL_FLAG_DESTROY) }
 	st.decoration, st.xdg_toplevel, st.xdg_surface = nil, nil, nil
+	st.acked = false
+	// A frame callback can activate a window. Neither request survives the mapping.
+	if st.win != nil { wl_frame_shown_forget(st.win) }
+	st.frame_held, st.presented, st.activate_pending = false, false, false
+	mem.free(st.activate_token, fm_os.heap_allocator())
+	st.activate_token = ""
+	launch_drop(st)
+	wl_activation_drop(st)
+	wl_attention_drop(st)
+	wl_outside_bands_destroy(st)
+	if st.win != nil { st.win.outside_band = 0 }
 }
 
-// The role and the surface go; wl_show makes new ones. Not the role alone: the last frames' content updates may wait in
-// the surface's queue (a FIFO barrier of wp_fifo_v1 that an unmapped surface never clears), and every later commit,
-// the new role's first one included, would wait behind them. A new surface starts with an empty queue. What renders to
-// the surface releases it first (host_hide: render.surface_drop).
+// The compositor's leave can arrive after the window disappears.
 @(private)
-wl_hide :: proc(w: ^Window) {
-	st := wl_state(w)
-	if st == nil || st.surface == nil do return
-	// what the seat keeps of the window: its leave may name a surface that is gone
-	if wlc.pointer_focus == w { wlc.pointer_focus = nil; wlc.pointer_surface = nil; wlc.pinch.scale = 0 }
+wl_forget_window :: proc(w: ^Window, temporary := false) {
+	if wlc.pointer_focus == w { wl_pointer_leave(temporary) }
 	wl_tablet_forget_window(w)
 	if wlc.keyboard_focus == w { wlc.keyboard_focus = nil; wlc.key_repeat.held = false }
+	if wlc.dnd_window == w { wl_dnd_withdraw(w, temporary) }
+	if wlc.ti_window == w { wl_ti_forget() }
+}
+
+// Temporary hides need a fresh surface on show. A FIFO barrier on the old surface can block every later commit.
+// Terminal withdrawal has no next frame. Keep the old surface until the renderer releases it.
+@(private)
+wl_hide :: proc(w: ^Window, keep_surface: bool = false) {
+	st := wl_state(w)
+	if st == nil || st.surface == nil do return
+	wl_forget_window(w, temporary = !keep_surface)
 	window_focus(w, false, {})
 	wl_role_destroy(st)
-	wl_surface_destroy(st)
+	if !keep_surface { wl_surface_destroy(st) }
 	wl.display_flush(wlc.display)
 	w.show = .Hidden
 }
@@ -1470,18 +1489,12 @@ wl_destroy :: proc(w: ^Window) {
 
 	for x, i in collections.to_slice(&wlc.windows) { if x == w { collections.ordered_remove(&wlc.windows, i); break } }
 
-	// what the seat keeps of the window: the compositor's leave for it may still be on its way
-	if wlc.pointer_focus == w { wlc.pointer_focus = nil; wlc.pointer_surface = nil; wlc.pinch.scale = 0 }
-	wl_tablet_forget_window(w)
-	if wlc.keyboard_focus == w { wlc.keyboard_focus = nil; wlc.key_repeat.held = false }
-	if wlc.dnd_window == w { wlc.dnd_window = nil }
-	if wlc.ti_window == w { wlc.ti_window = nil }
+	wl_forget_window(w)
 	wl_role_destroy(st)
 	wl_surface_destroy(st)
 	wl_drop_pixels(w)
 	wl.display_flush(wlc.display)
 	mem.free(st.title, context.allocator)
-	mem.free(st.activate_token, context.allocator)
 	collections.destroy(&st.input_rects)
 	mem.free(st, context.allocator)
 	w.wl = nil
@@ -1590,12 +1603,15 @@ wl_activate :: proc(w: ^Window) {
 wl_activate_token :: proc(w: ^Window, token: string) {
 	st := wl_state(w)
 	if st == nil || st.surface == nil || wlc.activation == nil do return
+	// A frame callback can consume the token with a different context from the caller.
+	heap := fm_os.heap_allocator()
 	if !st.presented {
-		mem.free(st.activate_token, context.allocator)
-		st.activate_token = (strings.clone(token, context.allocator) or_else "")
+		mem.free(st.activate_token, heap)
+		st.activate_token = (strings.clone(token, heap) or_else "")
 		return
 	}
-	ctoken := (strings.clone_to_cstring(token, context.temp_allocator) or_else nil)
+	ctoken := strings.clone_to_cstring(token, heap) or { return }
+	defer mem.free(([^]u8)(ctoken)[:len(token) + 1], heap)
 	wl.proxy_marshal_flags(wlc.activation, XDG_ACTIVATION_ACTIVATE, nil, wl.proxy_get_version(wlc.activation), 0, ctoken, st.surface)
 	wl.display_flush(wlc.display)
 }
@@ -1607,7 +1623,7 @@ wl_activation_flush :: proc(w: ^Window, st: ^Wl_Window_State) {
 		token := st.activate_token
 		st.activate_token, st.activate_pending = "", false
 		wl_activate_token(w, token)
-		mem.free(token, context.allocator)
+		mem.free(token, fm_os.heap_allocator())
 	} else if st.activate_pending {
 		st.activate_pending = false
 		wl_activate(w)

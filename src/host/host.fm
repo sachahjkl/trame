@@ -75,10 +75,11 @@ REST_AFTER_DEFAULT :: 30 * time.Second
 
 // What the windows of a program share. Filled by the first host_open, ended with the last host_close.
 Shared :: struct {
-	delivering:         bool, // A nested frame cannot replace a borrowed input batch or change its UI state.
-	frames_active:      int,
-	closing_hosts:      int,
-	retired_views:      ^View_Window,
+	delivering:    bool, // A nested frame cannot replace a borrowed input batch or change its UI state.
+	frames_active: int,
+	closing_hosts: int,
+	withdrawn:     bool, // Final withdrawal closes admission through the last native destructor.
+	retired_views: ^View_Window,
 	retired_views_tail: ^View_Window,
 	reaping_views:      bool,
 	close_pumping:      bool,
@@ -188,7 +189,7 @@ Host :: struct {
 }
 
 @(private)
-Host_Close_Phase :: enum { Open, Preparing, Retiring }
+Host_Close_Phase :: enum { Open, Withdrawing, Withdrawn, Preparing, Retiring, Checking, Closed }
 
 // How long the steps of the last picture took. (The builds are the application's to time: `builds` may make several.)
 Host_Times :: struct { draw, present: time.Duration }
@@ -205,6 +206,7 @@ Host_Drawable_Pace :: struct {
 // own faces): the host takes them as they are, `sh` filled. The first one adopted is the main one. Its state is the application's to
 // init (ui.init), as it was before.
 host_adopt :: proc(h: ^Host, sh: ^Shared, w: ^platform.Window, build: proc(h: ^Host, size: Vec2), user: rawptr = nil) {
+	assert(!sh.withdrawn, "host: cannot adopt a window during final withdrawal")
 	first        := sh.main == nil
 	h.close_phase = .Open
 	h.shared, h.win, h.build, h.user, h.paced = sh, w, build, user, first
@@ -232,6 +234,7 @@ Open_Failure :: enum u8 {
 // standard error and, for the first window of a Windows program without a console, in a message box. The program then
 // returns from main with its exit code.
 host_open :: proc(h: ^Host, sh: ^Shared, o: Open_Options, build: proc(h: ^Host, size: Vec2), user: rawptr = nil) -> bool {
+	if sh.withdrawn { h.failure = .Refused; return false }
 	first        := sh.main == nil
 	h.close_phase = .Open
 	h.shared, h.build, h.user, h.paced = sh, build, user, first
@@ -386,6 +389,7 @@ host_close :: proc(h: ^Host, bound: time.Duration = 0) -> bool {
 host_close_admitted :: proc(h: ^Host) -> bool {
 	sh := h.shared
 	host_close_begin(h)
+	if h.close_phase != .Retiring do return false
 	if !host_close_ready(h) {
 		pumped := false
 		#if target.OS == .Darwin || target.OS == .Windows || target.OS == .Linux {
@@ -415,14 +419,49 @@ host_close_admitted :: proc(h: ^Host) -> bool {
 	return true
 }
 
+// After shutdown admission, withdraw all windows between frames. Producers can still borrow each State.
+hosts_withdraw :: proc(sh: ^Shared) {
+	if sh.main == nil || sh.withdrawn do return
+	assert(sh.frames_active == 0 && !sh.delivering && !sh.reaping_views && !sh.close_pumping && !ui.building() &&
+		platform.frame_gate().depth == 0, "host: withdraw windows between frames and outside close callbacks")
+	sh.withdrawn = true
+	platform.wait_deadline_clear(sh)
+
+	// Native dismissal can release a worker that posts to another window.
+	for h := sh.hosts; h != nil; h = h.next { host_withdraw_begin(h) }
+
+	for h := sh.hosts; h != nil; h = h.next { host_withdraw_finish(h) }
+}
+
+@(private = "file")
+host_withdraw_begin :: proc(h: ^Host) {
+	if h.close_phase != .Open do return
+	assert(!ui.file_tree_drag_running(&h.state), "host: withdraw a file drag's window only after the native drag returns")
+	h.close_phase = .Withdrawing
+	h.hidden      = true
+	if h.win != nil { h.win.on_frame = nil }
+	ui.post_close(&h.state)
+}
+
+@(private = "file")
+host_withdraw_finish :: proc(h: ^Host) {
+	if h.close_phase != .Withdrawing do return
+	// A synchronous native callback cannot enter the same transition twice.
+	h.close_phase = .Preparing
+	if h.win != nil { platform.withdraw_window(h.win) }
+	h.close_phase = .Withdrawn
+}
+
 // Retire a window on the interface thread, outside its frame. Keep the Host and its Shared alive until finish.
 host_close_begin :: proc(h: ^Host) {
-	if h.close_phase != .Open do return
-	assert(!ui.file_tree_drag_running(&h.state), "host: destroy a file drag's window only after the native drag returns")
 	sh := h.shared
 	assert(sh.main != h || !ui.building(), "host: host_close inside a build")
+	if h.close_phase == .Open {
+		host_withdraw_begin(h)
+		host_withdraw_finish(h)
+	}
+	if h.close_phase != .Withdrawn do return
 	h.close_phase     = .Preparing
-	h.win.on_frame    = nil
 	sh.closing_hosts += 1
 
 	for p := &sh.hosts; p^ != nil; p = &p^.next {
@@ -432,21 +471,13 @@ host_close_begin :: proc(h: ^Host) {
 	h.next = nil
 	ui.destroy_begin(&h.state)
 	_ = host_close_handover(h)
-	if !h.win.offscreen && (!h.hidden || platform.is_window_visible(h.win)) {
-		if sh.main == h || h.surface.valid {
-			host_hide(h)
-		} else {
-			h.hidden = true
-			platform.hide_window(h.win)
-		}
-	}
 	h.close_phase = .Retiring
 }
 
 // Check between frames, after all direct post producers have stopped. Keep serving the surviving windows.
 host_close_ready :: proc(h: ^Host) -> bool {
 	sh := h.shared
-	if sh.frames_active != 0 || sh.delivering || sh.reaping_views || ui.building() ||
+	if h.close_phase != .Retiring || sh.close_pumping || sh.frames_active != 0 || sh.delivering || sh.reaping_views || ui.building() ||
 	platform.frame_gate().depth != 0 do return false
 	view_windows_reap(sh)
 	return host_close_ready_state(h)
@@ -455,6 +486,9 @@ host_close_ready :: proc(h: ^Host) -> bool {
 @(private)
 host_close_ready_state :: proc(h: ^Host) -> bool {
 	if h.close_phase != .Retiring do return false
+	// A loss callback can ask about the same Host while we discard its replies.
+	h.close_phase = .Checking
+	defer h.close_phase = .Retiring
 	ready := ui.destroy_ready(&h.state)
 	if !ready || h.retired_children != 0 do return false
 	sh := h.shared
@@ -500,6 +534,8 @@ host_close_handover :: proc(h: ^Host) -> bool {
 
 @(private)
 host_close_release :: proc(h: ^Host) {
+	// A native destruction hook can still reach the Host after its State is gone.
+	h.close_phase = .Closed
 	host_composition_release(h)
 	sh   := h.shared
 	last := sh.main == h
@@ -529,7 +565,7 @@ host_close_release :: proc(h: ^Host) {
 	h.drawable_pace = {}
 	if title, ok := h.window_title.?; ok { memory.free(title, os.heap_allocator()) }
 	h.window_title, h.window_title_pending = nil, false
-	if sh.main != nil { rest_follow(sh) }
+	if last { sh.withdrawn = false } else { rest_follow(sh) }
 }
 
 // The open window that can take the renderer when the first one closes: one with a surface of its own (not a headless
@@ -540,7 +576,7 @@ surface_heir :: proc(sh: ^Shared) -> ^Host {
 
 	for o := sh.hosts; o != nil; o = o.next {
 		// A detached view must finish before its owner, so it cannot inherit the last renderer.
-		if o.owner == nil && o.surface.valid && !o.surface.held && !o.no_picture && !platform.is_closed(o.win) do return o
+		if o.close_phase == .Open && o.owner == nil && o.surface.valid && !o.surface.held && !o.no_picture && !platform.is_closed(o.win) do return o
 	}
 
 	return nil
@@ -584,9 +620,14 @@ host_sync_document_owner :: proc(h: ^Host) -> bool {
 	return enabled
 }
 
+@(private = "file")
+host_frame_allowed :: proc(h: ^Host) -> bool {
+	return h.close_phase == .Open && !platform.frame_gate().suspended && !ui.building() && !h.shared.delivering
+}
+
 // One frame of this window. `inner`: asked for from a loop of the system.
 host_frame :: proc(h: ^Host, inner: bool = false) {
-	if h.close_phase != .Open || ui.building() || h.shared.delivering do return
+	if !host_frame_allowed(h) do return
 	sh := h.shared
 	sh.frames_active += 1
 	defer {
@@ -764,6 +805,7 @@ host_present_free :: proc(h: ^Host) -> bool {
 // Takes the window off the screen, its interface kept: the renderer's surface goes first, then the window's (Wayland
 // destroys its surface: platform.hide_window). Make no frame of it until host_show. Not from inside its frame.
 host_hide :: proc(h: ^Host) {
+	if h.close_phase != .Open do return
 	ui.file_tree_drag_cancel(&h.state)
 	host_composition_release(h)
 	// (the windows of its views go with it: made after its frames, they would stay frozen on the screen)
@@ -787,6 +829,7 @@ host_hide :: proc(h: ^Host) {
 // Brings back a window host_hide took off the screen (or shows it the first time): its next frame makes the renderer's
 // surface again (host_frame, Window.shown_again).
 host_show :: proc(h: ^Host) {
+	if h.close_phase != .Open do return
 	h.hidden = false
 	platform.wait_deadline_clear(h.shared)
 	// (a resting renderer's device made on a thread while the window maps: its first frame takes it)
@@ -799,14 +842,15 @@ host_show :: proc(h: ^Host) {
 
 // Whether the window is on the screen, by the host's word or by the system's (a program that showed it with
 // platform.show_window): what keeps its Shared's renderer awake.
-host_visible :: proc(h: ^Host) -> bool { return !h.hidden || platform.is_window_visible(h.win) }
+host_visible :: proc(h: ^Host) -> bool { return h.close_phase == .Open && (!h.hidden || platform.is_window_visible(h.win)) }
 
 // The renderer of `sh` lets its graphics device go now, every window's surface with it (render.rest): the next frame of a
 // window shown takes a new device (src/md/infrastructure/device-rest.md). The host does it by itself once no window has
 // shown for Shared.rest_after; a program that knows it will stay hidden calls it sooner. Not from inside a frame. False:
 // nothing to let go (at rest already, no device yet) or a backend that cannot (Windows).
 rest :: proc(sh: ^Shared) -> bool {
-	if sh.main == nil do return false
+	// A retiring Host can own a target outside the list until host_close_release.
+	if sh.main == nil || sh.withdrawn || sh.closing_hosts != 0 do return false
 	others := collections.array_make(^render.Surface, 8, context.temp_allocator)
 
 	for o := sh.hosts; o != nil; o = o.next {
@@ -822,7 +866,7 @@ rest :: proc(sh: ^Shared) -> bool {
 // call it (platform.wait_deadline_set), whatever window the program waits on.
 @(private = "file")
 rest_follow :: proc(sh: ^Shared) {
-	if sh == nil || sh.main == nil do return
+	if sh == nil || sh.main == nil || sh.withdrawn do return
 
 	for o := sh.hosts; o != nil; o = o.next {
 		if host_visible(o) { platform.wait_deadline_clear(sh); return }
@@ -1222,7 +1266,7 @@ frame_stats :: proc(ring: ^Frame_Ring) -> (s: Frame_Stats) {
 // What the window calls from inside the system's loop (platform.Window.on_frame).
 host_paint :: proc(user: rawptr) {
 	h := (^Host)(user)
-	if h.close_phase != .Open || ui.building() || h.shared.delivering do return
+	if !host_frame_allowed(h) do return
 	if h.rest_frame != nil && h.win.size == h.shown {
 		h.rest_frame(h)
 	} else {
