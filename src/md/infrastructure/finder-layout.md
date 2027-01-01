@@ -21,8 +21,23 @@ store its size exponent. The free lists describe the remaining splits of the ini
 Use a zero-initialized allocation for unused table entries, reserved fields and padding.
 Check the padding with an arena backed by dirty memory.
 
-Keep the writable mount outside the staging tree. If normal and forced detachment both
-fail, report the mount path and never recursively delete through it.
+The packager and updater share one mount cycle. A successful attach must identify a volume at
+the exact canonical mount point in the requested access mode. Record its filesystem ID and
+mount source. Check all four values before using the volume and before each detach.
+
+If the attach client never starts, the caller can remove the empty point. A normal exit reports
+the client's result, but can leave a system request in progress. Only success followed by the
+exact volume observation confirms the attach. If attach is uncertain or the volume disappears,
+changes identity or has the wrong access mode, keep the mount and image.
+Do not infer ownership of a volume from a failed directory removal.
+
+After a normal detach refusal, make one short forced attempt if the same volume remains.
+If detach times out, keep the image without sending another request. The identity check precedes
+the command; it does not make the observation and the command atomic.
+Detach does not need a file for output. Forced detach can authorize cleanup but cannot
+authorize conversion, publication or installation. Remove the mount point without recursion
+before removing its work tree. Keep the destination of an uncertain writer. The packaging
+diagnostic gives the paths left for inspection.
 
 Embed only Graphite so the packaging tool can run outside the checkout. A caller can
 supply a PNG without changing the toolkit. Reject an empty command option so a missing

@@ -5,6 +5,7 @@ fmt :: #import "std:format"
 #import "std:os"
 #import "std:strings"
 #import "std:testing"
+#import "../../src/disk_image"
 #import "../../src/toolbox"
 
 @(test)
@@ -177,4 +178,91 @@ macos_package_metadata :: proc(t: ^testing.T) {
 	for version in ["", ".1.2", "1..2", "1.2.", "1.2", "1.2.3.4", "1.2.3-beta"] {
 		testing.expect(t, !macos_version_valid(version))
 	}
+}
+
+@(test)
+macos_image_write_keeps_an_uncertain_destination :: proc(t: ^testing.T) {
+	uncertain :: proc(command: []string, options: disk_image.Command) -> disk_image.Exit {
+		if options.limit <= 0 || os.write_entire_file(command[len(command) - 1], nil) != .None do return .Failed
+		return .Unconfirmed
+	}
+	root := os.make_directory_temp("", "trame-image-write-*", context.temp_allocator) or { testing.fail_now(t, "temporary stage"); return }
+	defer _ = os.remove_all(root)
+	output      := join({root, "image.dmg"})
+	clean_stage := true
+	why         := macos_write_image({disk_image.IMAGE_TOOL, "convert", output}, "convert", root, output, &clean_stage, uncertain)
+	testing.expect(t, !clean_stage)
+	testing.expect(t, os.exists(output))
+	testing.expect(t, strings.contains(why, output))
+}
+
+@(test)
+macos_image_mount_reports_kept_stage_and_image :: proc(t: ^testing.T) {
+	uncertain :: proc(command: []string, _: disk_image.Command) -> disk_image.Exit {
+		assert(command[1] == "attach")
+		return .Failed
+	}
+
+	observe :: proc(point: string) -> (disk_image.Volume, bool) {
+		return {.point, source = "/dev/volume"}, true
+	}
+	root := os.make_directory_temp("", "trame-image-mount-*", context.temp_allocator) or { testing.fail_now(t, "temporary stage"); return }
+	defer _ = os.remove_all(root)
+	point := join({root, "volume"})
+	image := join({root, "image.dmg"})
+	if !testing.expect_value(t, os.make_directory(point), os.Error.None) do return
+	if !testing.expect_value(t, os.write_entire_file(image, nil), os.Error.None) do return
+	mount   := disk_image.Mount {.point}
+	backend := disk_image.Backend {uncertain, observe}
+	ready   := disk_image.attach(&mount, image, backend)
+	testing.expect(t, !ready)
+	clean_stage := true
+	why         := macos_finish_image_mount(&mount, image, root, backend, ready, "failed to attach", &clean_stage)
+	testing.expect(t, !clean_stage)
+
+	for kept in [image, point, root] {
+		testing.expect(t, strings.contains(why, kept), kept)
+		testing.expect(t, os.exists(kept), kept)
+	}
+}
+
+@(test)
+macos_install_uncertain_copy_keeps_its_root_after_detach :: proc(t: ^testing.T) {
+	run :: proc(command: []string, _: disk_image.Command) -> disk_image.Exit {
+		if command[0] == "/usr/bin/ditto" {
+			destination := command[len(command) - 1]
+			if os.make_directory(destination) != .None do return .Failed
+			return .Unconfirmed
+		}
+		assert(command[0] == disk_image.IMAGE_TOOL)
+		if command[1] == "attach" {
+			// The mount point precedes the final image argument.
+			point := command[len(command) - 2]
+			return disk_image.Exit.Succeeded if os.symlink(MACOS_APPLICATIONS, join({ point, MACOS_APPLICATIONS_LINK })) == .None else .Failed
+		}
+		assert(command[1] == "detach" && command[2] != "-force")
+		return disk_image.Exit.Succeeded if os.remove(join({ command[2], MACOS_APPLICATIONS_LINK })) == .None else .Failed
+	}
+
+	observe :: proc(point: string) -> (disk_image.Volume, bool) {
+		return {.point, source = "/dev/volume"}, true
+	}
+
+	check_layout :: proc(_: string, _: Finder_Layout) -> string { return "" }
+
+	root := os.make_directory_temp("", "trame-install-copy-*", context.temp_allocator) or { testing.fail_now(t, "temporary install root"); return }
+	defer _ = os.remove_all(root)
+	app_name :: "Test.app"
+	point     := join({root, "volume"})
+	installed := join({root, MACOS_APPLICATIONS_LINK})
+	copy      := join({installed, app_name})
+	image     := join({root, "test.dmg"})
+	if !testing.expect_value(t, os.make_directory(installed), os.Error.None) do return
+	clean_root, clean_stage := true, true
+	why := macos_install_copy(image, app_name, root, point, copy, {}, &clean_stage, &clean_root, {run, observe}, check_layout)
+	testing.expect(t, !clean_root)
+	testing.expect(t, clean_stage)
+	testing.expect(t, !os.exists(point), "normal detach removed the mount point")
+	testing.expect(t, os.exists(root) && os.exists(copy), "the unfinished copy and its root are still present")
+	testing.expect(t, strings.contains(why, root) && strings.contains(why, copy))
 }

@@ -1,0 +1,61 @@
+#+build darwin
+#module disk_image
+
+#import "std:bytes"
+#import "std:os"
+#import "std:strings"
+#import "std:sys/darwin"
+time :: #import "std:temporal"
+#import "../process"
+
+native_backend :: proc() -> Backend {
+	return {run, observe}
+}
+
+// A child that exits normally has a status. Timeout, cancellation and signals leave its work uncertain.
+run :: proc(command: []string, options: Command = {}) -> Exit {
+	if options.limit < 0 || stopped(options.stop) do return .Not_Started
+	limit   := TOOL_LIMIT if options.limit == 0 else options.limit
+	output  := options.output if os.file_is_valid(options.output) else os.null_file
+	details := options.details if os.file_is_valid(options.details) else os.null_file
+	started := time.monotonic_now()
+	child := process.tree_start({
+			.command, stdin = os.null_file, stdout = output, stderr = details,
+			unset_env = {"DITTONORSRC"},
+			env       = {"PATH=/usr/bin:/bin:/usr/sbin:/sbin", "LC_ALL=C"},
+		}) or { return .Not_Started }
+	defer process.tree_close(&child)
+
+	// A long tool call must not delay cancellation of the updater.
+	POLL :: 100 * time.Millisecond
+
+	for !stopped(options.stop) {
+		left := limit - time.monotonic_since(started)
+		if left <= 0 do break
+		end := process.tree_wait(&child, min(left, POLL)) or_continue
+		if end.signaled do return .Unconfirmed
+		return .Succeeded if end.code == 0 else .Failed
+	}
+
+	// tree_close kills the group and can reap a live leader asynchronously.
+	return .Unconfirmed
+}
+
+@(private)
+stopped :: proc(stop: ^Atomic(bool)) -> bool {
+	return stop != nil && stop.load(.Acquire)
+}
+
+@(private)
+observe :: proc(point: string) -> (Volume, bool) {
+	name := strings.clone_to_cstring(point, context.temp_allocator) or { return {}, false }
+	status: darwin.File_System_Status
+	if darwin.statfs(name, &status) != 0 do return {}, false
+	mounted_at   := bytes.cstring_at(transmute([]u8) status.f_mntonname[:], 0) or { return {}, false }
+	mounted_from := bytes.cstring_at(transmute([]u8) status.f_mntfromname[:], 0) or { return {}, false }
+	// Preserve only exact names, and keep the source after the statfs record leaves the stack.
+	if mounted_at != point do return {}, false
+	source := strings.clone(mounted_from, context.temp_allocator) or { return {}, false }
+	mode   := Mode.Read_Only if (status.f_flags & darwin.MNT_RDONLY) != 0 else Mode.Read_Write
+	return {.point, .source, id = transmute(u64) status.f_fsid, .mode}, true
+}

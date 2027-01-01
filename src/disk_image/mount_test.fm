@@ -1,0 +1,229 @@
+#module disk_image
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:testing"
+
+@(private = "file")
+exact_volume :: proc(point: string) -> (Volume, bool) {
+	// Disk identifier and source are independent parts of the identity.
+	ORIGINAL_ID :: 1
+	return {.point, source = "/dev/image", id = ORIGINAL_ID}, true
+}
+
+@(test)
+bundle_mount_rejects_uncertain_attach :: proc(t: ^testing.T) {
+	uncertain :: proc(command: []string, _: Command) -> Exit {
+		// Abort if the lifecycle tries to detach an image owned by an uncertain request.
+		assert(command[1] == "attach")
+		return .Unconfirmed
+	}
+	backend := Backend {uncertain, exact_volume}
+	mount   := Mount {point = "/private/volume"}
+	testing.expect(t, !attach(&mount, "/private/image.dmg", backend))
+	testing.expect(t, !confirmed(&mount, backend))
+	testing.expect(t, !detach(&mount, backend))
+	testing.expect(t, !remove_point(&mount))
+}
+
+@(test)
+bundle_mount_recovery_allows_cleanup_only :: proc(t: ^testing.T) {
+	run :: proc(command: []string, options: Command) -> Exit {
+		if command[1] == "attach" do return .Succeeded
+		assert(command[1] == "detach")
+		if command[2] != "-force" do return .Failed
+		assert(options.stop == nil && options.limit > 0 && options.limit < TOOL_LIMIT)
+		assert(!os.file_is_valid(options.output) && !os.file_is_valid(options.details))
+		return .Succeeded
+	}
+	point := os.make_directory_temp("", "disk-image-recovery-*", context.temp_allocator) or { testing.fail_now(t, "temporary mount"); return }
+	defer _ = os.remove_all(point)
+	backend := Backend {run, exact_volume}
+	mount   := Mount {.point}
+	testing.expect(t, attach(&mount, "/image.dmg", backend))
+	testing.expect(t, !detach(&mount, backend), "forced detach does not authorize publication")
+	testing.expect(t, remove_point(&mount), "forced detach allows cleanup")
+}
+
+@(test)
+bundle_mount_removes_a_point_when_launch_was_refused :: proc(t: ^testing.T) {
+	refused :: proc(command: []string, _: Command) -> Exit {
+		assert(command[1] == "attach")
+		return .Not_Started
+	}
+	point := os.make_directory_temp("", "disk-image-refused-*", context.temp_allocator) or { testing.fail_now(t, "temporary mount"); return }
+	defer _ = os.remove_all(point)
+	backend := Backend {refused, exact_volume}
+	mount   := Mount {.point}
+	testing.expect(t, !attach(&mount, "/image.dmg", backend))
+	testing.expect(t, !detach(&mount, backend))
+	testing.expect(t, remove_point(&mount))
+}
+
+@(test)
+bundle_mount_rejects_parent_mount_and_wrong_mode :: proc(t: ^testing.T) {
+	attach_only :: proc(command: []string, _: Command) -> Exit {
+		assert(command[1] == "attach" && command[2] == "-readwrite")
+		return .Succeeded
+	}
+
+	on_parent :: proc(_: string) -> (Volume, bool) {
+		return exact_volume("/private")
+	}
+	point :: "/private/volume"
+	observers: [2]proc(string) -> (Volume, bool) = { on_parent, exact_volume }
+
+	for observer in observers {
+		// The second observer reports the right path, but only a read-only mount.
+		backend := Backend {attach_only, observer}
+		mount   := Mount {.point, mode = .Read_Write}
+		testing.expect(t, !attach(&mount, "/private/image.dmg", backend))
+		testing.expect(t, !detach(&mount, backend))
+		testing.expect(t, !remove_point(&mount))
+	}
+}
+
+@(test)
+bundle_mount_rejects_a_replacement_at_the_same_point :: proc(t: ^testing.T) {
+	attach_only :: proc(command: []string, _: Command) -> Exit {
+		assert(command[1] == "attach")
+		return .Succeeded
+	}
+
+	new_source :: proc(point: string) -> (Volume, bool) {
+		volume       := exact_volume(point) or { return {}, false }
+		volume.source = "/dev/replaced"
+		return volume, true
+	}
+
+	new_id :: proc(point: string) -> (Volume, bool) {
+		volume    := exact_volume(point) or { return {}, false }
+		volume.id += 1 // Only the filesystem ID changes.
+		return volume, true
+	}
+
+	new_mode :: proc(point: string) -> (Volume, bool) {
+		volume     := exact_volume(point) or { return {}, false }
+		volume.mode = .Read_Write
+		return volume, true
+	}
+
+	gone :: proc(_: string) -> (Volume, bool) { return {}, false }
+	observers: [4]proc(string) -> (Volume, bool) = { new_source, new_id, new_mode, gone }
+
+	for observer in observers {
+		backend := Backend {attach_only, exact_volume}
+		mount   := Mount {point = "/private/volume"}
+		testing.expect(t, attach(&mount, "/private/image.dmg", backend))
+		testing.expect(t, confirmed(&mount, backend))
+		backend.observe = observer
+		testing.expect_value(t, copy_application(&mount, "/source", "/destination", backend), Exit.Not_Started)
+		backend.observe = exact_volume
+		testing.expect(t, !detach(&mount, backend), "identity loss prevents later detach")
+		testing.expect(t, !remove_point(&mount))
+	}
+}
+
+@(test)
+bundle_mount_finishes_once_and_requires_nonrecursive_removal :: proc(t: ^testing.T) {
+	run :: proc(command: []string, _: Command) -> Exit {
+		switch command[1] {
+		case "attach": return .Succeeded
+		case "--rsrc":
+			return Exit.Succeeded if os.write_entire_file(command[len(command) - 1], nil) == .None else .Failed
+		case "detach":
+			// The marker is outside the mount point and refuses a second creation.
+			path   := fmt.temp("{}/../detached", command[2])
+			marker := os.open(path, { .Create, .Excl, .Write }) or { assert(false); return .Failed }
+			_       = os.close(marker)
+			return .Succeeded
+		}
+		return .Failed
+	}
+
+	for obstructed in [false, true] {
+		root := os.make_directory_temp("", "disk-image-cycle-*", context.temp_allocator) or { testing.fail_now(t, "temporary root"); return }
+		defer _ = os.remove_all(root)
+		point   := fmt.temp("{}/volume", root)
+		backend := Backend {run, exact_volume}
+		mount   := Mount {.point}
+		if !testing.expect_value(t, os.make_directory(point), os.Error.None) do return
+		if obstructed {
+			blocker := fmt.temp("{}/obstruction", point)
+			if !testing.expect_value(t, os.write_entire_file(blocker, nil), os.Error.None) do return
+		}
+		testing.expect(t, attach(&mount, fmt.temp("{}/image.dmg", root), backend))
+		testing.expect_value(t, copy_application(&mount, "/source", fmt.temp("{}/copied", root), backend), Exit.Succeeded)
+		testing.expect(t, detach(&mount, backend))
+		testing.expect(t, !detach(&mount, backend))
+		testing.expect_value(t, remove_point(&mount), !obstructed)
+		testing.expect_value(t, os.exists(point), obstructed)
+	}
+}
+
+@(test)
+bundle_mount_refused_detach_checks_identity_before_recovery :: proc(t: ^testing.T) {
+	run :: proc(command: []string, _: Command) -> Exit {
+		if command[1] == "attach" do return .Succeeded
+		assert(command[1] == "detach" && command[2] != "-force")
+		_ = os.remove(fmt.temp("{}/mounted", command[2]))
+		return .Failed
+	}
+
+	observe :: proc(point: string) -> (Volume, bool) {
+		if !os.exists(fmt.temp("{}/mounted", point)) do return {}, false
+		return exact_volume(point)
+	}
+	point := os.make_directory_temp("", "disk-image-detach-*", context.temp_allocator) or { testing.fail_now(t, "temporary mount"); return }
+	defer _ = os.remove_all(point)
+	if !testing.expect_value(t, os.write_entire_file(fmt.temp("{}/mounted", point), nil), os.Error.None) do return
+	backend := Backend {run, observe}
+	mount   := Mount {.point}
+	testing.expect(t, attach(&mount, "/image.dmg", backend))
+	testing.expect(t, !detach(&mount, backend))
+	testing.expect(t, !remove_point(&mount))
+}
+
+@(test)
+bundle_mount_timeout_refuses_another_detach_and_cleanup :: proc(t: ^testing.T) {
+	run :: proc(command: []string, _: Command) -> Exit {
+		if command[1] == "attach" do return .Succeeded
+		assert(command[1] == "detach" && command[2] != "-force")
+		// Record exactly one request outside the empty mount point.
+		marker := os.open(fmt.temp("{}/../detach-request", command[2]), { .Create, .Excl, .Write }) or { assert(false); return .Failed }
+		_       = os.close(marker)
+		return .Unconfirmed
+	}
+	root := os.make_directory_temp("", "disk-image-detach-timeout-*", context.temp_allocator) or { testing.fail_now(t, "temporary root"); return }
+	defer _ = os.remove_all(root)
+	point   := fmt.temp("{}/volume", root)
+	backend := Backend {run, exact_volume}
+	mount   := Mount {.point}
+	if !testing.expect_value(t, os.make_directory(point), os.Error.None) do return
+	testing.expect(t, attach(&mount, fmt.temp("{}/image.dmg", root), backend))
+	testing.expect(t, !detach(&mount, backend))
+	testing.expect(t, os.exists(fmt.temp("{}/detach-request", root)))
+	testing.expect(t, !detach(&mount, backend))
+	testing.expect(t, !remove_point(&mount))
+	testing.expect(t, os.exists(point))
+}
+
+@(test)
+bundle_mount_rejects_empty_source_after_attach :: proc(t: ^testing.T) {
+	run :: proc(command: []string, _: Command) -> Exit {
+		assert(command[1] == "attach")
+		return .Succeeded
+	}
+
+	empty_source :: proc(point: string) -> (Volume, bool) {
+		volume       := exact_volume(point) or { return {}, false }
+		volume.source = ""
+		return volume, true
+	}
+	backend := Backend {run, empty_source}
+	mount   := Mount {point = "/private/volume"}
+	testing.expect(t, !attach(&mount, "/private/image.dmg", backend))
+	backend.observe = exact_volume
+	testing.expect(t, !detach(&mount, backend))
+	testing.expect(t, !remove_point(&mount))
+}

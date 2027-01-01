@@ -5,7 +5,7 @@
 fmt :: #import "std:format"
 #import "std:os"
 #import "std:strings"
-#import "../../src/toolbox"
+#import "../../src/disk_image"
 
 // Finder stores an Alias Manager record in icvp.
 carbon_core :: #foreign "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/CarbonCore"
@@ -65,17 +65,24 @@ finder_alias_matches :: proc(mount, alias: string) -> bool {
 	return FSCompareFSRefs(&expected, &actual) == 0
 }
 
-finder_plist :: proc(stage, key, fields: string) -> string {
+finder_plist :: proc(stage, key, fields: string, clean_stage: ^bool) -> (string, string) {
 	file := join({stage, key})
 	xml  := fmt.temp("{}{}</dict></plist>", MACOS_PLIST_HEADER, fields)
-	if os.write_entire_file(file, transmute([]u8) xml) != .None do return ""
-	if !toolbox.run({ "/usr/bin/plutil", "-convert", "binary1", "--", file }) do return ""
-	data := os.read_entire_file(file, context.temp_allocator) or { return "" }
-	return string(data)
+	if os.write_entire_file(file, transmute([]u8) xml) != .None do return "", fmt.temp("cannot write {}", file)
+	exit := disk_image.run({"/usr/bin/plutil", "-convert", "binary1", "--", file})
+	if exit == .Unconfirmed {
+		clean_stage^ = false
+		return "", fmt.temp("Finder property list conversion did not settle; kept stage {} and destination {}", stage, file)
+	}
+	if exit != .Succeeded do return "", fmt.temp("cannot convert {}", file)
+	data := os.read_entire_file(file, context.temp_allocator) or { return "", fmt.temp("cannot read {}", file) }
+	return string(data), ""
 }
 
-finder_write_layout :: proc(mount, stage: string, layout: ^Finder_Layout) -> string {
-	entries := os.read_directory(mount, context.temp_allocator) or { return "cannot list the writable disk image" }
+finder_write_layout :: proc(mount: ^disk_image.Mount, stage: string, layout: ^Finder_Layout,
+	clean_stage: ^bool, backend: disk_image.Backend) -> string {
+	point   := mount.point
+	entries := os.read_directory(point, context.temp_allocator) or { return "cannot list the writable disk image" }
 	app     := ""
 
 	for entry in entries {
@@ -86,9 +93,9 @@ finder_write_layout :: proc(mount, stage: string, layout: ^Finder_Layout) -> str
 	}
 
 	if app == "" do return "missing application on the disk image"
-	layout.alias = finder_background_alias(mount)
+	layout.alias = finder_background_alias(point)
 	if layout.alias == "" do return "cannot make the disk image background alias"
-	if !finder_alias_matches(mount, layout.alias) do return "cannot resolve the disk image background alias"
+	if !finder_alias_matches(point, layout.alias) do return "cannot resolve the disk image background alias"
 	encoded := base.base64_encode(transmute([]u8) layout.alias, allocator = context.temp_allocator) or { return "cannot encode the background alias" }
 	// Keep the window inside the desktop margin and match the background's size in points.
 	window_left :: 160
@@ -96,7 +103,7 @@ finder_write_layout :: proc(mount, stage: string, layout: ^Finder_Layout) -> str
 	window_width :: 680
 	window_height :: 410
 	hidden_sidebar_width :: 0 // The sidebar must not consume any of the background's width.
-	window := finder_plist(stage, "bwsp", fmt.temp(`
+	window, window_error := finder_plist(stage, "bwsp", fmt.temp(`
 <key>WindowBounds</key><string>{{{{{}, {}}}, {{{}, {}}}}}</string>
 <key>ShowStatusBar</key><false/>
 <key>ContainerShowSidebar</key><false/>
@@ -105,7 +112,8 @@ finder_write_layout :: proc(mount, stage: string, layout: ^Finder_Layout) -> str
 <key>ShowTabView</key><false/>
 <key>ShowToolbar</key><false/>
 <key>ShowPathbar</key><false/>
-<key>ShowSidebar</key><false/>`, window_left, window_top, window_width, window_height, hidden_sidebar_width))
+<key>ShowSidebar</key><false/>`, window_left, window_top, window_width, window_height, hidden_sidebar_width), clean_stage)
+	if window_error != "" do return window_error
 	// These Finder values select version 1 of icon view options and a picture background.
 	view_options_version :: 1
 	image_background_type :: 2
@@ -114,7 +122,7 @@ finder_write_layout :: proc(mount, stage: string, layout: ^Finder_Layout) -> str
 	grid_spacing :: 100 // Keep Finder's grid interval even though it does not arrange the icons.
 	label_size :: 14 // Finder points for the names below the icons.
 	icon_size :: 110 // Finder points within each half of the background.
-	icons := finder_plist(stage, "icvp", fmt.temp(`
+	icons, icon_error := finder_plist(stage, "icvp", fmt.temp(`
 <key>viewOptionsVersion</key><integer>{}</integer>
 <key>backgroundType</key><integer>{}</integer>
 <key>backgroundImageAlias</key><data>{}</data>
@@ -129,11 +137,13 @@ finder_write_layout :: proc(mount, stage: string, layout: ^Finder_Layout) -> str
 <key>iconSize</key><real>{}</real>
 <key>scrollPositionX</key><real>{}</real>
 <key>scrollPositionY</key><real>{}</real>`, view_options_version, image_background_type, encoded,
-			content_origin, content_origin, grid_spacing, label_size, icon_size, content_origin, content_origin))
+			content_origin, content_origin, grid_spacing, label_size, icon_size, content_origin, content_origin), clean_stage)
+	if icon_error != "" do return icon_error
 	if window == "" || icons == "" do return "cannot encode the Finder view settings"
 	layout.store = finder_store(app, window, icons)
 	if layout.store == nil do return "the Finder records do not fit in one page"
-	if os.write_entire_file(join({ mount, ".DS_Store" }), layout.store) != .None do return "cannot write .DS_Store"
+	if !disk_image.confirmed(mount, backend) do return fmt.temp("the disk image changed at {}", point)
+	if os.write_entire_file(join({ point, ".DS_Store" }), layout.store) != .None do return "cannot write .DS_Store"
 	return ""
 }
 

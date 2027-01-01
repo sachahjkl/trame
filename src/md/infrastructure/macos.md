@@ -426,6 +426,7 @@ Test a different foreground colour after each Finder event. A cached image canno
 The WindowServer test remains independent: the renderer can capture a frame without displaying it.
 
 Package one signed application. Test a copy from the mounted disk image after detaching it.
+Publish only after a normal detach and non-recursive removal of the mount point.
 Keep the [Finder layout](finder-layout.md) in the packaging tool. Applications supply their own artwork.
 The bundle identifier establishes identity. It must never select a design.
 After signature verification, compare the installed Info.plist and main executable with the signed staging bundle.

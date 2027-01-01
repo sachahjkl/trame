@@ -5,10 +5,10 @@ fmt :: #import "std:format"
 #import "std:os"
 #import "std:strings"
 time :: #import "std:temporal"
+#import "../../src/disk_image"
 toolbox :: #import "../../src/toolbox"
 #import "package_files"
 
-MACOS_DISK_IMAGE_TOOL :: "/usr/bin/hdiutil"
 MACOS_RUNNER_VERSION :: "26." // The isolated desktop test targets the macos-26 runner image.
 // A debug app on a shared runner has time to open a first window, check it and exit.
 MACOS_LAUNCH_LIMIT :: 60 * time.Second
@@ -20,46 +20,23 @@ macos_launch_runner :: proc() -> bool {
 	return code == 0 && strings.has_prefix(strings.trim_space(version), MACOS_RUNNER_VERSION)
 }
 
-macos_install_test :: proc(p: MacOS_Package, image, app_name, staged: string, layout: Finder_Layout) -> (why: string) {
-	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "verify", image }) do return "hdiutil verify failed"
-	root      := os.make_directory_temp("", "trame-macos-install-*", context.temp_allocator) or { return "cannot create the installation test directory" }
-	mount     := join({root, "volume"})
+macos_install_test :: proc(p: MacOS_Package, image, app_name, staged: string, layout: Finder_Layout, clean_stage: ^bool) -> (why: string) {
+	if disk_image.run({ disk_image.IMAGE_TOOL, "verify", image }) != .Succeeded do return "hdiutil verify failed"
+	root       := os.make_directory_temp("", "trame-macos-install-*", context.temp_allocator) or { return "cannot create the installation test directory" }
+	clean_root := true
+	defer if clean_root {
+		if err := os.remove_all(root); err != .None {
+			cleanup := fmt.temp("cannot remove the installation test directory {}: {}", root, err)
+			why      = cleanup if why == "" else fmt.temp("{}; {}", why, cleanup)
+		}
+	}
+	canonical := os.canonical_path(root, context.temp_allocator) or { return fmt.temp("cannot resolve {}", root) }
+	root       = canonical
+	point     := join({root, "volume"})
 	installed := join({root, MACOS_APPLICATIONS_LINK})
-	attached  := false
-	defer {
-		// If attach failed partway, removing an empty mount directory is safe.
-		// If it is in use, detach the image before any recursive cleanup.
-		if !attached {
-			if err := os.remove(mount); err != .None && err != .Not_Found do attached = true
-		}
-		if attached {
-			if toolbox.run({ MACOS_DISK_IMAGE_TOOL, "detach", "-force", mount }) {
-				attached = false
-			} else {
-				_ = os.write_standard_error(fmt.temp("The installation test directory remains at {}\n", root))
-			}
-		}
-		if !attached {
-			if err := os.remove_all(root); err != .None {
-				cleanup := fmt.temp("cannot remove the installation test directory {}: {}", root, err)
-				why      = why == "" ?cleanup: fmt.temp("{}; {}", why, cleanup)
-			}
-		}
-	}
-	if os.make_directory(mount) != .None || os.make_directory(installed) != .None do return "cannot prepare the installation test directory"
-	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "attach", "-readonly", "-nobrowse", "-noautoopen", "-mountpoint", mount, image }) {
-		return "hdiutil attach failed"
-	}
-	attached = true
-	if why = finder_check_layout(mount, layout); why != "" do return
-	if link, err := os.read_link(join({ mount, MACOS_APPLICATIONS_LINK }), context.temp_allocator); err != .None || link != MACOS_APPLICATIONS {
-		return "the mounted disk image has no valid Applications link"
-	}
-	bundle := join({mount, app_name})
-	copy   := join({installed, app_name})
-	if !toolbox.run({ "/usr/bin/ditto", bundle, copy }) do return "cannot install the app from the mounted disk image"
-	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "detach", mount }) do return "hdiutil detach failed"
-	attached = false
+	if os.make_directory(installed) != .None do return "cannot prepare the installation test directory"
+	copy := join({installed, app_name})
+	if why = macos_install_copy(image, app_name, root, point, copy, layout, clean_stage, &clean_root, disk_image.native_backend()); why != "" do return
 	if why = macos_verify_signature(copy); why != "" do return
 	if why = macos_check_installed_identity(staged, copy, p.executable); why != "" do return
 	if why = package_files.check(p.files, join({ copy, MACOS_RESOURCES })); why != "" do return
@@ -77,6 +54,36 @@ macos_install_test :: proc(p: MacOS_Package, image, app_name, staged: string, la
 		if why = toolbox.window_test(copy, png, arguments, require_ready = len(arguments) != 0, environment = environment); why != "" do return
 		return macos_installed_document(p.document_tool, copy, root)
 	}
+	return ""
+}
+
+@(private)
+macos_install_copy :: proc(image, app_name, root, point, copy: string, layout: Finder_Layout, clean_stage, clean_root: ^bool,
+	backend: disk_image.Backend, check_layout: proc(string, Finder_Layout) -> string = finder_check_layout) -> (why: string) {
+	mount := disk_image.Mount {.point, mode = .Read_Only}
+	ready := false
+	defer {
+		mount_clear := true
+		why = macos_finish_image_mount(&mount, image, root, backend, ready, why, &mount_clear)
+		if !mount_clear {
+			clean_stage^ = false
+			clean_root^  = false
+		}
+	}
+	if os.make_directory(point) != .None do return fmt.temp("cannot prepare the disk image mount at {}", point)
+	ready = disk_image.attach(&mount, image, backend)
+	if !ready || !disk_image.confirmed(&mount, backend) do return fmt.temp("cannot confirm the read-only disk image at {}", point)
+	if why = check_layout(point, layout); why != "" do return
+	if !disk_image.confirmed(&mount, backend) do return fmt.temp("the disk image changed at {}", point)
+	if link, err := os.read_link(join({ point, MACOS_APPLICATIONS_LINK }), context.temp_allocator); err != .None || link != MACOS_APPLICATIONS {
+		return "the mounted disk image has no valid Applications link"
+	}
+	exit := disk_image.copy_application(&mount, join({point, app_name}), copy, backend)
+	if exit == .Unconfirmed {
+		clean_root^ = false
+		return fmt.temp("installation copy did not settle; kept directory {} and copy destination {}", root, copy)
+	}
+	if exit != .Succeeded do return "cannot install the app from the mounted disk image"
 	return ""
 }
 

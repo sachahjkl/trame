@@ -6,6 +6,7 @@ fmt :: #import "std:format"
 #import "std:testing"
 #import "std:strings"
 #import "std:sys/darwin"
+#import "../disk_image"
 time :: #import "std:temporal"
 
 // Use the native test executable so the fixture has the release architecture without requiring Xcode.
@@ -33,7 +34,16 @@ bundle_fixture :: proc(work: Bundle_Work, path, version: string) -> bool {
 bundle_update_from_disk_image :: proc(t: ^testing.T) {
 	temp := os.make_directory_temp("", "bundle-update-*", context.temp_allocator) or { testing.expect(t, false, "temporary directory"); return }
 	root := os.canonical_path(temp, context.temp_allocator) or { testing.expect(t, false, "canonical directory"); return }
-	defer _ = os.remove_all(root)
+	defer {
+		entries, err := os.read_directory(root, context.temp_allocator)
+		safe         := err == .None
+
+		for entry in entries {
+			if strings.has_prefix(entry.name, ".update-") do safe = false
+		}
+
+		if safe { _ = os.remove_all(root) }
+	}
 	work      := Bundle_Work {.root}
 	installed := fmt.temp("{}/My Copy.app", root)
 	exe       := fmt.temp("{}/Contents/MacOS/Runner", installed)
@@ -47,7 +57,7 @@ bundle_update_from_disk_image :: proc(t: ^testing.T) {
 	}
 	initial := os.lstat(exe, Allocator {}) or { testing.expect(t, false, "initial executable"); return }
 	before  := bundle_status(installed) or { testing.expect(t, false, "initial bundle"); return }
-	_ = bundle_tool(work, { IMAGE_TOOL, "create", "-format", "UDZO", "-fs", "HFS+", "-volname", "Update Test", "-srcfolder", source, image }) or {
+	_ = bundle_tool(work, { disk_image.IMAGE_TOOL, "create", "-format", "UDZO", "-fs", "HFS+", "-volname", "Update Test", "-srcfolder", source, image }) or {
 		testing.expect(t, false, "create disk image")
 		return
 	}
@@ -113,42 +123,40 @@ bundle_rejects_links_and_changed_destination :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
-bundle_test_tool :: proc(work: Bundle_Work, command: []string, options: Bundle_Tool_Options) -> (string, bool) {
-	// The shortest command is hdiutil detach followed by its mount point.
-	DETACH_WORDS :: 3
-	if options.output != .Status || len(command) < DETACH_WORDS do return "", false
-	if command[0] == IMAGE_TOOL && command[1] == "attach" && options.exit != nil {
-		options.exit^ = .Exited
-		if work.stop == nil do return "", true
+bundle_test_tool :: proc(command: []string, options: disk_image.Command) -> disk_image.Exit {
+	if command[0] == "/usr/bin/ditto" {
+		if os.write_entire_file(command[len(command) - 1], nil) != .None do return .Failed
+		options.stop.store(true, .Release)
+		return .Unconfirmed
+	}
+	if command[0] != disk_image.IMAGE_TOOL do return .Failed
+	if command[1] == "attach" {
+		if options.stop == nil do return .Succeeded
 		// The leader exited, but the system has not confirmed the attachment.
-		work.stop.store(true, .Release)
-		return "", false
+		options.stop.store(true, .Release)
+		return .Failed
 	}
-	if command[0] == "/usr/bin/ditto" && options.exit != nil {
-		options.exit^ = .Unconfirmed
-		work.stop.store(true, .Release)
-		return "", false
+	if command[1] != "detach" do return .Failed
+	point  := command[len(command) - 1]
+	marker := fmt.temp("{}/mounted", point)
+	if command[2] == "-force" {
+		// Forced detach must leave time for the rest of application shutdown.
+		MAXIMUM_FORCE_WAIT :: 2 * time.Second
+		if options.stop != nil || options.limit <= 0 || options.limit > MAXIMUM_FORCE_WAIT ||
+		os.file_is_valid(options.output) || os.file_is_valid(options.details) do return .Failed
+		return disk_image.Exit.Succeeded if !os.exists(fmt.temp("{}/../refuse", point)) && remove_if_present(marker) else disk_image.Exit.Failed
 	}
-	if command[0] != IMAGE_TOOL || command[1] != "detach" do return "", false
-	if len(command) == DETACH_WORDS && options.limit == 0 {
-		if work.stop == nil do return "", remove_if_present(fmt.temp("{}/mounted", command[2]))
-		if os.exists(fmt.temp("{}/unmount-on-detach", work.root)) {
-			_ = os.remove(fmt.temp("{}/mounted", command[2]))
-		}
-		work.stop.store(true, .Release)
-		return "", false
-	}
-	// Forced detach must leave time for the rest of application shutdown.
-	MAXIMUM_FORCE_WAIT :: 2 * time.Second
-	if len(command) != DETACH_WORDS + 1 || command[2] != "-force" ||
-	work.stop != nil || options.limit <= 0 || options.limit > MAXIMUM_FORCE_WAIT do return "", false
-	marker := fmt.temp("{}/mounted", command[len(command) - 1])
-	return "", !os.exists(fmt.temp("{}/refuse", work.root)) && remove_if_present(marker)
+	if options.stop == nil do return disk_image.Exit.Succeeded if remove_if_present(marker) else disk_image.Exit.Failed
+	if options.stop.load(.Acquire) do return .Not_Started
+	if os.exists(fmt.temp("{}/../unmount-on-detach", point)) do _ = os.remove(marker)
+	options.stop.store(true, .Release)
+	return .Failed
 }
 
 @(private = "file")
-bundle_test_mounted :: proc(mount: string) -> bool {
-	return os.exists(fmt.temp("{}/mounted", mount))
+bundle_test_mounted :: proc(point: string) -> (disk_image.Volume, bool) {
+	// Use a stable nonempty identity while the fixture's volume marker exists.
+	return {.point, source = "/dev/test-volume"}, os.exists(fmt.temp("{}/mounted", point))
 }
 
 @(test)
@@ -182,33 +190,34 @@ bundle_cleanup_preserves_unconfirmed_image_operations :: proc(t: ^testing.T) {
 		if scenario.refuse && !testing.expect_value(t, os.write_entire_file(fmt.temp("{}/refuse", root), nil), os.Error.None) do return
 
 		stop: Atomic(bool)
-		work := Bundle_Work {.root, stop = &stop}
-		attachment: Bundle_Attachment
-		copy: Bundle_Tool_Exit
+		work    := Bundle_Work {.root, stop = &stop}
+		backend := disk_image.Backend {bundle_test_tool, bundle_test_mounted}
+		mounted := disk_image.Mount {point = mount}
+		copy: disk_image.Exit
+		candidate := fmt.temp("{}/New.app", root)
 		if scenario.operation == .Attach {
-			testing.expect(t, !bundle_attach(work, image, mount, &attachment, bundle_test_tool), "attach is interrupted")
-			testing.expect_value(t, attachment, Bundle_Attachment.Attach_Uncertain)
+			testing.expect(t, !disk_image.attach(&mounted, image, backend, &stop), "attachment is uncertain")
 		} else {
-			testing.expect(t, bundle_attach({.root}, image, mount, &attachment, bundle_test_tool), "attach is confirmed")
+			testing.expect(t, disk_image.attach(&mounted, image, backend), "attachment is confirmed")
 			switch scenario.operation {
 			case .Attach: unreachable()
 			case .Detach:
-				testing.expect(t, !bundle_detach(work, mount, &attachment, bundle_test_tool, bundle_test_mounted), "detach is unconfirmed")
-				testing.expect_value(t, attachment, Bundle_Attachment.Detach_Uncertain)
+				testing.expect(t, !disk_image.detach(&mounted, backend, &stop), "normal detach failed")
 				testing.expect(t, stop.load(.Acquire), "the detach client started before cancellation")
 			case .Copy:
-				testing.expect(t, !bundle_copy(work, mount, root, &copy, bundle_test_tool), "copy is interrupted")
-				testing.expect_value(t, copy, Bundle_Tool_Exit.Unconfirmed)
+				copy = disk_image.copy_application(&mounted, mount, candidate, backend, &stop)
+				testing.expect_value(t, copy, disk_image.Exit.Unconfirmed)
 			case .Success:
-				testing.expect(t, bundle_detach({.root}, mount, &attachment, bundle_test_tool, bundle_test_mounted), "detach is confirmed")
-				testing.expect_value(t, attachment, Bundle_Attachment.Detached)
+				testing.expect(t, disk_image.detach(&mounted, backend), "detach is confirmed")
 			}
 		}
-		bundle_cleanup(root, mount, attachment, copy, bundle_test_tool, bundle_test_mounted)
+		bundle_cleanup(work, &mounted, copy, backend)
 		testing.expect_value(t, os.exists(root), scenario.kept)
 		testing.expect_value(t, os.exists(mount), scenario.kept)
 		testing.expect_value(t, os.exists(image), scenario.kept)
-		testing.expect_value(t, os.exists(marker), scenario.refuse)
+		testing.expect_value(t, os.exists(candidate), scenario.operation == .Copy)
+		// An uncertain attach cannot detach even if a volume is present at the expected point.
+		testing.expect_value(t, os.exists(marker), scenario.refuse || (scenario.operation == .Attach && scenario.mounted))
 	}
 }
 
@@ -240,10 +249,16 @@ bundle_cleanup_after_exchange_preserves_the_installed_bundle :: proc(t: ^testing
 	if !testing.expect(t, parent >= 0, "open installation parent") do return
 	defer _ = darwin.close(parent)
 	stop: Atomic(bool)
-	work := Bundle_Work {.root, stop = &stop}
+	work    := Bundle_Work {.root, stop = &stop}
+	backend := disk_image.Backend {bundle_test_tool, bundle_test_mounted}
+	mount   := disk_image.Mount {point = fmt.temp("{}/volume", root)}
+	if !testing.expect_value(t, os.make_directory(mount.point), os.Error.None) do return
+	if !testing.expect_value(t, os.write_entire_file(fmt.temp("{}/mounted", mount.point), nil), os.Error.None) do return
+	if !testing.expect(t, disk_image.attach(&mount, fmt.temp("{}/release.dmg", root), backend)) do return
+	if !testing.expect(t, disk_image.detach(&mount, backend)) do return
 	if !testing.expect(t, exchange_bundles(work, parent, location, "Current.app", "Runner", identities[0], identities[1]), "commit exchange") do return
 	stop.store(true, .Release)
-	bundle_cleanup(root, fmt.temp("{}/volume", root), .Detached, .Exited)
+	bundle_cleanup(work, &mount, .Succeeded, backend)
 	installed := bundle_status(current) or { testing.expect(t, false, "installed bundle remains"); return }
 	testing.expect_value(t, installed.st_ino, identities[1].directory.st_ino)
 	testing.expect(t, !os.exists(root), "the old bundle was removed")

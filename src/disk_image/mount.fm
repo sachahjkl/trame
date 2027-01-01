@@ -1,0 +1,114 @@
+#module disk_image
+
+#import "std:os"
+time :: #import "std:temporal"
+
+IMAGE_TOOL :: "/usr/bin/hdiutil"
+// Allow a full copy on slow local storage.
+@(private) TOOL_LIMIT :: time.Duration(2 * i64(time.Minute))
+// Recovery must leave time for application shutdown.
+@(private) FORCE_LIMIT :: 2 * time.Second
+
+Exit :: enum {
+	Not_Started,
+	Unconfirmed,
+	Failed,
+	Succeeded,
+}
+
+Mode :: enum { Read_Only, Read_Write }
+
+@(private)
+State :: enum {
+	Unused,
+	Mounted,
+	Uncertain,
+	Detached,
+	Point_Removed,
+}
+
+Volume :: struct {
+	point, source: string,
+	id:   u64,
+	mode: Mode,
+}
+
+// Use a canonical absolute point under a private directory. Do not copy an active Mount.
+Mount :: struct {
+	point: string,
+	mode:  Mode,
+	@(private) state: State,
+	@(private) volume: Volume,
+}
+
+Command :: struct {
+	stop:  ^Atomic(bool),
+	limit: time.Duration, // zero uses the regular deadline
+	output, details: os.File,
+}
+
+Backend :: struct {
+	run:     proc([]string, Command) -> Exit,
+	observe: proc(string) -> (Volume, bool),
+}
+
+attach :: proc(mount: ^Mount, image: string, backend: Backend, stop: ^Atomic(bool) = nil) -> bool {
+	if mount.state != .Unused do return false
+	mode := "-readonly" if mount.mode == .Read_Only else "-readwrite"
+	exit := backend.run({IMAGE_TOOL, "attach", mode, "-nobrowse", "-noautoopen", "-mountpoint", mount.point, image}, {.stop})
+	if exit == .Not_Started do return false
+
+	// Even a nonzero exit cannot settle a request that DiskImages already accepted.
+	mount.state = .Uncertain
+	if exit != .Succeeded do return false
+	volume := backend.observe(mount.point) or { return false }
+	if volume.point != mount.point || volume.mode != mount.mode || volume.source == "" do return false
+	mount.volume = volume
+	mount.state  = .Mounted
+	return true
+}
+
+// Losing the identity is permanent for this cycle, even if the mount point later looks the same.
+confirmed :: proc(mount: ^Mount, backend: Backend) -> bool {
+	if mount.state != .Mounted do return false
+	volume, observed := backend.observe(mount.point)
+	if observed && volume == mount.volume do return true
+	mount.state = .Uncertain
+	return false
+}
+
+copy_application :: proc(mount: ^Mount, source, destination: string, backend: Backend, stop: ^Atomic(bool) = nil) -> Exit {
+	if !confirmed(mount, backend) do return .Not_Started
+	return backend.run({"/usr/bin/ditto", "--rsrc", "--extattr", "--qtn", source, destination}, {.stop})
+}
+
+// True admits the next operation. Recovery only authorizes removal of the mount point.
+detach :: proc(mount: ^Mount, backend: Backend, stop: ^Atomic(bool) = nil) -> bool {
+	if !confirmed(mount, backend) do return false
+	exit := backend.run({IMAGE_TOOL, "detach", mount.point}, {.stop})
+	if exit == .Succeeded {
+		mount.state = .Detached
+		return true
+	}
+	// A refused or skipped command leaves room for one recovery attempt, without cancellation or a log file.
+	if (exit == .Failed || exit == .Not_Started) && confirmed(mount, backend) {
+		exit        = backend.run({IMAGE_TOOL, "detach", "-force", mount.point}, {limit = FORCE_LIMIT})
+		mount.state = .Detached if exit == .Succeeded else .Uncertain
+	} else {
+		mount.state = .Uncertain
+	}
+	return false
+}
+
+// Only this result authorizes recursive cleanup of an owning directory.
+remove_point :: proc(mount: ^Mount) -> bool {
+	if mount.state == .Point_Removed do return true
+	if mount.state != .Unused && mount.state != .Detached do return false
+	status := os.remove(mount.point)
+	if status != .None && status != .Not_Found {
+		mount.state = .Uncertain
+		return false
+	}
+	mount.state = .Point_Removed
+	return true
+}

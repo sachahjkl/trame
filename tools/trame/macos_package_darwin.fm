@@ -8,6 +8,7 @@ fmt :: #import "std:format"
 #import "std:text/ascii"
 #import "std:text/utf8"
 time :: #import "std:temporal"
+#import "../../src/disk_image"
 toolbox :: #import "../../src/toolbox"
 #import "package_files"
 
@@ -175,8 +176,11 @@ macos_package :: proc(p: MacOS_Package) -> string {
 		}
 	}
 	// Stage on the output filesystem so that both final renames can refuse existing paths.
-	stage := os.make_directory_temp(p.out, ".trame-macos-*", context.temp_allocator) or { return fmt.temp("cannot stage in {}", p.out) }
-	defer _ = os.remove_all(stage)
+	stage       := os.make_directory_temp(p.out, ".trame-macos-*", context.temp_allocator) or { return fmt.temp("cannot stage in {}", p.out) }
+	clean_stage := true
+	defer if clean_stage { _ = os.remove_all(stage) }
+	canonical := os.canonical_path(stage, context.temp_allocator) or { return fmt.temp("cannot resolve {}", stage) }
+	stage      = canonical
 	if p.finder_tool != "" {
 		if why := macos_finder_release(p, stage); why != "" do return why
 	}
@@ -187,9 +191,9 @@ macos_package :: proc(p: MacOS_Package) -> string {
 	if os.symlink(MACOS_APPLICATIONS, join({ image_dir, MACOS_APPLICATIONS_LINK })) != .None do return "cannot make the Applications link"
 	if why := toolbox.disk_image_background(image_dir, p.dmg_background); why != "" do return why
 	layout: Finder_Layout
-	if why := macos_create_image(p, image_dir, stage, dmg, &layout); why != "" do return why
+	if why := macos_create_image(p, image_dir, stage, dmg, &layout, &clean_stage); why != "" do return why
 	if p.install_test {
-		if why := macos_install_test(p, dmg, app_name, app, layout); why != "" do return why
+		if why := macos_install_test(p, dmg, app_name, app, layout, &clean_stage); why != "" do return why
 	}
 	if os.rename_new(dmg, dmg_output) != .None do return fmt.temp("cannot move the disk image to {}", dmg_output)
 	if os.rename_new(app, app_output) != .None {
@@ -200,42 +204,58 @@ macos_package :: proc(p: MacOS_Package) -> string {
 	return ""
 }
 
-macos_create_image :: proc(p: MacOS_Package, image_dir, stage, dmg: string, layout: ^Finder_Layout) -> string {
+macos_create_image :: proc(p: MacOS_Package, image_dir, stage, dmg: string, layout: ^Finder_Layout, clean_stage: ^bool) -> string {
 	dir := join({stage, "writable"})
 	if os.make_directory(dir) != .None do return "cannot stage the writable disk image"
 	image := join({dir, "volume.dmg"})
-	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "create", "-format", "UDRW", "-fs", MACOS_IMAGE_FILESYSTEM,
-			"-volname", p.name, "-srcfolder", image_dir, image}) do return "hdiutil create failed"
-	if why := macos_layout_image(image, stage, layout); why != "" do return why
-	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "convert", image, "-format", MACOS_IMAGE_FORMAT, "-o", dmg }) do return "hdiutil convert failed"
-	return ""
+	if why := macos_write_image({ disk_image.IMAGE_TOOL, "create", "-format", "UDRW", "-fs", MACOS_IMAGE_FILESYSTEM,
+			"-volname", p.name, "-srcfolder", image_dir, image}, "create", stage, image, clean_stage); why != "" do return why
+	if why := macos_layout_image(image, stage, join({ dir, "volume" }), layout, clean_stage); why != "" do return why
+	return macos_write_image({disk_image.IMAGE_TOOL, "convert", image, "-format", MACOS_IMAGE_FORMAT, "-o", dmg},
+		"convert", stage, dmg, clean_stage)
 }
 
-macos_layout_image :: proc(image, stage: string, layout: ^Finder_Layout) -> (why: string) {
-	// A failed detach must never expose the mounted filesystem to remove_all(stage).
-	mount    := os.make_directory_temp("", "trame-macos-layout-*", context.temp_allocator) or { return "cannot prepare the disk image mount" }
-	attached := false
+@(private)
+macos_write_image :: proc(command: []string, verb, stage, output: string, clean_stage: ^bool,
+	run: proc([]string, disk_image.Command) -> disk_image.Exit = disk_image.run) -> string {
+	// Creation and compression both process the whole application and can take longer than a local copy.
+	IMAGE_WRITE_LIMIT :: 5 * time.Minute
+	exit := run(command, {limit = IMAGE_WRITE_LIMIT})
+	if exit == .Succeeded do return ""
+	if exit == .Unconfirmed {
+		clean_stage^ = false
+		return fmt.temp("hdiutil {} did not settle; kept stage {} and image destination {}", verb, stage, output)
+	}
+	return fmt.temp("hdiutil {} failed for {}", verb, output)
+}
+
+macos_layout_image :: proc(image, stage, point: string, layout: ^Finder_Layout, clean_stage: ^bool) -> (why: string) {
+	backend := disk_image.native_backend()
+	mount   := disk_image.Mount {.point, mode = .Read_Write}
+	ready   := false
 	defer {
-		if !attached {
-			// A partial attach can leave the mount busy.
-			if err := os.remove(mount); err != .None && err != .Not_Found do attached = true
-		}
-		if attached {
-			if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "detach", mount }) {
-				failure := fmt.temp("hdiutil detach failed at {}", mount)
-				why      = failure if why == "" else fmt.temp("{}; {}", why, failure)
-				if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "detach", "-force", mount }) {
-					why = fmt.temp("{}; the volume remains mounted", why)
-				}
-			}
-			_ = os.remove(mount)
-		}
+		why = macos_finish_image_mount(&mount, image, stage, backend, ready, why, clean_stage)
 	}
-	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "attach", "-readwrite", "-nobrowse", "-noautoopen", "-mountpoint", mount, image }) {
-		return "cannot mount the writable disk image"
+	if os.make_directory(point) != .None do return fmt.temp("cannot prepare the disk image mount at {}", point)
+	ready = disk_image.attach(&mount, image, backend)
+	if !ready || !disk_image.confirmed(&mount, backend) do return fmt.temp("cannot confirm the writable disk image at {}", point)
+	return finder_write_layout(&mount, stage, layout, clean_stage, backend)
+}
+
+@(private)
+macos_finish_image_mount :: proc(mount: ^disk_image.Mount, image, stage: string, backend: disk_image.Backend,
+	ready: bool, failure: string, clean_stage: ^bool) -> (why: string) {
+	why = failure
+	if ready && !disk_image.detach(mount, backend) {
+		detach := fmt.temp("hdiutil normal detach did not succeed at {}", mount.point)
+		why     = detach if why == "" else fmt.temp("{}; {}", why, detach)
 	}
-	attached = true
-	return finder_write_layout(mount, stage, layout)
+	if !disk_image.remove_point(mount) {
+		clean_stage^ = false
+		kept        := fmt.temp("kept directory {}, mount point {} and disk image {}", stage, mount.point, image)
+		why = kept if why == "" else fmt.temp("{}; {}", why, kept)
+	}
+	return
 }
 
 // The debug bundle must never enter the directory passed to hdiutil.

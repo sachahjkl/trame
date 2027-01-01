@@ -7,20 +7,13 @@ disk image. An ad hoc signature checks local integrity but cannot authenticate a
 Use a private sibling directory so the candidate and the installed copy share a volume. Check the image
 again after writing it. Mount it read-only with no Finder interaction. Copy only the single application.
 The Applications shortcut must point to `/Applications`. Never follow links inside either application.
-Detach before committing. Normal detach observes cancellation like attach and copy. Track attachment
-separately from the copy process. An exited attach client does not settle a request started by the
-system. An empty mount point does not prove that the image has detached.
+Use the [shared disk image cycle](finder-layout.md) before committing. Normal detach observes
+cancellation like attach and copy. If cancellation prevents normal detach from starting, the worker
+can use the same short recovery attempt as for a refusal. Recovery cannot admit the exchange.
 
-The worker can try one forced detach within a short deadline that ignores cancellation. Use only the
-exact private mount point while it still names a mounted volume. A detach must not need a new file
-for command output. The disk can fill during the copy. The BSD device names in
-[`hdiutil attach -plist`](https://keith.github.io/xcode-man-pages/hdiutil.1.html) can be reused after
-ejection. A separate lookup cannot bind a later detach command to that attachment.
-
-Remove the work tree only if attach never started, or if attach and a subsequent detach both reported
-success. A late attach can outlive a forced detach after an unconfirmed attach. Keep the directory
-in that case, when detach remains unconfirmed, or when a cancelled copy can still write to it.
-Also require the non-recursive removal of the mount point before deleting the work tree.
+Track attachment separately from the copy process. Keep the work directory and the image when the
+attachment is uncertain. Also keep the candidate when a cancelled copy can still write to it.
+Remove the mount point without recursion before deleting the work tree.
 
 On Darwin the application calls `updater_stop` on its shutdown worker. The stop closes admission and
 disables news. It waits only for placement already admitted, including child cleanup and release of the
