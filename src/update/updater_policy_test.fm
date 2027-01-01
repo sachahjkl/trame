@@ -30,6 +30,7 @@ updater_policy_replaces_the_pending_choice_during_a_check :: proc(test: ^testing
 	u.offer         = {channel = replace("", "stable"), version = replace("", "1.1.0")}
 	request        := u.options
 	request.channel = "stable"
+	revision       := u.channel_revision
 
 	NEXT_CHANNEL :: "edge"
 	new_channel: [len(NEXT_CHANNEL)]byte
@@ -40,7 +41,7 @@ updater_policy_replaces_the_pending_choice_during_a_check :: proc(test: ^testing
 	testing.expect_value(test, u.options.channel, "stable")
 
 	sync.mutex_lock(&u.mutex)
-	updater_check_complete(u, request, .Available, false,
+	updater_check_complete(u, request, revision, .Available, false,
 		{channel = replace("", "stable"), version = replace("", "1.2.0")}, "", false)
 	sync.mutex_unlock(&u.mutex)
 	testing.expect_value(test, u.options.channel, NEXT_CHANNEL)
@@ -62,18 +63,23 @@ updater_policy_invalidates_offers_and_rechecks_install_admission :: proc(test: ^
 	defer release(u)
 	defer updater_stop(u)
 	u.phase = .Available
+	u.asked = true
 	u.offer = {channel = replace("", "stable"), version = replace("", "1.1.0")}
 	tell(u)
 	old := status(u)
 	testing.expect(test, install_now(u, old.serial))
 	testing.expect(test, store_policy(u, .Check, "beta"))
 	testing.expect(test, !install_now(u, old.serial))
-	testing.expect_value(test, status(u).phase, Phase.Idle)
+	after := status(u)
+	testing.expect(test, after.phase == .Idle && !after.asked)
+	words, failed := notice(after)
+	testing.expect(test, words == "" && !failed)
 	testing.expect_value(test, old.version, "1.1.0")
 	testing.expect(test, !u.want_install)
 
 	u.phase = .Downloading
 	u.offer = {channel = replace("", "beta"), version = replace("", "2.0.0")}
+	u.offer_revision = u.channel_revision
 	testing.expect(test, store_policy(u, .Off, "beta"))
 	apply_policy(u)
 	testing.expect(test, discard_download(u, automatic = true))
@@ -81,11 +87,87 @@ updater_policy_invalidates_offers_and_rechecks_install_admission :: proc(test: ^
 	testing.expect(test, !discard_download(u, automatic = false))
 
 	u.phase = .Downloading
+	u.asked = true
 	testing.expect(test, store_policy(u, .Install, "stable"))
 	apply_policy(u)
 	testing.expect(test, discard_download(u, automatic = false))
-	testing.expect_value(test, status(u).phase, Phase.Idle)
+	after = status(u)
+	testing.expect(test, after.phase == .Idle && !after.asked)
+	words, failed = notice(after)
+	testing.expect(test, words == "" && !failed)
 	testing.expect_value(test, u.offer.version, "")
+
+	// A placement admitted before the channel changed can still report its real error.
+	u.phase = .Downloading
+	u.offer = {channel = replace("", "stable"), version = replace("", "2.0.0")}
+	u.offer_revision = u.channel_revision
+	testing.expect(test, store_policy(u, .Off, "beta"))
+	apply_policy(u)
+	updater_install_complete(u, u.offer, "placement failed", true, false)
+	after         = status(u)
+	words, failed = notice(after)
+	testing.expect(test, after.phase == .Idle && after.result == "placement failed" && failed && words != "")
+}
+
+@(test)
+updater_policy_does_not_announce_a_discarded_check :: proc(test: ^testing.T) {
+	u := policy_test_updater("stable")
+	defer release(u)
+	defer updater_stop(u)
+	u.phase = .Checking
+	updater_check_complete(u, u.options, u.channel_revision, .Idle, true, {}, "", true)
+	previous_words, previous_failed := notice(status(u))
+	testing.expect(test, previous_words != "" && !previous_failed)
+
+	u.phase = .Checking
+	tell(u)
+	request, revision := u.options, u.channel_revision
+	testing.expect(test, store_policy(u, .Off, "beta"))
+	updater_check_complete(u, request, revision, .Idle, true, {}, "", true)
+	pending       := status(u)
+	words, failed := notice(pending)
+	testing.expect(test, pending.phase == .Idle && !pending.asked && pending.result == "")
+	testing.expect_value(test, words, "")
+	testing.expect(test, !failed)
+	testing.expect(test, u.want_check && u.options.channel == "beta")
+
+	// The next completed check still answers the explicit request.
+	u.phase, u.want_check = .Checking, false
+	updater_check_complete(u, u.options, u.channel_revision, .Idle, true, {}, "", true)
+	words, failed = notice(status(u))
+	testing.expect(test, words == previous_words && !failed)
+}
+
+@(test)
+updater_policy_round_trip_rejects_an_in_flight_check :: proc(test: ^testing.T) {
+	u := policy_test_updater("portable")
+	defer release(u)
+	defer updater_stop(u)
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 2, submission_capacity = POLICY_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = POLICY_TEST_WAIT))
+	updater_policy_tasks(u, &pool)
+	u.phase   = .Checking
+	request  := u.options
+	revision := u.channel_revision
+	wake     := u.wake.load(.Acquire)
+	testing.expect(test, publish_policy(u, .Check, "beta"))
+	testing.expect(test, publish_policy(u, .Off, "portable"))
+	testing.expect(test, u.wake.load(.Acquire) != wake)
+	updater_check_complete(u, request, revision, .Idle, true,
+		{channel = replace("", "portable"), version = replace("", "2.0.0")}, "", false)
+	testing.expect_value(test, u.options.channel, "portable")
+	testing.expect_value(test, u.auto, Auto_Mode.Off)
+	testing.expect_value(test, status(u).phase, Phase.Idle)
+	testing.expect(test, u.want_check && u.offer.version == "")
+
+	// A mode change alone does not invalidate the next check or its offer.
+	u.phase = .Checking
+	testing.expect(test, publish_policy(u, .Check, "portable"))
+	updater_check_complete(u, u.options, u.channel_revision, .Idle, true,
+		{channel = replace("", "portable"), version = replace("", "2.0.0")}, "", false)
+	testing.expect_value(test, status(u).phase, Phase.Available)
+	testing.expect_value(test, status(u).version, "2.0.0")
 }
 
 #if target.OS != .Darwin {
@@ -129,6 +211,7 @@ updater_policy_invalidates_offers_and_rechecks_install_admission :: proc(test: ^
 		if u == nil do return
 		defer fsx.remove_tree(directory)
 		defer policy_stage_free(u)
+		u.asked, u.install = true, true
 		before := os.read_entire_file(u.options.exe, context.temp_allocator) or { return }
 		path   := candidate_executable(u)
 		if !testing.expect(test, path != "") do return
@@ -147,18 +230,22 @@ updater_policy_invalidates_offers_and_rechecks_install_admission :: proc(test: ^
 		if !testing.expect(test, handle != nil, "start handoff worker") do return
 		testing.expect(test, sync.sema_wait_with_timeout(&state.verifying, POLICY_TEST_WAIT))
 		testing.expect(test, store_policy(u, .Check, "beta"))
+		testing.expect(test, store_policy(u, .Check, "stable"))
 		sync.sema_post(&state.resume)
 		thread.join(handle)
 		thread.destroy(handle)
-		testing.expect_value(test, state.result, Error.No_Candidate)
+		if !testing.expect_value(test, state.result, Error.No_Candidate) {
+			_ = finish_handoff(u, false)
+			return
+		}
 		expect_program(test, u.options.exe, before)
 		testing.expect(test, !has_recovery(u.options.exe) && os.exists(path) && u.staged_lock.held)
-		// The same ticket and verified file can replace the executable when their channel is current.
-		testing.expect(test, store_policy(u, .Check, "stable"))
-		testing.expect_value(test, apply_handoff(u, decision), Error.None)
-		expect_program(test, u.options.exe, program_bytes(STAGED_MARK))
 		testing.expect_value(test, finish_handoff(u, false), Error.None)
 		expect_program(test, u.options.exe, before)
+		report        := status(u)
+		words, failed := notice(report)
+		testing.expect(test, report.phase == .Idle && report.failed && failed && words != "")
+		testing.expect_value(test, candidate_executable(u), "")
 	}
 
 	@(private = "file")
@@ -178,6 +265,7 @@ updater_policy_invalidates_offers_and_rechecks_install_admission :: proc(test: ^
 			if u == nil do return
 			defer fsx.remove_tree(directory)
 			defer policy_stage_free(u)
+			u.asked, u.install = true, true
 			if !during_verification { testing.expect(test, store_policy(u, .Check, "beta")) }
 			verifications := 0
 			u.options.user = &verifications
@@ -193,7 +281,9 @@ updater_policy_invalidates_offers_and_rechecks_install_admission :: proc(test: ^
 			sync.mutex_lock(&u.mutex)
 			discard_obsolete_stage(u)
 			sync.mutex_unlock(&u.mutex)
-			testing.expect_value(test, status(u).phase, Phase.Idle)
+			report        := status(u)
+			words, failed := notice(report)
+			testing.expect(test, report.phase == .Idle && !report.asked && words == "" && !failed)
 			testing.expect(test, !os.exists(staged_path(u.options.exe)))
 			lock, problem := lock_placement(u.options.exe)
 			testing.expect_value(test, problem, Error.None)

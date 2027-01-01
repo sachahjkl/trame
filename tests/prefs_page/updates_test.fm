@@ -16,6 +16,7 @@ config :: #import "trame:config"
 #import "trame:fsx"
 #import "trame:desktop"
 prefs_page :: #import "trame:prefs_page"
+#import "trame:tasks"
 #import "trame:testkit/update_fixture"
 #import "trame:ui"
 update :: #import "trame:update"
@@ -237,4 +238,126 @@ automatic_updates_never_start_the_interface_pool :: proc(test: ^testing.T) {
 	testing.expect(test, ui.chores_running() == nil)
 	st := update.status(u.updater)
 	testing.expect(test, st.phase == .Refused && st.failed && st.result != "")
+}
+
+@(private = "file")
+Manual_Update_Frame :: struct {
+	updater: ^update.Updater,
+	install: bool,
+	serial:  int,
+	accepted, duplicate: bool,
+}
+
+@(private = "file", nonblocking)
+manual_update_frame :: proc(frame: ^Manual_Update_Frame) {
+	if frame.install {
+		frame.accepted  = prefs_page.update_install(frame.updater, frame.serial)
+		frame.duplicate = prefs_page.update_install(frame.updater)
+	} else {
+		frame.accepted  = prefs_page.update_check(frame.updater)
+		frame.duplicate = prefs_page.update_check(frame.updater)
+	}
+}
+
+@(test)
+automatic_updates_accept_manual_check_in_a_frame_with_a_full_ring :: proc(test: ^testing.T) {
+	pool := ui.chores()
+	if !testing.expect(test, pool != nil) do return
+	defer testing.expect(test, ui.chores_stop())
+
+	news: Atomic(int)
+	// A direct consumer has no updater thread for a managed executable.
+	updater := update.updater_start({
+			exe  = "/nix/store/sample",
+			news = proc(user: rawptr) { _ = (^Atomic(int))(user).add(1, .Relaxed) },
+			user = &news,
+		})
+	defer update.updater_stop(updater)
+
+	fonts: font.State
+	font.init(&fonts)
+	defer font.destroy(&fonts)
+	state: ui.State
+	ui.init(&state, &fonts, nil)
+	defer ui.destroy(&state)
+	params := ui.Build_Params {window_size = {UPDATE_TEST_VIEWPORT, UPDATE_TEST_VIEWPORT}}
+	before := update.status(updater).serial
+	frame  := Manual_Update_Frame {.updater}
+	sync.mutex_lock(&pool.lock)
+	sync.mutex_lock(&updater.mutex)
+	noop := proc(_: rawptr) {}
+
+	for _ in pool.submissions { _ = tasks.try_submit(pool, noop, nil) }
+
+	testing.expect_value(test, tasks.try_submit(pool, noop, nil), tasks.Submit_Result.Full)
+	ui.build_frame(&state, params, &frame, manual_update_frame)
+	testing.expect_value(test, update.status(updater).serial, before)
+	sync.mutex_unlock(&updater.mutex)
+	sync.mutex_unlock(&pool.lock)
+
+	testing.expect(test, frame.accepted && frame.duplicate)
+	if !testing.expect(test, tasks.wait_rest(pool, 5 * time.Second)) do return
+	after := update.status(updater)
+	testing.expect_value(test, after.phase, update.Phase.Managed)
+	testing.expect_value(test, after.serial, before + 1)
+	testing.expect_value(test, news.load(.Relaxed), 1)
+	words, failed := update.notice(after)
+	testing.expect(test, after.asked && !failed && words != "")
+}
+
+@(test)
+automatic_updates_accept_manual_install_in_a_frame_with_a_full_ring :: proc(test: ^testing.T) {
+	pool := ui.chores()
+	if !testing.expect(test, pool != nil) do return
+	defer testing.expect(test, ui.chores_stop())
+
+	updater := update.updater_start({exe = "/nix/store/sample"})
+	defer update.updater_stop(updater)
+	// Designate the startup snapshot as the test offer before any other thread can read it.
+	updater.phase, updater.serial = .Available, 1
+	updater.published.load(.Seq_Cst).value = {phase = .Available, serial = updater.serial}
+
+	fonts: font.State
+	font.init(&fonts)
+	defer font.destroy(&fonts)
+	state: ui.State
+	ui.init(&state, &fonts, nil)
+	defer ui.destroy(&state)
+	params := ui.Build_Params {window_size = {UPDATE_TEST_VIEWPORT, UPDATE_TEST_VIEWPORT}}
+	frame  := Manual_Update_Frame {.updater, install = true, serial = updater.serial}
+	sync.mutex_lock(&pool.lock)
+	sync.mutex_lock(&updater.mutex)
+	noop := proc(_: rawptr) {}
+
+	for _ in pool.submissions { _ = tasks.try_submit(pool, noop, nil) }
+
+	testing.expect_value(test, tasks.try_submit(pool, noop, nil), tasks.Submit_Result.Full)
+	ui.build_frame(&state, params, &frame, manual_update_frame)
+	testing.expect(test, !updater.want_install)
+	sync.mutex_unlock(&updater.mutex)
+	sync.mutex_unlock(&pool.lock)
+
+	testing.expect(test, frame.accepted && frame.duplicate)
+	if !testing.expect(test, tasks.wait_rest(pool, 5 * time.Second)) do return
+	testing.expect(test, updater.want_install)
+	testing.expect_value(test, updater.holders.load(.Acquire), 1)
+}
+
+@(test)
+automatic_updates_explain_the_refusal_in_a_frame_without_chores :: proc(test: ^testing.T) {
+	updater := update.updater_start({exe = "/nix/store/sample"})
+	defer update.updater_stop(updater)
+	fonts: font.State
+	font.init(&fonts)
+	defer font.destroy(&fonts)
+	state: ui.State
+	ui.init(&state, &fonts, nil)
+	defer ui.destroy(&state)
+	if !testing.expect(test, ui.chores_stop()) do return
+	params := ui.Build_Params {window_size = {UPDATE_TEST_VIEWPORT, UPDATE_TEST_VIEWPORT}}
+	frame  := Manual_Update_Frame {.updater}
+	ui.build_frame(&state, params, &frame, manual_update_frame)
+	testing.expect(test, !frame.accepted && !frame.duplicate)
+	testing.expect(test, ui.chores_running() == nil)
+	testing.expect(test, state.toast_serial > 0)
 }

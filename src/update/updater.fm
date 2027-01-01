@@ -94,6 +94,7 @@ Status :: struct {
 	asked:   bool, // that result answers check_now or install_now: the program says it, even "up to date"
 	install: bool, // that result is an install's (install_now, or the mode Install), not a check's
 	serial:  int, // grows at each change: a program says each result once
+	manual_refusal: Manual_Result, // a discard notice from status_since; not part of the current status
 	// Downloading: the bytes come so far, of the program's signed size (the manifest's: always known). The serial grows
 	// at each whole percent, so a program redraws its bar a hundred times at most.
 	received, size: i64,
@@ -114,30 +115,33 @@ Updater :: struct {
 	options:   Updater_Options, // (its strings owned)
 	mutex:     sync.Mutex,
 	wake:      sync.Futex,
-	policy:    Atomic(int), // channel index and mode in one word
+	policy:    Atomic(int), // channel revision, channel index and mode in one word
+	channel_revision:    int, // last revision applied under the mutex
+	offer_revision:      int, // channel revision that supplied the offer
 	initial_channel:     string, // stable startup name, separately owned only when not listed
 	has_initial_channel: bool,
-	phase:    Phase,
-	offer:    Manifest, // Available, Downloading (owned)
-	version:  string, // Installed (owned)
-	result:   string, // (owned)
-	failed:   bool,
-	asked:    bool,
-	install:  bool, // the result is an install's
-	serial:   int,
-	received: i64, // Downloading: the bytes come so far
-	percent:  int, // Downloading: the whole percent last told
-	auto:     Auto_Mode,
-	want_check, want_install: bool,
-	want_asked:  bool, // the check or install wanted was asked by the user
-	next_check:  time.Instant,
-	stopped:     bool,
-	stop_flag:   Atomic(bool), // mirror of stopped, read during placement without the mutex
-	placing:     bool, // one local operation owns the installation through its cleanup
-	place_done:  sync.Cond, // signalled when the operation releases all borrowed data
-	installed:   os.File_Info, // checked after taking the placement lock, before a stale instance can replace a newer file
-	tracked:     bool, // a lost installation record cannot turn this copy into a portable one during a download
-	staged_lock: fsx.File_Lock,
+	phase:        Phase,
+	offer:        Manifest, // Available, Downloading (owned)
+	version:      string, // Installed (owned)
+	result:       string, // (owned)
+	failed:       bool,
+	asked:        bool,
+	install:      bool, // the result is an install's
+	serial:       int,
+	offer_serial: int, // oldest serial that can request this offer or its current attempt
+	received:     i64, // Downloading: the bytes come so far
+	percent:      int, // Downloading: the whole percent last told
+	auto:         Auto_Mode,
+	want_check, want_install: bool, // want_install also marks an explicit request for the current download
+	checking_asked: bool, // a user asked during an automatic check
+	next_check:     time.Instant,
+	stopped:        bool,
+	stop_flag:      Atomic(bool), // mirror of stopped, read during placement without the mutex
+	placing:        bool, // one local operation owns the installation through its cleanup
+	place_done:     sync.Cond, // signalled when the operation releases all borrowed data
+	installed:      os.File_Info, // checked after taking the placement lock, before a stale instance can replace a newer file
+	tracked:        bool, // a lost installation record cannot turn this copy into a portable one during a download
+	staged_lock:    fsx.File_Lock,
 	staged_installation: Installation,
 	handoff_claimed:     bool, // a caller received the path or entered placement
 	handoff_applied:     bool,
@@ -151,12 +155,16 @@ Updater :: struct {
 	policy_tasks:       ^tasks.Pool,
 	policy_wake:        tasks.Reserved_Submission,
 	policy_wake_queued: Atomic(bool),
+
+	manual_check, manual_install: Manual_Request,
+	manual_drop_serial: Atomic(int),
 }
 
 @(private)
 Published_Status :: struct {
-	value: Status,
-	next:  ^Published_Status,
+	value:        Status,
+	offer_serial: int,
+	next:         ^Published_Status,
 }
 
 @(private)
@@ -194,8 +202,8 @@ updater_start_with :: proc(o: Updater_Options, restricted: bool, start: proc(u: 
 @(private, nonblocking)
 updater_start_on_with :: proc(o: Updater_Options, pool: ^tasks.Pool, restricted: bool, start: proc(u: ^Updater) -> bool) -> ^Updater {
 	u := updater_make(o, restricted)
-	if u.phase != .Idle do return u
 	updater_policy_tasks(u, pool)
+	if u.phase != .Idle do return u
 	u.start_worker     = start
 	u.start_submission = {work = updater_start_work, on_drop = updater_start_drop, data = u}
 	retain(u)
@@ -206,7 +214,7 @@ updater_start_on_with :: proc(o: Updater_Options, pool: ^tasks.Pool, restricted:
 	return u
 }
 
-@(private = "file")
+@(private)
 updater_make :: proc(o: Updater_Options, restricted: bool) -> ^Updater {
 	u, _ := memory.new(Updater, heap())
 	o    := o
@@ -393,11 +401,17 @@ policy_channel_index :: proc(u: ^Updater, channel: string) -> int {
 @(private = "file")
 exchange_policy :: proc(u: ^Updater, mode: int = -1, channel_index: int = -1) -> bool {
 	current := u.policy.load(.Acquire)
+	width   := policy_width(u)
 
 	for current != POLICY_STOPPED {
-		next_mode    := mode < 0 ?current % POLICY_MODE_COUNT: mode
-		next_channel := channel_index < 0 ?current / POLICY_MODE_COUNT: channel_index
-		next         := next_channel * POLICY_MODE_COUNT + next_mode
+		choice       := current % width
+		channel      := choice / POLICY_MODE_COUNT
+		revision     := current / width
+		next_mode    := mode < 0 ?choice % POLICY_MODE_COUNT: mode
+		next_channel := channel_index < 0 ?channel: channel_index
+		// Use every complete block of choices and leave the negative stop sentinel distinct.
+		if next_channel != channel { revision = (revision + 1) % (max(int) / width) }
+		next := revision * width + next_channel * POLICY_MODE_COUNT + next_mode
 		if next == current do return false
 		previous, changed := u.policy.compare_exchange(current, next, .Acq_Rel, .Acquire)
 		if changed do return true
@@ -405,6 +419,12 @@ exchange_policy :: proc(u: ^Updater, mode: int = -1, channel_index: int = -1) ->
 	}
 
 	return false
+}
+
+@(private = "file")
+policy_width :: proc(u: ^Updater) -> int {
+	// Index zero is the separately owned initial channel, when there is one.
+	return (len(u.options.channels) + 1) * POLICY_MODE_COUNT
 }
 
 @(private = "file")
@@ -428,8 +448,12 @@ apply_policy :: proc(u: ^Updater) {
 	policy := u.policy.load(.Acquire)
 	if policy == POLICY_STOPPED do return
 	if u.stopped || u.phase == .Managed || u.phase == .Administered || u.phase == .Refused || u.recovery_blocked do return
-	u.auto = Auto_Mode(policy % POLICY_MODE_COUNT)
-	index := policy / POLICY_MODE_COUNT
+	u.auto    = Auto_Mode(policy % POLICY_MODE_COUNT)
+	width    := policy_width(u)
+	revision := policy / width
+	if revision == u.channel_revision do return
+	u.channel_revision = revision
+	index := (policy % width) / POLICY_MODE_COUNT
 	follow_channel(u, index == 0 ?u.initial_channel: u.options.channels[index - 1].name)
 }
 
@@ -441,11 +465,15 @@ set_auto :: proc(u: ^Updater, mode: Auto_Mode) {
 	updater_wake(u)
 }
 
-// A check now, asked by the user: its result is said even when there is nothing new. Ignored while one is under way, while a
-// version is being installed or is installed.
+// Request a check on a worker. An existing check answers the user too.
 check_now :: proc(u: ^Updater) {
 	sync.mutex_lock(&u.mutex); defer sync.mutex_unlock(&u.mutex)
 	apply_policy(u)
+	check_now_locked(u)
+}
+
+@(private)
+check_now_locked :: proc(u: ^Updater) {
 	if u.stopped do return
 	if u.recovery_blocked do return
 	if u.phase == .Managed || u.phase == .Administered || u.phase == .Refused {
@@ -455,8 +483,12 @@ check_now :: proc(u: ^Updater) {
 		tell(u)
 		return
 	}
-	if u.phase == .Checking || u.phase == .Downloading || u.phase == .Staged || u.phase == .Installed { return }
-	u.want_check, u.want_asked = true, true
+	if u.phase == .Checking {
+		u.checking_asked = true
+		return
+	}
+	if u.phase == .Downloading || u.phase == .Staged || u.phase == .Installed do return
+	u.want_check = true
 	updater_wake(u)
 }
 
@@ -464,8 +496,16 @@ check_now :: proc(u: ^Updater) {
 install_now :: proc(u: ^Updater, serial: int = -1) -> bool {
 	sync.mutex_lock(&u.mutex); defer sync.mutex_unlock(&u.mutex)
 	apply_policy(u)
-	if u.stopped || u.phase != .Available || (serial >= 0 && serial != u.serial) do return false
-	u.want_install, u.want_asked = true, true
+	return install_now_locked(u, serial)
+}
+
+@(private)
+install_now_locked :: proc(u: ^Updater, serial: int, join_download: bool = false) -> bool {
+	if u.stopped || (serial >= 0 && (serial < u.offer_serial || serial > u.serial)) do return false
+	if u.phase != .Available {
+		if !join_download || u.phase != .Downloading || !offer_current(u) do return false
+	}
+	u.want_install = true
 	updater_wake(u)
 	return true
 }
@@ -483,12 +523,8 @@ set_channel :: proc(u: ^Updater, channel: string) {
 
 @(private = "file")
 follow_channel :: proc(u: ^Updater, channel: string) {
-	if u.options.channel == channel do return
 	u.options.channel = channel
-	if u.want_install {
-		u.want_install = false
-		if !u.want_check { u.want_asked = false }
-	}
+	u.want_install    = false
 	if u.phase == .Available {
 		manifest_destroy(&u.offer, heap())
 		u.phase = .Idle
@@ -496,6 +532,11 @@ follow_channel :: proc(u: ^Updater, channel: string) {
 		tell(u)
 	}
 	u.next_check = time.instant_now()
+}
+
+@(private)
+offer_current :: proc(u: ^Updater) -> bool {
+	return u.offer_revision == u.channel_revision && u.offer.channel == u.options.channel
 }
 
 // The folder of `channel`'s files: Updater_Options.folder when set, else the channel's own.
@@ -517,17 +558,28 @@ latest_release_folder :: proc(repository: string, allocator: Allocator = context
 // A reader enters before loading the pointer. The writer retires the old pointer before checking for readers.
 @(nonblocking)
 status :: proc(u: ^Updater, allocator: Allocator = context.temp_allocator) -> Status {
-	return status_since(u, -1, allocator)
+	return read_status(u, -1, false, allocator)
 }
 
 // If the serial is unchanged, return only the serial without copying the strings.
 @(nonblocking)
 status_since :: proc(u: ^Updater, since: int, allocator: Allocator = context.temp_allocator) -> Status {
+	return read_status(u, since, true, allocator)
+}
+
+@(private = "file", nonblocking)
+read_status :: proc(u: ^Updater, since: int, include_discard: bool, allocator: Allocator) -> Status {
 	_ = u.readers.add(1, .Seq_Cst)
 	defer _ = u.readers.sub(1, .Seq_Cst)
-	p := u.published.load(.Seq_Cst)
-	if p == nil || p.value.serial == since do return { serial = max(since, 0) }
-	value := p.value
+	discard := include_discard ?u.manual_drop_serial.load(.Acquire): 0
+	p       := u.published.load(.Seq_Cst)
+	value: Status
+	if p != nil { value = p.value }
+	if discard > value.serial {
+		if value.serial <= since || !has_failure_notice(value) { value.manual_refusal = .Unavailable }
+		value.serial = discard
+	}
+	if value.serial <= since do return { serial = since }
 	value.version, _ = strings.clone(value.version, allocator)
 	value.result, _  = strings.clone(value.result, allocator)
 	return value
@@ -548,7 +600,7 @@ publish_status :: proc(u: ^Updater) {
 		if u.phase == .Downloading { value.received, value.size = u.received, u.offer.size }
 		value.result, _ = strings.clone(u.result, heap())
 	}
-	p.value = value
+	p.value, p.offer_serial = value, u.offer_serial
 	if old := u.published.exchange(p, .Seq_Cst); old != nil {
 		old.next  = u.retired
 		u.retired = old
@@ -603,18 +655,27 @@ status_words :: proc(st: Status, allocator: Allocator = context.temp_allocator) 
 // a failed install, and the answer to check_now that the badge cannot give ("Up to date.", a failure, a package manager).
 // `bad`: a failure.
 notice :: proc(st: Status, allocator: Allocator = context.temp_allocator) -> (words: string, bad: bool) {
-	if st.failed && (st.phase == .Refused || st.phase == .Installed) do return status_words(st, allocator), true
-	if st.failed && st.install { return fmt.to_string(i18n.tr("The update failed: {}."), st.result, allocator = allocator), true }
+	if st.manual_refusal != .Accepted { return manual_request_notice(st.manual_refusal), true }
+	if has_failure_notice(st) {
+		if st.phase == .Refused || st.phase == .Installed do return status_words(st, allocator), true
+		if st.install { return fmt.to_string(i18n.tr("The update failed: {}."), st.result, allocator = allocator), true }
+		return fmt.to_string(i18n.tr("The last check failed: {}."), st.result, allocator = allocator), true
+	}
 	if !st.asked do return "", false
 	#partial switch st.phase {
 	case .Managed: return i18n.tr("A package manager updates this copy."), false
 	case .Administered: return i18n.tr("An administrator updates this copy: this account cannot write its folder."), false
 	case .Refused: return base.restricted_words(.Updates), false
 	case .Idle, .Available:
-		if st.failed { return fmt.to_string(i18n.tr("The last check failed: {}."), st.result, allocator = allocator), true }
 		if st.phase == .Idle do return i18n.tr("Up to date."), false
 	}
 	return "", false
+}
+
+@(private = "file")
+has_failure_notice :: proc(st: Status) -> bool {
+	return st.failed && (st.phase == .Refused || st.phase == .Installed || st.install ||
+		(st.asked && (st.phase == .Idle || st.phase == .Available)))
 }
 
 ////////////////////////////////
@@ -628,7 +689,7 @@ replace :: proc(old, new_text: string) -> string {
 }
 
 // (called locked; unlocks)
-@(private = "file")
+@(private)
 updater_release :: proc(u: ^Updater) {
 	sync.mutex_unlock(&u.mutex)
 	release(u)
@@ -662,10 +723,11 @@ release :: proc(u: ^Updater) {
 
 // A change said: the program hears of it (locked: updater_stop waits for a news under way).
 @(private)
-tell :: proc(u: ^Updater) {
+tell :: proc(u: ^Updater, keep_offer: bool = false) {
 	// Each installed snapshot is immutable once published. Startup publishes directly before any placement.
 	if u.published.load(.Relaxed) == &u.installed_status do return
 	u.serial += 1
+	if u.phase == .Available && !keep_offer { u.offer_serial = u.serial }
 	publish_status(u)
 	if u.options.news != nil && !u.stopped { u.options.news(u.options.user) }
 }
@@ -723,7 +785,12 @@ updater_admit :: proc(u: ^Updater) -> bool {
 		if ineligible != .Idle {
 			u.phase = ineligible
 			u.policy.store(POLICY_STOPPED, .Release)
-			tell(u)
+			if u.want_check {
+				u.want_check = false
+				check_now_locked(u)
+			} else {
+				tell(u)
+			}
 			return false
 		}
 
@@ -771,14 +838,15 @@ updater_run :: proc(u: ^Updater) {
 			updater_wait(u, generation, timed, time.instant_difference(time.instant_now(), u.next_check))
 			continue
 		}
-		asked := u.want_asked
-		u.want_check, u.want_install, u.want_asked = false, false, false
 		if install {
-			updater_install(u, asked, automatic = false)
+			u.want_install = false
+			updater_install(u, asked = true, automatic = false)
 		} else {
+			asked       := u.want_check
+			u.want_check = false
 			updater_check(u, asked)
 			apply_policy(u)
-			if u.phase == .Available && u.auto == .Install && !u.stopped && !u.want_check { updater_install(u, asked, automatic = true) }
+			if u.phase == .Available && u.auto == .Install && !u.stopped && !u.want_check { updater_install(u, u.asked, automatic = true) }
 		}
 		memory.free_all(context.temp_allocator)
 	}
@@ -802,32 +870,34 @@ updater_check :: proc(u: ^Updater, asked: bool) {
 	before := u.phase
 	u.phase = .Checking
 	tell(u)
-	o := u.options
+	o        := u.options
+	revision := u.channel_revision
 	// The worker reference keeps the product and channel strings alive through the request.
 	sync.mutex_unlock(&u.mutex)
 	m, why, nothing_new := fetch_release(o)
 	sync.mutex_lock(&u.mutex)
-	updater_check_complete(u, o, before, asked, m, why, nothing_new)
+	updater_check_complete(u, o, revision, before, asked, m, why, nothing_new)
 }
 
 @(private)
-updater_check_complete :: proc(u: ^Updater, o: Updater_Options, before: Phase, asked: bool, m: Manifest, why: string, nothing_new: bool) {
-	m := m
+updater_check_complete :: proc(u: ^Updater, o: Updater_Options, revision: int, before: Phase, asked: bool, m: Manifest, why: string, nothing_new: bool) {
+	m     := m
+	asked := asked || u.checking_asked
+	u.checking_asked = false
 	apply_policy(u)
 	if u.stopped {
 		if why == "" && !nothing_new { manifest_destroy(&m, heap()) }
 		return
 	}
-	if u.options.channel != o.channel {
+	if u.channel_revision != revision {
 		// (the channel changed meanwhile: the answer is another question's; the new channel's is asked, as this one was)
 		// (and what was on offer before the check was the old channel's too)
 		if why == "" && !nothing_new { manifest_destroy(&m, heap()) }
 		manifest_destroy(&u.offer, heap())
 		u.phase = .Idle
-		u.result, u.failed, u.install = replace(u.result, ""), false, false
+		u.result, u.failed, u.asked, u.install = replace(u.result, ""), false, false, false
 		u.next_check = time.instant_now()
-		u.want_check = asked
-		u.want_asked = u.want_asked || asked
+		u.want_check = u.want_check || asked
 		tell(u)
 		return
 	}
@@ -845,6 +915,7 @@ updater_check_complete :: proc(u: ^Updater, o: Updater_Options, before: Phase, a
 	case:
 		manifest_destroy(&u.offer, heap())
 		u.offer = m
+		u.offer_revision   = revision
 		u.result, u.failed = replace(u.result, fmt.temp(i18n.tr("version {} is available"), m.version)), false
 		u.phase      = .Available
 		u.next_check = time.instant_add(time.instant_now(), o.every)
@@ -878,7 +949,8 @@ updater_install :: proc(u: ^Updater, asked, automatic: bool) {
 	sync.mutex_lock(&u.mutex)
 	apply_policy(u)
 	defer collections.destroy(&d.data)
-	if !u.stopped && discard_download(u, automatic) do return
+	if !u.stopped && discard_download(u, automatic, failed = why != "") do return
+	asked         := asked || u.want_install
 	record_failed := false
 	if why == "" && !u.stopped {
 		// Release u.mutex while writing/flushing/swapping on disk so update.status() on the UI thread never blocks.
@@ -902,18 +974,29 @@ updater_install :: proc(u: ^Updater, asked, automatic: bool) {
 		why = i18n.tr("stopped")
 	}
 	apply_policy(u)
-	u.asked, u.install = asked, true
+	updater_install_complete(u, m, why, asked, record_failed)
+}
+
+@(private)
+updater_install_complete :: proc(u: ^Updater, m: Manifest, why: string, asked, record_failed: bool) {
+	u.asked, u.install = asked || u.want_install, true
+	// Do not consume a new request made by the news callback for the next attempt.
+	u.want_install = false
 	if why != "" {
 		// (the reason alone: status_words and notice put it in their sentence)
 		u.result, u.failed = replace(u.result, why), true
 		u.phase = .Available
 		// (the channel changed during the download: its offer is not one of the channel followed now)
-		if m.channel != u.options.channel {
+		if !offer_current(u) {
 			manifest_destroy(&u.offer, heap())
 			u.phase = .Idle
 		}
 	} else if u.staged_lock.held {
 		u.phase = .Staged
+		if !offer_current(u) {
+			discard_obsolete_stage(u)
+			return
+		}
 	} else {
 		u.version = replace(u.version, m.version)
 		u.result, u.failed = replace(u.result, fmt.temp(i18n.tr("version {} is installed: it runs at the next start"), m.version)), false
@@ -925,16 +1008,17 @@ updater_install :: proc(u: ^Updater, asked, automatic: bool) {
 
 // The caller consumed policy after relocking. Only an offer for the current channel can enter placement.
 @(private)
-discard_download :: proc(u: ^Updater, automatic: bool) -> bool {
-	same_channel := u.offer.channel == u.options.channel
-	if same_channel && (!automatic || u.auto == .Install) do return false
-	u.phase = .Available
-	if !same_channel {
+discard_download :: proc(u: ^Updater, automatic: bool, failed: bool = false) -> bool {
+	same_offer := offer_current(u)
+	if same_offer && (!automatic || u.auto == .Install || u.want_install || failed) do return false
+	u.want_install = false
+	u.phase        = .Available
+	if !same_offer {
 		manifest_destroy(&u.offer, heap())
 		u.phase = .Idle
 	}
 	u.result, u.failed, u.asked, u.install = replace(u.result, ""), false, false, false
-	tell(u)
+	tell(u, keep_offer = same_offer)
 	return true
 }
 

@@ -20,9 +20,17 @@ request the worker can outlive the application logger. Its thread owns its alloc
   The snapshot borrows the final version and result. Both stay unchanged until the last updater reference is released.
   Only earlier snapshots enter the retired list. Stop can suppress news, but the result of an admitted replacement
   remains available to readers that still hold a reference.
-- **Buttons submit requests to the window's chores.** A request holds the updater until delivery or rejection.
-  An install names the serial of the displayed offer. A change of channel or offer cancels a stale click.
-  Stop closes admission under the updater lock before releasing the program's reference.
+- **Buttons use reserved submissions on the running chores.** The updater owns one node per manual operation.
+  Frequent clicks merge only after the pool confirms admission. A producer that finds admission in progress returns
+  immediately. If delivery finishes before the submitting producer returns, the node stays reserved until both finish.
+  A worker holds the updater through delivery or discard. A directly started updater uses the existing interface pool.
+  Check and Install keep separate pending requests. Neither replaces a policy choice.
+  An install names the serial of the displayed offer. The worker applies policy before it checks that serial.
+  An obsolete request leaves the newer status alone, even if the new channel has no offer yet.
+  An immediate refusal gets feedback in the current window. The pool reports a discard as a serialled notice.
+  Readers of the current status never see that notice. Its serial still names the unchanged offer.
+  An unread update failure takes precedence over a discard. A discard does not repeat a failure the reader already saw.
+  Stop closes admission before it releases the program's reference.
 - **Startup uses a reserved chore.** The updater copies its options and the interface receives the reference immediately.
   An explicit managed path or cached process restriction publishes its phase immediately. Neither needs a worker.
   Close policy delivery in both cases so the interface does not retry on every frame. A manual check still explains the restriction.
@@ -39,13 +47,22 @@ request the worker can outlive the application logger. Its thread owns its alloc
 - **A frame publishes one update policy when the choice changes.** It reads the preference and the install facts.
   Executable installs require `Install.known && Install.running_it`. The bundle worker checks eligibility on macOS.
   One atomic word selects the mode and a channel from the updater's immutable startup options.
+  The word advances the channel revision on every channel change. Mode changes keep the revision.
+  Returning to a channel before the worker reads the word cannot restore its old offer.
   The initial channel is valid even without a channel list. A frame allocates no policy data and retains no preference string.
   A command that changes only the mode or channel preserves the other part of the latest choice.
   The updater also owns its product strings until the last network reference is released.
 - **The updater consumes policy before choosing work and after network requests.** A channel change invalidates the old
-  offer and its pending install. A check for another channel cannot publish its result. A download can only enter
+  offer and its pending install. A check that began before a channel change cannot publish its result.
+  Keep an explicit check pending for the new channel. Do not announce a result until that check completes.
+  A download can only enter
   placement if its channel is still current and, for an automatic install, the mode still permits installation.
-  Live handoff checks the channel before and after verifying the candidate, then again before replacing the executable.
+  A click on a displayed offer can take over a download that already started automatically.
+  Require the displayed serial once the download has started.
+  If automatic placement stops before the request arrives, the offer retains its identity for the pending request.
+  A real failure ends the attempt and gives the offer a new serial. Only a new request can retry that offer.
+  Clear the previous request before publishing the failed attempt so a news callback can request a retry.
+  Live handoff checks the offer's channel revision before and after verification, then again before replacement.
   The updater worker discards an obsolete stage only if it never gave out its path and placement has not started.
   If it gave out the path, the caller must finish the handoff. On abort, stop and reap the child before releasing files.
   An abort without a claim leaves any new stage alone. Cleanup never removes recovery records or backups.

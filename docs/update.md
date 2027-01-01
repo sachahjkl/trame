@@ -30,6 +30,7 @@ A reserved submission starts the thread and sets the first check deadline on a w
 An explicit managed path or a restricted process returns its status immediately.
 If the pool is missing or closed, the reserved submission is discarded, or thread creation fails, read the `Refused` status.
 For a tool without a pool, call `updater_start(options)` directly on a worker.
+If an application starts its updater directly, its buttons use the existing interface pool.
 For a program with a setup page, use [the standard updates](prefs_page.md#the-updates).
 For a custom installer, supply the matching [executable placement](setup.md#executable-updates).
 
@@ -42,6 +43,22 @@ Startup uses the latest accepted policy. The user can request a check while star
 Each call to `update.status` copies the last published status into the requested allocator without taking the updater lock.
 The default allocator is temporary. Keep the serial with the version shown on the button.
 If the offer changes before the worker handles the click, the updater rejects that serial.
+Pass the displayed serial to join a download that started after the button was shown.
+
+`prefs_page.update_check` and `prefs_page.update_install` use one reserved submission per operation and updater.
+A full ordinary queue still accepts them. Repeated clicks merge into a confirmed request until the worker takes it.
+If another producer is still submitting the request, the call returns immediately and the user can try again.
+The calls allocate no request data, take no mutex and start no pool in the frame.
+They return false if they cannot queue the request. In a live frame, the window explains why.
+If the worker receives an old install request, it leaves the current status alone.
+If the pool discards an admitted request, `status_since` can report it once through `update.notice`.
+The discard leaves `update.status` and the offer unchanged. An unread update failure takes precedence over the discard.
+If the reader already saw the failure, the discard does not repeat it. The failure text remains available in `status_words`.
+You can still use the serial from that notice to request the same offer.
+The worker answers manual checks even when automatic updates are off.
+
+When using a custom interface pool, call `update.queue_check(u, pool)` or `update.queue_install(u, pool, serial)`.
+These calls return a `Manual_Result`. Use `update.manual_request_notice` to explain immediate refusals.
 
 Use `update.status_since(u, serial)` to read only changes. If the serial matches, the result contains only that serial.
 The updater reserves space for `Installed` at startup. It publishes this final status once, even if saving the installation record fails.
@@ -69,8 +86,12 @@ refused. `folder`, when set, holds every channel's files (a mirror: the manifest
 are not read; `folder_of(options, channel)` says which folder a channel reads.
 
 The updater copies the initial channel and the channel list at startup. Declare every channel that the user can choose.
-Changing channels cancels the previous offer and its pending click. A download can finish, but the worker discards it
-if its channel changed before placement. Switching automatic installation off also cancels a pending automatic placement.
+Changing channels cancels the previous offer and its pending click, even if the policy returns to the original channel
+before the worker reads it. The worker discards checks and downloads that started before the channel change.
+An explicit check waits for a result from the new channel.
+Switching automatic installation off cancels an automatic placement that has no
+explicit request. An accepted click for the same offer can take over the download. If the automatic placement has already
+stopped, the click starts a manual attempt for the same offer. After a download or placement failure, click again to retry.
 An operation already admitted can finish. On a worker, `set_auto` and `set_channel` each change one part of the choice.
 
 `latest_release_folder("owner/name")` is the folder of a GitHub repository's latest release

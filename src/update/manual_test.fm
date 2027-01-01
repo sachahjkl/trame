@@ -1,0 +1,522 @@
+#module update
+
+#import "std:sync"
+#import "std:testing"
+#import "std:threads"
+time :: #import "std:temporal"
+#import "../tasks"
+
+@(private = "file")
+Manual_Admission_Probe :: struct {
+	updater: ^Updater,
+	pool:    ^tasks.Pool,
+	reserved, resume: sync.Sema,
+	accepted:         bool,
+}
+
+@(test)
+updater_start_manual_admission_refuses_a_second_producer_before_publication :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 2, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	probe := Manual_Admission_Probe {pool = &pool}
+	u     := updater_make({user = &probe}, false)
+	defer updater_stop(u)
+	probe.updater = u
+	producer := threads.create_and_start_with_poly_data(&probe, proc(probe: ^Manual_Admission_Probe) {
+			u := probe.updater
+			if manual_claim(&u.manual_check, 0) != .Publish do return
+			sync.sema_post(&probe.reserved)
+			if !sync.sema_wait_with_timeout(&probe.resume, START_TEST_BOUND) do return
+			submitted     := manual_push(u, probe.pool, &u.manual_check, 0)
+			probe.accepted = manual_confirm(u, &u.manual_check, 0, submitted) == .Accepted
+		})
+	if !testing.expect(test, producer != nil) do return
+	defer threads.destroy(producer)
+	reserved := testing.expect(test, sync.sema_wait_with_timeout(&probe.reserved, START_TEST_BOUND))
+	if reserved {
+		testing.expect_value(test, queue_check(u, &pool), Manual_Result.Busy)
+		testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	}
+	sync.sema_post(&probe.resume)
+	threads.join(producer)
+	testing.expect(test, !probe.accepted && !u.want_check)
+	testing.expect_value(test, u.holders.load(.Acquire), 1)
+}
+
+@(test)
+updater_start_manual_finishes_before_the_publisher_returns :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 2, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	probe: Manual_Probe
+	u := updater_make({
+			exe  = "/nix/store/sample",
+			user = &probe,
+			news = proc(user: rawptr) {
+				probe       := (^Manual_Probe)(user)
+				probe.calls += 1
+				if probe.calls == 1 { probe.reentered = queue_check(probe.updater, nil) }
+			},
+		}, false)
+	defer updater_stop(u)
+	probe.updater = u
+	updater_policy_tasks(u, &pool)
+	if !testing.expect_value(test, manual_claim(&u.manual_check, 0), Manual_Claim.Publish) do return
+	submitted := manual_push(u, &pool, &u.manual_check, 0)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect(test, submitted && status(u).asked)
+	testing.expect_value(test, probe.reentered, Manual_Result.Busy)
+	testing.expect_value(test, queue_check(u, &pool), Manual_Result.Busy)
+	testing.expect_value(test, u.manual_check.pending.load(.Acquire), MANUAL_TAKEN)
+	testing.expect_value(test, manual_confirm(u, &u.manual_check, 0, submitted), Manual_Result.Accepted)
+	testing.expect_value(test, queue_check(u, &pool), Manual_Result.Accepted)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect_value(test, probe.calls, 2)
+	testing.expect_value(test, u.holders.load(.Acquire), 1)
+}
+
+@(test)
+updater_start_manual_install_keeps_the_first_install_error :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 2, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	u := updater_make({}, false)
+	defer updater_stop(u)
+	u.phase         = .Available
+	u.offer.version = replace("", "2.0.0")
+	tell(u)
+	serial := status(u).serial
+	testing.expect_value(test, queue_install(u, &pool, serial), Manual_Result.Accepted)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect(test, u.want_install)
+
+	sync.mutex_lock(&pool.lock)
+	testing.expect_value(test, queue_install(u, &pool, serial), Manual_Result.Accepted)
+	u.want_install, u.phase = false, .Downloading
+	tell(u)
+	updater_install_complete(u, u.offer, "the download failed", true, false)
+	failure := status(u)
+	sync.mutex_unlock(&pool.lock)
+
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	after := status(u)
+	testing.expect_value(test, after, failure)
+	testing.expect_value(test, status_words(after), status_words(failure))
+	words, failed := notice(after)
+	expected, _   := notice(failure)
+	testing.expect(test, failed && words == expected && !u.want_install)
+}
+
+@(test)
+updater_start_manual_discard_serial_can_install_the_current_offer :: proc(test: ^testing.T) {
+	discarding, open: tasks.Pool
+	gate: Start_Gate
+	tasks.start(&discarding, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&discarding, bound = START_TEST_BOUND))
+	defer sync.sema_post(&gate.resume)
+	if !gate_startup(test, &discarding, &gate) do return
+	tasks.start(&open, {threads = 2, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&open, bound = START_TEST_BOUND))
+	u := updater_make({}, false)
+	defer updater_stop(u)
+	u.phase = .Available
+	tell(u)
+	offer := status(u)
+	testing.expect_value(test, queue_check(u, &discarding), Manual_Result.Accepted)
+	_       = tasks.stop(&discarding, lost = proc(_: rawptr) { panic("manual check owns its drop callback") }, bound = time.Nanosecond)
+	report := status_since(u, offer.serial)
+	testing.expect(test, report.serial > offer.serial && report.manual_refusal == .Unavailable)
+	testing.expect_value(test, status(u), offer)
+	testing.expect(test, install_now(u, report.serial))
+	u.want_install = false
+	testing.expect_value(test, queue_install(u, &open, report.serial), Manual_Result.Accepted)
+	if !testing.expect(test, tasks.wait_rest(&open, START_TEST_BOUND)) do return
+	testing.expect(test, u.want_install)
+}
+
+@(test)
+updater_start_manual_install_survives_same_channel_policy_changes :: proc(test: ^testing.T) {
+	Delivery :: enum { During_Download, After_Cancel, After_Failure }
+
+	for mode in ([]Auto_Mode { .Off, .Check }) {
+		for delivery in ([]Delivery { .During_Download, .After_Cancel, .After_Failure }) {
+			pool: tasks.Pool
+			tasks.start(&pool, {threads = 2, submission_capacity = START_TEST_RING_CAPACITY})
+			defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+			u := updater_make({channel = "stable"}, false)
+			defer updater_stop(u)
+			u.offer = {channel = replace("", "stable"), version = replace("", "2.0.0")}
+			u.phase = .Available
+			set_auto(u, .Install)
+			tell(u)
+			offer := status(u).serial
+
+			sync.mutex_lock(&pool.lock)
+			testing.expect_value(test, queue_install(u, &pool, offer), Manual_Result.Accepted)
+			u.phase = .Downloading
+			tell(u)
+			set_auto(u, mode)
+			switch delivery {
+			case .During_Download:
+				sync.mutex_unlock(&pool.lock)
+				if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+				testing.expect(test, !discard_download(u, automatic = true))
+				testing.expect_value(test, status(u).phase, Phase.Downloading)
+			case .After_Cancel:
+				testing.expect(test, discard_download(u, automatic = true))
+				testing.expect_value(test, status(u).phase, Phase.Available)
+				sync.mutex_unlock(&pool.lock)
+				if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+				testing.expect(test, u.want_install)
+			case .After_Failure:
+				testing.expect(test, !discard_download(u, automatic = true, failed = true))
+				updater_install_complete(u, u.offer, "download failed", false, false)
+				failure := status(u)
+				sync.mutex_unlock(&pool.lock)
+				if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+				testing.expect(test, !u.want_install && failure.failed && failure.result == "download failed")
+				testing.expect_value(test, status(u), failure)
+			}
+		}
+	}
+}
+
+@(test)
+updater_start_manual_install_does_not_follow_the_channel_away_and_back :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 2, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	u := updater_make({channel = "stable", channels = []Channel {{name = "stable"}, {name = "beta"}}}, false)
+	defer updater_stop(u)
+	u.phase = .Available
+	u.offer = {channel = replace("", "stable"), version = replace("", "2.0.0")}
+	tell(u)
+
+	sync.mutex_lock(&pool.lock)
+	testing.expect_value(test, queue_install(u, &pool), Manual_Result.Accepted)
+	u.phase = .Downloading
+	tell(u)
+	updater_policy_tasks(u, &pool)
+	testing.expect(test, publish_policy(u, .Check, "beta"))
+	testing.expect(test, publish_policy(u, .Off, "stable"))
+	sync.mutex_unlock(&pool.lock)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect(test, !u.want_install)
+	testing.expect(test, discard_download(u, automatic = false))
+	testing.expect_value(test, status(u).phase, Phase.Idle)
+
+	u.offer = {channel = replace("", "stable"), version = replace("", "3.0.0")}
+	u.offer_revision = u.channel_revision
+	u.phase = .Available
+	tell(u)
+	displayed := status(u).serial
+	sync.mutex_lock(&pool.lock)
+	testing.expect_value(test, queue_install(u, &pool, displayed), Manual_Result.Accepted)
+	testing.expect(test, publish_policy(u, .Check, "beta"))
+	testing.expect(test, publish_policy(u, .Off, "stable"))
+	sync.mutex_unlock(&pool.lock)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect_value(test, status(u).phase, Phase.Idle)
+	testing.expect(test, !u.want_install && !install_now(u, displayed))
+}
+
+@(test)
+updater_start_manual_install_joins_a_download_with_the_displayed_serial :: proc(test: ^testing.T) {
+	for mode in ([]Auto_Mode { .Off, .Check }) {
+		pool: tasks.Pool
+		tasks.start(&pool, {threads = 2, submission_capacity = START_TEST_RING_CAPACITY})
+		defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+		u := updater_make({}, false)
+		defer updater_stop(u)
+		set_auto(u, .Install)
+		u.phase = .Available
+		tell(u)
+		displayed := status(u).serial
+		u.phase    = .Downloading
+		tell(u)
+		sync.mutex_lock(&pool.lock)
+		testing.expect_value(test, queue_install(u, &pool), Manual_Result.Offer_Changed)
+		testing.expect_value(test, queue_install(u, &pool, displayed), Manual_Result.Accepted)
+		set_auto(u, mode)
+		sync.mutex_unlock(&pool.lock)
+		if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+		testing.expect(test, !discard_download(u, automatic = true))
+		updater_install_complete(u, u.offer, "the download failed", false, false)
+		report := status(u)
+		testing.expect(test, report.failed && report.asked && !u.want_install)
+		testing.expect_value(test, queue_install(u, &pool, displayed), Manual_Result.Offer_Changed)
+		testing.expect_value(test, status(u), report)
+	}
+}
+
+@(private = "file")
+Install_Retry_Probe :: struct {
+	updater: ^Updater,
+	pool:    ^tasks.Pool,
+	click:   bool,
+	result:  Manual_Result,
+}
+
+@(test)
+updater_start_manual_install_failure_consumes_only_its_request :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 2, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	probe := Install_Retry_Probe {pool = &pool, result = .Unavailable}
+	u := updater_make({
+			user = &probe,
+			news = proc(user: rawptr) {
+				probe  := (^Install_Retry_Probe)(user)
+				report := status(probe.updater)
+				if probe.click && report.phase == .Available && report.failed {
+					probe.click  = false
+					probe.result = queue_install(probe.updater, probe.pool, report.serial)
+				}
+			},
+		}, false)
+	defer updater_stop(u)
+	probe.updater = u
+	u.phase       = .Available
+	tell(u)
+	offer := status(u).serial
+	sync.mutex_lock(&pool.lock)
+	testing.expect_value(test, queue_install(u, &pool, offer), Manual_Result.Accepted)
+	testing.expect_value(test, queue_install(u, &pool, offer), Manual_Result.Accepted)
+	u.phase = .Downloading
+	tell(u)
+	sync.mutex_unlock(&pool.lock)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect(test, u.want_install)
+
+	sync.mutex_lock(&u.mutex)
+	probe.click = true
+	updater_install_complete(u, u.offer, "placement failed", false, false)
+	report := status(u)
+	testing.expect(test, !u.want_install && report.failed && report.asked && report.result == "placement failed")
+	sync.mutex_unlock(&u.mutex)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect_value(test, probe.result, Manual_Result.Accepted)
+	testing.expect(test, u.want_install)
+	testing.expect_value(test, status(u), report)
+
+	// Consuming the new explicit request starts one attempt and does not retry another error.
+	u.want_install, u.phase = false, .Downloading
+	tell(u)
+	updater_install_complete(u, u.offer, "download failed", true, false)
+	testing.expect(test, !u.want_install && status(u).result == "download failed")
+}
+
+@(test)
+updater_start_manual_install_keeps_the_new_channel_offer :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 2, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	u := updater_make({channel = "stable", channels = []Channel {{name = "stable"}, {name = "beta"}}}, false)
+	defer updater_stop(u)
+	u.phase = .Available
+	u.offer = {channel = replace("", "stable"), version = replace("", "2.0.0")}
+	tell(u)
+	older := status(u).serial
+
+	if !testing.expect_value(test, manual_claim(&u.manual_install, older), Manual_Claim.Publish) do return
+	set_channel(u, "beta")
+	u.phase = .Checking
+	updater_check_complete(u, u.options, u.channel_revision, .Idle, true,
+		{channel = replace("", "beta"), version = replace("", "2.0.0")}, "", false)
+	beta      := status(u)
+	submitted := manual_push(u, &pool, &u.manual_install, older)
+	testing.expect_value(test, manual_confirm(u, &u.manual_install, older, submitted), Manual_Result.Accepted)
+
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	after := status(u)
+	testing.expect_value(test, after, beta)
+	testing.expect_value(test, status_words(after), status_words(beta))
+	words, failed := notice(after)
+	testing.expect(test, !failed && words == "" && !u.want_install)
+	testing.expect_value(test, queue_install(u, &pool, beta.serial), Manual_Result.Accepted)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect(test, u.want_install)
+}
+
+@(test)
+updater_start_manual_install_uses_one_reservation_with_the_latest_offer :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	gate: Start_Gate
+	tasks.start(&pool, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	defer sync.sema_post(&gate.resume)
+	if !gate_startup(test, &pool, &gate) do return
+	ordinary :: proc(_: rawptr) {}
+	testing.expect(test, tasks.submit(&pool, ordinary, nil))
+	testing.expect_value(test, tasks.try_submit(&pool, ordinary, nil), tasks.Submit_Result.Full)
+
+	u := updater_make({}, false)
+	defer updater_stop(u)
+	updater_policy_tasks(u, &pool)
+	u.phase = .Available
+	tell(u)
+	older := status(u).serial
+	testing.expect_value(test, queue_install(u, nil, older), Manual_Result.Accepted)
+	tell(u)
+	current := status(u).serial
+	testing.expect_value(test, queue_install(u, nil, older), Manual_Result.Offer_Changed)
+	testing.expect_value(test, queue_install(u, nil, current), Manual_Result.Accepted)
+	testing.expect_value(test, queue_install(u, nil), Manual_Result.Accepted)
+	testing.expect_value(test, queue_check(u, nil), Manual_Result.Accepted)
+	testing.expect_value(test, u.holders.load(.Acquire), 3)
+	sync.sema_post(&gate.resume)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect(test, u.want_check && u.want_install)
+	testing.expect_value(test, u.auto, Auto_Mode.Off)
+	testing.expect_value(test, u.holders.load(.Acquire), 1)
+
+	sync.mutex_lock(&pool.lock)
+	testing.expect_value(test, queue_install(u, nil, current), Manual_Result.Accepted)
+	u.phase = .Downloading
+	tell(u)
+	started := status(u).serial
+	sync.mutex_unlock(&pool.lock)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	testing.expect_value(test, status(u).serial, started)
+}
+
+@(test)
+updater_start_manual_install_refuses_the_previous_channel :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	gate: Start_Gate
+	tasks.start(&pool, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+	defer sync.sema_post(&gate.resume)
+	if !gate_startup(test, &pool, &gate) do return
+	u := updater_make({channel = "stable", channels = []Channel {{name = "stable"}, {name = "beta"}}}, false)
+	defer updater_stop(u)
+	updater_policy_tasks(u, &pool)
+	u.phase = .Available
+	tell(u)
+	older := status(u).serial
+	testing.expect_value(test, queue_install(u, nil, older), Manual_Result.Accepted)
+	testing.expect_value(test, queue_check(u, nil), Manual_Result.Accepted)
+	testing.expect(test, publish_policy(u, .Off, "beta"))
+	sync.sema_post(&gate.resume)
+	if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+	after := status(u)
+	testing.expect(test, after.serial > older && after.phase == .Idle && u.want_check && !u.want_install)
+	testing.expect_value(test, u.options.channel, "beta")
+	testing.expect_value(test, after.serial, older + 1)
+	testing.expect_value(test, after.manual_refusal, Manual_Result.Accepted)
+	words, failed := notice(after)
+	testing.expect(test, !failed && words == "")
+
+	// Complete the check as the worker does after it has consumed the request.
+	u.phase      = .Checking
+	u.want_check = false
+	check_now(u)
+	updater_check_complete(u, u.options, u.channel_revision, .Idle, false, {}, "", true)
+	reply        := status(u)
+	words, failed = notice(reply)
+	testing.expect(test, reply.serial > after.serial && reply.asked && !failed && words != "")
+}
+
+@(private = "file")
+Manual_Probe :: struct {
+	updater:   ^Updater,
+	calls:     int,
+	reentered: Manual_Result,
+}
+
+@(test)
+updater_start_manual_check_coalesces_reentrant_news :: proc(test: ^testing.T) {
+	pool: tasks.Pool
+	tasks.start(&pool, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+	defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+
+	for phase in ([]Phase { .Managed, .Refused, .Administered }) {
+		probe: Manual_Probe
+		u := updater_make({
+				user = &probe,
+				news = proc(user: rawptr) {
+					probe       := (^Manual_Probe)(user)
+					probe.calls += 1
+					if probe.calls == 1 { probe.reentered = queue_check(probe.updater, nil) }
+				},
+			}, false)
+		defer updater_stop(u)
+		probe.updater = u
+		u.phase       = phase
+		updater_policy_tasks(u, &pool)
+		sync.mutex_lock(&pool.lock)
+		testing.expect_value(test, queue_check(u, nil), Manual_Result.Accepted)
+		sync.mutex_unlock(&pool.lock)
+		if !testing.expect(test, tasks.wait_rest(&pool, START_TEST_BOUND)) do return
+		reply         := status(u)
+		words, failed := notice(reply)
+		testing.expect(test, reply.phase == phase && reply.asked && !failed && words != "")
+		testing.expect_value(test, reply.serial, 1)
+		testing.expect_value(test, probe.reentered, Manual_Result.Accepted)
+		testing.expect_value(test, probe.calls, 1)
+		testing.expect_value(test, u.holders.load(.Acquire), 1)
+	}
+}
+
+@(test)
+updater_start_manual_queue_discards_without_losing_references :: proc(test: ^testing.T) {
+	Discard_Case :: struct { stopped, install_failed: bool }
+
+	for discard in ([]Discard_Case { {}, { stopped = true }, { install_failed = true } }) {
+		pool: tasks.Pool
+		gate: Start_Gate
+		tasks.start(&pool, {threads = 1, submission_capacity = START_TEST_RING_CAPACITY})
+		defer testing.expect(test, tasks.stop(&pool, bound = START_TEST_BOUND))
+		defer sync.sema_post(&gate.resume)
+		if !gate_startup(test, &pool, &gate) do return
+		calls := 0
+		u     := updater_make({ news = proc(user: rawptr) { (^int)(user)^ += 1 }, user = &calls }, false)
+		retain(u)
+		defer release(u)
+		updater_policy_tasks(u, &pool)
+		u.phase = .Available
+		if discard.install_failed {
+			u.result = replace(u.result, "the download failed")
+			u.failed, u.install = true, true
+		}
+		tell(u)
+		before := status(u)
+		serial := before.serial
+		testing.expect_value(test, queue_check(u, nil), Manual_Result.Accepted)
+		testing.expect_value(test, manual_claim(&u.manual_install, serial), Manual_Claim.Publish)
+		submitted := manual_push(u, &pool, &u.manual_install, serial)
+		testing.expect(test, submitted)
+		if discard.stopped { updater_stop(u) }
+		_ = tasks.stop(&pool, lost = proc(_: rawptr) { panic("manual requests own their discard callback") }, bound = time.Nanosecond)
+		testing.expect_value(test, u.manual_install.pending.load(.Acquire), MANUAL_TAKEN)
+		testing.expect_value(test, manual_confirm(u, &u.manual_install, serial, submitted), Manual_Result.Accepted)
+		if !discard.stopped {
+			testing.expect_value(test, status(u), before)
+			after         := status_since(u, serial)
+			words, failed := notice(after)
+			testing.expect(test, after.serial > serial && failed && words != "")
+			testing.expect_value(test, after.phase, Phase.Available)
+			expected, _ := notice(before)
+			if discard.install_failed {
+				testing.expect_value(test, words, manual_request_notice(.Unavailable))
+				unread := status_since(u, 0)
+				unread_words, unread_failed := notice(unread)
+				testing.expect(test, unread_failed && unread_words == expected)
+				testing.expect_value(test, status_words(unread), status_words(before))
+				testing.expect_value(test, unread.serial, after.serial)
+			} else {
+				testing.expect_value(test, after.manual_refusal, Manual_Result.Unavailable)
+				testing.expect_value(test, words, manual_request_notice(.Unavailable))
+			}
+			testing.expect_value(test, status_words(after), status_words(before))
+			testing.expect_value(test, status_since(u, after.serial), Status {serial = after.serial})
+			testing.expect_value(test, queue_check(u, nil), Manual_Result.Unavailable)
+			// A delivery error does not invalidate the displayed offer for synchronous callers.
+			testing.expect(test, install_now(u, serial))
+			updater_stop(u)
+		}
+		testing.expect_value(test, calls, discard.stopped ?1: 3)
+		testing.expect_value(test, u.holders.load(.Acquire), 1)
+	}
+}

@@ -1,0 +1,173 @@
+#module update
+
+#import "std:sync"
+#import "../base"
+#import "../i18n"
+#import "../tasks"
+
+Manual_Result :: enum { Accepted, Busy, Unavailable, Offer_Changed, Managed, Administered, Restricted }
+
+@(private) MANUAL_VACANT :: 0
+@(private) MANUAL_PUBLISHING :: -1
+// The worker finished before the publisher confirmed. Neither can reuse the node alone.
+@(private) MANUAL_TAKEN :: -2
+
+@(private)
+Manual_Claim :: enum { Publish, Merge, Refuse }
+
+@(private)
+Manual_Request :: struct {
+	updater:    ^Updater,
+	submission: tasks.Reserved_Submission,
+	serial:     int, // initial serial for a worker that takes the node before confirmation
+	pending:    Atomic(int), // positive values confirm admission and encode the serial plus one
+}
+
+// Use the updater's pool when bound. A directly started updater uses the caller's running pool.
+// The caller must own a live updater reference throughout submission.
+@(nonblocking)
+queue_check :: proc(u: ^Updater, pool: ^tasks.Pool) -> Manual_Result {
+	if u == nil do return .Unavailable
+	result := manual_submit(u, pool, &u.manual_check, 0)
+	if result != .Unavailable do return result
+
+	// A check can explain a managed copy even when there is no pool to deliver it.
+	_ = u.readers.add(1, .Seq_Cst)
+	defer _ = u.readers.sub(1, .Seq_Cst)
+	p := u.published.load(.Seq_Cst)
+	if p != nil {
+		#partial switch p.value.phase {
+		case .Managed: return .Managed
+		case .Administered: return .Administered
+		case .Refused: if !p.value.failed do return .Restricted
+		}
+	}
+	return .Unavailable
+}
+
+// A negative serial selects an available offer. A displayed serial can also name its active download.
+@(nonblocking)
+queue_install :: proc(u: ^Updater, pool: ^tasks.Pool, serial: int = -1) -> Manual_Result {
+	if u == nil do return .Unavailable
+	serial := serial
+	{
+		_ = u.readers.add(1, .Seq_Cst)
+		defer _ = u.readers.sub(1, .Seq_Cst)
+		discard := u.manual_drop_serial.load(.Acquire)
+		p       := u.published.load(.Seq_Cst)
+		if p == nil do return .Offer_Changed
+		if p.value.phase != .Available && (p.value.phase != .Downloading || serial < 0) do return .Offer_Changed
+		if serial < 0 { serial = p.value.serial }
+		if serial < p.offer_serial || serial > max(p.value.serial, discard) do return .Offer_Changed
+		// A discard advances the notice cursor, but delivery still names the published offer.
+		serial = p.value.serial
+	}
+	return manual_submit(u, pool, &u.manual_install, serial)
+}
+
+// Translate feedback without copying any snapshot strings.
+@(nonblocking)
+manual_request_notice :: proc(result: Manual_Result) -> string {
+	switch result {
+	case .Accepted: return ""
+	case .Busy: return i18n.tr("An update request is being submitted. Try again.")
+	case .Unavailable: return i18n.tr("Updates are unavailable. Restart the application to try again.")
+	case .Offer_Changed: return i18n.tr("This update is no longer available.")
+	case .Managed: return i18n.tr("A package manager updates this copy.")
+	case .Administered: return i18n.tr("An administrator updates this copy.")
+	case .Restricted: return base.restricted_words(.Updates)
+	}
+	return ""
+}
+
+@(private = "file", nonblocking)
+manual_submit :: proc(u: ^Updater, fallback: ^tasks.Pool, request: ^Manual_Request, serial: int) -> Manual_Result {
+	pool := u.policy_tasks != nil ?u.policy_tasks: fallback
+	if u.stop_flag.load(.Acquire) || !tasks.reserved_available(pool) do return .Unavailable
+	switch manual_claim(request, serial) {
+	case .Merge: return .Accepted
+	case .Refuse: return .Busy
+	case .Publish:
+		submitted := manual_push(u, pool, request, serial)
+		return manual_confirm(u, request, serial, submitted)
+	}
+	return .Busy
+}
+
+@(private, nonblocking)
+manual_claim :: proc(request: ^Manual_Request, serial: int) -> Manual_Claim {
+	pending := request.pending.load(.Acquire)
+	if pending == MANUAL_VACANT {
+		previous, claimed := request.pending.compare_exchange(MANUAL_VACANT, MANUAL_PUBLISHING, .Acq_Rel, .Acquire)
+		if claimed do return .Publish
+		pending = previous
+	}
+	if pending <= MANUAL_VACANT do return .Refuse
+	next := serial + 1
+	if pending >= next do return .Merge
+	// A newer offer can replace a confirmed request while the worker still owns its node.
+	previous, replaced := request.pending.compare_exchange(pending, next, .Acq_Rel, .Acquire)
+	return replaced || previous >= next ? .Merge: .Refuse
+}
+
+@(private, nonblocking)
+manual_push :: proc(u: ^Updater, pool: ^tasks.Pool, request: ^Manual_Request, serial: int) -> bool {
+	retain(u)
+	request.updater    = u
+	request.serial     = serial
+	request.submission = {work = manual_request_run, on_drop = manual_request_drop, data = request}
+	return tasks.submit_reserved(pool, &request.submission)
+}
+
+@(private, nonblocking)
+manual_confirm :: proc(u: ^Updater, request: ^Manual_Request, serial: int, submitted: bool) -> Manual_Result {
+	if submitted {
+		_, confirmed := request.pending.compare_exchange(MANUAL_PUBLISHING, serial + 1, .Acq_Rel, .Acquire)
+		if !confirmed { request.pending.store(MANUAL_VACANT, .Release) }
+		return .Accepted
+	}
+	request.pending.store(MANUAL_VACANT, .Release)
+	// The publisher still owns its reference. It cannot free the updater here.
+	_ = u.holders.sub(1, .Acq_Rel)
+	return .Unavailable
+}
+
+@(private = "file")
+manual_take :: proc(request: ^Manual_Request) -> int {
+	serial        := request.serial
+	_, publishing := request.pending.compare_exchange(MANUAL_PUBLISHING, MANUAL_TAKEN, .Acq_Rel, .Acquire)
+	if publishing do return serial
+	return request.pending.exchange(MANUAL_VACANT, .Acq_Rel) - 1
+}
+
+@(private = "file")
+manual_request_run :: proc(data: rawptr) {
+	request := (^Manual_Request)(data)
+	u       := request.updater
+	sync.mutex_lock(&u.mutex)
+	defer updater_release(u)
+	apply_policy(u)
+	if request == &u.manual_check {
+		// A news callback can request the same check. Keep it merged until the callback returns.
+		check_now_locked(u)
+		_ = manual_take(request)
+	} else {
+		serial := manual_take(request)
+		// The current status already explains the result of a newer check or install.
+		_ = install_now_locked(u, serial, join_download = true)
+	}
+}
+
+@(private = "file")
+manual_request_drop :: proc(data: rawptr) {
+	request := (^Manual_Request)(data)
+	u       := request.updater
+	sync.mutex_lock(&u.mutex)
+	defer updater_release(u)
+	if !u.stopped {
+		u.serial += 1
+		u.manual_drop_serial.store(u.serial, .Release)
+		if u.options.news != nil { u.options.news(u.options.user) }
+	}
+	_ = manual_take(request)
+}
