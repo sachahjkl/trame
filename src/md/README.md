@@ -53,6 +53,8 @@ and its memory, the views, the texts in the user's language.
   The compiler can then emit one copy per binary without a runtime font registry.
 - Window controls queue commands on their window. The native event pump sends them in order so a build cannot enter
   the compositor connection or the native window procedure.
+- Fidget records every frame in the graph. The frame time label samples only the first frame and frames with events.
+  Otherwise a DirectWrite measurement can trigger a redraw that changes the label and starts another measurement.
 
 ## File Index
 
