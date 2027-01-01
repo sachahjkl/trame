@@ -118,7 +118,19 @@ Automated checks use synthetic images and callbacks. They never request permissi
 AppKit tests share one runner with a fixed time budget. Within a run, build each package once for each
 ordered set of compiler definitions. A different set can change the test list or the renderer.
 Keep a separate process, log and deadline for every filter. AppKit state must not leak between tests.
+Within each executable, select each test once. Repeat a test only when the compiler definitions change.
 Never reuse an executable from a previous run or a failed build.
+
+Run session recovery on the native runner. A stopped child, a second live instance and a reused process
+identifier must lead to different decisions. macOS owns the crash handler. These checks exercise the
+marker files without generating a native crash. Check the log and preference snapshots independently.
+Exercise the picker, queued system replies and AppKit replies with revoked preference selections.
+Only the AppKit tests that need a native window enable the desktop fixture.
+Allow fifteen minutes for the growing suite in the thirty-minute job. The previous suite took more than
+eight minutes before these extra builds. Keep the one-minute deadline on each test process.
+
+The runner can use UTC. Check local time in child processes with fixed positive and negative offsets.
+Set the zone before the child starts so neither the process cache nor a concurrent test can supply a previous offset.
 
 The terminal test must exercise the same handoff as the editor. Send input through the terminal widget,
 check the child's reply in the emulated grid and wait for its workers to release the terminal.
@@ -280,6 +292,8 @@ AppKit starts so a path after `--` does not generate a second request. Path equa
 the sender: a user can explicitly open the same document again. Preserve every Finder batch in order.
 Prefer the key window if it is a document owner. Otherwise use the resident document owner, then any live document owner.
 Document owners opt in on their own window. Minimize and loss of focus do not remove eligibility.
+Revoke eligibility as soon as the window asks to close. If the application cancels that close, the Host
+registers again only if it still has a document handler. Keep an unassigned batch until a live owner opts in.
 Native panels and overlays cannot register. A detached view without its own handler does not register.
 Only the cold launch can select an isolated profile. Send the second document to the running instance
 without arguments so the test cannot start a second profile to handle it.

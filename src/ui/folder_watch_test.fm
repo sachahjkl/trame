@@ -88,38 +88,46 @@ folder_watch_refused_set_keeps_the_request :: proc(t: ^testing.T) {
 }
 
 @(test)
-folder_watch_failure_uses_a_reserved_reply_and_can_be_stopped :: proc(t: ^testing.T) {
+folder_watch_failure_reserves_delivery_and_allows_stop :: proc(t: ^testing.T) {
+	// Fill the smallest ring so only the reserved failure report can spill.
+	ring_size :: 2
+	with_report :: ring_size + 1
+	// Allow for a busy runner and stop waiting if the starter loses the reply.
+	report_limit :: 5 * time.Second
 	_ = chores()
 
 	for deliver in ([2]bool { true, false }) {
 		state: State
-		post_queue_init(&state.posts, 2, .Fail)
+		post_queue_init(&state.posts, ring_size, .Fail)
 		defer {
 			task_box_shut(&state)
 			post_destroy(&state)
 		}
 		noop :: proc(_: rawptr, _: u64) {}
-		testing.expect(t, post_state(&state, noop))
-		testing.expect(t, post_state(&state, noop))
+
+		for _ in 0..<ring_size { testing.expect(t, post_state(&state, noop)) }
+
 		calls := 0
 		watch := folder_watch_start_with(&state, proc(user: rawptr, paths: collections.Map(string, bool)) {
-				(^int)(user)^ += paths.count == 0 ?1: 10
+				// A failed start must send one empty report.
+				(^int)(user)^ += 1 + paths.count
 			}, &calls, folder_watch_start_abandon)
 		if !testing.expect(t, watch != nil) do return
 		intrinsics.atomic_add(&watch.refs, 1)
 		defer folder_watch_release(watch)
 		began := time.monotonic_now()
 
-		for post_stats(&state).spilled == 0 && time.monotonic_since(began) < 5 * time.Second { threads.sleep(time.Millisecond) }
+		for post_stats(&state).spilled == 0 && time.monotonic_since(began) < report_limit { threads.yield() }
 
 		testing.expect_value(t, post_stats(&state).spilled, u64(1))
 		testing.expect(t, !folder_watch_set(watch, {"failed"}))
 		if !deliver { folder_watch_stop(watch) }
-		testing.expect_value(t, drain_posts(&state, 3), 3)
+		testing.expect_value(t, drain_posts(&state, with_report), with_report)
 		testing.expect_value(t, calls, deliver ?1: 0)
 		if deliver { folder_watch_stop(watch) }
 		folder_watch_wait_released(t, watch)
-		testing.expect_value(t, intrinsics.atomic_load(&watch.box.refs), 2)
+		remaining_owners :: 2 // The state and the watch retained by this test.
+		testing.expect_value(t, intrinsics.atomic_load(&watch.box.refs), remaining_owners)
 	}
 }
 
