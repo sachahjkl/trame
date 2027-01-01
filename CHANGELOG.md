@@ -5,6 +5,22 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.437.0] - 2027-01-01 10:32
+
+### Added
+- **Preference writer reload marker.** Pass `reload_pending` to keep edits made after a reload request arrives, even before the interface starts the read.
+- **Mac installation.** Finder shows the app beside the Applications folder. Use `toolbox.disk_image_background` or `-dmg-background` to supply a PNG. The default is Graphite.
+
+### Changed
+- **Check any sibling application.** Run `trame downstream <sibling>` to test a committed checkout against Trame.
+Applications with custom build steps can supply `tools/trame_check/main.fm`. Command migration now matches the application's own command IDs and handlers.
+
+### Fixed
+- **macOS disk image cleanup**: Packaging and updates keep the image when the mount cannot be confirmed. Packaging reports the paths it keeps and stops if normal detachment fails.
+The CLI shows hdiutil output and errors when it creates, converts or verifies the image.
+- **Single-line fields** now leave 0.6 em on each side of the text and placeholder. Dense fields and explicit padding keep their spacing.
+Text stays visible while you type. On Windows, the preview uses resident font data while a worker computes the exact glyphs, caret and selection.
+
 ## [0.436.0] - 2027-01-01 03:53
 
 ### Added
@@ -6853,6 +6869,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.437.0]: https://github.com/sachahjkl/trame/releases/tag/v0.437.0
 [0.436.0]: https://github.com/sachahjkl/trame/releases/tag/v0.436.0
 [0.435.0]: https://github.com/sachahjkl/trame/releases/tag/v0.435.0
 [0.434.0]: https://github.com/sachahjkl/trame/releases/tag/v0.434.0
