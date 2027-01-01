@@ -20,6 +20,7 @@ tlog.close(logger)    // at the end: writes what waits
 ## Install
 
 `install(o: Install_Options, allocator) -> runtime.Logger` makes the log and starts its writer.
+It returns an empty logger if it cannot allocate the log or start the writer.
 
 | `Install_Options` | |
 |---|---|
@@ -51,14 +52,27 @@ lines in the order the threads logged them.
 
 ## The last lines
 
-The log also keeps its last lines in a ring of `TAIL_BYTES` (32 KiB) in memory. `tail(user, buf) -> int` copies the last
-`tail_lines` whole lines, oldest first, into `buf`, with `user` the logger's data (`logger.data`). It takes no lock and
-allocates nothing: it is a `crash.Source_Proc` ([crash.md](crash.md)), and a crash report shows the lines the writer had not
-written yet too.
+The log keeps its last lines in a ring of `TAIL_BYTES` (32 KiB). While the log is open, `tail(logger.data, buf)` copies up to
+`tail_lines` whole lines, oldest first, and returns the byte count.
+
+For a crash report, declare zeroed `Tail` storage that lives until process exit.
+Use `tail_read` as the report source. Attach the open logger only after the crash installation succeeds.
+Attachment transfers the recent text once. Later messages go directly to the attached tail.
+`tail_attach` returns false for an empty logger, a missing tail, or storage already attached to a log.
 
 ```formula
-crash.install({program = "myapp", version = VERSION, log_tail = {tlog.tail, logger.data}})
+// At module scope:
+report_tail: tlog.Tail
+
+// At startup, after opening the log:
+if crash.install({program = "myapp", version = VERSION, log_tail = {tlog.tail_read, &report_tail}}) {
+    _ = tlog.tail_attach(logger, &report_tail)
+}
 ```
+
+The source takes no lock, allocates nothing and does not retry. It includes lines that have yet to reach the file.
+If a write interrupts the copy, the source discards overwritten bytes and any line they cut.
+The tail stays readable after `close`. Do not reuse it for another log.
 
 The `crash` package does not import `log`, and `log` does not import `crash`: each works alone, and the program joins them.
 
@@ -66,4 +80,5 @@ The `crash` package does not import `log`, and `log` does not import `crash`: ea
 
 `tests/log`: rotation in a temporary folder (the sizes, the files kept, the lines in order across them); lines from eight threads
 at once (each whole, each thread's in order, none lost, the tail equal to the file's end); the tail from a small buffer (whole
-lines only); a level below the lowest.
+lines only); a level below the lowest; a retained tail after close and refusal of a second log.
+The package tests also check an interrupted reservation, an interrupted copy and a first line larger than the ring.

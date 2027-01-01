@@ -1,0 +1,76 @@
+#module log_test
+
+#import "base:intrinsics"
+#import "base:target"
+fmt :: #import "std:format"
+#import "std:log"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+#import "std:testing"
+#import "trame:crash"
+#import "trame:host"
+#import "trame:testkit"
+#import "trame:toolbox"
+
+#if target.OS == .Linux || target.OS == .Windows {
+	@(private = "file") CHILD_REPORT_DIR :: "TRAME_LOG_TEST_REPORT_DIR"
+	@(private = "file") OWNER_LINE :: "the first log is now closed"
+	@(private = "file") OTHER_LINE :: "the second log must stay separate"
+
+	@(init)
+	log_report_child :: proc "contextless" () {
+		context        = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+		folder, child := os.lookup_env(CHILD_REPORT_DIR, context.temp_allocator)
+		if !child do return
+		first := host.program_start({name = "owner", dir = folder, quiet = true})
+		push_context (logger = first.logger) { log.info(OWNER_LINE) }
+		second_folder := path.join(folder, "second", allocator = context.temp_allocator)
+		second        := host.program_start({name = "other", dir = second_folder, quiet = true, no_session = true})
+		push_context (logger = second.logger) { log.info(OTHER_LINE) }
+
+		host.program_end(&second)
+		host.program_end(&first)
+		quiet_log_faults()
+		// Fault only after both log objects have been closed.
+		intrinsics.volatile_store((^int)(uintptr(0)), 1)
+		os.exit(0)
+	}
+
+	@(test)
+	log_report_after_close_uses_only_the_first_installation :: proc(t: ^testing.T) {
+		// The child only uses logging and crash reporting. It needs no graphics device.
+		EARLY_DEVICE_ENV :: "TOOLKIT_EARLY_DEVICE"
+
+		folder := testkit.temp_folder(t, "log_report_after_close")
+		env := toolbox.env_with({CHILD_REPORT_DIR, EARLY_DEVICE_ENV},
+			fmt.temp("{}={}", CHILD_REPORT_DIR, folder), EARLY_DEVICE_ENV + "=0")
+		exe, _       := os.executable_path(context.temp_allocator)
+		child, error := os.process_run({command = {exe}, .env}, context.temp_allocator)
+		if !testing.expect_value(t, error, os.Error.None) do return
+		testing.expect(t, child.exit_code != 0, "the child died after closing both logs")
+
+		second_file := path.join(folder, "second", "logs", "other.log", allocator = context.temp_allocator)
+		second_bytes, second_error := os.read_entire_file(second_file, context.temp_allocator)
+		if !testing.expect_value(t, second_error, os.Error.None) do return
+		testing.expect(t, strings.contains(string(second_bytes), OTHER_LINE))
+
+		dir := path.join(folder, "crashes", allocator = context.temp_allocator)
+		entries, read_error := os.read_directory(dir, context.temp_allocator)
+		if !testing.expect_value(t, read_error, os.Error.None) do return
+		reports := 0
+
+		for entry in entries {
+			if !strings.has_prefix(entry.name, crash.CRASH_PREFIX) do continue
+			reports += 1
+			file    := path.join(dir, entry.name, allocator = context.temp_allocator)
+			bytes, file_error := os.read_entire_file(file, context.temp_allocator)
+			if !testing.expect_value(t, file_error, os.Error.None) do return
+			report := string(bytes)
+			testing.expect(t, strings.contains(report, OWNER_LINE), report)
+			testing.expect(t, !strings.contains(report, OTHER_LINE))
+		}
+
+		testing.expect_value(t, reports, 1)
+	}
+}

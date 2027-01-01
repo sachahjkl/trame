@@ -1,0 +1,98 @@
+#module log
+
+#import "std:sync"
+
+// Zeroed, caller-owned storage. A crash source keeps its address until process exit.
+Tail :: struct {
+	bytes:      [TAIL_BYTES]Atomic(u8),
+	reserved:   Atomic(u64),
+	committed:  Atomic(u64),
+	attached:   Atomic(bool),
+	line_limit: int,
+}
+
+// Attach once, while the log is open. Later writes go directly into this tail.
+// A refused attachment leaves both tails alone.
+tail_attach :: proc(logger: Logger, target: ^Tail) -> bool {
+	log := (^Log)(logger.data)
+	if log == nil || target == nil do return false
+	sync.mutex_lock(&log.lock)
+	defer sync.mutex_unlock(&log.lock)
+	if log.active_tail.load(.Seq_Cst) != &log.local_tail || target.attached.exchange(true, .Seq_Cst) do return false
+	tail  := &log.local_tail
+	end   := tail.committed.load(.Seq_Cst)
+	start := end - min(end, u64(TAIL_BYTES))
+
+	for position in start..<end {
+		index := position % TAIL_BYTES
+		target.bytes[index].store(tail.bytes[index].load(.Seq_Cst), .Seq_Cst)
+	}
+
+	target.line_limit = tail.line_limit
+	target.reserved.store(end, .Seq_Cst)
+	target.committed.store(end, .Seq_Cst)
+	log.active_tail.store(target, .Seq_Cst)
+	return true
+}
+
+// Read a Tail by address. This is a crash.Source_Proc, including after the log closes.
+tail_read :: proc "contextless" (user: rawptr, output: []u8) -> int {
+	tail := (^Tail)(user)
+	if tail == nil || len(output) == 0 do return 0
+	end  := tail.committed.load(.Seq_Cst)
+	size := min(end, u64(min(len(output), TAIL_BYTES)))
+	if size == 0 do return 0
+	start       := end - size
+	at_boundary := start == 0
+	if start > 0 && size < TAIL_BYTES {
+		at_boundary = tail.bytes[(start - 1) % TAIL_BYTES].load(.Seq_Cst) == '\n'
+	}
+
+	for index in 0..<size { output[index] = tail.bytes[(start + index) % TAIL_BYTES].load(.Seq_Cst) }
+
+	return tail_finish_read(tail, output[:size], start, at_boundary)
+}
+
+@(private)
+tail_finish_read :: proc "contextless" (tail: ^Tail, bytes: []u8, start: u64, at_boundary: bool) -> int {
+	// A reservation protects the reader even if a fatal signal interrupted the writer before commit.
+	reserved := tail.reserved.load(.Seq_Cst)
+	oldest   := reserved - min(reserved, u64(TAIL_BYTES))
+	first    := int(min(max(oldest, start) - start, u64(len(bytes))))
+	if first > 0 || !at_boundary || (start > 0 && start == oldest) {
+		for first < len(bytes) && bytes[first] != '\n' { first += 1 }
+
+		if first < len(bytes) { first += 1 }
+	}
+
+	from  := len(bytes)
+	lines := 0
+
+	for from > first {
+		if bytes[from - 1] == '\n' && from != len(bytes) {
+			lines += 1
+			if lines == tail.line_limit do break
+		}
+		from -= 1
+	}
+
+	size := len(bytes) - from
+	copy(bytes[:size], bytes[from:])
+	return size
+}
+
+// The log lock serializes publishers. Reserve the full position even when the line exceeds the ring.
+@(private)
+tail_put :: proc(tail: ^Tail, line: []u8) {
+	if len(line) == 0 || line[len(line) - 1] != '\n' do return
+	end := tail.committed.load(.Seq_Cst)
+	if u64(len(line)) > ~u64(0) - end do return
+	end += u64(len(line))
+	tail.reserved.store(end, .Seq_Cst)
+	data  := line[len(line) - min(len(line), TAIL_BYTES):]
+	start := end - u64(len(data))
+
+	for value, index in data { tail.bytes[(start + u64(index)) % TAIL_BYTES].store(value, .Seq_Cst) }
+
+	tail.committed.store(end, .Seq_Cst)
+}

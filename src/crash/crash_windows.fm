@@ -11,7 +11,7 @@
 }
 
 // Windows: an exception no one handles (an access violation, an illegal instruction, a stack overflow, a heap the system found
-// corrupted) writes the report on standard error and into "<dir>\crash-<date>-<pid>.txt" (and "<report>.dmp" with
+// corrupted) writes the report into "<dir>\crash-<date>-<pid>.txt" (and "<report>.dmp" with
 // Install_Options.minidump), then the process dies as it would have (its exit code, the Application Error event).
 //
 // The report is written by a thread of its own, made at install and parked on an event, while the faulting thread waits: the
@@ -200,7 +200,7 @@ session_end_proc :: proc "system" (hwnd: win.HWND, msg: win.UINT, wparam: win.WP
 	switch msg {
 	case win.WM_QUERYENDSESSION: return 1 // (the session may end: this window holds nothing to save)
 	case win.WM_ENDSESSION:
-		if wparam != 0 { remove_session_file() }
+		if wparam != 0 && intrinsics.atomic_load(&sys.reported) == 0 { remove_session_file() }
 		return 0
 	}
 	return win.DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -433,6 +433,7 @@ write_report :: proc "contextless" (info: ^win.EXCEPTION_POINTERS, tid: win.DWOR
 	ctx := info.ContextRecord^ // unwound in a copy
 	now := unix_now_contextless()
 	open_report(CRASH_PREFIX, now)
+	if sys.file == nil do return
 	o       := Out {buf = sys.out[:], .sink}
 	code    := u32(rec.ExceptionCode)
 	address := u64(uintptr(rec.ExceptionAddress))
@@ -445,12 +446,11 @@ write_report :: proc "contextless" (info: ^win.EXCEPTION_POINTERS, tid: win.DWOR
 			code = code_text(code_buf, code), reason = code_reason(code, rec), .address, pc = u64(uintptr(rec.ExceptionAddress)),
 			thread = u64(tid),
 		})
-	remove_session_file() // (the report says it now: the next start has no unclean session to report for this end)
 	read_modules()
 	n := walk(&ctx)
 	write_frames(&o, u64(tid), true, sys.pcs[:n])
 	out_flush(&o)
-	write_other_threads(&o, tid)
+	if !o.lost { write_other_threads(&o, tid) }
 	write_rest(&o, n)
 	if kept.minidump { write_dump(info, tid) }
 }
@@ -459,6 +459,12 @@ write_report :: proc "contextless" (info: ^win.EXCEPTION_POINTERS, tid: win.DWOR
 // locks the crash may have left held), and the end.
 @(private = "file")
 write_rest :: proc "contextless" (o: ^Out, named: int) {
+	defer {
+		closed  := win.CloseHandle(sys.file)
+		sys.file = nil
+		if !o.lost && closed { remove_session_file() }
+	}
+	if o.lost do return
 	out_section(o, "modules")
 
 	for i in 0..<sys.module_count {
@@ -469,6 +475,7 @@ write_rest :: proc "contextless" (o: ^Out, named: int) {
 	write_source(o, "log", kept.log_tail)
 	write_source(o, "settings", kept.settings)
 	out_flush(o)
+	if o.lost do return
 	// (sys.pcs still holds the first thread's frames: the other threads were walked into their own buffer)
 	out_section(o, "symbols")
 	process := win.GetCurrentProcess()
@@ -519,7 +526,6 @@ write_rest :: proc "contextless" (o: ^Out, named: int) {
 
 	out_section(o, "end")
 	out_flush(o)
-	if sys.file != nil { win.CloseHandle(sys.file); sys.file = nil }
 }
 
 @(private = "file")
@@ -778,7 +784,7 @@ open_report :: proc "contextless" (prefix: string, now: i64) {
 
 	sys.path_stem = n
 	report_extension(REPORT_EXTENSION)
-	sys.file = win.CreateFileW(win.wstring(&sys.path[0]), win.GENERIC_WRITE, win.FILE_SHARE_READ, nil, win.CREATE_ALWAYS, win.FILE_ATTRIBUTE_NORMAL, nil)
+	sys.file = win.CreateFileW(win.wstring(&sys.path[0]), win.GENERIC_WRITE, win.FILE_SHARE_READ, nil, win.CREATE_NEW, win.FILE_ATTRIBUTE_NORMAL, nil)
 	if sys.file == win.INVALID_HANDLE_VALUE { sys.file = nil }
 }
 
@@ -794,7 +800,7 @@ report_extension :: proc "contextless" (e: string) {
 write_dump :: proc "contextless" (info: ^win.EXCEPTION_POINTERS, tid: win.DWORD) {
 	if sys.path_stem == 0 do return
 	report_extension(".dmp")
-	dump := win.CreateFileW(win.wstring(&sys.path[0]), win.GENERIC_WRITE, 0, nil, win.CREATE_ALWAYS, win.FILE_ATTRIBUTE_NORMAL, nil)
+	dump := win.CreateFileW(win.wstring(&sys.path[0]), win.GENERIC_WRITE, 0, nil, win.CREATE_NEW, win.FILE_ATTRIBUTE_NORMAL, nil)
 	if dump == win.INVALID_HANDLE_VALUE do return
 	mei := win.MINIDUMP_EXCEPTION_INFORMATION {ThreadId = tid, ExceptionPointers = info, ClientPointers = false}
 	win.MiniDumpWriteDump(win.GetCurrentProcess(), win.GetCurrentProcessId(), dump, win.MINIDUMP_TYPE(MINIDUMP_FLAGS), &mei, nil, nil)
@@ -803,17 +809,16 @@ write_dump :: proc "contextless" (info: ^win.EXCEPTION_POINTERS, tid: win.DWORD)
 
 @(private)
 remove_session_file :: proc "contextless" () {
-	if sys.session[0] != 0 { win.DeleteFileW(win.wstring(&sys.session[0])) }
+	if intrinsics.atomic_exchange(&kept.session_open, 0) != 0 { win.DeleteFileW(win.wstring(&sys.session[0])) }
 }
 
-// On standard error and the report file, with nothing buffered past the handler's buffer.
+// Stop at the first failed chunk, so later chunks cannot mask an incomplete report.
 @(private = "file")
-sink :: proc "contextless" (_: ^Out, data: []u8) {
+sink :: proc "contextless" (o: ^Out, data: []u8) {
+	if o.lost do return
 	written: win.DWORD
-	if err := win.GetStdHandle(win.STD_ERROR_HANDLE); err != nil && err != win.INVALID_HANDLE_VALUE {
-		win.WriteFile(err, raw_data(data), win.DWORD(len(data)), &written, nil)
-	}
-	if sys.file != nil { win.WriteFile(sys.file, raw_data(data), win.DWORD(len(data)), &written, nil) }
+	accepted := win.WriteFile(sys.file, raw_data(data), win.DWORD(len(data)), &written, nil)
+	o.lost    = !accepted || written != win.DWORD(len(data))
 }
 
 // "0xC0000005"
@@ -903,12 +908,15 @@ watched_terminate :: proc "system" (process: win.HANDLE, code: u32) -> win.BOOL 
 
 @(private = "file")
 report_own_end :: proc "contextless" (code: u32) {
-	if intrinsics.atomic_exchange(&kept.session_open, 0) == 0 do return
+	if intrinsics.atomic_load(&kept.session_open) == 0 do return
 	if intrinsics.atomic_exchange(&sys.reported, 1) != 0 do return
+	sys.writer_thread = win.GetCurrentThreadId()
+	defer if sys.report_done != nil { win.SetEvent(sys.report_done) }
 	ctx: win.CONTEXT
 	RtlCaptureContext(&ctx)
 	now := unix_now_contextless()
 	open_report(EXIT_PREFIX, now)
+	if sys.file == nil do return
 	o := Out {buf = sys.out[:], .sink}
 	code_buf: [16]u8
 	tid := win.GetCurrentThreadId()
@@ -919,7 +927,6 @@ report_own_end :: proc "contextless" (code: u32) {
 			code = code_text(code_buf, code), reason = "the program ended itself (ExitProcess or TerminateProcess) with its session open",
 			pc = ctx.Rip, thread = u64(tid),
 		})
-	remove_session_file()
 	read_modules()
 	n := walk(&ctx)
 	write_frames(&o, u64(tid), true, sys.pcs[:n])

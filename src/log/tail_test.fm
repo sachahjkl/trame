@@ -1,0 +1,97 @@
+#module log
+
+#import "std:memory"
+#import "std:testing"
+
+SHOWN_LINE :: "still here\n"
+
+@(test)
+log_tail_skips_a_reservation_that_is_not_committed :: proc(t: ^testing.T) {
+	// Fit both short lines so the reservation, rather than the destination size, removes the old line.
+	OUTPUT_CAPACITY :: 32
+
+	tail: Tail
+	start := tail_with_wrapped_prefix(&tail)
+	tail_interrupt_overwrite(&tail, start)
+
+	output: [OUTPUT_CAPACITY]u8
+	size := tail_read(&tail, output)
+	testing.expect_value(t, string(output[:size]), SHOWN_LINE)
+}
+
+@(test)
+log_tail_validates_the_reservation_after_copying :: proc(t: ^testing.T) {
+	tail: Tail
+	start := tail_with_wrapped_prefix(&tail)
+	copied: [len(OLD_LINES)]u8
+
+	for index in 0..<len(copied) { copied[index] = tail.bytes[(start + u64(index)) % TAIL_BYTES].load(.Seq_Cst) }
+
+	// The reader already copied bytes that the writer is about to reuse.
+	tail_interrupt_overwrite(&tail, start)
+	size := tail_finish_read(&tail, copied, start, true)
+	testing.expect_value(t, string(copied[:size]), SHOWN_LINE)
+}
+
+@(test)
+log_tail_skips_an_oversized_first_line_and_keeps_exact_fits :: proc(t: ^testing.T) {
+	// The first line wraps past the ring and leaves a suffix whose beginning is no longer available.
+	OVERSIZED_LINE_EXTRA_BYTES :: 19
+
+	tail: Tail
+	tail.line_limit = TAIL_LINES_DEFAULT
+	big: [TAIL_BYTES + OVERSIZED_LINE_EXTRA_BYTES]u8
+
+	for index in 0..<len(big) { big[index] = 'x' }
+
+	big[len(big) - 1] = '\n'
+	tail_put(&tail, big)
+
+	output: [TAIL_BYTES]u8
+	testing.expect_value(t, tail_read(&tail, output), 0)
+	tail_put(&tail, transmute([]u8) SHOWN_LINE)
+	testing.expect_value(t, tail_read(&tail, output[:len(SHOWN_LINE) - 1]), 0)
+	size := tail_read(&tail, output[:len(SHOWN_LINE)])
+	testing.expect_value(t, string(output[:size]), SHOWN_LINE)
+	testing.expect_value(t, tail_read(&tail, {}), 0)
+}
+
+@(test)
+a_log_refuses_when_its_writer_cannot_start :: proc(t: ^testing.T) {
+	// Leave room for the Log and its alignment padding, but no room for the writer's allocation.
+	OBJECT_ONLY_CAPACITY :: size_of(Log) + align_of(Log) - 1
+	buffer: [OBJECT_ONLY_CAPACITY]u8
+	arena   := memory.arena_make(buffer)
+	refused := install({program = "log_writer_refusal", dir = "unused"}, memory.fixed_arena_allocator(&arena))
+	testing.expect(t, refused.data == nil)
+	if refused.data != nil { close(refused) }
+}
+
+@(private = "file") OLD_LINES :: "old line\n" + SHOWN_LINE
+
+@(private = "file")
+tail_with_wrapped_prefix :: proc(tail: ^Tail) -> u64 {
+	tail.line_limit = TAIL_LINES_DEFAULT
+	prefix: [TAIL_BYTES - len(OLD_LINES)]u8
+
+	for index in 0..<len(prefix) { prefix[index] = 'p' }
+
+	prefix[len(prefix) - 1] = '\n'
+	tail_put(tail, prefix)
+	tail_put(tail, transmute([]u8) OLD_LINES)
+	return u64(len(prefix))
+}
+
+@(private = "file")
+tail_interrupt_overwrite :: proc(tail: ^Tail, start: u64) {
+	// Cut "old line" after "old ". The last complete line is outside the reservation.
+	// Stop one byte before the reservation ends, with a misleading newline in the last written byte.
+	prefix := start + len("old ")
+	tail.reserved.store(TAIL_BYTES + prefix, .Seq_Cst)
+
+	written_end := prefix - 1
+
+	for index in 0..<written_end { tail.bytes[index].store('X', .Seq_Cst) }
+
+	tail.bytes[written_end - 1].store('\n', .Seq_Cst)
+}

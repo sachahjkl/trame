@@ -1,0 +1,99 @@
+#+build windows
+#module crash_test
+
+#import "base:intrinsics"
+#import "std:os"
+#import "std:testing"
+#import "trame:testkit"
+fmt :: #import "std:format"
+time :: #import "std:temporal"
+crash :: #import "trame:crash"
+process :: #import "trame:process"
+toolbox :: #import "trame:toolbox"
+
+REPORT_IO_MODE :: "TRAME_CRASH_REPORT_IO_MODE"
+REPORT_IO_DIR :: "TRAME_CRASH_REPORT_IO_DIR"
+// A distinctive nonzero exit exercises the exit report without raising a native exception.
+REPORTED_EXIT_CODE :: 37
+
+@(init)
+report_io_child :: proc "contextless" () {
+	// Distinct exits identify setup failures or an unexpected return from the deliberate fault.
+	HANDLER_INSTALL_FAILED_EXIT :: 2
+	SESSION_MARKER_MISSING_EXIT :: 3
+	REPORT_COLLISION_SETUP_FAILED_EXIT :: 4
+	FAULT_DID_NOT_TERMINATE_EXIT :: 5
+	// Include both endpoints of the parent's entire wait, even when the child starts near a second boundary.
+	REPORT_COLLISION_SECONDS :: int(CHILD_LIMIT / time.Second) + 1
+
+	context        = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	mode, present := os.lookup_env(REPORT_IO_MODE, context.temp_allocator)
+	if !present do return
+	dir, _ := os.lookup_env(REPORT_IO_DIR, context.temp_allocator)
+	quiet_faults() // A native crash dialog would wait for input instead of letting the parent check the exit code.
+	owner, handler := crash.install_once({program = CHILD_PROGRAM, report_dir = dir})
+	if !owner || !handler do os.exit(HANDLER_INSTALL_FAILED_EXIT)
+	crash.begin_session()
+	session := fmt.temp("{}/{}", dir, crash.session_file(u64(os.pid()), context.temp_allocator))
+	if !os.exists(session) do os.exit(SESSION_MARKER_MISSING_EXIT)
+	if mode == "exit-ok" do os.exit(REPORTED_EXIT_CODE)
+
+	// A directory with the target name refuses file creation even when the tests run as an administrator.
+	prefix := mode == "exit" ?crash.EXIT_PREFIX: crash.CRASH_PREFIX
+	now    := time.instant_now()
+
+	for offset in 0..<REPORT_COLLISION_SECONDS {
+		stamp := time.plain_date_time_from_instant_utc(now + time.Instant(offset) * time.Instant(time.Second))
+		// Match the report filename's compact UTC timestamp and process identifier.
+		path := fmt.temp("{}/{}-{:04}{:02}{:02}-{:02}{:02}{:02}-{}.txt", dir, prefix,
+			stamp.date.year, stamp.date.month, stamp.date.day, stamp.time.hour, stamp.time.minute, stamp.time.second, os.pid())
+		if os.make_directory(path) != .None do os.exit(REPORT_COLLISION_SETUP_FAILED_EXIT)
+	}
+
+	if mode == "exit" do os.exit(REPORTED_EXIT_CODE)
+	// Force the native access violation after creating the report collisions.
+	intrinsics.volatile_store((^int)(uintptr(0)), 1)
+	os.exit(FAULT_DID_NOT_TERMINATE_EXIT)
+}
+
+run_report_io_child :: proc(t: ^testing.T, mode, dir: string, exit_code: u32) -> bool {
+	exe, _ := os.executable_path(context.temp_allocator)
+	env    := toolbox.env_with({REPORT_IO_MODE, REPORT_IO_DIR}, fmt.temp("{}={}", REPORT_IO_MODE, mode), fmt.temp("{}={}", REPORT_IO_DIR, dir))
+	child, start_error := process.start({command = {exe}, .env, stderr = os.null_file})
+	if !testing.expect(t, start_error == .None, "start the child") do return false
+	state, wait_error := os.process_wait(&child, CHILD_LIMIT)
+	if wait_error != .None {
+		_    = os.process_kill(&child)
+		_, _ = os.process_wait(&child, CHILD_LIMIT)
+	}
+	if !testing.expect(t, wait_error == .None && state.exited, "the crash must finish before the deadline") do return false
+	return testing.expect_value(t, u32(state.exit_code), exit_code)
+}
+
+@(test)
+exception_report_open_failure_keeps_the_session :: proc(t: ^testing.T) {
+	// Windows reports the exception's NTSTATUS as the child exit code.
+	STATUS_ACCESS_VIOLATION :: 0xC0000005
+
+	dir := testkit.temp_folder(t, "exception")
+	if run_report_io_child(t, "exception", dir, STATUS_ACCESS_VIOLATION) { testing.expect_value(t, len(sessions(dir)), 1) }
+}
+
+@(test)
+exit_report_open_failure_keeps_the_session :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t, "exit")
+	if run_report_io_child(t, "exit", dir, REPORTED_EXIT_CODE) { testing.expect_value(t, len(sessions(dir)), 1) }
+}
+
+@(test)
+complete_exit_report_removes_the_session :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t, "exit-ok")
+	if !run_report_io_child(t, "exit-ok", dir, REPORTED_EXIT_CODE) do return
+	found := reports(dir, crash.EXIT_PREFIX)
+	if !testing.expect_value(t, len(found), 1) do return
+	bytes, read_error := os.read_entire_file(found[0], context.temp_allocator)
+	report, valid     := crash.report_parse(string(bytes), context.temp_allocator)
+	testing.expect(t, read_error == .None && valid && report.complete, "the file contains a complete exit report")
+	testing.expect_value(t, report.kind, crash.KIND_EXIT)
+	testing.expect_value(t, len(sessions(dir)), 0)
+}

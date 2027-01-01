@@ -5,7 +5,9 @@ that were the same in each, and two of them got the order wrong. `host.program_s
 
 ## The order, and why it is fixed
 
-1. The log first: the crash handler is given the log's tail (`tk_log.tail`) as a Source, so the log must exist.
+1. The log first. Give the crash handler a fixed tail that lives for the process. Attach the open log only if
+   Trame installed a handler. Only the first caller owns crash state, even on macOS and with `no_session`.
+   Later callers keep their own logs and never start, inspect or close the first caller's session.
 2. The crash handlers run on the initial thread, before the program starts its own threads. A thread started earlier
    can crash with no report.
 3. One startup worker runs `begin_session`, then `last_report`. `begin_session` turns a dead process's session with no
@@ -21,6 +23,9 @@ every program for two procedures; every program with a window imports `host` alr
 `crash_bar.init` stays the program's line: the bar is a part of its window, made when its App exists, and some programs
 pass the path to a run procedure first. `program_start` gives the path (`last_crash`, owned) and nothing else.
 See [application startup](../infrastructure/program-session.md#application-startup) for the worker and ownership.
+
+The crash source never points to the log object. Closing the log frees its own storage and retains the fixed tail.
+The [log tail design](log-tail.md) explains publication and incomplete writes.
 
 ## Options that exist for one program
 

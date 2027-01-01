@@ -1,13 +1,18 @@
 # crash: crash reports
 
-`#import "trame:crash"`. Windows and Linux; on other systems `install` returns false.
+`#import "trame:crash"`. Sessions run on Linux, Windows and macOS.
 
-When a program crashes, it writes a report of the crash as it dies: one text file per crash, in the program's folder. The next
-start can learn of it and offer to open or copy the report. Nothing is sent anywhere.
+On Linux and Windows, Trame writes a text report when the program crashes.
+On macOS, the native crash reporter keeps control. At the next start, Trame can report an interrupted session.
+The program can offer to open or copy the local report. Trame sends nothing.
 
 ```formula
-crash.install({program = "myapp", version = VERSION, commit = COMMIT,
-               log_tail = {tlog.tail, logger.data}, settings = {settings_snapshot, &app.snapshot}})
+owner, handler := crash.install_once({program = "myapp", version = VERSION, commit = COMMIT,
+                  log_tail = {tlog.tail_read, &report_tail}, settings = crash.text_source(&settings_snapshot)})
+if !owner do return
+if handler {
+	_ = tlog.tail_attach(logger, &report_tail)
+}
 crash.begin_session()                        // at the start, before the interface's loop
 if path, ok := crash.last_report(); ok {     // the last session crashed, or was killed
 	// show "it crashed: open the report, copy it"
@@ -21,7 +26,13 @@ Importing the package does nothing. A program opts in with the call to `install`
 
 ## Install
 
-`install(o: Install_Options) -> bool` installs the handler of crashes, once for the process. A second call does nothing and returns false.
+`install_once(o: Install_Options) -> (owner, handler: bool)` claims crash state once per process.
+Only the first caller gets `owner = true`. Only this caller can manage the session and read reports.
+`handler` says whether Trame installed its own handler. On macOS, the first call returns `(true, false)`.
+Later calls return `(false, false)` and leave the folder and sources unchanged.
+
+`install(o: Install_Options) -> bool` makes the same claim and returns only `handler`.
+Use it when the program has a single installation site.
 
 | `Install_Options` | |
 |---|---|
@@ -30,7 +41,7 @@ Importing the package does nothing. A program opts in with the call to `install`
 | `commit` | the source's commit ("": not known) |
 | `report_dir` | "": `default_report_dir(program)`, that is `platform.user_dir(.State, program)/crashes` |
 | `minidump` | Windows: a minidump beside each report (`<report>.dmp`, for WinDbg or Visual Studio) |
-| `log_tail` | a `Source`: the last lines of the log (`tlog.tail`, [log.md](log.md)) |
+| `log_tail` | a `Source`: the last lines of the log (`tlog.tail_read`, [log.md](log.md)) |
 | `settings` | a `Source`: the settings that differ from their default, one per line |
 
 A `Source` is `{text, user}`. `text` is a `Source_Proc :: proc "contextless" (user: rawptr, buf: []u8) -> int`: it copies its
@@ -38,9 +49,16 @@ text into `buf` and returns the count of bytes. It runs in the crash handler, on
 allocate, take a lock or wait. Copy a snapshot that the program keeps up to date (the settings change rarely: keep their text
 when they change).
 
+Declare zeroed `Text_Snapshot(CAPACITY)` storage at a stable address that lives until process exit.
+Call `text_publish(&snapshot, text)` on the loading worker after a complete export.
+Pass `text_source(&snapshot)` to `install`. Pass `text_saved(CAPACITY)` and `&snapshot` to an `on_saved` callback.
+Only one producer can publish at a time. Hand publication from the loading worker to the saver before it starts.
+The source copies at most the smaller of the snapshot capacity and the output size.
+If the producer reuses the selected buffer while the source copies it, the source returns zero. Ignore the output in this case.
+
 This package imports neither the log nor the configuration. The program joins them with the two Sources.
-`host.program_start` installs the crash handlers with the log tail on the initial thread.
-It then runs `begin_session` and `last_report` in order on one worker.
+`host.program_start` claims ownership on the initial thread. It attaches the log tail only if Trame installed a handler.
+If the owner enables sessions, one worker runs `begin_session` and `last_report` in order.
 See [Startup logging and crash recovery](getting-started.md#startup-logging-and-crash-recovery).
 
 - Linux: the handler catches SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT and SIGTRAP on an alternate signal stack of 256 KiB (a
@@ -65,7 +83,13 @@ the process id and its start. Every instance of a program has its own, so two in
 other's. `begin_session` reads every session file it finds: one whose process is gone (or whose id now names another
 process) is a session that ended without a report: the process was killed (the out-of-memory killer, `kill -9`, a
 watchdog), the machine stopped, or a fail-fast ended it. `begin_session` writes an `unclean` report for it and removes its
-file; the file of an instance that still runs stays. A crash report removes the crashing process's own file.
+file only after the write succeeds. A failed write leaves the marker for another start.
+On Linux and Windows, the crash handler leaves the marker until it writes and closes the complete text report.
+If it cannot create the report, write every byte, or close the file, the next start can recover the session from the marker.
+Trame leaves any partial report available for diagnosis.
+On macOS, a changed start time proves PID reuse only when both times are known.
+If macOS does not supply the start time, Trame checks for the process without sending a signal.
+Only `ESRCH` proves absence. A denied check leaves the marker in place.
 
 `end_session()` removes the process's own file by renaming it `clean-end.txt`, which keeps its time: the session's start.
 `last_report(allocator) -> (path: string, ok: bool)` is the newest report written after `clean-end.txt`: a report the last
@@ -82,6 +106,9 @@ If that thread cannot start, `end_session` closes the files on the calling threa
 ## The report
 
 `<report_dir>/crash-<yyyymmdd>-<hhmmss>-<pid>.txt` (`unclean-...` and `exit-...` for the other kinds; the date is UTC):
+
+The handler does not write to stderr. A redirected stream with no active reader can block there.
+If a file with the report's name already exists, the handler leaves it unchanged.
 
 ```
 trame-crash-report: 1
@@ -113,8 +140,6 @@ thread: 4242
   2026-11-13T17:02:59.120Z INFO  opened /home/me/a.txt
 [settings]
   theme = dark
-[symbols]
-  0x7F0012340000	futex_wait+0x10
 [end]
 ```
 
@@ -127,8 +152,8 @@ thread: 4242
   can start a section.
 - A frame is `#<n>`, its address, its module, its offset in the module and its symbol (`?`: not known), separated by tabs. The
   faulting thread comes first.
-- `[symbols]` gives the names the system found after the stack was written (exported symbols on Linux, the PDB's on Windows):
-  naming can take locks that the crash left held, so the handler names last.
+- On Windows, `[symbols]` gives the names found after the stack was written.
+  Linux reports leave this section out. The reader still accepts earlier reports with it.
 - `[end]` is the last line. A report without it was cut short.
 
 `report_parse(text, allocator) -> (Report, ok)` reads a report. `ok` is false when the text is not a report. The strings of the
@@ -144,7 +169,7 @@ A release has no debug information beside it, and the program's own functions ar
 - Windows: link with `-extra-linker-flags:/MAP` (`toolbox.CRASH_LINKER_FLAGS`) and call `toolbox.crash_publish_symbols(exe)`
   after each link: it renames the map `<exe stem>-<build>.map`. Keep the map with the release.
 - Linux: link with `-extra-linker-flags:-Wl,--build-id`. Keep the executable: `addr2line` reads its debug information, and
-  the build id says it is the one that crashed.
+  the build id says it is the one that crashed. Name frames offline to avoid the loader lock in the crash handler.
 
 `toolbox.formula_symbol(s)` turns a linker's name of a Formula procedure into what the reports show: `pkg::[file.fm]::proc`
 gives `pkg.proc` and its file, `pkg::proc` gives `pkg.proc`. A program that reads symbols its own way (a PDB through
@@ -155,3 +180,4 @@ DbgHelp) uses it to name them alike.
 `tests/crash`: a report written and read back; a real crash of a child process (the test program itself, started again) that
 leaves a report with each thread's stack, the modules, the log and the settings; a killed session found at the next start; a
 clean session that leaves nothing.
+The output tests also force failed and short writes, refuse report creation, and crash with a full stderr pipe on Linux.

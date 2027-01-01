@@ -1,0 +1,172 @@
+#+build linux
+#module crash_test
+
+#import "base:intrinsics"
+#import "base:target"
+#import "std:memory"
+#import "std:os"
+#import "std:sys/linux"
+#import "std:sys/posix"
+#import "std:testing"
+#import "trame:testkit"
+fmt :: #import "std:format"
+time :: #import "std:temporal"
+crash :: #import "trame:crash"
+process :: #import "trame:process"
+toolbox :: #import "trame:toolbox"
+
+REPORT_IO_MODE :: "TRAME_CRASH_REPORT_IO_MODE"
+REPORT_IO_DIR :: "TRAME_CRASH_REPORT_IO_DIR"
+// The report is larger than this file limit, so its prefix reaches disk and the rest does not.
+REPORT_SHORT_BYTES :: 128
+
+@(init)
+report_io_child :: proc "contextless" () {
+	// Distinct exits identify setup failures or an unexpected return from the deliberate fault.
+	HANDLER_INSTALL_FAILED_EXIT :: 2
+	SESSION_MARKER_MISSING_EXIT :: 3
+	FAULT_SETUP_FAILED_EXIT :: 4
+	FAULT_DID_NOT_TERMINATE_EXIT :: 5
+
+	context        = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	mode, present := os.lookup_env(REPORT_IO_MODE, context.temp_allocator)
+	if !present do return
+	dir, _ := os.lookup_env(REPORT_IO_DIR, context.temp_allocator)
+	quiet_faults()
+	owner, handler := crash.install_once({program = CHILD_PROGRAM, report_dir = dir})
+	if !owner || !handler do os.exit(HANDLER_INSTALL_FAILED_EXIT)
+	crash.begin_session()
+	session := fmt.temp("{}/{}", dir, crash.session_file(u64(os.pid()), context.temp_allocator))
+	if !os.exists(session) do os.exit(SESSION_MARKER_MISSING_EXIT)
+	if mode == "write-fails" || mode == "short-write" {
+		// Isolate the write result from the default action of SIGXFSZ.
+		ignore: posix.sigaction_t
+		ignore.sa_handler = cast(rawptr)(posix.SIG_IGN)
+		if posix.sigaction(.SIGXFSZ, &ignore, nil) != .OK do os.exit(FAULT_SETUP_FAILED_EXIT)
+	}
+	switch mode {
+	case "open-fails":
+		// A zero descriptor limit refuses new opens without closing the child's existing descriptors.
+		no_new_descriptors := linux.RLimit {}
+		if linux.setrlimit(.NOFILE, &no_new_descriptors) != .NONE do os.exit(FAULT_SETUP_FAILED_EXIT)
+	case "write-fails", "write-limit-signal":
+		// A zero file size limit permits the report to open but refuses its first byte.
+		no_file_bytes := linux.RLimit {}
+		if linux.setrlimit(.FSIZE, &no_file_bytes) != .NONE do os.exit(FAULT_SETUP_FAILED_EXIT)
+	case "short-write":
+		limit := linux.RLimit {cur = REPORT_SHORT_BYTES, max = REPORT_SHORT_BYTES}
+		if linux.setrlimit(.FSIZE, &limit) != .NONE do os.exit(FAULT_SETUP_FAILED_EXIT)
+	}
+	// Force SIGSEGV after installing the requested I/O failure.
+	intrinsics.volatile_store((^int)(uintptr(0)), 1)
+	os.exit(FAULT_DID_NOT_TERMINATE_EXIT)
+}
+
+run_report_io_child :: proc(t: ^testing.T, mode, dir: string, stderr: os.File = os.null_file) -> (state: os.Process_State, finished: bool) {
+	// The parent must detect a fault handler stuck on the full pipe and reap the child after killing it.
+	REPORT_IO_LIMIT :: 5 * time.Second
+
+	exe, _ := os.executable_path(context.temp_allocator)
+	env    := toolbox.env_with({REPORT_IO_MODE, REPORT_IO_DIR}, fmt.temp("{}={}", REPORT_IO_MODE, mode), fmt.temp("{}={}", REPORT_IO_DIR, dir))
+	child, start_error := process.start({command = {exe}, .env, .stderr})
+	if !testing.expect(t, start_error == .None, "start the child") do return
+	wait_error: os.Error
+	state, wait_error = os.process_wait(&child, REPORT_IO_LIMIT)
+	if wait_error != .None {
+		_    = os.process_kill(&child)
+		_, _ = os.process_wait(&child, REPORT_IO_LIMIT)
+	}
+	finished = testing.expect(t, wait_error == .None, "the crash must finish before the deadline")
+	return
+}
+
+@(test)
+report_open_failure_keeps_the_session :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t, "report-open-fails")
+	state, finished := run_report_io_child(t, "open-fails", dir)
+	if !finished do return
+	testing.expect_value(t, state.signal, int(posix.Signal.SIGSEGV))
+	testing.expect_value(t, len(reports(dir, crash.CRASH_PREFIX)), 0)
+	if !testing.expect_value(t, len(sessions(dir)), 1) do return
+	path, next := run_child(t, "last", dir)
+	testing.expect(t, next.success && path != NO_REPORT, "the next start recovered the marker")
+	testing.expect_value(t, len(reports(dir, crash.UNCLEAN_PREFIX)), 1)
+	testing.expect_value(t, len(sessions(dir)), 0)
+}
+
+@(test)
+report_write_failure_keeps_the_session :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t, "report-write-fails")
+	state, finished := run_report_io_child(t, "write-fails", dir)
+	if !finished do return
+	testing.expect_value(t, state.signal, int(posix.Signal.SIGSEGV))
+	found := reports(dir, crash.CRASH_PREFIX)
+	if testing.expect_value(t, len(found), 1) {
+		size, err := os.file_size_path(found[0])
+		testing.expect(t, err == .None && size == 0, "the report opened but no bytes reached it")
+	}
+	testing.expect_value(t, len(sessions(dir)), 1)
+}
+
+@(test)
+file_size_limit_does_not_replace_the_crash_signal :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t, "report-write-limit-signal")
+	state, finished := run_report_io_child(t, "write-limit-signal", dir)
+	if !finished do return
+	testing.expect_value(t, state.signal, int(posix.Signal.SIGSEGV))
+	testing.expect_value(t, len(sessions(dir)), 1)
+}
+
+@(test)
+short_report_write_keeps_the_session :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t, "report-short-write")
+	state, finished := run_report_io_child(t, "short-write", dir)
+	if !finished do return
+	testing.expect_value(t, state.signal, int(posix.Signal.SIGSEGV))
+	found := reports(dir, crash.CRASH_PREFIX)
+	if testing.expect_value(t, len(found), 1) {
+		size, err := os.file_size_path(found[0])
+		testing.expect(t, err == .None && size == REPORT_SHORT_BYTES, "only the first part reached the report")
+	}
+	testing.expect_value(t, len(sessions(dir)), 1)
+}
+
+@(test)
+full_stderr_pipe_does_not_stop_the_report :: proc(t: ^testing.T) {
+	dir := testkit.temp_folder(t, "report-full-stderr")
+	reader, writer, pipe_error := os.pipe()
+	if !testing.expect(t, pipe_error == .None) do return
+	defer { _ = os.close(reader) }
+	defer { _ = os.close(writer) }
+	descriptor         := i32(os.fd(writer))
+	flags, flags_error := linux.fcntl_getfl(descriptor, linux.F_GETFL)
+	if !testing.expect(t, flags_error == .NONE && .NONBLOCK not_in flags) do return
+	if !testing.expect(t, linux.fcntl_setfl(descriptor, linux.F_SETFL, flags | { .NONBLOCK }) == .NONE) do return
+	// F_GETPIPE_SZ ignores the third argument.
+	PIPE_SIZE_UNUSED_ARGUMENT :: 0
+	capacity := linux.descriptor_fcntl(descriptor, linux.F_GETPIPE_SZ, PIPE_SIZE_UNUSED_ARGUMENT)
+	if !testing.expect(t, capacity > 0) do return
+	data, alloc_error := memory.make_slice(u8, int(capacity), context.temp_allocator)
+	if !testing.expect(t, alloc_error == .None) do return
+	count, write_error := linux.write(descriptor, data)
+	if !testing.expect(t, write_error == .NONE && count == len(data), "fill the pipe with no reader") do return
+	if !testing.expect(t, linux.fcntl_setfl(descriptor, linux.F_SETFL, flags) == .NONE) do return
+	state, finished    := run_report_io_child(t, "full-stderr", dir, writer)
+	after, after_error := linux.fcntl_getfl(descriptor, linux.F_GETFL)
+	testing.expect(t, after_error == .NONE && after == flags, "the parent still owns a blocking descriptor")
+	found := reports(dir, crash.CRASH_PREFIX)
+	if testing.expect_value(t, len(found), 1) {
+		bytes, read_error := os.read_entire_file(found[0], context.temp_allocator)
+		report, valid     := crash.report_parse(string(bytes), context.temp_allocator)
+		testing.expect(t, read_error == .None && valid && report.complete, "the file contains a complete report")
+		#if target.ARCH == .amd64 {
+			has_frame := report.threads.count > 0 && report.threads.data[0].frames.count > 0
+			if testing.expect(t, has_frame && report.pc != 0, "the faulting instruction is available") {
+				testing.expect_value(t, report.threads.data[0].frames.data[0].pc, report.pc)
+			}
+		}
+	}
+	if !finished do return
+	testing.expect_value(t, state.signal, int(posix.Signal.SIGSEGV))
+	testing.expect_value(t, len(sessions(dir)), 0)
+}

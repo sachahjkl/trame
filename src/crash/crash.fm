@@ -65,7 +65,7 @@ Install_Options :: struct {
 // What install keeps for the handler, in fixed buffers: nothing is allocated while the process is crashing.
 @(private)
 Kept :: struct {
-	installed: i32, // (atomic)
+	claimed: i32, // (atomic)
 	program: [NAME_BYTES]u8, program_len: int,
 	version: [NAME_BYTES]u8, version_len: int,
 	commit: [NAME_BYTES]u8, commit_len: int,
@@ -106,10 +106,15 @@ keep :: proc(buf: []u8, s: string) -> int { return copy(buf, s) }
 	}
 }
 
-// Installs the handler of crashes, once for the process (a second call does nothing and returns false). False too where this system
-// has no handler (fallback backend): begin_session and last_report still work there.
+// For programs with one installation site. False also covers an owner without a Trame handler.
 install :: proc(o: Install_Options) -> bool {
-	if intrinsics.atomic_exchange(&kept.installed, 1) != 0 do return false
+	_, handler := install_once(o)
+	return handler
+}
+
+// Only the owner can start a session. The system can keep its own crash handler.
+install_once :: proc(o: Install_Options) -> (owner, handler: bool) {
+	if intrinsics.atomic_exchange(&kept.claimed, 1) != 0 do return false, false
 	kept.program_len = keep(kept.program, o.program)
 	kept.version_len = keep(kept.version, o.version)
 	kept.commit_len  = keep(kept.commit, o.commit)
@@ -119,7 +124,11 @@ install :: proc(o: Install_Options) -> bool {
 	kept.minidump = o.minidump
 	kept.log_tail, kept.settings = o.log_tail, o.settings
 	kept.build_len = read_build(kept.build)
-	return install_handler()
+	#if target.OS == .Windows || target.OS == .Linux {
+		return true, install_handler()
+	} else {
+		return true, false
+	}
 }
 
 // The folder where `program`'s reports go when Install_Options.report_dir is "": platform.user_dir(.State, program)/crashes ("": the system
@@ -150,24 +159,34 @@ begin_session :: proc() {
 	dir := kept_dir()
 	if dir == "" do return
 	fsx.make_dirs(dir)
-	pid := u64(os.pid())
+	pid      := u64(os.pid())
+	own      := session_file(pid, context.temp_allocator)
+	reserved := false
 
 	for f in fsx.list_files(dir, context.temp_allocator) {
 		if !is_session_name(f.name) do continue
+		if f.name == own { reserved = true }
 		path := in_dir(dir, f.name, context.temp_allocator)
 		prev := fsx.read_all(path, context.temp_allocator) or { continue }
 		s    := parse_session(string(prev))
-		if s.pid == 0 || s.pid == pid do continue
+		if s.pid == 0 do continue
 		now, alive := process_started(s.pid)
-		if alive && now == s.start do continue
-		write_unclean(dir, s)
-		_ = fsx.delete_file(path)
+		if !session_ended(s.start, now, alive) do continue
+		if !recover_session(dir, path, s) do continue
+		if f.name == own { reserved = false }
 	}
 
+	// A reused PID can name the only evidence of a previous run.
+	if reserved do return
 	start, _ := process_started(pid)
 	text     := fmt.temp("pid: {}\nstart: {}\nprogram: {}\nversion: {}\nformula: {}\n", pid, start, kept_program(), kept_version(), base.FORMULA_BUILD_VERSION)
-	_         = fsx.write_atomic(in_dir(dir, session_file(pid, context.temp_allocator), context.temp_allocator), transmute([]u8) text)
+	if !fsx.write_atomic(in_dir(dir, own, context.temp_allocator), transmute([]u8) text) do return
 	intrinsics.atomic_store(&kept.session_open, 1)
+}
+
+@(private)
+session_ended :: proc(previous, current: u64, alive: bool) -> bool {
+	return !alive || (previous != 0 && current != 0 && previous != current)
 }
 
 // The name of the session file of process `pid`: session-<pid>.txt.
@@ -188,7 +207,7 @@ is_session_name :: proc(name: string) -> bool {
 // writer): the thread that calls it at the end of the program is often the one that ran the interface, which makes no disk
 // call, and the files must be there before the process ends.
 end_session :: proc() {
-	intrinsics.atomic_store(&kept.session_open, 0)
+	if intrinsics.atomic_exchange(&kept.session_open, 0) == 0 do return
 	dir := kept_dir()
 	if dir == "" do return
 	t := thread.create_and_start_with_data(rawptr(&dir), session_close)
@@ -279,7 +298,7 @@ parse_session :: proc(text: string) -> (s: Session) {
 
 // The report of a session that ended with none of its own.
 @(private)
-write_unclean :: proc(dir: string, s: Session) {
+recover_session :: proc(dir, marker: string, s: Session) -> bool {
 	now := unix_now()
 	date_buf, name_buf: [64]u8
 	r := Report {
@@ -288,7 +307,8 @@ write_unclean :: proc(dir: string, s: Session) {
 	}
 	text := report_text(r, context.temp_allocator)
 	name := out_report_name(name_buf, UNCLEAN_PREFIX, now, s.pid)
-	_     = fsx.write_atomic(in_dir(dir, name, context.temp_allocator), transmute([]u8) text)
+	if text == "" || !fsx.write_atomic(in_dir(dir, name, context.temp_allocator), transmute([]u8) text) do return false
+	return fsx.delete_file(marker)
 }
 
 @(private)

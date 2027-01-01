@@ -28,6 +28,9 @@ CHILD_VERSION :: "1.2.3"
 CHILD_COMMIT :: "abc1234"
 CHILD_LOG :: "line one\nline two\n"
 CHILD_SETTINGS :: "theme = dark\n"
+// The installed source outlives child initialization and holds the complete settings fixture.
+CHILD_SETTINGS_CAPACITY :: 64
+child_settings: crash.Text_Snapshot(CHILD_SETTINGS_CAPACITY)
 NO_REPORT :: "none"
 CHILD_LIMIT :: 60 * time.Second
 GO_FILE :: "go" // a "hold" child ends when the test writes it
@@ -38,14 +41,38 @@ HOLD_POLL :: 10 * time.Millisecond // (the child's look at it: the test waits on
 
 @(init)
 child :: proc "contextless" () {
+	// Distinct exits identify which setup step failed before the selected test mode ran.
+	OWNER_NOT_CLAIMED_EXIT :: 2
+	UNEXPECTED_HANDLER_EXIT :: 3
+	PREVIOUS_MARKER_WRITE_FAILED_EXIT :: 4
+	SECOND_INSTALL_CHANGED_OWNER_EXIT :: 5
+
 	context         = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
 	mode, is_child := os.lookup_env(CHILD_ENV, context.temp_allocator)
 	if !is_child do return
 	dir, _ := os.lookup_env(DIR_ENV, context.temp_allocator)
-	crash.install({
+	crash.text_publish(&child_settings, CHILD_SETTINGS)
+	owner, handler := crash.install_once({
 			program = CHILD_PROGRAM, version = CHILD_VERSION, commit = CHILD_COMMIT, report_dir = dir,
-			log_tail = {child_log, nil}, settings = {child_settings, nil},
+			log_tail = {child_log, nil}, settings = crash.text_source(&child_settings),
 		})
+	if !owner do os.exit(OWNER_NOT_CLAIMED_EXIT)
+	#if target.OS == .Darwin {
+		if handler do os.exit(UNEXPECTED_HANDLER_EXIT)
+	} else #if target.OS == .Linux || target.OS == .Windows {
+		if !handler do os.exit(UNEXPECTED_HANDLER_EXIT)
+	}
+	if mode == "reuse" {
+		// A nonzero start distinct from the current process simulates PID reuse.
+		PREVIOUS_PROCESS_START :: 1
+
+		claimed, installed := crash.install_once({program = "another"})
+		if claimed || installed || crash.report_dir() != dir do os.exit(SECOND_INSTALL_CHANGED_OWNER_EXIT)
+		pid    := u64(os.pid())
+		marker := fmt.temp("{}/{}", dir, crash.session_file(pid, context.temp_allocator))
+		old    := fmt.temp("pid: {}\nstart: {}\nprogram: previous\n", pid, PREVIOUS_PROCESS_START)
+		if os.write_entire_file(marker, transmute([]u8) old) != .None do os.exit(PREVIOUS_MARKER_WRITE_FAILED_EXIT)
+	}
 	crash.begin_session()
 	switch mode {
 	case "crash":
@@ -63,7 +90,7 @@ child :: proc "contextless" () {
 		for waited := time.Duration(0); !os.exists(go) && waited < CHILD_LIMIT; waited += HOLD_POLL { thread.sleep(HOLD_POLL) }
 
 		crash.end_session()
-	case "last":
+	case "last", "reuse":
 		path, ok := crash.last_report()
 		_         = os.write_standard_output(ok ?path: NO_REPORT)
 		crash.end_session()
@@ -73,10 +100,8 @@ child :: proc "contextless" () {
 	os.exit(0)
 }
 
-// The child's Sources: constant text, as a program's snapshot would be.
+// The child's log is constant so the test can check the report without a logger.
 child_log :: proc "contextless" (_: rawptr, buf: []u8) -> int { return copy(buf, CHILD_LOG) }
-
-child_settings :: proc "contextless" (_: rawptr, buf: []u8) -> int { return copy(buf, CHILD_SETTINGS) }
 
 // The child, its output and how it ended.
 run_child :: proc(t: ^testing.T, mode, dir: string) -> (out: string, state: os.Process_State) {
@@ -237,48 +262,51 @@ a_report_as_the_handler_writes_it :: proc(t: ^testing.T) {
 
 // The single test of the design: a process that crashes leaves a report a program reads, with each thread's stack, the modules, the
 // log and the settings; the next start learns of it once, and a clean end after that forgets it.
-@(test)
-a_crash_leaves_a_report :: proc(t: ^testing.T) {
-	dir := testkit.temp_folder(t, "crash")
-	_ctx_0 := context; _ctx_0.allocator = context.temp_allocator; context = _ctx_0 // (what the reports and the children's output hold: freed with the test)
-	_, state := run_child(t, "crash", dir)
-	testing.expect(t, !toolbox.succeeded(state), "the child died of its crash")
-	found := reports(dir, crash.CRASH_PREFIX)
-	if !testing.expectf(t, len(found) == 1, "one report in {}", dir) do return
-	data, _ := os.read_entire_file(found[0], context.temp_allocator)
-	r, ok   := crash.report_parse(string(data), context.temp_allocator)
-	testing.expect(t, ok, string(data))
-	testing.expect_value(t, r.program, CHILD_PROGRAM)
-	testing.expect_value(t, r.version, CHILD_VERSION)
-	testing.expect_value(t, r.commit, CHILD_COMMIT)
-	testing.expect_value(t, r.formula, base.FORMULA_BUILD_VERSION)
-	testing.expect_value(t, r.kind, target.OS == .Windows ?crash.KIND_EXCEPTION: crash.KIND_SIGNAL)
-	testing.expect_value(t, r.code, target.OS == .Windows ?"0xC0000005": "SIGSEGV")
-	testing.expect(t, r.complete, "written to its end")
-	testing.expect(t, r.threads.count >= 2, "the faulting thread and the parked one")
-	exe_path, _ := os.executable_path(context.temp_allocator)
-	exe         := filepath.base_name(exe_path)
-	if r.threads.count > 0 {
-		testing.expect(t, r.threads.data[0].crashed && r.threads.data[0].id == r.thread, "the faulting thread first")
-		testing.expect(t, r.threads.data[0].frames.count > 0 && r.threads.data[0].frames.data[0].module == exe, "its stack starts in the program")
+#if target.OS == .Linux || target.OS == .Windows {
+	@(test)
+	a_crash_leaves_a_report :: proc(t: ^testing.T) {
+		dir := testkit.temp_folder(t, "crash")
+		_ctx_0 := context; _ctx_0.allocator = context.temp_allocator; context = _ctx_0 // (what the reports and the children's output hold: freed with the test)
+		_, state := run_child(t, "crash", dir)
+		testing.expect(t, !toolbox.succeeded(state), "the child died of its crash")
+		found := reports(dir, crash.CRASH_PREFIX)
+		if !testing.expectf(t, len(found) == 1, "one report in {}", dir) do return
+		data, _ := os.read_entire_file(found[0], context.temp_allocator)
+		r, ok   := crash.report_parse(string(data), context.temp_allocator)
+		testing.expect(t, ok, string(data))
+		testing.expect_value(t, r.program, CHILD_PROGRAM)
+		testing.expect_value(t, r.version, CHILD_VERSION)
+		testing.expect_value(t, r.commit, CHILD_COMMIT)
+		testing.expect_value(t, r.formula, base.FORMULA_BUILD_VERSION)
+		testing.expect_value(t, r.kind, target.OS == .Windows ?crash.KIND_EXCEPTION: crash.KIND_SIGNAL)
+		testing.expect_value(t, r.code, target.OS == .Windows ?"0xC0000005": "SIGSEGV")
+		testing.expect(t, r.complete, "written to its end")
+		testing.expect(t, r.threads.count >= 2, "the faulting thread and the parked one")
+		exe_path, _ := os.executable_path(context.temp_allocator)
+		exe         := filepath.base_name(exe_path)
+		if r.threads.count > 0 {
+			testing.expect(t, r.threads.data[0].crashed && r.threads.data[0].id == r.thread, "the faulting thread first")
+			testing.expect(t, r.threads.data[0].frames.count > 0 && r.threads.data[0].frames.data[0].module == exe, "its stack starts in the program")
+		}
+
+		for th, i in collections.to_slice(&r.threads) { if i > 0 { testing.expectf(t, th.frames.count > 0, "thread {} said its stack", th.id) } }
+
+		has_exe := false
+
+		for m in collections.to_slice(&r.modules) { if m.name == exe && m.base != 0 { has_exe = true } }
+
+		testing.expect(t, has_exe, "the program among the modules")
+		testing.expect(t, slice_equal(collections.to_slice(&r.log), []string {"line one", "line two"}), "the log's last lines")
+		testing.expect(t, slice_equal(collections.to_slice(&r.settings), []string {"theme = dark"}), "the settings")
+		testing.expect_value(t, len(sessions(dir)), 0) // (the report closed the session)
+
+		// the next start learns of it; once it ended cleanly, the next one does not
+		out, _ := run_child(t, "last", dir)
+		testing.expect_value(t, filepath.base_name(out), filepath.base_name(found[0]))
+		out, _ = run_child(t, "last", dir)
+		testing.expect_value(t, out, NO_REPORT)
 	}
 
-	for th, i in collections.to_slice(&r.threads) { if i > 0 { testing.expectf(t, th.frames.count > 0, "thread {} said its stack", th.id) } }
-
-	has_exe := false
-
-	for m in collections.to_slice(&r.modules) { if m.name == exe && m.base != 0 { has_exe = true } }
-
-	testing.expect(t, has_exe, "the program among the modules")
-	testing.expect(t, slice_equal(collections.to_slice(&r.log), []string {"line one", "line two"}), "the log's last lines")
-	testing.expect(t, slice_equal(collections.to_slice(&r.settings), []string {"theme = dark"}), "the settings")
-	testing.expect_value(t, len(sessions(dir)), 0) // (the report closed the session)
-
-	// the next start learns of it; once it ended cleanly, the next one does not
-	out, _ := run_child(t, "last", dir)
-	testing.expect_value(t, filepath.base_name(out), filepath.base_name(found[0]))
-	out, _ = run_child(t, "last", dir)
-	testing.expect_value(t, out, NO_REPORT)
 }
 
 // A session killed from outside leaves no report of its own: the next start writes one, "unclean", and gives it.
@@ -320,12 +348,14 @@ a_killed_session_is_found_at_the_next_start :: proc(t: ^testing.T) {
 // instance overwrote the first's, and its clean end removed it: the kill went unsaid.)
 @(test)
 two_instances_keep_their_own_sessions :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, CHILD_LIMIT)
 	dir := testkit.temp_folder(t, "two")
 	_ctx_0 := context; _ctx_0.allocator = context.temp_allocator; context = _ctx_0 // (what the reports and the children's output hold: freed with the test)
 	a, started := start_child(t, "hang", dir)
 	if !started do return
 	_, state := run_child(t, "clean", dir)
 	testing.expect(t, toolbox.succeeded(state))
+	testing.expect_value(t, len(reports(dir, crash.UNCLEAN_PREFIX)), 0)
 	testing.expect(t, os.exists(fmt.temp("{}/{}", dir, crash.session_file(u64(int(a.pid)), context.temp_allocator))), "the other's session is still there")
 	testing.expect(t, os.process_kill(&a) == .None)
 	_, _    = (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&a, CHILD_LIMIT)
@@ -342,21 +372,36 @@ two_instances_keep_their_own_sessions :: proc(t: ^testing.T) {
 // One instance crashes while another runs; the other then ends cleanly. The next start still gives the crash: the clean end
 // marks as seen what was there when that session began, not what came while it ran. (With the end's time as the mark, the
 // crash of an instance was hidden by the clean end of another.)
+#if target.OS == .Linux || target.OS == .Windows {
+	@(test)
+	a_crash_while_another_runs_is_still_given :: proc(t: ^testing.T) {
+		dir := testkit.temp_folder(t, "while")
+		_ctx_0 := context; _ctx_0.allocator = context.temp_allocator; context = _ctx_0 // (what the reports and the children's output hold: freed with the test)
+		b, started := start_child(t, "hold", dir)
+		if !started do return
+		_, crashed := run_child(t, "crash", dir)
+		testing.expect(t, !toolbox.succeeded(crashed), "the child died of its crash")
+		found := reports(dir, crash.CRASH_PREFIX)
+		if !testing.expect_value(t, len(found), 1) { _ = os.process_kill(&b); return }
+		testing.expect(t, os.write_entire_file(fmt.temp("{}/{}", dir, GO_FILE), transmute([]u8) string("go")) == .None)
+		held, _ := (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&b, CHILD_LIMIT)
+		testing.expect(t, held.exited && toolbox.succeeded(held), "the other ended cleanly")
+		out, _ := run_child(t, "last", dir)
+		testing.expect_value(t, filepath.base_name(out), filepath.base_name(found[0]))
+	}
+
+}
+
+// The new owner must recover a previous marker before writing its own.
 @(test)
-a_crash_while_another_runs_is_still_given :: proc(t: ^testing.T) {
-	dir := testkit.temp_folder(t, "while")
-	_ctx_0 := context; _ctx_0.allocator = context.temp_allocator; context = _ctx_0 // (what the reports and the children's output hold: freed with the test)
-	b, started := start_child(t, "hold", dir)
-	if !started do return
-	_, crashed := run_child(t, "crash", dir)
-	testing.expect(t, !toolbox.succeeded(crashed), "the child died of its crash")
-	found := reports(dir, crash.CRASH_PREFIX)
-	if !testing.expect_value(t, len(found), 1) { _ = os.process_kill(&b); return }
-	testing.expect(t, os.write_entire_file(fmt.temp("{}/{}", dir, GO_FILE), transmute([]u8) string("go")) == .None)
-	held, _ := (proc(_p: ^os.Process, _t: time.Duration = -1) -> (os.Process_State, os.Error) { _st, _err := os.process_wait(_p, _t); #if target.OS == .Linux { if _err == .None && _st.exit_code > 128 && _st.exit_code < 192 do _st.exit_code -= 128 }; return _st, _err })(&b, CHILD_LIMIT)
-	testing.expect(t, held.exited && toolbox.succeeded(held), "the other ended cleanly")
-	out, _ := run_child(t, "last", dir)
-	testing.expect_value(t, filepath.base_name(out), filepath.base_name(found[0]))
+a_reused_current_pid_recovers_the_previous_session :: proc(t: ^testing.T) {
+	testing.set_fail_timeout(t, CHILD_LIMIT)
+	dir         := testkit.temp_folder(t, "reuse")
+	path, state := run_child(t, "reuse", dir)
+	if !testing.expect(t, toolbox.succeeded(state) && path != NO_REPORT) do return
+	data, error := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, error == .None && strings.contains(string(data), "program: previous"))
+	testing.expect_value(t, len(sessions(dir)), 0)
 }
 
 // A session that ends cleanly leaves nothing to report.

@@ -1,0 +1,59 @@
+#module crash
+
+@(private)
+Text_Slot :: struct ($Capacity: int) {
+	bytes:      [Capacity]Atomic(u8),
+	size:       Atomic(int),
+	generation: Atomic(u64),
+}
+
+// Fixed storage for one producer and any number of readers. Start with zeroed storage.
+// Keep an installed source at a stable address until the process exits.
+Text_Snapshot :: struct ($Capacity: int) {
+	slots:     [2]Text_Slot(Capacity),
+	published: Atomic(u64),
+}
+
+// Publish complete input, bounded by the snapshot capacity. Call only from the current producer.
+text_publish :: proc(snapshot: ^Text_Snapshot($Capacity), text: string) {
+	previous := snapshot.published.load(.Seq_Cst)
+	// Keep zero reserved and never reuse a generation.
+	if previous == ~u64(0) do return
+	generation := previous + 1
+	slot       := &snapshot.slots[generation % 2]
+	slot.generation.store(0, .Seq_Cst)
+	size := min(len(text), Capacity)
+
+	bytes := transmute([]u8) text
+
+	for value, index in bytes[:size] { slot.bytes[index].store(value, .Seq_Cst) }
+
+	slot.size.store(size, .Seq_Cst)
+	slot.generation.store(generation, .Seq_Cst)
+	snapshot.published.store(generation, .Seq_Cst)
+}
+
+// Adapt publication to an on_saved callback. Pass the snapshot as its user data.
+text_saved :: proc($Capacity: int) -> proc(user: rawptr, text: string) {
+	return proc(user: rawptr, text: string) { text_publish((^Text_Snapshot(Capacity))(user), text) }
+}
+
+// Read only from the returned byte count. Zero also means the selected slot was reused during the copy.
+text_source :: proc(snapshot: ^Text_Snapshot($Capacity)) -> Source {
+	return { proc "contextless" (user: rawptr, output: []u8) -> int {
+			snapshot   := (^Text_Snapshot(Capacity))(user)
+			generation := snapshot.published.load(.Seq_Cst)
+			if generation == 0 do return 0
+			return text_copy(&snapshot.slots[generation % 2], generation, output)
+		}, snapshot}
+}
+
+@(private)
+text_copy :: proc "contextless" (slot: ^Text_Slot($Capacity), generation: u64, output: []u8) -> int {
+	size := min(slot.size.load(.Seq_Cst), len(output))
+
+	for index in 0..<size { output[index] = slot.bytes[index].load(.Seq_Cst) }
+
+	// The producer invalidates the slot before any atomic byte changes.
+	return size if slot.generation.load(.Seq_Cst) == generation else 0
+}
