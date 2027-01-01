@@ -56,6 +56,9 @@ and its memory, the views, the texts in the user's language.
 - Fidget records every frame in the graph. The frame time label samples only the first frame and frames with events.
   Otherwise a DirectWrite measurement can trigger a redraw that changes the label and starts another measurement.
 
+The licence workers accept both the product origin and `https://froment.software` during the move to product paths.
+Browsers send the origin without the path. Each product keeps its own worker, prices and licence keys.
+
 ## File Index
 
 - [features/system-ui-font.md](features/system-ui-font.md): resolve the system UI role and keep each selected instance in the face cache.
