@@ -5,6 +5,83 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.436.0] - 2027-01-01 03:53
+
+### Added
+- **Bounded crash text snapshots.** Programs can publish settings from a worker and read the last complete text in a crash handler without locks or allocations.
+- **`instance.serve_closing_wait`**: Wait for the last admitted launch on a worker and keep the instance name until the final stop.
+- **Continue a task on the next interface update.** `ui.task_next` schedules a callback for the next
+drain of the window's queue. It preserves the queue budget and releases undelivered work when the window closes.
+- **Updater startup checks for application tests.** Verify that the pool starts the updater and processes the policy wake without requiring an installed executable.
+- **Preference edit observers**: Use `config.watch(user_edits = true)` to follow edits to the saved user layer, including resets, overrides and unregistered names.
+Use `config.set_user_text` to replay the value in another registry.
+- **Reload a file without applying older edits.** A queued writer can discard pending edits and finish an active write before the reader opens the file.
+Retirement refuses while a reload is active. Closing reports pending text discarded during suspended retirement.
+- **Check a handoff ticket name.** `handoff.ticket_name_valid` checks the name of a transfer directory without opening it. The candidate and update recovery use the same check.
+- **Desktop shutdown**: Use `platform.is_main_thread()` to identify the main thread.
+On Linux and Windows, `platform.run_shutdown` keeps native events flowing while a worker finishes.
+On Windows, `platform.wait_for_shutdown` can time out without ending the process.
+
+### Changed
+- **Preference saves**: the interface submits changed values only. The saver sorts and formats the profile. Reloading preserves edits made during the read. Programs can verify the saved profile before handing it off. Closing reports the final save result even after the interface clears an error notification.
+
+### Fixed
+- **Settings file choices**: Closing Settings or switching profiles discards pending import and export choices. An export write already accepted can finish.
+- **Crash reports preserve session evidence.** If the report file cannot be completed, the next start can recover the interrupted session. A full stderr pipe no longer stops report output. On Linux, resolve frame names offline.
+- **Recover interrupted sessions on macOS.** The next start reports a forced quit and leaves live instances alone.
+If saving the report fails, Trame keeps the marker for another attempt.
+Only the first `host.program_start` manages the process's crash session. `crash.install_once` reports ownership and handler installation separately.
+- **Linux window wakes.** Worker results for a secondary window now wake the thread and reach that window even if the main window polls first.
+- **Manual settings import**: Large files are prepared off the interface thread and applied in batches. An entry over 128 KiB is reported before any setting changes.
+Choice checks use the same frame budget. Leaving Settings or editing a setting during import stops the remaining rows.
+- **Keep crash log lines intact through shutdown.** A crash report skips lines cut by an interrupted write and can still read the log after it closes.
+- **Manual settings export**: Large profiles are sorted and encoded off the interface thread. An incomplete export preserves the previous file. When exports overlap on the same path, the latest request takes precedence.
+- **macOS window closure**: Deliver Close before dismissing native file and print sheets so the application can start guarded shutdown.
+- **Preference saves wake an idle window.** Bind the writer to a window or event loop to retry a refused save when capacity returns and to report write failures.
+- **Preference writer retries failed saves at shutdown.** With write authority, it retries the latest failed version once. An optional callback receives the exact bytes after each successful write.
+- **Manual updates:** Check and Install still work when the background queue is full. A click on a displayed offer can take over its automatic download. Changing channels invalidates the old offer. A failed install reports its error and waits for a new click.
+- **Nested post delivery**: callbacks that drain the queue again preserve each producer's order after overflow.
+Discarding the queue from a callback now disposes of all remaining spilled messages.
+Discarding an internal wake no longer calls the application's loss callback.
+- **Leaving Settings stops an import.** In the showcase and Live Designer, closing Settings or switching views keeps the changes already applied and cancels the remaining rows.
+- **Final saves during shutdown**: `platform.shutdown_begin` reserves the worker before native teardown.
+Later phases reuse it to save data after the last window closes.
+- **Windows leave the screen when closing starts.** `host.hosts_withdraw` stops new frames and posts before
+workers finish. On Wayland, a pending close no longer leaves the window visible during this wait.
+The renderer keeps its native surface until it releases its target.
+Closing or hiding a Wayland window discards its unfinished text input, drop offer and activation request.
+Late events from that window leave the new window's keyboard and pointer focus intact.
+- **Use the Mac's local time.** File dates and scroll marks follow the system time zone.
+Programs can also read the local offset on a startup worker before the first window opens.
+- **Prepare the application emoji font on a worker.** Labels and text fields can draw while the font file opens.
+- **Desktop shutdown deadline**: Applications can now set one deadline for worker tasks and native window cleanup. A blocked window destructor can no longer leave the process running past this deadline.
+- **The interface stays responsive while update checks start.** Settings and Designer start the updater in the background,
+even when the task queue is full. Installation and update errors now include French translations.
+- **Installed update status**: Applications still see that an update is installed when memory is unavailable to publish a new status.
+- **Wait for a busy installation before checking for updates.** The updater retries on its worker and keeps a manual check pending until it can inspect the installation safely.
+- **Desktop update scope.** The updater identifies machine installations through their canonical folders and records, even when the folders allow writes. It refuses to update copies with inconsistent installation metadata.
+- **Interrupted executable updates.** Restarting can finish an incomplete installation record for the executable that was placed, including one prepared for NixOS.
+If handoff backups conflict, recovery preserves them and leaves the installation record unchanged.
+- **Retry live updates after candidate failure.** If the updater cannot verify an unclaimed candidate or return its path, it releases the placement lock and keeps the current offer available for retry.
+- **Keep installation changes separate.** Setup now refuses to reinstall or remove a program while an update replaces it. A live handoff keeps the installation locked until it finishes or stops.
+- **Task disposal on shutdown.** Discarded interface tasks release their data once. Pool drop callbacks can inspect the pool or submit work without blocking on its lock.
+- **Fidget and Todo saves**: edits no longer write files during a frame. Closing saves the latest edit while the native event pump stays active.
+- **Keep other windows responsive while saving file dialog settings.** Closing a window now lets a worker finish
+pending writes. If the queue is full, Trame keeps the settings for the next attempt or for shutdown.
+- **Apple Silicon GitHub Actions reruns**: Pass the compiler artifact ID from the build job to the setup action.
+Release jobs select the disk image from the current attempt even when an older artifact has the same name.
+- **Keep live updates on the selected channel.** Discard an obsolete candidate that has not been handed out. Reject replacement if the channel changes during verification. Update preferences no longer wake the worker from the interface thread.
+- **Trame Live Designer:** Changing preferences no longer waits for the update or preference writer. The app keeps processing native events during shutdown. Restart waits for the final preference save to succeed.
+- **Responsive window closure.** Closing a detached view no longer stops other windows from drawing while font work finishes. Applications can use the same split close for their own windows.
+At the end of the frame loop, `host_close` accepts a shutdown bound and reports when the Host must be kept for a retry.
+- **Preserve the install record during executable updates.** Keep the file list, channel and Windows setup choices. Keep the recovery journal if the executable or manifest is missing at registration, or if the installation record is inconsistent. Reuse the local NixOS runtime when preparing a replacement. Refuse the replacement if that runtime is missing.
+- **Preference saves no longer wait on the writer in a frame.** Writers that opt in can also publish complete session, layout, or draft snapshots with `store.writer_put_later`.
+- **Keep update preferences responsive.** The interface publishes the latest choice without waiting for the update worker. An offer from another channel cannot start an installation.
+- **Report when the update worker cannot start.** The Updates page explains the failure and hides commands that cannot run.
+- **Agility SDK cache**: `trame fetch_d3d12` checks that the compressed runtime matches the pinned DLL.
+It repairs a damaged compressed file without downloading the SDK again when the raw cache is intact.
+- **Install only the update you selected.** If the offer changes while you press Install, the new offer needs a fresh click. This applies to Settings and the update badge.
+
 ## [0.435.0] - 2026-12-31 17:56
 
 ### Added
@@ -6776,6 +6853,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.436.0]: https://github.com/sachahjkl/trame/releases/tag/v0.436.0
 [0.435.0]: https://github.com/sachahjkl/trame/releases/tag/v0.435.0
 [0.434.0]: https://github.com/sachahjkl/trame/releases/tag/v0.434.0
 [0.433.0]: https://github.com/sachahjkl/trame/releases/tag/v0.433.0
