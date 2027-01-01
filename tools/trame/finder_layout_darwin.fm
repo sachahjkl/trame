@@ -1,0 +1,131 @@
+#+build darwin
+#module trame
+
+#import "std:encoding/base"
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:strings"
+#import "../../src/toolbox"
+
+// Finder stores an Alias Manager record in icvp.
+carbon_core :: #foreign "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/CarbonCore"
+Finder_Alias :: ^[^]u8
+Finder_FSRef :: [80]u8
+#foreign carbon_core {
+	FSNewAliasFromPath :: proc "c" (from, target: cstring, flags: u32, result: ^Finder_Alias, directory: ^bool) -> i32 ---
+	GetAliasSize :: proc "c" (handle: Finder_Alias) -> int ---
+	DisposeHandle :: proc "c" (handle: Finder_Alias) ---
+	PtrToHand :: proc "c" (source: rawptr, result: ^Finder_Alias, size: int) -> i16 ---
+	FSResolveAliasWithMountFlags :: proc "c" (from: ^Finder_FSRef, handle: Finder_Alias, target: ^Finder_FSRef, changed: ^bool, flags: uint) -> i16 ---
+	FSPathMakeRef :: proc "c" (path: cstring, result: ^Finder_FSRef, directory: ^bool) -> i16 ---
+	FSCompareFSRefs :: proc "c" (left, right: ^Finder_FSRef) -> i16 ---
+}
+
+Finder_Layout :: struct {
+	store: []u8,
+	alias: string,
+}
+
+finder_background :: proc(mount: string) -> (path: cstring, ok: bool) {
+	dir  := join({mount, ".background"})
+	info := os.lstat(dir, Allocator {}) or { return }
+	if info.type != .Directory do return
+	file := join({dir, "install.tiff"})
+	info  = os.lstat(file, Allocator {}) or { return }
+	if info.type != .Regular || info.size == 0 do return
+	path = strings.clone_to_cstring(file, context.temp_allocator) or { return }
+	return path, true
+}
+
+finder_background_alias :: proc(mount: string) -> string {
+	target := finder_background(mount) or { return "" }
+	handle: Finder_Alias
+	status := FSNewAliasFromPath(nil, target, 0, &handle, nil)
+	if handle == nil do return ""
+	defer DisposeHandle(handle)
+	if status != 0 do return ""
+	size := GetAliasSize(handle)
+	if size <= 0 || size > 4096 do return ""
+	return strings.clone(string(handle^[:size]), context.temp_allocator) or { return "" }
+}
+
+finder_alias_matches :: proc(mount, alias: string) -> bool {
+	target := finder_background(mount) or { return false }
+	expected, actual: Finder_FSRef
+	if FSPathMakeRef(target, &expected, nil) != 0 do return false
+	// Resolution can update the handle. Preserve the bytes written to the store.
+	handle: Finder_Alias
+	if PtrToHand(raw_data(alias), &handle, len(alias)) != 0 do return false
+	defer DisposeHandle(handle)
+	changed: bool
+	no_ui :: 2
+	if FSResolveAliasWithMountFlags(nil, handle, &actual, &changed, no_ui) != 0 do return false
+	return FSCompareFSRefs(&expected, &actual) == 0
+}
+
+finder_plist :: proc(stage, key, fields: string) -> string {
+	file := join({stage, key})
+	xml  := fmt.temp("{}{}</dict></plist>", MACOS_PLIST_HEADER, fields)
+	if os.write_entire_file(file, transmute([]u8) xml) != .None do return ""
+	if !toolbox.run({ "/usr/bin/plutil", "-convert", "binary1", "--", file }) do return ""
+	data := os.read_entire_file(file, context.temp_allocator) or { return "" }
+	return string(data)
+}
+
+finder_write_layout :: proc(mount, stage: string, layout: ^Finder_Layout) -> string {
+	entries := os.read_directory(mount, context.temp_allocator) or { return "cannot list the writable disk image" }
+	app     := ""
+
+	for entry in entries {
+		if entry.type == .Directory && strings.has_suffix(entry.name, ".app") {
+			if app != "" do return "multiple application bundles on the disk image"
+			app = entry.name
+		}
+	}
+
+	if app == "" do return "missing application on the disk image"
+	layout.alias = finder_background_alias(mount)
+	if layout.alias == "" do return "cannot make the disk image background alias"
+	if !finder_alias_matches(mount, layout.alias) do return "cannot resolve the disk image background alias"
+	encoded := base.base64_encode(transmute([]u8) layout.alias, allocator = context.temp_allocator) or { return "cannot encode the background alias" }
+	window := finder_plist(stage, "bwsp", `
+<key>WindowBounds</key><string>{{160, 120}, {680, 410}}</string>
+<key>ShowStatusBar</key><false/>
+<key>ContainerShowSidebar</key><false/>
+<key>PreviewPaneVisibility</key><false/>
+<key>SidebarWidth</key><integer>0</integer>
+<key>ShowTabView</key><false/>
+<key>ShowToolbar</key><false/>
+<key>ShowPathbar</key><false/>
+<key>ShowSidebar</key><false/>`)
+	icons := finder_plist(stage, "icvp", fmt.temp(`
+<key>viewOptionsVersion</key><integer>1</integer>
+<key>backgroundType</key><integer>2</integer>
+<key>backgroundImageAlias</key><data>{}</data>
+<key>arrangeBy</key><string>none</string>
+<key>gridOffsetX</key><real>0</real>
+<key>gridOffsetY</key><real>0</real>
+<key>gridSpacing</key><real>100</real>
+<key>showIconPreview</key><true/>
+<key>showItemInfo</key><false/>
+<key>labelOnBottom</key><true/>
+<key>textSize</key><real>14</real>
+<key>iconSize</key><real>110</real>
+<key>scrollPositionX</key><real>0</real>
+<key>scrollPositionY</key><real>0</real>`, encoded))
+	if window == "" || icons == "" do return "cannot encode the Finder view settings"
+	layout.store = finder_store(app, window, icons)
+	if layout.store == nil do return "the Finder records do not fit in one page"
+	if os.write_entire_file(join({ mount, ".DS_Store" }), layout.store) != .None do return "cannot write .DS_Store"
+	return ""
+}
+
+finder_check_layout :: proc(mount: string, layout: Finder_Layout) -> string {
+	file := join({mount, ".DS_Store"})
+	info := os.lstat(file, Allocator {}) or { return "missing .DS_Store" }
+	if info.type != .Regular || info.size != i64(len(layout.store)) do return "invalid .DS_Store"
+	store := os.read_entire_file(file, context.temp_allocator) or { return "cannot read .DS_Store" }
+	if string(store) != string(layout.store) do return "the disk image changed .DS_Store"
+	if !finder_alias_matches(mount, layout.alias) do return "the Finder alias does not resolve to the mounted background"
+	return ""
+}

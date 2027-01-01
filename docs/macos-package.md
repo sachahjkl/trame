@@ -13,6 +13,30 @@ The command writes `My App.app` and `My App.dmg` to `-out`. The default director
 If either output exists, choose another directory. The command refuses to overwrite an existing output.
 Relative arguments resolve against the current directory.
 
+## Disk image background
+
+Finder displays the application and the Applications folder over a Graphite background.
+To use your own background, pass `-dmg-background:packaging/dmg-background.png` to `trame macos`.
+In the `package-darwin` action, set `dmg-background: packaging/dmg-background.png` under `with`.
+
+Use a 1360 × 820 pixel PNG. The Finder content area measures 680 × 410 points.
+Leave space for two 110-point icons centred at (175, 221) and (505, 221), with labels below.
+Finder draws the icons and labels. Include any arrow or instructions in the image.
+
+If your Formula tool stages its own disk image on macOS, call `trame:toolbox` directly:
+
+```formula
+why := toolbox.disk_image_background(image_dir, "packaging/dmg-background.png")
+if why != "" do return why
+```
+
+Use the staging directory that contains the app and the Applications link.
+The function writes `.background/install.tiff` with 1× and 2× representations.
+Omit the second argument to use Graphite. An invalid custom image stops packaging.
+The `trame macos` command also writes the Finder layout and checks the background alias during `-install-test`.
+
+## Check the executable
+
 The command runs `xcrun vtool -arch arm64 -show-build` on the executable inside the bundle.
 Its `platform` must be `MACOS` and its `minos` must match the deployment target, currently `13.0`.
 The SDK version can differ from the deployment target.

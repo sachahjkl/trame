@@ -66,6 +66,7 @@ and its memory, the views, the texts in the user's language.
 - [infrastructure/site-footer.md](infrastructure/site-footer.md): scope the origin credit and carry it across page variants.
 - [infrastructure/site-release.md](infrastructure/site-release.md): isolate the Pages release lookup from public download checks.
 - [infrastructure/prepare-release.md](infrastructure/prepare-release.md): keep the tag local until branch CI verifies the release commit.
+- [infrastructure/finder-layout.md](infrastructure/finder-layout.md): arrange the disk image and apply artwork supplied by the application.
 - [infrastructure/macos-update-publication.md](infrastructure/macos-update-publication.md): carry the verified disk image into the product's signed update feed.
 - [infrastructure/downloads.md](infrastructure/downloads.md): choose a desktop download without hiding the other files.
 - [infrastructure/third-party-notices.md](infrastructure/third-party-notices.md): match Cargo dependency graphs to the builds that share a notice file.
