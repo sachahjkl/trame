@@ -14,6 +14,9 @@ Command-Option-Return binding through the window queue. Control-Option-Return be
 Select the window's UI state before invoking its input filter. The filter reads the palette state
 outside a build. A zero-initialized app stops before either shortcut reaches its destination.
 Keep both orders of the model update and the command reply, and require the shell witness for each.
+Let the host adopt the probe model through the same path as a server snapshot. On macOS, the next frame
+discards a model whose control generation the host has never seen. Check the terminal write before the
+first focus request expires. Then require the last tab choice and reject any intermediate choice.
 Never print a terminal buffer or environment value. Keep the original time limit and cleanup checks.
 Only the application's own workflow can qualify the disk image for publication.
 

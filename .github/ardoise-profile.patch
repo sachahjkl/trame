@@ -112,6 +112,69 @@ index 62477e4e9e9e9b88d880d5c39b9dccc6dd8ed8f7..0d2943bb73caf6d1016c6884bacb0472
 @@ -1120 +1123 @@ conn_bootstrap :: proc(c: ^Conn, ctrl: ^rex.Control) {
 -		rex.control_call(ctrl, "session.create", `{"initial_windows":[{"layout":{"block":{"flavor":"com.superlogical.terminal.shell"}}}]}`, proc(user: rawptr, res, ec, _em: string) {
 +		rex.control_call(ctrl, "session.create", shell_session_payload("", shell_layout(c, "")), proc(user: rawptr, res, ec, _em: string) {
+diff --git a/src/connection_test.fm b/src/connection_test.fm
+index e25da1079099c0f7b84aa9e3451cb1360dcbe1d5..ceb3973b4e26b11462239461ca3085a974c5b16f 100644
+--- a/src/connection_test.fm
++++ b/src/connection_test.fm
+@@ -771 +771,6 @@ unanswered_focus_releases_only_the_latest_choice :: proc(t: ^testing.T) {
+-	Probe :: struct { requests: Request_Probe, write: proc(^rex.Transport, []u8) -> bool, waiting_for_reply: Atomic(bool) }
++	Probe :: struct {
++		requests: Request_Probe,
++		write:    proc(^rex.Transport, []u8) -> bool,
++		waiting_for_reply: Atomic(bool),
++		input_during_wait: bool,
++	}
+@@ -778 +783,10 @@ unanswered_focus_releases_only_the_latest_choice :: proc(t: ^testing.T) {
+-		if !probe.write(transport, bytes) || probe.requests.requests.count != 1 do return false
++		if !probe.write(transport, bytes) do return false
++		if probe.requests.requests.count == 2 {
++			// The first focus request is the first RPC on this control.
++			first_focus_request :: "1"
++			control := &probe.requests.control
++			sync.mutex_lock(&control.lock)
++			probe.input_during_wait = collections.has(&control.pending, first_focus_request)
++			sync.mutex_unlock(&control.lock)
++		}
++		if probe.requests.requests.count != 1 do return false
+@@ -785,0 +800 @@ unanswered_focus_releases_only_the_latest_choice :: proc(t: ^testing.T) {
++	identity := paste_identity_next()
+@@ -787 +802 @@ unanswered_focus_releases_only_the_latest_choice :: proc(t: ^testing.T) {
+-	conn.paste_connection.store(paste_identity_next(), .Release)
++	conn.paste_connection.store(identity, .Release)
+@@ -793,4 +808,10 @@ unanswered_focus_releases_only_the_latest_choice :: proc(t: ^testing.T) {
+-	sessions := [1]Session_M {{id = current, rex_id = "session:focus", tabs = tabs[:]}}
+-	model    := Model {sessions = sessions[:], connection = conn.paste_connection.load(.Acquire)}
+-	app.model, local.model, app.session = &model, &model, current
+-	defer { app.model, local.model = nil, nil }
++	sessions := [1]Session_M {{id = current, rex_id = "session:focus", active = tabs[0].id, rex_active = tabs[0].id, tabs = tabs[:]}}
++	model    := memory.new(Model, os.heap_allocator()) or { testing.expect(t, false, "allocate the Rex model"); return }
++	// Let the host adopt the model with its control generation before sending a focus request.
++	conn.serial += 1
++	model^       = {sessions = sessions[:], serial = conn.serial, connection = identity}
++	conn.model, app.session = model, current
++	defer { model_free(local.model); app.model, local.model = nil, nil }
++	session.wait_until(s, model, proc(s: ^session.Session, model: ^Model) -> bool {
++			return (^App)(s.user).model == model
++		}, "the host adopts the model for the probe control")
+@@ -800 +821 @@ unanswered_focus_releases_only_the_latest_choice :: proc(t: ^testing.T) {
+-	pending, found := collections.get(&conn.focus_pending, Focus_Key {current, model.connection})
++	pending, found := collections.get(&conn.focus_pending, Focus_Key {current, identity})
+@@ -805 +826 @@ unanswered_focus_releases_only_the_latest_choice :: proc(t: ^testing.T) {
+-	conn_input(conn, sessions[0].rex_id, "block:typing", "kept typing", conn.paste_connection.load(.Acquire))
++	conn_input(conn, sessions[0].rex_id, "block:typing", "kept typing", identity)
+@@ -807,0 +829,5 @@ unanswered_focus_releases_only_the_latest_choice :: proc(t: ^testing.T) {
++	requests := &probe.requests.requests
++	testing.expect(t, requests.count >= 1 && strings.contains(requests.data[0], `"window_id":"window:first"`),
++		"the probe received the first focus request")
++	testing.expect(t, requests.count == 2 && strings.contains(requests.data[1], `"data":"kept typing"`) && probe.input_during_wait,
++		"the probe received the terminal write while the first focus request was pending")
+@@ -811,4 +837,2 @@ unanswered_focus_releases_only_the_latest_choice :: proc(t: ^testing.T) {
+-	if !testing.expect_value(t, probe.requests.requests.count, 3) do return
+-	testing.expect(t, strings.contains(probe.requests.requests.data[0], "window:first"))
+-	testing.expect(t, strings.contains(probe.requests.requests.data[1], "kept typing"))
+-	testing.expect(t, strings.contains(probe.requests.requests.data[2], "window:latest"))
++	testing.expectf(t, requests.count == 3 && strings.contains(requests.data[2], `"window_id":"window:latest"`),
++		"only the latest queued focus request reaches the probe after the deadline (received {} requests)", requests.count)
 diff --git a/src/input_darwin_test.fm b/src/input_darwin_test.fm
 index 5bef4abe5fe0a0c7b7c787a08c181501066005d1..4e8cd0d29d54772f4b22144724bf2e0fc3b770db 100644
 --- a/src/input_darwin_test.fm
