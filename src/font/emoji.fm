@@ -1,13 +1,16 @@
 #module font
 
+#import "base:target"
+#import "../base"
+#import "../fsx"
 #import "std:strings"
 #import "std:sync"
 #import "std:memory"
 #import "std:os"
 
 // Built-in emoji: an emoji font the application hands to the package (`set_emoji_source`: bytes compiled in, or a path)
-// that draws the emoji characters no face of a cascade has, in place of the system's emoji font. It is loaded on the first
-// emoji character that needs it, never for ordinary text. With the COLR interpreter (Settings.color_engine = .Builtin) the
+// that draws the emoji characters no face of a cascade has, in place of the system's emoji font. The desktop interface
+// prepares it on a worker; tools load it on first use. With the COLR interpreter (Settings.color_engine = .Builtin) the
 // emoji are then the same on every platform and at every scale; with .System Direct2D draws them if it can.
 //
 // Which characters go to the emoji font: those drawn as emoji by default (Emoji_Presentation: faces, hands, regional
@@ -25,49 +28,95 @@ Emoji_Source :: struct {
 	path:   string, // heap, owned
 	data:   []byte, // compiled in: not owned
 	face:   Atomic(Font_Id), // atomic: the loaded face (0: none yet)
-	failed: Atomic(bool),
+	status: Atomic(Emoji_Status),
+	queued: Atomic(bool), // a window's job holds the claim until delivery or disposal
+	using test_hooks: Emoji_Test_Hooks,
+}
+
+@(private = "file") Emoji_Status :: enum u8 { Absent, Configured, Failed }
+
+#if FONT_FAILURE_HOOKS {
+	@(private) Emoji_Test_Hooks :: struct { before_open: proc(user: rawptr), test_user: rawptr }
+} else {
+	@(private) Emoji_Test_Hooks :: struct {}
 }
 
 // The emoji font: a font file read from `path`, or font `data` (compiled into the exe with #load: kept, never freed; it
-// wins over a path given with it). An empty path and no data take the emoji font away. Call it while nothing draws or shapes text.
+// wins over a path given with it). An empty path and no data take the emoji font away.
+// Set a different source only while nothing draws or shapes text with this State.
 set_emoji_source :: proc(s: ^State, path: string = "", data: []byte = nil) {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	e := &s.emoji
+	// A second window can apply the same preference while the shared face is in use.
+	if base.on_interface_thread() && e.status.load(.Acquire) != .Failed &&
+	e.path == path && raw_data(e.data) == raw_data(data) && len(e.data) == len(data) do return
 	sync.mutex_lock(&e.mu)
 	old := e.face.load(.Acquire)
 	e.face.store(0, .Release)
 	memory.free(e.path, context.allocator)
 	e.path = (strings.clone(path, context.allocator) or_else "")
 	e.data = data
-	e.failed.store(false, .Release)
+	e.status.store(e.path != "" || len(data) != 0 ? .Configured: .Absent, .Release)
 	sync.mutex_unlock(&e.mu)
 	if old != 0 { unload(s, old) }
 	words_clear(&s.words)
 }
 
-// The emoji face, loaded on first use and again when it was unloaded; 0 when there is none or it does not load.
+// The emoji face. The desktop interface only sees a published face; other callers can load it on demand.
 emoji_face :: proc(s: ^State) -> Font_Id {
 	e := &s.emoji
 	if f := e.face.load(.Acquire); f != 0 && valid(s, f) { return f }
-	if !s.ok do return 0
+	if !s.ok || !has_emoji_source(s) do return 0
+	#if target.OS != .Modus { if base.on_interface_thread() do return 0 }
 	sync.mutex_lock(&e.mu)
 	defer sync.mutex_unlock(&e.mu)
 	if f := e.face.load(.Acquire); f != 0 && valid(s, f) { return f }
-	if e.failed.load(.Acquire) || (e.path == "" && len(e.data) == 0) do return 0
+	if !has_emoji_source(s) do return 0
 	id: Font_Id
 	ok: bool
-	if len(e.data) > 0 { id, ok = load_embedded(s, e.data) } else { id, ok = load_from_file(s, e.path) }
-	if !ok { e.failed.store(true, .Release); return 0 }
+	#if FONT_FAILURE_HOOKS { if e.before_open != nil { e.before_open(e.test_user) } }
+	if len(e.data) > 0 {
+		id, ok = load_embedded(s, e.data)
+	} else {
+		#if target.OS == .Modus {
+			id, ok = load_from_file(s, e.path)
+		} else {
+			// A file face can defer reads until shaping or rasterisation. Give the backend owned bytes instead.
+			allocator := os.heap_allocator()
+			if data, read := fsx.read_all(e.path, allocator); read {
+				_ctx_1 := context; _ctx_1.allocator = allocator; context = _ctx_1
+				id, ok = load_from_memory(s, data)
+			}
+		}
+	}
+	if !ok { e.status.store(.Failed, .Release); return 0 }
 	e.face.store(id, .Release)
+	word_sources_changed(&s.words)
 	return id
 }
 
 // Whether an emoji source is set (without loading it).
 has_emoji_source :: proc(s: ^State) -> bool {
-	e := &s.emoji
-	sync.mutex_lock(&e.mu)
-	defer sync.mutex_unlock(&e.mu)
-	return !e.failed.load(.Acquire) && (e.path != "" || len(e.data) > 0)
+	return s.emoji.status.load(.Acquire) == .Configured
+}
+
+@(private, nonblocking)
+emoji_unprepared :: proc(s: ^State) -> bool {
+	return has_emoji_source(s) && !valid(s, s.emoji.face.load(.Acquire))
+}
+
+// Claim one preparation job for the shared font state. The caller must release the claim after delivery or disposal.
+@(nonblocking)
+emoji_preparation_claim :: proc(s: ^State) -> bool {
+	if !s.ok || !emoji_unprepared(s) do return false
+	_, claimed := s.emoji.queued.compare_exchange(false, true, .Acq_Rel, .Acquire)
+	return claimed
+}
+
+// Release the claim, even when the job did not run. A failed source will not ask for another job.
+@(nonblocking)
+emoji_preparation_release :: proc(s: ^State) {
+	s.emoji.queued.store(false, .Release)
 }
 
 // The emoji face if there is one and it has a glyph for `r`, else 0.
@@ -78,7 +127,7 @@ emoji_pick_for_shape :: proc(s: ^State, r: rune, $ready: bool, pending: ^bool) -
 		e := &s.emoji
 		id = e.face.load(.Acquire)
 		if !valid(s, id) {
-			pending^ ||= !e.failed.load(.Acquire) && (e.path != "" || len(e.data) > 0)
+			pending^ ||= has_emoji_source(s)
 			return 0
 		}
 	} else {

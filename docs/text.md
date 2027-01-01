@@ -365,7 +365,12 @@ the glyph at the requested pixel size on the CPU:
   Noto Color Emoji (`tools/trame emoji_board`) it is 0.3 to 0.7 / 255 at 16 to 64 px and 100 % to 175 %.
 
 **Built-in emoji** (`src/font/emoji.fm`): `set_emoji_source(s, path)` or `set_emoji_source(s, data = ...)` hands the package an
-emoji font (Wren ships Noto Color Emoji, `tools/trame fetch_emoji`). It loads on the first emoji that needs it. In shaping it
+emoji font (Wren ships Noto Color Emoji, `tools/trame fetch_emoji`). A desktop window prepares the source on a worker and
+shares the face with the other windows that use the same font state. The worker reads a file source into memory before
+the face becomes visible. Until then, text uses its ordinary fallback. A missing or unreadable source stays failed
+until the application sets a source again. Outside the interface, `emoji_face` can still load the face on demand.
+`emoji_preparation_claim` and `emoji_preparation_release` reserve and release the one worker request for a font state.
+The window holds that claim through delivery or disposal. In shaping, the emoji face
 takes the characters drawn as emoji by default (`Emoji_Presentation`, regional indicators), any emoji followed by U+FE0F or
 U+20E3 even when a face of the cascade has a text glyph, and it replaces the system's own color emoji font when a font
 stack names one; ZWJ sequences, modifiers, flags, keycaps and tag sequences stay in one face. U+FE0E asks for text, and

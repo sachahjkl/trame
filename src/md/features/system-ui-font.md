@@ -32,6 +32,20 @@ Workers can resolve the same request at the same time. Publication keeps one fac
 The face owns its path and coordinates. Explicit variation edits override selected axes and keep the other coordinates of the base instance.
 Resolve system font requests on a worker. Character fallback keeps its own selection and cache.
 
+## Application emoji source
+
+The shared font state owns the emoji face. A window asks the existing font workers to prepare an unresolved source once.
+The job borrows the font state until delivery or disposal. Other windows use the same face and preparation request.
+A failed source stays failed until the application sets a source again. A lost job releases its claim.
+
+Interface shaping only reads the published face, even through an exact measure or draw call.
+Until publication, the ordinary fallback can draw. Keep those shapes and widths out of the word caches.
+Publish file-backed emoji from owned bytes so the backend does not need the file during drawing.
+Advance the text source epoch on publication. Layout and paint caches then miss without freeing words on the worker.
+Tools outside the interface can still load the face on demand.
+Exercise the normal drawing path with the file open held on a worker. Use an offscreen Metal target on Apple Silicon.
+Metal has no software device. Use the software device for the other desktop backends.
+
 ## Face slot publication
 
 The face cache lock serializes writers and protects keys. Lookups by ID stay lock-free.

@@ -546,9 +546,20 @@ free_words :: proc(m: ^collections.Map(u64, ^Word)) {
 @(private) words_epochs: Atomic(u32)
 
 @(private)
+word_sources_changed :: proc(c: ^Word_Cache) {
+	epoch := (^Atomic(u32))(rawptr(&c.epoch))
+
+	for {
+		previous := epoch.load(.Acquire)
+		next     := words_epochs.add(1, .Acq_Rel) + 1
+		if _, changed := epoch.compare_exchange(previous, next, .Acq_Rel, .Acquire); changed do return
+	}
+}
+
+@(private)
 words_clear :: proc(c: ^Word_Cache) {
 	// A word shaped during the clear must miss in the next generation.
-	(^Atomic(u32))(rawptr(&c.epoch)).store(words_epochs.add(1, .Acq_Rel) + 1, .Release)
+	word_sources_changed(c)
 
 	for &sh in c.shards {
 		sync.rw_mutex_lock(&sh.mu)
@@ -557,7 +568,7 @@ words_clear :: proc(c: ^Word_Cache) {
 		sync.rw_mutex_unlock(&sh.mu)
 	}
 
-	(^Atomic(u32))(rawptr(&c.epoch)).store(words_epochs.add(1, .Acq_Rel) + 1, .Release)
+	word_sources_changed(c)
 }
 
 @(private)
@@ -718,7 +729,8 @@ word_width :: proc(s: ^State, id: Font_Id, size: f32, text: string, rtl, no_liga
 	h: u64
 	flags: u8
 	epoch := word_source_epoch(s)
-	if s.words.cap.load(.Relaxed) > 0 && len(text) <= L1_TEXT {
+	// A desktop frame can measure before the emoji worker publishes the face. Keep that width out of the exact cache.
+	if s.words.cap.load(.Relaxed) > 0 && len(text) <= L1_TEXT && !emoji_unprepared(s) {
 		h     = word_hash(id, size, rtl, no_liga, text)
 		flags = u8(rtl) | u8(no_liga) << 1
 		e     = &l1_words[h & (L1_SIZE - 1)]
@@ -752,7 +764,8 @@ word_width :: proc(s: ^State, id: Font_Id, size: f32, text: string, rtl, no_liga
 word_copy :: proc(s: ^State, id: Font_Id, size: f32, text: string, rtl, no_liga: bool, glyphs: ^collections.Array(Glyph_Pos), clusters: ^collections.Array(Cluster), $ready: bool, pending: ^bool) -> f32 {
 	_ctx_0 := context; _ctx_0.allocator = os.heap_allocator(); context = _ctx_0
 	#if !ready {
-		if s.words.cap.load(.Relaxed) != 0 {
+		// Exact worker shapes must never reuse the provisional glyphs of a frame.
+		if s.words.cap.load(.Relaxed) != 0 && !emoji_unprepared(s) {
 			h         := word_hash(id, size, rtl, no_liga, text)
 			sh        := &s.words.shards[h % SHARDS]
 			w, shared := word_get(s, sh, h, id, size, text, rtl, no_liga)
