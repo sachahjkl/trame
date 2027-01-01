@@ -14,7 +14,7 @@ Stop :: struct {
 }
 
 @(private)
-Server_Phase :: enum u8 { Accepting, Closing, Closed, Stopping }
+Server_Phase :: enum u32 { Accepting, Closing, Closed, Stopping }
 
 Server :: struct {
 	owner:      Owner,
@@ -23,7 +23,7 @@ Server :: struct {
 	user:       rawptr,
 	on_stop:    proc(user: rawptr),
 	allocator:  Allocator,
-	phase:      Atomic(Server_Phase),
+	phase:      sync.Futex,
 	completion: Atomic(^Stop),
 	started:    sync.Sema,
 	ok:         bool,
@@ -78,13 +78,25 @@ serve_create :: proc(owner: Owner, handler: Handler, checked: Checked_Handler, u
 // Request an end to admission without releasing the Owner's name or consuming the server.
 serve_closing_begin :: proc(s: ^Server) {
 	if s == nil do return
-	_, changed := s.phase.compare_exchange(.Accepting, .Closing, .Release, .Relaxed)
+	_, changed := s.phase.compare_exchange(u32(Server_Phase.Accepting), u32(Server_Phase.Closing), .Release, .Relaxed)
 	if changed do wake_ring(&s.wake)
 }
 
 // True publishes the final handler's writes. The server still owns the name.
 serve_closing_done :: proc(s: ^Server) -> bool {
-	return s == nil || s.phase.load(.Acquire) == .Closed
+	return s == nil || Server_Phase(s.phase.load(.Acquire)) == .Closed
+}
+
+// On a worker, wait for the last handler after serve_closing_begin. Nil returns immediately.
+// The server keeps the name. Finish every wait before calling serve_stop_begin.
+@(contract = "blocking")
+serve_closing_wait :: proc(s: ^Server) {
+	if s == nil do return
+	closing := u32(Server_Phase.Closing)
+
+	for s.phase.load(.Acquire) == closing {
+		sync.futex_wait(&s.phase, closing)
+	}
 }
 
 // Transfer the server to its own thread for shutdown. Keep stop alive until serve_stop_done returns true.
@@ -94,7 +106,7 @@ serve_stop_begin :: proc(s: ^Server, stop: ^Stop) {
 		stop.done.store(true, .Release)
 		return
 	}
-	s.phase.store(.Stopping, .Release)
+	s.phase.store(u32(Server_Phase.Stopping), .Release)
 	wake_ring(&s.wake)
 	// The server cannot close the wake handle or free s until the signal has returned.
 	s.completion.store(stop, .Release)
@@ -119,7 +131,7 @@ serve_stop :: proc(s: ^Server, allocator: Allocator = context.allocator) {
 
 @(private)
 accepting :: proc(s: ^Server) -> bool {
-	return s == nil || s.phase.load(.Acquire) == .Accepting
+	return s == nil || Server_Phase(s.phase.load(.Acquire)) == .Accepting
 }
 
 @(private = "file")
@@ -130,12 +142,13 @@ serve_main :: proc(data: rawptr) {
 	sync.sema_post(&s.started)
 
 	for {
-		phase := s.phase.load(.Acquire)
+		phase := Server_Phase(s.phase.load(.Acquire))
 		if phase == .Stopping do break
 		if phase == .Closing {
 			owner_closing(&s.owner)
 			// A stop during owner_closing must keep its priority.
-			_, _ = s.phase.compare_exchange(.Closing, .Closed, .Release, .Relaxed)
+			_, closed := s.phase.compare_exchange(u32(Server_Phase.Closing), u32(Server_Phase.Closed), .Release, .Relaxed)
+			if closed do sync.futex_broadcast(&s.phase)
 			continue
 		}
 		serve_wait(s, s.ok && phase == .Accepting)

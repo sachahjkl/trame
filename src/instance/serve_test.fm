@@ -138,6 +138,8 @@ closing_publishes_an_acknowledged_launch_and_keeps_the_name :: proc(t: ^testing.
 	serve_closing_begin(server)
 	serve_closing_begin(server)
 	if !testing.expect(t, wait_for_test_closing(server, 2 * time.Second)) do return
+	serve_closing_wait(server)
+	serve_closing_wait(server)
 	testing.expect_value(t, got.count, 1)
 	testing.expect_value(t, string(got.text[:got.n]), message)
 	testing.expect(t, !running(options), "the endpoint is gone before the lock is released")
@@ -171,6 +173,76 @@ closing_publishes_an_acknowledged_launch_and_keeps_the_name :: proc(t: ^testing.
 Closing_Send :: struct {
 	options: Instance_Options,
 	outcome: Outcome,
+}
+
+@(test)
+closing_wait_accepts_nil :: proc(t: ^testing.T) {
+	serve_closing_wait(nil)
+	serve_closing_wait(nil)
+	testing.expect(t, serve_closing_done(nil))
+}
+
+@(private = "file")
+Closing_Wait_Probe :: struct {
+	server:      ^Server,
+	admitted:    sync.Sema,
+	release:     sync.Sema,
+	waiting:     sync.Sema,
+	done:        sync.Sema,
+	published:   Atomic(bool),
+	saw_request: bool,
+}
+
+@(test)
+closing_wait_waits_for_an_admitted_handler :: proc(t: ^testing.T) {
+	// Give each thread time to run on a loaded test host. The sender also waits for the reply.
+	test_limit :: 2 * time.Second
+	client_wait_milliseconds :: 3000
+	// Detect an early return while the admitted handler is still held at the gate.
+	early_return_limit :: 100 * time.Millisecond
+	name    := fmt.temp("tk.instance.close-wait.{}", i64(time.instant_to_unix_nanoseconds(time.instant_now())))
+	options := Instance_Options {.name, wait_ms = client_wait_milliseconds}
+	outcome, owner := acquire(options, nil)
+	if !testing.expect_value(t, outcome, Outcome.First) do return
+	probe: Closing_Wait_Probe
+	probe.server = serve_start_checked(owner, proc(user: rawptr, _: []byte) -> bool {
+			p := (^Closing_Wait_Probe)(user)
+			sync.sema_post(&p.admitted)
+			if !sync.sema_wait_with_timeout(&p.release, test_limit) do return false
+			p.published.store(true, .Relaxed)
+			return true
+		}, &probe)
+	if !testing.expect(t, probe.server != nil) do return
+	defer serve_stop(probe.server)
+	sender := Closing_Send {.options}
+	send_thread := threads.create_and_start_with_data(&sender, proc(user: rawptr) {
+			s        := (^Closing_Send)(user)
+			s.outcome = send(s.options, transmute([]u8) string("last launch"))
+		})
+	if !testing.expect(t, send_thread != nil) do return
+	defer threads.destroy(send_thread)
+	if !testing.expect(t, sync.sema_wait_with_timeout(&probe.admitted, test_limit), "the handler entered") do return
+	serve_closing_begin(probe.server)
+
+	wait_thread := threads.create_and_start_with_data(&probe, proc(user: rawptr) {
+			p := (^Closing_Wait_Probe)(user)
+			sync.sema_post(&p.waiting)
+			serve_closing_wait(p.server)
+			p.saw_request = p.published.load(.Relaxed)
+			sync.sema_post(&p.done)
+		})
+	if !testing.expect(t, wait_thread != nil) do return
+	defer threads.destroy(wait_thread)
+	waiting        := sync.sema_wait_with_timeout(&probe.waiting, test_limit)
+	returned_early := waiting && sync.sema_wait_with_timeout(&probe.done, early_return_limit)
+	sync.sema_post(&probe.release)
+	if !testing.expect(t, waiting, "the worker reached the wait") do return
+	if !testing.expect(t, !returned_early, "the wait must hold until the handler publishes the request") do return
+	// A stuck worker still borrows the server, so it is unsafe to stop the server on timeout.
+	if !sync.sema_wait_with_timeout(&probe.done, test_limit) do testing.fail_now(t, "closing did not wake the worker")
+	testing.expect(t, probe.saw_request, "the worker sees the published request")
+	if !testing.expect(t, threads.join(send_thread)) do return
+	testing.expect_value(t, sender.outcome, Outcome.Forwarded)
 }
 
 @(private = "file")

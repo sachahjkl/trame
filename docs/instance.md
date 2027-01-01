@@ -116,8 +116,15 @@ Formula's self-cleaning thread releases its private runtime resources as it exit
 3. If it returns true, drain the launches already handed to your handler. Include them in the final save.
 4. After the save, call `serve_stop_begin(server, &stop)` to release the name and run the stop hook.
 
+On a worker, use `serve_closing_wait(server)` after `serve_closing_begin` in place of polling.
+It waits for closing to complete. It returns immediately for a nil server or completed closing.
+You can call it again before the final stop. Keep the server live until every wait returns.
+Then drain the published launches before calling `serve_stop_begin`.
+Do not wait from the interface thread, from the server thread or while holding a resource the handler needs.
+
 Closing interrupts a partial connection. An active handler can finish and send its reply before closing completes.
-A true closing result publishes all handler writes. The server still owns the name, so later launches can wait according to `wait_ms`.
+Both a true result from `serve_closing_done` and the return of `serve_closing_wait` publish all handler writes.
+The server still owns the name, so later launches can wait according to `wait_ms`.
 Keep the server until the final stop consumes it. A nil server counts as already closed.
 If no final save needs the lock, stop directly, including during closing.
 
