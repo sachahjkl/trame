@@ -707,7 +707,9 @@ On Linux, run `./build/trame coordinate <tag> <checkout>... --prepare` to test s
 The command prints the directory of the staged clones after all checks pass. It leaves the source checkouts unchanged.
 Each application gets a private runtime directory under `/tmp`. The short path leaves room for Unix socket names in deeply nested checkouts.
 
-Run `./build/trame suite` from Trame to compare the twelve sibling checkouts with the nearest local Trame release.
+### Consumer checks
+
+Run `./build/trame suite` to compare the siblings in `tests/downstream/suite.txt` with the nearest local Trame release.
 Pass folders to inspect a subset: `./build/trame suite ../tower ../classeur`.
 The columns show the Trame lock, the actual `ext/trame` checkout and the Formula lock. Comparisons use full revisions.
 For each Formula vendor input, read its source, version, copy state, full commit and BLAKE3 fingerprint.
@@ -719,21 +721,38 @@ If the application also has a Nix lock, the report checks its Trame and Formula 
 If both a checkout and a vendored copy supply Trame, the report flags both owners.
 The command works offline. A difference or unreadable input returns a failure. A match does not imply passing tests.
 
-Run `./build/trame downstream` from Trame to test Classeur and Tower in sequence.
-For one application, run `./build/trame downstream classeur` or `./build/trame downstream tower`.
+Run `./build/trame downstream` to test every application in `tests/downstream/release.txt` in order.
+Both lists take one sibling name per line. Use ASCII letters, digits, underscores and hyphens.
+Do not start a name with a hyphen. Missing lists, empty lists and duplicate names fail validation.
+For one application, run `./build/trame downstream my-app`. This replaces the default selection.
 The command tests the committed HEAD of each sibling checkout, including local commits.
 It clones the application and Trame into a temporary directory, builds the application tool and runs its test command.
 The full check never rewrites application sources.
-On Linux, the application shell uses the candidate as its Nix input. The first run can download dependencies.
+On Linux, if the application has a flake, its development shell uses the candidate as its Trame input.
+Otherwise the check uses the current environment. The first run can download dependencies.
 Each result identifies both commits, the tested application tree, the Formula pin, the target and the check.
 If a test fails or a selected commit changes during the run, the command rejects the results.
 The release command tests the exact Trame commit that passed CI and Pages.
 
-GitHub CI checks pinned commits with `./build/trame downstream tower --build-only` and the equivalent Classeur command.
-On Linux x86-64, use `./build/trame downstream tower@ci --build-only` to apply the reviewed Tower patch in
-`tests/downstream/tower.patch`. For Classeur, use `classeur@ci`. The patch must name the application, the exact base
-commit, the target and the expected Git tree. The tool permits changes only to existing update API call sites in the
-listed application source files. It prints the staged diff and verifies the tree before and after the test.
+By default, Trame builds the single tracked `tools/*tool/main.fm` and runs its `test` command.
+For a custom build, commit `application/tools/trame_check/main.fm` in the application repository. This program takes precedence.
+Initialize the source submodules locally. Trame copies them at their recorded revisions and builds the program
+with the candidate's `trame` and `vendor` collections. It runs from the isolated application root.
+The first argument selects the check. The second gives the absolute candidate path.
+
+| Mode | Caller |
+| --- | --- |
+| `test` | Full downstream check or command migration with `--apply` |
+| `build-only` | `downstream my-app --build-only` |
+| `coordinate` | Build and test inside the locked shell with the compiler in `FORMULA_BIN` |
+| `views` | Validate a view migration before applying it |
+
+Exit with a nonzero status to stop validation.
+
+On Linux x86-64, run `./build/trame downstream my-app@ci --build-only` to test `my-app.patch` in `tests/downstream/`.
+List the exact paths in the adjacent `my-app.scope` in Git diff order, one per line with a final newline.
+The patch must name the application, the exact base commit, the target and the expected Git tree.
+Only modifications to existing regular files are allowed. The command prints the staged diff and verifies the tree before and after the test.
 To update a candidate, stage its changes in a disposable clone of the exact base commit. Read the tree with
 `git write-tree`. Put this staged diff after the header:
 
@@ -743,7 +762,7 @@ git diff --cached --binary --full-index --no-ext-diff --no-textconv --no-renames
 ```
 
 This mode compiles the application tests and runs each tool's fast checks. The release command rejects CI candidates
-and runs both full suites locally. Remove a candidate when CI selects a published application commit with its changes.
+and runs the full release list locally. Remove the patch and scope when CI uses a published commit with those changes.
 
 A tool's other commands call them (`live` builds with `program_build(build_options())`), and `release.commands` takes
 the check: `check = proc() -> cli.Exit { return toolbox.ended(toolbox.program_check(build_options())) }`.

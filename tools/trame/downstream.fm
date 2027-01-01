@@ -4,6 +4,7 @@
 fmt :: #import "std:format"
 #import "std:collections"
 git :: #import "std:net/git"
+#import "std:memory"
 #import "std:os"
 #import "std:path"
 #import "std:strings"
@@ -38,12 +39,12 @@ downstream_test :: proc(root, name, expected, toolkit, compiler: string, build_o
 	if with_candidate {
 		source := join({root, "tests", "downstream", fmt.temp("{}.patch", name)})
 		text   := read_text(source) or { return fmt.temp("cannot read {}", source) }
-		expected_tree, problem := downstream_apply_candidate(app, join({tmp, "candidate.patch"}), name, revision, text)
+		expected_tree, problem := downstream_apply_candidate(root, app, join({tmp, "candidate.patch"}), name, revision, text)
 		if problem != "" do return problem
 		tree = expected_tree
 	}
 	if !os.write_standard_output(fmt.temp("Application tree {}\n", tree)) do return "cannot report the application tree"
-	result := downstream_build_test(app, kit, name, pair, build_only)
+	result := downstream_build_test(app, kit, name, pair, build_only, source = join({path.parent(root), name}))
 	if why := downstream_verify_tree(app, revision, tree); why != "" do return why
 	if migration_head(root) != candidate || migration_head(kit) != candidate || !migration_clean(kit) {
 		return "Trame changed during testing"
@@ -100,25 +101,52 @@ downstream_candidate_header :: proc(text, name, revision: string) -> (tree, patc
 	return
 }
 
+@(private)
+downstream_scope :: proc(root, name: string) -> ([]string, bool) {
+	if !consumer_name_valid(name) do return nil, false
+	source := join({root, "tests", "downstream", fmt.temp("{}.scope", name)})
+	text   := read_text(source) or { return nil, false }
+	if !strings.has_suffix(text, "\n") do return nil, false
+	files := strings.split(text[:len(text) - 1], "\n", context.temp_allocator) or { return nil, false }
+	if len(files) == 0 do return nil, false
+
+	for file, i in files {
+		if file == "" || i > 0 && file <= files[i - 1] do return nil, false
+		parts := strings.split(file, "/", context.temp_allocator) or { return nil, false }
+
+		for part in parts {
+			if part == "" || part == "." || part == ".." do return nil, false
+
+			for c in transmute([]u8) part {
+				if c <= ' ' || c > '~' || c == '\\' || c == ':' do return nil, false
+			}
+		}
+	}
+
+	return files, true
+}
+
 // Each raw entry has both file modes, the change kind and a NUL-delimited path.
 @(private)
-downstream_candidate_scope :: proc(raw, name: string) -> bool {
+downstream_candidate_scope :: proc(raw: string, files: []string) -> bool {
 	fields := strings.split(raw, "\x00", context.temp_allocator) or { return false }
-	if len(fields) < 3 || len(fields) % 2 == 0 || fields[len(fields) - 1] != "" do return false
+	if len(files) == 0 || len(fields) != 2 * len(files) + 1 || fields[len(fields) - 1] != "" do return false
 
-	for index := 0; index + 1 < len(fields); index += 2 {
-		change, file := fields[index], fields[index + 1]
+	for file, i in files {
+		change := fields[2 * i]
 		if !strings.has_prefix(change, ":100644 100644 ") || !strings.has_suffix(change, " M") do return false
-		if file != "src/updates.fm" && (name != "tower" || file != "src/live_update.fm") do return false
+		if fields[2 * i + 1] != file do return false
 	}
 
 	return true
 }
 
 @(private)
-downstream_apply_candidate :: proc(app, patch_file, name, revision, text: string) -> (tree, problem: string) {
+downstream_apply_candidate :: proc(root, app, patch_file, name, revision, text: string) -> (tree, problem: string) {
 	tree, patch, problem := downstream_candidate_header(text, name, revision)
 	if problem != "" do return "", problem
+	files, ok := downstream_scope(root, name)
+	if !ok do return "", "missing or invalid candidate scope"
 	if migration_head(app) != revision do return "", "candidate base does not match the checked-out application"
 	// Apply the same bytes we validated, only inside this disposable checkout.
 	if os.write_entire_file(patch_file, transmute([]u8) patch) != .None do return "", "cannot copy the candidate diff"
@@ -127,7 +155,7 @@ downstream_apply_candidate :: proc(app, patch_file, name, revision, text: string
 		return "", "cannot apply the candidate diff to the disposable index"
 	}
 	raw, code := toolbox.capture({"git", "diff", "--cached", "--raw", "--no-renames", "-z", "HEAD", "--"}, run)
-	if code != 0 || !downstream_candidate_scope(raw, name) do return "", "candidate changes files outside the update API scope"
+	if code != 0 || !downstream_candidate_scope(raw, files) do return "", "candidate changes do not match the approved files"
 	if why := downstream_index_error(run, tree); why != "" do return "", why
 	diff, status := toolbox.capture({"git", "diff", "--cached", "--binary", "--full-index", "--no-ext-diff",
 			"--no-textconv", "--no-renames", "--no-color", "--src-prefix=a/", "--dst-prefix=b/", "--diff-algorithm=myers",
@@ -142,38 +170,35 @@ downstream_apply_candidate :: proc(app, patch_file, name, revision, text: string
 }
 
 downstream_build_test :: proc(app, kit, name, pair: string, build_only: bool = false,
-	locked_shell: []string = nil, compiler_bin: string = "formula", env: []string = nil,
+	locked_shell: []string = nil, compiler_bin: string = "formula", env: []string = nil, source: string = "",
 ) -> string {
-	tool := fmt.temp("{}tool", name)
-	pkg  := join({app, "tools", tool})
-	if len(locked_shell) > 0 {
-		pkg  = downstream_tool(app) or { return "expected one application tool in tools/*tool or src/tools/wrentool" }
-		tool = path.base_name(pkg)
-	}
-	exe := join({app, "build", fmt.temp("{}{}", tool, toolbox.EXE_SUFFIX)})
+	pkg := downstream_tool(app) or { return fmt.temp("{}: {}", name, CONSUMER_TOOL_ERROR) }
 	if os.make_directory_all(join({ app, "build" })) != .None { return "cannot create the application build directory" }
-	run  := toolbox.Run_Options {dir = app, echo = true, .env}
+	run   := toolbox.Run_Options {dir = app, echo = true, .env}
+	shell := locked_shell
+	#if target.OS != .Windows {
+		if len(shell) == 0 && os.exists(join({ app, "flake.nix" })) {
+			shell = []string {"nix", "develop", "--no-write-lock-file", "--override-input", "trame", fmt.temp("path:{}", kit), "-c"}
+		}
+	}
+	if pkg == CONSUMER_ADAPTER {
+		mode := build_only ?"build-only": "test"
+		if len(locked_shell) > 0 { mode = "coordinate" }
+		return consumer_check(kit, source, mode, run, shell, compiler_bin)
+	}
+	exe  := join({app, "build", fmt.temp("{}{}", path.base_name(pkg), toolbox.EXE_SUFFIX)})
 	opts := toolbox.Formula_Build_Options {.pkg, out = exe, root = kit, collections = toolbox.toolkit_collections(kit)}
 	if len(locked_shell) > 0 {
-		if tool == "wrentool" { return test_wren_views(kit, exe, run, locked_shell, compiler_bin) }
 		if !downstream_build_locked(opts, run, locked_shell, compiler_bin) { return fmt.temp("{}: tool build failed", pair) }
 		if !downstream_run_locked(locked_shell, { exe, "build" }, run) { return fmt.temp("{}: application build failed", pair) }
 		if !downstream_run_locked(locked_shell, { exe, "test" }, run) { return fmt.temp("{}: tests failed", pair) }
 		return ""
 	}
 	if !toolbox.formula_build_exe(opts, run) { return fmt.temp("{}: tool build failed", pair) }
-	command := []string { exe, "test", "--build-only" } #if target.OS == .Windows else
-	[]string {"nix", "develop", "--no-write-lock-file", "--override-input", "trame", fmt.temp("path:{}", kit), "-c", exe, "test", "--build-only"}
+	command := []string {exe, "test", "--build-only"}
 	if !build_only { command = command[:len(command) - 1] }
-	if !toolbox.run(command, { dir = app, echo = true }) { return fmt.temp("{}: tests failed", pair) }
+	if !downstream_run_locked(shell, command, run) { return fmt.temp("{}: tests failed", pair) }
 	return ""
-}
-
-downstream_tool :: proc(app: string) -> (string, bool) {
-	tools, code := toolbox.capture({"git", "ls-files", "--", "tools/*tool/main.fm", "src/tools/wrentool/main.fm"}, {dir = app})
-	file        := strings.trim_space(tools)
-	if code != 0 || file == "" || strings.contains(file, "\n") do return "", false
-	return path.parent(file), true
 }
 
 downstream_run_locked :: proc(shell, command: []string, run: toolbox.Run_Options) -> bool {
@@ -194,17 +219,25 @@ downstream_build_locked :: proc(options: toolbox.Formula_Build_Options, run: too
 }
 
 run_downstream :: proc(args: []string) -> string {
+	build_only := false
+
+	for arg in args {
+		if !strings.has_prefix(arg, "-") do continue
+		if arg != "--build-only" || build_only do return "expected a sibling name and optional --build-only"
+		build_only = true
+	}
+
 	if why := migration_git_environment(); why != "" do return why
 	root       := toolkit_root()
 	head, code := toolbox.capture({"git", "rev-parse", "HEAD"}, {dir = root})
 	if code != 0 do return "cannot read Trame HEAD"
-	return downstream_check(root, strings.trim_space(head), toolbox.plain_args(args), build_only = toolbox.has_flag(args, "-build-only"))
+	return downstream_check(root, strings.trim_space(head), toolbox.plain_args(args), build_only)
 }
 
 @(private)
 downstream_selection :: proc(consumers: []string, build_only: bool) -> (app: string, with_candidate: bool, problem: string) {
 	if len(consumers) == 0 do return "", false, ""
-	if len(consumers) != 1 do return "", false, "expected tower or classeur"
+	if len(consumers) != 1 do return "", false, "expected one sibling name"
 	name := consumers[0]
 	with_candidate = strings.has_suffix(name, "@ci")
 	if with_candidate {
@@ -214,7 +247,7 @@ downstream_selection :: proc(consumers: []string, build_only: bool) -> (app: str
 		}
 		name = name[:len(name) - len("@ci")]
 	}
-	if name != "classeur" && name != "tower" do return "", false, "expected tower or classeur"
+	if !consumer_name_valid(name) do return "", false, "invalid sibling name"
 	return name, with_candidate, ""
 }
 
@@ -225,15 +258,16 @@ downstream_check :: proc(root, toolkit: string, consumers: []string, build_only:
 	lock, lock_code  := toolbox.capture({"git", "show", fmt.temp("{}:flake.lock", toolkit)}, {dir = root})
 	compiler, pinned := toolbox.flake_pin(lock, "formula")
 	if lock_code != 0 || !pinned do return "no Formula pin in the candidate"
-	supported := ["classeur", "tower"]
-	apps      := supported[:]
-	if selected != "" {
-		supported[0] = selected
-		apps         = supported[:1]
+	apps := []string {selected}
+	if selected == "" {
+		apps, problem = consumer_names(root, "release")
+		if problem != "" do return problem
+		if len(apps) == 0 do return "empty release consumer list"
 	}
-	revisions: [2]string
+	revisions := memory.make_slice(string, len(apps), context.temp_allocator) or { return "cannot allocate consumer revisions" }
 
 	for name, i in apps {
+		if !consumer_name_valid(name) do return "invalid release sibling name"
 		head, code := toolbox.capture({"git", "rev-parse", "HEAD"}, {dir = join({path.parent(root), name})})
 		if code != 0 { return fmt.temp("cannot read {} HEAD", name) }
 		revisions[i] = strings.trim_space(head)

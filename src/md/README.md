@@ -100,6 +100,10 @@ and its memory, the views, the texts in the user's language.
 
 - [features/late-draw.md](features/late-draw.md): reading ready data at recording close while keeping the box's paint order.
 
+- [infrastructure/consumers.md](infrastructure/consumers.md): choose default checkouts without embedding application names in the tool.
+- [infrastructure/downstream-candidates.md](infrastructure/downstream-candidates.md): limit candidate patches to reviewed files.
+- [infrastructure/command-matching.md](infrastructure/command-matching.md): match command edits to the checked application catalogue.
+- [infrastructure/consumer-check.md](infrastructure/consumer-check.md): let applications own their validation steps.
 - [infrastructure/pins.md](infrastructure/pins.md): one reviewed change for the application gitlink and Nix inputs.
 - [infrastructure/vendor-bindings.md](infrastructure/vendor-bindings.md): reproduce the Vulkan and Direct3D helper names without changing the foreign ABI.
 - [infrastructure/zip-writing.md](infrastructure/zip-writing.md): per-file compression policy for ZIP writing.

@@ -1,0 +1,74 @@
+#module trame
+
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:path"
+#import "std:strings"
+toolbox :: #import "../../src/toolbox"
+
+CONSUMER_ADAPTER :: "tools/trame_check"
+CONSUMER_TOOL_ERROR :: "expected tracked tools/trame_check/main.fm or one tools/*tool/main.fm"
+
+downstream_tool :: proc(app: string) -> (string, bool) {
+	list, code := toolbox.capture({"git", "ls-files", "-z", "--format=%(objectmode)%x09%(path)", "--",
+			CONSUMER_ADAPTER + "/main.fm", ":(glob)tools/*tool/main.fm"}, {dir = app})
+	if code != 0 do return "", false
+	files := strings.split(list, "\x00", context.temp_allocator) or { return "", false }
+	tool  := ""
+	count := 0
+
+	for entry in files {
+		if entry == "" do continue
+		tab := strings.index(entry, "\t")
+		if tab <= 0 || tab + 1 >= len(entry) do return "", false
+		mode, file := entry[:tab], entry[tab + 1:]
+		regular    := mode == "100644" || mode == "100755"
+		if file == CONSUMER_ADAPTER + "/main.fm" {
+			if !regular do return "", false
+			return CONSUMER_ADAPTER, true
+		}
+		count += 1
+		if regular { tool = path.parent(file) }
+	}
+
+	return tool, count == 1 && tool != ""
+}
+
+// Prepared clones must keep their objects when the source checkout disappears.
+consumer_modules :: proc(app, source: string, candidate: bool) -> string {
+	list, code := toolbox.capture({"git", "ls-tree", "-rz", "HEAD"}, {dir = app})
+	if code != 0 do return "cannot list application submodules"
+	entries := strings.split(list, "\x00", context.temp_allocator) or { return "cannot read application submodules" }
+	prefix :: "160000 commit "
+
+	for entry in entries {
+		if !strings.has_prefix(entry, prefix) do continue
+		tab := strings.index(entry, "\t")
+		if tab <= len(prefix) || tab + 1 >= len(entry) do return "invalid application gitlink"
+		pin, module := entry[len(prefix):tab], entry[tab + 1:]
+		if candidate && module == "ext/trame" do continue
+		local := join({source, module})
+		if !path.is_absolute(source) || !os.exists(join({ local, ".git" })) {
+			return fmt.temp("initialize the source submodule {}", module)
+		}
+		run := toolbox.Run_Options {dir = join({app, module})}
+		if !toolbox.run({ "git", "-c", "protocol.allow=never", "-c", "protocol.file.allow=always", "clone", "--quiet",
+				"--local", "--no-hardlinks", "--no-checkout", "--", local, module}, {dir = app}) ||
+		!toolbox.run({"git", "-c", "protocol.allow=never", "checkout", "--quiet", "--detach", pin}, run) ||
+		migration_head(run.dir) != pin {
+			return fmt.temp("cannot check out {} at {}", module, pin)
+		}
+	}
+
+	return ""
+}
+
+consumer_check :: proc(root, source, mode: string, run: toolbox.Run_Options, shell: []string = nil, compiler_bin: string = "formula") -> string {
+	if !path.is_absolute(root) do return "expected an absolute Trame root"
+	if why := consumer_modules(run.dir, source, mode != "views"); why != "" do return why
+	exe  := join({run.dir, "build", "trame_check" + toolbox.EXE_SUFFIX})
+	opts := toolbox.Formula_Build_Options {pkg = CONSUMER_ADAPTER, .root, out = exe, collections = toolbox.toolkit_collections(root)}
+	if !downstream_build_locked(opts, run, shell, compiler_bin) do return "cannot build tools/trame_check"
+	if !downstream_run_locked(shell, { exe, mode, root }, run) do return fmt.temp("trame_check {} failed", mode)
+	return ""
+}

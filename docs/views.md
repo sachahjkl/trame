@@ -206,16 +206,7 @@ Use a clean application clone. Staged, unstaged and untracked changes block appl
 For a standard application, Trame checks the migrated `src` package in a temporary clone. It builds the single application tool
 under `tools/*tool/main.fm` and runs its `test` command with `TRAME` set to the current toolkit.
 
-**Wren.** Initialize `ext/trame` and `ext/lexbor` at Wren's recorded revisions before `--apply`.
-Use Wren's development shell with Formula, Cargo, CMake, a C compiler, LLD and Wren's JavaScript engine toolchain.
-Use the Rust version in Wren's flake. Wasmtime 49 requires Rust 1.96 or later.
-Allow access to dependency downloads on a cold build. Trame clones both local submodules at their
-recorded revisions for native dependencies and pin checks. It builds Wren's `wrentool` and
-`test_all` with `wb=src` and the candidate Trame collections. It sets `WREN_TOOLKIT` to that candidate.
-The clone runs `wrentool build deps`, then `test_all -Quick -NoCache` for package checks and tests.
-If the dependency build fails or `build/js/wren_js.wasm` is missing or empty, validation stops before testing.
-
-From Trame's root on Linux, run `nix develop ../wren -c ./build/trame migrate views ../wren --apply`.
+For custom builds, supply a [consumer check](toolbox.md#consumer-checks). Trame runs it in `views` mode.
 
 For other layouts, use the CI function below with the application's own checks.
 

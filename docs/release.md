@@ -35,7 +35,7 @@ It covers the Linux profile only. Counts cannot distinguish different tests with
 ## Coordinate consumer pins
 
 Run this Linux command from the Trame checkout. Give it a local release tag.
-Omit the checkout paths to check all twelve sibling applications listed by `trame suite`.
+Omit the checkout paths to check the sibling applications in `tests/downstream/suite.txt`.
 
 ```sh
 ./build/trame coordinate v0.424.0 ../classeur ../tower
@@ -51,7 +51,7 @@ Use consumers with a Trame gitlink, a commit-pinned Trame GitHub URL and a Nix f
 A direct Formula input must use a commit-pinned Formula GitHub URL when its revision needs to change.
 For a `follows` edge or inherited Formula input, Nix resolves the existing input graph.
 A graph that resolves a different Formula revision fails the check. Formula vendor manifests are outside this migration.
-For Wren, initialize `ext/lexbor` in the source checkout first. Its batch check runs the browser's quick suites.
+For [custom checks](toolbox.md#consumer-checks), initialize the application's submodules locally first.
 
 Preview discards the clones after verification. If you request `--prepare`, the command keeps the verified clones in
 one `build/coordinate-*` directory. Only a passing batch produces that directory. Review each clone with
@@ -131,7 +131,7 @@ with `notes`' output (classeur's and papier's `.github/workflows/release.yml`).
 2. the version: `version_next(last, asked)`, `last` the highest tag `v<x.y.z>` (or `Publish.floor`, the sources' version, when
    no tag says more); `asked` is `patch`, `minor`, `major` or an exact `x.y.z`, which must come after `last`;
 3. If set, `Publish.check(head, user)` checks the candidate on each attempt. An error stops publication without a reset.
-   The writer only runs if HEAD and the clean checkout still match. Trame checks CI, Pages, Classeur and Tower.
+   The writer only runs if HEAD and the clean checkout still match. Trame checks CI, Pages and every application in `tests/downstream/release.txt`.
    `Publish.write(version)` writes the release's files and gives the paths to commit and the subject (the checkout is reset
    when it fails);
 4. a commit, the annotated tag `v<version>`, then `git push --atomic origin HEAD:refs/heads/master refs/tags/v<version>`.

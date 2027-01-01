@@ -28,7 +28,7 @@ On Windows it needs nothing beyond Formula's standard library, the vendored bind
     ./build.sh todo -debug
 
 `build.bat` and `./build.sh` build `tools/trame` (`formula build --emit obj --collection trame=src --collection vendor=vendor tools/trame`) and run `trame build`. Every other step is a command of `./build/trame`: `ci`, `desktop_tests`,
-`release`, `cdp`, `screenshots`, `site_build`, `doc_check`... (the head of `tools/trame/main.fm`). On Linux, `nix develop` provides the pinned Formula compiler and build tools (`flake.nix`).
+`release`, `cdp`, `screenshots`, `site_build`, `doc_check`... Run `./build/trame help` for the full list. On Linux, `nix develop` provides the pinned Formula compiler and build tools (`flake.nix`).
 
 Needs the Formula compiler (pinned in `flake.nix`) and, on Windows 10+, MSVC (Visual Studio or its Build Tools) and `lld-link`. **Linux**
 (X11 and Wayland, Vulkan, text by the native backend: Fontations, HarfRust, ICU4X, fonts from

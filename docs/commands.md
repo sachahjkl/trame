@@ -523,10 +523,9 @@ The tool converts old view registrations before Formula resolves the commands. T
 All three modes use disposable clones. They check the revisions again and require an empty second pass.
 They discard the clones and leave both source checkouts untouched. A changed revision invalidates the result.
 
-The command finishes specific ports that already have a `ui.Command_Set`. Tower's Statistics button uses
-the declared `session.stats` ID, dynamic figures and queued callback. The key route keeps the keymap guard.
-The palette passes the original choice, including the source and form values. Classeur keeps direct dispatch
-for numbered tabs. Its Inspector shortcut drops the extra Space read only for the verified toolkit implementation.
+The migration matches the toolbar command ID, handler and checked state against the application's `ui.Command_Set`.
+It preserves the keymap guard and the original palette choice, including the source and form values.
+It removes a redundant Space read only when the command and toolkit implementation match.
 
 The migration reads every checked source in the application's root module on the current system.
 It resolves import aliases, local bindings, callbacks and command IDs in the Formula checker.
