@@ -18,7 +18,6 @@ MACOS_RESOURCES :: "Contents/Resources"
 MACOS_INFO :: "Contents/Info.plist"
 MACOS_ICON :: "AppIcon.icns"
 MACOS_APPLICATIONS :: "/Applications"
-MACOS_APPLICATIONS_LINK :: "Applications"
 MACOS_IMAGE_FORMAT :: "UDZO" // Compressed read-only images include a checksum for hdiutil verify.
 MACOS_IMAGE_FILESYSTEM :: "HFS+" // Finder reads HFS+ images and preserves the Applications symlink.
 MACOS_EXECUTABLE_MODE :: os.Permissions_Default_File | os.Permissions {.Execute_User, .Execute_Group, .Execute_Other}
@@ -30,6 +29,7 @@ MacOS_Package :: struct {
 	id:         string,
 	version:    string,
 	icon:       string,
+	dmg_background: string,
 	documents:  string,
 	resources:  string,
 	files:      package_files.Files,
@@ -108,6 +108,9 @@ run_macos :: proc(args: []string) -> string {
 	}
 	if !macos_id_valid(p.id) do return "-id must be a reverse-DNS bundle identifier (letters, digits, periods and hyphens)"
 	if !macos_version_valid(p.version) do return "-version must contain three decimal components: x.y.z"
+	if toolbox.has_flag(args, "dmg-background") {
+		p.dmg_background = macos_absolute_file(toolbox.flag_value(args, "dmg-background")) or { return "-dmg-background requires an existing PNG file" }
+	}
 	if toolbox.has_flag(args, "launch-test") && p.launch_argument == "" do return "-launch-test requires a nonempty argument"
 	if p.launch_argument != "" && !macos_launch_runner() do return "-launch-test requires an isolated GitHub Actions macos-26 runner"
 	if p.window_screenshot && !p.window_test do return "-window-screenshot requires -window-test"
@@ -182,10 +185,11 @@ macos_package :: proc(p: MacOS_Package) -> string {
 	dmg       := join({stage, dmg_name})
 	if why := macos_make_app(p, app, stage); why != "" do return why
 	if os.symlink(MACOS_APPLICATIONS, join({ image_dir, MACOS_APPLICATIONS_LINK })) != .None do return "cannot make the Applications link"
-	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "create", "-format", MACOS_IMAGE_FORMAT, "-fs", MACOS_IMAGE_FILESYSTEM,
-			"-volname", p.name, "-srcfolder", image_dir, dmg}) do return "hdiutil create failed"
+	if why := toolbox.disk_image_background(image_dir, p.dmg_background); why != "" do return why
+	layout: Finder_Layout
+	if why := macos_create_image(p, image_dir, stage, dmg, &layout); why != "" do return why
 	if p.install_test {
-		if why := macos_install_test(p, dmg, app_name, app); why != "" do return why
+		if why := macos_install_test(p, dmg, app_name, app, layout); why != "" do return why
 	}
 	if os.rename_new(dmg, dmg_output) != .None do return fmt.temp("cannot move the disk image to {}", dmg_output)
 	if os.rename_new(app, app_output) != .None {
@@ -194,6 +198,44 @@ macos_package :: proc(p: MacOS_Package) -> string {
 	}
 	_ = os.write_standard_output(fmt.temp("Wrote {}\nWrote {}\n", app_output, dmg_output))
 	return ""
+}
+
+macos_create_image :: proc(p: MacOS_Package, image_dir, stage, dmg: string, layout: ^Finder_Layout) -> string {
+	dir := join({stage, "writable"})
+	if os.make_directory(dir) != .None do return "cannot stage the writable disk image"
+	image := join({dir, "volume.dmg"})
+	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "create", "-format", "UDRW", "-fs", MACOS_IMAGE_FILESYSTEM,
+			"-volname", p.name, "-srcfolder", image_dir, image }) do return "hdiutil create failed"
+	if why := macos_layout_image(image, stage, layout); why != "" do return why
+	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "convert", image, "-format", MACOS_IMAGE_FORMAT, "-o", dmg }) do return "hdiutil convert failed"
+	return ""
+}
+
+macos_layout_image :: proc(image, stage: string, layout: ^Finder_Layout) -> (why: string) {
+	// A failed detach must never expose the mounted filesystem to remove_all(stage).
+	mount := os.make_directory_temp("", "trame-macos-layout-*", context.temp_allocator) or { return "cannot prepare the disk image mount" }
+	attached := false
+	defer {
+		if !attached {
+			// A partial attach can leave the mount busy.
+			if err := os.remove(mount); err != .None && err != .Not_Found do attached = true
+		}
+		if attached {
+			if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "detach", mount }) {
+				failure := fmt.temp("hdiutil detach failed at {}", mount)
+				why = failure if why == "" else fmt.temp("{}; {}", why, failure)
+				if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "detach", "-force", mount }) {
+					why = fmt.temp("{}; the volume remains mounted", why)
+				}
+			}
+			_ = os.remove(mount)
+		}
+	}
+	if !toolbox.run({ MACOS_DISK_IMAGE_TOOL, "attach", "-readwrite", "-nobrowse", "-noautoopen", "-mountpoint", mount, image }) {
+		return "cannot mount the writable disk image"
+	}
+	attached = true
+	return finder_write_layout(mount, stage, layout)
 }
 
 // The debug bundle must never enter the directory passed to hdiutil.

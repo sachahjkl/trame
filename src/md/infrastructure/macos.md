@@ -147,17 +147,6 @@ Only after that window exits normally can an application test a document with th
 Pass the private installation root to the application tool. It owns a fresh fixture below that root.
 Keep the copy until the tool exits. A failed document check must stop packaging.
 LaunchServices starts a fresh instance with a private log and a one-use marker. No debugger or document is necessary.
-Inspecteur sometimes shows a complete window and misses the quit deadline. Reopening its installed copy with
-a fresh profile for each attempt separates launch state from the settings that an earlier instance saved.
-Replay the application tests and the seven section captures before testing the installed copy.
-Most launches exit within one second. Sample slower exits in parallel with the exit watch.
-Keep the original eight-second deadline and collect the sampler only after recording the result.
-Resolving system symbols can outlast the application. Keep the sampler alive until the report is ready
-or its separate collection deadline expires. Preserve the private launch log on failure.
-The slow exit sample showed two IconServices requests blocking the pool that the application had to join.
-Apply the proposed product change to the pinned revision and verify the resulting Git tree before building.
-Measure the exit from the verifier only. Extra markers in the application can change the order of callbacks.
-Keep the section captures and the first and last installed windows for visual review. Never publish this disk image.
 An installed application must see the test's private home, configuration and fixture services.
 Pass only the requested fixture variables to `open` as separate `--env` arguments before `--args`.
 Reject duplicate names and keep the window marker, screenshot path and readiness flag under the harness's control.
@@ -437,6 +426,8 @@ Test a different foreground colour after each Finder event. A cached image canno
 The WindowServer test remains independent: the renderer can capture a frame without displaying it.
 
 Package one signed application. Test a copy from the mounted disk image after detaching it.
+Keep the [Finder layout](finder-layout.md) in the packaging tool. Applications supply their own artwork.
+The bundle identifier establishes identity. It must never select a design.
 After signature verification, compare the installed Info.plist and main executable with the signed staging bundle.
 Use the executable name from the packaging inputs. Require regular files and reject links along the bundle paths.
 This binds the installed bundle identifier, version and executable to the signed application without starting it.
