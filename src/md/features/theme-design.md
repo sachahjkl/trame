@@ -55,6 +55,17 @@ The person's explicit choice wins over the theme, and the theme wins over the pr
 - the person's motion setting `Animations.On` wins over the theme's stillness; `.System` follows the system and then
   the theme; `.Off` is still anyway. A theme can remove motion, never add it.
 
+## Single-line field padding
+
+The general text inset leaves a tall field crowded at both ends. A single-line field uses 0.6 em of its own font
+on each side. Resolve this default on the box so drawing, pointer hits, selection and scrolling share one origin.
+Keep the dense inset and explicit padding, including zero. A style must record that choice because its value can
+equal the general inset. The font metrics still centre the line vertically, independent of the horizontal inset.
+Text-sized boxes use one inset for both axes. Preserve the inherited vertical inset when changing the horizontal one.
+
+The layout places a suffix or button inside the border. The text uses the outer edge as its origin. Include the
+border once in the space reserved for these children so the caret stops one inset before the first child.
+
 ## Layer 1: shape per role (built)
 
 `Theme_Look.shape: Maybe(Theme_Shape)`, nil: `SHAPE_DEFAULT`. `Theme_Shape` is `[Shape_Role]f32`, the radius of each
