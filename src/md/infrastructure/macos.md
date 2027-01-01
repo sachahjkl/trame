@@ -147,6 +147,10 @@ Only after that window exits normally can an application test a document with th
 Pass the private installation root to the application tool. It owns a fresh fixture below that root.
 Keep the copy until the tool exits. A failed document check must stop packaging.
 LaunchServices starts a fresh instance with a private log and a one-use marker. No debugger or document is necessary.
+Inspecteur sometimes shows a complete window and misses the quit deadline. Reopening its installed copy with
+a fresh profile for each attempt separates launch state from the settings that an earlier instance saved.
+Keep the normal exit deadline. If the identified process misses it, collect a stack sample before cleanup.
+An exit during sampling still fails the test. The diagnostic runner never publishes an image.
 An installed application must see the test's private home, configuration and fixture services.
 Pass only the requested fixture variables to `open` as separate `--env` arguments before `--args`.
 Reject duplicate names and keep the window marker, screenshot path and readiness flag under the harness's control.
