@@ -9,6 +9,9 @@ Check the source tree after applying the proposed change. Keep the application a
 tracing so that instrumentation cannot change the timing of the first frame.
 
 Check the shell's home directory at creation, after transfer and when starting in a requested folder.
+Both Macs confirmed the transferred shell and stopped at the previous-pane shortcut. Test the actual
+Command-Option-Return binding through the window queue. Control-Option-Return belongs to the terminal.
+Keep both orders of the model update and the command reply, and require the shell witness for each.
 Never print a terminal buffer or environment value. Keep the original time limit and cleanup checks.
 Only the application's own workflow can qualify the disk image for publication.
 
