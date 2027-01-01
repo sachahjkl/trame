@@ -26,11 +26,23 @@ User_Writer :: struct {
 // The saver calls `on_saved` outside its mutex with bytes borrowed only for the call.
 // The callback must not use Prefs or the interface. Keep `user` valid until stop returns.
 // The callback must not flush, drain, stop, reload or otherwise wait for this writer.
+// If supplied, keep `reload_pending` at one address until stop. Only the consumer sets and clears it.
 @(contract = "blocking")
-user_writer_start :: proc(wr: ^User_Writer, p: ^Prefs, path: string, on_saved: proc(user: rawptr, text: string) = nil, user: rawptr = nil) {
+user_writer_start :: proc(wr: ^User_Writer, p: ^Prefs, path: string, on_saved: proc(user: rawptr, text: string) = nil, user: rawptr = nil,
+	reload_pending: ^Atomic(bool) = nil,
+) {
+	journal: ^Journal
+	if path != "" { journal = journal_start(p) }
+	user_writer_open(wr, p, path, journal, os.heap_allocator(), on_saved, user, reload_pending)
+}
+
+@(private, contract = "blocking")
+user_writer_open :: proc(wr: ^User_Writer, p: ^Prefs, path: string, journal: ^Journal, allocator: Allocator,
+	on_saved: proc(user: rawptr, text: string) = nil, user: rawptr = nil, reload_pending: ^Atomic(bool) = nil,
+) {
 	wr.version, wr.open = p.user_version, path != ""
 	if !wr.open do return
-	wr.journal = journal_start(p)
+	wr.journal = journal
 	if wr.journal == nil { wr.failed.store(true, .Release); return }
 	wr.on_saved, wr.saved_user = on_saved, user
 	forward_saved: store.Saved_Proc
@@ -40,10 +52,17 @@ user_writer_start :: proc(wr: ^User_Writer, p: ^Prefs, path: string, on_saved: p
 			wr.on_saved(wr.saved_user, text)
 		}
 	}
-	store.writer_open(&wr.file, path, on_failed = writer_failed, user = wr, allocator = os.heap_allocator(),
+	store.writer_open(&wr.file, path, on_failed = writer_failed, user = wr, allocator = allocator,
 		source = {pending = journal_pending, take = journal_take, poll_ready = journal_poll_ready, on_ready = writer_signal},
 		on_saved = forward_saved)
-	if wr.file.saver.thread == nil { wr.failed.store(true, .Release) }
+	if wr.file.saver.thread == nil {
+		wr.failed.store(true, .Release)
+	}
+	// The journal still permits a reload when the saver cannot write.
+	if reload_pending != nil {
+		p.reload_pending, p.reload_writer = reload_pending, wr
+		wr.reload = p.reload
+	}
 }
 
 // Bind once after start, before the first save. On success the writer owns user until stop.
@@ -73,6 +92,7 @@ user_writer_save :: proc(wr: ^User_Writer, p: ^Prefs) {
 	if !wr.open do return
 	wr.save_called = true
 	if p.user_version == wr.version || wr.file.saver.thread == nil || wr.file.saver.reloading.load(.Acquire) do return
+	if p.reload_pending != nil && p.reload_pending.load(.Acquire) do return
 	if publish_changes(wr.journal, p) { wr.version = p.user_version }
 }
 
@@ -113,6 +133,7 @@ user_writer_stop :: proc(wr: ^User_Writer, p: ^Prefs) -> bool {
 	journal_destroy(wr.journal)
 	clear_changes(p)
 	p.tracking = false
-	wr^        = {}
+	p.reload_pending, p.reload_writer = nil, nil
+	wr^ = {}
 	return ok
 }

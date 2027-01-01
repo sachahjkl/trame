@@ -1,0 +1,270 @@
+#module config
+
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:testing"
+#import "../fsx"
+#import "../store"
+
+@(test)
+preference_reload_marker_splits_edits_in_one_frame :: proc(t: ^testing.T) {
+	BEFORE :: "a"
+	AFTER :: "b"
+	MASKED :: "masked"
+	IMPORTED :: "imported"
+	LOCAL :: "local"
+	DISK :: "external"
+	FORCED :: "command line"
+	root, error := os.make_directory_temp("", "trame-reload-marker", context.temp_allocator)
+	if !testing.expect_value(t, error, os.Error.None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/preferences", root)
+	defs := []Def {{name = BEFORE, kind = .String}, {name = AFTER, kind = .String},
+		{name = MASKED, kind = .String}, {name = IMPORTED, kind = .String}}
+	prefs := prefs_make()
+	defer prefs_destroy(&prefs)
+	register(&prefs, defs)
+	_ = set_string(&prefs, MASKED, LOCAL)
+	_ = set_string(&prefs, MASKED, FORCED, .Command_Line)
+	pending: Atomic(bool)
+	writer: User_Writer
+	user_writer_start(&writer, &prefs, path, reload_pending = &pending)
+	defer user_writer_stop(&writer, &prefs)
+
+	notifications, edits := 0, 0
+	count :: proc(user: rawptr, _: string, _: ^Prefs) { (^int)(user)^ += 1 }
+	_ = watch(&prefs, "", count, &notifications)
+	_ = watch(&prefs, "", count, &edits, user_edits = true)
+	import_text := strings.clone(fmt.temp("{}\n{}\t{}\n", USER_MAGIC, IMPORTED, LOCAL), context.temp_allocator) or { return }
+	document: Own_Import
+	defer destroy_own_import(&document)
+	status, _ := prepare_own_import(&document, transmute([]byte) import_text, context.temp_allocator)
+	if !testing.expect_value(t, status, Own_Import_Status.Ready) do return
+	_ = set_string(&prefs, BEFORE, LOCAL)
+	_ = set_string(&prefs, AFTER, "earlier")
+	// Both local edits precede the request. The rejected allocation below must not count as an edit.
+	EARLY_EDITS :: 2
+	testing.expect_value(t, edits, EARLY_EDITS)
+	capture: Export_Capture
+	defer export_capture_destroy(&capture)
+	export_capture_begin(&prefs, .Own, context.temp_allocator, &capture)
+	testing.expect_value(t, export_capture_step(&capture, &prefs), Export_Capture_Status.More)
+	testing.expect(t, export_capture_collect(&capture))
+
+	pending.store(true, .Release)
+	generation := prefs.reload
+	durable    := prefs.allocator
+	empty      := memory.arena_make(nil)
+	prefs.allocator = memory.fixed_arena_allocator(&empty)
+	_ = set_string(&prefs, AFTER, LOCAL)
+	prefs.allocator = durable
+	testing.expect_value(t, prefs.reload, generation)
+	testing.expect_value(t, string_of(&prefs, AFTER), "earlier")
+	_ = set_string(&prefs, AFTER, LOCAL)
+	testing.expect_value(t, prefs.reload, generation + 1)
+	_       = reset(&prefs, MASKED)
+	result := apply_own_import_row(&document, &prefs)
+	testing.expect(t, result.complete && result.accepted)
+	testing.expect_value(t, export_capture_step(&capture, &prefs), Export_Capture_Status.Changed)
+	accepted := writer.version
+	request_retry(writer.journal, BATCH_INLINE_BYTES + 1)
+	retry := writer.journal.retry_token.load(.Acquire)
+	user_writer_save(&writer, &prefs)
+	testing.expect_value(t, writer.version, accepted)
+	testing.expect_value(t, writer.journal.retry_token.load(.Acquire), retry)
+	testing.expect(t, pending.exchange(false, .Acq_Rel))
+	user_writer_reload_begin(&writer, &prefs)
+	testing.expect_value(t, writer.reload, generation + 1)
+	store.writer_reload_wait(&writer.file)
+	external := fmt.temp("{}\n{}\t{}\n{}\t{}\n{}\t{}\n{}\t{}\n", USER_MAGIC, BEFORE, DISK, AFTER, DISK, IMPORTED, DISK, MASKED, DISK)
+	if !testing.expect(t, write_user_file(path, external)) do return
+	replacement := prefs_make(durable)
+	defer prefs_destroy(&replacement)
+	register(&replacement, defs)
+	load_text(&replacement, external, .User)
+	_ = set_string(&replacement, MASKED, FORCED, .Command_Line)
+	if !testing.expect(t, user_writer_reload_prepare(&writer, &replacement)) do return
+	testing.expect(t, replacement.reload_pending == nil)
+	pending.store(true, .Release)
+	_ = set_string(&prefs, AFTER, "newest")
+	_ = pending.exchange(false, .Acq_Rel)
+	testing.expect_value(t, prefs.reload, generation + 1)
+	user_writer_reload_begin(&writer, &prefs)
+	testing.expect_value(t, writer.reload, generation + 1)
+	push_context (allocator = memory.fixed_arena_allocator(&empty), temp_allocator = memory.fixed_arena_allocator(&empty)) {
+		if !testing.expect(t, user_writer_reload_adopt(&writer, &prefs, &replacement)) do return
+	}
+	testing.expect(t, prefs.reload_pending == &pending && replacement.reload_pending == nil)
+	notifications = 0
+	user_writer_reload_notify(&prefs, &replacement)
+	// Only the external change to BEFORE notifies. Replay must not repeat the two edits, reset or import.
+	EDITS_DURING_RELOAD :: 4
+	testing.expect_value(t, notifications, 1)
+	testing.expect_value(t, edits, EARLY_EDITS + EDITS_DURING_RELOAD)
+	testing.expect_value(t, string_of(&prefs, BEFORE), DISK)
+	testing.expect_value(t, string_of(&prefs, AFTER), "newest")
+	testing.expect_value(t, string_of(&prefs, IMPORTED), LOCAL)
+	testing.expect_value(t, string_of(&prefs, MASKED), FORCED)
+	_, present := user_text(&prefs, MASKED)
+	testing.expect(t, !present)
+	user_writer_save(&writer, &prefs)
+	testing.expect(t, store.writer_drain(&writer.file))
+	bytes, read := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, read)
+	testing.expect_value(t, string(bytes), fmt.temp("{}\n{}\t{}\n{}\tnewest\n{}\t{}\n", USER_MAGIC, BEFORE, DISK, AFTER, IMPORTED, LOCAL))
+
+	// Another cycle uses the adopted registry. Cancellation keeps its changes and reopening allows a final save.
+	next_generation := prefs.reload + 1
+	pending.store(true, .Release)
+	_ = set_string(&prefs, AFTER, LOCAL)
+	testing.expect_value(t, prefs.reload, next_generation)
+	_ = pending.exchange(false, .Acq_Rel)
+	user_writer_reload_begin(&writer, &prefs)
+	testing.expect_value(t, writer.reload, next_generation)
+	user_writer_reload_cancel(&writer)
+	testing.expect(t, user_writer_stop(&writer, &prefs))
+	testing.expect(t, prefs.reload_pending == nil)
+	bytes, read = fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, read)
+	testing.expect_value(t, string(bytes), fmt.temp("{}\n{}\t{}\n{}\t{}\n{}\t{}\n", USER_MAGIC, BEFORE, DISK, AFTER, LOCAL, IMPORTED, LOCAL))
+	pending.store(true, .Release)
+	_ = set_string(&prefs, AFTER, "after stop")
+	testing.expect_value(t, prefs.reload, next_generation)
+	testing.expect(t, pending.load(.Acquire))
+}
+
+@(test)
+preference_reload_marker_leaves_a_disabled_writer_unlinked :: proc(t: ^testing.T) {
+	prefs := prefs_make()
+	defer prefs_destroy(&prefs)
+	register(&prefs, []Def {{name = "local", kind = .Int}})
+	pending: Atomic(bool)
+	writer: User_Writer
+	user_writer_start(&writer, &prefs, "", reload_pending = &pending)
+	testing.expect(t, !writer.open && writer.journal == nil && prefs.reload_pending == nil)
+	pending.store(true, .Release)
+	testing.expect_value(t, set_int(&prefs, "local", 1), Set_Error.None)
+	testing.expect_value(t, prefs.reload, 0)
+	user_writer_save(&writer, &prefs)
+	testing.expect(t, writer.version != prefs.user_version)
+	replacement := prefs_make(prefs.allocator)
+	defer prefs_destroy(&replacement)
+	user_writer_reload_begin(&writer, &prefs)
+	testing.expect(t, !user_writer_reload_prepare(&writer, &replacement))
+	user_writer_reload_cancel(&writer)
+	testing.expect(t, !user_writer_verify(&writer))
+	testing.expect(t, user_writer_stop(&writer, &prefs))
+	testing.expect(t, pending.load(.Acquire))
+}
+
+@(test)
+preference_reload_marker_keeps_edits_when_the_saver_does_not_start :: proc(t: ^testing.T) {
+	EXTERNAL :: "wbprefs 1\na\tdisk\nb\tdisk\n"
+	root, error := os.make_directory_temp("", "trame-reload-no-saver", context.temp_allocator)
+	if !testing.expect_value(t, error, os.Error.None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/preferences", root)
+	if !testing.expect(t, write_user_file(path, EXTERNAL)) do return
+	defs  := []Def {{name = "a", kind = .String}, {name = "b", kind = .String}}
+	prefs := prefs_make()
+	defer prefs_destroy(&prefs)
+	register(&prefs, defs)
+	pending: Atomic(bool)
+	writer: User_Writer
+	// Refuse the saver's path allocation after writer_open has installed its source.
+	empty := memory.arena_make(nil)
+	user_writer_open(&writer, &prefs, path, journal_start(&prefs), memory.fixed_arena_allocator(&empty), reload_pending = &pending)
+	defer user_writer_stop(&writer, &prefs)
+	if !testing.expect(t, writer.open && writer.journal != nil && writer.file.saver.thread == nil &&
+		writer.file.saver.source.pending != nil) do return
+	testing.expect(t, writer.failed.load(.Acquire))
+
+	_ = set_string(&prefs, "a", "early")
+	pending.store(true, .Release)
+	_ = set_string(&prefs, "b", "late")
+	testing.expect(t, pending.exchange(false, .Acq_Rel))
+	user_writer_reload_begin(&writer, &prefs)
+	store.writer_reload_wait(&writer.file)
+	replacement := prefs_make(prefs.allocator)
+	defer prefs_destroy(&replacement)
+	register(&replacement, defs)
+	load_text(&replacement, EXTERNAL, .User)
+	if !testing.expect(t, user_writer_reload_prepare(&writer, &replacement)) do return
+	if !testing.expect(t, user_writer_reload_adopt(&writer, &prefs, &replacement)) do return
+	testing.expect_value(t, string_of(&prefs, "a"), "disk")
+	testing.expect_value(t, string_of(&prefs, "b"), "late")
+	testing.expect(t, prefs.reload_pending == &pending && replacement.reload_pending == nil)
+	testing.expect(t, user_writer_failed(&writer))
+	testing.expect(t, !user_writer_failed(&writer))
+
+	user_writer_save(&writer, &prefs)
+	testing.expect(t, !user_writer_verify(&writer))
+	testing.expect(t, !user_writer_stop(&writer, &prefs))
+	testing.expect(t, prefs.reload_pending == nil && prefs.reload_writer == nil)
+	bytes, read := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, read)
+	testing.expect_value(t, string(bytes), EXTERNAL)
+}
+
+@(test)
+preference_reload_marker_without_a_journal_cannot_reload_or_save :: proc(t: ^testing.T) {
+	prefs := prefs_make()
+	defer prefs_destroy(&prefs)
+	register(&prefs, []Def {{name = "local", kind = .Int}})
+	pending: Atomic(bool)
+	writer: User_Writer
+	user_writer_open(&writer, &prefs, "preferences", nil, os.heap_allocator(), reload_pending = &pending)
+	defer user_writer_stop(&writer, &prefs)
+	testing.expect(t, writer.open && writer.journal == nil && prefs.reload_pending == nil)
+	testing.expect(t, user_writer_failed(&writer))
+	testing.expect_value(t, set_int(&prefs, "local", 1), Set_Error.None)
+	user_writer_reload_begin(&writer, &prefs)
+	replacement := prefs_make(prefs.allocator)
+	defer prefs_destroy(&replacement)
+	testing.expect(t, !user_writer_reload_prepare(&writer, &replacement))
+	testing.expect(t, !user_writer_reload_adopt(&writer, &prefs, &replacement))
+	user_writer_reload_cancel(&writer)
+	user_writer_save(&writer, &prefs)
+	testing.expect(t, writer.version != prefs.user_version)
+	testing.expect(t, !user_writer_verify(&writer))
+	testing.expect(t, !user_writer_stop(&writer, &prefs))
+}
+
+@(test)
+preference_reload_marker_keeps_the_generation_when_tracking_allocation_fails :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-reload-tracking", context.temp_allocator)
+	if !testing.expect_value(t, error, os.Error.None) do return
+	defer fsx.remove_tree(root)
+	path  := fmt.temp("{}/preferences", root)
+	prefs := prefs_make()
+	defer prefs_destroy(&prefs)
+	register(&prefs, []Def {{name = "local", kind = .Int}})
+	durable := prefs.allocator
+	empty   := memory.arena_make(nil)
+	prefs.allocator = memory.fixed_arena_allocator(&empty)
+	pending: Atomic(bool)
+	writer: User_Writer
+	user_writer_start(&writer, &prefs, path, reload_pending = &pending)
+	prefs.allocator = durable
+	defer user_writer_stop(&writer, &prefs)
+	if !testing.expect(t, prefs.tracking_failed && prefs.reload_pending == &pending) do return
+	pending.store(true, .Release)
+	testing.expect_value(t, set_int(&prefs, "local", 1), Set_Error.None)
+	testing.expect_value(t, prefs.reload, 1)
+	_ = pending.exchange(false, .Acq_Rel)
+	user_writer_reload_begin(&writer, &prefs)
+	testing.expect_value(t, writer.reload, 1)
+	store.writer_reload_wait(&writer.file)
+	replacement := prefs_make(durable)
+	defer prefs_destroy(&replacement)
+	register(&replacement, []Def {{name = "local", kind = .Int}})
+	if !testing.expect(t, user_writer_reload_prepare(&writer, &replacement)) do return
+	testing.expect(t, !user_writer_reload_adopt(&writer, &prefs, &replacement))
+	user_writer_reload_cancel(&writer)
+	testing.expect(t, user_writer_stop(&writer, &prefs))
+	bytes, read := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, read)
+	testing.expect_value(t, string(bytes), fmt.temp("{}\nlocal\t1\n", USER_MAGIC))
+}

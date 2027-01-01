@@ -73,6 +73,19 @@ retry requests and failure notifications. On cancellation, rearm a request only 
 already signalled it and the producer still needs to publish it. Its signal can have arrived
 while admission was closed. A failed allocation sends no signal and cancellation does not retry it.
 
+A consumer can link its stable reload marker when it starts the writer. Only the consumer sets
+and clears the marker. At the first user edit that sees a pending request, reserve the next
+reload number before updating the edit's journal entry. Admission uses that number and closes
+the write barrier. Later requests during the read do not start a new generation. A save that
+sees the marker leaves its changes and retry state untouched.
+
+Only the live registry holds the marker link. The reader and replay use an unlinked replacement.
+Move the link after replay and clear it when the writer stops. Bind it when a journal exists,
+even if the saver fails to start: the reader can still prepare and adopt a registry.
+Adoption does not clear an unreported saver startup failure or make an unavailable saver
+able to persist edits. With no path or no journal, leave the registry unlinked.
+A writer without a marker starts its edit generation at explicit admission as before.
+
 Local edits already own their text. Validate every edited name before transferring any ownership.
 For an unchanged schema, exchange values with the old registry and let its worker free displaced
 strings. Reserve space for unknown names on the reader. If an edited name changes type or moves

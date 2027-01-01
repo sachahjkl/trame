@@ -175,6 +175,19 @@ in the profile: another version may take it.
 
 ### Replace a running profile
 
+If another thread receives reload requests, pass `reload_pending = &pending` to `user_writer_start`.
+Keep this `Atomic(bool)` at one address until `user_writer_stop` returns. Publish requests with a release store.
+Only the consumer sets or clears the marker. Before admitting a read, take the marker on the registry's owner.
+The first user edit that sees a pending request reserves its generation. Admission reuses that generation.
+While a read is active, take newer requests in the same generation and discard obsolete replies.
+Before saving, the writer checks the marker. A pending request leaves changes and retries intact.
+Resolve pending requests before stopping the writer. Preparation and replay do not use the marker.
+
+If the journal opens but the saver cannot start, reload can still adopt a profile and keep edits.
+Adoption does not clear a pending startup failure. Verification and stop still report that persistence is unavailable.
+An empty path disables persistence. It leaves the marker unlinked and stop does no work.
+If journal creation fails for a nonempty path, reload preparation, verification and stop all fail.
+
 1. On the interface thread, call `config.user_writer_reload_begin(&writer, &p)` once.
 2. On the reader, call `store.writer_reload_wait(&writer.file)` before reading the file.
 3. Use the same durable allocator and definitions for `next`. Register all application preferences.
