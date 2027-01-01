@@ -82,7 +82,7 @@ and its memory, the views, the texts in the user's language.
 
 - [infrastructure/macos.md](infrastructure/macos.md): AppKit events, Metal surfaces and the installed application test.
 - [infrastructure/bundle-update.md](infrastructure/bundle-update.md): verify and atomically replace a Mac application.
-- [features/store-access.md](features/store-access.md): read a verified, current Mac App Store entitlement on a worker.
+- [features/store-access.md](features/store-access.md): purchases, restoration and current rights in the Mac App Store and Microsoft Store.
 
 - [features/rich-paint.md](features/rich-paint.md): bounded reuse of positioned glyphs for visible rich text.
 
@@ -281,6 +281,7 @@ and its memory, the views, the texts in the user's language.
 - [features/keymap.md](features/keymap.md): a person's own keys and aliases for any command, in every program: why `Command.id` and not the label or the enum's name, the keymap one per program and the pending chord one per window, a person's key over a command's own key, why an unknown id is kept and inert, the two standard settings stored in English, Ctrl+Enter and Alt+Enter the toolkit's in every palette
 - [features/lazy-anchor.md](features/lazy-anchor.md): a lazy column's view follows its anchor by a move rounded to 1/64 px, the remainder kept for the next one: why a stop at the top stays at 0, why no threshold
 - [features/licence-card.md](features/licence-card.md): Wren's licence card and thank-you page for every program: the card a native widget (`ui.licence_card`) of planes and an application shader, its relief, lettering, seal and back made natively, no frame at rest, why the card is the same in every finish; the shop's thank-you page with its confetti and gold
+- [features/licence-trials.md](features/licence-trials.md): offline trial grants, licence priority, time and ownership across launches.
 - [features/link-words.md](features/link-words.md): a program's own words made links (a session's id): prefixes set once, one test of a link for plain text and Markdown, the word its own target
 - [features/markdown-link-context.md](features/markdown-link-context.md): fragment hit testing and context priority for Markdown links.
 - [features/term-resize.md](features/term-resize.md): a terminal's grid when its box moves: anchored at its top left, its size taken once the box rests, the program told once; refused: centered, the size at each frame, a scaled picture

@@ -1,0 +1,131 @@
+#module prefs_page
+
+#import "base:intrinsics"
+#import "std:memory"
+#import "std:os"
+fmt :: #import "std:format"
+i18n :: #import "../i18n"
+time :: #import "std:temporal"
+#import "../tasks"
+#import "../trial"
+#import "../ui"
+
+// The page, timed work and posted results own separate references.
+// Only workers touch the clock. Only a live reply can follow owner.
+@(private)
+Trial_Run :: struct {
+	owner:     ^Trial,
+	link:      ^ui.Task_Box,
+	pool:      ^tasks.Pool,
+	config:    trial.Config,
+	clock:     trial.Clock,
+	due:       i64,
+	refs:      int,
+	cancelled: bool,
+}
+
+@(private)
+Trial_Result :: struct {
+	run:    ^Trial_Run,
+	status: trial.Status,
+}
+
+@(private)
+trial_release :: proc(data: rawptr) {
+	run := (^Trial_Run)(data)
+	if intrinsics.atomic_sub(&run.refs, 1) != 1 do return
+	ui.task_link_release(run.link)
+	memory.free(run, os.heap_allocator())
+}
+
+Trial :: struct {
+	run:    ^Trial_Run,
+	ready:  bool,
+	status: trial.Status,
+}
+
+trial_end :: proc(t: ^Trial) {
+	if run := t.run; run != nil {
+		intrinsics.atomic_store(&run.cancelled, true)
+		trial_release(run)
+	}
+	t^ = {}
+}
+
+trial_begin :: proc(t: ^Trial, state: ^ui.State, config: trial.Config) {
+	trial_end(t)
+	if config.program == "" || state == nil do return
+	run, err := memory.new(Trial_Run, os.heap_allocator())
+	if err != .None do return
+	run^  = {owner = t, link = ui.task_link(state), pool = ui.chores_running(), .config, refs = 2}
+	t.run = run
+	if run.link == nil || run.pool == nil || !ui.chore_submit(trial_work, run, { on_drop = trial_release }) {
+		trial_release(run)
+		trial_end(t)
+	}
+}
+
+trial_text :: proc(t: ^Trial, explain: bool = false) -> string {
+	if !t.ready do return ""
+	text: string
+	switch t.status.state {
+	case .Trial:
+		days := int(t.status.days)
+		text  = fmt.temp(i18n.tr(days, "Trial: {} day left", "Trial: {} days left"), days)
+	case .Expired: text = i18n.tr("Trial expired")
+	case .Invalid: text = i18n.tr("Could not verify the trial")
+	}
+	if explain do return fmt.temp("{}\n{}", text, i18n.tr("All features remain available after the trial ends."))
+	return text
+}
+
+@(private)
+trial_result_free :: proc(data: rawptr) {
+	result := (^Trial_Result)(data)
+	trial_release(result.run)
+	memory.free(result, os.heap_allocator())
+}
+
+@(private)
+trial_publish :: proc(data: rawptr, _: u64) {
+	defer trial_result_free(data)
+	result := (^Trial_Result)(data)
+	if intrinsics.atomic_load(&result.run.cancelled) do return
+	t := result.run.owner
+	if t.run != result.run do return
+	t.status, t.ready = result.status, true
+}
+
+@(private)
+trial_delay :: proc(clock: trial.Clock, status: trial.Status, now: i64) -> int {
+	if status.state != .Trial do return 0
+	// Subtract the time spent writing both records after the sample.
+	left := clock.record.period - clock.record.elapsed
+	return int(max(1, left - (i64(status.days) - 1) * 86_400_000 - (now - clock.tick)))
+}
+
+@(private)
+trial_work :: proc(data: rawptr) {
+	run := (^Trial_Run)(data)
+	defer trial_release(run)
+	if intrinsics.atomic_load(&run.cancelled) do return
+	// The pool drains timers early at shutdown. Do not start another disk read then.
+	if i64(time.monotonic_now()) / 1_000_000 + 1 < run.due do return
+	status := run.due == 0 ?trial.tick(&run.clock, run.config): trial.checkpoint(&run.clock, run.config)
+	if intrinsics.atomic_load(&run.cancelled) do return
+	result, err := memory.new(Trial_Result, os.heap_allocator())
+	if err != .None do return
+	result^ = {.run, .status}
+	reply  := ui.task_reply_reserve(run.link)
+	if reply == nil { memory.free(result, os.heap_allocator()); return }
+	intrinsics.atomic_add(&run.refs, 1)
+	if !ui.task_reply_post(reply, trial_publish, result, trial_result_free) do return
+	now    := i64(time.monotonic_now()) / 1_000_000
+	delay  := trial_delay(run.clock, status, now)
+	run.due = now + i64(delay)
+	if delay == 0 || intrinsics.atomic_load(&run.cancelled) do return
+	intrinsics.atomic_add(&run.refs, 1)
+	if !tasks.add(run.pool, trial_work, run, { after_ms = delay, on_drop = trial_release }) {
+		trial_release(run)
+	}
+}

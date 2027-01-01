@@ -1,0 +1,155 @@
+#module trial
+
+#import "std:crypto/sha256"
+fmt :: #import "std:format"
+#import "std:os"
+#import "std:testing"
+thread :: #import "std:threads"
+#import "../fsx"
+
+@(private)
+folder_for :: proc(name: string) -> string {
+	root := fmt.temp("build/trial_{}_{}", os.pid(), name)
+	fsx.remove_tree(root)
+	fsx.make_dirs(root)
+	return root
+}
+
+@(test)
+cadence :: proc(t: ^testing.T) {
+	root := folder_for("cadence")
+	defer fsx.remove_tree(root)
+	clock: Clock
+	now  := Sample {DAY, 0}
+	path := fmt.temp("{}/trial-v1", root)
+	testing.expect(t, poll(&clock, {}, &now, root) == Status {.Trial, 7})
+	// An unreadable record makes even a read before the deadline observable.
+	testing.expect(t, fsx.delete_file(path))
+	testing.expect(t, fsx.make_dirs(path))
+	now.tick = MINUTE - 1
+	testing.expect(t, poll(&clock, {}, &now, root).state == .Trial)
+	now.tick += 1
+	testing.expect(t, poll(&clock, {}, &now, root).state == .Invalid)
+	fsx.remove_tree(path)
+	testing.expect(t, poll(&clock, {}, &now, root).state == .Trial)
+	r, ok := read_record(path, 0)
+	testing.expect(t, ok && r.elapsed == MINUTE)
+	now.tick = 7 * DAY - 1
+	testing.expect(t, poll(&clock, {}, &now, root) == Status {.Trial, 1})
+	now.tick += 1
+	testing.expect(t, poll(&clock, {}, &now, root) == Status {.Expired, 0})
+	r, ok = read_record(path, 0)
+	testing.expect(t, ok && r.elapsed == 7 * DAY)
+}
+
+@(test)
+rollback_and_restart :: proc(t: ^testing.T) {
+	root := folder_for("restart")
+	defer fsx.remove_tree(root)
+	c: Clock
+	now := Sample {DAY, 5}
+	testing.expect(t, poll(&c, {days = 2}, &now, root).days == 2)
+	now.tick -= 1
+	testing.expect(t, poll(&c, {}, &now, root).state == .Invalid)
+	now = {DAY - 1, 6}
+	testing.expect(t, poll(&c, {}, &now, root).state == .Invalid)
+	c = {}
+	testing.expect(t, poll(&c, {}, &now, root).state == .Invalid)
+	now = {3 * DAY, 0}
+	testing.expect(t, poll(&c, {days = 30}, &now, root).state == .Expired)
+	testing.expect(t, checkpoint(&c, {}).state == .Invalid)
+	testing.expect(t, tick(&c, {}).state == .Invalid)
+}
+
+@(private)
+legacy :: proc(path: string, first, latest, elapsed: i64) -> bool {
+	record  := [first, latest, elapsed]
+	payload := transmute([24]u8) record
+	bytes: [56]u8
+	copy(bytes[:24], payload[:])
+	sum := sha256.hash(payload[:])
+	copy(bytes[24:], sum[:])
+	return fsx.write_atomic(path, bytes, {private = true})
+}
+
+@(test)
+ivoire :: proc(t: ^testing.T) {
+	root := folder_for("legacy")
+	defer fsx.remove_tree(root)
+	a := fmt.temp("{}/trial-v1", root)
+	b := fmt.temp("{}/trial-copy-v1", root)
+	testing.expect(t, legacy(a, DAY, 10 * DAY, 9 * DAY))
+	testing.expect(t, legacy(b, DAY, 8 * DAY, 11 * DAY))
+	c: Clock
+	now := Sample {10 * DAY, 0}
+	testing.expect(t, poll(&c, {}, &now, root).state == .Invalid)
+	cfg := Config {days = 7, legacy_days = 30}
+	testing.expect(t, poll(&c, cfg, &now, root) == Status {.Trial, 19})
+	paths := [a, b]
+
+	for path in paths {
+		r, ok := read_record(path, 0)
+		testing.expect(t, ok && r == Record {DAY, 10 * DAY, 11 * DAY, 30 * DAY})
+	}
+
+	c       = {}
+	now.utc = 31 * DAY - 1
+	testing.expect(t, poll(&c, {}, &now, root) == Status {.Trial, 1})
+	now.utc += 1
+	testing.expect(t, poll(&c, {}, &now, root).state == .Expired)
+}
+
+@(test)
+conflicts_and_damage :: proc(t: ^testing.T) {
+	root := folder_for("damage")
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/trial-copy-v1", root)
+	c: Clock
+	now := Sample {DAY, 0}
+	testing.expect(t, poll(&c, {}, &now, root).state == .Trial)
+	c    = {}
+	cfg := Config {legacy_days = 7}
+	testing.expect(t, legacy(path, 1, 1, 0))
+	testing.expect(t, poll(&c, cfg, &now, root).state == .Invalid)
+	testing.expect(t, legacy(path, DAY, DAY, 0))
+	testing.expect(t, poll(&c, {legacy_days = 30}, &now, root).state == .Invalid)
+	testing.expect(t, legacy(path, DAY, DAY + 1, 0))
+	testing.expect(t, poll(&c, cfg, &now, root).state == .Invalid)
+	bytes: [64]u8
+	testing.expect(t, fsx.write_atomic(path, bytes, {private = true}))
+	testing.expect(t, poll(&c, cfg, &now, root).state == .Invalid)
+	testing.expect(t, fsx.write_atomic(path, bytes[:20], {private = true}))
+	testing.expect(t, poll(&c, cfg, &now, root).state == .Invalid)
+}
+
+@(private)
+Session :: struct {
+	root:   string,
+	clock:  Clock,
+	now:    Sample,
+	result: Status,
+}
+
+@(private)
+observe :: proc(s: ^Session) {
+	s.result = poll(&s.clock, {}, &s.now, s.root)
+}
+
+@(test)
+overlap :: proc(t: ^testing.T) {
+	root := folder_for("overlap")
+	defer fsx.remove_tree(root)
+	a := Session {.root, now = {DAY, 0}}
+	b := a
+	observe(&a)
+	observe(&b)
+	a.now.tick = DAY
+	b.now.tick = DAY
+	th        := thread.create_and_start_with_poly_data(&a, observe)
+	observe(&b)
+	thread.join(th)
+	thread.destroy(th)
+	testing.expect(t, a.result == Status {.Trial, 6} && b.result == a.result)
+	c: Clock
+	testing.expect(t, poll(&c, {}, &a.now, root) == Status {.Trial, 6})
+}

@@ -1,0 +1,175 @@
+#module trial
+
+#import "std:crypto/sha256"
+fmt :: #import "std:format"
+#import "std:os"
+time :: #import "std:temporal"
+#import "../fsx"
+#import "../platform"
+
+Config :: struct {
+	program: string,
+	days, legacy_days: u8,
+}
+
+State :: enum u8 { Invalid, Trial, Expired }
+
+Status :: struct {
+	state: State,
+	days:  u8,
+}
+
+@(private) DAY :: 86_400_000
+@(private) MINUTE :: 60_000
+
+// The first three fields are the complete Ivoire v1 payload, in milliseconds.
+@(private)
+Record :: struct {
+	first, latest, elapsed, period: i64,
+}
+
+Clock :: struct {
+	record: Record,
+	tick, saved_tick, saved_elapsed: i64,
+}
+
+@(private)
+Sample :: struct {
+	utc, tick: i64,
+}
+
+@(private)
+sample :: proc(injected: ^Sample) -> Sample {
+	if injected != nil do return injected^
+	return {
+		utc  = i64(time.instant_to_unix_nanoseconds(time.instant_now()) / 1_000_000),
+		tick = i64(time.monotonic_now()) / 1_000_000,
+	}
+}
+
+@(private)
+status :: proc(r: Record) -> Status {
+	left := r.period - r.elapsed
+	if left <= 0 do return { state = .Expired }
+	return {state = .Trial, days = u8((left + DAY - 1) / DAY)}
+}
+
+@(private)
+advance :: proc(clock: ^Clock, now: Sample) -> bool {
+	r := &clock.record
+	if now.utc <= 0 || now.utc < r.latest || now.tick < clock.tick do return false
+	// Only the local session owns the interval since its previous sample.
+	if r.first == 0 {
+		r.first = now.utc
+	} else {
+		r.elapsed = min(r.period, r.elapsed + min(r.period, now.tick - clock.tick))
+	}
+	r.latest   = now.utc
+	r.elapsed  = max(r.elapsed, min(r.period, r.latest - r.first))
+	clock.tick = now.tick
+	return true
+}
+
+@(private)
+Envelope :: struct {
+	record: Record,
+	digest: sha256.Digest,
+}
+
+@(private)
+read_record :: proc(path: string, legacy_days: u8) -> (Record, bool) {
+	info, err := os.lstat(path, context.temp_allocator)
+	if err == .Not_Found do return {}, true
+	if err != .None || info.type != .Regular do return {}, false
+	data, ok := fsx.read_all(path, context.temp_allocator, size_of(Envelope))
+	if !ok do return {}, false
+	n := len(data) - size_of(sha256.Digest)
+	if n != size_of(Record) && (legacy_days == 0 || n != 3 * size_of(i64)) do return {}, false
+	digest: sha256.Digest
+	copy(digest[:], data[n:])
+	if sha256.hash(data[:n]) != digest do return {}, false
+	bytes: [size_of(Record)]u8
+	copy(bytes[:], data[:n])
+	r := transmute(Record) bytes
+	if n != size_of(Record) { r.period = i64(legacy_days) * DAY }
+	if r.period <= 0 || r.period > 255 * DAY || r.period % DAY != 0 ||
+	r.first <= 0 || r.latest < r.first || r.elapsed < min(r.period, r.latest - r.first) ||
+	r.elapsed > r.period do return {}, false
+	return r, true
+}
+
+@(private)
+save :: proc(clock: ^Clock, config: Config, state, settings: string, injected: ^Sample) -> Status {
+	if state == "" || settings == "" || !fsx.make_dirs(state) || !fsx.make_dirs(settings) {
+		return {state = .Invalid}
+	}
+	lock, result := fsx.file_lock(fmt.temp("{}/trial.lock", state), time.Second)
+	if result != .Locked do return { state = .Invalid }
+	defer fsx.file_unlock(&lock)
+	now     := sample(injected)
+	paths   := [2]string {fmt.temp("{}/trial-v1", state), fmt.temp("{}/trial-copy-v1", settings)}
+	next    := clock^
+	r       := &next.record
+	elapsed := i64(0)
+
+	for path in paths {
+		disk, ok := read_record(path, config.legacy_days)
+		if !ok || now.utc < disk.latest do return { state = .Invalid }
+		if disk.first == 0 do continue
+		if r.first == 0 {
+			r^        = disk
+			next.tick = now.tick
+		} else if disk.first != r.first || disk.period != r.period {
+			return {state = .Invalid}
+		}
+		elapsed = max(elapsed, disk.elapsed)
+	}
+
+	if r.first == 0 {
+		r.period = i64(config.days) * DAY
+		if r.period == 0 { r.period = 7 * DAY }
+	}
+	if !advance(&next, now) do return { state = .Invalid }
+	// A second window can have saved part of the same interval.
+	r.elapsed = max(r.elapsed, elapsed)
+	payload  := transmute([size_of(Record)]u8) r^
+	envelope := Envelope {r^, sha256.hash(payload[:])}
+	bytes    := transmute([size_of(Envelope)]u8) envelope
+
+	for path in paths {
+		if !fsx.write_atomic(path, bytes, { flush = true, private = true }) do return { state = .Invalid }
+	}
+
+	next.saved_tick    = now.tick
+	next.saved_elapsed = r.elapsed
+	clock^ = next
+	return status(r^)
+}
+
+checkpoint :: proc(clock: ^Clock, config: Config) -> Status {
+	if config.program == "" do return { state = .Invalid }
+	state    := platform.user_dir(.State, config.program, context.temp_allocator)
+	settings := platform.user_dir(.Config, config.program, context.temp_allocator)
+	return save(clock, config, state, settings, nil)
+}
+
+@(private)
+poll :: proc(clock: ^Clock, config: Config, injected: ^Sample, folder: string) -> Status {
+	if clock.record.first != 0 {
+		next := clock^
+		if !advance(&next, sample(injected)) do return { state = .Invalid }
+		r := next.record
+		if next.tick - next.saved_tick < MINUTE && r.elapsed - next.saved_elapsed < MINUTE &&
+		(r.elapsed < r.period || next.saved_elapsed == r.period) {
+			clock^ = next
+			return status(r)
+		}
+	}
+	if injected != nil do return save(clock, config, folder, folder, injected)
+	return checkpoint(clock, config)
+}
+
+tick :: proc(clock: ^Clock, config: Config) -> Status {
+	if config.program == "" do return { state = .Invalid }
+	return poll(clock, config, nil, "")
+}

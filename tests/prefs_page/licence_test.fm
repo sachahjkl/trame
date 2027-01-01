@@ -10,6 +10,8 @@ licence :: #import "trame:licence"
 prefs_page :: #import "trame:prefs_page"
 #import "trame:testkit/session"
 #import "trame:ui"
+#import "trame:tasks"
+time :: #import "std:temporal"
 #import "base:target"
 #import "base:intrinsics"
 
@@ -71,7 +73,7 @@ the_licence_page_says_its_state :: proc(t: ^testing.T) {
 				ui.next({width = ui.fill(), height = ui.fill()})
 				prefs_page.build(&app.page, &app.prefs, {user = app, pages = LICENCE_PAGES[:], licence = &app.licence})
 			}})
-	prefs_page.licence_init(&app.licence, s.state, {store = {product = SAMPLE_PRODUCT, memory = true}, name = "sample", pricing_url = "https://example.invalid/pricing/", logo = SAMPLE_LOGO, vendor = "Sample Vendor"})
+	prefs_page.licence_init(&app.licence, s.state, {trial = {program = "sample"}, store = {product = SAMPLE_PRODUCT, memory = true}, name = "sample", pricing_url = "https://example.invalid/pricing/", logo = SAMPLE_LOGO, vendor = "Sample Vendor"})
 	defer prefs_page.licence_end(&app.licence)
 	session.wait_text(s, "Unregistered")
 	// (the name in lower case starts its sentence in capitals)
@@ -79,10 +81,29 @@ the_licence_page_says_its_state :: proc(t: ^testing.T) {
 	testing.expect(t, session.find(s, "licence_buy") != nil, "Buy a licence")
 	testing.expect(t, session.find(s, "licence_remove") == nil, "nothing to remove")
 	testing.expect(t, !prefs_page.licence_registered(&app.licence), "not registered")
+	app.licence.status.err = .Not_Read
+	session.frames(s, 1)
+	testing.expect(t, session.find_text(s, licence.error_text(.Not_Read)) != nil)
+	testing.expect(t, session.find_text(s, "Unregistered") == nil)
+	app.licence.status.err = .None
 	app.licence.options.explanation = "sample nécessite une licence."
 	session.frames(s, 1)
 	testing.expect(t, session.find_text(s, app.licence.options.explanation) != nil, "show the localized explanation verbatim")
 	testing.expect(t, session.find_text(s, "Sample is free; a licence supports its development.") == nil, "replace the default explanation")
+	// A snapshot alone cannot disable the activation controls.
+	app.licence.trial.ready  = true
+	app.licence.trial.status = {.Trial, 2}
+	session.frames(s, 1)
+	testing.expect(t, session.find_text(s, "Trial: 2 days left") != nil)
+	app.licence.trial.status = {.Trial, 1}
+	session.frames(s, 1)
+	testing.expect(t, session.find_text(s, "Trial: 1 day left") != nil)
+	app.licence.trial.status = {state = .Invalid}
+	session.frames(s, 1)
+	testing.expect(t, session.find_text(s, "Could not verify the trial") != nil)
+	app.licence.trial.status = {state = .Expired}
+	session.frames(s, 1)
+	testing.expect(t, session.find_text(s, "Trial expired") != nil)
 	session.click(s, "licence_key")
 	session.type_text(s, "SAMPLE1.not.signed")
 	session.click(s, "licence_register")
@@ -106,4 +127,55 @@ the_licence_page_says_its_state :: proc(t: ^testing.T) {
 			return !l.busy && l.pending == ""
 		}, "the queued file was processed")
 	testing.expect(t, app.licence.problem == licence.error_text(.Not_Read), "report the queued file's error")
+}
+
+// The integration runner supplies isolated XDG state and config directories.
+#if target.OS == .Linux && #config(TRAME_TEST_TRIAL, false) {
+	@(test)
+	about_trial_releases_the_worker_and_stops_with_a_long_timer :: proc(t: ^testing.T) {
+		s := session.start(t, { size = { 320, 200 }, build = proc(_: ^session.Session) {} })
+		about: prefs_page.Trial
+		defer prefs_page.trial_end(&about)
+		pool := ui.chores()
+		prefs_page.trial_begin(&about, s.state, {program = "trame-about-test", days = 7})
+		testing.expect(t, prefs_page.trial_text(&about) == "")
+		testing.expect(t, tasks.wait_rest(pool, 2 * time.Second))
+		prefs_page.trial_end(&about)
+		session.frames(s, 1)
+		testing.expect(t, prefs_page.trial_text(&about) == "")
+		prefs_page.trial_begin(&about, s.state, {program = "trame-about-test", days = 7})
+		session.wait_until(s, &about, proc(_: ^session.Session, a: ^prefs_page.Trial) -> bool {
+				return prefs_page.trial_text(a) == "Trial: 7 days left"
+			}, "the About panel received its own trial")
+		testing.expect(t, tasks.wait_rest(pool, 2 * time.Second))
+		testing.expect(t, tasks.counts(pool).timed > 0)
+		testing.expect(t, ui.chores_stop(), "drain the timer without waiting for the next day")
+		_ = ui.chores()
+		prefs_page.trial_end(&about)
+		testing.expect(t, prefs_page.trial_text(&about) == "")
+	}
+
+	@(test)
+	trial_runs_while_settings_are_closed :: proc(t: ^testing.T) {
+		l: prefs_page.Licence
+		s := session.start(t, { size = { 320, 200 }, build = proc(_: ^session.Session) {} })
+		prefs_page.licence_init(&l, s.state, {
+				trial = {program = "trame-trial-integration", days = 7},
+				store = {product = SAMPLE_PRODUCT, path = "build/trial-integration-missing.samplelicence"},
+				logo = SAMPLE_LOGO, vendor = "Sample Vendor",
+			})
+		defer prefs_page.licence_end(&l)
+		testing.expect(t, !l.trial.ready)
+		prefs_page.licence_install_file(&l, "build/trial-integration-missing.samplelicence")
+		session.wait_until(s, &l, proc(_: ^session.Session, l: ^prefs_page.Licence) -> bool {
+				return l.trial.ready
+			}, "the queued file finished before the trial started")
+		testing.expect(t, !l.busy && l.pending == "" && l.trial.status.state == .Trial && l.trial.status.days == 7)
+		prefs_page.licence_install_key(&l, "SAMPLE1.not.signed")
+		testing.expect(t, l.busy && !l.trial.ready)
+		session.wait_until(s, &l, proc(_: ^session.Session, l: ^prefs_page.Licence) -> bool {
+				return !l.busy && l.trial.ready
+			}, "a failed registration resumes the trial")
+		testing.expect(t, l.problem != "" && !prefs_page.licence_registered(&l))
+	}
 }

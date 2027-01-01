@@ -1,0 +1,218 @@
+#module store_session
+
+#import "base:intrinsics"
+#import "base:target"
+#import "std:memory"
+#import "std:os"
+#import "../store_access"
+#import "../ui"
+
+Session :: struct {
+	status: store_access.Status,
+	result: store_access.Status,
+	busy:   bool,
+	ready:  bool,
+	run:    ^Run,
+}
+
+@(private)
+Operation :: enum { Initial, Read, Purchase, Restore }
+
+// Only the interface follows owner. A worker can still return from a native
+// call after the interface has consumed its reply and reused the request slot.
+@(private)
+Run :: struct {
+	owner:     ^Session,
+	link:      ^ui.Task_Box,
+	config:    store_access.Config,
+	thread:    u32,
+	refs:      int,
+	closed:    bool,
+	listener:  u64,
+	dirty:     bool,
+	operation: Operation,
+	reply:     ^ui.Task_Reply,
+	answer:    store_access.Status,
+	double:    ^Test_Data,
+}
+
+@(private)
+release :: proc(data: rawptr) {
+	r := (^Run)(data)
+	if intrinsics.atomic_sub(&r.refs, 1) != 1 do return
+	ui.task_link_release(r.link)
+	memory.free(r, os.heap_allocator())
+}
+
+start :: proc(s: ^Session, state: ^ui.State, config: store_access.Config) -> bool {
+	return begin(s, state, config, nil)
+}
+
+@(private)
+begin :: proc(s: ^Session, state: ^ui.State, config: store_access.Config, double: ^Test_Data) -> bool {
+	if s == nil || state == nil || s.run != nil do return false
+	s^ = {}
+	r := memory.new(Run, os.heap_allocator()) or_else nil
+	if r == nil do return false
+	r^ = {owner = s, link = ui.task_link(state), .config, refs = 1, .double}
+	if r.link == nil || !enter_apartment(r) {
+		release(r)
+		return false
+	}
+	s.run = r
+	if request(s, .Initial) do return true
+	stop(s)
+	return false
+}
+
+refresh :: proc(s: ^Session) -> bool {
+	if s == nil || s.run == nil do return false
+	if s.busy {
+		intrinsics.atomic_store(&s.run.dirty, true)
+		return true
+	}
+	return request(s, .Read)
+}
+
+purchase :: proc(s: ^Session) -> bool { return request(s, .Purchase) }
+
+restore :: proc(s: ^Session) -> bool { return request(s, .Restore) }
+
+stop :: proc(s: ^Session) {
+	if s == nil || s.run == nil do return
+	r := s.run
+	assert(on_owner_thread(r))
+	intrinsics.atomic_store(&r.closed, true)
+	s^ = {}
+	cancel_watch(r)
+	leave_apartment()
+	release(r)
+}
+
+@(private)
+cancel_watch :: proc(r: ^Run) {
+	id := intrinsics.atomic_exchange(&r.listener, u64(0))
+	if id == 0 do return
+	#if TEST_SESSION {
+		if r.double != nil { r.double.stop_requested = true; return }
+	}
+	store_access.stop(id)
+}
+
+@(private)
+apply :: proc(s: ^Session, status: store_access.Status) {
+	s.busy   = false
+	s.result = status
+	if status == .Cancelled || status == .Pending do return
+	s.status, s.ready = status, true
+}
+
+@(private)
+request :: proc(s: ^Session, operation: Operation) -> bool {
+	if s == nil || s.run == nil || s.busy do return false
+	r := s.run
+	assert(on_owner_thread(r))
+	if operation == .Read do intrinsics.atomic_store(&r.dirty, false)
+	r.reply = ui.task_reply_reserve(r.link)
+	if r.reply == nil { apply(s, .Unavailable); return false }
+	s.busy      = true
+	r.operation = operation
+	intrinsics.atomic_add(&r.refs, 1)
+	#if TEST_SESSION {
+		if r.double != nil {
+			test_request(r)
+			return true
+		}
+	}
+	#if target.OS == .Windows {
+		if operation == .Purchase {
+			if !store_access.purchase(r.config, receive, r) { publish(r, .Unavailable) }
+			return true
+		}
+	}
+	// The callback owns one reference even if it runs inside the native call.
+	intrinsics.atomic_add(&r.refs, 1)
+	if ui.chore_submit(work, r, { on_drop = dropped }) do return true
+	ui.task_reply_release(r.reply)
+	release(r)
+	release(r)
+	apply(s, .Unavailable)
+	return false
+}
+
+@(private)
+dropped :: proc(data: rawptr) {
+	publish((^Run)(data), .Unavailable)
+	release(data)
+}
+
+@(private)
+work :: proc(data: rawptr) {
+	r := (^Run)(data)
+	defer release(r)
+	if r.operation == .Initial && !intrinsics.atomic_load(&r.closed) {
+		intrinsics.atomic_add(&r.refs, 1)
+		id := store_access.watch(r.config, event, r)
+		if id == 0 {
+			release(r)
+		} else {
+			intrinsics.atomic_store(&r.listener, id)
+			// Stop can race registration before the listener has an ID.
+			if intrinsics.atomic_load(&r.closed) do cancel_watch(r)
+		}
+	}
+	if intrinsics.atomic_load(&r.closed) {
+		ui.task_reply_release(r.reply)
+		release(r)
+		return
+	}
+	accepted := false
+	switch r.operation {
+	case .Initial, .Read: accepted = store_access.read(r.config, receive, r)
+	case .Purchase: accepted = store_access.purchase(r.config, receive, r)
+	case .Restore: accepted = store_access.restore(r.config, receive, r)
+	}
+	if !accepted do publish(r, .Unavailable)
+}
+
+@(private)
+receive :: proc "c" (data: rawptr, status: store_access.Status) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	publish((^Run)(data), status)
+}
+
+@(private)
+publish :: proc(r: ^Run, status: store_access.Status) {
+	r.answer = status
+	ui.task_reply_post(r.reply, deliver, r, release)
+}
+
+@(private)
+deliver :: proc(data: rawptr, _: u64) {
+	r := (^Run)(data)
+	defer release(r)
+	if intrinsics.atomic_load(&r.closed) do return
+	apply(r.owner, r.answer)
+	if intrinsics.atomic_load(&r.dirty) do refresh(r.owner)
+}
+
+@(private)
+event :: proc "c" (data: rawptr, status: store_access.Status) {
+	context = Context {allocator = os.heap_allocator(), temp_allocator = os.heap_allocator()}
+	r      := (^Run)(data)
+	if status == .Stopped { release(r); return }
+	if status != .Changed || intrinsics.atomic_load(&r.closed) do return
+	if intrinsics.atomic_exchange(&r.dirty, true) do return
+	reply := ui.task_reply_reserve(r.link)
+	if reply == nil { intrinsics.atomic_store(&r.dirty, false); return }
+	intrinsics.atomic_add(&r.refs, 1)
+	ui.task_reply_post(reply, changed, r, release)
+}
+
+@(private)
+changed :: proc(data: rawptr, _: u64) {
+	r := (^Run)(data)
+	defer release(r)
+	if intrinsics.atomic_load(&r.closed) || !intrinsics.atomic_load(&r.dirty) do return
+	if !r.owner.busy do refresh(r.owner)
+}

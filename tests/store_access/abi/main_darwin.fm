@@ -37,6 +37,11 @@ main :: proc() {
 	invalid       := TEST_IDENTITY
 	invalid.app_id = 0 // An absent app ID must fail Swift's input check without starting a task.
 	assert(!store_access.read(invalid, reject_reply, completion), "invalid Store access read started")
+	assert(!store_access.purchase(invalid, reject_reply, completion))
+	assert(!store_access.restore(invalid, reject_reply, completion))
+	assert(store_access.watch(invalid, reject_reply, completion) == 0)
+	assert(store_access.watch(TEST_IDENTITY, nil, completion) == 0)
+	store_access.stop(0)
 
 	receive :: proc "c" (data: rawptr, status: store_access.Status) {
 		if data == nil do intrinsics.trap()
@@ -49,9 +54,37 @@ main :: proc() {
 		completion.status = status
 		sync.sema_post(&completion.ready)
 	}
-	assert(store_access.read(TEST_IDENTITY, receive, completion), "Store access read did not start")
-	assert(sync.sema_wait_with_timeout(&completion.ready, REPLY_LIMIT), "Store access reply did not arrive")
-	assert(completion.data == rawptr(completion), "Store access reply changed the data pointer")
-	assert(completion.status == .Wrong_App, "Store access reply did not report Wrong_App")
-	assert(!sync.sema_wait_with_timeout(&completion.unexpected, EXTRA_REPLY_LIMIT), "unexpected Store access reply")
+	// Each request owns a separate address so a duplicate cannot satisfy the next wait.
+	states: [5]^Completion
+
+	for &state in states {
+		state = memory.new(Completion, os.heap_allocator()) or_else nil
+		assert(state != nil)
+	}
+
+	assert(store_access.read(TEST_IDENTITY, receive, states[0]))
+	assert(store_access.purchase(TEST_IDENTITY, receive, states[1]))
+	assert(store_access.restore(TEST_IDENTITY, receive, states[2]))
+	first  := store_access.watch(TEST_IDENTITY, receive, states[3])
+	second := store_access.watch(TEST_IDENTITY, receive, states[4])
+	assert(first != 0 && second != 0 && first != second)
+	store_access.stop(first)
+	store_access.stop(first)
+	store_access.stop(second)
+
+	for state, index in states {
+		assert(sync.sema_wait_with_timeout(&state.ready, REPLY_LIMIT), "Store access reply did not arrive")
+		assert(state.data == rawptr(state), "Store access reply changed the data pointer")
+		if index < 3 {
+			assert(state.status == .Wrong_App)
+		} else {
+			assert(state.status == .Stopped)
+		}
+	}
+
+	assert(!sync.sema_wait_with_timeout(&completion.unexpected, EXTRA_REPLY_LIMIT), "refused request replied")
+
+	for state in states {
+		assert(state.reply_count.load(.Relaxed) == 1, "duplicate Store access reply")
+	}
 }

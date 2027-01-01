@@ -436,6 +436,22 @@ hidden `general.seen_version` (`changelog_register` registers it). Another versi
 1.2.0" stays until it is clicked (`ui.announce`'s `stays`), and the click calls `open`, where the program shows its
 settings at `CHANGELOG_PAGE` (`show`). The first start says nothing. `changelog_destroy` frees the page's text.
 
+## Trials without a licence store
+
+For an About panel, keep a `prefs_page.Trial` in the application. Start it once after the UI task pool starts.
+Skip startup for temporary profiles, screenshots and tests. Keep the program identifier constant.
+
+```formula
+prefs_page.trial_begin(&app.trial, &app.main.state, {program = PROGRAM, days = 7})
+text := prefs_page.trial_text(&app.trial, explain = true)
+prefs_page.trial_end(&app.trial)          // before releasing the application
+```
+
+While the result is pending or after `trial_end`, `trial_text` returns an empty string.
+If all features remain available after expiration, set `explain = true` to say so on the next line.
+Otherwise, it returns the localized time left, expiry or verification error. Use the text in the current build.
+Starting again cancels the previous request. Ending a trial cancels pending replies and leaves its records intact.
+
 ## The licence
 
 A program that sells a licence ([licence.md](licence.md)) shows it on the toolkit's **Licence** page
@@ -456,8 +472,19 @@ prefs_page.licence_remove(&app.licence)                    // after the user con
 prefs_page.licence_end(&app.licence)                       // at the end, the window's State closed
 ```
 
-- Under **Unregistered**, the page shows `Licence_Options.explanation` exactly as supplied. Pass localized text for a paid program.
-  Keep the text valid while the page uses it. If empty, Trame translates “`<name>` is free; a licence supports its development.”
+- To show an offline trial, set `Licence_Options.trial = {program = PROGRAM, days = 7, legacy_days = 30}`.
+  Keep `program` constant for the lifetime of the program. Use `legacy_days` only for older records without a duration.
+  An empty identifier disables trials. Memory stores always skip them.
+- The trial starts after a successful unregistered read and any queued licence file.
+  A worker checks the trial even when settings are closed. It schedules the next check when the displayed day changes or the trial expires.
+  A licence change discards outstanding trial replies. Removal resumes the original trial.
+- For a custom display, call `prefs_page.trial_text(&app.licence.trial)`.
+  `Licence.trial.ready` tells you when `Licence.trial.status` is available.
+  `.Trial` gives the remaining `days`, rounded up. `.Expired` and `.Invalid` stop updates.
+  These states never register the program or block activation, saving or closing.
+- The page shows `Licence_Options.explanation` exactly as supplied. Keep the localized text valid while the page uses it.
+  By default, the trial page explains that all features remain available after expiry.
+  Without a trial, the default text explains that a licence supports development.
   If a stored key is invalid, the page also shows the reason (`licence.error_text`).
 - The actions are **Buy a licence** (opens `pricing_url`; none
   when it is ""), a field to paste a key and **Register**, **Choose a licence file…** (the system's dialog), **Remove the
