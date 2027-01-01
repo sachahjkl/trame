@@ -33,6 +33,111 @@ observer :: proc(user: rawptr, name: string, _: ^Prefs) {
 }
 
 @(test)
+preference_user_edits_include_shadowed_resets_and_imports :: proc(t: ^testing.T) {
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	register(&p, DEFS)
+	effective, edits: Seen
+	effective.names.allocator, edits.names.allocator = context.temp_allocator, context.temp_allocator
+	_ = watch(&p, "net.", observer, &effective)
+	_ = watch(&p, "net.", observer, &edits, user_edits = true)
+
+	load_text(&p, USER_MAGIC + "\nnet.agent\tbaseline\nnet.late\tloaded\n", .User)
+	_ = apply_args(&p, {"--pref", "net.agent=command"})
+	register(&p, {{name = "net.late", kind = .String}})
+	_ = set_bool(&p, "net.enabled", false, .Policy)
+	testing.expect_value(t, p.user_version, 0)
+	testing.expect_value(t, edits.calls, 0)
+	testing.expect_value(t, effective.calls, 4)
+
+	_ = set_string(&p, "net.agent", "shadowed")
+	_ = set_string(&p, "net.agent", "shadowed")
+	_ = reset(&p, "net.agent")
+	_ = reset(&p, "net.agent")
+	testing.expect_value(t, string_of(&p, "net.agent"), "command")
+	_, present := user_text(&p, "net.agent")
+	testing.expect(t, !present)
+	testing.expect_value(t, effective.calls, 4)
+	testing.expect_value(t, edits.calls, 2)
+
+	load_text(&p, USER_MAGIC + "\nnet.max_conns\tinvalid\nnet.late\timported\nnet.waiting\tnew\n", .User, change = true)
+	testing.expect_value(t, p.user_version, 5)
+	testing.expect_value(t, edits.calls, 5)
+	testing.expect_value(t, effective.calls, 5)
+	testing.expect_value(t, string_of(&p, "net.late"), "imported")
+	reset(&p, "net.late")
+	testing.expect_value(t, edits.calls, 6)
+	testing.expect_value(t, p.user_version, 6)
+	_ = reset(&p, "net.waiting")
+	_, present = user_text(&p, "net.waiting")
+	testing.expect(t, !present)
+	testing.expect_value(t, edits.calls, 7)
+	testing.expect_value(t, p.user_version, 7)
+	testing.expect_value(t, set_user_text(&p, "net.max_conns", "still invalid"), Set_Error.Bad_Type)
+	text, present := user_text(&p, "net.max_conns")
+	testing.expect(t, present && text == "still invalid")
+	testing.expect_value(t, edits.calls, 8)
+	testing.expect_value(t, p.user_version, 8)
+}
+
+@(test)
+preference_user_edits_keep_names_during_reentrant_delivery :: proc(t: ^testing.T) {
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	Probe :: struct { test: ^testing.T, removed: int, calls: int }
+	probe := Probe {test = t}
+	_ = watch(&p, "late", proc(user: rawptr, name: string, p: ^Prefs) {
+			probe       := (^Probe)(user)
+			probe.calls += 1
+			if name == "late" {
+				unwatch(p, probe.removed)
+				register(p, {{name = "late", kind = .String}})
+				set_string(p, "late.nested", "second")
+				testing.expect_value(probe.test, name, "late")
+			}
+		}, &probe, user_edits = true)
+	removed_calls := 0
+	probe.removed  = watch(&p, "late", proc(user: rawptr, _: string, _: ^Prefs) { (^int)(user)^ += 1 }, &removed_calls, user_edits = true)
+	names: Seen
+	names.names.allocator = context.temp_allocator
+	_ = watch(&p, "late", observer, &names, user_edits = true)
+	// Pass a registry-owned key. Registration in the first callback frees that key.
+	load_text(&p, USER_MAGIC + "\nlate\tbaseline\n", .User)
+	key := collections.get(&p.pending, "late") or { testing.fail_now(t, "the baseline name is pending"); return }
+	_    = set_string(&p, key.name, "first")
+	testing.expect_value(t, probe.calls, 2)
+	testing.expect_value(t, removed_calls, 0)
+	if testing.expect_value(t, names.calls, 2) {
+		testing.expect_value(t, names.names.data[0], "late.nested")
+		testing.expect_value(t, names.names.data[1], "late")
+	}
+	testing.expect_value(t, p.user_version, 2)
+	if testing.expect(t, ref_of(&p, "late") != NO_REF) { testing.expect_value(t, string_of(&p, "late"), "first") }
+}
+
+@(test)
+preference_user_edits_from_a_baseline_callback_stay_edits :: proc(t: ^testing.T) {
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	register(&p, DEFS)
+	_ = watch(&p, "net.agent", proc(_: rawptr, _: string, p: ^Prefs) { set_int(p, "net.max_conns", 9) }, nil)
+	edits: Seen
+	edits.names.allocator = context.temp_allocator
+	_ = watch(&p, "net.", observer, &edits, user_edits = true)
+	load_text(&p, USER_MAGIC + "\nnet.agent\tbaseline\n", .User)
+	if testing.expect_value(t, edits.calls, 1) { testing.expect_value(t, edits.names.data[0], "net.max_conns") }
+	testing.expect_value(t, p.user_version, 1)
+
+	state := snapshot(&p)
+	defer snapshot_destroy(state)
+	_ = set_int(&p, "net.max_conns", 12)
+	_ = restore(&p, state)
+	testing.expect_value(t, int_of(&p, "net.max_conns"), 9)
+	testing.expect_value(t, edits.calls, 3)
+	testing.expect_value(t, p.user_version, 3)
+}
+
+@(test)
 defaults_and_typed_reads :: proc(t: ^testing.T) {
 	p := prefs_make()
 	defer prefs_destroy(&p)

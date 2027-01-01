@@ -34,6 +34,14 @@ The interface records a changed name once per batch. Reserve space when a defini
 unknown key enters the registry. A load or registration can affect a later export without
 requesting a write. Include hidden values and removals, even when no observer runs.
 
+Windows that share a user layer need the name of an edit at the mutation. An effective-value observer cannot see a
+reset under a command-line override or a user value waiting for a definition. Use the same observer list for both
+events. A user edit advances the version once and notifies the edit observers before the effective observers.
+Baseline loads, registration and reload replay can update the journal without emitting an edit event.
+Pass the edit intent to each mutation. A callback can start a new edit while a baseline load is in progress.
+Copy an unregistered name for delivery because a callback can register it and free the pending key.
+Keep observer IDs across a reload so existing subscriptions and removals still work.
+
 Complete texts can replace one another. Distinct edits need an ordered queue. Each generation
 owns a bounded FIFO of complete batches and a mirror of the two groups of saved values.
 Only the saver sorts and encodes that mirror. A full queue or a short buffer keeps the names

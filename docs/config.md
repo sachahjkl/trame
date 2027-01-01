@@ -174,6 +174,19 @@ config.unwatch(&p, id)
 ```
 
 `fn` runs synchronously, on the changing thread, after any preference whose name starts with `prefix` changes.
+By default, it observes changes to the effective value and its source. Pass `user_edits = true` to observe only
+edits to the saved user layer. This includes edits under an override, resets and names that have no definition yet.
+A reset can remove a pending user value and still return `.Unknown` because the name has no definition.
+
+Each edit advances `user_version` once. The edit observers run before the effective observers.
+Baseline loads, late registration, profile reload and changes to higher layers do not notify edit observers.
+An import with `load_text(change = true)` does notify them for edits to the user layer.
+The name is borrowed for the call. A callback can read the registry, edit it again or remove an observer.
+An observer added during delivery does not receive that event. A nested edit has its own synchronous delivery.
+
+Use `user_text` to read the edited value and whether it exists. To copy the edit into another registry,
+call `set_user_text` when it exists and `reset` when it does not. `set_user_text` returns the validation result.
+It preserves a refused value for the file when no other user value is active, as a profile import does.
 
 To keep a typed settings struct in step with a prefix without tracking observer ids manually, use `bind`:
 

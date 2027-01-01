@@ -88,11 +88,12 @@ Ref :: distinct int
 NO_REF :: Ref(-1)
 
 Observer :: struct {
-	prefix: string, // owned
-	fn:     proc(user: rawptr, name: string, p: ^Prefs),
-	user:   rawptr,
-	drop:   proc(user: rawptr, allocator: Allocator), // optional: frees `user` on unwatch or prefs_destroy
-	id:     int,
+	prefix:     string, // owned
+	fn:         proc(user: rawptr, name: string, p: ^Prefs),
+	user:       rawptr,
+	drop:       proc(user: rawptr, allocator: Allocator), // optional: frees `user` on unwatch or prefs_destroy
+	id:         int,
+	user_edits: bool,
 }
 
 Prefs :: struct {
@@ -202,32 +203,19 @@ register :: proc(p: ^Prefs, defs: []Def) -> (refused: int) {
 		// a value waiting for this definition (profile file or command line read before registration)
 		if pv, found := collections.get(&p.pending, d.name); found {
 			key, _, _ := collections.remove_kv(&p.pending, d.name)
-			edit_reload: u64
 			if pv.change != 0 {
-				edit_reload = p.changed_names.data[pv.change - 1].reload
 				p.changed_names.data[pv.change - 1].name = d.name
 				p.entries.data[idx].change = pv.change
 			}
 			memory.free(key, p.allocator)
-			// (the file has these values, or not, as it had when they came)
-			user_version := p.user_version
-			layers       := [3]Source {.User, .Command_Line, .Policy}
+			layers := [3]Source {.User, .Command_Line, .Policy}
 
 			for src in layers {
 				if pv.has[src] {
-					err := set_from_string(p, d.name, pv.value[src], src)
-					if err != .None && err != .Locked {
-						refused += 1
-						if src == .User { keep_user_text(p, &p.entries.data[idx], pv.value[src]) }
-					}
+					err := set_text(p, d.name, pv.value[src], src, edit = false, keep_invalid = true)
+					if err != .None && err != .Locked { refused += 1 }
 				}
 				memory.free(pv.value[src], p.allocator)
-			}
-
-			p.user_version = user_version
-			// Registration changes the export group but does not turn a loaded value into a local edit.
-			if position := p.entries.data[idx].change; position != 0 {
-				p.changed_names.data[position - 1].reload = edit_reload
 			}
 		} else {
 			reserve_changes(p)
@@ -339,63 +327,86 @@ in_kind_range :: proc(d: Def, n: f64) -> bool {
 // lower layer is refused (`.Locked`) while a higher layer owns the preference for this run; a policy value also locks it.
 // `.Default` sets nothing: a default comes from the definition, and reset goes back to it.
 set_from_string :: proc(p: ^Prefs, name: string, text: string, source: Source) -> Set_Error {
+	return set_text(p, name, text, source, edit = true)
+}
+
+// Replay text from the saved user layer, including a value the current definition refuses.
+set_user_text :: proc(p: ^Prefs, name, text: string) -> Set_Error {
+	return set_text(p, name, text, .User, edit = true, keep_invalid = true)
+}
+
+@(private = "file")
+set_text :: proc(p: ^Prefs, name, text: string, source: Source, edit: bool, keep_invalid := false) -> Set_Error {
+	user_edit := edit && source == .User
 	i := collections.get(&p.index, name) or {
 		// not registered (yet): remember it per layer, it applies when the definition arrives
 		if source != .Default {
 			pv, had := collections.get(&p.pending, name)
+			if pv.has[source] && pv.value[source] == text do return .Unknown
 			if !had {
 				pv.name = strings.clone(name, p.allocator) or_else ""
 				_       = collections.set(&p.pending, pv.name, pv)
 				reserve_changes(p)
 			}
+			copy := strings.clone(text, p.allocator) or_else ""
 			memory.free(pv.value[source], p.allocator)
-			pv.value[source] = (strings.clone(text, p.allocator) or_else "")
+			pv.value[source] = copy
 			pv.has[source]   = true
-			if source == .User { record_change(p, pv.name, &pv.change) }
+			if source == .User { record_change(p, pv.name, &pv.change, mark_edit = user_edit) }
 			_ = collections.set(&p.pending, name, pv)
-			if source == .User { p.user_version += 1 }
+			if user_edit { notify(p, pv.name, effective = false, user_edit = true) }
 		}
 		return .Unknown
 	}
 	e := &p.entries.data[i]
-	v := parse_value(e.def, text) or err { return err }
+	v := parse_value(e.def, text) or err {
+		if source == .User && keep_invalid {
+			// A refused value under an active user value does not change the exported value.
+			edited := user_edit && e.source != .User
+			if keep_user_text(p, e, text, mark_edit = edited) && edited {
+				notify(p, e.def.name, effective = false, user_edit = true)
+			}
+		}
+		return err
+	}
 	if source == .Default || source < e.source {
 		// a higher layer decides for this run: the user's value is kept for the profile file
 		if source == .User {
-			keep_user_text(p, e, text)
-			p.user_version += 1
+			changed := keep_user_text(p, e, text, mark_edit = user_edit)
+			if changed && user_edit { notify(p, e.def.name, effective = false, user_edit = true) }
 		}
 		return .Locked
 	}
-	// a higher layer over the user's value: that value stays the user's
-	if source > .User && e.source == .User { keep_user_text(p, e, value_text(e.def, e.value)) }
-	assign(p, i, v, source)
+	if source > .User && e.source == .User {
+		_ = keep_user_text(p, e, value_text(e.def, e.value), mark_edit = false)
+	}
+	if assign(p, i, v, source, mark_edit = user_edit) {
+		notify(p, e.def.name, user_edit = user_edit)
+	}
 	return .None
 }
 
 @(private)
-keep_user_text :: proc(p: ^Prefs, e: ^Entry, text: string) {
+keep_user_text :: proc(p: ^Prefs, e: ^Entry, text: string, mark_edit := true) -> bool {
+	if e.has_user && e.user_text == text do return false
 	s := (strings.clone(text, p.allocator) or_else "")
 	memory.free(e.user_text, p.allocator)
 	e.user_text, e.has_user = s, true
-	record_change(p, e.def.name, &e.change)
+	record_change(p, e.def.name, &e.change, mark_edit)
+	return true
 }
 
 @(private)
-assign :: proc(p: ^Prefs, i: int, v: Value, source: Source) {
-	e       := &p.entries.data[i]
-	changed := e.value.b != v.b || e.value.i != v.i || e.value.f != v.f || e.value.s != v.s
-	new_s   := (strings.clone(v.s, p.allocator) or_else "")
+assign :: proc(p: ^Prefs, i: int, v: Value, source: Source, mark_edit := true) -> bool {
+	e := &p.entries.data[i]
+	if e.source == source && e.value.b == v.b && e.value.i == v.i && e.value.f == v.f && e.value.s == v.s do return false
+	new_s := (strings.clone(v.s, p.allocator) or_else "")
 	memory.free(e.value.s, p.allocator)
-	e.value   = v
-	e.value.s = new_s
-	if source != e.source || changed {
-		e.source   = source
-		p.version += 1
-		if source == .User { p.user_version += 1 }
-		record_change(p, e.def.name, &e.change)
-		notify(p, e.def.name)
-	}
+	e.value, e.source = v, source
+	e.value.s         = new_s
+	p.version        += 1
+	record_change(p, e.def.name, &e.change, mark_edit)
+	return true
 }
 
 // Typed sets by name, with the validation of set_from_string (which is for text a user typed).
@@ -418,19 +429,25 @@ set_string :: proc(p: ^Prefs, name: string, v: string, source: Source = Source.U
 // Back to the default (the user layer only: a command line value stays for this run). Under a policy it is refused
 // (`.Locked`) and changes nothing.
 reset :: proc(p: ^Prefs, name: string) -> Set_Error {
-	i := collections.get(&p.index, name) or { return .Unknown }
+	i := collections.get(&p.index, name) or {
+		if pending := collections.get_ptr(&p.pending, name); pending != nil && pending.has[.User] && !pending.has[.Policy] {
+			memory.free(pending.value[.User], p.allocator)
+			pending.value[.User], pending.has[.User] = "", false
+			record_change(p, pending.name, &pending.change)
+			notify(p, pending.name, effective = false, user_edit = true)
+		}
+		return .Unknown
+	}
 	e := &p.entries.data[i]
 	if e.source == .Policy do return .Locked
+	edited := e.has_user || e.source == .User
 	if e.has_user {
 		memory.free(e.user_text, p.allocator)
 		e.user_text, e.has_user = "", false
 		record_change(p, e.def.name, &e.change)
-		p.user_version += 1
 	}
-	if e.source == .Command_Line do return .None // this run keeps the command line's value
-	if e.source == .Default do return .None
-	assign(p, i, e.def.default, .Default)
-	p.user_version += 1
+	effective := e.source == .User && assign(p, i, e.def.default, .Default)
+	notify(p, e.def.name, effective, user_edit = edited)
 	return .None
 }
 
@@ -442,11 +459,12 @@ is_locked :: proc(p: ^Prefs, r: Ref) -> bool { return p.entries.data[int(r)].sou
 ////////////////////////////////
 // Observers
 
-// `fn` runs (synchronously, on the changing thread) after any preference whose name starts with `prefix` changes.
+// Observe effective changes or edits to the saved user layer, including names with no definition yet.
 // Returns an id for `unwatch`.
-watch :: proc(p: ^Prefs, prefix: string, fn: proc(user: rawptr, name: string, p: ^Prefs), user: rawptr) -> int {
+watch :: proc(p: ^Prefs, prefix: string, fn: proc(user: rawptr, name: string, p: ^Prefs), user: rawptr, user_edits := false) -> int {
 	p.next_observer += 1
-	_ = collections.append(&p.observers, Observer {prefix = (strings.clone(prefix, p.allocator) or_else ""), .fn, .user, id = p.next_observer})
+	_ = collections.append(&p.observers, Observer {prefix = (strings.clone(prefix, p.allocator) or_else ""), .fn, .user,
+			id = p.next_observer, .user_edits})
 	return p.next_observer
 }
 
@@ -510,15 +528,31 @@ bind :: proc(
 }
 
 @(private)
-notify :: proc(p: ^Prefs, name: string) {
-	// an observer may add or remove observers: iterate a copy of the ids
+notify :: proc(p: ^Prefs, name: string, effective := true, user_edit := false) {
+	if user_edit { p.user_version += 1 }
+	if p.observers.count == 0 || (!effective && !user_edit) do return
+	// A callback can add or remove observers. Capture both groups before calling either.
 	ids := collections.array_make(int, 0, context.temp_allocator)
 
-	for o in collections.to_slice(&p.observers) { if strings.has_prefix(name, o.prefix) { _ = collections.append(&ids, o.id) } }
+	for edits in ([2]bool { true, false }) {
+		if !(user_edit if edits else effective) do continue
+
+		for o in collections.to_slice(&p.observers) {
+			if o.user_edits == edits && strings.has_prefix(name, o.prefix) { _ = collections.append(&ids, o.id) }
+		}
+	}
+
+	if ids.count == 0 do return
+
+	// Registering a pending name frees its key during the callback.
+	callback_name := name
+	if user_edit && !effective && !collections.has(&p.index, name) {
+		callback_name = strings.clone(name, context.temp_allocator) or { return }
+	}
 
 	for id in collections.to_slice(&ids) {
 		for o in collections.to_slice(&p.observers) {
-			if o.id == id { o.fn(o.user, name, p); break }
+			if o.id == id { o.fn(o.user, callback_name, p); break }
 		}
 	}
 }
@@ -592,11 +626,9 @@ load_file :: proc(p: ^Prefs, path: string, source: Source, loc := #caller_locati
 // it in the problems. `change`: what is read is a change of the user's layer (an import, from another machine), so
 // user_version moves and the program saves it; false: the profile file itself, which already holds it.
 load_text :: proc(p: ^Prefs, text: string, source: Source, origin: string = "", change: bool = false) -> (applied: int, problems: collections.Array(string)) {
-	problems      = collections.array_make(string, 0, context.temp_allocator)
-	user_version := p.user_version
-	defer if !change { p.user_version = user_version }
-	text  := text
-	first := true
+	problems = collections.array_make(string, 0, context.temp_allocator)
+	text    := text
+	first   := true
 
 	for line in strings.lines_iterator(&text) {
 		if first {
@@ -611,12 +643,11 @@ load_text :: proc(p: ^Prefs, text: string, source: Source, origin: string = "", 
 		tab := strings.index_byte(line, '\t')
 		if tab <= 0 { _ = collections.append(&problems, fmt.temp("malformed line {:q}", line)); continue }
 		name, value := line[:tab], unescape(line[tab + 1:])
-		e := set_from_string(p, name, value, source)
+		e := set_text(p, name, value, source, edit = change, keep_invalid = true)
 		switch e {
 		case .None: applied += 1
 		case .Unknown: applied += 1 // not registered yet: kept, applied when the definition arrives
 		case .Locked, .Bad_Type, .Out_Of_Range, .Not_A_Choice:
-			if source == .User && e != .Locked { keep_user_text(p, &p.entries.data[(collections.get(&p.index, name) or_else {})], value) }
 			_ = collections.append(&problems, fmt.temp("{}: {}", fmt.to_string("[len={}]", len(name)), set_error_text(e)))
 		}
 	}
@@ -651,14 +682,17 @@ default_string :: proc(p: ^Prefs, r: Ref, allocator: Allocator = context.temp_al
 user_text :: proc(p: ^Prefs, name: string, allocator: Allocator = context.temp_allocator) -> (text: string, ok: bool) {
 	if i, found := collections.get(&p.index, name); found {
 		e := &p.entries.data[i]
-		switch {
-		case e.source == .User: return (strings.clone(value_text(e.def, e.value), allocator) or_else ""), true
-		case e.has_user: return (strings.clone(e.user_text, allocator) or_else ""), true
-		}
-		return "", false
+		value, present := entry_user_text(e.def, e.value, e.source, e.user_text, e.has_user)
+		return (strings.clone(value, allocator) or_else ""), present
 	}
 	if pv, found := collections.get(&p.pending, name); found && pv.has[.User] { return (strings.clone(pv.value[.User], allocator) or_else ""), true }
 	return "", false
+}
+
+@(private)
+entry_user_text :: proc(def: Def, value: Value, source: Source, text: string, present: bool) -> (string, bool) {
+	if source == .User do return value_text(def, value), true
+	return text if present else "", present
 }
 
 @(private)
