@@ -63,6 +63,8 @@ If `ui.task` returns false, it has already called `lost` when supplied. Do not f
 If `done` is nil, release the job's data from `work` on success and from `lost` if work never starts.
 Use `lost` for refused submissions, tasks discarded by the pool, and replies that cannot reach the State.
 It can run on the submitting thread, a worker or the thread that discards replies.
+During window retirement, the interface thread can discard replies between frames.
+Keep `lost` free of waits and I/O. Release the reply's resources without touching a retired window.
 
 Stop the chores only at application shutdown. Closing one window must not wait for the process pool.
 If the application uses the [portable shutdown budget](getting-started.md#shutdown), let that budget cover the drain.

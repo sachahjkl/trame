@@ -177,6 +177,9 @@ If it returns true, the caller's list is empty. If it returns false, keep the li
 At shutdown, call `ui.storage_close_finish(&close)` on the shutdown worker for any list you still own.
 Drain the chores before process exit so accepted close jobs also finish.
 
+The list saves picker history, view layouts and recent palette choices. A failed write can lose this history.
+For data required at restart, use a separate writer. If `writer_close` reports failure, cancel the restart.
+
 ## Recent lists
 
 `Recent` keeps a capped newest-first list of documents or folders persisted over `Kept` (`recent_load(&r, &s, cap)`,

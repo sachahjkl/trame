@@ -81,6 +81,8 @@ Follow the [Host shutdown sequence](getting-started.md#shutdown) for a Host. For
 `post_discard_closed` returns false for a nil or open State. For a closed State it disconnects linked producers
 and waits for active linked posts to leave. It runs loss callbacks for queued messages and no delivery callbacks.
 Keep the spill allocator and loss callbacks usable on the worker. `destroy_wait` finishes retained storage and waits for font borrows.
+When another window stays open, `destroy_ready` can discard messages on the interface thread between frames.
+Keep `on_drop` and `lost` free of waits and I/O on every thread.
 
 The queue itself is `ui.Post_Queue` (`post_queue_init`, `post_queue_push`, `post_queue_drain`...), usable without a
 State by a loop of its own. Tests: `tests/post`.

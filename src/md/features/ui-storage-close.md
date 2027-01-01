@@ -12,6 +12,11 @@ For file dialogs, keep any list the caller did not detach in the closing State. 
 transfer it without waiting. After refusal, the next pass can retry. `destroy_wait` finishes any retained list
 on the shutdown worker, even after the pool has closed. Never issue storage I/O from `destroy_begin`.
 
+The detached list holds interface history: picker folders, window layouts and recent palette choices.
+Wait for accepted writes to finish so a new process cannot race the old writers. A failure to remember
+this history does not prevent a restart. Keep documents, drafts, application sessions and preferences
+out of this list. Their owners must check the final save result before requesting a restart.
+
 A persistent file has one stable owner while a close is pending. Reopening the path reuses its in-memory state and
 the same writer. The close can retire the owner only after its writes stop and the last release still matches.
 Registry locks cover ownership changes only. They never cover disk I/O or a join.
