@@ -22,6 +22,14 @@ While a spill is pending, subsequent posts use that same list to preserve postin
 The same wake and drain budget apply to both storage paths.
 Keep allocation, callbacks and freeing out of the spill critical section.
 After publishing a node, the producer no longer owns it. The recipient can drain or destroy it immediately.
+
+An owner-thread continuation needs a separate admission boundary. Import and export advance one batch per build
+without sending empty jobs to the pool. Stage these replies until the next outer drain, then splice them into the
+spill list in one operation. This keeps both the ring and spill loops from consuming a continuation they just
+accepted. It also keeps a synchronous wake or nested drain from advancing the continuation early.
+Only the State's owner stages replies. Discard must still release staged replies after the owner hands off the State.
+Once the queue closes, continuations dispose of their data rather than advancing work.
+
 Keep the State alive until an active post finishes accessing its queue.
 Count active posts without holding the box lock while a post waits for space or invokes a callback.
 When the State closes, release producers waiting for space before waiting for active posts.

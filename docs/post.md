@@ -21,6 +21,7 @@ Example: `examples/stream` (`trame build stream`).
 |---|---|
 | `post(s: ^State, fn, data = nil, word = 0) -> bool` | From any thread. Returns false if the queue is closed, is full in `.Fail` mode, or cannot allocate spill storage. |
 | `post(w: ^platform.Window, fn, data, word) -> bool` | the same through the window the State is built for (`Build_Params.window`); false before the first build |
+| `task_next(s: ^State, done: Post_Proc, data: rawptr, lost: tasks.Work = nil) -> bool` | On the State's owner thread, schedules a continuation without using a worker. |
 | `post_configure(s, capacity, overflow, per_build, on_drop)` | before any thread posts: ring size (default 1024), what a full ring does (default `.Block`), calls run per build (default 512), what frees the data of calls that never run |
 | `drain_posts(s, budget = -1) -> int` | runs the calls waiting; `begin_build` calls it, an app may call it elsewhere in its loop |
 | `posts_pending(s)`, `post_stats(s)` | calls waiting; counters (posted, run, dropped, spilled, blocked, refused, wakes) |
@@ -30,6 +31,7 @@ Example: `examples/stream` (`trame build stream`).
 `fn` is `proc(data: rawptr, word: u64)`: a pointer and a word travel with it.
 A message that fits in the ring needs no allocation. The callback runs with the interface thread's context.
 The queue does not copy the payload. On false, the producer still owns it.
+Pass a non-nil procedure. The payload can be nil and still goes to `on_drop` if the queue discards the post.
 On true, release it in the delivery callback or in the queue's `on_drop` callback.
 In the example, configure `dispose` as `on_drop` before producers start. Use the same payload type for all posts on that queue,
 or make the callback distinguish their types. The callback must support the thread that discards the message.
@@ -59,10 +61,24 @@ An ordinary post can fail if allocation of its spill node fails.
 
 - The calls of one thread run in the order it posted them, in every mode (spilled calls included: once a call spilled,
   the producers keep spilling until the interface emptied the list).
+  If A and B are waiting and A posts C before starting a nested drain, that drain takes B before C.
+  Each drain counts only the callbacks it starts against its own budget.
 - The ring is Vyukov's bounded multi-producer queue: a compare-and-swap per push and per pop, no lock.
 - A wake is asked once per drain, not once per call.
+- An internal wake marker counts against the drain budget. Discarding it calls no application callback.
 - Reserved replies use the same order, wake and drain budget. They can spill without allocation or a wait for ring space.
   In `Drop_Oldest` mode, reserved replies always use the spill list so the ring cannot discard them.
+
+## Continue on the next drain
+
+Use `ui.task_next` to advance work already on the interface thread, such as one batch of an import per build.
+Pass a non-nil `done` callback. The earliest delivery is `done(data, 0)` in the next outer `ui.drain_posts`, including
+the drain in `ui.begin_build`. A callback cannot run its continuation by starting a nested drain. The continuation
+uses the same wake and budget as other replies. A full ring cannot drop an accepted continuation.
+
+On immediate refusal, `ui.task_next` returns false and calls `lost(data)` before returning, if supplied.
+If the queue closes or discards the continuation before delivery, `lost(data)` runs once instead of `done`.
+Disposal can run on the shutdown worker.
 
 ## Close delivery
 

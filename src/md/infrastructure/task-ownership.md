@@ -5,6 +5,11 @@ the link lock just to check the destination. That check will never wake the Stat
 publication section as a reply, then release the lock before invoking the wake callback. A full ring already
 has work to drain. Closing the destination prevents new publications and waits for existing ones to leave.
 
+A wake in the ring has no application payload. Reserve the null procedure for that marker and reject null
+procedures from ordinary posts. Draining or discarding a marker still counts it against the queue statistics.
+The marker uses one budget entry and calls neither a delivery callback nor the application loss callback.
+This keeps empty application callbacks and null application payloads distinct from internal wakes.
+
 Each accepted `add` or `submit` carries its own discard callback with its work and data. A pool can hold tasks from
 unrelated producers. A pool-wide callback cannot know the type of every payload. A refusal transfers no ownership.
 
@@ -23,3 +28,10 @@ and a later stop joins them. Without a fallback, stop drains the work. Neither m
 `job_ask` coalesces requests for a caller-owned `Job`. It does not accept a per-task discard callback: the scheduled
 item contains the job record, and a merged request has no item or payload of its own. Discard clears the queued flag
 before it passes the job record to the fallback. The caller can then reuse the job.
+
+## Reentrant delivery
+
+Take only the next spilled message before calling its handler. A handler can drain the queue again or discard
+the remaining replies. A private batch hides earlier messages from that nested drain and keeps reservations
+past disposal. Keep the remaining messages in the queue and release the spill lock before calling out.
+Only the outer drain admits staged continuations.

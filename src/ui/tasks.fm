@@ -162,14 +162,15 @@ task_box_shut :: proc(s: ^State) {
 
 // A single-use reservation. The same allocation carries the work of ui.task and ui.task_latest.
 Task_Reply :: struct {
-	spill:     Post_Spill,
-	box:       ^Task_Box,
-	work:      tasks.Work,
-	done:      Post_Proc,
-	lost:      tasks.Work,
-	data:      rawptr,
-	ticket:    ^Task_Ticket,
-	allocator: Allocator,
+	spill:      Post_Spill,
+	box:        ^Task_Box,
+	work:       tasks.Work,
+	done:       Post_Proc,
+	lost:       tasks.Work,
+	data:       rawptr,
+	ticket:     ^Task_Ticket,
+	next_queue: ^Post_Queue, // owner-only continuation: check closure at delivery
+	allocator:  Allocator,
 }
 
 @(private)
@@ -234,6 +235,26 @@ Task_Ticket :: struct {
 }
 
 @(private)
+task_slot_begin :: proc(slot: ^Task_Slot, allocator: Allocator, deliver_if: proc(data: rawptr) -> bool = nil) -> ^Task_Ticket {
+	task_cancel(slot)
+	ticket := memory.new(Task_Ticket, allocator) or_else nil
+	if ticket == nil do return nil
+	ticket^     = {refs = 1, .deliver_if, .allocator}
+	slot.ticket = ticket
+	return ticket
+}
+
+@(private)
+task_ticket_retain :: proc(ticket: ^Task_Ticket) {
+	if ticket != nil { intrinsics.atomic_add(&ticket.refs, 1) }
+}
+
+@(private)
+task_ticket_live :: proc(ticket: ^Task_Ticket) -> bool {
+	return ticket == nil || intrinsics.atomic_load(&ticket.cancelled) == 0
+}
+
+@(private)
 task_ticket_release :: proc(ticket: ^Task_Ticket) {
 	if ticket != nil && intrinsics.atomic_sub(&ticket.refs, 1) == 1 { memory.free(ticket, ticket.allocator) }
 }
@@ -244,6 +265,7 @@ task_cancel :: proc(slot: ^Task_Slot) {
 	if ticket == nil do return
 	slot.ticket = nil
 	if ticket.read != nil { read_detach(ticket) }
+	ticket.user = nil
 	intrinsics.atomic_store(&ticket.cancelled, 1)
 	task_ticket_release(ticket)
 }
@@ -264,11 +286,7 @@ task_latest :: proc(s: ^State, slot: ^Task_Slot, work: tasks.Work, done: Post_Pr
 @(private)
 task_latest_on :: proc(s: ^State, slot: ^Task_Slot, work: tasks.Work, done: Post_Proc, data: rawptr, lost: tasks.Work, urgent: bool, deliver_if: proc(data: rawptr) -> bool, queue: ^tasks.Pool, allocator: Allocator) {
 	assert(done != nil && lost != nil, "task_latest: give both the delivery and disposal callbacks")
-	task_cancel(slot)
-	ticket := memory.new(Task_Ticket, allocator) or_else nil
-	if ticket == nil { lost(data); return }
-	ticket^     = {refs = 1, .deliver_if, .allocator}
-	slot.ticket = ticket
+	if task_slot_begin(slot, allocator, deliver_if) == nil { lost(data); return }
 	task_submit(s, work, done, data, lost, slot, urgent, queue = queue, allocator = allocator)
 }
 
@@ -279,6 +297,29 @@ task_latest_on :: proc(s: ^State, slot: ^Task_Slot, work: tasks.Work, done: Post
 // queued and not yet run when `s` goes too. `done` nil: nothing comes back.
 task :: proc(s: ^State, work: tasks.Work, done: Post_Proc, data: rawptr, lost: tasks.Work = nil) -> bool {
 	return task_submit(s, work, done, data, lost, nil, false)
+}
+
+// On the State's owner, schedule done(data, 0) for the next outer drain, without a worker.
+// On refusal or lost delivery, call lost(data) once instead.
+task_next :: proc(s: ^State, done: Post_Proc, data: rawptr, lost: tasks.Work = nil) -> bool {
+	return task_next_allocated(s, done, data, lost, os.heap_allocator())
+}
+
+@(private)
+task_next_allocated :: proc(s: ^State, done: Post_Proc, data: rawptr, lost: tasks.Work, allocator: Allocator) -> bool {
+	if s == nil || done == nil || intrinsics.atomic_load(&s.posts.closed) {
+		if lost != nil { lost(data) }
+		return false
+	}
+	t := task_new({.done, .lost, .data, next_queue = &s.posts, .allocator})
+	if t == nil {
+		if lost != nil { lost(data) }
+		return false
+	}
+	t.spill.message = {fn = task_answer, data = t}
+	if post_queue_stage_next(&s.posts, &t.spill) do return true
+	task_end(t, false)
+	return false
 }
 
 @(private)
@@ -302,12 +343,12 @@ task_submit :: proc(s: ^State, work: tasks.Work, done: Post_Proc, data: rawptr, 
 
 @(private = "file")
 task_new :: proc(value: Task_Reply) -> ^Task_Reply {
-	if value.box == nil do return nil
+	if value.box == nil && value.next_queue == nil do return nil
 	t := memory.new(Task_Reply, value.allocator) or_else nil
 	if t == nil do return nil
 	t^ = value
-	intrinsics.atomic_add(&value.box.refs, 1)
-	if value.ticket != nil { intrinsics.atomic_add(&value.ticket.refs, 1) }
+	if value.box != nil { intrinsics.atomic_add(&value.box.refs, 1) }
+	task_ticket_retain(value.ticket)
 	return t
 }
 
@@ -398,9 +439,9 @@ chore_add :: proc(work: tasks.Work, data: rawptr) -> bool {
 @(private = "file")
 task_run :: proc(d: rawptr) {
 	t := (^Task_Reply)(d)
-	if t.ticket != nil && intrinsics.atomic_load(&t.ticket.cancelled) != 0 { task_end(t, false); return }
+	if !task_ticket_live(t.ticket) { task_end(t, false); return }
 	if t.work != nil { t.work(t.data) }
-	if t.ticket != nil && intrinsics.atomic_load(&t.ticket.cancelled) != 0 { task_end(t, false); return }
+	if !task_ticket_live(t.ticket) { task_end(t, false); return }
 	if t.ticket != nil && t.ticket.deliver_if != nil && !t.ticket.deliver_if(t.data) { task_end(t, false); return }
 	if t.done == nil { task_end(t, true); return }
 	task_publish(t, reserved = true)
@@ -448,8 +489,9 @@ task_publish :: proc(t: ^Task_Reply, reserved: bool) -> bool {
 @(private)
 task_answer :: proc(d: rawptr, _: u64) {
 	t := (^Task_Reply)(d)
+	if t.next_queue != nil && intrinsics.atomic_load(&t.next_queue.closed) { task_end(t, false); return }
 	// A later request can supersede an answer that already reached the queue.
-	if t.ticket != nil && intrinsics.atomic_load(&t.ticket.cancelled) != 0 { task_end(t, false); return }
+	if !task_ticket_live(t.ticket) { task_end(t, false); return }
 	t.done(t.data, 0)
 	task_end(t, true)
 }
@@ -462,7 +504,7 @@ task_dropped :: proc(d: rawptr) { task_end((^Task_Reply)(d), false) }
 task_end :: proc(t: ^Task_Reply, delivered: bool) {
 	if !delivered && t.lost != nil { t.lost(t.data) }
 	task_ticket_release(t.ticket)
-	task_box_release(t.box)
+	if t.box != nil { task_box_release(t.box) }
 	memory.free(t, t.allocator)
 }
 

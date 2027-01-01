@@ -25,8 +25,6 @@ time :: #import "std:temporal"
 @(private = "file") POST_CACHE_LINE_BYTES :: 64
 // A producer blocked on a full ring asks for the wake again after this (bounded slices, see post_queue_push).
 @(private = "file") POST_BLOCK_WAIT_SLICE :: 50 * time.Millisecond
-// Spilled messages taken under the lock at once, to run outside it.
-@(private = "file") POST_SPILL_CHUNK :: 64
 
 // What a message runs: `data` and `word` are what was posted.
 Post_Proc :: proc(data: rawptr, word: u64)
@@ -91,6 +89,10 @@ Post_Queue :: struct {
 	spill_head:   ^Post_Spill,
 	spill_tail:   ^Post_Spill,
 	spill_count:  int, // atomic, read without the lock
+	next_head:    ^Post_Spill, // owner-thread continuations staged for the next outer drain
+	next_tail:    ^Post_Spill,
+	next_count:   int, // atomic, also read by the pending check
+	next_held:    bool, // a drain or a synchronous wake can reenter the owner
 	allocator:    Allocator,
 	stats:        Post_Stats, // atomic counters
 }
@@ -147,17 +149,28 @@ post_queue_discard :: proc(q: ^Post_Queue) {
 
 	q.spill_tail = nil
 	intrinsics.atomic_store(&q.spill_count, 0)
+
+	next       := q.next_head
+	q.next_head = nil
+	q.next_tail = nil
+	intrinsics.atomic_store(&q.next_count, 0)
+
+	for next != nil {
+		node := next
+		next  = node.next
+		pq_drop(q, pq_spill_message(q, node))
+	}
 }
 
 post_queue_set_owner :: proc(q: ^Post_Queue, thread_id: int) { intrinsics.atomic_store(&q.owner, thread_id) }
 
 post_queue_set_wake_user :: proc(q: ^Post_Queue, user: rawptr) { intrinsics.atomic_store(&q.wake_user, user) }
 
-// Posts a call from any thread. False if the queue is closed, is full with Fail, or cannot grow. A Block push waits for space as
+// Posts a call from any thread. False for a nil procedure or if the queue is closed, is full with Fail, or cannot grow. A Block push waits for space as
 // long as it takes (until a drain or post_queue_close).
 post_queue_push :: proc(q: ^Post_Queue, fn: Post_Proc, data: rawptr = nil, word: u64 = 0, grow: bool = false) -> bool {
 	m := Post_Message {fn, data, word}
-	if q.slots == nil || intrinsics.atomic_load(&q.closed) { pq_refuse(q); return false } // (no slots: destroyed, or never made)
+	if fn == nil || q.slots == nil || intrinsics.atomic_load(&q.closed) { pq_refuse(q); return false }
 	// once something spilled, every push spills until the owner took the list: a producer's later messages may not
 	// overtake its earlier ones by going into the ring
 	if intrinsics.atomic_load(&q.spill_count) > 0 do return pq_push_spilled(q, m)
@@ -202,8 +215,8 @@ post_queue_push :: proc(q: ^Post_Queue, fn: Post_Proc, data: rawptr = nil, word:
 @(private)
 post_queue_wake_only :: proc(q: ^Post_Queue) {
 	if q.slots == nil || intrinsics.atomic_load(&q.closed) do return
-	message := Post_Message { fn = proc(_: rawptr, _: u64) {} }
-	if pq_try_push(q, message) { pq_accepted(q) } else { pq_ask_wake(q, true) }
+	// A nil procedure marks the wake even when an application posts an empty callback with nil data.
+	if pq_try_push(q, {}) { pq_accepted(q) } else { pq_ask_wake(q, true) }
 }
 
 // Runs up to `budget` messages (< 0: all those waiting) on the calling thread, which should be the owner; `more` when
@@ -216,45 +229,33 @@ post_queue_drain :: proc(q: ^Post_Queue, budget := -1) -> (ran: int, more: bool)
 	for q.slots != nil && ran < limit {
 		m   := pq_pop(q) or { break }
 		ran += 1
-		m.fn(m.data, m.word)
+		if m.fn != nil { m.fn(m.data, m.word) }
 	}
 
 	// the spill list follows only what is in the ring when every slot claimed has been taken (a slot claimed but not
 	// yet filled may hold an earlier message of a producer that spilled since)
 	if ran < limit && intrinsics.atomic_load(&q.spill_count) > 0 && intrinsics.atomic_load(&q.head) == intrinsics.atomic_load(&q.tail) {
-		// taken in chunks and run outside the lock (a message may post, and spill, again). Once the list was empty the
-		// producers go back to the ring: what spills after that waits behind the ring, for the next drain
-		chunk: [POST_SPILL_CHUNK]^Post_Spill
-
+		// A callback can drain or discard the queue. Leave every later reply visible to it.
 		for ran < limit {
 			sync.mutex_lock(&q.spill_lock)
 			// (checked again under the lock: a producer that read spill_count before the first spill may have pushed into
 			// the ring since, then spilled its next message; that one must wait behind the ring)
-			if intrinsics.atomic_load(&q.head) != intrinsics.atomic_load(&q.tail) {
+			node := q.spill_head
+			if node == nil || intrinsics.atomic_load(&q.head) != intrinsics.atomic_load(&q.tail) {
 				sync.mutex_unlock(&q.spill_lock)
 				break
 			}
-			count := intrinsics.atomic_load(&q.spill_count)
-			take  := min(count, limit - ran, len(chunk))
-
-			for i in 0..<take {
-				node        := q.spill_head
-				chunk[i]     = node
-				q.spill_head = node.next
-			}
-
-			rest := count - take
-			if rest == 0 { q.spill_tail = nil }
-			intrinsics.atomic_store(&q.spill_count, rest)
+			q.spill_head = node.next
+			last        := q.spill_head == nil
+			if last { q.spill_tail = nil }
+			intrinsics.atomic_sub(&q.spill_count, 1)
 			sync.mutex_unlock(&q.spill_lock)
 
-			for node in chunk[:take] {
-				m   := pq_spill_message(q, node)
-				ran += 1
-				m.fn(m.data, m.word)
-			}
-
-			if rest == 0 do break
+			m   := pq_spill_message(q, node)
+			ran += 1
+			m.fn(m.data, m.word)
+			// Once the list empties, producers can use the ring again.
+			if last do break
 		}
 	}
 	intrinsics.atomic_add(&q.stats.run, u64(ran))
@@ -268,7 +269,8 @@ post_queue_drain :: proc(q: ^Post_Queue, budget := -1) -> (ran: int, more: bool)
 
 // Whether messages wait (ring or spill list).
 post_queue_pending :: proc(q: ^Post_Queue) -> bool {
-	return intrinsics.atomic_load(&q.head) != intrinsics.atomic_load(&q.tail) || intrinsics.atomic_load(&q.spill_count) > 0
+	return intrinsics.atomic_load(&q.head) != intrinsics.atomic_load(&q.tail) ||
+	intrinsics.atomic_load(&q.spill_count) > 0 || intrinsics.atomic_load(&q.next_count) > 0
 }
 
 post_queue_stats :: proc(q: ^Post_Queue) -> Post_Stats {
@@ -344,6 +346,41 @@ post_queue_push_reserved :: proc(q: ^Post_Queue, node: ^Post_Spill) -> bool {
 	return posted
 }
 
+@(private)
+post_queue_stage_next :: proc(q: ^Post_Queue, node: ^Post_Spill) -> bool {
+	if intrinsics.atomic_load(&q.closed) { pq_refuse(q); return false }
+	if q.next_tail != nil { q.next_tail.next = node } else { q.next_head = node }
+	q.next_tail = node
+	intrinsics.atomic_add(&q.next_count, 1)
+	intrinsics.atomic_add(&q.stats.posted, 1)
+	if !q.next_held {
+		q.next_held = true
+		pq_ask_wake(q, false)
+		q.next_held = false
+	}
+	return true
+}
+
+@(private)
+post_queue_release_next :: proc(q: ^Post_Queue) {
+	if q.next_head == nil do return
+	count := intrinsics.atomic_load(&q.next_count)
+	sync.mutex_lock(&q.spill_lock)
+	pq_append_spill(q, q.next_head, q.next_tail, count)
+	sync.mutex_unlock(&q.spill_lock)
+	q.next_head = nil
+	q.next_tail = nil
+	intrinsics.atomic_store(&q.next_count, 0)
+}
+
+@(private = "file")
+pq_append_spill :: proc(q: ^Post_Queue, head, tail: ^Post_Spill, count: int) {
+	if q.spill_tail != nil { q.spill_tail.next = head } else { q.spill_head = head }
+	q.spill_tail = tail
+	intrinsics.atomic_add(&q.spill_count, count)
+	intrinsics.atomic_add(&q.stats.spilled, u64(count))
+}
+
 @(private = "file")
 pq_publish :: proc(q: ^Post_Queue, node: ^Post_Spill, ring_allowed: bool) -> (posted, spilled: bool) {
 	sync.mutex_lock(&q.spill_lock)
@@ -353,12 +390,7 @@ pq_publish :: proc(q: ^Post_Queue, node: ^Post_Spill, ring_allowed: bool) -> (po
 		return false, false
 	}
 	spilled = !ring_allowed || q.spill_head != nil || !pq_try_push(q, node.message)
-	if spilled {
-		if q.spill_tail != nil { q.spill_tail.next = node } else { q.spill_head = node }
-		q.spill_tail = node
-		intrinsics.atomic_add(&q.spill_count, 1)
-		intrinsics.atomic_add(&q.stats.spilled, 1)
-	}
+	if spilled { pq_append_spill(q, node, node, 1) }
 	sync.mutex_unlock(&q.spill_lock)
 	pq_accepted(q)
 	return true, spilled
@@ -393,6 +425,7 @@ pq_refuse :: proc(q: ^Post_Queue) { intrinsics.atomic_add(&q.stats.refused, 1) }
 @(private = "file")
 pq_drop :: proc(q: ^Post_Queue, m: Post_Message) {
 	intrinsics.atomic_add(&q.stats.dropped, 1)
+	if m.fn == nil do return // A wake marker has no payload to dispose of.
 	// (a ui.task's answer frees what it carries by its own `lost`, whatever the queue's on_drop does)
 	if m.fn == task_answer { task_dropped(m.data); return }
 	if q.on_drop != nil { q.on_drop(m.data, m.word) }
