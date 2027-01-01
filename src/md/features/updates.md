@@ -85,6 +85,13 @@ request the worker can outlive the application logger. Its thread owns its alloc
   child's working directory outside the install folder and strips only the installer-added
   `__COMPAT_LAYER=DetectorsAppHealth` token while keeping user compatibility layers.
 
+## Testing startup
+
+A test checks startup while holding the pool lock, then releases the lock and waits for the pool to drain.
+The first check proves that the initial policy uses that pool. The second proves that the worker started and processed the policy wake.
+Neither check depends on the executable passing local admission. A macOS test executable can run outside an installed bundle.
+Keep this proof in `testkit/update_fixture` so application tests need no knowledge of the updater's startup fields.
+
 ## Installed Mac bundles
 
 The worker checks the same signed release manifest and streams the exact DMG it names.

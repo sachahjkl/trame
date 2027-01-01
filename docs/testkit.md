@@ -30,6 +30,16 @@ environment; a test harness in another language writes the default ports and let
 
 `testkit.await(data, ready)` waits until `ready(data)` says that the state another thread is reaching is there: a barrier, for code with no signal of its own. It gives its time slice away between looks, sleeps for no fixed time, and its limit only ends a failing run. `testkit.temp_folder(t, "what")` makes a folder that is gone at the end of the test. Its path is in the system's form, as a program has a path from the system: on Windows backslashes alone and long names (`C:\Users\runneradmin\...`, never `RUNNER~1`), so a test compares it with what a file dialog or a drop gives.
 
+## Updater startup
+
+Import `trame:testkit/update_fixture` to check that an updater starts on an existing pool.
+Hold the pool lock before calling the application's updater start routine.
+Call `update_fixture.expect_start_queued(t, pool, updater)` while holding the lock.
+Release the lock. If the check passes, call `update_fixture.expect_started(t, pool, updater)`.
+The second check waits for the pool to process startup and the policy wake.
+The checks do not require the executable to pass local admission or contact the update feed.
+Keep automatic updates off when releasing the lock. Stop the updater before the pool.
+
 ## The process's state
 
 For endurance and leak tests that watch what an allocation tracker cannot see (native libraries, arenas, GPU memory):
