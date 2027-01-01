@@ -32,3 +32,9 @@ Use 72 dpi for the point-sized TIFF. Double the pixel dimensions and dpi for the
 second TIFF so Finder can select a sharper representation at the same size.
 Keep intermediate files in a private temporary directory outside the image. Remove
 them on success and on failure.
+
+Exercise both ways to choose the image on the Mac runner. Leave Hello on the embedded
+default. Pass the PNG path explicitly to the separate installation fixture. This checks
+the action's argument handling without adding an application asset to the toolkit.
+Test the store and alias again after conversion and remounting. A launch alone cannot
+confirm which background Finder will resolve.
