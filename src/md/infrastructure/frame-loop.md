@@ -39,6 +39,10 @@ An application hold ends the decision too. After a successful presentation, pace
 A program that owns the event wait checks `hosts_due` before it waits and calls `hosts_waited` after the wait.
 Classify each window separately. A window that waited for a drawable or a compositor callback keeps its elapsed frame time.
 
+A hold postpones a picture. A reply from a font worker can still wake the window immediately.
+To check the hold in isolation, deliver startup replies with the UI clock fixed. The picture must stay hidden
+and the original wake time must still apply after the last reply.
+
 ## The word that the last picture was shown
 
 On Wayland the compositor says when it showed a window's picture (`wl_surface.frame`). While that word is pending, a
