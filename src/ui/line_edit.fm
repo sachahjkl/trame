@@ -218,9 +218,11 @@ Edit_Result :: struct {
 Line_Edit_Draw :: struct {
 	field:       ^Line_Edit, // its caret's motion is written back
 	text:        string,
+	glyphs:      []font.Glyph_Pos,
+	spans:       [][2]f32,
 	placeholder: string,
 	placeholder_focused: bool, // the placeholder shows under the caret too (Line_Edit_Options)
-	cursor, mark:        int,
+	caret_advance:       f32,
 	scroll_x:  f32,
 	focused:   bool,
 	caret_on:  bool,
@@ -230,6 +232,27 @@ Line_Edit_Draw :: struct {
 	pad:       f32,
 	button:    f32,
 	suffix:    f32,
+}
+
+// The shape determines the glyphs, selection and caret for this frame.
+@(private)
+line_edit_draw_shape :: proc(d: ^Line_Edit_Draw, b: ^Box, text, placeholder: string, cursor, mark: int) -> f32 {
+	s := gs()
+	if text == "" {
+		if !d.focused || d.placeholder_focused {
+			shape, hint := overlay_edit_shape(s, b.font, b.font_size, placeholder, true)
+			d.placeholder, d.glyphs = hint, shape.glyphs
+		}
+		return 0
+	}
+	shaped, value := overlay_edit_shape(s, b.font, b.font_size, text, true)
+	d.text         = value
+	d.glyphs       = shaped.glyphs
+	d.caret_advance = font.caret_x(shaped, text, cursor)
+	if d.focused && cursor != mark {
+		d.spans = font.selection_spans(shaped, text, min(cursor, mark), max(cursor, mark), frame_allocator())
+	}
+	return shaped.width
 }
 
 // The button at a field's end (line_edit's `reveal` and `clearable`), in font sizes: its width.
@@ -268,8 +291,8 @@ line_edit_view :: proc(b: ^Box, pad, button, suffix, scale: f32) -> Line_Edit_Vi
 	right        = clamp(math.round(right - suffix_pad), b.rect.min.x, b.rect.max.x)
 	left        := min(b.rect.min.x + padding, right)
 	clip_right  := min(right, max(b.rect.min.x, b.rect.max.x - inside_border))
-	caret_right := max(left, min(right - padding, clip_right - caret_clearance))
-	return {carets = {{left, b.rect.min.y}, {caret_right, b.rect.max.y}}, .clip_right, .caret_width, .suffix_pad}
+	caret_limit := max(left, min(right - padding, clip_right - caret_clearance))
+	return {carets = {{left, b.rect.min.y}, {caret_limit, b.rect.max.y}}, .clip_right, .caret_width, .suffix_pad}
 }
 
 // The caret position before / after the grapheme cluster at `i` (an emoji sequence, a flag, a letter with its marks
@@ -374,19 +397,18 @@ line_edit_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 	}
 	defer if has_end { draw.pop_clip(dc) }
 	if d.text == "" && (!d.focused || d.placeholder_focused) {
-		draw.text(dc, b.font, b.font_size, {math.round(view.carets.min.x), baseline}, d.weak, d.placeholder)
+		draw.glyph_run(dc, b.font_size, {math.round(view.carets.min.x), baseline}, d.weak, d.glyphs)
 		if !d.focused do return
 	}
-	lo, hi := min(d.cursor, d.mark), max(d.cursor, d.mark)
-	if lo != hi && d.focused {
-		for sp in font.x_spans_of_range(s.fonts, b.font, b.font_size, d.text, lo, hi) { // (several in bidirectional text)
-			draw.rect(dc, {{x0 + sp[0], cy - m.line_height * 0.5}, {x0 + sp[1], cy + m.line_height * 0.5}}, d.selection)
-		}
+
+	for span in d.spans {
+		draw.rect(dc, {{x0 + span[0], cy - m.line_height * 0.5}, {x0 + span[1], cy + m.line_height * 0.5}}, d.selection)
 	}
-	draw.text(dc, b.font, b.font_size, {x0, baseline}, b.text_color, d.text)
+
+	if d.text != "" { draw.glyph_run(dc, b.font_size, { x0, baseline }, b.text_color, d.glyphs) }
 	if d.focused && (d.caret_on || (d.field != nil && d.field.gliding)) {
 		// (in the text's coordinates, from x0: a scroll of the field moves the text, the caret does not glide for it)
-		cx    := math.round(font.x_from_index(s.fonts, b.font, b.font_size, d.text, d.cursor))
+		cx    := math.round(d.caret_advance)
 		at    := Rect {{cx, cy - m.line_height * 0.5 - b.rect.min.y}, {cx + view.caret_width, cy + m.line_height * 0.5 - b.rect.min.y}}
 		shape := caret_shape_of(at)
 		if d.field != nil {
@@ -594,18 +616,18 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 		if res.pointer_pressed || res.dragging {
 			cursor, mark := f.cursor, f.mark
 			drawn        := masked ?secret_mask(text): text
+			shaped, _    := overlay_edit_shape(s, b.font, b.font_size, drawn, false)
 			mx := b.rect.min.x + res.mouse.x
 			if !res.pointer_pressed && b.rect.max.x > b.rect.min.x {
 				// a selecting drag: near or past an end the text scrolls, and the moving end stays on what is shown
-				limit  := max(0, overlay_text_width(s, b.font, b.font_size, drawn) - inner + scroll_tail)
+				limit  := max(0, shaped.width - inner + scroll_tail)
 				scroll := [2]f32 {f.scroll_x, 0}
 				_       = drag_autoscroll_own(b.key, view.carets, &scroll, {limit, 0}, .X)
 				f.scroll_x = scroll.x
 				mx         = drag_point_in(b, view.carets, s.mouse).x
 			}
-			x      := clamp(mx, view.carets.min.x, view.carets.max.x) - view.carets.min.x + f.scroll_x
-			shaped := overlay_text_shape(s, b.font, b.font_size, drawn)
-			idx    := font.hit_index(shaped, drawn, x)
+			x   := clamp(mx, view.carets.min.x, view.carets.max.x) - view.carets.min.x + f.scroll_x
+			idx := font.hit_index(shaped, drawn, x)
 			if masked { idx = secret_unmask_index(text, idx) }
 			if res.pointer_pressed { f.word.on = false }
 			if f.word.on {
@@ -654,8 +676,24 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 			f.cursor = clamp(f.cursor, 0, f.buf.count)
 			f.mark   = clamp(f.mark, 0, f.buf.count)
 		}
+		if button > 0 || suffix > 0 {
+			b.layout_axis = .X
+			push_parent(b)
+			spacer(fill())
+			if suffix > 0 {
+				next({width = px(suffix), height = pct(1), text_pad = 0})
+				if tags("weak") { build_box({ .Draw_Text, .No_Text_Trunc }, fmt.temp("{}###suffix", text_shown(o.suffix))) }
+				if button == 0 { spacer(px(view.suffix_pad)) }
+			}
+			pop_parent()
+		}
+		if revealable { reveal_button(b, o.reveal, button) }
+		cleared   := clears && clear_button(b, f, button)
+		masked     = o.kind == .Secret && !(revealable && o.reveal^)
+		shown_kind = masked ?Line_Edit_Kind.Secret: (read_only ?Line_Edit_Kind.Read_Only: Line_Edit_Kind.Plain)
+
 		after_hash := hash_bytes(collections.to_slice(&f.buf))
-		res.changed = replaced || before != f.buf.count || before_hash != after_hash
+		res.changed = replaced || cleared || before != f.buf.count || before_hash != after_hash
 		moved      := f.cursor != c0 || f.mark != m0
 		if res.changed || moved { f.edited_ms = now }
 		if moved && !res.changed { f.group = .None } // (what is typed after a move of the caret is another step)
@@ -664,26 +702,22 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 		// what is shown, and where the caret and the selection's end are in it
 		shown, cursor, mark := text, f.cursor, f.mark
 		if masked { shown, cursor, mark = secret_mask(text), secret_index(text, f.cursor), secret_index(text, f.mark) }
+		d        := frame_new(Line_Edit_Draw)
+		d.focused = focused
+		d.placeholder_focused = o.placeholder_focused
+		width := line_edit_draw_shape(d, b, shown, o.placeholder, cursor, mark)
 
 		// keep the caret visible; a field built for the first time has no width yet (its layout comes after this build):
 		// its scroll waits for it, or the text would show scrolled to its end for one frame
 		if b.rect.max.x > b.rect.min.x {
-			shaped := overlay_text_shape(s, b.font, b.font_size, shown)
-			cx     := font.caret_x(shaped, shown, cursor)
-			total  := overlay_text_width(s, b.font, b.font_size, shown)
+			cx := d.caret_advance
 			if cx - f.scroll_x > inner { f.scroll_x = cx - inner }
 			if cx - f.scroll_x < 0 { f.scroll_x = cx }
-			f.scroll_x = clamp(f.scroll_x, 0, max(0, total - inner + scroll_tail))
+			f.scroll_x = clamp(f.scroll_x, 0, max(0, width - inner + scroll_tail))
 		}
 
-		d     := frame_new(Line_Edit_Draw)
-		d.text = (strings.clone(shown, frame_allocator()) or_else "")
-		// (the hint in the build's arena, as the text: the caller's string may be gone before an inspection between two
-		// frames reads it, as a plugin's display list is when its next one comes)
-		d.placeholder, d.placeholder_focused = (strings.clone(o.placeholder, frame_allocator()) or_else ""), o.placeholder_focused
-		d.cursor, d.mark, d.scroll_x         = cursor, mark, f.scroll_x
-		d.focused = focused
-		d.field   = f
+		d.scroll_x = f.scroll_x
+		d.field    = f
 		// (a draw cannot ask for frames: the build that moves the caret, and each build while it glides, asks)
 		if !focused {
 			f.glide   = {}
@@ -707,19 +741,6 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 		} else {
 			a11y_default(b, {role = .Text_Input, placeholder = o.placeholder})
 		}
-		if button > 0 || suffix > 0 {
-			b.layout_axis = .X
-			push_parent(b)
-			spacer(fill())
-			if suffix > 0 {
-				next({width = px(suffix), height = pct(1), text_pad = 0})
-				if tags("weak") { build_box({ .Draw_Text, .No_Text_Trunc }, fmt.temp("{}###suffix", text_shown(o.suffix))) }
-				if button == 0 { spacer(px(view.suffix_pad)) }
-			}
-			pop_parent()
-		}
-		if revealable { reveal_button(b, o.reveal, button) }
-		if clears && clear_button(b, f, button) { res.changed = true }
 		if !o.own_menu { edit_context_menu(b, f, shown_kind) }
 	}
 	return

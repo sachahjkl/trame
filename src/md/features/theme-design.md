@@ -68,7 +68,16 @@ In a narrow field, reduce the insets before taking space from the text. A suffix
 at the trailing edge too. The target text width is eight logical pixels, the previous minimum for scrolling.
 If the field cannot meet that target, use the actual space. Never extend the text viewport under a child.
 
-Drawing, pointer hits, selection and scrolling share the fitted text origin and the same bounds.
+Drawing, pointer hits, selection and scrolling share the fitted text origin and the same bounds. DirectWrite can return
+estimated advances without glyphs while a worker prepares the exact shape. Shape the current value with the requested
+faces if they reside in memory. Otherwise use the preview face that the font worker prepares from the embedded UI font.
+The preview cannot search for or load fonts, including emoji fallback. It can show a missing glyph until the exact shape
+arrives. The build adopts the exact glyphs, selection and caret together. It never keeps drawing an old value after an
+edit, a clear or a change to password masking. Committed input method text follows the same path as typed text.
+
+Cold shapes use the frame arena. A frame keeps a reference to each delivered shape it paints until the next build clears
+the frame or the window closes. Cache eviction can drop its own reference without invalidating the frame's glyphs or text.
+
 The right inset normally leaves room for the caret. If the inset is too small, stop scrolling the caret one caret width
 before the clip edge, with room for pixel rounding. Keep the requested style and the field's height on the box.
 

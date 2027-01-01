@@ -52,6 +52,8 @@ Overlay_Text_Paint_Bucket :: struct {
 Overlay_Text_Widths :: struct {
 	cache: collections.Map(Overlay_Text_Key, ^Overlay_Text_Job),
 	oldest, newest: ^Overlay_Text_Job,
+	frame_jobs:     ^Overlay_Text_Job,
+	preview_face:   font.Font_Id,
 	paint:    [TEXT_PAINT_BUCKETS]Overlay_Text_Paint_Bucket,
 	requests: [TEXT_WIDTH_REQUESTS_PER_BUILD]Overlay_Text_Request,
 	count:    int,
@@ -71,6 +73,8 @@ Overlay_Text_Job :: struct {
 	delivered:    bool, // the build owns publication of the worker's result
 	last_build:   u64,
 	older, newer: ^Overlay_Text_Job,
+	frame_build:  u64,
+	frame_next:   ^Overlay_Text_Job,
 	rejected:     Atomic(bool),
 	references:   Atomic(int),
 }
@@ -117,9 +121,60 @@ overlay_text_shape :: proc(s: ^State, face: font.Font_Id, size: f32, text: strin
 overlay_text_shape_status :: proc(s: ^State, key: Overlay_Text_Key) -> (font.Shaped, bool) {
 	job := overlay_text_job_find(s, key)
 	if job != nil && job.delivered do return job.shaped, false
-	shaped, pending := font.shape_ready(s.fonts, key.face, key.size, key.text, allocator = context.temp_allocator)
+	return overlay_text_shape_prepare(s, key, job, context.temp_allocator)
+}
+
+@(private = "file")
+overlay_text_shape_prepare :: proc(s: ^State, key: Overlay_Text_Key, job: ^Overlay_Text_Job, allocator: Allocator) -> (font.Shaped, bool) {
+	shaped, pending := font.shape_ready(s.fonts, key.face, key.size, key.text, allocator = allocator)
 	if pending && job == nil { overlay_text_request(s, key, 0) }
 	return shaped, pending
+}
+
+// Editable text must show the current value while the exact shape is pending.
+@(private)
+overlay_edit_shape :: proc(s: ^State, face: font.Font_Id, size: f32, text: string, $keep: bool) -> (font.Shaped, string) {
+	allocator := keep ?frame_allocator(): context.temp_allocator
+	if text == "" do return {}, ""
+	if s.fonts == nil || size <= 0 do return {}, strings.clone(text, allocator) or_else ""
+	key := Overlay_Text_Key {.face, .size, .text, kind = .Shape}
+	job := overlay_text_job_find(s, key)
+	if job != nil && job.delivered {
+		#if keep {
+			// Submission can evict a result after the build has used it.
+			if job.frame_build != s.build_index {
+				job.frame_build = s.build_index
+				job.frame_next  = s.overlay_text_widths.frame_jobs
+				s.overlay_text_widths.frame_jobs = job
+				_ = job.references.add(1, .Relaxed)
+			}
+		}
+		return job.shaped, job.request.key.text
+	}
+	shaped, pending := overlay_text_shape_prepare(s, key, job, allocator)
+	if pending && len(shaped.glyphs) == 0 {
+		if preview, ok := font.shape_memory(s.fonts, face, size, text, allocator); ok {
+			shaped = preview
+		} else if root := style_root(s); root.fonts == s.fonts {
+			if preview, ok := font.shape_memory(s.fonts, root.overlay_text_widths.preview_face, size, text, allocator); ok { shaped = preview }
+		}
+	}
+	#if keep { return shaped, strings.clone(text, allocator) or_else "" }
+	else { return shaped, text }
+}
+
+@(private)
+overlay_text_frame_release :: proc(s: ^State) {
+	widths := &s.overlay_text_widths
+
+	for job := widths.frame_jobs; job != nil; {
+		next := job.frame_next
+		job.frame_next = nil
+		overlay_text_job_release(job)
+		job = next
+	}
+
+	widths.frame_jobs = nil
 }
 
 // Paint consumes the slice before another lookup can replace it.
@@ -343,6 +398,7 @@ overlay_text_job_release :: proc(job: ^Overlay_Text_Job) {
 @(private)
 overlay_text_width_destroy :: proc(s: ^State) {
 	widths := &s.overlay_text_widths
+	overlay_text_frame_release(s)
 
 	for &bucket in widths.paint {
 		for &entry in bucket.entries {

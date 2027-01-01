@@ -4,7 +4,10 @@
 
 #import "std:math"
 #import "std:strings"
+#import "std:sync"
+#import "std:temporal"
 #import "std:testing"
+#import "trame:base"
 #import "trame:draw"
 #import "trame:font"
 #import "trame:platform"
@@ -81,7 +84,7 @@ line_edit_insets_follow_the_field_font :: proc(t: ^testing.T) { unwatched.run(t,
 			LICENCE_HINT :: "Paste a licence key"
 			// The tablet column uses half the regular editor width. The viewport fits all fields at double scale.
 			TABLET_FIELD_WIDTH_PX :: FIELD_WIDTH / 2
-			VIEWPORT_SIZE_PX :: [2]int {600, 400}
+			VIEWPORT :: [2]int {600, 400}
 			// A small override distinguishes inherited padding from both the default and an explicit zero.
 			SCOPED_INSET_PX :: 3
 			// The text-height request adds this much on each side, in addition to the vertical style inset.
@@ -97,7 +100,7 @@ line_edit_insets_follow_the_field_font :: proc(t: ^testing.T) { unwatched.run(t,
 				Fields :: struct { field, scoped, zero, dense, large, sized: ui.Line_Edit, base_pad, dense_pad: f32 }
 				e: Fields
 				defer ui.line_edit_destroy(&e.field)
-				s := session.start(t, { size = VIEWPORT_SIZE_PX, dpi_scale = scale, user = &e, build = proc(s: ^session.Session) {
+				s := session.start(t, { size = VIEWPORT, dpi_scale = scale, user = &e, build = proc(s: ^session.Session) {
 							e := (^Fields)(s.user)
 							ui.next({width = ui.px(FIELD_WIDTH), height = ui.px(LICENCE_HEIGHT_EM * ui.font_size())})
 							ui.line_edit("###field", &e.field, {placeholder = LICENCE_HINT})
@@ -170,10 +173,15 @@ line_edit_scroll_leaves_room_for_the_suffix :: proc(t: ^testing.T) { unwatched.r
 			for clearable in ([2]bool { false, true }) {
 				d.clearable = clearable
 				session.frame(s)
-				b     := session.get(s, "distance")
-				unit  := session.get(s, "suffix")
-				caret := b.rect.min.x + b.text_pad + font.x_from_index(s.state.fonts, b.font, b.font_size, VALUE, len(VALUE)) - d.field.scroll_x
-				testing.expect(t, abs(unit.rect.min.x - caret - b.text_pad) <= INSET_TOLERANCE_PX, "one inset before the unit")
+				first_scroll := d.field.scroll_x
+				session.wait_idle(s)
+				b       := session.get(s, "distance")
+				unit    := session.get(s, "suffix")
+				advance := font.x_from_index(s.state.fonts, b.font, b.font_size, VALUE, len(VALUE))
+				caret   := b.rect.min.x + b.text_pad + advance - d.field.scroll_x
+				testing.expectf(t, abs(unit.rect.min.x - caret - b.text_pad) <= INSET_TOLERANCE_PX,
+					"one inset before the unit: button={}, field={}, unit={}, pad={}, advance={}, first scroll={}, settled scroll={}",
+					clearable, b.rect, unit.rect, b.text_pad, advance, first_scroll, d.field.scroll_x)
 				if clearable {
 					testing.expect_value(t, unit.rect.max.x, session.get(s, "clear").rect.min.x)
 				} else {
@@ -183,60 +191,266 @@ line_edit_scroll_leaves_room_for_the_suffix :: proc(t: ^testing.T) { unwatched.r
 		})}
 
 @(test)
-line_edit_keeps_the_caret_before_clear :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^testing.T) {
-			// This width leaves 17 pixels before the button. The two requested insets take 24 pixels.
-			NARROW_WIDTH :: 56
+line_edit_paints_the_shape_used_for_scrolling :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^testing.T) {
+			// The embedded UI font at 20 px makes this value wider than the field before the suffix.
 			FIELD_FONT_PX :: 20
-			// A string wider than the field puts the end caret against the scrolling limit.
+			FIELD_WIDTH :: 180
 			VALUE :: "123456789012345678901234567890"
 			field: ui.Line_Edit
 			defer ui.line_edit_destroy(&field)
-			ui.line_edit_set(&field, VALUE)
 			s := session.start(t, { dpi_scale = 1, user = &field, build = proc(s: ^session.Session) {
-						ui.next({width = ui.px(NARROW_WIDTH), font_size = FIELD_FONT_PX})
-						ui.line_edit("###narrow", (^ui.Line_Edit)(s.user), {clearable = true})
+						ui.next({width = ui.px(FIELD_WIDTH), font_size = FIELD_FONT_PX})
+						ui.line_edit("###field", (^ui.Line_Edit)(s.user), {suffix = "km"})
 					}})
 			session.wait_idle(s)
+			fonts := s.state.fonts
+			// DirectWrite already supplies a different shape until its worker finishes.
+			// Inject the equivalent difference on the backend whose build shape is immediately available.
+			if font.backend(fonts) != .Native do return
+			settings := fonts.settings
+			settings.word_cache = 0
+			font.set_settings(fonts, settings)
+			Probe :: struct { backend: font.Text_Backend, original: ^font.Text_Backend }
+			probe := Probe {backend = fonts.tb^, original = fonts.tb}
+			probe.backend.shape = proc(fonts: ^font.State, request: ^font.Shape_Request, glyphs: ^collections.Array(font.Glyph_Pos), clusters: ^collections.Array(font.Cluster), pen: f32) -> f32 {
+				p         := (^Probe)(fonts.tb)
+				alternate := request^
+				// A second independent lookup moves the caret while keeping it far enough inside the clip to inspect.
+				SECOND_ADVANCE_SCALE :: 0.75
+				if request.text == VALUE && !ui.building() { alternate.size *= SECOND_ADVANCE_SCALE }
+				return p.original.shape(fonts, &alternate, glyphs, clusters, pen)
+			}
+			fonts.tb = &probe.backend
+			defer fonts.tb = probe.original
 			session.key(s, .Tab)
-			session.key(s, .End)
+			ui.line_edit_set(&field, VALUE)
 			session.frame(s)
-			testing.expect_value(t, field.cursor, len(VALUE))
-			testing.expect(t, field.scroll_x > 0, "the caret scrolled with the text")
-
-			box    := session.get(s, "narrow")
-			button := session.get(s, "clear")
+			box    := session.get(s, "field")
+			suffix := session.get(s, "suffix")
 			tags   := []string {"input"}
 			ink    := ui.theme_lookup(s.state.theme, tags, "cursor")
 			dc     := session.draw_context(s)
 			found  := false
-			caret: ui.Vec2
 
-			for batch in collections.to_slice(&dc.batches) {
-				if batch.op != 0 || batch.replay != 0 do continue
-
-				for index in batch.first..<batch.first + batch.count {
-					instance := dc.insts.data[index]
-					if instance.use_tex != render.KIND_SHAPE || instance.colors[0] != ink do continue
-					found = true
-					caret = {instance.dst[0], session.center(box).y}
-					testing.expectf(t, instance.dst[0] >= box.rect.min.x && instance.dst[2] <= min(batch.clip[2], button.rect.min.x),
-						"caret from {} to {} fits between field left {} and clip right {} before button left {}",
-						instance.dst[0], instance.dst[2], box.rect.min.x, batch.clip[2], button.rect.min.x)
-				}
+			for instance in collections.to_slice(&dc.insts) {
+				if instance.use_tex != render.KIND_SHAPE || instance.colors[0] != ink do continue
+				found = true
+				testing.expect_value(t, instance.dst[0], suffix.rect.min.x - box.text_pad)
+				testing.expect(t, instance.dst[2] <= suffix.rect.min.x, "the whole caret fits before the suffix")
 			}
 
-			if !testing.expect(t, found, "the focused field draws a caret rectangle") do return
+			testing.expect(t, found, "the focused field draws its end caret")
+		})}
 
-			// A click on the visible end and a drag back through the narrow viewport use the same text origin.
-			session.press(s, caret)
-			testing.expect_value(t, field.mark, len(VALUE))
-			left := ui.Vec2 {box.rect.min.x, caret.y}
-			session.move(s, left)
-			session.wait_until(s, &field, proc(_: ^session.Session, field: ^ui.Line_Edit) -> bool {
-					return field.cursor < field.mark
-				}, "the drag selects text")
-			session.release(s, left)
-			testing.expect_value(t, field.mark, len(VALUE))
+@(test)
+line_edit_paints_current_text_while_its_exact_shape_waits :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^testing.T) {
+			// Force one fallback span for the value. The worker keeps the prefix's face and resolves the new glyph.
+			PREFIX :: "WWW"
+			SEARCH_PREFIX :: "WWWW"
+			COMMIT :: "é"
+			VALUE :: PREFIX + COMMIT
+			SEARCH_VALUE :: SEARCH_PREFIX + COMMIT
+			GATE_BOUND :: 5 * temporal.Second
+			Fields :: struct { edit, search: ui.Line_Edit, face: font.Font_Id, box, search_box: ^ui.Box }
+			fields: Fields
+			defer ui.line_edit_destroy(&fields.edit)
+			defer ui.line_edit_destroy(&fields.search)
+			s := session.start(t, { user = &fields, build = proc(s: ^session.Session) {
+						f := (^Fields)(s.user)
+						if ui.style({ font = f.face != 0 ?f.face: ui.top_style().font }) {
+							ui.next({width = ui.px(FIELD_WIDTH)})
+							f.box        = ui.line_edit("###edit", &f.edit, {suffix = "km", clearable = true}).box
+							f.search_box = ui.search_band("preview-search", &f.search, {owner_keys = true}).box
+						}
+					}})
+			fonts      := s.state.fonts
+			primary    := fields.box.font
+			fields.face = font.cascade(fonts, {{primary, {{0, 'V'}, {'X', 0x7f}}}})
+
+			Probe :: struct {
+				system:  font.System_Fonts,
+				backend: font.Text_Backend,
+				original_backend: ^font.Text_Backend,
+				primary, fallback, unready: font.Font_Id,
+				entered, timed_out:         Atomic(bool),
+				interface_calls: Atomic(int),
+				release:         sync.Futex,
+			}
+			probe := Probe {backend = fonts.tb^, original_backend = fonts.tb, .primary, fallback = s.state.mono_font, unready = s.state.icon_font}
+			// Native also gets an empty provisional shape, so the test detects the jump on every backend.
+			probe.backend.shape = proc(fonts: ^font.State, request: ^font.Shape_Request, glyphs: ^collections.Array(font.Glyph_Pos), clusters: ^collections.Array(font.Cluster), pen: f32) -> f32 {
+				p := (^Probe)(fonts.system_fonts)
+				if request.face_id == p.unready do return pen
+				return p.original_backend.shape(fonts, request, glyphs, clusters, pen)
+			}
+			probe.system.fallback_ready = proc(fonts: ^font.State, _: font.Font_Id, _: []u16, first, end: int, faces: []font.Font_Id) -> bool {
+				p := (^Probe)(fonts.system_fonts)
+
+				for index in first..<end { faces[index] = p.unready }
+
+				return false
+			}
+			probe.system.fallback = proc(fonts: ^font.State, _: font.Font_Id, units: []u16, first, end: int, faces: []font.Font_Id) {
+				p := (^Probe)(fonts.system_fonts)
+				if base.on_interface_thread() {
+					_ = p.interface_calls.add(1, .Relaxed)
+				} else {
+					p.entered.store(true, .Release)
+					began := temporal.monotonic_now()
+
+					for p.release.load(.Acquire) == 0 {
+						left := GATE_BOUND - temporal.monotonic_since(began)
+						if left <= 0 { p.timed_out.store(true, .Release); break }
+						_ = sync.futex_wait_with_timeout(&p.release, 0, left)
+					}
+				}
+
+				for index in first..<end { faces[index] = units[index] == 'W' ?p.primary: p.fallback }
+			}
+			original := fonts.system_fonts
+			fonts.system_fonts = &probe.system
+			fonts.tb = &probe.backend
+			open_gate :: proc(p: ^Probe) {
+				p.release.store(1, .Release)
+				sync.futex_broadcast(&p.release)
+			}
+			defer {
+				open_gate(&probe)
+				session.wait_idle(s)
+				fonts.tb = probe.original_backend
+				fonts.system_fonts = original
+			}
+
+			open_gate(&probe)
+			ui.line_edit_set(&fields.edit, PREFIX)
+			ui.line_edit_set(&fields.search, SEARCH_PREFIX)
+			session.wait_idle(s)
+			session.key(s, .Tab)
+			session.key(s, .End)
+			probe.entered.store(false, .Release)
+			probe.release.store(0, .Release)
+
+			session.type_text(s, COMMIT)
+			ui.line_edit_set(&fields.search, SEARCH_VALUE)
+			session.wait_until(s, &probe, proc(_: ^session.Session, p: ^Probe) -> bool {
+					return p.entered.load(.Acquire)
+				}, "the worker reaches the withheld fallback", GATE_BOUND)
+			session.key(s, .Left)
+			session.key(s, .Right, {.Shift})
+			marks: collections.Array(draw.Text_Mark)
+			defer collections.destroy(&marks)
+			dc := session.draw_context(s)
+			dc.text_marks = &marks
+			session.frame(s)
+			dc.text_marks = nil
+			testing.expect_value(t, ui.line_edit_string(&fields.edit), VALUE)
+			testing.expect_value(t, ui.line_edit_selection(&fields.edit), COMMIT)
+			preview        := (^ui.Line_Edit_Draw)(fields.box.custom_user)
+			search_preview := (^ui.Line_Edit_Draw)(fields.search_box.custom_user)
+			PREVIEW_GLYPHS :: 4 // Three prefix glyphs and one newly committed glyph.
+			if !testing.expect_value(t, len(preview.glyphs), PREVIEW_GLYPHS) do return
+			testing.expect_value(t, preview.glyphs[PREVIEW_GLYPHS - 1].face, primary)
+			testing.expect_value(t, search_preview.text, SEARCH_VALUE)
+			SEARCH_GLYPHS :: 5 // Four prefix glyphs and one newly committed glyph.
+			testing.expect_value(t, len(search_preview.glyphs), SEARCH_GLYPHS)
+			field_visible, search_visible := false, false
+
+			for mark in collections.to_slice(&marks) {
+				field_visible  ||= mark.glyphs == PREVIEW_GLYPHS
+				search_visible ||= mark.glyphs == SEARCH_GLYPHS
+			}
+
+			testing.expect(t, field_visible && search_visible, "both edits paint the whole preview while the worker waits")
+			if !testing.expect_value(t, len(preview.spans), 1) do return
+			testing.expect_value(t, preview.spans[0][1], preview.caret_advance)
+			preview_end := preview.caret_advance
+			testing.expect(t, !probe.timed_out.load(.Acquire), "the worker is still waiting")
+
+			open_gate(&probe)
+			session.wait_idle(s)
+			exact := (^ui.Line_Edit_Draw)(fields.box.custom_user)
+			if !testing.expect_value(t, len(exact.glyphs), PREVIEW_GLYPHS) do return
+			testing.expect_value(t, exact.glyphs[PREVIEW_GLYPHS - 1].face, probe.fallback)
+			if !testing.expect_value(t, len(exact.spans), 1) do return
+			testing.expect_value(t, exact.spans[0][1], exact.caret_advance)
+			testing.expect(t, exact.caret_advance != preview_end, "the exact fallback changes the preview advance")
+			testing.expect_value(t, probe.interface_calls.load(.Relaxed), 0)
+			shape_data := raw_data(exact.glyphs)
+			text_data  := raw_data(exact.text)
+			session.frame(s)
+			exact = (^ui.Line_Edit_Draw)(fields.box.custom_user)
+			testing.expect(t, raw_data(exact.glyphs) == shape_data && raw_data(exact.text) == text_data,
+				"the next frame borrows the delivered glyphs and text")
+		})}
+
+@(test)
+line_edit_keeps_the_caret_before_end_controls :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^testing.T) {
+			FIELD_FONT_PX :: 20
+			// A string wider than the field puts the end caret against the scrolling limit.
+			VALUE :: "123456789012345678901234567890"
+			// Check committed input through the same Text event that the platform sends for IME commits.
+			COMMITTED_TEXT :: "é"
+			Options :: struct { width: f32, suffix: string, clearable: bool }
+			Field :: struct { edit: ui.Line_Edit, options: Options }
+			// The requested insets take 24 pixels. Each width leaves less than that before the first end control.
+			CASES :: [3]Options {{56, "", true}, {48, "km", false}, {78, "km", true}}
+
+			for options in CASES {
+				f := Field {.options}
+				defer ui.line_edit_destroy(&f.edit)
+				ui.line_edit_set(&f.edit, VALUE)
+				s := session.start(t, { dpi_scale = 1, user = &f, build = proc(s: ^session.Session) {
+							f := (^Field)(s.user)
+							ui.next({width = ui.px(f.options.width), font_size = FIELD_FONT_PX})
+							ui.line_edit("###narrow", &f.edit, {suffix = f.options.suffix, clearable = f.options.clearable})
+						}})
+				session.wait_idle(s)
+				session.key(s, .Tab)
+				session.key(s, .End)
+				session.type_text(s, COMMITTED_TEXT)
+				session.wait_idle(s)
+				// Move the caret after the font jobs finish so its blink cannot hide the measurement.
+				session.key(s, .Home)
+				session.key(s, .End)
+				testing.expect_value(t, ui.line_edit_string(&f.edit), VALUE + COMMITTED_TEXT)
+				testing.expect_value(t, f.edit.cursor, len(VALUE + COMMITTED_TEXT))
+				testing.expect(t, f.edit.scroll_x > 0, "the caret scrolled with the text")
+
+				box   := session.get(s, "narrow")
+				end   := session.get(s, options.suffix != "" ?"suffix": "clear")
+				tags  := []string {"input"}
+				ink   := ui.theme_lookup(s.state.theme, tags, "cursor")
+				dc    := session.draw_context(s)
+				found := false
+				caret: ui.Vec2
+
+				for batch in collections.to_slice(&dc.batches) {
+					if batch.op != 0 || batch.replay != 0 do continue
+
+					for index in batch.first..<batch.first + batch.count {
+						instance := dc.insts.data[index]
+						if instance.use_tex != render.KIND_SHAPE || instance.colors[0] != ink do continue
+						found = true
+						caret = {instance.dst[0], session.center(box).y}
+						testing.expectf(t, instance.dst[0] >= box.rect.min.x && instance.dst[2] <= min(batch.clip[2], end.rect.min.x),
+							"caret from {} to {} fits between field left {} and clip right {} before end control at {}",
+							instance.dst[0], instance.dst[2], box.rect.min.x, batch.clip[2], end.rect.min.x)
+					}
+				}
+
+				if !testing.expect(t, found, "the focused field draws a caret rectangle") do return
+
+				// A click on the visible end and a drag back through the narrow viewport use the same text origin.
+				session.press(s, caret)
+				if !testing.expect_value(t, f.edit.mark, len(VALUE + COMMITTED_TEXT)) do return
+				left := ui.Vec2 {box.rect.min.x, caret.y}
+				session.move(s, left)
+				session.wait_until(s, &f.edit, proc(_: ^session.Session, field: ^ui.Line_Edit) -> bool {
+						return field.cursor < field.mark
+					}, "the drag selects text")
+				session.release(s, left)
+				testing.expect_value(t, f.edit.mark, len(VALUE + COMMITTED_TEXT))
+			}
 		})}
 
 @(test)
@@ -460,14 +674,21 @@ a_field_has_a_menu :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^testing.T)
 
 // A clearable field has a cross while it holds text: it empties it, the field keeps the keyboard, and Undo brings the text back.
 @(test)
-a_clearable_field_has_a_cross :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^testing.T) {
+line_edit_clear_removes_text_on_the_release_frame :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^testing.T) {
 			s, e := editors_start(t)
 			testing.expect(t, session.find(s, "clear") == nil, "empty: no cross")
 			session.click(s, "search")
 			session.type_text(s, "needle")
 			session.frames(s, 2)
 			testing.expect(t, session.find(s, "clear") != nil, "the cross")
-			session.click(s, "clear")
+			at := session.center(session.get(s, "clear"))
+			session.press(s, at)
+			s.buttons -= {.Left}
+			session.event(s, {kind = .Mouse_Release, button = .Left, pos = at})
+			session.frame(s)
+			cleared := (^ui.Line_Edit_Draw)(session.get(s, "search").custom_user)
+			testing.expect_value(t, cleared.text, "")
+			testing.expect_value(t, len(cleared.glyphs), 0)
 			session.frames(s, 2)
 			testing.expect_value(t, ui.line_edit_string(&e.search), "")
 			testing.expect(t, session.find(s, "clear") == nil, "emptied: no cross")
@@ -495,7 +716,7 @@ a_secret_field_does_not_copy :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^
 // A secret field with a reveal button: the eye at its end shows the text, and hides it again; shown, it is text (copied). A
 // secret field without one has no eye.
 @(test)
-a_secret_field_can_be_revealed :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^testing.T) {
+line_edit_password_masks_text_on_the_release_frame :: proc(t: ^testing.T) { unwatched.run(t, proc(t: ^testing.T) {
 			s, e := editors_start(t)
 			testing.expect(t, session.find(s, "reveal", 1) == nil, "one eye: the field that asks for it")
 			session.set_clipboard(s, "before")
@@ -518,7 +739,11 @@ a_secret_field_can_be_revealed :: proc(t: ^testing.T) { unwatched.run(t, proc(t:
 			session.key(s, .C, {.Ctrl})
 			session.wait_until(s, proc(s: ^session.Session) -> bool { return session.clipboard(s) == "hunter2" }, "the revealed text on the clipboard")
 			testing.expect_value(t, session.clipboard(s), "hunter2")
-			session.click(s, "reveal")
+			at := session.center(session.get(s, "reveal"))
+			session.press(s, at)
+			s.buttons -= {.Left}
+			session.event(s, {kind = .Mouse_Release, button = .Left, pos = at})
+			session.frame(s)
 			testing.expect(t, !e.reveal, "hidden again")
 			testing.expect_value(t, shown_text(session.find(s, "shown")), "•••••••")
 			testing.expect_value(t, ui.line_edit_string(&e.shown), "hunter2")
