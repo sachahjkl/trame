@@ -2,65 +2,193 @@
 
 tool :: #import "."
 #import "std:bytes"
+#import "std:memory"
+#import "std:strings"
 #import "std:testing"
 
 @(test)
 finder_store_has_one_leaf_and_six_records :: proc(t: ^testing.T) {
+	word_size :: size_of(u32)
 	word :: proc(data: []u8, offset: int) -> int {
 		value, _ := bytes.get_u32(data[offset:], .Big)
 		return int(value)
 	}
-	data := tool.finder_store("Zé😀.app", "window", "icons")
-	if !testing.expect(t, len(data) == 8196) do return
-	testing.expect_value(t, string(data[:8]), "\x00\x00\x00\x01Bud1")
-	body := data[4:]
-	root := body[word(data, 8):]
-	testing.expect_value(t, word(data, 8), word(data, 16))
-	testing.expect_value(t, word(root, 0), 3)
-	testing.expect_value(t, string(root[1032:1045]), "\x00\x00\x00\x01\x04DSDB\x00\x00\x00\x01")
-	tree := body[word(root, 12) & ~31:]
-	testing.expect_value(t, word(tree, 4), 0)
-	testing.expect_value(t, word(tree, 8), 6)
-	testing.expect_value(t, word(tree, 12), 1)
-	testing.expect_value(t, word(tree, 16), 4096)
-	leaf := body[word(root, 8 + word(tree, 0) * 4) & ~31:]
-	testing.expect_value(t, word(leaf, 0), 0)
-	testing.expect_value(t, word(leaf, 4), 6)
-	offset := 8
 
-	for key, i in ["bwspblob", "icvltype", "icvpblob", "vSrnlong", "Ilocblob", "Ilocblob"] {
-		units  := word(leaf, offset)
-		offset += 4
-		name   := string(leaf[offset:offset + 2 * units])
-		if i < 4 do testing.expect_value(t, name, "\x00.")
-		if i == 4 do testing.expect_value(t, name, "\x00A\x00p\x00p\x00l\x00i\x00c\x00a\x00t\x00i\x00o\x00n\x00s")
-		if i == 5 do testing.expect_value(t, name, "\x00Z\x00\xe9\xd8\x3d\xde\x00\x00.\x00a\x00p\x00p")
-		offset += 2 * units
-		if !testing.expect_value(t, string(leaf[offset:offset + 8]), key) do return
-		offset += 8
-		size   := 4
-		if key[4:] == "blob" {
-			size    = word(leaf, offset)
-			offset += 4
+	is_zero :: proc(data: []u8) -> bool {
+		for value in data {
+			if value != 0 do return false
 		}
-		if i < 4 {
-			expected := ["window", "icnv", "icons", "\x00\x00\x00\x01"]
-			testing.expect_value(t, string(leaf[offset:offset + size]), expected[i])
+
+		return true
+	}
+
+	buddy_signature :: "\x00\x00\x00\x01Bud1" // Version 1 followed by the allocator magic.
+	root_offset_field :: len(buddy_signature)
+	root_size_field :: root_offset_field + word_size
+	root_offset_copy_field :: root_size_field + word_size
+	header_tail :: "\x00\x00\x10\x0c\x00\x00\x00\x87\x00\x00\x20\x0b\x00\x00\x00\x00"
+	header_size :: root_offset_copy_field + word_size + len(header_tail)
+	page_size :: 4096
+	file_size :: word_size + 2 * page_size // The leaf starts one page into the Buddy body.
+
+	// The store must clear unused bytes even if the temporary allocator reuses dirty memory.
+	name_storage :: 256 // This leaves more than enough room after the store for the six short UTF-16 names.
+	dirty_byte :: 0xa5
+	backing: [file_size + name_storage]u8
+
+	for &value in backing { value = dirty_byte }
+
+	arena := memory.arena_make(backing)
+	data: []u8
+	{
+		test_context := context
+		test_context.temp_allocator = memory.arena_allocator(&arena)
+		context = test_context
+		data    = tool.finder_store("Zé😀.app", "window", "icons")
+	}
+	if !testing.expect(t, len(data) == file_size) do return
+
+	allocator_root_exponent :: 11 // Its address table and free lists fit in 2 KiB.
+	expected_root_offset :: 1 << allocator_root_exponent
+	toc_name :: "DSDB"
+	superblock_index :: 1
+	leaf_index :: 2
+	exponent_bits :: 5
+	free_list_count :: 1 << exponent_bits
+	exponent_mask :: free_list_count - 1
+	address_offset_mask :: ~exponent_mask
+	superblock_exponent :: exponent_bits
+	leaf_exponent :: 12
+	address_count :: 3 // Allocator root, DSDB superblock and leaf.
+	address_table_offset :: 2 * word_size // Address count and reserved word.
+	address_table_capacity :: 256 // Buddy stores the table in groups of 256 words.
+	directory_count_offset :: address_table_offset + address_table_capacity * word_size
+	directory_entries :: 1
+	name_length_size :: size_of(u8)
+	root_offset := word(data, root_offset_field)
+	if !testing.expect_value(t, root_offset, expected_root_offset) do return
+	if !testing.expect_value(t, word(data, root_size_field), expected_root_offset) do return
+	testing.expect_value(t, word(data, root_offset_copy_field), root_offset)
+	testing.expect_value(t, string(data[:len(buddy_signature)]), buddy_signature)
+	testing.expect_value(t, string(data[header_size - len(header_tail):header_size]), header_tail)
+	testing.expect(t, is_zero(data[header_size:word_size + (1 << superblock_exponent)]))
+
+	body := data[word_size:]
+	root := body[root_offset:page_size]
+	testing.expect_value(t, word(root, 0), address_count)
+	testing.expect(t, is_zero(root[word_size:address_table_offset]))
+	testing.expect_value(t, word(root, address_table_offset), root_offset | allocator_root_exponent)
+	testing.expect(t, is_zero(root[address_table_offset + address_count * word_size:directory_count_offset]))
+
+	testing.expect_value(t, word(root, directory_count_offset), directory_entries)
+	directory := root[directory_count_offset + word_size:]
+	index_offset :: name_length_size + len(toc_name)
+	testing.expect_value(t, int(directory[0]), len(toc_name))
+	testing.expect_value(t, string(directory[name_length_size:index_offset]), toc_name)
+	testing.expect_value(t, word(directory, index_offset), superblock_index)
+
+	free := directory[index_offset + word_size:]
+
+	for exponent in 0..<free_list_count {
+		// Header and superblock occupy the first split. Root and leaf occupy two more blocks.
+		has_free := exponent > superblock_exponent && exponent != allocator_root_exponent && exponent != leaf_exponent && exponent < free_list_count - 1
+		testing.expect_value(t, word(free, 0), 1 if has_free else 0)
+		free = free[word_size:]
+		if has_free {
+			testing.expect_value(t, word(free, 0), 1 << uint(exponent))
+			free = free[word_size:]
+		}
+	}
+
+	testing.expect(t, is_zero(free))
+
+	superblock_address := word(root, address_table_offset + superblock_index * word_size)
+	if !testing.expect_value(t, superblock_address, (1 << superblock_exponent) | superblock_exponent) do return
+	tree := body[superblock_address & address_offset_mask:root_offset]
+	Expected_Record :: struct { name, key, value: string }
+	directory_name :: "\x00."
+	applications_name :: "\x00A\x00p\x00p\x00l\x00i\x00c\x00a\x00t\x00i\x00o\x00n\x00s"
+	// The supplementary character needs a UTF-16 surrogate pair.
+	app_name :: "\x00Z\x00\xe9\xd8\x3d\xde\x00\x00.\x00a\x00p\x00p"
+	finder_version_one :: "\x00\x00\x00\x01"
+	expected := [
+		Expected_Record {directory_name, "bwspblob", "window"},
+		Expected_Record {directory_name, "icvltype", "icnv"},
+		Expected_Record {directory_name, "icvpblob", "icons"},
+		Expected_Record {directory_name, "vSrnlong", finder_version_one},
+		Expected_Record {applications_name, "Ilocblob", ""},
+		Expected_Record {app_name, "Ilocblob", ""},
+	]
+	// DSDB fields: root node index, internal levels, records, nodes and bytes per page.
+	internal_levels :: 0
+	node_count :: 1
+	tree_fields := [leaf_index, internal_levels, len(expected), node_count, page_size]
+
+	for value, field in tree_fields {
+		if !testing.expect_value(t, word(tree, field * word_size), value) do return
+	}
+
+	testing.expect(t, is_zero(tree[len(tree_fields) * word_size:]))
+
+	leaf_address := word(root, address_table_offset + word(tree, 0) * word_size)
+	if !testing.expect_value(t, leaf_address, page_size | leaf_exponent) do return
+	leaf := body[leaf_address & address_offset_mask:]
+	no_child :: 0
+	testing.expect_value(t, word(leaf, 0), no_child)
+	testing.expect_value(t, word(leaf, word_size), len(expected))
+	offset := 2 * word_size // Rightmost child and record count precede the records.
+
+	fourcc_size :: size_of(u32)
+	key_size :: 2 * fourcc_size
+	unit_size :: size_of(u16)
+
+	for record in expected {
+		units     := word(leaf, offset)
+		offset    += word_size
+		name_size := units * unit_size
+		if !testing.expect_value(t, name_size, len(record.name)) do return
+		testing.expect_value(t, string(leaf[offset:offset + name_size]), record.name)
+		offset += name_size
+		if !testing.expect_value(t, string(leaf[offset:offset + key_size]), record.key) do return
+		offset += key_size
+		size   := word_size // A non-blob value here is one FourCC or one long.
+		if record.key[fourcc_size:] == "blob" {
+			size    = word(leaf, offset)
+			offset += word_size
+		}
+		if record.key == "Ilocblob" {
+			// These are the fixed icon centres in Finder points and the conventional Iloc trailer.
+			applications_x :: 505
+			application_x :: 175
+			icon_y :: 221
+			location_trailer_first :: 0xffff_ffff
+			location_trailer_second :: 0xffff_0000
+			location := [applications_x if record.name == applications_name else application_x, icon_y,
+				location_trailer_first, location_trailer_second]
+			if !testing.expect_value(t, size, len(location) * word_size) do return
+
+			for value, field in location {
+				testing.expect_value(t, word(leaf, offset + field * word_size), value)
+			}
 		} else {
-			testing.expect_value(t, size, 16)
-			testing.expect_value(t, word(leaf, offset), 505 if i == 4 else 175)
-			testing.expect_value(t, word(leaf, offset + 4), 221)
-			testing.expect_value(t, word(leaf, offset + 8), 0xffffffff)
-			testing.expect_value(t, word(leaf, offset + 12), 0xffff0000)
+			if !testing.expect_value(t, size, len(record.value)) do return
+			testing.expect_value(t, string(leaf[offset:offset + size]), record.value)
 		}
 		offset += size
 	}
+
+	testing.expect(t, is_zero(leaf[offset:]))
 }
 
 @(test)
 finder_store_sorts_names_and_refuses_page_overflow :: proc(t: ^testing.T) {
 	data := tool.finder_store("a.app", "a", "b")
-	if !testing.expect(t, len(data) == 8196) do return
-	testing.expect_value(t, string(data[4186:4196]), "\x00a\x00.\x00a\x00p\x00p")
+	if !testing.expect(t, len(data) > 0) do return
+	// Include the UTF-16 unit count and the record key to match the complete name.
+	app_icon :: "\x00\x00\x00\x05\x00a\x00.\x00a\x00p\x00pIlocblob"
+	applications_icon :: "\x00\x00\x00\x0c\x00A\x00p\x00p\x00l\x00i\x00c\x00a\x00t\x00i\x00o\x00n\x00sIlocblob"
+	app_offset  := strings.index(string(data), app_icon)
+	link_offset := strings.index(string(data), applications_icon)
+	testing.expect(t, app_offset >= 0 && app_offset < link_offset)
 	testing.expect(t, tool.finder_store("a.app", string(data), "b") == nil)
 }

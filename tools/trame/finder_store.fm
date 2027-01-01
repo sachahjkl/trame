@@ -7,68 +7,118 @@
 
 MACOS_APPLICATIONS_LINK :: "Applications"
 
-// Buddy offsets exclude the first four bytes. The low five bits of an
-// allocated address give log2(block size). One leaf holds all six records.
 finder_store :: proc(app, window, icons: string) -> []u8 {
-	page :: 4096
-	count :: 6
-	data := memory.allocate_bytes(4 + 2 * page, 1, context.temp_allocator) or { return nil }
-	_     = bytes.put_u32(data, 1, .Big)
-	body := data[4:]
-	copy(body, transmute([]u8) string("Bud1"))
+	word_size :: size_of(u32)
+	file_version :: 1
+	buddy_magic :: "Bud1"
 
-	for value, i in [2048, 2048, 2048, 0x100c, 0x87, 0x200b, 0] {
-		_ = bytes.put_u32(body[4 + 4 * i:], u32(value), .Big)
-	}
+	// Buddy addresses use the five low bits for the block size exponent.
+	exponent_bits :: 5
+	free_list_count :: 1 << exponent_bits
+	superblock_exponent :: exponent_bits
+	allocator_root_exponent :: 11 // A 2 KiB block fits the padded address table and free lists.
+	leaf_exponent :: 12 // DSDB uses one 4 KiB page for all records.
+	allocator_root_size :: 1 << allocator_root_exponent
+	allocator_root_offset :: allocator_root_size // The first split at this size starts at its size offset.
+	page_size :: 1 << leaf_exponent
+	superblock_offset :: 1 << superblock_exponent
+	leaf_offset :: page_size
 
-	root := body[2048:page]
+	allocator_root_index :: 0
+	superblock_index :: allocator_root_index + 1
+	leaf_index :: superblock_index + 1
+	address_table_count :: leaf_index + 1
+	address_table_capacity :: 256 // Buddy pads this table to a multiple of 256 words.
 
-	for value, i in [3, 0, 2048 | 11, 32 | 5, page | 12] {
-		_ = bytes.put_u32(root[4 * i:], u32(value), .Big)
-	}
+	// Place the icons symmetrically around the window centre with room below for their labels.
+	application_x :: 175
+	applications_x :: 505
+	icon_y :: 221
+	// Iloc reserves these two trailing words for Finder's conventional values.
+	location_trailer_first :: 0xffff_ffff
+	location_trailer_second :: 0xffff_0000
+	Location :: [4 * word_size]u8
+	locations: [2]Location
 
-	// The allocator pads its address table to a multiple of 256 entries.
-	_ = bytes.put_u32(root[1032:], 1, .Big)
-	copy(root[1036:], transmute([]u8) string("\x04DSDB\x00\x00\x00\x01"))
-	free := root[1045:]
-
-	for width in 0..<32 {
-		if width >= 6 && width <= 10 || width >= 13 && width <= 30 {
-			_    = bytes.put_u32(free, 1, .Big)
-			_    = bytes.put_u32(free[4:], u32(1) << uint(width), .Big)
-			free = free[8:]
-		} else {
-			free = free[4:]
+	for x, index in [application_x, applications_x] {
+		for value, field in [u32(x), u32(icon_y), location_trailer_first, location_trailer_second] {
+			_ = bytes.put_u32(locations[index][field * word_size:], value, .Big)
 		}
 	}
 
-	// DSDB: root node, internal levels, records, nodes, bytes per page.
-	for value, i in [2, 0, count, 1, page] {
-		_ = bytes.put_u32(body[32 + 4 * i:], u32(value), .Big)
-	}
-
-	leaf    := body[page:]
-	_        = bytes.put_u32(leaf[4:], count, .Big)
-	records := leaf[8:]
-	application := [16]u8 {}
-	link        := [16]u8 {}
-
-	for point, i in [&application, &link] {
-		_ = bytes.put_u32(point[:], 175 if i == 0 else 505, .Big)
-		_ = bytes.put_u32(point[4:], 221, .Big)
-		_ = bytes.put_u32(point[8:], 0xffffffff, .Big)
-		_ = bytes.put_u32(point[12:], 0xffff0000, .Big)
-	}
-
 	Record :: struct { name, key, value: string }
+	finder_version_one :: "\x00\x00\x00\x01" // vSrn stores a big-endian long.
 	items := [
 		Record {".", "bwspblob", window},
 		Record {".", "icvltype", "icnv"},
 		Record {".", "icvpblob", icons},
-		Record {".", "vSrnlong", "\x00\x00\x00\x01"},
-		Record {app, "Ilocblob", string(application[:])},
-		Record {MACOS_APPLICATIONS_LINK, "Ilocblob", string(link[:])},
+		Record {".", "vSrnlong", finder_version_one},
+		Record {app, "Ilocblob", string(locations[0][:])},
+		Record {MACOS_APPLICATIONS_LINK, "Ilocblob", string(locations[1][:])},
 	]
+
+	// Reserved fields, unused table entries and block padding must stay zero.
+	data := memory.allocate_bytes(word_size + leaf_offset + page_size, align_of(u8), context.temp_allocator) or { return nil }
+	_     = bytes.put_u32(data, file_version, .Big)
+	body := data[word_size:] // Buddy offsets exclude the file version.
+	copy(body, transmute([]u8) buddy_magic)
+
+	// The three header fields are the root offset, its size and a copy of the offset.
+	header_fields := [allocator_root_offset, allocator_root_size, allocator_root_offset]
+
+	for value, field in header_fields {
+		_ = bytes.put_u32(body[len(buddy_magic) + field * word_size:], u32(value), .Big)
+	}
+
+	// Keep the opaque tail from the conventional Bud1 header byte for byte.
+	header_tail :: "\x00\x00\x10\x0c\x00\x00\x00\x87\x00\x00\x20\x0b\x00\x00\x00\x00"
+	copy(body[len(buddy_magic) + len(header_fields) * word_size:], transmute([]u8) header_tail)
+
+	root := body[allocator_root_offset:allocator_root_offset + allocator_root_size]
+	reserved_word :: 0
+
+	for value, field in [address_table_count, reserved_word, allocator_root_offset | allocator_root_exponent,
+		superblock_offset | superblock_exponent, leaf_offset | leaf_exponent] {
+		_ = bytes.put_u32(root[field * word_size:], u32(value), .Big)
+	}
+
+	// The directory has one entry: the name length, the name and its block index.
+	directory_count_offset :: (2 + address_table_capacity) * word_size // Address count and reserved word precede the table.
+	directory_name :: "DSDB"
+	directory_entry_count :: 1
+	_ = bytes.put_u32(root[directory_count_offset:], directory_entry_count, .Big)
+	directory   := root[directory_count_offset + word_size:]
+	directory[0] = len(directory_name)
+	copy(directory[size_of(u8):], transmute([]u8) directory_name)
+	directory_index_offset :: size_of(u8) + len(directory_name)
+	_ = bytes.put_u32(directory[directory_index_offset:], superblock_index, .Big)
+
+	free := directory[directory_index_offset + word_size:]
+
+	// Splitting the initial 2 GiB region leaves one block at its own size offset.
+	// The header and superblock occupy both smallest blocks. The last list is for the initial region itself.
+	for exponent in 0..<free_list_count {
+		if exponent > superblock_exponent && exponent != allocator_root_exponent && exponent != leaf_exponent && exponent < free_list_count - 1 {
+			_    = bytes.put_u32(free, 1, .Big)
+			_    = bytes.put_u32(free[word_size:], u32(1) << uint(exponent), .Big)
+			free = free[2 * word_size:]
+		} else {
+			free = free[word_size:]
+		}
+	}
+
+	// DSDB fields: root node index, internal levels, records, nodes and bytes per page.
+	internal_levels :: 0
+	node_count :: 1
+
+	for value, field in [leaf_index, internal_levels, len(items), node_count, page_size] {
+		_ = bytes.put_u32(body[superblock_offset + field * word_size:], u32(value), .Big)
+	}
+
+	// A zero rightmost child marks the node as a leaf. The record count follows it.
+	leaf    := body[leaf_offset:]
+	_        = bytes.put_u32(leaf[word_size:], u32(len(items)), .Big)
+	records := leaf[2 * word_size:]
 
 	// A visible name can start with punctuation that sorts before ".".
 	for i in 1..<len(items) {
@@ -77,25 +127,29 @@ finder_store :: proc(app, window, icons: string) -> []u8 {
 		}
 	}
 
+	fourcc_size :: size_of(u32)
+	key_size :: 2 * fourcc_size // Each key joins the property and type FourCCs.
+	unit_size :: size_of(u16)
+
 	for item in items {
 		terminated := utf16.encode_alloc(item.name, context.temp_allocator) or { return nil }
-		name       := terminated[:len(terminated) - 1]
-		blob       := item.key[4:] == "blob"
-		size       := 4 + 2 * len(name) + 8 + (4 if blob else 0) + len(item.value)
+		name       := terminated[:len(terminated) - 1] // Finder counts UTF-16 code units and omits the terminator.
+		blob       := item.key[fourcc_size:] == "blob"
+		size       := word_size + unit_size * len(name) + key_size + (word_size if blob else 0) + len(item.value)
 		if size > len(records) do return nil
 		_       = bytes.put_u32(records, u32(len(name)), .Big)
-		records = records[4:]
+		records = records[word_size:]
 
 		for unit in name {
 			_       = bytes.put_u16(records, unit, .Big)
-			records = records[2:]
+			records = records[unit_size:]
 		}
 
 		copy(records, transmute([]u8) item.key)
-		records = records[8:]
+		records = records[key_size:]
 		if blob {
 			_       = bytes.put_u32(records, u32(len(item.value)), .Big)
-			records = records[4:]
+			records = records[word_size:]
 		}
 		copy(records, transmute([]u8) item.value)
 		records = records[len(item.value):]
