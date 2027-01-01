@@ -80,6 +80,59 @@ updater_start_skips_the_worker_for_managed_and_restricted_copies :: proc(test: ^
 }
 
 @(test)
+updater_start_reserves_the_installed_snapshot_for_readers :: proc(test: ^testing.T) {
+	for record_failed in [false, true] {
+		notifications := 0
+		updater := updater_start_with({ user = &notifications, news = proc(user: rawptr) { (^int)(user)^ += 1 } },
+			false, proc(_: ^Updater) -> bool { return true })
+		defer release(updater)
+
+		// Hold a reader across the terminal publication, at the same point as status_since before copying.
+		sync.mutex_lock(&updater.mutex)
+		updater.phase, updater.result = .Downloading, replace("", "downloading")
+		tell(updater)
+		_ = updater.readers.add(1, .Seq_Cst)
+		defer _ = updater.readers.sub(1, .Seq_Cst)
+		previous := updater.published.load(.Seq_Cst)
+		serial   := previous.value.serial
+		result   := record_failed ?error_text(.Record_Failed): "installed"
+		updater.phase, updater.failed, updater.asked, updater.install = .Installed, record_failed, true, true
+		updater.version = replace("", "2.0.0")
+		updater.result  = replace(updater.result, result)
+		tell(updater)
+		tell(updater)
+		sync.mutex_unlock(&updater.mutex)
+
+		installed := updater.published.load(.Seq_Cst)
+		address   := uintptr(installed)
+		owner     := uintptr(updater)
+		testing.expect(test, address >= owner && address < owner + size_of(Updater), "the terminal snapshot needs no heap allocation")
+		testing.expect(test, raw_data(installed.value.version) == raw_data(updater.version))
+		testing.expect(test, raw_data(installed.value.result) == raw_data(updater.result))
+		testing.expect(test, updater.retired == previous && previous.next == nil && installed.next == nil)
+		testing.expect_value(test, previous.value.phase, Phase.Downloading)
+		testing.expect_value(test, previous.value.result, "downloading")
+		expected := Status {
+			phase = .Installed, version = "2.0.0", .result, failed = record_failed, asked = true, install = true, serial = serial + 1,
+		}
+		report := status_since(updater, serial)
+		testing.expect(test, report == expected)
+		testing.expect(test, status_since(updater, report.serial) == Status {serial = report.serial})
+		words, bad := notice(report)
+		testing.expect_value(test, bad, record_failed)
+		testing.expect_value(test, words != "", record_failed)
+		testing.expect_value(test, notifications, 2)
+
+		check_now(updater)
+		testing.expect(test, !install_now(updater, report.serial))
+		updater_stop(updater)
+		testing.expect(test, status_since(updater, serial) == expected)
+		testing.expect(test, updater.published.load(.Seq_Cst) == installed)
+		testing.expect_value(test, notifications, 2)
+	}
+}
+
+@(test)
 updater_start_keeps_product_for_a_network_request_after_stop :: proc(test: ^testing.T) {
 	expected := Product {name = "sample", sign_context = "sample-update", public_key = "sample-key", max_binary = 123}
 	name: [6]byte

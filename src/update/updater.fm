@@ -106,6 +106,8 @@ progress :: proc(st: Status) -> f32 {
 }
 
 Updater :: struct {
+	installed_status: Published_Status,
+
 	published: Atomic(^Published_Status),
 	readers:   Atomic(int),
 	retired:   ^Published_Status,
@@ -533,13 +535,20 @@ status_since :: proc(u: ^Updater, since: int, allocator: Allocator = context.tem
 
 @(private = "file")
 publish_status :: proc(u: ^Updater) {
-	p        := memory.new(Published_Status, heap()) or { return }
-	version  := u.phase == .Installed ?u.version: (u.phase == .Available || u.phase == .Downloading || u.phase == .Staged) ?u.offer.version: ""
-	size     := u.phase == .Downloading ?u.offer.size: 0
-	received := u.phase == .Downloading ?u.received: 0
-	ver_copy, _ := strings.clone(version, heap())
-	res_copy, _ := strings.clone(u.result, heap())
-	p.value      = {u.phase, ver_copy, res_copy, u.failed, u.asked, u.install, u.serial, received, size}
+	p     := &u.installed_status
+	value := Status {phase = u.phase, failed = u.failed, asked = u.asked, install = u.install, serial = u.serial}
+	if u.phase == .Installed {
+		// The terminal result and its strings live until the last updater reference is released.
+		value.version, value.result = u.version, u.result
+	} else {
+		p = memory.new(Published_Status, heap()) or { return }
+		if u.phase == .Available || u.phase == .Downloading || u.phase == .Staged {
+			value.version, _ = strings.clone(u.offer.version, heap())
+		}
+		if u.phase == .Downloading { value.received, value.size = u.received, u.offer.size }
+		value.result, _ = strings.clone(u.result, heap())
+	}
+	p.value = value
 	if old := u.published.exchange(p, .Seq_Cst); old != nil {
 		old.next  = u.retired
 		u.retired = old
@@ -631,7 +640,7 @@ retain :: proc(u: ^Updater) { _ = u.holders.add(1, .Relaxed) }
 // Release a request's reference even when its queue refused it.
 release :: proc(u: ^Updater) {
 	if u.holders.sub(1, .Acq_Rel) != 1 do return
-	if p := u.published.load(.Relaxed); p != nil {
+	if p := u.published.load(.Relaxed); p != nil && p != &u.installed_status {
 		p.next    = u.retired
 		u.retired = p
 	}
@@ -654,6 +663,8 @@ release :: proc(u: ^Updater) {
 // A change said: the program hears of it (locked: updater_stop waits for a news under way).
 @(private)
 tell :: proc(u: ^Updater) {
+	// Each installed snapshot is immutable once published. Startup publishes directly before any placement.
+	if u.published.load(.Relaxed) == &u.installed_status do return
 	u.serial += 1
 	publish_status(u)
 	if u.options.news != nil && !u.stopped { u.options.news(u.options.user) }
@@ -703,7 +714,8 @@ updater_admit :: proc(u: ^Updater) -> bool {
 		if problem == .Busy { memory.free_all(context.temp_allocator) }
 		sync.mutex_lock(&u.mutex)
 		placement_done(u)
-		if u.stopped do return false
+		recovered_unrecorded := problem == .Record_Failed && inspection.version != ""
+		if u.stopped && !recovered_unrecorded do return false
 		if problem == .Busy {
 			updater_wait(u, generation, true, STARTUP_LOCK_RETRY)
 			continue
@@ -720,7 +732,7 @@ updater_admit :: proc(u: ^Updater) -> bool {
 		u.tracked     = inspection.tracked
 		if problem == .None && !inspection.restored && inspection.stat_error == .None && inspection.file.type == .Regular do return true
 
-		if problem == .Record_Failed && inspection.version != "" {
+		if recovered_unrecorded {
 			u.phase, u.version = .Installed, replace(u.version, inspection.version)
 		} else if problem == .Untrusted_Install_Folder {
 			u.phase = .Refused

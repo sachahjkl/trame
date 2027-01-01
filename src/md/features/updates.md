@@ -15,6 +15,11 @@ request the worker can outlive the application logger. Its thread owns its alloc
 - **A frame reads a published status.** The updater owns the mutable offer. It copies the version and
   result before it sends news. Readers pin the published strings while copying them. The next publication
   with no reader frees old copies. A slow reader never makes the updater wait.
+- **Publish `Installed` without allocation.** Direct placement, committed handoff and recovery with a failed
+  record use the same status pointer and serial. The updater publishes its reserved snapshot once.
+  The snapshot borrows the final version and result. Both stay unchanged until the last updater reference is released.
+  Only earlier snapshots enter the retired list. Stop can suppress news, but the result of an admitted replacement
+  remains available to readers that still hold a reference.
 - **Buttons submit requests to the window's chores.** A request holds the updater until delivery or rejection.
   An install names the serial of the displayed offer. A change of channel or offer cancels a stale click.
   Stop closes admission under the updater lock before releasing the program's reference.

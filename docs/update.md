@@ -43,6 +43,10 @@ Each call to `update.status` copies the last published status into the requested
 The default allocator is temporary. Keep the serial with the version shown on the button.
 If the offer changes before the worker handles the click, the updater rejects that serial.
 
+Use `update.status_since(u, serial)` to read only changes. If the serial matches, the result contains only that serial.
+The updater reserves space for `Installed` at startup. It publishes this final status once, even if saving the installation record fails.
+Existing readers keep their previous snapshot until they finish copying it.
+
 Outside a frame, call `update.check_now(u)` or `update.install_now(u, serial)` directly.
 If a worker needs the updater after the owner stops it, call `update.retain(u)` before submitting work.
 Match each reference with `update.release(u)`, including when the queue refuses the request.

@@ -166,7 +166,7 @@ executable_placement_required_preparation_uses_direct_placement_and_records_with
 		}
 		updater_stop(updater)
 		if !testing.expect(test, recorded, "record runs without a frame") do return
-		result := status(updater)
+		result := status_since(updater, serial)
 
 		testing.expect_value(test, result.phase, Phase.Installed)
 		testing.expect_value(test, result.version, PLACEMENT_RELEASE)
@@ -184,15 +184,20 @@ executable_placement_required_preparation_uses_direct_placement_and_records_with
 			_, missing := recover_handoff(exe)
 			testing.expect_value(test, missing, Error.Record_Failed)
 			testing.expect(test, has_recovery(exe))
-			probe.record_done = nil
-			restarting       := updater_start({.exe, current = PLACEMENT_CURRENT, placement = placement_probe_hooks(&probe)})
-			restarted        := wait_phase(restarting, .Installed)
-			updater_stop(restarting)
+			entered, resume: sync.Sema
+			probe.record_done, probe.record_entered, probe.record_continue = nil, &entered, &resume
+			restarting := updater_start({.exe, current = PLACEMENT_CURRENT, placement = placement_probe_hooks(&probe)})
+			retain(restarting)
+			defer release(restarting)
+			if !stop_while_recording(test, restarting, exe, &entered, &resume) do return
+			restarted := status_since(restarting, 0)
 			testing.expect_value(test, restarted.phase, Phase.Installed)
 			testing.expect_value(test, restarted.version, PLACEMENT_RELEASE)
 			testing.expect_value(test, restarted.result, error_text(.Record_Failed))
+			testing.expect_value(test, restarted.serial, 1)
+			testing.expect(test, restarted.failed && restarted.install && !restarted.asked)
 			testing.expect(test, has_recovery(exe))
-			probe.refuse_record, probe.record_done = false, nil
+			probe.refuse_record, probe.record_entered, probe.record_continue = false, nil, nil
 			_, recovered := recover_handoff(exe, placement_probe_hooks(&probe))
 			testing.expect_value(test, recovered, Error.None)
 			testing.expect_value(test, probe.matching_records, 3)
@@ -237,17 +242,22 @@ check_committed_placement_record :: proc(test: ^testing.T, refuse_record: bool) 
 
 	serial = status(updater).serial
 	if !testing.expect(test, install_now(updater, serial)) do return
-	if !testing.expect_value(test, wait_phase(updater, .Staged, serial).phase, Phase.Staged) do return
+	staged := wait_phase(updater, .Staged, serial)
+	if !testing.expect_value(test, staged.phase, Phase.Staged) do return
 	if !testing.expect_value(test, apply_handoff(updater, decision), Error.None) do return
 	testing.expect_value(test, probe.records, 0)
 	if !testing.expect(test, fsx.write_atomic(decision, transmute([]u8) string(handoff.DECISION),
 			{private = true, flush = true})) do return
 	expected := refuse_record ?Error.Record_Failed: Error.None
 	testing.expect_value(test, finish_handoff(updater, true), expected)
-	result := status(updater)
+	result := status_since(updater, staged.serial)
 	testing.expect_value(test, result.phase, Phase.Installed)
 	testing.expect_value(test, result.failed, refuse_record)
 	testing.expect_value(test, result.version, PLACEMENT_RELEASE)
+	testing.expect_value(test, result.result, refuse_record ?error_text(.Record_Failed): "")
+	testing.expect_value(test, result.serial, staged.serial + 1)
+	testing.expect_value(test, finish_handoff(updater, true), Error.No_Candidate)
+	testing.expect(test, status_since(updater, result.serial) == Status {serial = result.serial})
 	testing.expect_value(test, probe.preparations, 0)
 	testing.expect_value(test, probe.records, 1)
 	testing.expect_value(test, probe.matching_records, 1)
@@ -287,10 +297,24 @@ executable_placement_stop_waits_for_the_record_callback :: proc(test: ^testing.T
 	retain(updater)
 	defer release(updater)
 	_, requested := request_placement(test, updater)
-	if !requested || !testing.expect(test, sync.sema_wait_with_timeout(&entered, RECORD_WAIT)) {
+	if !requested {
 		sync.sema_post(&resume)
 		updater_stop(updater)
 		return
+	}
+	if !stop_while_recording(test, updater, exe, &entered, &resume) do return
+	testing.expect_value(test, probe.matching_records, 1)
+	testing.expect_value(test, status(updater).phase, Phase.Installed)
+	testing.expect(test, !has_recovery(exe))
+	testing.expect_value(test, probe_placement_lock(exe), Error.None)
+}
+
+@(private = "file")
+stop_while_recording :: proc(test: ^testing.T, updater: ^Updater, exe: string, entered, resume: ^sync.Sema) -> bool {
+	if !testing.expect(test, sync.sema_wait_with_timeout(entered, RECORD_WAIT)) {
+		sync.sema_post(resume)
+		updater_stop(updater)
+		return false
 	}
 
 	Stop :: struct { updater: ^Updater, done: Atomic(bool) }
@@ -300,9 +324,9 @@ executable_placement_stop_waits_for_the_record_callback :: proc(test: ^testing.T
 			stop.done.store(true, .Release)
 		})
 	if !testing.expect(test, worker != nil) {
-		sync.sema_post(&resume)
+		sync.sema_post(resume)
 		updater_stop(updater)
-		return
+		return false
 	}
 	deadline := time.instant_add(time.instant_now(), RECORD_WAIT)
 
@@ -314,14 +338,10 @@ executable_placement_stop_waits_for_the_record_callback :: proc(test: ^testing.T
 	testing.expect(test, !stop.done.load(.Acquire), "stop waits for the borrowed callback")
 	testing.expect_value(test, probe_placement_lock(exe), Error.Busy)
 	testing.expect(test, has_recovery(exe))
-	sync.sema_post(&resume)
+	sync.sema_post(resume)
 	thread.join(worker)
 	thread.destroy(worker)
-	testing.expect(test, stop.done.load(.Acquire))
-	testing.expect_value(test, probe.matching_records, 1)
-	testing.expect_value(test, status(updater).phase, Phase.Installed)
-	testing.expect(test, !has_recovery(exe))
-	testing.expect_value(test, probe_placement_lock(exe), Error.None)
+	return testing.expect(test, stop.done.load(.Acquire))
 }
 
 @(test)
