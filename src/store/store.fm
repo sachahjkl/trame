@@ -35,15 +35,24 @@ Entry :: struct {
 // What the worker's write ends in, on the worker's thread: a program posts it to its interface (ui.post).
 Failed_Proc :: proc(user: rawptr, path: string)
 
+// Exact file bytes, borrowed for the call on the saver thread after a successful write.
+// The callback must not flush, drain, close, reload or otherwise wait for this writer.
+Saved_Proc :: proc(user: rawptr, text: string)
+
 // On the worker, just before its write: the file's content as it is on the disk (empty: no file, or unreadable) and the
 // content put; what it writes in `b` is written.
 Merge_Proc :: proc(user: rawptr, disk: []byte, data: []byte, b: ^strings.Builder)
 
-// The saver polls this source under its mutex. Only the saver calls take. A failed
-// take consumes the failed work and leaves the file intact. Stop publishing before close.
+// The saver polls this source under its mutex. Only the saver calls take and poll_ready.
+// A failed take consumes the failed work and leaves the file intact. Stop publishing before close.
+// If poll_ready returns true, the saver calls on_ready outside the mutex before proceeding.
 Writer_Source :: struct {
 	pending: proc(user: rawptr) -> bool,
 	take:    proc(user: rawptr, output: ^strings.Builder) -> bool,
+
+	poll_ready: proc(user: rawptr) -> bool,
+
+	on_ready: proc(user: rawptr),
 }
 
 // The worker: one file written later. A program does not touch its fields.
@@ -54,6 +63,7 @@ Saver :: struct {
 	most:         time.Duration,
 	private:      bool,
 	on_failed:    Failed_Proc,
+	on_saved:     Saved_Proc,
 	user:         rawptr,
 	owner:        rawptr,
 	produce:      proc(owner: rawptr, b: ^strings.Builder) -> []byte, // takes the content under the mutex
@@ -66,8 +76,8 @@ Saver :: struct {
 	changed:      sync.Cond, // a change, a flush or the close: the worker looks again
 	written:      sync.Cond, // a write ended: a flush waiting looks again
 	dirty:        bool, // changed since the content was last taken
-	writing:      bool, // the worker writes what it took
-	last_write_failed: bool, // independent of the notification consumed by the application
+	writing:      bool, // the worker writes or delivers a source signal outside the mutex
+	last_write_failed: Atomic(bool), // adoption can reset the result before reopening admission
 	flushes:         int, // flushes waiting: the worker writes without waiting for the rest
 	closing:         bool,
 	discard_pending: bool, // a retirement claim ends publication even if writes resume
@@ -230,12 +240,15 @@ Writer :: struct {
 
 // Open at startup or on a worker. No file is read. Set `queued` to let the saver allocate buffers for frame puts.
 // `wait_ms` sets how long changes must rest before the saver writes. Zero requests a write without debounce.
+// `on_saved` runs outside the mutex and borrows the exact file bytes until it returns.
+// The saver still owns the write. The callback must not wait for this writer.
 @(contract = "blocking")
-writer_open :: proc(w: ^Writer, path: string, wait_ms: int = 0, most_ms: int = 0, private: bool = false, on_failed: Failed_Proc = nil, user: rawptr = nil, allocator: Allocator = context.allocator, queued: bool = false, source: Writer_Source = {}) {
-	w.saver.source = source
+writer_open :: proc(w: ^Writer, path: string, wait_ms: int = 0, most_ms: int = 0, private: bool = false, on_failed: Failed_Proc = nil, user: rawptr = nil, allocator: Allocator = context.allocator, queued: bool = false, source: Writer_Source = {}, on_saved: Saved_Proc = nil) {
+	w.saver.source, w.saver.on_saved = source, on_saved
 	w.data         = collections.array_make(byte, 0, allocator)
 	w.writing_data = collections.array_make(byte, 0, allocator)
 	assert(!queued || source.pending == nil)
+	assert(source.poll_ready == nil || source.pending != nil && source.on_ready != nil)
 	if queued && path != "" {
 		w.saver.inbox = &w.inbox
 		w.inbox.wanted.store(WRITER_LATER_INITIAL_BYTES, .Relaxed)
@@ -275,7 +288,13 @@ writer_flush :: proc(w: ^Writer) { saver_flush(&w.saver) }
 
 // Stop publishing first. Return false if the saver cannot drain or its latest write failed.
 @(contract = "blocking")
-writer_drain :: proc(w: ^Writer) -> bool { return saver_flush(&w.saver) }
+writer_drain :: proc(w: ^Writer) -> bool { return writer_drain_result(w) == .Drained }
+
+Writer_Drain_Result :: enum { Drained, Refused, Write_Failed }
+
+// Distinguish a drain that could not run from a drained writer whose last write failed.
+@(contract = "blocking")
+writer_drain_result :: proc(w: ^Writer) -> Writer_Drain_Result { return saver_flush(&w.saver) }
 
 // Stop the producer first. Replace its source and all queued work with one final text.
 writer_put_final :: proc(w: ^Writer, data: []byte) -> bool {
@@ -305,9 +324,11 @@ writer_reload_wait :: proc(w: ^Writer) {
 	sync.cond_broadcast(&v.written)
 }
 
-// Reopen admission after the reload worker has returned. A close can also finish a writer with admission closed.
+// Reopen admission after the reload worker has returned. On adoption, forget the old write result.
+// A close can also finish a writer with admission closed.
 @(nonblocking)
-writer_reload_end :: proc(w: ^Writer) {
+writer_reload_end :: proc(w: ^Writer, adopted: bool = false) {
+	if adopted { w.saver.last_write_failed.store(false, .Relaxed) }
 	w.saver.reloading.store(false, .Release)
 }
 
@@ -321,7 +342,7 @@ writer_prepare_close :: proc(w: ^Writer, claim: proc(user: rawptr) -> bool, user
 writer_close :: proc(w: ^Writer) -> bool {
 	had_saver := w.saver.thread != nil
 	saver_stop(&w.saver)
-	ok := had_saver && !w.saver.last_write_failed && !w.saver.dirty &&
+	ok := had_saver && !w.saver.last_write_failed.load(.Relaxed) && !w.saver.dirty &&
 	!w.saver.reloading.load(.Acquire) && !saver_queued_pending(&w.saver)
 	writer_inbox_destroy(w.saver.inbox)
 	collections.destroy(&w.data)
@@ -450,19 +471,21 @@ saver_take_buffer :: proc(v: ^Saver, buffer: ^Writer_Buffer) {
 }
 
 @(private)
-saver_flush :: proc(v: ^Saver) -> bool {
-	if v.thread == nil || v.reloading.load(.Acquire) || writes_paused.load(.Acquire) do return false
+saver_flush :: proc(v: ^Saver) -> Writer_Drain_Result {
+	if v.thread == nil || v.reloading.load(.Acquire) || writes_paused.load(.Acquire) do return .Refused
 	sync.mutex_lock(&v.mutex); defer sync.mutex_unlock(&v.mutex)
 	v.flushes += 1
 	defer v.flushes -= 1
 	sync.cond_signal(&v.changed)
 
 	for !v.closing && !v.discard_pending && !v.reloading.load(.Acquire) && !writes_paused.load(.Acquire) {
-		if !v.dirty && !v.writing && !saver_queued_pending(v) do return !v.last_write_failed
+		if !v.dirty && !v.writing && !saver_queued_pending(v) {
+			return v.last_write_failed.load(.Relaxed) ? .Write_Failed: .Drained
+		}
 		sync.cond_wait(&v.written, &v.mutex)
 	}
 
-	return false
+	return .Refused
 }
 
 // Keep the saver stopped between a successful claim and the subsequent join.
@@ -564,6 +587,20 @@ saver_run :: proc(data: rawptr) {
 				_ = sync.cond_wait_with_timeout(&v.changed, &v.mutex, STORE_UPDATE_POLL)
 				continue
 			}
+			if !v.closing && v.source.poll_ready != nil {
+				// Reload waits for an authorized signal before it can replace the source.
+				_, admitted := v.reloading.compare_exchange(false, false, .Acq_Rel, .Acquire)
+				if admitted && v.source.poll_ready(v.user) {
+					v.writing = true
+					notify   := v.source.on_ready
+					sync.mutex_unlock(&v.mutex)
+					notify(v.user)
+					sync.mutex_lock(&v.mutex)
+					v.writing = false
+					sync.cond_broadcast(&v.written)
+					continue
+				}
+			}
 			if v.closing || v.dirty && v.flushes > 0 do break
 			if !v.dirty {
 				if !saver_queued(v) { sync.cond_wait(&v.changed, &v.mutex) }
@@ -615,13 +652,14 @@ saver_run :: proc(data: rawptr) {
 			payload = merged.buffer[:merged.length]
 		}
 		ok := complete && saver_write(v, payload)
+		_   = active_writes.add(-1, .Acq_Rel)
+		if ok && v.on_saved != nil { v.on_saved(v.user, string(payload)) }
 		writer_buffer_release(buffer)
-		_ = active_writes.add(-1, .Acq_Rel)
 		if !ok && v.on_failed != nil { v.on_failed(v.user, v.path) }
 		memory.free_all(context.temp_allocator)
 
 		sync.mutex_lock(&v.mutex)
-		v.last_write_failed = !ok
+		v.last_write_failed.store(!ok, .Relaxed)
 		v.writing = false
 		sync.cond_broadcast(&v.written)
 		sync.mutex_unlock(&v.mutex)

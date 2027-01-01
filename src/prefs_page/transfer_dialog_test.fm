@@ -1,0 +1,71 @@
+#module prefs_page
+
+#import "../config"
+#import "../platform"
+#import "../ui"
+#import "std:testing"
+#import "std:threads"
+time :: #import "std:temporal"
+
+@(test)
+preference_file_choices_end_with_the_page_binding :: proc(t: ^testing.T) {
+	choice_count :: 2 // One import reply and one export reply.
+	reply_timeout :: 5 * time.Second // Allow both worker replies to arrive under load.
+	old_hook := platform.dialog_test_hook
+	platform.dialog_test_hook = proc(_: int, _: platform.File_Dialog, allocator: Allocator) -> platform.Dialog_Result {
+		return platform.dialog_result_clone({status = .Chosen, paths = {""}}, allocator)
+	}
+	defer platform.dialog_test_hook = old_hook
+	if !testing.expect(t, ui.chores() != nil) do return
+	defer ui.chores_stop()
+	Transition :: enum { Leave, Destroy, Reuse, Registry, State, Keep, Refuse, Lose_State }
+
+	for transition in [Transition.Leave, .Destroy, .Reuse, .Registry, .State, .Keep, .Refuse, .Lose_State] {
+		first  := config.prefs_make()
+		second := config.prefs_make()
+		defer config.prefs_destroy(&first)
+		defer config.prefs_destroy(&second)
+		home, other: ui.State
+		ui.post_configure(&home)
+		ui.post_configure(&other)
+		home_destroyed := false
+		defer if !home_destroyed { ui.destroy(&home) }
+		defer ui.destroy(&other)
+		page := Page {prefs = &first, state = &home}
+		defer destroy(&page)
+		if transition == .Refuse { ui.post_close(&home) }
+		import_ask(&page)
+		export_ask(&page)
+		start := time.monotonic_now()
+
+		if transition != .Refuse {
+			// A single wake can cover both answers. Wait for publication, not for two wakes.
+			for ui.post_stats(&home).posted < choice_count && time.monotonic_since(start) < reply_timeout { threads.yield() }
+
+			if !testing.expect_value(t, ui.post_stats(&home).posted, u64(choice_count)) do return
+		}
+
+		switch transition {
+		case .Leave: leave(&page)
+		case .Destroy: destroy(&page)
+		case .Reuse:
+			destroy(&page)
+			page = {prefs = &second, state = &other}
+		case .Registry: transfer_bind(&page, &second, &home)
+		case .State: transfer_bind(&page, &first, &other)
+		case .Keep:
+			transfer_bind(&page, &first, &home)
+		case .Refuse:
+			testing.expect(t, !ui.task_pending(&page.import_choice) && !ui.task_pending(&page.export_choice))
+		case .Lose_State:
+			ui.destroy(&home)
+			home_destroyed = true
+			testing.expect(t, !ui.task_pending(&page.import_choice) && !ui.task_pending(&page.export_choice))
+		}
+		if !home_destroyed { _ = ui.drain_posts(&home, choice_count) }
+		expected: u64 = transition == .Keep ?1: 0
+		testing.expect_value(t, first.import_request, expected)
+		testing.expect_value(t, second.import_request, u64(0))
+		testing.expect_value(t, page.export_request, expected)
+	}
+}

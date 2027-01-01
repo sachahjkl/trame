@@ -1,0 +1,452 @@
+#module prefs_page_test
+
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:strings"
+#import "std:sync"
+#import "std:testing"
+#import "trame:config"
+#import "trame:fsx"
+#import "trame:i18n"
+#import "trame:prefs_page"
+#import "trame:testkit"
+#import "trame:testkit/session"
+#import "trame:ui"
+time :: #import "std:temporal"
+
+@(private = "file")
+import_fixture :: proc(t: ^testing.T, dir, file, text: string) -> string {
+	Write :: struct { path, text: string, written: bool }
+	write := Write {path = fsx.path_join(dir, file), .text}
+	if !testkit.run_worker(t, proc(data: rawptr) {
+			write        := (^Write)(data)
+			write.written = fsx.write_atomic(write.path, transmute([]byte) write.text)
+		}, &write) do return ""
+	testing.expect(t, write.written)
+	return write.path
+}
+
+@(private = "file")
+Import_Probe :: struct {
+	page:  prefs_page.Page,
+	prefs: config.Prefs,
+	wake:  sync.Sema,
+	edits, changed: int,
+}
+
+@(private = "file")
+import_probe :: proc(probe: ^Import_Probe, state: ^ui.State) {
+	probe.prefs = config.prefs_make()
+	probe.page  = { prefs = &probe.prefs, .state, user = probe, changed = proc(data: rawptr, _: string) { (^Import_Probe)(data).changed += 1 } }
+	ui.set_post_wake(state, proc(data: rawptr) { sync.sema_post((^sync.Sema)(data)) }, &probe.wake)
+	_ = ui.chores()
+	_ = config.watch(&probe.prefs, "", proc(data: rawptr, _: string, _: ^config.Prefs) { (^Import_Probe)(data).edits += 1 }, probe, user_edits = true)
+}
+
+@(private = "file")
+import_wait_post :: proc(t: ^testing.T, probe: ^Import_Probe) -> bool {
+	reply_timeout :: 5 * time.Second // Allow for worker scheduling on a loaded test host.
+	start := time.monotonic_now()
+
+	for {
+		stats := ui.post_stats(probe.page.state)
+		if stats.posted > stats.run do return true
+		left := reply_timeout - time.monotonic_since(start)
+		if !testing.expect(t, left > 0 && sync.sema_wait_with_timeout(&probe.wake, left), "an import reply") do return false
+	}
+}
+
+@(test)
+manual_import_limits_the_edits_of_a_build :: proc(t: ^testing.T) {
+	schema_size :: 3072 // Most registered settings must remain untouched.
+	row_count :: 130 // Eight full builds and a partial build at the documented limit.
+	edits_per_build :: 16 // Published limit. Keep this independent of the implementation.
+	build_limit :: 40 // Allow extra builds for replies and the final note.
+	imported_value :: 42 // A nondefault value makes each applied row observable.
+
+	dir := testkit.temp_folder(t, "import-builds")
+	probe: Import_Probe
+	s := session.start(t, { build = proc(_: ^session.Session) {} })
+	import_probe(&probe, s.state)
+	defer config.prefs_destroy(&probe.prefs)
+	defer prefs_page.destroy(&probe.page)
+	document := strings.builder_make()
+	defer strings.destroy(&document)
+	_, _ = strings.builder_write_string(&document, "wbprefs 1\n")
+
+	for index in 0..<schema_size {
+		name := fmt.temp("fixture.setting{}", index)
+		config.register(&probe.prefs, []config.Def {{.name, kind = .Int}})
+		if index < row_count { _, _ = strings.builder_write_string(&document, fmt.temp("{}\t{}\n", name, imported_value)) }
+	}
+
+	path := import_fixture(t, dir, "many.txt", strings.to_string(&document))
+	prefs_page.import_from(&probe.page, path)
+	if !import_wait_post(t, &probe) do return
+
+	for _ in 0..<build_limit {
+		if probe.page.note != "" do break
+		before := probe.edits
+		session.frame(s)
+		testing.expectf(t, probe.edits - before <= edits_per_build, "one build applies at most {} lines", edits_per_build)
+		if probe.page.note == "" && !import_wait_post(t, &probe) do return
+	}
+
+	testing.expect(t, !probe.page.note_bad && strings.has_prefix(probe.page.note, fmt.temp("Imported {} settings", row_count)), probe.page.note)
+	testing.expect_value(t, probe.edits, row_count)
+	testing.expect_value(t, probe.changed, row_count)
+	testing.expect_value(t, config.int_of(&probe.prefs, fmt.temp("fixture.setting{}", row_count - 1)), i64(imported_value))
+	testing.expect_value(t, config.int_of(&probe.prefs, fmt.temp("fixture.setting{}", schema_size - 1)), i64(0))
+}
+
+@(test)
+manual_import_uses_scratch_for_the_input_not_the_schema :: proc(t: ^testing.T) {
+	schema_size :: 3072 // A whole-schema copy must exceed the scratch budget.
+	scratch_bytes :: 8 * 1024 // Enough for the single input row.
+	imported_value :: 42 // A nondefault value proves the row applied.
+	dir  := testkit.temp_folder(t, "import-scratch")
+	path := import_fixture(t, dir, "one.txt", fmt.temp("wbprefs 1\nfixture.setting2\t{}\n", imported_value))
+	state: ui.State
+	ui.post_configure(&state)
+	probe: Import_Probe
+	import_probe(&probe, &state)
+	defer config.prefs_destroy(&probe.prefs)
+	defer prefs_page.destroy(&probe.page)
+	defer ui.destroy(&state)
+
+	for index in 0..<schema_size {
+		name := fmt.temp("fixture.setting{}", index)
+		config.register(&probe.prefs, []config.Def {{.name, kind = .Int}})
+	}
+
+	prefs_page.import_from(&probe.page, path)
+	if !import_wait_post(t, &probe) do return
+	storage: [scratch_bytes]byte
+	arena := memory.arena_make(storage)
+	push_context (temp_allocator = memory.fixed_arena_allocator(&arena)) {
+		_ = ui.drain_posts(&state, 1)
+	}
+	testing.expect(t, !probe.page.note_bad, probe.page.note)
+	testing.expect_value(t, config.int_of(&probe.prefs, "fixture.setting2"), i64(imported_value))
+	testing.expect_value(t, probe.changed, 1)
+}
+
+@(test)
+manual_import_refuses_a_huge_unknown_before_any_edit :: proc(t: ^testing.T) {
+	oversize_repeats :: 530000 // Over 2 MiB decoded. The error must still identify the entry.
+	dir := testkit.temp_folder(t, "import-oversize")
+	state: ui.State
+	ui.post_configure(&state)
+	probe: Import_Probe
+	import_probe(&probe, &state)
+	defer config.prefs_destroy(&probe.prefs)
+	defer prefs_page.destroy(&probe.page)
+	defer ui.destroy(&state)
+	config.register(&probe.prefs, []config.Def {{name = "first", kind = .Int}})
+	large   := strings.repeat("abc\n", oversize_repeats, context.temp_allocator) or_else ""
+	profile := config.prefs_make()
+	defer config.prefs_destroy(&profile)
+	_     = config.set_int(&profile, "first", 42)
+	_     = config.set_user_text(&profile, "unknown", large)
+	text := config.export(&profile, .Own, allocator = context.temp_allocator)
+	path := import_fixture(t, dir, "oversize.txt", text)
+	prefs_page.import_from(&probe.page, path)
+	if !import_wait_post(t, &probe) do return
+	_ = ui.drain_posts(&state, 1)
+	testing.expect(t, probe.page.note_bad, probe.page.note)
+	testing.expect(t, strings.contains(probe.page.note, "line 3 exceed 128 KiB"), probe.page.note)
+	testing.expect_value(t, probe.edits, 0)
+	testing.expect_value(t, config.int_of(&probe.prefs, "first"), i64(0))
+	_, present := config.user_text(&probe.prefs, "unknown")
+	testing.expect(t, !present, "the huge unknown value was not adopted")
+	data := testkit.read_fixture(t, path)
+	defer memory.free(data, os.heap_allocator())
+	testing.expect(t, string(data) == text, "import does not change the file")
+
+	french, problems := i18n.load("fr", nil)
+	if !testing.expect(t, french != nil && len(problems) == 0) do return
+	previous := i18n.current()
+	i18n.use(french)
+	defer { i18n.use(previous); i18n.destroy(french) }
+	prefs_page.import_from(&probe.page, path)
+	if !import_wait_post(t, &probe) do return
+	_ = ui.drain_posts(&state, 1)
+	testing.expect(t, strings.contains(probe.page.note, "la ligne 3 dépassent 128 Kio"), probe.page.note)
+}
+
+@(test)
+manual_import_keeps_duplicate_order_and_mixed_results :: proc(t: ^testing.T) {
+	group_fixture_min_bytes :: 96 * 1024 // Cover a real Classeur value near the entry limit.
+	separator_rows :: 18 // Put the duplicates in different builds despite the 16-row limit.
+	reply_limit :: 12 // Allow for preparation and separate builds for the large values.
+	imported_rows :: 24 // Two rows on each side of the separator and two large values.
+	refused_rows :: 3 // The locked, invalid and malformed rows.
+	effective_changes :: 2 // Only the integer and the hidden group change effective values.
+	user_edits :: 9 // Count actual mutations, including stored values from refused rows.
+	dir := testkit.temp_folder(t, "import-duplicates")
+	state: ui.State
+	ui.post_configure(&state)
+	probe: Import_Probe
+	import_probe(&probe, &state)
+	defer config.prefs_destroy(&probe.prefs)
+	defer prefs_page.destroy(&probe.page)
+	defer ui.destroy(&state)
+	config.register(&probe.prefs, []config.Def {
+			{name = "same", kind = .String, default = {s = "initial"}},
+			{name = "different", kind = .Int},
+			{name = "locked", kind = .Int},
+			{name = "refused", kind = .Int},
+			{name = "side.groups", kind = .String, hidden = true},
+		})
+	_ = config.set_from_string(&probe.prefs, "locked", "77", .Policy)
+	// Classeur serializes a group ID, name and length-prefixed absolute paths.
+	path_count :: 1950 // Reach the group fixture size with realistic paths.
+	groups_builder := strings.builder_make(0, context.temp_allocator)
+	defer strings.destroy(&groups_builder)
+	_, _ = fmt.write(&groups_builder, "1:1:4:Work{}:", path_count)
+
+	for index in 0..<path_count {
+		folder := fmt.temp("/home/sample/Documents/projects/shared/folder-{}\\A", index)
+		_, _    = fmt.write(&groups_builder, "{}:{}", len(folder), folder)
+	}
+
+	groups := strings.to_string(&groups_builder)
+	testing.expect(t, len(groups) >= group_fixture_min_bytes && len(groups) < config.OWN_IMPORT_ENTRY_BYTES)
+	profile := config.prefs_make()
+	defer config.prefs_destroy(&profile)
+	_       = config.set_user_text(&profile, "side.groups", groups)
+	_       = config.set_user_text(&profile, "unknown.groups", groups)
+	text   := config.export(&profile, .Own, allocator = context.temp_allocator)
+	prefix := "wbprefs 1\nsame\tintermediate\ndifferent\t1\n"
+	separator := strings.repeat("pending\tok\n", separator_rows, context.temp_allocator) or_else ""
+	suffix    := "same\tinitial\ndifferent\t2\nlocked\t42\nrefused\tbad\nmalformed\n"
+	document  := strings.concatenate([]string {prefix, separator, suffix, text[len("wbprefs 1\n"):]}, context.temp_allocator) or_else ""
+	path      := import_fixture(t, dir, "mixed.txt", document)
+	prefs_page.import_from(&probe.page, path)
+
+	for _ in 0..<reply_limit {
+		if probe.page.note != "" do break
+		if !import_wait_post(t, &probe) do return
+		_ = ui.drain_posts(&state, 1)
+	}
+
+	testing.expect(t, probe.page.note_bad, probe.page.note)
+	testing.expect(t, strings.has_prefix(probe.page.note, fmt.temp("Imported {} settings", imported_rows)) &&
+		strings.contains(probe.page.note, fmt.temp("{} refused", refused_rows)), probe.page.note)
+	testing.expect_value(t, config.string_of(&probe.prefs, "same"), "initial")
+	testing.expect_value(t, config.int_of(&probe.prefs, "different"), i64(2))
+	testing.expect_value(t, config.int_of(&probe.prefs, "locked"), i64(77))
+	testing.expect(t, config.string_of(&probe.prefs, "side.groups") == groups)
+	testing.expect(t, (config.user_text(&probe.prefs, "unknown.groups") or_else "") == groups)
+	testing.expect_value(t, config.user_text(&probe.prefs, "locked") or_else "", "42")
+	testing.expect_value(t, config.user_text(&probe.prefs, "refused") or_else "", "bad")
+	testing.expect_value(t, config.user_text(&probe.prefs, "pending") or_else "", "ok")
+	testing.expect_value(t, probe.changed, effective_changes)
+	testing.expect_value(t, probe.edits, user_edits)
+}
+
+@(test)
+manual_import_rejects_stale_replies_after_a_new_request_or_reload :: proc(t: ^testing.T) {
+	reply_limit :: 4 // Bound the wait for the stale and current replies.
+	dir   := testkit.temp_folder(t, "import-stale")
+	old   := import_fixture(t, dir, "old.txt", "wbprefs 1\nold\t1\n")
+	newer := import_fixture(t, dir, "new.txt", "wbprefs 1\nnew\t2\n")
+	state: ui.State
+	ui.post_configure(&state)
+	probe: Import_Probe
+	import_probe(&probe, &state)
+	defer config.prefs_destroy(&probe.prefs)
+	defer prefs_page.destroy(&probe.page)
+	defer ui.destroy(&state)
+	prefs_page.import_from(&probe.page, old)
+	if !import_wait_post(t, &probe) do return
+	prefs_page.import_from(&probe.page, newer)
+
+	for _ in 0..<reply_limit {
+		if !import_wait_post(t, &probe) do return
+		_ = ui.drain_posts(&state, 1)
+		if strings.contains(probe.page.note, "new.txt") do break
+	}
+
+	_, old_present := config.user_text(&probe.prefs, "old")
+	testing.expect(t, !old_present, "the older reply could not apply")
+	testing.expect_value(t, config.user_text(&probe.prefs, "new") or_else "", "2")
+
+	prefs_page.import_from(&probe.page, old)
+	if !import_wait_post(t, &probe) do return
+	probe.prefs.reload += 1
+	_ = ui.drain_posts(&state, 1)
+	_, old_present = config.user_text(&probe.prefs, "old")
+	testing.expect(t, !old_present, "a reload invalidates the prepared reply")
+
+	prefs_page.import_from(&probe.page, old)
+	if !import_wait_post(t, &probe) do return
+	prefs_page.destroy(&probe.page)
+	_ = ui.drain_posts(&state, 1)
+	testing.expect_value(t, probe.edits, 1)
+}
+
+@(test)
+manual_import_closes_between_batches_and_reports_refusal :: proc(t: ^testing.T) {
+	leading_rows :: 32 // Keep the final row beyond the first batch.
+	dir    := testkit.temp_folder(t, "import-close")
+	prefix := "wbprefs 1\n"
+	body   := strings.repeat("first\tkept\n", leading_rows, context.temp_allocator) or_else ""
+	text   := strings.concatenate([]string {prefix, body, "last\tnever applied\n"}, context.temp_allocator) or_else ""
+	path   := import_fixture(t, dir, "close.txt", text)
+	state: ui.State
+	ui.post_configure(&state)
+	probe: Import_Probe
+	import_probe(&probe, &state)
+	defer config.prefs_destroy(&probe.prefs)
+	defer prefs_page.destroy(&probe.page)
+	defer ui.destroy(&state)
+	prefs_page.import_from(&probe.page, path)
+	if !import_wait_post(t, &probe) do return
+	_ = ui.drain_posts(&state, 1)
+	if probe.page.note == "" && !import_wait_post(t, &probe) do return
+	ui.post_close(&state)
+	testing.expect(t, ui.post_discard_closed(&state))
+	testing.expect_value(t, config.user_text(&probe.prefs, "first") or_else "", "kept")
+	_, last_present := config.user_text(&probe.prefs, "last")
+	testing.expect(t, !last_present, "closing drops remaining rows")
+	prefs_page.import_from(&probe.page, path)
+	testing.expect(t, probe.page.note_bad && strings.has_prefix(probe.page.note, "Cannot read"), probe.page.note)
+}
+
+@(test)
+manual_import_preserves_edits_from_either_callback :: proc(t: ^testing.T) {
+	policy_value :: 7 // Distinguish the effective value from the imported user value.
+	callback_value :: 99 // Distinguish a callback edit from the next row in the document.
+	dir := testkit.temp_folder(t, "import-callback-edit")
+
+	Scenario :: enum { Config, Page, Override, Earlier_Duplicate }
+
+	for scenario in Scenario {
+		text := ""
+		switch scenario {
+		case .Config: text = "wbprefs 1\na\t1\nb\t2\na\t3\n"
+		case .Page, .Override: text = "wbprefs 1\na\t1\nb\t2\n"
+		case .Earlier_Duplicate: text = "wbprefs 1\nc\t1\na\t1\nb\t2\nc\t2\n"
+		}
+		path := import_fixture(t, dir, "callback.txt", text)
+		state: ui.State
+		ui.post_configure(&state)
+		probe: Import_Probe
+		import_probe(&probe, &state)
+		defer config.prefs_destroy(&probe.prefs)
+		defer prefs_page.destroy(&probe.page)
+		defer ui.destroy(&state)
+		config.register(&probe.prefs, []config.Def {{name = "a", kind = .Int}, {name = "b", kind = .Int}, {name = "c", kind = .Int}})
+		if scenario == .Override { _ = config.set_int(&probe.prefs, "a", policy_value, .Policy) }
+		if scenario == .Page {
+			probe.page.changed = proc(data: rawptr, name: string) {
+				probe := (^Import_Probe)(data)
+				if name == "a" { _ = config.set_int(&probe.prefs, "b", callback_value) }
+				probe.changed += 1
+			}
+		} else {
+			_ = config.watch(&probe.prefs, "a", proc(_: rawptr, _: string, prefs: ^config.Prefs) {
+					_ = config.set_int(prefs, "b", callback_value)
+				}, nil, user_edits = scenario == .Override)
+		}
+		prefs_page.import_from(&probe.page, path)
+		if !import_wait_post(t, &probe) do return
+		_ = ui.drain_posts(&state, 1)
+		if scenario == .Earlier_Duplicate {
+			if !import_wait_post(t, &probe) do return
+			_ = ui.drain_posts(&state, 1)
+			testing.expect_value(t, config.int_of(&probe.prefs, "c"), i64(1))
+			testing.expect_value(t, probe.changed, 2)
+		} else {
+			testing.expect_value(t, probe.changed, 0 if scenario == .Override else 1)
+		}
+		testing.expect_value(t, config.int_of(&probe.prefs, "a"), i64(policy_value if scenario == .Override else 1))
+		testing.expect_value(t, config.user_text(&probe.prefs, "a") or_else "", "1")
+		testing.expect_value(t, config.int_of(&probe.prefs, "b"), i64(callback_value))
+	}
+}
+
+@(test)
+manual_import_slices_a_long_choice_search :: proc(t: ^testing.T) {
+	prefix_repeats :: 96 // Make each failed choice comparison read a long common prefix.
+	choice_count :: 1024 // Force the last choice past one build's comparison budget.
+	worker_timeout :: 5 * time.Second // Allow the file preparation worker to stop under load.
+	reply_limit :: 100 // Allow many byte-limited comparisons and still detect a stalled search.
+	dir := testkit.temp_folder(t, "import-choice-budget")
+	state: ui.State
+	ui.post_configure(&state)
+	probe: Import_Probe
+	import_probe(&probe, &state)
+	defer config.prefs_destroy(&probe.prefs)
+	defer prefs_page.destroy(&probe.page)
+	defer ui.destroy(&state)
+	prefix   := strings.repeat("shared prefix ", prefix_repeats, context.temp_allocator) or_else ""
+	selected := fmt.temp("{}accepted", prefix)
+	rejected := fmt.temp("{}rejected", prefix)
+	choices  := memory.make_slice(string, choice_count, context.temp_allocator) or_else nil
+
+	for &choice in choices { choice = rejected }
+
+	choices[len(choices) - 1] = selected
+	config.register(&probe.prefs, []config.Def {{name = "pick", kind = .String, .choices}})
+	text := fmt.temp("wbprefs 1\npick\t{}\n", selected)
+	prefs_page.import_from(&probe.page, import_fixture(t, dir, "choices.txt", text))
+	if !import_wait_post(t, &probe) do return
+	testing.expect(t, ui.chores_stop(worker_timeout), "only file preparation needs a worker")
+	_ = ui.drain_posts(&state, 1)
+	testing.expect_value(t, probe.edits, 0)
+	testing.expect_value(t, probe.page.note, "")
+	prefs_page.flush(&probe.page)
+
+	for _ in 0..<reply_limit {
+		if probe.page.note != "" do break
+		if !import_wait_post(t, &probe) do return
+		_ = ui.drain_posts(&state, 1)
+	}
+
+	testing.expect(t, !probe.page.note_bad && strings.has_prefix(probe.page.note, "Imported 1 setting"), probe.page.note)
+	testing.expect_value(t, config.string_of(&probe.prefs, "pick"), selected)
+	testing.expect_value(t, probe.changed, 1)
+}
+
+@(test)
+manual_import_leaving_by_back_or_escape_discards_remaining_rows :: proc(t: ^testing.T) {
+	edits_per_build :: 16 // Published import limit.
+	leading_builds :: 40 // Keep the final row beyond the navigation frames.
+	leading_rows :: leading_builds * edits_per_build
+	frame_limit :: 48 // Give an uncancelled import time to reach the final row.
+	dir    := testkit.temp_folder(t, "import-navigation")
+	prefix := strings.repeat("first\tkept\n", leading_rows, context.temp_allocator) or_else ""
+	path   := import_fixture(t, dir, "navigation.txt", fmt.temp("wbprefs 1\n{}last\tnever applied\n", prefix))
+	Navigation :: struct { probe: Import_Probe, left: bool }
+
+	for escape in [true, false] {
+		navigation: Navigation
+		s := session.start(t, { user = &navigation, build = proc(s: ^session.Session) {
+					navigation := (^Navigation)(s.user)
+					if navigation.left do return
+					page := &navigation.probe.page
+					navigation.left = prefs_page.escape_leaves(page) || prefs_page.back_bar(page, {}, "Settings", "Back", ui.font_size())
+				}})
+		probe := &navigation.probe
+		import_probe(probe, s.state)
+		defer config.prefs_destroy(&probe.prefs)
+		defer prefs_page.destroy(&probe.page)
+		prefs_page.import_from(&probe.page, path)
+		if !import_wait_post(t, probe) do return
+		if escape { session.key(s, .Escape) } else { session.click(s, "prefs_back") }
+		testing.expect(t, navigation.left, "the navigation event leaves settings")
+		testing.expect(t, probe.page.import_ticket == nil, "leaving settings cancels its import")
+
+		for _ in 0..<frame_limit {
+			if probe.page.note != "" do break
+			session.frame(s)
+		}
+
+		_, last := config.user_text(&probe.prefs, "last")
+		testing.expect(t, !last, "rows that follow navigation never apply")
+		testing.expect_value(t, probe.page.note, "")
+	}
+}

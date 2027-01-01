@@ -1,0 +1,263 @@
+#module config
+
+fmt :: #import "std:format"
+#import "std:memory"
+#import "std:os"
+#import "std:sync"
+#import "std:testing"
+#import "../fsx"
+#import "../store"
+
+@(private)
+Writer_Wake_Probe :: struct {
+	writer: ^User_Writer,
+	wake:   sync.Sema,
+	signals, releases, signals_at_release: int,
+	unlocked: bool,
+}
+
+@(private)
+probe_writer_signal :: proc(user: rawptr) {
+	probe         := (^Writer_Wake_Probe)(user)
+	probe.signals += 1
+	if sync.mutex_try_lock(&probe.writer.file.saver.mutex) {
+		probe.unlocked = true
+		sync.mutex_unlock(&probe.writer.file.saver.mutex)
+	}
+	sync.sema_post(&probe.wake)
+}
+
+@(private)
+probe_writer_release :: proc(user: rawptr) {
+	probe := (^Writer_Wake_Probe)(user)
+	probe.releases += 1
+	probe.signals_at_release = probe.signals
+}
+
+@(test)
+preference_wake_retries_first_large_edit_and_busy_buffer :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-preferences-large-wake", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/preferences", root)
+	p    := prefs_make()
+	defer prefs_destroy(&p)
+	writer: User_Writer
+	probe    := Writer_Wake_Probe {writer = &writer}
+	rejected := Writer_Wake_Probe {writer = &writer}
+	testing.expect(t, !user_writer_set_wake(&writer, probe_writer_signal, &rejected, probe_writer_release))
+	user_writer_start(&writer, &p, path)
+	defer user_writer_stop(&writer, &p)
+	testing.expect(t, user_writer_set_wake(&writer, probe_writer_signal, &probe, probe_writer_release))
+	testing.expect(t, !user_writer_set_wake(&writer, probe_writer_signal, &rejected, probe_writer_release))
+	payload, _ := memory.make_slice(byte, LARGE_PREFERENCE_BYTES, context.temp_allocator)
+
+	for &value in payload { value = 'a' }
+
+	_ = set_string(&p, "choice", string(payload))
+	user_writer_save(&writer, &p)
+	testing.expect(t, p.user_version != writer.version)
+	if !testing.expect(t, sync.sema_wait_with_timeout(&probe.wake, WRITE_GATE_BOUND)) do return
+
+	// Hold the saver until the second large edit tries to claim the shared buffer.
+	sync.mutex_lock(&writer.file.saver.mutex)
+	user_writer_save(&writer, &p)
+	accepted := writer.version
+	payload[len(payload) - 1] = 'b'
+	_ = set_string(&p, "choice", string(payload))
+	user_writer_save(&writer, &p)
+	sync.mutex_unlock(&writer.file.saver.mutex)
+	testing.expect(t, accepted == writer.version && p.user_version != accepted)
+	if !testing.expect(t, sync.sema_wait_with_timeout(&probe.wake, WRITE_GATE_BOUND)) do return
+
+	user_writer_save(&writer, &p)
+	testing.expect_value(t, writer.version, p.user_version)
+	testing.expect(t, user_writer_verify(&writer))
+	testing.expect(t, user_writer_stop(&writer, &p))
+	testing.expect_value(t, probe.signals, 2)
+	testing.expect_value(t, probe.releases, 1)
+	testing.expect_value(t, probe.signals_at_release, 2)
+	testing.expect(t, probe.unlocked)
+	testing.expect_value(t, rejected.releases, 0)
+	text, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found && string(text) == fmt.temp("wbprefs 1\nchoice\t{}\n", string(payload)))
+}
+
+@(test)
+preference_wake_notifies_once_after_a_full_queue :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-preferences-full-wake", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	register(&p, []Def {{name = "choice", kind = .Int}})
+	writer: User_Writer
+	probe := Writer_Wake_Probe {writer = &writer}
+	user_writer_start(&writer, &p, fmt.temp("{}/preferences", root))
+	defer user_writer_stop(&writer, &p)
+	testing.expect(t, user_writer_set_wake(&writer, probe_writer_signal, &probe, probe_writer_release))
+	sync.mutex_lock(&writer.file.saver.mutex)
+
+	for value in 1..=JOURNAL_BATCH_COUNT + 1 {
+		_ = set_int(&p, "choice", i64(value))
+		user_writer_save(&writer, &p)
+	}
+
+	testing.expect_value(t, writer.version + 1, p.user_version)
+	sync.mutex_unlock(&writer.file.saver.mutex)
+	if !testing.expect(t, sync.sema_wait_with_timeout(&probe.wake, WRITE_GATE_BOUND)) do return
+	user_writer_save(&writer, &p)
+	testing.expect_value(t, writer.version, p.user_version)
+	testing.expect(t, user_writer_verify(&writer))
+	testing.expect(t, user_writer_stop(&writer, &p))
+	testing.expect_value(t, probe.signals_at_release, 1)
+}
+
+@(test)
+preference_wake_coalesces_failures_until_read_and_releases_after_stop :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-preferences-failed-wake", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/blocked", root)
+	if !testing.expect(t, fsx.make_dirs(path)) do return
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	writer: User_Writer
+	probe := Writer_Wake_Probe {writer = &writer}
+	user_writer_start(&writer, &p, path)
+	defer user_writer_stop(&writer, &p)
+	testing.expect(t, user_writer_set_wake(&writer, probe_writer_signal, &probe, probe_writer_release))
+	_ = set_string(&p, "choice", "first")
+	user_writer_save(&writer, &p)
+	if !testing.expect(t, sync.sema_wait_with_timeout(&probe.wake, WRITE_GATE_BOUND)) do return
+	_ = set_string(&p, "choice", "second")
+	user_writer_save(&writer, &p)
+	testing.expect(t, !user_writer_verify(&writer))
+	testing.expect_value(t, probe.signals, 1)
+	testing.expect(t, user_writer_failed(&writer))
+	testing.expect(t, !user_writer_failed(&writer))
+	testing.expect(t, !user_writer_stop(&writer, &p))
+	testing.expect_value(t, probe.signals, 2)
+	testing.expect_value(t, probe.releases, 1)
+	testing.expect_value(t, probe.signals_at_release, 2)
+}
+
+@(test)
+preference_wake_binding_rejects_even_a_save_without_edits :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-preferences-late-wake", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	writer: User_Writer
+	user_writer_start(&writer, &p, fmt.temp("{}/preferences", root))
+	defer user_writer_stop(&writer, &p)
+	user_writer_save(&writer, &p)
+	probe := Writer_Wake_Probe {writer = &writer}
+	testing.expect(t, !user_writer_set_wake(&writer, probe_writer_signal, &probe, probe_writer_release))
+	testing.expect(t, user_writer_stop(&writer, &p))
+	testing.expect_value(t, probe.releases, 0)
+	testing.expect_value(t, probe.signals, 0)
+}
+
+@(test)
+preference_wake_does_not_repeat_an_impossible_reserve :: proc(t: ^testing.T) {
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	journal := journal_start(&p)
+	if !testing.expect(t, journal != nil) do return
+	defer journal_destroy(journal)
+	writer     := User_Writer {.journal}
+	required   := BATCH_INLINE_BYTES + 1
+	payload, _ := memory.make_slice(byte, required, context.temp_allocator)
+
+	for &value in payload { value = 'a' }
+
+	writer.file.saver.source.pending = journal_pending
+	_ = set_string(&p, "choice", string(payload))
+	testing.expect(t, !publish_changes(journal, &p))
+	testing.expect(t, !journal_pending(&writer))
+	testing.expect_value(t, len(journal.large), 0)
+	empty := memory.arena_make(nil)
+	testing.expect(t, !journal_retry_ready(journal, memory.fixed_arena_allocator(&empty)))
+	failed_token := journal.retry_token.load(.Relaxed)
+	user_writer_reload_begin(&writer, &p)
+	store.writer_reload_wait(&writer.file)
+	user_writer_reload_cancel(&writer)
+	testing.expect_value(t, journal.retry_token.load(.Relaxed), failed_token)
+	testing.expect(t, !journal_retry_ready(journal, os.heap_allocator()))
+	testing.expect_value(t, len(journal.large), 0)
+
+	// A real publication attempt can request another allocation.
+	testing.expect(t, !publish_changes(journal, &p))
+	testing.expect(t, journal_retry_ready(journal, os.heap_allocator()))
+	testing.expect(t, !journal_retry_ready(journal, os.heap_allocator()))
+	signalled_token := journal.retry_token.load(.Relaxed)
+	user_writer_reload_begin(&writer, &p)
+	store.writer_reload_wait(&writer.file)
+	user_writer_reload_cancel(&writer)
+	testing.expect(t, journal.retry_token.load(.Relaxed) != signalled_token)
+	testing.expect(t, journal_retry_ready(journal, os.heap_allocator()))
+	testing.expect(t, !journal_retry_ready(journal, os.heap_allocator()))
+}
+
+@(test)
+preference_wake_reload_adopts_or_rearms_only_its_own_profile :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-preferences-reload-wake", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	payload, _ := memory.make_slice(byte, LARGE_PREFERENCE_BYTES, context.temp_allocator)
+
+	for &value in payload { value = 'a' }
+
+	modes := []string {"adopt", "cancel"}
+
+	for mode in modes {
+		path := fmt.temp("{}/{}", root, mode)
+		if !testing.expect(t, fsx.make_dirs(path)) do return
+		p := prefs_make()
+		defer prefs_destroy(&p)
+		writer: User_Writer
+		probe := Writer_Wake_Probe {writer = &writer}
+		user_writer_start(&writer, &p, path)
+		defer user_writer_stop(&writer, &p)
+		testing.expect(t, user_writer_set_wake(&writer, probe_writer_signal, &probe, probe_writer_release))
+		_ = set_string(&p, "choice", "failed")
+		user_writer_save(&writer, &p)
+		if !testing.expect(t, sync.sema_wait_with_timeout(&probe.wake, WRITE_GATE_BOUND)) do return
+
+		sync.mutex_lock(&writer.file.saver.mutex)
+		_ = set_string(&p, "choice", string(payload))
+		user_writer_save(&writer, &p)
+		user_writer_reload_begin(&writer, &p)
+		sync.mutex_unlock(&writer.file.saver.mutex)
+		store.writer_reload_wait(&writer.file)
+		testing.expect_value(t, probe.signals, 1)
+		pending_token := writer.journal.retry_token.load(.Relaxed)
+		fsx.remove_tree(path)
+
+		if mode == "adopt" {
+			loaded :: "wbprefs 1\nchoice\tadopted\n"
+			testing.expect(t, write_user_file(path, loaded))
+			next := prefs_make(p.allocator)
+			defer prefs_destroy(&next)
+			load_text(&next, loaded, .User)
+			if !testing.expect(t, user_writer_reload_prepare(&writer, &next)) do return
+			if !testing.expect(t, user_writer_reload_adopt(&writer, &p, &next)) do return
+			testing.expect(t, !user_writer_failed(&writer))
+			testing.expect(t, user_writer_verify(&writer))
+			testing.expect(t, user_writer_stop(&writer, &p))
+			testing.expect_value(t, probe.signals_at_release, 1)
+		} else {
+			user_writer_reload_cancel(&writer)
+			testing.expect_value(t, writer.journal.retry_token.load(.Relaxed), pending_token)
+			testing.expect(t, user_writer_failed(&writer))
+			if !testing.expect(t, sync.sema_wait_with_timeout(&probe.wake, WRITE_GATE_BOUND)) do return
+			user_writer_save(&writer, &p)
+			testing.expect_value(t, writer.version, p.user_version)
+			testing.expect(t, user_writer_verify(&writer))
+			testing.expect(t, user_writer_stop(&writer, &p))
+			testing.expect_value(t, probe.signals_at_release, 2)
+		}
+	}
+}

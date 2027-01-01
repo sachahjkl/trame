@@ -114,34 +114,55 @@ the new profile is visible and its durability is unconfirmed. In both cases, `sa
 Run `load_file` before the frame loop or on a startup worker with exclusive access to the registry.
 Run `write_user_file` on a worker. It needs only the supplied text.
 
-`load_text(p, text, source, origin := "", change := false)` reads the text of such a file, read elsewhere: a task reads the
-file (the disk is not the interface's thread's), the interface's thread sets the values (the registry is its own). It
-answers as `load_file`, whose `origin` names the file in the problems. With `change`, what it sets is a change of the
-user's layer and `user_version` moves, so the program saves it: an import of settings exported on another machine
-(`prefs_page`'s Import). Without it, as `load_file`: the profile file already holds what it reads.
+`load_text(p, text, source, origin := "", change := false)` reads a profile or policy document in one call. Use it outside
+the frame loop. It answers as `load_file`; `origin` names the file in the problems. With `change`, edits advance
+`user_version` and notify user-layer observers. Without it, the file already holds the values it supplies.
+
+For manual Own imports, use [`prefs_page.import_from`](prefs_page.md#export-and-import). It uses the same line parsing,
+escaping and value validation as `load_text`. To drive the transfer directly, call `prepare_own_import` on a worker with
+a writable file buffer. Keep that buffer alive through the transfer. If preparation returns `.Ready`, use
+`own_import_next` and `apply_own_import_row` on the registry's owner. Finish with `destroy_own_import` before releasing
+the file buffer. The combined name and decoded value limit is 128 KiB per entry. Startup profile and policy loads do not
+use that interactive limit.
 
 ### Save changes from the frame loop
 
 Keep a `config.User_Writer` at a stable address. Call `config.user_writer_start(&writer, &p, profile_path)` before the frame loop,
 after loading the profile. The writer treats the current user layer as already saved. An empty path disables persistence.
 
+Pass `on_saved = proc(user: rawptr, text: string)` and `user` to receive the exact bytes of each successful write.
+This includes final writes and retries. The saver calls it outside the mutex, on the saver thread.
+Copy any bytes you need after the call. Keep `user` alive until stop returns. Do not access the registry or the interface.
+Do not flush, drain, stop, reload or otherwise wait for the same writer from `on_saved`.
+The saver marks the write complete only after the callback returns.
+
+For a desktop window, call `prefs_page.user_writer_wake_on(&writer, window)` after start and before the first save.
+Call it on the window thread. The writer retains the native wake target even if the window closes first.
+For another event loop, use `config.user_writer_set_wake(&writer, signal, user, release)` at the same point.
+It accepts one binding. On refusal, the caller still owns `user`.
+On success, the saver calls `signal(user)` outside its mutex. Ask for a normal event loop turn from that callback.
+Do not access the registry or wait for the writer from the callback.
+On the event loop turn, retry `user_writer_save` and check `user_writer_failed`.
+If provided, `release(user)` runs after the saver joins.
+
 Call `config.user_writer_save(&writer, &p)` once per frame. It copies only changed names and values.
-The saver sorts and formats the file. If the queue is full or needs more space, the next frame retries.
+The saver sorts and formats the file. After a temporary refusal, it signals when the queue and buffer can accept another attempt.
+A failed allocation sends no signal. An ordinary successful write only calls `on_saved`, if supplied.
 `store.writer_flush(&writer.file)` waits for accepted changes. Call it on a worker.
-Call `config.user_writer_failed(&writer)` to read and clear the error flag.
+The saver signals a write failure once until `config.user_writer_failed(&writer)` reads and clears the error flag.
 
 Before handing off a profile, call `user_writer_save` and check `writer.version == p.user_version`.
 If the writer is open and the revision is nonzero, stop publication, reload and close.
 Call `config.user_writer_verify(&writer)` on a worker before resuming.
 It drains accepted batches and compares the disk file with the exact `.Own` bytes of the mirror.
 It returns false for a failed write, unavailable saver, invalid mirror, unreadable file or mismatch.
-It never creates a missing profile or clears the error flag.
+It never retries a failed write, creates a missing profile or clears the error flag.
 
 After the last frame, give the shutdown worker exclusive access to the writer and registry.
-Call `config.user_writer_stop(&writer, &p)` on that worker. It attempts to submit any version the frame did not publish,
-then joins the saver. A false result means the saver was unavailable, work remains unsaved, or the last write failed.
-Reading the error notification does not change this result. A successful retry supersedes an earlier failure.
-Closing with no edits does not create a profile file.
+Call `config.user_writer_stop(&writer, &p)` on that worker. It submits a complete export if the frame did not publish the latest version.
+Otherwise it drains accepted edits and retries a failed write once, even if the interface has read the error notification.
+It joins the saver and returns the final result. A false result means the saver was unavailable, work remains unsaved, or the last write failed.
+Suspension, active reload and retirement prevent retries. Closing with no edits does not create a profile file.
 Handle this result before a restart that depends on the new preferences. Keep both objects alive until the call returns.
 See [Shutdown](getting-started.md#shutdown) for the native event pump.
 
@@ -164,7 +185,10 @@ in the profile: another version may take it.
 8. Destroy `next` on a worker. After successful adoption it holds the old registry.
 
 Adoption preserves edits made during the read. It can refuse an incompatible edited type or layer, or too many new unknown names.
-Finish or cancel the read before shutdown. Keep only the newest reply if several reads share a barrier.
+Adoption clears the previous baseline's write result and drops its pending signals.
+Cancellation keeps the old baseline. It can rearm a retry that already signalled the interface, but does not retry failed allocations.
+Wait for the reader before shutdown. If reload is still active, shutdown keeps write admission closed.
+Keep only the newest reply if several reads share a barrier.
 
 ## Observers (apply without a restart)
 
@@ -180,7 +204,7 @@ A reset can remove a pending user value and still return `.Unknown` because the 
 
 Each edit advances `user_version` once. The edit observers run before the effective observers.
 Baseline loads, late registration, profile reload and changes to higher layers do not notify edit observers.
-An import with `load_text(change = true)` does notify them for edits to the user layer.
+Manual imports and `load_text(change = true)` do notify them for edits to the user layer.
 The name is borrowed for the call. A callback can read the registry, edit it again or remove an observer.
 An observer added during delivery does not receive that event. A nested edit has its own synchronous delivery.
 

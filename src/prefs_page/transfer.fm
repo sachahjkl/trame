@@ -5,19 +5,19 @@
 // (config.export with .Own), which Import reads back: settings carried from one machine to another. The other formats are
 // written only (docs/config.md, "Export").
 //
-// The dialogs and the disk are tasks: the system's file dialog (ui.file_dialog), then the text made here (it reads the
-// registry, which is this thread's) and written by a task; a file imported is read by a task, then its values set here
-// (config.load_text), each change told to Page_Options.changed as a change of the page.
+// The interface owns the registry. Workers collect export batches, write a complete export or read an import.
+// The interface applies imported values and reports changes to Page_Options.changed.
 
 fmt :: #import "std:format"
 #import "std:strings"
+#import "std:sync"
 #import "std:text/ascii"
 config :: #import "../config"
 i18n :: #import "../i18n"
 #import "../fsx"
 #import "../platform"
 #import "../ui"
-#import "std:collections"
+#import "../tasks"
 #import "std:memory"
 #import "std:os"
 
@@ -52,47 +52,223 @@ export_ask :: proc(p: ^Page) {
 			if r.status != .Chosen || len(r.paths) == 0 do return
 			chosen := config.Export_Format(clamp(r.filter, 0, int(max(config.Export_Format))))
 			export_to(p, r.paths[0], export_format_of(r.paths[0], chosen))
-		}, p)
+		}, p, slot = &p.export_choice)
+}
+
+@(private)
+transfer_choices_cancel :: proc(p: ^Page) {
+	ui.task_cancel(&p.import_choice)
+	ui.task_cancel(&p.export_choice)
+}
+
+@(private)
+transfer_bind :: proc(p: ^Page, prefs: ^config.Prefs, state: ^ui.State) {
+	if p.prefs != prefs || p.state != state { transfer_choices_cancel(p) }
+	p.prefs, p.state = prefs, state
+}
+
+@(private)
+Export_Destination :: struct {
+	page:    ^Page, // owner thread only
+	next:    ^Export_Destination,
+	path:    string,
+	request: Atomic(u64),
+	refs:    Atomic(int),
+	write:   sync.Mutex,
 }
 
 @(private = "file")
 Write_Job :: struct {
-	page: ^Page,
-	path: string, // heap
-	text: string, // heap
+	destination: ^Export_Destination,
+	state:       ^ui.State,
+	request:     u64,
+	capture:     config.Export_Capture,
+	build:       u64,
+	copied_in_build: bool,
+	refs: Atomic(int),
 	ok:   bool,
 }
 
-// Writes the user's settings to `path` in `format`: the text is made now, a task writes it; what came of it shows at the
-// foot of the sidebar (Page.note). The page's state must be built once (build) before.
+// Writes the settings in `format` after reading one generation of the user layer in bounded batches.
 export_to :: proc(p: ^Page, path: string, format: config.Export_Format) {
 	if p.state == nil || p.prefs == nil do return
+	p.export_request += 1
+	request := p.export_request
+	export_prune(p)
+	if path == "" || strings.index_byte(path, 0) >= 0 { export_note(p, path, false); return }
+	destination := export_destination(p, path)
+	if destination == nil { export_note(p, path, false); return }
+	destination.request.store(request, .Release)
+	heap := os.heap_allocator()
+	j := memory.new(Write_Job, heap) or {
+		export_note(p, path, false)
+		export_prune(p)
+		return
+	}
+	_ = destination.refs.add(1, .Relaxed)
+	j.destination, j.state, j.request = destination, p.state, request
+	j.refs.store(1, .Relaxed)
+	defer write_job_delivered(j)
 	flush(p)
-	a    := os.heap_allocator()
-	j, _ := memory.new(Write_Job, a)
-	path_copy, _ := strings.clone(path, a)
-	j^ = {page = p, path = path_copy, text = config.export(p.prefs, format, allocator = a)}
-	work :: proc(d: rawptr) {
-		j   := (^Write_Job)(d)
-		j.ok = fsx.write_atomic(j.path, transmute([]u8) j.text, fsx.DOCUMENT) // (a file the person chose)
-	}
-
-	done :: proc(d: rawptr, _: u64) {
-		j     := (^Write_Job)(d)
-		shown := home_short(j.path, context.temp_allocator)
-		note_set(j.page, j.ok ?fmt.temp(i18n.tr("Exported to {}."), shown): fmt.temp(i18n.tr("Cannot export settings to {}. Choose another location."), shown), !j.ok)
-		write_job_free(d)
-	}
-	ui.task(p.state, work, done, j, write_job_free)
+	page := export_current(j)
+	if page == nil || page.prefs == nil do return
+	config.export_capture_begin(page.prefs, format, heap, &j.capture)
+	export_advance(j)
 }
 
 @(private = "file")
-write_job_free :: proc(d: rawptr) {
-	a := os.heap_allocator()
-	j := (^Write_Job)(d)
-	memory.free(j.path, a)
-	memory.free(j.text, a)
-	memory.free(j, a)
+export_destination :: proc(p: ^Page, path: string) -> ^Export_Destination {
+	for destination := p.export_destinations; destination != nil; destination = destination.next {
+		if destination.path == path do return destination
+	}
+
+	heap        := os.heap_allocator()
+	destination := memory.new(Export_Destination, heap) or { return nil }
+	destination.path = strings.clone(path, heap) or {
+		memory.free(destination, heap)
+		return nil
+	}
+	destination.page, destination.next = p, p.export_destinations
+	destination.refs.store(1, .Relaxed)
+	p.export_destinations = destination
+	return destination
+}
+
+@(private = "file")
+export_current :: proc(j: ^Write_Job) -> ^Page {
+	destination := j.destination
+	page        := destination.page
+	if page == nil || page.state != j.state || destination.request.load(.Acquire) != j.request do return nil
+	return page
+}
+
+@(private = "file")
+export_advance :: proc(j: ^Write_Job) {
+	page := export_current(j)
+	if page == nil do return
+	if j.copied_in_build && ui.current_state() == j.state && j.build == j.state.build_index {
+		export_submit(j, nil, export_collected)
+		return
+	}
+	switch config.export_capture_step(&j.capture, page.prefs) {
+	case .Changed: export_result(j, false)
+	case .Ready: export_submit(j, export_write, export_written)
+	case .More:
+		j.build = j.state.build_index
+		j.copied_in_build = true
+		export_submit(j, export_collect, export_collected)
+	}
+}
+
+@(private = "file")
+export_submit :: proc(j: ^Write_Job, work: tasks.Work, done: ui.Post_Proc) {
+	// Keep the caller's reference: refusal runs lost immediately, before the error note.
+	_         = j.refs.add(1, .Relaxed)
+	accepted := ui.task_next(j.state, done, j, write_job_release) if work == nil else ui.task(j.state, work, done, j, write_job_release)
+	if !accepted { export_result(j, false) }
+}
+
+@(private = "file")
+export_collect :: proc(data: rawptr) {
+	j   := (^Write_Job)(data)
+	j.ok = j.destination.request.load(.Acquire) == j.request && config.export_capture_collect(&j.capture)
+}
+
+@(private = "file")
+export_collected :: proc(data: rawptr, _: u64) {
+	j := (^Write_Job)(data)
+	defer write_job_delivered(j)
+	if !j.ok { export_result(j, false); return }
+	export_advance(j)
+}
+
+@(private = "file")
+export_write :: proc(data: rawptr) {
+	j := (^Write_Job)(data)
+	destination := j.destination
+	heap        := os.heap_allocator()
+	j.ok         = false
+	if destination.request.load(.Acquire) != j.request do return
+	text, complete := config.export_capture_encode(&j.capture, heap)
+	if !complete do return
+	defer memory.free(text, heap)
+	sync.mutex_lock(&destination.write)
+	defer sync.mutex_unlock(&destination.write)
+	// An older writer can finish after a new request only if it already holds this gate.
+	if destination.request.load(.Acquire) != j.request do return
+	j.ok = fsx.write_atomic(destination.path, transmute([]byte) text, fsx.DOCUMENT)
+}
+
+@(private = "file")
+export_written :: proc(data: rawptr, _: u64) {
+	j := (^Write_Job)(data)
+	export_result(j, j.ok)
+	write_job_delivered(j)
+}
+
+@(private = "file")
+export_result :: proc(j: ^Write_Job, ok: bool) {
+	page := export_current(j)
+	if page != nil && page.export_request == j.request { export_note(page, j.destination.path, ok) }
+}
+
+@(private = "file")
+export_note :: proc(p: ^Page, path: string, ok: bool) {
+	shown := home_short(path, context.temp_allocator)
+	if shown == "" { shown = path }
+	note_set(p, fmt.temp(i18n.tr("Exported to {}."), shown) if ok else fmt.temp(i18n.tr("Cannot export settings to {}. Choose another location."), shown), !ok)
+}
+
+@(private = "file")
+write_job_delivered :: proc(j: ^Write_Job) {
+	destination := j.destination
+	page        := destination.page
+	write_job_release(j)
+	if page != nil && destination.refs.load(.Acquire) == 1 { export_prune(page) }
+}
+
+@(private = "file")
+write_job_release :: proc(data: rawptr) {
+	j := (^Write_Job)(data)
+	if j.refs.sub(1, .Acq_Rel) != 1 do return
+	heap := os.heap_allocator()
+	config.export_capture_destroy(&j.capture)
+	export_destination_release(j.destination)
+	memory.free(j, heap)
+}
+
+@(private = "file")
+export_prune :: proc(p: ^Page) {
+	link := &p.export_destinations
+
+	for destination := link^; destination != nil; destination = link^ {
+		if destination.refs.load(.Acquire) == 1 {
+			link^ = destination.next
+			export_destination_release(destination)
+		} else {
+			link = &destination.next
+		}
+	}
+}
+
+@(private)
+export_detach :: proc(p: ^Page) {
+	for destination := p.export_destinations; destination != nil; {
+		next := destination.next
+		destination.page = nil
+		export_destination_release(destination)
+		destination = next
+	}
+
+	p.export_destinations = nil
+}
+
+@(private = "file")
+export_destination_release :: proc(destination: ^Export_Destination) {
+	if destination.refs.sub(1, .Acq_Rel) != 1 do return
+	heap := os.heap_allocator()
+	memory.free(destination.path, heap)
+	memory.free(destination, heap)
 }
 
 // The Import button: the system's dialog to open, then import_from.
@@ -106,71 +282,248 @@ import_ask :: proc(p: ^Page) {
 			p := (^Page)(user)
 			if r.status != .Chosen || len(r.paths) == 0 do return
 			import_from(p, r.paths[0])
-		}, p)
+		}, p, slot = &p.import_choice)
+}
+
+@(private)
+Import_Ticket :: struct {
+	cancelled: Atomic(bool),
+	refs:      Atomic(int),
 }
 
 @(private = "file")
 Import_Job :: struct {
-	page: ^Page,
-	path: string, // heap
-	text: []byte, // heap
-	ok:   bool,
+	page:  ^Page,
+	state: ^ui.State,
+	prefs: ^config.Prefs,
+	request, reload: u64,
+	generation:      config.Own_Import_Generation,
+	ticket:   ^Import_Ticket,
+	refs:     Atomic(int),
+	path:     string,
+	file:     []byte,
+	document: config.Own_Import,
+	status:   config.Own_Import_Status,
+	bad_line: int,
+	read:     bool,
+	notify_remaining: bool,
+	applied, refused: int,
+	first_problem:    string,
 }
 
-// Reads settings exported in this program's own format (config.Export_Format.Own) from `path`: a task reads the file, then its
-// values are the user's, as if set on the page (Page_Options.changed for each that changed; the loop's writer saves them).
-// What came of it shows at the foot of the sidebar.
+// Bound observer calls and string comparisons independently. Equal empty choices consume no byte budget.
+@(private = "file") IMPORT_FRAME_NAMES :: 16
+@(private = "file") IMPORT_FRAME_BYTES :: 32 * 1024
+
+// Reads an Own export on a worker, then applies bounded batches to the live user layer.
 import_from :: proc(p: ^Page, path: string) {
+	import_cancel(p)
 	if p.state == nil || p.prefs == nil do return
-	a    := os.heap_allocator()
-	j, _ := memory.new(Import_Job, a)
-	path_copy, _ := strings.clone(path, a)
-	j^ = {page = p, path = path_copy}
-	work :: proc(d: rawptr) {
-		j := (^Import_Job)(d)
-		j.text, j.ok = fsx.read_all(j.path, os.heap_allocator())
+	p.prefs.import_request += 1
+	if path == "" || strings.index_byte(path, 0) >= 0 { import_read_error(p, path); return }
+	heap := os.heap_allocator()
+	j    := memory.new(Import_Job, heap) or { import_read_error(p, path); return }
+	j.path = strings.clone(path, heap) or {
+		memory.free(j, heap)
+		import_read_error(p, path)
+		return
 	}
-
-	done :: proc(d: rawptr, _: u64) {
-		j     := (^Import_Job)(d)
-		p     := j.page
-		shown := home_short(j.path, context.temp_allocator)
-		if !j.ok {
-			note_set(p, fmt.temp(i18n.tr("Cannot read {}. Choose another settings file."), shown), true)
-		} else {
-			// (what each value was, to tell the program of those that changed)
-			before, _ := memory.make_slice(string, p.prefs.entries.count, context.temp_allocator)
-
-			for _, i in collections.to_slice(&p.prefs.entries) { before[i] = config.value_string(p.prefs, config.Ref(i)) }
-
-			applied, problems := config.load_text(p.prefs, string(j.text), .User, shown, change = true)
-
-			for i in 0..<min(len(before), p.prefs.entries.count) {
-				if p.changed == nil do break
-				if config.value_string(p.prefs, config.Ref(i)) != before[i] { p.changed(p.user, p.prefs.entries.data[i].def.name) }
-			}
-
-			// (each count takes its own form: two forms of one sentence cannot follow two counts)
-			imported := fmt.temp(i18n.tr(applied, "Imported {} settings from {}", "Imported {} settings from {}"), applied, shown)
-			switch {
-			case applied == 0 && problems.count > 0: note_set(p, problems.data[0], true)
-			case problems.count > 0:
-				refused := fmt.temp(i18n.tr(problems.count, "{} refused ({})", "{} refused ({})"), problems.count, problems.data[0])
-				note_set(p, fmt.temp(i18n.tr("{}; {}."), imported, refused), true)
-			case: note_set(p, fmt.temp("{}.", imported), false)
-			}
-		}
-		import_job_free(d)
+	ticket := memory.new(Import_Ticket, heap) or {
+		memory.free(j.path, heap)
+		memory.free(j, heap)
+		import_read_error(p, path)
+		return
 	}
-	ui.task(p.state, work, done, j, import_job_free)
+	ticket.refs.store(2, .Relaxed)
+	p.import_ticket = ticket
+	j.ticket        = ticket
+	j.refs.store(1, .Relaxed)
+	j.page, j.state, j.prefs = p, p.state, p.prefs
+	j.request, j.reload      = p.prefs.import_request, p.prefs.reload
+	j.generation = config.own_import_generation(p.prefs)
+	import_submit(j, prepare = true)
+	import_release(j)
 }
 
 @(private = "file")
-import_job_free :: proc(d: rawptr) {
+import_prepare :: proc(data: rawptr) {
+	j := (^Import_Job)(data)
+	if j.ticket.cancelled.load(.Acquire) do return
+	heap := os.heap_allocator()
+	j.file, j.read = fsx.read_all(j.path, heap)
+	if j.read && !j.ticket.cancelled.load(.Acquire) {
+		j.status, j.bad_line = config.prepare_own_import(&j.document, j.file, heap)
+	}
+}
+
+@(private = "file")
+import_submit :: proc(j: ^Import_Job, prepare := false) {
+	_         = j.refs.add(1, .Relaxed)
+	accepted := ui.task(j.state, import_prepare, import_done, j, import_release) if prepare else ui.task_next(j.state, import_done, j, import_release)
+	if !accepted {
+		import_read_error(j.page, j.path)
+		import_cancel(j.page)
+	}
+}
+
+@(private = "file")
+import_current :: proc(j: ^Import_Job) -> bool {
+	if j.ticket.cancelled.load(.Acquire) do return false
+	p := j.page
+	if p.state == j.state && p.prefs == j.prefs && j.prefs.import_request == j.request && j.prefs.reload == j.reload do return true
+	import_cancel(p)
+	return false
+}
+
+@(private = "file")
+import_read_error :: proc(p: ^Page, path: string) {
+	shown := home_short(path, context.temp_allocator)
+	if shown == "" { shown = path }
+	note_set(p, fmt.temp(i18n.tr("Cannot read {}. Choose another settings file."), shown), true)
+}
+
+@(private = "file")
+import_done :: proc(data: rawptr, _: u64) {
+	j := (^Import_Job)(data)
+	defer import_release(j)
+	if !import_current(j) do return
+	p := j.page
+	if (!j.notify_remaining && j.generation != config.own_import_generation(j.prefs)) || !j.read || j.status == .Out_Of_Memory {
+		import_read_error(p, j.path)
+		import_cancel(p)
+		return
+	}
+	shown := home_short(j.path, context.temp_allocator)
+	if shown == "" { shown = j.path }
+	switch j.status {
+	case .Invalid_Header:
+		note_set(p, fmt.temp("{}: not a preference file", shown), true)
+		import_cancel(p)
+		return
+	case .Entry_Too_Large:
+		note_set(p, fmt.temp(i18n.tr("Cannot import {}: the name and value on line {} exceed {} KiB."), shown, j.bad_line, config.OWN_IMPORT_ENTRY_BYTES / 1024), true)
+		import_cancel(p)
+		return
+	case .Ready, .Out_Of_Memory:
+	}
+	if ui.current_state() == j.state && p.import_build == j.state.build_index {
+		// A caller can drain posts more than once in a build.
+		import_submit(j)
+		return
+	}
+	p.import_build = j.state.build_index
+	if j.notify_remaining { import_notify_remaining(j, shown); return }
+	// A long list of short alternatives must yield even when comparisons consume few bytes.
+	choice_limit :: 256
+	budget  := IMPORT_FRAME_BYTES
+	choices := choice_limit
+
+	for index in 0..<IMPORT_FRAME_NAMES {
+		cost, present := config.own_import_next(&j.document)
+		if !present { import_report(j, shown); import_cancel(p); return }
+		if index > 0 && cost > budget do break
+		if !config.own_import_validate(&j.document, j.prefs, &budget, &choices) do break
+		if cost > budget && budget != IMPORT_FRAME_BYTES do break
+		budget -= cost
+		result := config.apply_own_import_row(&j.document, j.prefs)
+		if !import_current(j) do return
+		generation := config.own_import_generation(j.prefs)
+		if result.changed != "" && p.changed != nil { p.changed(p.user, result.changed) }
+		if !import_current(j) do return
+		interrupted := result.interrupted || generation != config.own_import_generation(j.prefs)
+		if !result.complete {
+			import_read_error(p, j.path)
+			import_cancel(p)
+			return
+		}
+		if result.accepted {
+			j.applied += 1
+		} else {
+			j.refused += 1
+			if j.refused == 1 {
+				j.first_problem = strings.clone(result.problem, os.heap_allocator()) or {
+					import_read_error(p, j.path)
+					import_cancel(p)
+					return
+				}
+			}
+		}
+		if interrupted {
+			if p.changed != nil && config.own_import_unreported(&j.document) {
+				j.notify_remaining = true
+				import_submit(j)
+			} else {
+				import_report(j, shown)
+				import_cancel(p)
+			}
+			return
+		}
+		if budget <= 0 do break
+	}
+
+	if _, more := config.own_import_next(&j.document); !more {
+		import_report(j, shown)
+		import_cancel(p)
+		return
+	}
+	j.generation = config.own_import_generation(j.prefs)
+	import_submit(j)
+}
+
+@(private = "file")
+import_notify_remaining :: proc(j: ^Import_Job, shown: string) {
+	p      := j.page
+	budget := IMPORT_FRAME_BYTES
+
+	for index in 0..<IMPORT_FRAME_NAMES {
+		name := config.own_import_notify_next(&j.document, j.prefs, &budget, index == 0) or_break
+		if name != "" && p.changed != nil { p.changed(p.user, name) }
+		if !import_current(j) do return
+		if budget <= 0 do break
+	}
+
+	if config.own_import_unreported(&j.document) { import_submit(j); return }
+	import_report(j, shown)
+	import_cancel(p)
+}
+
+@(private = "file")
+import_report :: proc(j: ^Import_Job, shown: string) {
+	p        := j.page
+	imported := fmt.temp(i18n.tr(j.applied, "Imported {} settings from {}", "Imported {} settings from {}"), j.applied, shown)
+	switch {
+	case j.applied == 0 && j.refused > 0: note_set(p, j.first_problem, true)
+	case j.refused > 0:
+		refused := fmt.temp(i18n.tr(j.refused, "{} refused ({})", "{} refused ({})"), j.refused, j.first_problem)
+		note_set(p, fmt.temp(i18n.tr("{}; {}."), imported, refused), true)
+	case: note_set(p, fmt.temp("{}.", imported), false)
+	}
+}
+
+@(private)
+import_cancel :: proc(p: ^Page) {
+	ticket := p.import_ticket
+	if ticket == nil do return
+	p.import_ticket = nil
+	ticket.cancelled.store(true, .Release)
+	import_ticket_release(ticket)
+}
+
+@(private = "file")
+import_ticket_release :: proc(ticket: ^Import_Ticket) {
+	if ticket.refs.sub(1, .Acq_Rel) == 1 { memory.free(ticket, os.heap_allocator()) }
+}
+
+@(private = "file")
+import_release :: proc(d: rawptr) {
 	a := os.heap_allocator()
 	j := (^Import_Job)(d)
+	if j.refs.sub(1, .Acq_Rel) != 1 do return
+	config.destroy_own_import(&j.document)
+	import_ticket_release(j.ticket)
 	memory.free(j.path, a)
-	memory.free(j.text, a)
+	memory.free(j.file, a)
+	memory.free(j.first_problem, a)
 	memory.free(j, a)
 }
 

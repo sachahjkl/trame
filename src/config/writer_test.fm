@@ -127,28 +127,41 @@ preference_close_saves_a_refused_large_version_after_an_in_flight_write :: proc(
 	defer prefs_destroy(&prefs)
 	register(&prefs, []Def {{name = "appearance.theme", kind = .String}})
 	writer: User_Writer
-	user_writer_start(&writer, &prefs, path)
-
-	Gate :: struct { writer: ^User_Writer, started: sync.Sema, final_bytes: int }
-	gate := Gate {writer = &writer}
-	defer user_writer_stop(&writer, &prefs)
-	store.writer_put_merged(&writer.file, transmute([]byte) string("old write"), proc(data: rawptr, _: []byte, text: []byte, output: ^strings.Builder) {
-			gate  := (^Gate)(data)
+	Gate :: struct {
+		writer: ^User_Writer,
+		path, final_text: string,
+		started: sync.Sema,
+		final_bytes, calls: int,
+		first_matches, final_matches: bool,
+	}
+	gate := Gate {writer = &writer, .path}
+	user_writer_start(&writer, &prefs, path, proc(user: rawptr, text: string) {
+			gate        := (^Gate)(user)
+			gate.calls  += 1
+			disk, found := fsx.read_all(gate.path, context.temp_allocator)
+			if gate.calls != 1 {
+				gate.final_matches = found && string(disk) == text && text == gate.final_text
+				return
+			}
+			gate.first_matches = found && string(disk) == text && text == "old write"
 			saver := &gate.writer.file.saver
 			sync.sema_post(&gate.started)
 			started := time.monotonic_now()
 
 			for time.monotonic_since(started) < HANDOFF_BOUND {
-				sync.mutex_lock(&saver.mutex)
-				closing := saver.closing
-				if closing { gate.final_bytes = gate.writer.file.data.count }
-				sync.mutex_unlock(&saver.mutex)
-				if closing do break
+				if sync.mutex_try_lock(&saver.mutex) {
+					closing := saver.closing
+					if closing { gate.final_bytes = gate.writer.file.data.count }
+					sync.mutex_unlock(&saver.mutex)
+					if closing do break
+				}
 				thread.yield()
 			}
-
-			_, _ = strings.builder_write_bytes(output, text)
 		}, &gate)
+	defer user_writer_stop(&writer, &prefs)
+	store.writer_put_merged(&writer.file, nil, proc(_: rawptr, _: []byte, _: []byte, output: ^strings.Builder) {
+			_, _ = strings.builder_write_string(output, "old write")
+		}, nil)
 	if !testing.expect(t, sync.sema_wait_with_timeout(&gate.started, HANDOFF_BOUND)) do return
 
 	_ = set_from_string(&prefs, "appearance.theme", "older pending", .User)
@@ -164,7 +177,8 @@ preference_close_saves_a_refused_large_version_after_an_in_flight_write :: proc(
 	_ = set_from_string(&prefs, "appearance.theme", string(payload), .User)
 	user_writer_save(&writer, &prefs)
 	testing.expect_value(t, writer.version, accepted)
-	expected := fmt.temp("wbprefs 1\nappearance.theme\t{}\\n\n", string(payload[:len(payload) - 1]))
+	expected       := fmt.temp("wbprefs 1\nappearance.theme\t{}\\n\n", string(payload[:len(payload) - 1]))
+	gate.final_text = expected
 
 	Stop :: struct { writer: ^User_Writer, prefs: ^Prefs, saved: bool }
 	stop := Stop {writer = &writer, prefs = &prefs}
@@ -177,6 +191,8 @@ preference_close_saves_a_refused_large_version_after_an_in_flight_write :: proc(
 	thread.destroy(closing)
 	testing.expect(t, stop.saved)
 	testing.expect_value(t, gate.final_bytes, len(expected))
+	testing.expect_value(t, gate.calls, 2)
+	testing.expect(t, gate.first_matches && gate.final_matches)
 	text, found := fsx.read_all(path, context.temp_allocator)
 	testing.expect(t, found)
 	testing.expect(t, string(text) == expected, "the older write and pending snapshot must leave the entire final version on disk")
@@ -186,6 +202,7 @@ preference_close_saves_a_refused_large_version_after_an_in_flight_write :: proc(
 preference_close_preserves_the_file_when_final_export_runs_out_of_space :: proc(t: ^testing.T) {
 	// Leave room for the header and names, but not for the value.
 	FORMATTER_BYTES :: 512
+
 	VALUE_BYTES :: 2 * FORMATTER_BYTES
 	root, err := os.make_directory_temp("", "trame-preferences-final-refused", context.temp_allocator)
 	if !testing.expect(t, err == .None) do return
@@ -444,6 +461,104 @@ preference_close_reports_failed_write_after_notification :: proc(t: ^testing.T) 
 	store.writer_flush(&writer.file)
 	testing.expect(t, user_writer_failed(&writer))
 	testing.expect(t, !user_writer_stop(&writer, &p))
+}
+
+@(test)
+preference_close_retries_the_same_version_after_notification :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-close-same-version", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+	path := fmt.temp("{}/preferences", root)
+	if !testing.expect(t, fsx.make_dirs(path)) do return
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	writer: User_Writer
+	Saved :: struct { calls: int, matches: bool, expected: string }
+	expected :: "wbprefs 1\nchoice\tretry\n"
+	saved := Saved {.expected}
+	on_saved :: proc(user: rawptr, text: string) {
+		saved        := (^Saved)(user)
+		saved.calls  += 1
+		saved.matches = text == saved.expected
+	}
+	empty_path := fmt.temp("{}/empty", root)
+	user_writer_start(&writer, &p, empty_path, on_saved, &saved)
+	testing.expect(t, user_writer_stop(&writer, &p))
+	testing.expect_value(t, saved.calls, 0)
+	testing.expect(t, !os.exists(empty_path))
+	user_writer_start(&writer, &p, path, on_saved, &saved)
+	defer user_writer_stop(&writer, &p)
+	_ = set_string(&p, "choice", "retry")
+	user_writer_save(&writer, &p)
+	testing.expect_value(t, writer.version, p.user_version)
+	testing.expect(t, !user_writer_verify(&writer))
+	testing.expect(t, user_writer_failed(&writer))
+	fsx.remove_tree(path)
+	user_writer_reload_begin(&writer, &p)
+	store.writer_reload_wait(&writer.file)
+	user_writer_reload_cancel(&writer)
+	testing.expect(t, !user_writer_verify(&writer))
+	testing.expect(t, !os.exists(path))
+	testing.expect_value(t, saved.calls, 0)
+	testing.expect(t, user_writer_stop(&writer, &p))
+	testing.expect_value(t, saved.calls, 1)
+	testing.expect(t, saved.matches)
+	text, found := fsx.read_all(path, context.temp_allocator)
+	testing.expect(t, found)
+	testing.expect_value(t, string(text), expected)
+
+	saved.expected = "wbprefs 1\nchoice\tjournal\n"
+	user_writer_start(&writer, &p, empty_path, on_saved, &saved)
+	_ = set_string(&p, "choice", "journal")
+	user_writer_save(&writer, &p)
+	testing.expect(t, user_writer_verify(&writer))
+	testing.expect(t, user_writer_stop(&writer, &p))
+	testing.expect_value(t, saved.calls, 2)
+	testing.expect(t, saved.matches)
+}
+
+@(test)
+preference_close_does_not_retry_without_write_authority :: proc(t: ^testing.T) {
+	root, error := os.make_directory_temp("", "trame-close-authority", context.temp_allocator)
+	if !testing.expect(t, error == .None) do return
+	defer fsx.remove_tree(root)
+
+	gates := []string {"suspended", "reloading", "retired"}
+
+	for gate in gates {
+		path := fmt.temp("{}/{}", root, gate)
+		if !testing.expect(t, fsx.make_dirs(path)) do return
+		p := prefs_make()
+		defer prefs_destroy(&p)
+		writer: User_Writer
+		user_writer_start(&writer, &p, path)
+		defer user_writer_stop(&writer, &p)
+		_ = set_string(&p, "choice", "obsolete")
+		user_writer_save(&writer, &p)
+		testing.expect_value(t, store.writer_drain_result(&writer.file), store.Writer_Drain_Result.Write_Failed)
+		testing.expect(t, user_writer_failed(&writer), gate)
+		fsx.remove_tree(path)
+		external :: "wbprefs 1\nchoice\texternal\n"
+		testing.expect(t, write_user_file(path, external), gate)
+
+		if gate == "suspended" {
+			store.writes_suspend()
+		} else if gate == "reloading" {
+			user_writer_reload_begin(&writer, &p)
+			store.writer_reload_wait(&writer.file)
+			// A pending edit cannot turn close into implicit reload cancellation.
+			_ = set_string(&p, "choice", "pending")
+		} else {
+			testing.expect(t, store.writer_prepare_close(&writer.file, proc(_: rawptr) -> bool { return true }, nil))
+		}
+
+		testing.expect_value(t, store.writer_drain_result(&writer.file), store.Writer_Drain_Result.Refused)
+		saved := user_writer_stop(&writer, &p)
+		if gate == "suspended" { store.writes_resume() }
+		testing.expect(t, !saved, gate)
+		text, found := fsx.read_all(path, context.temp_allocator)
+		testing.expect(t, found && string(text) == external, gate)
+	}
 }
 
 @(test)

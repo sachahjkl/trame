@@ -104,6 +104,13 @@ A `Writer` accepts complete snapshots, such as JSON or a preference file. Give i
 Call `writer_open(&w, path, queued = true)` before the frame loop or on a startup worker.
 It starts the saver without reading the file. The default `wait_ms = 0` adds no debounce.
 
+Pass `on_saved = proc(user: rawptr, text: string)` and `user` to receive the exact bytes of each successful write.
+The saver calls it outside the mutex, after the write and before it releases the bytes.
+This includes merged, queued and final writes. Opening the writer and failed writes do not call it.
+Copy any bytes you need after the call. Keep `user` alive through `writer_close`.
+Do not flush, drain, close, reload or otherwise wait for the same writer from `on_saved`.
+The saver marks the write complete only after the callback returns.
+
 ### Publish from a frame
 
 ```formula
@@ -150,8 +157,9 @@ If encoding fails, return false. The saver reports the failure and leaves the fi
 Keep the source and `user` alive through close. Neither callback can call back into the writer.
 
 After stopping publication, call `writer_drain` on a worker to check the last write result.
-It returns false during suspension, reload or close, or if the saver is absent.
-It does not check the file contents.
+It returns true only after a drain with no failed write. It does not check the file contents or retry failed writes.
+Use `writer_drain_result` to distinguish `.Write_Failed` from `.Refused` and `.Drained`.
+A drain is refused during suspension, reload or close, or if the saver is absent.
 
 If unpublished edits remain at shutdown, build a complete replacement on the worker.
 Call `writer_put_final` to copy it and detach the source under the same mutex.
@@ -163,7 +171,8 @@ Call `writer_close` to join the saver. The caller still owns the detached source
 If the owner reloads the file, stop publishing snapshots. Call `writer_reload_begin` on the queued writer.
 This closes admission without waiting. On the reader worker, call `writer_reload_wait` before opening the file.
 It drops pending text and waits for a write that the saver already authorized.
-After the owner adopts the result, call `writer_reload_end` before publishing again.
+After the owner adopts the result, call `writer_reload_end(adopted = true)` before publishing again.
+This clears the previous baseline's write result. When cancelling a reload, omit `adopted` to keep that result.
 Keep the writer alive through the read. Do not flush the writer during a reload.
 During a reload, `writer_prepare_close` returns false without calling the claim or dropping pending text.
 Retry retirement after `writer_reload_end`.

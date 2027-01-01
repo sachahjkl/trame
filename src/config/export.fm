@@ -16,6 +16,7 @@
 #import "std:strings"
 #import "std:encoding/json"
 #import "std:collections"
+#import "std:memory"
 
 // The formats of export.
 //
@@ -33,203 +34,256 @@
 //     escapes of JSON when it would not read back so (spaces at an end, a control character, `"`, `\`, `;` or `#`).
 Export_Format :: enum u8 { Json, Toml, Ini, Own }
 
-// The preferences as the text of `format`.
+// The preferences as text. An allocation or encoding failure returns an empty string.
 export :: proc(p: ^Prefs, format: Export_Format, all: bool = false, allocator: Allocator = context.allocator) -> string {
-	switch format {
-	case .Own: return own_text(p, all, allocator) or_else ""
-	case .Json: return json_export(p, all, allocator)
-	case .Toml, .Ini: return export_tables(p, all, format, allocator)
-	}
-	return ""
+	return export_complete(p, format, all, allocator) or_else ""
 }
 
 @(private)
-own_text :: proc(p: ^Prefs, all: bool, allocator: Allocator) -> (text: string, complete: bool) {
+own_text :: proc(p: ^Prefs, all: bool, allocator: Allocator) -> (string, bool) {
+	return export_complete(p, .Own, all, allocator)
+}
+
+@(private)
+Export_Item :: struct {
+	name:       string,
+	value:      Value,
+	kind:       Kind,
+	pending:    bool,
+	table, key: string,
+}
+
+@(private)
+export_entry :: proc(e: ^Entry, format: Export_Format, all := false) -> (item: Export_Item, parse, include: bool) {
+	if format != .Own && e.def.hidden do return {}, false, false
+	if all || e.source == .User do return { name = e.def.name, kind = e.def.kind, value = e.value }, false, true
+	if !e.has_user do return {}, false, false
+	kind := Kind.String if format == .Own else e.def.kind
+	return {name = e.def.name, .kind, value = {s = e.user_text}}, format != .Own, true
+}
+
+// parse_value treats an allocation failure as invalid input. Keep that failure distinct from a refused user value.
+@(private)
+export_parse :: proc(d: Def, text: string) -> (value: Value, accepted, complete: bool) {
+	Probe :: struct { backing: Allocator, failed: bool }
+	dispatch :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, location: Source_Place) -> ([]byte, memory.Allocator_Error) {
+		probe        := (^Probe)(data)
+		backing      := transmute(memory.Allocator_Proc) probe.backing.procedure
+		bytes, error := backing(probe.backing.data, mode, size, alignment, old, old_size, location)
+		#partial switch mode {
+		case .Allocate, .Allocate_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+			if error != .None { probe.failed = true }
+		}
+		return bytes, error
+	}
+
+	probe := Probe {backing = context.temp_allocator}
+	push_context (temp_allocator = Allocator { procedure = transmute(rawptr) dispatch, data = &probe }) {
+		parsed, error := parse_value(d, text)
+		return parsed, error == .None, !probe.failed
+	}
+}
+
+@(private)
+export_complete :: proc(p: ^Prefs, format: Export_Format, all: bool, allocator: Allocator) -> (string, bool) {
+	items := collections.array_make(Export_Item, 0, context.temp_allocator)
+	defer collections.destroy(&items)
+
+	for &e in collections.to_slice(&p.entries) {
+		item, parse := export_entry(&e, format, all) or_continue
+		if parse {
+			accepted, complete: bool
+			item.value, accepted, complete = export_parse(e.def, item.value.s)
+			if !complete do return "", false
+			if !accepted do continue
+		}
+		if collections.append(&items, item) != .None do return "", false
+	}
+
+	if format == .Own {
+		for slot in p.pending.entries {
+			if slot.state == .Occupied && slot.value.has[.User] {
+				if collections.append(&items, { name = slot.key, kind = .String, value = { s = slot.value.value[.User] }, pending = true }) != .None do return "", false
+			}
+		}
+	}
+
+	return encode_export(collections.to_slice(&items), format, allocator)
+}
+
+@(private)
+encode_export :: proc(items: []Export_Item, format: Export_Format, allocator: Allocator) -> (text: string, complete: bool) {
 	sb := strings.builder_make(0, allocator)
-	defer { if !complete { strings.destroy(&sb) } }
-	if _, error := strings.builder_write_string(&sb, USER_MAGIC + "\n"); error != .None do return "", false
-	names := sorted_names(p)
-	if len(names) != p.entries.count do return "", false
+	defer if !complete { strings.destroy(&sb) }
 
-	for name in names {
-		e := &p.entries.data[(collections.get(&p.index, name) or_else {})]
-		if all || e.source == .User {
-			value := value_text(e.def, e.value)
-			if value == "" && e.def.kind != .String do return "", false
-			if !own_line(&sb, name, value) do return "", false
-		} else if e.has_user {
-			if !own_line(&sb, name, e.user_text) do return "", false
+	if format == .Toml || format == .Ini {
+		if !encode_tables(&sb, items, format) do return "", false
+	} else {
+		slice.sort_by(items, proc(a, b: Export_Item) -> bool {
+				if a.pending != b.pending do return !a.pending
+				return a.name < b.name
+			})
+		switch format {
+		case .Own: if !encode_own(&sb, items) do return "", false
+		case .Json: if !encode_json(&sb, items) do return "", false
+		case .Toml, .Ini: unreachable()
 		}
-	}
-
-	// values for preferences that are not registered in this run must survive a round trip; sorted, so the same layer
-	// gives the same bytes whatever the map's order
-	waiting := collections.array_make(string, 0, context.temp_allocator)
-
-	for slot in p.pending.entries {
-		if slot.state == .Occupied && slot.value.has[.User] {
-			if collections.append(&waiting, slot.key) != .None do return "", false
-		}
-	}
-
-	slice.sort(collections.to_slice(&waiting))
-
-	for name in collections.to_slice(&waiting) {
-		if !own_line(&sb, name, (collections.get(&p.pending, name) or_else {}).value[.User]) do return "", false
 	}
 
 	return strings.to_string(&sb), true
 }
 
+// Allow a signed decimal i64 or the shortest f64 with exponent and any required fractional suffix.
+@(private = "file") EXPORT_NUMBER_BYTES :: 64
+
 @(private = "file")
-json_export :: proc(p: ^Prefs, all: bool, allocator: Allocator) -> string {
-	sb    := strings.builder_make(0, allocator)
-	w     := json.writer_make(&sb, 2)
-	_      = json.write_object_begin(&w)
-	value := strings.builder_make(0, context.temp_allocator)
+encode_own :: proc(sb: ^strings.Builder, items: []Export_Item) -> bool {
+	if _, error := strings.builder_write_string(sb, USER_MAGIC + "\n"); error != .None do return false
 
-	for it in exported(p, all) {
-		_ = json.write_key(&w, it.name)
-		// (typed writes the Float with its ".0", which the writer's own write_number leaves out)
-		strings.clear(&value)
-		typed(&value, it, .Json)
-		_ = json.write_raw(&w, strings.to_string(&value))
-	}
-
-	_ = json.write_object_end(&w)
-	_ = strings.builder_write_byte(&sb, '\n')
-	return strings.to_string(&sb)
-}
-
-// A preference an export writes, with the value it has in the chosen layer.
-@(private = "file")
-Item :: struct {
-	name:  string,
-	kind:  Kind,
-	value: Value,
-	table: string, // the path of its last group ("": none)
-	key:   string, // what is written before its value in a table
-}
-
-// The settings an export writes, sorted by name (see the head of the file).
-@(private = "file")
-exported :: proc(p: ^Prefs, all: bool) -> []Item {
-	out := collections.array_make(Item, 0, context.temp_allocator)
-
-	for name in sorted_names(p) {
-		e := &p.entries.data[(collections.get(&p.index, name) or_else {})]
-		if e.def.hidden do continue
-		v: Value
-		if all || e.source == .User {
-			v = e.value
-		} else if e.has_user {
-			err: Set_Error
-			v, err = parse_value(e.def, e.user_text)
-			if err != .None do continue // refused in this run: no type to write
-		} else {
-			continue
+	for it in items {
+		buffer: [EXPORT_NUMBER_BYTES]byte
+		text: string
+		switch it.kind {
+		case .Bool: text = "true" if it.value.b else "false"
+		case .Int: text = strconv.format_i64(buffer, it.value.i, 10) or { return false }
+		case .Float: text = strconv.format_f64(buffer, it.value.f, .Shortest, -1) or { return false }
+		case .String: text = it.value.s
 		}
-		path  := path_of(name)
-		table := len(path) > 0 ?path[len(path) - 1]: ""
-		_      = collections.append(&out, Item {.name, kind = e.def.kind, value = v, .table, key = leaf_of(name)})
+		if !own_line(sb, it.name, text) do return false
 	}
 
-	return collections.to_slice(&out)
+	return true
 }
 
-// TOML and INI: the preferences of no group first, then a table per group, in the order of their paths.
 @(private = "file")
-export_tables :: proc(p: ^Prefs, all: bool, format: Export_Format, allocator: Allocator = context.allocator) -> string {
-	sb    := strings.builder_make(0, allocator)
-	items := exported(p, all)
-	if format == .Toml {
-		// a key cannot also be a table: a name that is a group's path goes to the top, whole
-		groups := collections.map_make(string, bool, 0, context.temp_allocator)
+encode_json :: proc(sb: ^strings.Builder, items: []Export_Item) -> bool {
+	writer := json.writer_make(sb, 2)
+	if json.write_object_begin(&writer) != .None do return false
 
-		for it in items { for path in path_of(it.name) { _ = collections.set(&groups, path, true) } }
-
-		for &it in items { if (collections.get(&groups, it.name) or_else {}) { it.table, it.key = "", it.name } }
-	}
-	tables := collections.array_make(string, 0, context.temp_allocator)
-
-	for it in items { if it.table != "" && !slice.contains(collections.to_slice(&tables), it.table) { _ = collections.append(&tables, it.table) } }
-
-	slice.sort(collections.to_slice(&tables))
-
-	for it in items { if it.table == "" { table_line(&sb, it, format) } }
-
-	for table in collections.to_slice(&tables) {
-		if sb.length > 0 { _ = strings.builder_write_byte(&sb, '\n') }
-		_ = strings.builder_write_byte(&sb, '[')
-		if format == .Toml {
-			rest  := table
-			first := true
-
-			for segment in strings.split_iterator(&rest, ".") {
-				if !first { _ = strings.builder_write_byte(&sb, '.') }
-				first = false
-				toml_key(&sb, segment)
-			}
-		} else {
-			_, _ = strings.builder_write_string(&sb, table)
+	for it in items {
+		if json.write_key(&writer, it.name) != .None do return false
+		switch it.kind {
+		case .Bool: if json.write_bool(&writer, it.value.b) != .None do return false
+		case .Int: if json.write_int(&writer, it.value.i) != .None do return false
+		case .String: if json.write_string(&writer, it.value.s) != .None do return false
+		case .Float:
+			buffer: [EXPORT_NUMBER_BYTES]byte
+			number := strings.builder_from_bytes(buffer)
+			if !write_export_float(&number, it.value.f, .Json) do return false
+			if json.write_raw(&writer, strings.to_string(&number)) != .None do return false
 		}
-		_, _ = strings.builder_write_string(&sb, "]\n")
-
-		for it in items { if it.table == table { table_line(&sb, it, format) } }
 	}
 
-	return strings.to_string(&sb)
+	return json.write_object_end(&writer) == .None && strings.builder_write_byte(sb, '\n') == .None
+}
+
+// Sorting by table and then by full name emits the same order as scanning the sorted names for each table.
+@(private = "file")
+encode_tables :: proc(sb: ^strings.Builder, items: []Export_Item, format: Export_Format) -> bool {
+	groups := collections.map_make(string, bool, 0, context.temp_allocator)
+	defer collections.destroy(&groups)
+
+	for &it in items {
+		it.key = leaf_of(it.name)
+		if dot := strings.last_index_byte(it.name, '.'); dot > 0 { it.table = it.name[:dot] }
+		if format != .Toml do continue
+
+		for character, index in transmute([]byte) it.name {
+			if character == '.' && index > 0 && collections.set(&groups, it.name[:index], true) != .None do return false
+		}
+	}
+
+	for &it in items {
+		if collections.has(&groups, it.name) { it.table, it.key = "", it.name }
+	}
+
+	slice.sort_by(items, proc(a, b: Export_Item) -> bool { return a.name < b.name if a.table == b.table else a.table < b.table })
+	table := ""
+
+	for it in items {
+		if table != it.table {
+			table = it.table
+			if !table_heading(sb, table, format) do return false
+		}
+		if !table_line(sb, it, format) do return false
+	}
+
+	return true
 }
 
 @(private = "file")
-table_line :: proc(sb: ^strings.Builder, it: Item, format: Export_Format) {
+table_heading :: proc(sb: ^strings.Builder, table: string, format: Export_Format) -> bool {
+	if sb.length > 0 && strings.builder_write_byte(sb, '\n') != .None do return false
+	if strings.builder_write_byte(sb, '[') != .None do return false
 	if format == .Toml {
-		toml_key(sb, it.key)
-		_, _ = strings.builder_write_string(sb, " = ")
+		rest  := table
+		first := true
+
+		for segment in strings.split_iterator(&rest, ".") {
+			if !first && strings.builder_write_byte(sb, '.') != .None do return false
+			first = false
+			if !toml_key(sb, segment) do return false
+		}
+	} else if _, error := strings.builder_write_string(sb, table); error != .None {
+		return false
+	}
+	_, error := strings.builder_write_string(sb, "]\n")
+	return error == .None
+}
+
+@(private = "file")
+table_line :: proc(sb: ^strings.Builder, it: Export_Item, format: Export_Format) -> bool {
+	if format == .Toml {
+		if !toml_key(sb, it.key) do return false
+		if _, error := strings.builder_write_string(sb, " = "); error != .None do return false
 	} else {
-		_, _ = strings.builder_write_string(sb, it.key)
-		_    = strings.builder_write_byte(sb, '=')
+		if _, error := strings.builder_write_string(sb, it.key); error != .None do return false
+		if strings.builder_write_byte(sb, '=') != .None do return false
 	}
-	typed(sb, it, format)
-	_ = strings.builder_write_byte(sb, '\n')
-}
-
-// A value in the syntax of `format`.
-@(private = "file")
-typed :: proc(sb: ^strings.Builder, it: Item, format: Export_Format) {
 	switch it.kind {
 	case .Bool:
-		_, _ = strings.builder_write_string(sb, it.value.b ?"true": "false")
+		if _, error := strings.builder_write_string(sb, "true" if it.value.b else "false"); error != .None do return false
 	case .Int:
-		_, _ = strings.builder_write_i64(sb, i64(i64(it.value.i)))
+		if _, error := strings.builder_write_i64(sb, it.value.i); error != .None do return false
 	case .Float:
-		s   := float_text(it.value.f)
-		_, _ = strings.builder_write_string(sb, s)
-		// "2" would read back as an integer
-		if format != .Ini && strings.index_any(s, ".eE") < 0 { _, _ = strings.builder_write_string(sb, ".0") }
+		if !write_export_float(sb, it.value.f, format) do return false
 	case .String:
 		if format == .Ini && !ini_needs_quotes(it.value.s) {
-			_, _ = strings.builder_write_string(sb, it.value.s)
-		} else {
-			// tk_json's escapes are also those of TOML's basic strings (DEL included, which TOML refuses raw)
-			_ = json.quote_into(sb, it.value.s)
+			if _, error := strings.builder_write_string(sb, it.value.s); error != .None do return false
+		} else if json.quote_into(sb, it.value.s) != .None {
+			return false
 		}
 	}
+	return strings.builder_write_byte(sb, '\n') == .None
+}
+
+@(private = "file")
+write_export_float :: proc(sb: ^strings.Builder, value: f64, format: Export_Format) -> bool {
+	buffer: [EXPORT_NUMBER_BYTES]byte
+	text := strconv.format_f64(buffer, value, .Shortest, -1) or { return false }
+	if _, error := strings.builder_write_string(sb, text); error != .None do return false
+	// A decimal point or exponent makes this a float in JSON and TOML.
+	if format != .Ini && strings.index_any(text, ".eE") < 0 {
+		_, error := strings.builder_write_string(sb, ".0")
+		return error == .None
+	}
+	return true
 }
 
 // A TOML key: bare when it has only letters, digits, `_` and `-`; quoted else.
 @(private = "file")
-toml_key :: proc(sb: ^strings.Builder, key: string) {
-	bare := len(key) > 0
+toml_key :: proc(sb: ^strings.Builder, key: string) -> bool {
+	if key == "" do return json.quote_into(sb, key) == .None
 
-	for c in transmute([]u8) key {
-		switch c {
+	for character in transmute([]byte) key {
+		switch character {
 		case 'a'..='z', 'A'..='Z', '0'..='9', '_', '-':
-		case: bare = false
+		case: return json.quote_into(sb, key) == .None
 		}
 	}
 
-	if bare { _, _ = strings.builder_write_string(sb, key) } else { _ = json.quote_into(sb, key) }
+	_, error := strings.builder_write_string(sb, key)
+	return error == .None
 }
 
 // Whether an INI value would not read back as it is: spaces at an end (a reader trims them), a control character, a
@@ -273,6 +327,6 @@ own_line :: proc(sb: ^strings.Builder, name, value: string) -> bool {
 // The shortest text that reads back as the same f64 (parse_value), in temp memory.
 @(private)
 float_text :: proc(f: f64) -> string {
-	buf: [64]u8
+	buf: [EXPORT_NUMBER_BYTES]u8
 	return (strings.clone((strconv.format_f64(buf, f, .Shortest, -1) or_else ""), context.temp_allocator) or_else "")
 }

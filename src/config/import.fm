@@ -1,0 +1,361 @@
+#module config
+
+fmt :: #import "std:format"
+#import "std:collections"
+#import "std:memory"
+#import "std:strings"
+
+// Classeur keeps the group paths in one value. A single observer must receive the whole value.
+OWN_IMPORT_ENTRY_BYTES :: 128 * 1024
+
+Own_Import_Status :: enum { Ready, Invalid_Header, Entry_Too_Large, Out_Of_Memory }
+
+Own_Import :: struct {
+	rows:  collections.Array(Import_Row),
+	names: collections.Array(Import_Name),
+	original_text: []byte,
+	allocator:     Allocator,
+	next:   int,
+	ready:  bool,
+	choice: Import_Choice,
+	unreported, notification: int,
+}
+
+@(private)
+Import_Choice_Result :: enum { Unchecked, Match, No_Match }
+
+@(private = "file")
+Import_Choice :: struct {
+	address: uintptr,
+	count, index, offset: int,
+	result: Import_Choice_Result,
+}
+
+@(private = "file")
+Import_Row :: struct {
+	value:      string,
+	name_index: int,
+	line:       int,
+	malformed:  bool,
+}
+
+@(private = "file")
+Import_Name :: struct {
+	name: string,
+	last, capacity, offset: int,
+	original:         Value,
+	original_address: uintptr,
+	original_size:    int,
+	ref: Ref,
+	seen, original_borrowed: bool,
+	reported: bool,
+}
+
+@(private)
+profile_magic :: proc(line: string, source: Source) -> bool {
+	return strings.trim_prefix(line, "\xEF\xBB\xBF") == (POLICY_MAGIC if source == .Policy else USER_MAGIC)
+}
+
+@(private)
+Profile_Line :: enum { Skip, Setting, Malformed }
+
+@(private)
+profile_fields :: proc(line: string) -> (name, value: string, kind: Profile_Line) {
+	if line == "" || line[0] == '#' do return "", "", .Skip
+	tab := strings.index_byte(line, '\t')
+	if tab <= 0 do return "", "", .Malformed
+	return line[:tab], line[tab + 1:], .Setting
+}
+
+// `output` can alias the encoded bytes because decoding never expands a value.
+@(private)
+profile_decode :: proc(encoded: string, output: []byte) -> string {
+	read, write := 0, 0
+
+	for read < len(encoded) {
+		character := encoded[read]
+		read      += 1
+		if character == '\\' && read < len(encoded) {
+			character = encoded[read]
+			read     += 1
+			#partial switch character {
+			case 'n': character = '\n'
+			case 'r': character = '\r'
+			case 't': character = '\t'
+			}
+		}
+		output[write] = character
+		write        += 1
+	}
+
+	return transmute(string) output[:write]
+}
+
+// Prepare on a worker with no registry. The job must keep the mutable file buffer through the last call to apply.
+prepare_own_import :: proc(prepared: ^Own_Import, bytes: []byte, allocator: Allocator) -> (status: Own_Import_Status, bad_line: int) {
+	// Quoting an arbitrary malformed line can otherwise put a whole file into one interface message.
+	diagnostic_bytes :: 512
+	prepared.allocator       = allocator
+	prepared.rows.allocator  = allocator
+	prepared.names.allocator = allocator
+	by_name := collections.map_make(string, int, 0, allocator)
+	defer collections.destroy(&by_name)
+	text := transmute(string) bytes
+	if first, present := strings.lines_iterator(&text); present && !profile_magic(first, .User) do return .Invalid_Header, 1
+	line_number := 1
+
+	for line in strings.lines_iterator(&text) {
+		line_number         += 1
+		name, encoded, kind := profile_fields(line)
+		if kind == .Skip do continue
+		row := Import_Row {line = line_number, malformed = kind == .Malformed}
+		if row.malformed {
+			if len(line) <= diagnostic_bytes { row.value = line }
+		} else {
+			if len(name) > OWN_IMPORT_ENTRY_BYTES do return .Entry_Too_Large, line_number
+			row.value = profile_decode(encoded, transmute([]byte) encoded)
+			if len(row.value) > OWN_IMPORT_ENTRY_BYTES - len(name) do return .Entry_Too_Large, line_number
+
+			index, found := collections.get(&by_name, name)
+			if !found {
+				index = prepared.names.count
+				if collections.append(&prepared.names, Import_Name { .name }) != .None ||
+				collections.set(&by_name, name, index) != .None do return .Out_Of_Memory, line_number
+			}
+			row.name_index = index
+			key         := &prepared.names.data[index]
+			key.last     = prepared.rows.count
+			key.capacity = max(key.capacity, len(row.value))
+		}
+		if collections.append(&prepared.rows, row) != .None do return .Out_Of_Memory, line_number
+	}
+
+	total := 0
+
+	for &key in collections.to_slice(&prepared.names) {
+		key.offset = total
+		total     += key.capacity
+	}
+
+	prepared.original_text = memory.make_slice_non_zeroed(byte, total, allocator) or { return .Out_Of_Memory, 0 }
+	prepared.ready         = true
+	return .Ready, 0
+}
+
+// Dispose before releasing the file buffer. The arrays contain no individually owned strings.
+destroy_own_import :: proc(prepared: ^Own_Import) {
+	collections.destroy(&prepared.rows)
+	collections.destroy(&prepared.names)
+	memory.free(prepared.original_text, prepared.allocator)
+	prepared^ = {}
+}
+
+// The next row's input budget. Empty rows and comments have already been removed.
+own_import_next :: proc(prepared: ^Own_Import) -> (bytes: int, present: bool) {
+	if !prepared.ready || prepared.next >= prepared.rows.count do return 0, false
+	row := prepared.rows.data[prepared.next]
+	if row.malformed do return len(row.value), true
+	key  := &prepared.names.data[row.name_index]
+	cost := len(key.name) + len(row.value)
+	// Any applied row can be the last one if an observer interrupts the import.
+	cost += key.capacity
+	return cost, true
+}
+
+// Check choices without retaining a borrowed choice slice between drains.
+own_import_validate :: proc(prepared: ^Own_Import, p: ^Prefs, bytes, choices: ^int) -> bool {
+	if !prepared.ready || prepared.next >= prepared.rows.count do return false
+	row := prepared.rows.data[prepared.next]
+	if row.malformed do return true
+	key := &prepared.names.data[row.name_index]
+	ref := ref_of(p, key.name)
+	if ref == NO_REF { prepared.choice = {}; return true }
+	definition := &entry(p, ref).def
+	if definition.kind != .String || len(definition.choices) == 0 { prepared.choice = {}; return true }
+
+	list    := definition.choices
+	cursor  := &prepared.choice
+	address := uintptr(raw_data(list))
+	if cursor.address != address || cursor.count != len(list) { cursor^ = { .address, count = len(list) } }
+	if cursor.result != .Unchecked do return true
+
+	for cursor.index < len(list) {
+		if choices^ <= 0 do return false
+		choices^  -= 1
+		candidate := list[cursor.index]
+		if len(candidate) == len(row.value) {
+			count  := min(bytes^, len(candidate) - cursor.offset)
+			end    := cursor.offset + count
+			bytes^ -= count
+			if candidate[cursor.offset:end] == row.value[cursor.offset:end] {
+				if end == len(candidate) {
+					cursor.result = .Match
+					return true
+				}
+				cursor.offset = end
+				return false
+			}
+		}
+		cursor.index += 1
+		cursor.offset = 0
+	}
+
+	cursor.result = .No_Match
+	return true
+}
+
+Own_Import_Generation :: struct {
+	version, mutation, pending_override: u64,
+	registered, pending: int,
+}
+
+// Read on the registry owner. An import may advance this generation before it calls an observer.
+own_import_generation :: proc(p: ^Prefs) -> Own_Import_Generation {
+	return {p.version, p.export_version, p.pending_override_version, p.entries.count, p.pending.count}
+}
+
+@(private)
+Import_Change :: struct {
+	generation:      Own_Import_Generation,
+	original:        ^Import_Name,
+	changed, marked: bool,
+}
+
+@(private)
+mark_own_import_change :: proc(p: ^Prefs, change: ^Import_Change) {
+	if change == nil do return
+	change.generation = own_import_generation(p)
+	change.changed    = own_import_changed(p, change.original)
+	change.marked     = true
+}
+
+Own_Import_Result :: struct {
+	accepted, complete, interrupted: bool,
+	problem, changed: string,
+}
+
+// Apply one row on the owner. `changed` names a net effective change at the last occurrence in the file.
+apply_own_import_row :: proc(prepared: ^Own_Import, p: ^Prefs) -> (result: Own_Import_Result) {
+	if !prepared.ready || prepared.next >= prepared.rows.count do return
+	index := prepared.next
+	row   := prepared.rows.data[index]
+	remaining_bytes, remaining_choices := 0, 0
+	if !own_import_validate(prepared, p, &remaining_bytes, &remaining_choices) do return
+	choice         := prepared.choice.result
+	prepared.choice = {}
+	prepared.next  += 1
+	if row.malformed {
+		problem := fmt.temp("malformed line {:q}", row.value) if row.value != "" else fmt.temp("malformed line {}", row.line)
+		return {complete = problem != "", .problem}
+	}
+
+	key := &prepared.names.data[row.name_index]
+	if !key.seen {
+		key.seen = true
+		key.ref  = ref_of(p, key.name)
+		if key.ref != NO_REF {
+			prepared.unreported += 1
+			key.original         = entry(p, key.ref).value
+			value := key.original.s
+			if len(value) <= key.capacity {
+				buffer := prepared.original_text[key.offset:key.offset + len(value)]
+				_       = copy(buffer, transmute([]byte) value)
+				key.original.s = transmute(string) buffer
+			} else {
+				// An accepted input for this key cannot reproduce the old larger string.
+				key.original_address  = uintptr(raw_data(transmute([]byte) value))
+				key.original_size     = len(value)
+				key.original.s        = ""
+				key.original_borrowed = true
+			}
+		}
+	}
+	ok     := true
+	change := Import_Change {generation = own_import_generation(p), original = key}
+	error  := set_text(p, key.name, row.value, .User, edit = true, keep_invalid = true, complete = &ok, import_change = &change, choice = choice)
+	result.interrupted = own_import_generation(p) != change.generation
+	if result.interrupted || index == key.last {
+		changed := change.changed if change.marked else own_import_changed(p, key)
+		if changed { result.changed = key.name }
+		if key.ref != NO_REF && !key.reported {
+			key.reported         = true
+			prepared.unreported -= 1
+		}
+	}
+	result.complete = ok
+	if !ok do return
+	result.accepted = error == .None || error == .Unknown
+	if !result.accepted {
+		result.problem  = profile_error(len(key.name), error)
+		result.complete = result.problem != ""
+	}
+	return
+}
+
+// An interrupted import can owe notifications for changes to names with later occurrences.
+own_import_unreported :: proc(prepared: ^Own_Import) -> bool { return prepared.unreported != 0 }
+
+// Consume one name within the notification budget. An empty name means no effective change.
+own_import_notify_next :: proc(prepared: ^Own_Import, p: ^Prefs, bytes: ^int, allow_large: bool) -> (name: string, advanced: bool) {
+	if !own_import_unreported(prepared) do return "", false
+	key := &prepared.names.data[prepared.notification]
+	if key.reported || key.ref == NO_REF {
+		prepared.notification += 1
+		return "", true
+	}
+	cost := len(key.name) + key.capacity
+	if cost > bytes^ && !allow_large do return "", false
+	bytes^ -= cost
+	prepared.notification += 1
+	prepared.unreported   -= 1
+	key.reported = true
+	return key.name if own_import_changed(p, key) else "", true
+}
+
+@(private = "file")
+own_import_changed :: proc(p: ^Prefs, key: ^Import_Name) -> bool {
+	if key.ref == NO_REF || ref_of(p, key.name) != key.ref do return false
+	current := entry(p, key.ref)
+	switch current.def.kind {
+	case .Bool: return key.original.b != current.value.b
+	case .Int: return key.original.i != current.value.i
+	case .Float: return transmute(u64) key.original.f != transmute(u64) current.value.f
+	case .String:
+		if key.original_borrowed {
+			return key.original_size != len(current.value.s) || key.original_address != uintptr(raw_data(transmute([]byte) current.value.s))
+		}
+		return key.original.s != current.value.s
+	}
+	return false
+}
+
+// Validation uses the ordinary parser. Keep temporary allocation errors out of the refused-value path.
+@(private)
+profile_parse_value :: proc(definition: Def, text: string, choice: Import_Choice_Result = Import_Choice_Result.Unchecked) -> (Value, Set_Error, bool) {
+	if choice == .No_Match do return {}, .Not_A_Choice, true
+	definition := definition
+	if choice == .Match { definition.choices = nil }
+	Probe :: struct { backing: Allocator, failed: bool }
+	dispatch :: proc(data: rawptr, mode: memory.Allocator_Mode, size, alignment: int, old: rawptr, old_size: int, place: Source_Place) -> ([]byte, memory.Allocator_Error) {
+		probe        := (^Probe)(data)
+		backing      := transmute(memory.Allocator_Proc) probe.backing.procedure
+		bytes, error := backing(probe.backing.data, mode, size, alignment, old, old_size, place)
+		#partial switch mode {
+		case .Allocate, .Allocate_Non_Zeroed, .Resize, .Resize_Non_Zeroed:
+			if error != .None { probe.failed = true }
+		}
+		return bytes, error
+	}
+
+	probe := Probe {backing = context.temp_allocator}
+	push_context (temp_allocator = Allocator { procedure = transmute(rawptr) dispatch, data = &probe }) {
+		value, error := parse_value(definition, text)
+		return value, error, !probe.failed
+	}
+}
+
+// Use the same refused-value diagnostic in synchronous and manual loads.
+@(private)
+profile_error :: proc(name_length: int, error: Set_Error) -> string {
+	return fmt.temp("[len={}]: {}", name_length, set_error_text(error))
+}

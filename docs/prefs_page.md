@@ -321,10 +321,20 @@ writes the file off the loop.
 
 **Export…** asks for a file (`ui.file_dialog`), then writes the user's settings (what differs from
 the defaults) in the format of its extension: JSON (as the `settings.json` of Zed or VS Code), TOML, INI, or the
-program's own (`.txt`: `config.export` with `.Own`). The text is made on the interface's thread, a task writes it. **Import…**
-reads a file of the program's own format (a task reads it, `config.load_text` sets its values as the user's): settings
-carried from another machine. `Page_Options.changed` hears of each value that changed; the loop's writer saves them. JSON,
-TOML and INI are written only.
+program's own (`.txt`: `config.export` with `.Own`). The interface captures the user layer in small batches. Workers sort,
+encode and write it. If the registry changes before capture finishes or encoding fails, the export preserves the old
+file. Closing the window discards an incomplete capture. **Import…**
+reads the program's own format. A worker prepares the whole file before the first edit. If a name and its decoded value
+exceed 128 KiB together, the import reports the line and applies nothing. There is no separate limit on the combined
+size of all settings. JSON, TOML and INI are export only.
+
+Call `prefs_page.leave` before hiding the page. A late file choice cannot start an import or export after the page
+leaves, is destroyed, or moves to another registry or window State. An export write already accepted can finish.
+
+The interface applies up to 16 lines and 32 KiB per build, including the space needed to check the previous values.
+A larger entry uses a build by itself. The registry notifies its observers in file order. If a setting appears more than
+once, `Page_Options.changed` compares its final value with the value before its first line and reports one net change.
+A new import, a reload or closure stops the remaining lines. Applied edits stay in the registry and the writer saves them.
 
 ```formula
 prefs_page.export_to(&page, path, prefs_page.export_format_of(path))   // what the dialog's answer does
@@ -335,6 +345,11 @@ text := config.export(&prefs, .Toml)
 `export_format_of(path, chosen = .Json)` is the format of a file's extension (`config.Export_Format`: `Json`, `Toml`, `Ini`,
 `Own`), else `chosen`. The page must have been built once: its tasks answer to the state it is built in. What came of
 it shows at the sidebar's foot.
+
+The `config.export_capture_*` procedures support this transfer. Start a capture with `export_capture_begin` on the owner
+thread. Call `export_capture_step` there and send each `.More` batch to `export_capture_collect` on a worker. Wait for that
+worker before the next step. After `.Ready`, call `export_capture_encode` on a worker and write only a complete result,
+which can be empty in TOML and INI. After failure or completion, call `export_capture_destroy`.
 
 ## Themes of the user's own
 

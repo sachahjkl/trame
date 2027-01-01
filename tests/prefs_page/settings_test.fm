@@ -8,10 +8,14 @@
 fmt :: #import "std:format"
 #import "std:os"
 #import "std:strings"
+#import "std:sync"
 #import "std:testing"
+time :: #import "std:temporal"
 config :: #import "trame:config"
 #import "trame:fsx"
 prefs_page :: #import "trame:prefs_page"
+#import "trame:tasks"
+#import "trame:testkit"
 #import "trame:testkit/session"
 #import "trame:ui"
 #import "std:collections"
@@ -285,9 +289,7 @@ the_themes_file_is_made_and_read :: proc(t: ^testing.T) {
 // Export writes the user's settings as JSON; our own format, imported, gives them back.
 @(test)
 export_and_import :: proc(t: ^testing.T) {
-	dir, err := os.make_directory_temp("", "tk_prefs_export_*", context.temp_allocator)
-	testing.expect(t, err == .None, "a temporary folder")
-	defer fsx.remove_tree(dir)
+	dir := testkit.temp_folder(t, "prefs-export")
 	c: Common
 	defer common_end(&c)
 	s := common_start(t, &c)
@@ -297,9 +299,10 @@ export_and_import :: proc(t: ^testing.T) {
 	testing.expect_value(t, prefs_page.export_format_of(json), config.Export_Format.Json)
 	testing.expect_value(t, prefs_page.export_format_of(own), config.Export_Format.Own)
 	prefs_page.export_to(&c.page, json, .Json)
-	session.wait_until(s, json, proc(s: ^session.Session, path: string) -> bool { return os.exists(path) }, "the JSON file")
-	data, ok := fsx.read_all(json, context.temp_allocator)
-	testing.expect(t, ok && strings.contains(string(data), `"appearance.density": 0.8`), string(data))
+	session.wait_until(s, &c, proc(s: ^session.Session, c: ^Common) -> bool { return strings.has_prefix(c.page.note, "Exported") }, "the JSON file")
+	data := testkit.read_fixture(t, json)
+	defer memory.free(data, os.heap_allocator())
+	testing.expect(t, strings.contains(string(data), `"appearance.density": 0.8`), string(data))
 	prefs_page.export_to(&c.page, own, .Own)
 	session.wait_until(s, &c, proc(s: ^session.Session, c: ^Common) -> bool { return strings.has_prefix(c.page.note, "Exported") && strings.contains(c.page.note, "settings.txt") }, "our own file")
 	config.reset(&c.prefs, "appearance.density")
@@ -308,6 +311,338 @@ export_and_import :: proc(t: ^testing.T) {
 	session.wait_until(s, &c, proc(s: ^session.Session, c: ^Common) -> bool { return config.float_of(&c.prefs, "appearance.density") == 0.8 }, "the import")
 	testing.expect_value(t, ui.density(s.state), f32(0.8))
 	testing.expect(t, strings.has_prefix(c.page.note, "Imported"), c.page.note)
+}
+
+@(private = "file")
+export_reply :: proc(t: ^testing.T, state: ^ui.State, wake: ^sync.Sema, drain := true) -> bool {
+	reply_timeout :: 5 * time.Second // Allow for worker scheduling on a loaded test host.
+	start := time.monotonic_now()
+
+	for {
+		stats := ui.post_stats(state)
+		if stats.posted > stats.run do break
+		left := reply_timeout - time.monotonic_since(start)
+		if !testing.expect(t, left > 0 && sync.sema_wait_with_timeout(wake, left), "an export reply") do return false
+	}
+
+	return !drain || testing.expect(t, ui.drain_posts(state, 1) == 1, "one export reply")
+}
+
+@(test)
+manual_export_refuses_a_mixed_user_layer :: proc(t: ^testing.T) {
+	reply_limit :: 4 // A one-row capture must detect the change within a few replies.
+	dir  := testkit.temp_folder(t, "prefs-capture")
+	path := fmt.temp("{}/settings.txt", dir)
+	if !write_export_fixture(t, path) do return
+	prefs := config.prefs_make()
+	defer config.prefs_destroy(&prefs)
+	state: ui.State
+	wake: sync.Sema
+	export_test_state(&state, &wake)
+	defer ui.destroy(&state)
+	page := prefs_page.Page {prefs = &prefs, state = &state}
+	defer prefs_page.destroy(&page)
+	_ = config.set_from_string(&prefs, "pending.setting", "before", .User)
+	prefs_page.export_to(&page, path, .Own)
+	// A baseline load changes the user layer without a writer or an effective-value change.
+	_, _ = config.load_text(&prefs, "wbprefs 1\npending.setting\tafter\n", .User, "fixture")
+
+	if !export_wait(t, &page, &wake, reply_limit) do return
+
+	testing.expect(t, page.note_bad && strings.has_prefix(page.note, "Cannot export settings"), page.note)
+	data := testkit.read_fixture(t, path)
+	defer memory.free(data, os.heap_allocator())
+	testing.expect_value(t, string(data), "old")
+}
+
+@(private = "file")
+export_wait :: proc(t: ^testing.T, page: ^prefs_page.Page, wake: ^sync.Sema, limit: int) -> bool {
+	for _ in 0..<limit {
+		if page.note != "" do return true
+		if !export_reply(t, page.state, wake) do return false
+	}
+
+	return testing.expect(t, page.note != "", "the export completed within the reply limit")
+}
+
+@(private = "file")
+export_test_state :: proc(state: ^ui.State, wake: ^sync.Sema) {
+	ui.post_configure(state)
+	ui.set_post_wake(state, proc(data: rawptr) { sync.sema_post((^sync.Sema)(data)) }, wake)
+	_ = ui.chores()
+}
+
+@(private = "file")
+write_export_fixture :: proc(t: ^testing.T, path: string) -> bool {
+	Write :: struct { path: string, ok: bool }
+	write := Write {.path}
+	return testkit.run_worker(t, proc(data: rawptr) {
+			write   := (^Write)(data)
+			write.ok = fsx.write_atomic(write.path, transmute([]byte) string("old"))
+		}, &write) && testing.expect(t, write.ok, "the previous export exists")
+}
+
+@(private = "file")
+export_drain :: proc(t: ^testing.T, state: ^ui.State) -> bool {
+	drain_limit :: 64 // Bound the chains of replies from large or overlapping captures.
+	posts_per_drain :: 64 // Let one drain consume replies from several destinations.
+	worker_timeout :: 5 * time.Second // Allow workers to finish under load.
+
+	for _ in 0..<drain_limit {
+		if !testing.expect(t, tasks.wait_rest(ui.chores(), worker_timeout), "export workers rested") do return false
+		if ui.drain_posts(state, posts_per_drain) == 0 do return true
+	}
+
+	return testing.expect(t, false, "exports completed within the drain limit")
+}
+
+@(test)
+manual_export_batches_large_profiles_in_every_format :: proc(t: ^testing.T) {
+	value_repeats :: 17000 // Split escaped text and the choice comparison across batches.
+	long_name_bytes :: 40000 // Split the name itself across batches.
+	group_count :: 256 // Span several batches of registered names.
+	reply_limit :: 256 // Allow separate replies for name, value and choice fragments.
+	dir   := testkit.temp_folder(t, "prefs-large-export")
+	prefs := config.prefs_make()
+	defer config.prefs_destroy(&prefs)
+	state: ui.State
+	wake: sync.Sema
+	export_test_state(&state, &wake)
+	defer ui.destroy(&state)
+	page := prefs_page.Page {prefs = &prefs, state = &state}
+	defer prefs_page.destroy(&page)
+	long_value  := strings.repeat("abc#\t", value_repeats, context.temp_allocator) or_else ""
+	long_choice := strings.concatenate([]string {long_value[:len(long_value) - 1], "x"}, context.temp_allocator) or_else ""
+	long_name   := strings.repeat("z", long_name_bytes, context.temp_allocator) or_else ""
+	choices     := ["current", long_choice, long_value]
+	defs := []config.Def {
+		{name = "visible", kind = .String, choices = choices[:]},
+		{name = "refused", kind = .String, choices = []string {"accepted"}},
+		{name = "masked.number", kind = .Int},
+		{name = "hidden", kind = .String, hidden = true},
+		{name = long_name, kind = .String},
+	}
+	config.register(&prefs, defs)
+	_ = config.set_from_string(&prefs, "visible", "current", .Policy)
+	_ = config.set_from_string(&prefs, "visible", long_value, .User)
+	_ = config.set_user_text(&prefs, "refused", "other")
+	_ = config.set_from_string(&prefs, "masked.number", "1", .Command_Line)
+	_ = config.set_from_string(&prefs, "masked.number", "1_024", .User)
+	_ = config.set_from_string(&prefs, "hidden", "hidden text", .User)
+	_ = config.set_from_string(&prefs, long_name, "value after split name", .User)
+	_ = config.set_from_string(&prefs, "unknown", long_value, .User)
+
+	for i in 0..<group_count {
+		name := fmt.temp("many.group{}.value", group_count - 1 - i)
+		config.register(&prefs, []config.Def {{.name, kind = .Int}})
+		_ = config.set_int(&prefs, name, i64(i))
+	}
+
+	for format in ([]config.Export_Format { .Own, .Json, .Toml, .Ini }) {
+		path := fmt.temp("{}/settings-{}", dir, int(format))
+		memory.free(page.note)
+		page.note = ""
+		prefs_page.export_to(&page, path, format)
+		if !export_reply(t, &state, &wake) do return
+		testing.expect_value(t, page.note, "")
+		testing.expect(t, !os.exists(path), "the first batch cannot write the destination")
+		if !export_wait(t, &page, &wake, reply_limit) do return
+		testing.expect(t, !page.note_bad, page.note)
+		data := testkit.read_fixture(t, path)
+		defer memory.free(data, os.heap_allocator())
+		want := config.export(&prefs, format, allocator = context.temp_allocator)
+		testing.expect(t, len(data) != 0 && string(data) == want, "the capture and synchronous export produce the same bytes")
+		testing.expect(t, strings.contains(string(data), long_name), "the last name fragment was not lost")
+		if format == .Own {
+			testing.expect(t, strings.contains(string(data), "refused\tother\n"), "the refused value survives Own")
+			testing.expect(t, strings.contains(string(data), "hidden\thidden text\n"), "hidden state survives Own")
+			testing.expect(t, strings.contains(string(data), "unknown\t"), "the unknown user value survives Own")
+		} else {
+			testing.expect(t, strings.contains(string(data), "visible"), "a valid masked choice survives")
+			testing.expect(t, !strings.contains(string(data), "refused"), "a refused value is absent")
+			testing.expect(t, !strings.contains(string(data), "hidden text"), "hidden state is absent")
+			testing.expect(t, !strings.contains(string(data), "unknown"), "pending values are absent")
+		}
+	}
+}
+
+@(test)
+manual_export_last_request_wins_for_one_path :: proc(t: ^testing.T) {
+	value_repeats :: 24000 // Keep the first capture incomplete when the second request arrives.
+	dir   := testkit.temp_folder(t, "prefs-export-order")
+	path  := fmt.temp("{}/settings", dir)
+	prefs := config.prefs_make()
+	defer config.prefs_destroy(&prefs)
+	state: ui.State
+	wake: sync.Sema
+	export_test_state(&state, &wake)
+	defer ui.destroy(&state)
+	page := prefs_page.Page {prefs = &prefs, state = &state}
+	defer prefs_page.destroy(&page)
+	value := strings.repeat("value", value_repeats, context.temp_allocator) or_else ""
+	_      = config.set_from_string(&prefs, "unknown", value, .User)
+	prefs_page.export_to(&page, path, .Own)
+	prefs_page.export_to(&page, path, .Json)
+	if !export_drain(t, &state) do return
+	testing.expect(t, !page.note_bad && strings.has_prefix(page.note, "Exported to"), page.note)
+	data := testkit.read_fixture(t, path)
+	defer memory.free(data, os.heap_allocator())
+	testing.expect_value(t, string(data), config.export(&prefs, .Json, allocator = context.temp_allocator))
+}
+
+@(test)
+manual_export_serializes_admitted_writes_to_one_path :: proc(t: ^testing.T) {
+	initial_repeats :: 6000 // Make the initial value span two capture batches.
+	handoff_replies :: 2 // Drain both batches while the write gate is held.
+	dir  := testkit.temp_folder(t, "prefs-export-gate")
+	path := fmt.temp("{}/settings", dir)
+	if !write_export_fixture(t, path) do return
+	prefs := config.prefs_make()
+	defer config.prefs_destroy(&prefs)
+	config.register(&prefs, []config.Def {{name = "visible", kind = .String}})
+	initial := strings.repeat("old", initial_repeats, context.temp_allocator) or_else ""
+	_        = config.set_from_string(&prefs, "visible", initial, .User)
+	state: ui.State
+	wake: sync.Sema
+	export_test_state(&state, &wake)
+	defer ui.destroy(&state)
+	page := prefs_page.Page {prefs = &prefs, state = &state}
+	defer prefs_page.destroy(&page)
+	prefs_page.export_to(&page, path, .Own)
+	destination := page.export_destinations
+	if !testing.expect(t, destination != nil) do return
+	{
+		// Hold the gate across the first handoff and the second request.
+		sync.mutex_lock(&destination.write)
+		defer sync.mutex_unlock(&destination.write)
+
+		for _ in 0..<handoff_replies {
+			if !export_reply(t, &state, &wake) do return
+		}
+
+		_ = config.set_from_string(&prefs, "visible", "latest", .User)
+		prefs_page.export_to(&page, path, .Json)
+		if !testing.expect(t, page.export_destinations == destination) do return
+		if !export_reply(t, &state, &wake) do return
+		before := testkit.read_fixture(t, path)
+		defer memory.free(before, os.heap_allocator())
+		testing.expect_value(t, string(before), "old")
+	}
+	if !export_drain(t, &state) do return
+	testing.expect(t, page.export_destinations == nil, "the page released the destination")
+	testing.expect(t, !page.note_bad && strings.has_prefix(page.note, "Exported to"), page.note)
+	data := testkit.read_fixture(t, path)
+	defer memory.free(data, os.heap_allocator())
+	testing.expect_value(t, string(data), config.export(&prefs, .Json, allocator = context.temp_allocator))
+}
+
+@(test)
+manual_export_distinct_paths_keep_the_latest_failure_note :: proc(t: ^testing.T) {
+	value_repeats :: 24000 // Keep the first export busy across multiple batches while the later request fails.
+	dir   := testkit.temp_folder(t, "prefs-export-note")
+	path  := fmt.temp("{}/settings", dir)
+	prefs := config.prefs_make()
+	defer config.prefs_destroy(&prefs)
+	state: ui.State
+	wake: sync.Sema
+	export_test_state(&state, &wake)
+	defer ui.destroy(&state)
+	page := prefs_page.Page {prefs = &prefs, state = &state}
+	defer prefs_page.destroy(&page)
+	value := strings.repeat("value", value_repeats, context.temp_allocator) or_else ""
+	_      = config.set_from_string(&prefs, "unknown", value, .User)
+	prefs_page.export_to(&page, path, .Own)
+	prefs_page.export_to(&page, dir, .Json)
+	if !export_drain(t, &state) do return
+	testing.expect(t, page.note_bad && strings.has_prefix(page.note, "Cannot export settings"), page.note)
+	data := testkit.read_fixture(t, path)
+	defer memory.free(data, os.heap_allocator())
+	testing.expect_value(t, string(data), config.export(&prefs, .Own, allocator = context.temp_allocator))
+}
+
+@(test)
+manual_export_admitted_write_survives_page_destruction :: proc(t: ^testing.T) {
+	dir   := testkit.temp_folder(t, "prefs-export-admitted")
+	path  := fmt.temp("{}/settings.json", dir)
+	prefs := config.prefs_make()
+	state: ui.State
+	wake: sync.Sema
+	export_test_state(&state, &wake)
+	defer ui.destroy(&state)
+	page := prefs_page.Page {prefs = &prefs, state = &state}
+	defer prefs_page.destroy(&page)
+	want := config.export(&prefs, .Json, allocator = context.temp_allocator)
+	prefs_page.export_to(&page, path, .Json)
+	prefs_page.destroy(&page)
+	config.prefs_destroy(&prefs)
+	page.state = &state
+	if !export_reply(t, &state, &wake) do return
+	testing.expect_value(t, page.note, "")
+	data := testkit.read_fixture(t, path)
+	defer memory.free(data, os.heap_allocator())
+	testing.expect_value(t, string(data), want)
+}
+
+@(test)
+manual_export_closure_discards_the_capture :: proc(t: ^testing.T) {
+	value_repeats :: 24000 // Ensure another capture reply is pending when the queue closes.
+	dir  := testkit.temp_folder(t, "prefs-closed-export")
+	path := fmt.temp("{}/settings.txt", dir)
+	if !write_export_fixture(t, path) do return
+	prefs := config.prefs_make()
+	defer config.prefs_destroy(&prefs)
+	state: ui.State
+	wake: sync.Sema
+	export_test_state(&state, &wake)
+	defer ui.destroy(&state)
+	page := prefs_page.Page {prefs = &prefs, state = &state}
+	defer prefs_page.destroy(&page)
+	value := strings.repeat("value", value_repeats, context.temp_allocator) or_else ""
+	_      = config.set_from_string(&prefs, "unknown", value, .User)
+	prefs_page.export_to(&page, path, .Own)
+	if !export_reply(t, &state, &wake) do return
+	// Leave the second reply queued so closure discards it on the interface thread.
+	if page.note == "" && !export_reply(t, &state, &wake, drain = false) do return
+	ui.post_close(&state)
+	testing.expect(t, ui.post_discard_closed(&state))
+	data := testkit.read_fixture(t, path)
+	defer memory.free(data, os.heap_allocator())
+	testing.expect(t, string(data) == "old", "closing during capture preserves the destination")
+}
+
+@(test)
+manual_export_reports_refusal_and_writes_complete_empty_documents :: proc(t: ^testing.T) {
+	reply_limit :: 4 // Empty documents need only a few replies to report the write result.
+	dir   := testkit.temp_folder(t, "prefs-refused-export")
+	prefs := config.prefs_make()
+	defer config.prefs_destroy(&prefs)
+	state: ui.State
+	wake: sync.Sema
+	export_test_state(&state, &wake)
+	defer ui.destroy(&state)
+	page := prefs_page.Page {prefs = &prefs, state = &state}
+	defer prefs_page.destroy(&page)
+	path := fmt.temp("{}/settings.toml", dir)
+	if !write_export_fixture(t, path) do return
+	prefs_page.export_to(&page, path, .Toml)
+	if !export_wait(t, &page, &wake, reply_limit) do return
+	testing.expect(t, !page.note_bad, page.note)
+	data := testkit.read_fixture(t, path)
+	defer memory.free(data, os.heap_allocator())
+	testing.expect(t, len(data) == 0, "an empty TOML export can replace the old document")
+
+	memory.free(page.note)
+	page.note = ""
+	prefs_page.export_to(&page, dir, .Ini)
+	if !export_wait(t, &page, &wake, reply_limit) do return
+	testing.expect(t, page.note_bad && strings.has_prefix(page.note, "Cannot export settings"), page.note)
+	testing.expect(t, os.exists(path), "a refused replacement preserves the destination directory")
+
+	ui.post_close(&state)
+	prefs_page.export_to(&page, path, .Own)
+	testing.expect(t, page.note_bad && strings.contains(page.note, "settings.toml"), page.note)
+	prefs_page.import_from(&page, path)
+	testing.expect(t, page.note_bad && strings.has_prefix(page.note, "Cannot read"), page.note)
 }
 
 // docs/settings.md names every standard preference.

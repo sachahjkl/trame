@@ -96,10 +96,12 @@ The Designer checks for updates on request or follows the automatic check prefer
 on the same unchannelled feed. Both startup and preference changes use the same policy. A frame reads the published
 status and can change the policy while the update worker holds its mutex.
 Bind the running chore pool before the first publication. The reserved wake can pass a full regular queue.
-The interface publishes changed preferences directly to the shared writer. The saver writes accepted snapshots even
-when no other event needs a frame. If publication refuses the last version, the shutdown worker writes it.
+The interface publishes changed preferences directly to the shared writer. The writer holds a native wake target
+until it stops. A failed write or a new chance to publish wakes an idle Designer. If publication refuses the last
+version, the shutdown worker writes it. A missing destination prevents a restart with unsaved preferences.
 
-After the last frame, detach DevTools, cancel pending delivery and close native panel ownership on macOS. Pump native
+After the last frame, leave Settings while its callbacks still own the registry. Withdraw every host before
+detaching DevTools and cancelling pending delivery. The host owns native panel retirement on macOS. Pump native
 events while the worker stops updates, drains DevTools, writes preferences and waits for window retirement.
 For the standalone app, stop the updater before draining its chore pool. The window retirement worker finishes the
 persistence batch detached from the file pickers.

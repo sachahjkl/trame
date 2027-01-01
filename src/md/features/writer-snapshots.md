@@ -27,6 +27,8 @@ this gate when it authorizes a write. A write that obtained authorization before
 The reload worker discards pending and staged text, waits for that write, and then reads the file. The
 producer reopens admission after it adopts the read and records the new baseline. A reload does not use
 flush: flush would write the text the reload must discard.
+Adoption clears the old generation's write result before reopening admission. Cancellation keeps it.
+An earlier failure must not make close rewrite the newly read baseline.
 
 ### Preference generations
 
@@ -48,11 +50,28 @@ Only the saver sorts and encodes that mirror. A full queue or a short buffer kee
 and revision for retry. The saver grows one shared buffer for oversized batches. Flush includes
 accepted batches. Close can supersede them with one complete export.
 
+The interface can already be idle or hidden when a refused batch becomes ready. Record a retry
+request only after a full queue, a short buffer or contention for the shared buffer. Give every
+request a token so servicing an earlier request cannot consume a later one. The saver polls
+capacity and grows the buffer. After a successful check, it signals one normal interface turn.
+An allocation failure sends no signal. Only another real publication attempt can request another
+allocation. A normal accepted write sends no wake signal. The separate save callback still runs.
+
+The source's pending check only observes accepted work. Flush and close can call it without
+servicing retry requests. Only the saver services requests. It calls external signals outside
+the mutex. An unconsumed write failure sends one signal, even if later writes also fail.
+The writer retains a wake target until the saver joins. The desktop adapter retains the native
+wake target without borrowing the window or asking the interface to poll.
+
 During reload, keep the old queue for cancellation. Mark edits by reload number, even for
 names already awaiting publication. After the write barrier, the reader prepares a separate
 mirror and the candidates for change notification. Adoption replays only concurrent edits,
 keeps observer IDs and swaps the mirror before reopening admission. The reader can then
 destroy the previous registry and its journal. The new file alone does not request a write.
+The read barrier waits for a signal that the saver already authorized. Adoption drops old
+retry requests and failure notifications. On cancellation, rearm a request only if the saver
+already signalled it and the producer still needs to publish it. Its signal can have arrived
+while admission was closed. A failed allocation sends no signal and cancellation does not retry it.
 
 Local edits already own their text. Validate every edited name before transferring any ownership.
 For an unchanged schema, exchange values with the old registry and let its worker free displaced
@@ -76,9 +95,21 @@ removes the user value even if a command-line or policy value now decides the se
 
 The shutdown worker stops the saver and joins it once. It checks the last write result and any
 work the saver left behind. The interface can consume error notifications at any time without
-changing that result. A successful retry supersedes an earlier failure. If writes are suspended,
-leave the file alone and report pending work as unsaved. Closing a fresh profile with no edits
-does not create a file.
+changing that result. If the latest version was not accepted, close submits a complete export
+without draining older work first. Otherwise, drain before deciding whether to retry: a newer
+accepted write can supersede an earlier failure. When the drain reports a failed write, submit
+the latest version once and return the final result. An invalid mirror needs a complete export.
+Verification only drains and compares; it never retries a write. A drain that refuses access
+does not authorize a retry. If reload is still active, keep admission closed at shutdown.
+Closing a fresh profile with no edits does not create a file.
+
+The saver can report a successful write before it releases the payload. This gives Wren the
+exact persisted preference bytes without a second export or a read on the interface thread.
+The callback runs outside the mutex and in write order, including for final writes and retries.
+It borrows the payload only for the call. It does not use the preference registry or the
+interface. The saver never calls it after the join.
+The saver still owns the write until the callback returns. The callback must not flush,
+drain, stop, reload or otherwise wait for that writer.
 
 A retirement claim can succeed while writes are suspended. A successful claim seals admission.
 If it drops a pending snapshot, close reports unsaved work, as it does for a snapshot the saver

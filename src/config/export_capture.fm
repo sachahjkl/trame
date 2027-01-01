@@ -1,0 +1,195 @@
+#module config
+
+#import "std:collections"
+#import "std:memory"
+#import "std:strings"
+
+// Bound both sparse map scans and copies of long values. Either limit ends the current interface batch.
+@(private) EXPORT_BATCH_NAMES :: 64
+@(private) EXPORT_BATCH_BYTES :: 16 * 1024
+
+// The cursor borrows only identity, never values across replies. Text and row offsets use flat backing buffers.
+Export_Capture :: struct {
+	origin: uintptr,
+	version, reload, mutation: u64,
+	registered_count, pending_count, pending_slots: int,
+	pending_storage: uintptr,
+	format:       Export_Format,
+	slot, offset: int,
+	choice, choice_offset: int,
+	choice_checked:        bool,
+	ready:       bool,
+	batch:       [EXPORT_BATCH_NAMES]Export_Row,
+	batch_count: int,
+	bytes:       [EXPORT_BATCH_BYTES]byte,
+	byte_count:  int,
+	rows:        collections.Array(Export_Row),
+	text:        strings.Builder,
+}
+
+@(private)
+Export_Row :: struct {
+	offset, name_length, text_length: int,
+	kind: Kind,
+	b:    bool,
+	i:    i64,
+	f:    f64,
+	pending, parse: bool,
+	bounded:        bool,
+	minimum, maximum: f64,
+	value_kind:       Value_Kind,
+	unit: Unit,
+}
+
+// Call on the registry's owner. `allocator` owns the buffers that the worker grows.
+export_capture_begin :: proc(p: ^Prefs, format: Export_Format, allocator: Allocator, capture: ^Export_Capture) {
+	capture.origin   = uintptr(p)
+	capture.version  = p.version
+	capture.reload   = p.reload
+	capture.mutation = p.export_version
+	capture.registered_count = p.entries.count
+	capture.pending_count    = p.pending.count
+	capture.pending_slots    = len(p.pending.entries)
+	capture.pending_storage  = uintptr(raw_data(p.pending.entries))
+	capture.format         = format
+	capture.rows.allocator = allocator
+	capture.text.allocator = allocator
+}
+
+Export_Capture_Status :: enum { More, Ready, Changed }
+
+// Call on the registry's owner after the previous batch returns. No source pointer enters the worker's buffers.
+// Ready means all staged data has already returned from a worker and the registry still matches.
+export_capture_step :: proc(c: ^Export_Capture, p: ^Prefs) -> Export_Capture_Status {
+	c.ready = false
+	if p == nil || c.origin != uintptr(p) || c.version != p.version || c.reload != p.reload ||
+	c.mutation != p.export_version || c.registered_count != p.entries.count || c.pending_count != p.pending.count ||
+	c.pending_slots != len(p.pending.entries) || c.pending_storage != uintptr(raw_data(p.pending.entries)) do return .Changed
+
+	if c.batch_count != 0 || c.byte_count != 0 do return .More
+
+	total := c.registered_count
+	if c.format == .Own { total += c.pending_slots }
+	if c.slot == total {
+		c.ready = true
+		return .Ready
+	}
+
+	compared := 0
+
+	for _ in 0..<EXPORT_BATCH_NAMES {
+		if c.slot == total || c.byte_count + compared == len(c.bytes) do break
+		item: Export_Item
+		def: Def
+		parse, include: bool
+		if c.slot < c.registered_count {
+			entry := &p.entries.data[c.slot]
+			item, parse, include = export_entry(entry, c.format)
+			if parse { def = entry.def }
+		} else {
+			slot   := &p.pending.entries[c.slot - c.registered_count]
+			include = slot.state == .Occupied && slot.value.has[.User]
+			if include { item = { name = slot.key, kind = .String, value = { s = slot.value.value[.User] }, pending = true } }
+		}
+
+		if include && parse && item.kind == .String && len(def.choices) != 0 && !c.choice_checked {
+			// A choice and its value can both be longer than a batch.
+			choice := def.choices[c.choice]
+			if len(choice) == len(item.value.s) {
+				count    := min(len(c.bytes) - c.byte_count - compared, len(choice) - c.choice_offset)
+				end      := c.choice_offset + count
+				compared += count
+				if choice[c.choice_offset:end] == item.value.s[c.choice_offset:end] {
+					c.choice_offset = end
+					if end != len(choice) do break
+					c.choice_checked = true
+				}
+			}
+			if !c.choice_checked {
+				c.choice       += 1
+				c.choice_offset = 0
+				if c.choice < len(def.choices) do continue
+				include = false
+			}
+		}
+
+		if include {
+			name_length := len(item.name)
+			text_length := len(item.value.s)
+			limit       := len(c.bytes) - compared
+			if !export_capture_copy(c, item.name, 0, limit) || !export_capture_copy(c, item.value.s, name_length, limit) do break
+			row := Export_Row {
+				offset = c.text.length + c.byte_count - c.offset, .name_length, .text_length, kind = item.kind,
+				b = item.value.b, i = item.value.i, f = item.value.f, pending = item.pending, .parse,
+				bounded = def.bounded, minimum = def.min, maximum = def.max, value_kind = def.value_kind, unit = def.unit,
+			}
+			c.batch[c.batch_count] = row
+			c.batch_count         += 1
+		}
+		c.slot += 1
+		c.offset, c.choice, c.choice_offset, c.choice_checked = 0, 0, 0, false
+	}
+
+	return .More
+}
+
+@(private = "file")
+export_capture_copy :: proc(c: ^Export_Capture, text: string, start, limit: int) -> bool {
+	offset := c.offset - start
+	if offset >= len(text) do return true
+	count := min(len(text) - offset, limit - c.byte_count)
+	_      = copy(c.bytes[c.byte_count:c.byte_count + count], transmute([]byte) text[offset:offset + count])
+	c.byte_count += count
+	c.offset     += count
+	return offset + count == len(text)
+}
+
+// Run on a worker. False invalidates this capture and its buffers.
+export_capture_collect :: proc(c: ^Export_Capture) -> bool {
+	if c.origin == 0 do return false
+	if _, error := strings.builder_write_bytes(&c.text, c.bytes[:c.byte_count]); error != .None {
+		c.origin, c.ready = 0, false
+		return false
+	}
+	if collections.append_slice(&c.rows, c.batch[:c.batch_count]) != .None {
+		c.origin, c.ready = 0, false
+		return false
+	}
+	c.batch_count, c.byte_count = 0, 0
+	return true
+}
+
+// Run on a worker after Ready. True also permits empty INI and TOML documents.
+export_capture_encode :: proc(c: ^Export_Capture, allocator: Allocator) -> (string, bool) {
+	if !c.ready do return "", false
+	items := memory.make_slice_non_zeroed(Export_Item, c.rows.count, context.temp_allocator) or { return "", false }
+	defer memory.free(items, context.temp_allocator)
+	text  := strings.to_string(&c.text)
+	count := 0
+
+	for row in collections.to_slice(&c.rows) {
+		name_end := row.offset + row.name_length
+		item := Export_Item {
+			name = text[row.offset:name_end], kind = row.kind, pending = row.pending,
+			value = {b = row.b, i = row.i, f = row.f, s = text[name_end:name_end + row.text_length]},
+		}
+		if row.parse {
+			def := Def {kind = row.kind, bounded = row.bounded, min = row.minimum, max = row.maximum, value_kind = row.value_kind, unit = row.unit}
+			accepted, complete: bool
+			item.value, accepted, complete = export_parse(def, item.value.s)
+			if !complete do return "", false
+			if !accepted do continue
+		}
+		items[count] = item
+		count       += 1
+	}
+
+	return encode_export(items[:count], c.format, allocator)
+}
+
+// Disposal can run after a worker refusal or window closure. No per-row destruction is necessary.
+export_capture_destroy :: proc(c: ^Export_Capture) {
+	collections.destroy(&c.rows)
+	strings.destroy(&c.text)
+	c^ = {}
+}

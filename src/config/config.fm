@@ -109,6 +109,9 @@ Prefs :: struct {
 	observers:     collections.Array(Observer),
 	next_observer: int,
 	version:       u64, // bumped on every change
+	export_version: u64, // includes changes that only affect the captured user layer
+	import_request: u64, // latest manual import in this registry generation
+	pending_override_version: u64, // pending policy and command-line changes do not enter the user journal
 	// bumped on every change of the user's layer that its file does not have: a change under a higher layer counts,
 	// reading a file does not. A program keeps the value it last wrote (export) and saves when it differs, so a
 	// write done on another thread needs no flag that the loop and the writer would share.
@@ -335,75 +338,104 @@ set_user_text :: proc(p: ^Prefs, name, text: string) -> Set_Error {
 	return set_text(p, name, text, .User, edit = true, keep_invalid = true)
 }
 
-@(private = "file")
-set_text :: proc(p: ^Prefs, name, text: string, source: Source, edit: bool, keep_invalid := false) -> Set_Error {
+@(private)
+set_text :: proc(p: ^Prefs, name, text: string, source: Source, edit: bool, keep_invalid := false, complete: ^bool = nil, import_change: ^Import_Change = nil, choice: Import_Choice_Result = Import_Choice_Result.Unchecked) -> Set_Error {
 	user_edit := edit && source == .User
 	i := collections.get(&p.index, name) or {
-		// not registered (yet): remember it per layer, it applies when the definition arrives
-		if source != .Default {
-			pv, had := collections.get(&p.pending, name)
-			if pv.has[source] && pv.value[source] == text do return .Unknown
-			if !had {
-				pv.name = strings.clone(name, p.allocator) or_else ""
-				_       = collections.set(&p.pending, pv.name, pv)
-				reserve_changes(p)
+		if source == .Default do return .Unknown
+		pending := collections.get_ptr(&p.pending, name)
+		if pending != nil && pending.has[source] && pending.value[source] == text do return .Unknown
+		copied := strings.clone(text, p.allocator) or { return text_allocation_error(complete) }
+		if pending == nil {
+			if p.tracking && collections.array_reserve(&p.changed_names, p.entries.count + p.pending.count + 1) != .None {
+				memory.free(copied, p.allocator)
+				return text_allocation_error(complete)
 			}
-			copy := strings.clone(text, p.allocator) or_else ""
-			memory.free(pv.value[source], p.allocator)
-			pv.value[source] = copy
-			pv.has[source]   = true
-			if source == .User { record_change(p, pv.name, &pv.change, mark_edit = user_edit) }
-			_ = collections.set(&p.pending, name, pv)
-			if user_edit { notify(p, pv.name, effective = false, user_edit = true) }
+			key := strings.clone(name, p.allocator) or {
+				memory.free(copied, p.allocator)
+				return text_allocation_error(complete)
+			}
+			if collections.set(&p.pending, key, Pending { name = key }) != .None {
+				memory.free(key, p.allocator)
+				memory.free(copied, p.allocator)
+				return text_allocation_error(complete)
+			}
+			pending = collections.get_ptr(&p.pending, key)
 		}
+		memory.free(pending.value[source], p.allocator)
+		pending.value[source] = copied
+		pending.has[source]   = true
+		if source == .User { record_change(p, pending.name, &pending.change, mark_edit = user_edit) }
+		else { p.pending_override_version += 1 }
+		mark_own_import_change(p, import_change)
+		if user_edit { notify(p, name, effective = false, user_edit = true, stable = complete != nil) }
 		return .Unknown
 	}
 	e := &p.entries.data[i]
-	v := parse_value(e.def, text) or err {
+	value: Value
+	error: Set_Error
+	if complete != nil {
+		parsed: bool
+		value, error, parsed = profile_parse_value(e.def, text, choice)
+		if !parsed do return text_allocation_error(complete)
+	} else {
+		value, error = parse_value(e.def, text)
+	}
+	if error != .None {
 		if source == .User && keep_invalid {
 			// A refused value under an active user value does not change the exported value.
 			edited := user_edit && e.source != .User
-			if keep_user_text(p, e, text, mark_edit = edited) && edited {
-				notify(p, e.def.name, effective = false, user_edit = true)
+			if keep_user_text(p, e, text, mark_edit = edited, complete = complete) {
+				mark_own_import_change(p, import_change)
+				if edited { notify(p, e.def.name, effective = false, user_edit = true) }
 			}
 		}
-		return err
+		return error
 	}
 	if source == .Default || source < e.source {
-		// a higher layer decides for this run: the user's value is kept for the profile file
-		if source == .User {
-			changed := keep_user_text(p, e, text, mark_edit = user_edit)
-			if changed && user_edit { notify(p, e.def.name, effective = false, user_edit = true) }
+		if source == .User && keep_user_text(p, e, text, mark_edit = user_edit, complete = complete) {
+			mark_own_import_change(p, import_change)
+			if user_edit { notify(p, e.def.name, effective = false, user_edit = true) }
 		}
 		return .Locked
 	}
 	if source > .User && e.source == .User {
-		_ = keep_user_text(p, e, value_text(e.def, e.value), mark_edit = false)
+		old := value_text(e.def, e.value)
+		if old == "" && e.def.kind != .String do return text_allocation_error(complete)
+		_ = keep_user_text(p, e, old, mark_edit = false, complete = complete)
+		if complete != nil && !complete^ do return .Bad_Type
 	}
-	if assign(p, i, v, source, mark_edit = user_edit) {
+	if assign(p, i, value, source, mark_edit = user_edit, complete = complete) {
+		mark_own_import_change(p, import_change)
 		notify(p, e.def.name, user_edit = user_edit)
 	}
 	return .None
 }
 
+@(private = "file")
+text_allocation_error :: proc(complete: ^bool) -> Set_Error {
+	if complete != nil { complete^ = false }
+	return .Bad_Type
+}
+
 @(private)
-keep_user_text :: proc(p: ^Prefs, e: ^Entry, text: string, mark_edit := true) -> bool {
+keep_user_text :: proc(p: ^Prefs, e: ^Entry, text: string, mark_edit := true, complete: ^bool = nil) -> bool {
 	if e.has_user && e.user_text == text do return false
-	s := (strings.clone(text, p.allocator) or_else "")
+	copied := strings.clone(text, p.allocator) or { _ = text_allocation_error(complete); return false }
 	memory.free(e.user_text, p.allocator)
-	e.user_text, e.has_user = s, true
+	e.user_text, e.has_user = copied, true
 	record_change(p, e.def.name, &e.change, mark_edit)
 	return true
 }
 
 @(private)
-assign :: proc(p: ^Prefs, i: int, v: Value, source: Source, mark_edit := true) -> bool {
+assign :: proc(p: ^Prefs, i: int, v: Value, source: Source, mark_edit := true, complete: ^bool = nil) -> bool {
 	e := &p.entries.data[i]
 	if e.source == source && e.value.b == v.b && e.value.i == v.i && e.value.f == v.f && e.value.s == v.s do return false
-	new_s := (strings.clone(v.s, p.allocator) or_else "")
+	new_text := strings.clone(v.s, p.allocator) or { _ = text_allocation_error(complete); return false }
 	memory.free(e.value.s, p.allocator)
 	e.value, e.source = v, source
-	e.value.s         = new_s
+	e.value.s         = new_text
 	p.version        += 1
 	record_change(p, e.def.name, &e.change, mark_edit)
 	return true
@@ -528,35 +560,37 @@ bind :: proc(
 }
 
 @(private)
-notify :: proc(p: ^Prefs, name: string, effective := true, user_edit := false) {
+notify :: proc(p: ^Prefs, name: string, effective := true, user_edit := false, stable := false) {
 	if user_edit { p.user_version += 1 }
 	if p.observers.count == 0 || (!effective && !user_edit) do return
-	// A callback can add or remove observers. Capture both groups before calling either.
-	ids := collections.array_make(int, 0, context.temp_allocator)
-
-	for edits in ([2]bool { true, false }) {
-		if !(user_edit if edits else effective) do continue
-
-		for o in collections.to_slice(&p.observers) {
-			if o.user_edits == edits && strings.has_prefix(name, o.prefix) { _ = collections.append(&ids, o.id) }
-		}
-	}
-
-	if ids.count == 0 do return
-
-	// Registering a pending name frees its key during the callback.
 	callback_name := name
-	if user_edit && !effective && !collections.has(&p.index, name) {
+	// Registering a pending name frees its key during the callback.
+	if !stable && user_edit && !effective && !collections.has(&p.index, name) {
 		callback_name = strings.clone(name, context.temp_allocator) or { return }
 	}
+	last := p.next_observer
 
-	for id in collections.to_slice(&ids) {
-		for o in collections.to_slice(&p.observers) {
-			if o.id == id { o.fn(o.user, callback_name, p); break }
+	for edits in [true, false] {
+		if !(user_edit if edits else effective) do continue
+		index := 0
+
+		for index < p.observers.count {
+			observer := p.observers.data[index]
+			if observer.id > last do break
+			if observer.user_edits != edits || !strings.has_prefix(callback_name, observer.prefix) {
+				index += 1
+				continue
+			}
+			observer.fn(observer.user, callback_name, p)
+			// Removals can move the next observer. New observers have IDs beyond the watermark.
+			index = min(index, p.observers.count)
+
+			for index > 0 && p.observers.data[index - 1].id >= observer.id { index -= 1 }
+
+			if index < p.observers.count && p.observers.data[index].id == observer.id { index += 1 }
 		}
 	}
 }
-
 ////////////////////////////////
 // Layers: command line, profile file, policy file
 
@@ -633,22 +667,32 @@ load_text :: proc(p: ^Prefs, text: string, source: Source, origin: string = "", 
 	for line in strings.lines_iterator(&text) {
 		if first {
 			first = false
-			// a byte-order mark (a file saved by Notepad) is not part of the magic
-			magic := strings.trim_prefix(line, "\xEF\xBB\xBF")
-			if magic == (source == .Policy ?POLICY_MAGIC: USER_MAGIC) do continue
+			if profile_magic(line, source) do continue
 			_ = collections.append(&problems, fmt.temp("{}: not a preference file", origin != "" ?origin: "the text"))
 			return
 		}
-		if line == "" || line[0] == '#' do continue
-		tab := strings.index_byte(line, '\t')
-		if tab <= 0 { _ = collections.append(&problems, fmt.temp("malformed line {:q}", line)); continue }
-		name, value := line[:tab], unescape(line[tab + 1:])
-		e := set_text(p, name, value, source, edit = change, keep_invalid = true)
+		name, encoded, kind := profile_fields(line)
+		switch kind {
+		case .Skip: continue
+		case .Malformed: _ = collections.append(&problems, fmt.temp("malformed line {:q}", line)); continue
+		case .Setting:
+		}
+		value := encoded
+		if strings.index_byte(encoded, '\\') >= 0 {
+			buffer := memory.make_slice_non_zeroed(byte, len(encoded), context.temp_allocator) or {
+				_ = collections.append(&problems, "cannot allocate preference text")
+				return
+			}
+			value = profile_decode(encoded, buffer)
+		}
+		complete := true
+		e        := set_text(p, name, value, source, edit = change, keep_invalid = true, complete = &complete)
+		if !complete { _ = collections.append(&problems, "cannot allocate preference text"); return }
 		switch e {
 		case .None: applied += 1
 		case .Unknown: applied += 1 // not registered yet: kept, applied when the definition arrives
 		case .Locked, .Bad_Type, .Out_Of_Range, .Not_A_Choice:
-			_ = collections.append(&problems, fmt.temp("{}: {}", fmt.to_string("[len={}]", len(name)), set_error_text(e)))
+			_ = collections.append(&problems, profile_error(len(name), e))
 		}
 	}
 
@@ -693,25 +737,4 @@ user_text :: proc(p: ^Prefs, name: string, allocator: Allocator = context.temp_a
 entry_user_text :: proc(def: Def, value: Value, source: Source, text: string, present: bool) -> (string, bool) {
 	if source == .User do return value_text(def, value), true
 	return text if present else "", present
-}
-
-@(private)
-unescape :: proc(s: string) -> string {
-	sb := strings.builder_make(0, context.temp_allocator)
-
-	for i := 0; i < len(s); i += 1 {
-		if s[i] == '\\' && i + 1 < len(s) {
-			i += 1
-			switch s[i] {
-			case 'n': _ = strings.builder_write_byte(&sb, '\n')
-			case 'r': _ = strings.builder_write_byte(&sb, '\r')
-			case 't': _ = strings.builder_write_byte(&sb, '\t')
-			case: _ = strings.builder_write_byte(&sb, s[i])
-			}
-			continue
-		}
-		_ = strings.builder_write_byte(&sb, s[i])
-	}
-
-	return strings.to_string(&sb)
 }

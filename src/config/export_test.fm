@@ -7,6 +7,7 @@ fmt :: #import "std:format"
 #import "std:testing"
 #import "../fsx"
 #import "std:collections"
+#import "std:memory"
 
 // Every kind, strings a format must escape, floats that print in few digits only when printed with care, a name that
 // is also a group's path, and the program's state.
@@ -204,4 +205,117 @@ contains_line :: proc(text, line: string) -> bool {
 	for l in strings.lines_iterator(&rest) { if l == line do return true }
 
 	return false
+}
+
+@(test)
+export_allocation_failure_never_returns_partial_text :: proc(t: ^testing.T) {
+	value_repeats :: 128 // Escaping this value needs multiple output buffer growths.
+	max_arena_bytes :: 16 * 1024 // Also try an arena large enough for a complete document.
+	// Try no storage, then sample increasing capacities that can fail at different allocations.
+	arena_capacities :: [0, 64, 128, 256, 512, 1024, 4096, max_arena_bytes]
+	p: Prefs
+	export_prefs(&p)
+	defer prefs_destroy(&p)
+	long := strings.repeat(AWKWARD, value_repeats, context.temp_allocator) or_else ""
+	set_from_string(&p, "general.name", long, .User)
+	set_from_string(&p, "num.big", "1_024", .User)
+	set_from_string(&p, "num.big", "2", .Policy)
+	storage: [max_arena_bytes]byte
+
+	for format in ([]Export_Format { .Own, .Json, .Toml, .Ini }) {
+		want := export(&p, format, allocator = context.temp_allocator)
+
+		for capacity in arena_capacities {
+			arena := memory.arena_make(storage[:capacity])
+			text  := export(&p, format, allocator = memory.fixed_arena_allocator(&arena))
+			testing.expectf(t, text == "" || text == want, "format {} returned partial text with {} output bytes", int(format), capacity)
+		}
+
+		arena  := memory.arena_make(nil)
+		output := context.temp_allocator
+		push_context (temp_allocator = memory.fixed_arena_allocator(&arena)) {
+			testing.expect_value(t, export(&p, format, allocator = output), "")
+		}
+	}
+}
+
+@(test)
+export_distinguishes_an_unavailable_parser_from_a_refused_value :: proc(t: ^testing.T) {
+	def := Def {kind = .Float, value_kind = .Duration}
+	_, accepted, complete := export_parse(def, "1,5 s")
+	testing.expect(t, accepted && complete)
+	_, accepted, complete = export_parse(def, "invalid")
+	testing.expect(t, !accepted && complete)
+	arena := memory.arena_make(nil)
+	push_context (temp_allocator = memory.fixed_arena_allocator(&arena)) {
+		_, _, complete = export_parse(def, "1,5 s")
+		testing.expect(t, !complete, "the decimal conversion could not allocate")
+	}
+}
+
+@(test)
+export_capture_refuses_an_incomplete_batch :: proc(t: ^testing.T) {
+	short_arena_bytes :: 128 // Some storage is available, but not enough to collect the batch.
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	_ = set_user_text(&p, "pending", "text")
+	storage: [short_arena_bytes]byte
+
+	for capacity in [0, len(storage)] {
+		capture: Export_Capture
+		defer export_capture_destroy(&capture)
+		arena := memory.arena_make(storage[:capacity])
+		export_capture_begin(&p, .Own, memory.fixed_arena_allocator(&arena), &capture)
+		testing.expect_value(t, export_capture_step(&capture, &p), Export_Capture_Status.More)
+		testing.expect(t, !export_capture_collect(&capture), "the worker could not store the batch")
+		_, complete := export_capture_encode(&capture, context.temp_allocator)
+		testing.expect(t, !complete, "the encoder must refuse an incomplete capture")
+		testing.expect_value(t, export_capture_step(&capture, &p), Export_Capture_Status.Changed)
+	}
+}
+
+@(test)
+export_capture_can_restart_after_destruction :: proc(t: ^testing.T) {
+	value_repeats :: 10000 // Leave part of the value uncaptured when the capture is destroyed.
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	register(&p, []Def {{name = "visible", kind = .String}})
+	long := strings.repeat("abc", value_repeats, context.temp_allocator) or_else ""
+	_     = set_user_text(&p, "visible", long)
+	capture: Export_Capture
+	defer export_capture_destroy(&capture)
+	export_capture_begin(&p, .Own, context.temp_allocator, &capture)
+	testing.expect_value(t, export_capture_step(&capture, &p), Export_Capture_Status.More)
+	if !testing.expect(t, export_capture_collect(&capture)) do return
+	testing.expect_value(t, export_capture_step(&capture, &p), Export_Capture_Status.More)
+	export_capture_destroy(&capture)
+
+	// The second restart must also discard state from a completed capture.
+	for value in ["new", "newest"] {
+		_ = set_user_text(&p, "visible", value)
+		export_capture_begin(&p, .Json, context.temp_allocator, &capture)
+		_, early := export_capture_encode(&capture, context.temp_allocator)
+		testing.expect(t, !early, "a fresh capture has no complete document")
+		testing.expect_value(t, export_capture_step(&capture, &p), Export_Capture_Status.More)
+		if !testing.expect(t, export_capture_collect(&capture)) do return
+		testing.expect_value(t, export_capture_step(&capture, &p), Export_Capture_Status.Ready)
+		text, complete := export_capture_encode(&capture, context.temp_allocator)
+		testing.expect(t, complete)
+		testing.expect_value(t, text, export(&p, .Json, allocator = context.temp_allocator))
+		export_capture_destroy(&capture)
+	}
+}
+
+@(test)
+export_capture_rejects_late_registration :: proc(t: ^testing.T) {
+	p := prefs_make()
+	defer prefs_destroy(&p)
+	_ = set_user_text(&p, "waiting", "refused as an integer")
+	capture: Export_Capture
+	defer export_capture_destroy(&capture)
+	export_capture_begin(&p, .Own, context.temp_allocator, &capture)
+	testing.expect_value(t, export_capture_step(&capture, &p), Export_Capture_Status.More)
+	testing.expect(t, export_capture_collect(&capture))
+	register(&p, []Def {{name = "waiting", kind = .Int}})
+	testing.expect_value(t, export_capture_step(&capture, &p), Export_Capture_Status.Changed)
 }

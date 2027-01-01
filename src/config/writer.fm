@@ -7,30 +7,72 @@ store :: #import "../store"
 
 // One producer and one saver per registry generation. Keep the writer at a stable address.
 User_Writer :: struct {
-	file:    store.Writer,
-	version: u64, // last accepted user_version, or the version read at startup
-	open:    bool,
-	failed:  Atomic(bool),
-	journal: ^Journal,
-	reload:  u64,
+	file:         store.Writer,
+	version:      u64, // last accepted user_version, or the version read at startup
+	open:         bool,
+	failed:       Atomic(bool),
+	journal:      ^Journal,
+	reload:       u64,
+	on_saved:     proc(user: rawptr, text: string),
+	saved_user:   rawptr,
+	save_called:  bool,
+	wake_bound:   Atomic(bool),
+	wake_signal:  proc(user: rawptr),
+	wake_user:    rawptr,
+	wake_release: proc(user: rawptr),
 }
 
 // Start on the loading worker after reading the file. The initial mirror does not trigger a write.
+// The saver calls `on_saved` outside its mutex with bytes borrowed only for the call.
+// The callback must not use Prefs or the interface. Keep `user` valid until stop returns.
+// The callback must not flush, drain, stop, reload or otherwise wait for this writer.
 @(contract = "blocking")
-user_writer_start :: proc(wr: ^User_Writer, p: ^Prefs, path: string) {
+user_writer_start :: proc(wr: ^User_Writer, p: ^Prefs, path: string, on_saved: proc(user: rawptr, text: string) = nil, user: rawptr = nil) {
 	wr.version, wr.open = p.user_version, path != ""
 	if !wr.open do return
 	wr.journal = journal_start(p)
 	if wr.journal == nil { wr.failed.store(true, .Release); return }
-	store.writer_open(&wr.file, path, on_failed = proc(user: rawptr, path: string) { (^User_Writer)(user).failed.store(true, .Release) },
-		user = wr, allocator = os.heap_allocator(), source = {pending = journal_pending, take = journal_take})
+	wr.on_saved, wr.saved_user = on_saved, user
+	forward_saved: store.Saved_Proc
+	if on_saved != nil {
+		forward_saved = proc(user: rawptr, text: string) {
+			wr := (^User_Writer)(user)
+			wr.on_saved(wr.saved_user, text)
+		}
+	}
+	store.writer_open(&wr.file, path, on_failed = writer_failed, user = wr, allocator = os.heap_allocator(),
+		source = {pending = journal_pending, take = journal_take, poll_ready = journal_poll_ready, on_ready = writer_signal},
+		on_saved = forward_saved)
 	if wr.file.saver.thread == nil { wr.failed.store(true, .Release) }
+}
+
+// Bind once after start, before the first save. On success the writer owns user until stop.
+@(nonblocking)
+user_writer_set_wake :: proc(wr: ^User_Writer, signal: proc(user: rawptr), user: rawptr, release: proc(user: rawptr) = nil) -> bool {
+	if wr == nil || wr.file.saver.thread == nil || wr.save_called || signal == nil || wr.wake_bound.load(.Relaxed) do return false
+	wr.wake_signal, wr.wake_user, wr.wake_release = signal, user, release
+	wr.wake_bound.store(true, .Release)
+	return true
+}
+
+@(private)
+writer_signal :: proc(user: rawptr) {
+	wr := (^User_Writer)(user)
+	if wr.wake_bound.load(.Acquire) { wr.wake_signal(wr.wake_user) }
+}
+
+@(private)
+writer_failed :: proc(user: rawptr, _: string) {
+	wr := (^User_Writer)(user)
+	if !wr.failed.exchange(true, .Acq_Rel) { writer_signal(wr) }
 }
 
 // Offer changed names once per frame. A refusal keeps the changes and version for retry.
 @(nonblocking)
 user_writer_save :: proc(wr: ^User_Writer, p: ^Prefs) {
-	if !wr.open || p.user_version == wr.version || wr.file.saver.thread == nil || wr.file.saver.reloading.load(.Acquire) do return
+	if !wr.open do return
+	wr.save_called = true
+	if p.user_version == wr.version || wr.file.saver.thread == nil || wr.file.saver.reloading.load(.Acquire) do return
 	if publish_changes(wr.journal, p) { wr.version = p.user_version }
 }
 
@@ -48,17 +90,26 @@ user_writer_verify :: proc(wr: ^User_Writer) -> bool {
 	return read && string(actual) == strings.to_string(&expected)
 }
 
-// Finish or cancel any reload first. On the closing worker, replace unaccepted batches
-// with a complete authoritative export. Flush alone only covers accepted batches.
+// Stop on the closing worker after the reload reader has returned. Keep an active reload's
+// admission closed. Replace unaccepted batches with a complete export or retry a failed write once.
+@(contract = "blocking")
 user_writer_stop :: proc(wr: ^User_Writer, p: ^Prefs) -> bool {
 	if !wr.open do return true
 	ok := wr.file.saver.thread != nil
-	if wr.file.saver.reloading.load(.Acquire) { user_writer_reload_cancel(wr) }
-	if ok && (p.user_version != wr.version || wr.journal.invalid.load(.Acquire)) {
-		text, complete := own_text(p, false, context.temp_allocator)
-		ok = complete && store.writer_put_final(&wr.file, transmute([]byte) text)
+	if ok && !wr.file.saver.reloading.load(.Acquire) {
+		needs_export := p.user_version != wr.version || wr.journal.invalid.load(.Acquire)
+		retry        := !needs_export && store.writer_drain_result(&wr.file) == .Write_Failed
+		if needs_export || retry && wr.journal.invalid.load(.Acquire) {
+			text, complete := own_text(p, false, context.temp_allocator)
+			ok = complete && store.writer_put_final(&wr.file, transmute([]byte) text)
+		} else if retry {
+			text := strings.builder_make(0, context.temp_allocator)
+			defer strings.destroy(&text)
+			ok = mirror_encode(wr.journal, &text) && store.writer_put_final(&wr.file, text.buffer[:text.length])
+		}
 	}
 	ok = store.writer_close(&wr.file) && ok
+	if wr.wake_release != nil { wr.wake_release(wr.wake_user) }
 	journal_destroy(wr.journal)
 	clear_changes(p)
 	p.tracking = false

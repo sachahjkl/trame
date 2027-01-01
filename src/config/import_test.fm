@@ -1,0 +1,77 @@
+#module config
+
+#import "std:memory"
+#import "std:strings"
+#import "std:testing"
+
+@(test)
+own_import_preparation_rejects_an_oversize_name_or_decoded_value :: proc(t: ^testing.T) {
+	for name in [true, false] {
+		large := strings.repeat("x", OWN_IMPORT_ENTRY_BYTES, context.temp_allocator) or_else ""
+		row   := strings.concatenate([]string { large, "\tv\n" }, context.temp_allocator) or_else "" if name else
+		strings.concatenate([]string {"n\t", large, "\n"}, context.temp_allocator) or_else ""
+		text := strings.concatenate([]string {"wbprefs 1\nfirst\tok\n", row}, context.temp_allocator) or_else ""
+		document: Own_Import
+		defer destroy_own_import(&document)
+		status, line := prepare_own_import(&document, transmute([]byte) text, context.temp_allocator)
+		testing.expect_value(t, status, Own_Import_Status.Entry_Too_Large)
+		testing.expect_value(t, line, 3)
+		_, ready := own_import_next(&document)
+		testing.expect(t, !ready, "no part of the refused document is available to apply")
+	}
+}
+
+@(test)
+own_import_allocation_failure_does_not_store_empty_text :: proc(t: ^testing.T) {
+	test_text := "wbprefs 1\nexample\tnew\nunknown\tvalue\n"
+	text      := strings.clone(test_text, context.temp_allocator) or_else ""
+	document: Own_Import
+	defer destroy_own_import(&document)
+	status, _ := prepare_own_import(&document, transmute([]byte) text, context.temp_allocator)
+	if !testing.expect(t, status == .Ready) do return
+	prefs := prefs_make()
+	defer prefs_destroy(&prefs)
+	register(&prefs, []Def {{name = "example", kind = .String}})
+	_ = set_user_text(&prefs, "example", "old")
+	allocator := prefs.allocator
+	defer prefs.allocator = allocator
+	arena := memory.arena_make(nil)
+	prefs.allocator = memory.fixed_arena_allocator(&arena)
+	result         := apply_own_import_row(&document, &prefs)
+	testing.expect(t, !result.complete)
+	testing.expect_value(t, user_text(&prefs, "example") or_else "", "old")
+	result = apply_own_import_row(&document, &prefs)
+	testing.expect(t, !result.complete)
+	_, known := user_text(&prefs, "unknown")
+	testing.expect(t, !known)
+}
+
+@(test)
+own_import_choice_validation_keeps_the_value_kind_and_refusals :: proc(t: ^testing.T) {
+	text := strings.clone("wbprefs 1\ncolor\tred\ncolor\t#0f0\ncolor\t#123\n", context.temp_allocator) or_else ""
+	document: Own_Import
+	defer destroy_own_import(&document)
+	status, _ := prepare_own_import(&document, transmute([]byte) text, context.temp_allocator)
+	if !testing.expect(t, status == .Ready) do return
+	prefs := prefs_make()
+	defer prefs_destroy(&prefs)
+	register(&prefs, []Def {{name = "color", kind = .String, value_kind = .Color, choices = []string {"red", "#0f0"}}})
+
+	for error in ([]Set_Error { .Bad_Type, .None, .Not_A_Choice }) {
+		ready := false
+
+		for _ in 0..<4 {
+			bytes, choices := 2, 1
+			ready = own_import_validate(&document, &prefs, &bytes, &choices)
+			if ready do break
+		}
+
+		if !testing.expect(t, ready) do return
+		result := apply_own_import_row(&document, &prefs)
+		testing.expect(t, result.complete && result.accepted == (error == .None))
+		if error != .None { testing.expect(t, strings.contains(result.problem, set_error_text(error)), result.problem) }
+	}
+
+	testing.expect_value(t, string_of(&prefs, "color"), "#0f0")
+	testing.expect_value(t, entry(&prefs, ref_of(&prefs, "color")).user_text, "#123")
+}
