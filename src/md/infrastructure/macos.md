@@ -11,6 +11,8 @@ tracing so that instrumentation cannot change the timing of the first frame.
 Check the shell's home directory at creation, after transfer and when starting in a requested folder.
 Both Macs confirmed the transferred shell and stopped at the previous-pane shortcut. Test the actual
 Command-Option-Return binding through the window queue. Control-Option-Return belongs to the terminal.
+Select the window's UI state before invoking its input filter. The filter reads the palette state
+outside a build. A zero-initialized app stops before either shortcut reaches its destination.
 Keep both orders of the model update and the command reply, and require the shell witness for each.
 Never print a terminal buffer or environment value. Keep the original time limit and cleanup checks.
 Only the application's own workflow can qualify the disk image for publication.
