@@ -57,14 +57,20 @@ The person's explicit choice wins over the theme, and the theme wins over the pr
 
 ## Single-line field padding
 
-The general text inset leaves a tall field crowded at both ends. A single-line field uses 0.6 em of its own font
-on each side. Resolve this default on the box so drawing, pointer hits, selection and scrolling share one origin.
+The general text inset leaves a tall field crowded at both ends. A single-line field requests 0.6 em of its own font
+on each side. This gives a 20 px field font a 12 px inset, twice the previous 6 px in the reported layout.
 Keep the dense inset and explicit padding, including zero. A style must record that choice because its value can
 equal the general inset. The font metrics still centre the line vertically, independent of the horizontal inset.
 Text-sized boxes use one inset for both axes. Preserve the inherited vertical inset when changing the horizontal one.
 
-The layout places a suffix or button inside the border. The text uses the outer edge as its origin. Include the
-border once in the space reserved for these children so the caret stops one inset before the first child.
+The layout places a suffix or button inside the border. Reserve that room before fitting the horizontal insets.
+In a narrow field, reduce the insets before taking space from the text. A suffix without a button uses the fitted inset
+at the trailing edge too. The target text width is eight logical pixels, the previous minimum for scrolling.
+If the field cannot meet that target, use the actual space. Never extend the text viewport under a child.
+
+Drawing, pointer hits, selection and scrolling share the fitted text origin and the same bounds.
+The right inset normally leaves room for the caret. If the inset is too small, stop scrolling the caret one caret width
+before the clip edge, with room for pixel rounding. Keep the requested style and the field's height on the box.
 
 ## Layer 1: shape per role (built)
 

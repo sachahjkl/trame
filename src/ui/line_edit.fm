@@ -65,7 +65,7 @@ caret_wake :: proc(s: ^State, since: f64) {
 	wake_within(s, CARET_BLINK_MS - int(since) % CARET_BLINK_MS + WAKE_MARGIN_MS)
 }
 
-// A field's text area is at least this wide (and tall), whatever its box.
+// The minimum for multiline text. A single-line field uses it as a target when fitting its insets.
 @(private) TEXT_VIEW_MIN_PX :: 8
 
 line_edit_destroy :: proc(f: ^Line_Edit) {
@@ -228,11 +228,49 @@ Line_Edit_Draw :: struct {
 	caret:     Color,
 	weak:      Color,
 	pad:       f32,
-	end:       f32, // room kept at the right end (the reveal button): the text is cut before it
+	button:    f32,
+	suffix:    f32,
 }
 
 // The button at a field's end (line_edit's `reveal` and `clearable`), in font sizes: its width.
 REVEAL_EM :: 1.9
+
+@(private = "file")
+Line_Edit_View :: struct {
+	carets: Rect,
+	clip_right, caret_width, suffix_pad: f32,
+}
+
+@(private = "file")
+line_edit_view :: proc(b: ^Box, pad, button, suffix, scale: f32) -> Line_Edit_View {
+	border         := border_inset(b)
+	inside_border  := b.border_width != nil ?border: 0
+	has_suffix_pad := suffix > 0 && button == 0
+	reserved       := button + suffix
+	if reserved > 0 {
+		reserved += border
+		// After a suffix there is either a button or the spacer that holds its trailing inset.
+		if suffix > 0 { reserved += b.gap.x }
+	}
+	right       := b.rect.max.x - reserved
+	caret_width := max(1, math.round(b.font_size / CARET_WIDTH_DIVISOR))
+	// The caret and the text origin each round to the nearest pixel.
+	caret_clearance := caret_width + 1
+	padding         := max(pad, inside_border)
+	if b.rect.max.x > b.rect.min.x {
+		budget := max(0, right - b.rect.min.x - max(TEXT_VIEW_MIN_PX * scale, caret_clearance))
+		fitted := math.floor(budget / 2)
+		// Fit two text insets and the suffix spacer. The border already supplies part of the spacer's inset.
+		if has_suffix_pad { fitted = min(fitted, math.floor((budget + border) / 3)) }
+		padding = max(inside_border, min(padding, fitted))
+	}
+	suffix_pad  := has_suffix_pad ?max(0, padding - border): 0
+	right        = clamp(math.round(right - suffix_pad), b.rect.min.x, b.rect.max.x)
+	left        := min(b.rect.min.x + padding, right)
+	clip_right  := min(right, max(b.rect.min.x, b.rect.max.x - inside_border))
+	caret_right := max(left, min(right - padding, clip_right - caret_clearance))
+	return {carets = {{left, b.rect.min.y}, {caret_right, b.rect.max.y}}, .clip_right, .caret_width, .suffix_pad}
+}
 
 // The caret position before / after the grapheme cluster at `i` (an emoji sequence, a flag, a letter with its marks
 // are one): arrows, Backspace and Delete move and remove whole clusters.
@@ -326,14 +364,17 @@ line_edit_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 	m        := font.metrics(s.fonts, b.font, b.font_size)
 	cy       := (b.rect.min.y + b.rect.max.y) * 0.5
 	baseline := math.round(cy + (m.ascent - m.descent) * 0.5)
-	x0       := b.rect.min.x + d.pad - d.scroll_x
-	if d.end > 0 {
-		right := b.rect.max.x - d.end
+	view     := line_edit_view(b, d.pad, d.button, d.suffix, s.scale)
+	x0       := view.carets.min.x - d.scroll_x
+	has_end  := d.button > 0 || d.suffix > 0
+	if has_end {
+		// The suffix spacer can still have the previous frame's width while the field is resizing.
+		right := min(view.clip_right, b.first.next.rect.min.x)
 		draw.push_clip(dc, {b.rect.min, {max(b.rect.min.x, right), b.rect.max.y}})
 	}
-	defer if d.end > 0 { draw.pop_clip(dc) }
+	defer if has_end { draw.pop_clip(dc) }
 	if d.text == "" && (!d.focused || d.placeholder_focused) {
-		draw.text(dc, b.font, b.font_size, {math.round(b.rect.min.x + d.pad), baseline}, d.weak, d.placeholder)
+		draw.text(dc, b.font, b.font_size, {math.round(view.carets.min.x), baseline}, d.weak, d.placeholder)
 		if !d.focused do return
 	}
 	lo, hi := min(d.cursor, d.mark), max(d.cursor, d.mark)
@@ -346,7 +387,7 @@ line_edit_draw :: proc(b: ^Box, user: rawptr, dc: ^draw.Context) {
 	if d.focused && (d.caret_on || (d.field != nil && d.field.gliding)) {
 		// (in the text's coordinates, from x0: a scroll of the field moves the text, the caret does not glide for it)
 		cx    := math.round(font.x_from_index(s.fonts, b.font, b.font_size, d.text, d.cursor))
-		at    := Rect {{cx, cy - m.line_height * 0.5 - b.rect.min.y}, {cx + max(1, math.round(b.font_size / CARET_WIDTH_DIVISOR)), cy + m.line_height * 0.5 - b.rect.min.y}}
+		at    := Rect {{cx, cy - m.line_height * 0.5 - b.rect.min.y}, {cx + view.caret_width, cy + m.line_height * 0.5 - b.rect.min.y}}
 		shape := caret_shape_of(at)
 		if d.field != nil {
 			moving: bool
@@ -493,36 +534,35 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 	if tags("input") {
 		defaults := Style_Mod {radius = font_size() * shape_of(.Control)}
 		if !top_style().text_pad_set && s.dense_depth == 0 && s.next_mod.text_pad == nil {
+			// Gives tall fields more space beside the text: 12 pixels at a font size of 20.
+			LINE_EDIT_PADDING_EM :: 0.6
 			em := s.next_mod.font_size.? or_else font_size()
-			defaults.text_pad = math.round(em * 0.6)
+			defaults.text_pad = math.round(em * LINE_EDIT_PADDING_EM)
 		}
 		next_default(defaults)
-		b         := build_box({.Clickable, .Focusable, .Text_Input, .Clip, .Draw_Background, .Draw_Border, .Draw_Hot_Effects, .Draw_Focus_Ring, .Sunken}, id)
+		b := build_box({.Clickable, .Focusable, .Text_Input, .Clip, .Draw_Background, .Draw_Border, .Draw_Hot_Effects, .Draw_Focus_Ring, .Sunken}, id)
 		// Text sizing adds text_pad on both axes. Keep the inherited vertical inset.
 		if defaults.text_pad != nil && b.pref[.Y].kind == .Text {
 			b.pref[.Y].value += top_style().text_pad - b.text_pad
 		}
-		b.cursor   = .Text
-		b.text     = ""
-		res.signal = signal(b)
-		now       := s.time_ms
-		focused   := res.focused
-		before    := f.buf.count
+		b.cursor     = .Text
+		b.text       = ""
+		res.signal   = signal(b)
+		now         := s.time_ms
+		focused     := res.focused
+		before      := f.buf.count
 		before_hash := hash_bytes(collections.to_slice(&f.buf))
 		c0, m0      := f.cursor, f.mark
 		can_copy    := !masked && .Disabled not_in b.flags
 		replaced    := edit_transfer_visit(f, b, can_copy, can_copy && !read_only)
 		if replaced { f.word = {} }
-		clears := o.clearable && !read_only && !revealable && f.buf.count > 0
-		pad    := b.text_pad
-		border := border_inset(b)
-		if b.border_width != nil { pad = max(pad, border) }
+		clears     := o.clearable && !read_only && !revealable && f.buf.count > 0
 		button: f32 = revealable || clears ?math.round(b.font_size * REVEAL_EM): 0
-		// Layout already places children inside the border. Only the rest of the inset needs a spacer.
-		suffix_w: f32 = o.suffix != "" ?math.ceiling(overlay_text_width(s, b.font, b.font_size, o.suffix)): 0
-		trailing := max(0, pad - border)
-		end := button + suffix_w
-		if end > 0 { end += border + (button == 0 ?trailing: 0) }
+		suffix: f32 = o.suffix != "" ?math.ceiling(overlay_text_width(s, b.font, b.font_size, o.suffix)): 0
+		view       := line_edit_view(b, b.text_pad, button, suffix, s.scale)
+		inner      := view.carets.max.x - view.carets.min.x
+		// Drag hits stop just inside the view. Scroll a little past the text so they can reach its last boundary.
+		scroll_tail := 2 * s.scale
 
 		// A secret must never consume a clipboard answer meant for a previous plain field.
 		if !read_only && o.kind != .Secret {
@@ -554,18 +594,16 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 		if res.pointer_pressed || res.dragging {
 			cursor, mark := f.cursor, f.mark
 			drawn        := masked ?secret_mask(text): text
-			mx := res.mouse.x
+			mx := b.rect.min.x + res.mouse.x
 			if !res.pointer_pressed && b.rect.max.x > b.rect.min.x {
 				// a selecting drag: near or past an end the text scrolls, and the moving end stays on what is shown
-				inner  := max(TEXT_VIEW_MIN_PX * s.scale, (b.rect.max.x - b.rect.min.x) - 2 * pad - end)
-				limit  := max(0, overlay_text_width(s, b.font, b.font_size, drawn) - inner + 2 * s.scale)
-				view   := Rect {{b.rect.min.x + pad, b.rect.min.y}, {b.rect.min.x + pad + inner, b.rect.max.y}}
+				limit  := max(0, overlay_text_width(s, b.font, b.font_size, drawn) - inner + scroll_tail)
 				scroll := [2]f32 {f.scroll_x, 0}
-				_       = drag_autoscroll_own(b.key, view, &scroll, {limit, 0}, .X)
+				_       = drag_autoscroll_own(b.key, view.carets, &scroll, {limit, 0}, .X)
 				f.scroll_x = scroll.x
-				mx         = drag_point_in(b, view, s.mouse).x - b.rect.min.x
+				mx         = drag_point_in(b, view.carets, s.mouse).x
 			}
-			x      := mx - pad + f.scroll_x
+			x      := clamp(mx, view.carets.min.x, view.carets.max.x) - view.carets.min.x + f.scroll_x
 			shaped := overlay_text_shape(s, b.font, b.font_size, drawn)
 			idx    := font.hit_index(shaped, drawn, x)
 			if masked { idx = secret_unmask_index(text, idx) }
@@ -630,13 +668,12 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 		// keep the caret visible; a field built for the first time has no width yet (its layout comes after this build):
 		// its scroll waits for it, or the text would show scrolled to its end for one frame
 		if b.rect.max.x > b.rect.min.x {
-			inner  := max(TEXT_VIEW_MIN_PX * s.scale, (b.rect.max.x - b.rect.min.x) - 2 * pad - end)
 			shaped := overlay_text_shape(s, b.font, b.font_size, shown)
 			cx     := font.caret_x(shaped, shown, cursor)
 			total  := overlay_text_width(s, b.font, b.font_size, shown)
 			if cx - f.scroll_x > inner { f.scroll_x = cx - inner }
 			if cx - f.scroll_x < 0 { f.scroll_x = cx }
-			f.scroll_x = clamp(f.scroll_x, 0, max(0, total - inner + 2 * s.scale))
+			f.scroll_x = clamp(f.scroll_x, 0, max(0, total - inner + scroll_tail))
 		}
 
 		d     := frame_new(Line_Edit_Draw)
@@ -658,26 +695,26 @@ line_edit :: proc(id: string, f: ^Line_Edit, o: Line_Edit_Options = Line_Edit_Op
 		d.selection  = color("selection")
 		d.caret      = color("cursor")
 		if tags("weak") { d.weak = color("text") }
-		d.pad, d.end  = pad, end
+		d.pad, d.button, d.suffix = b.text_pad, button, suffix
 		b.custom      = line_edit_draw
 		b.custom_user = d
 		if s.a11y.wanted {
 			lh := font.metrics(s.fonts, b.font, b.font_size).line_height
 			t  := frame_new(A11y_Text)
 			t^ = {.text, cursor = f.cursor, mark = f.mark, font = b.font, size = b.font_size, line_height = lh,
-				origin = {b.rect.min.x + pad, (b.rect.min.y + b.rect.max.y - lh) * 0.5}, scroll = {f.scroll_x, 0}, password = o.kind == .Secret}
+				origin = {view.carets.min.x, (b.rect.min.y + b.rect.max.y - lh) * 0.5}, scroll = {f.scroll_x, 0}, password = o.kind == .Secret}
 			a11y_default(b, {role = .Text_Input, placeholder = o.placeholder, text = t, .read_only})
 		} else {
 			a11y_default(b, {role = .Text_Input, placeholder = o.placeholder})
 		}
-		if end > 0 {
+		if button > 0 || suffix > 0 {
 			b.layout_axis = .X
 			push_parent(b)
 			spacer(fill())
-			if suffix_w > 0 {
-				next({width = px(suffix_w), height = pct(1), text_pad = 0})
+			if suffix > 0 {
+				next({width = px(suffix), height = pct(1), text_pad = 0})
 				if tags("weak") { build_box({ .Draw_Text, .No_Text_Trunc }, fmt.temp("{}###suffix", text_shown(o.suffix))) }
-				if button == 0 { spacer(px(trailing)) }
+				if button == 0 { spacer(px(view.suffix_pad)) }
 			}
 			pop_parent()
 		}

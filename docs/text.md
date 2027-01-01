@@ -82,9 +82,10 @@ st := ui.top_style()
 name := ui.elide(st.font, st.font_size, file_name, room, .Middle)
 ```
 
-**Single-line fields**. `ui.line_edit` reserves 0.6 em on each side, rounded to the nearest pixel at the field's font size.
-The placeholder and the value start at the same position. Use `ui.style` or `ui.next` with `text_pad` to set another
-inset, including zero. An explicit border sets the minimum inset. `ui.dense_scope` keeps its compact spacing.
+**Single-line fields**. `ui.line_edit` requests 0.6 em on each side, rounded to the nearest pixel at the field's font size.
+In narrow fields, the insets give up space to the text after the field reserves room for its suffix and button.
+The placeholder and the value use the same inset. Use `ui.style` or `ui.next` with `text_pad` to set another inset,
+including zero. An explicit border sets the minimum inset. `ui.dense_scope` keeps its compact spacing.
 
 **A field's keys** (`ui.line_edit_key(f, owner, key, mods)`): what a key does to a `Line_Edit`, as `ui.line_edit` does it (the
 caret by clusters and by words, Shift for the selection, Backspace and Delete with Ctrl for a word, Ctrl+A, the clipboard,
