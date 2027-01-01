@@ -38,6 +38,11 @@ Escape, the close button, a press outside the dialog). Use `result.source` (`.Lo
 All the paths use that source's path rules. A dialog asked while another one shows cancels that one.
 With `platform.dialog_test_hook` set, the hook answers for a local-only dialog.
 
+Pass `slot = &slot` with a `ui.Task_Slot` if the callback's data can be released while the dialog is open.
+Call `ui.task_cancel(&slot)` before releasing the data. Use the same slot to supersede a pending choice.
+Cancellation suppresses delivery, including a queued choice or Cancel response. The dialog can stay open.
+This applies to the toolkit picker, AppKit panels and system dialogs on workers.
+
 ### Local and remote files
 
 Set `File_Dialog_Sources.remote` to show the **This computer** and **Server** choices at the top of **Places**.

@@ -13,10 +13,14 @@ unless `allocator` says otherwise.
 | `local_offset_watch()` | starts the watch: one thread reads the machine's offset at once, then every `LOCAL_OFFSET_EVERY` (a minute), and stores it atomically. The first call starts it; a later one does nothing. `ui.init` calls it: a program of the toolkit never does |
 | `local_offset_minutes()` | the last reading, in minutes to add to UTC (daylight saving included); 0 until the first one. An atomic load: any thread, any build |
 | `local_offset_read_once()` | whether the first reading is stored (a test waits for it) |
+| `local_offset_read()` | current offset in minutes, including daylight saving time. Call this on a worker when startup needs a date before the first sample. |
 
-Reading the offset is a system call (Linux: libc's `localtime_r`, which can read the zone's file; Windows:
-`GetTimeZoneInformation`; other systems: 0, UTC). It never runs on the caller's thread. Every widget and every program
-reads the same value: a change of zone or of daylight saving shows everywhere within a minute.
+During a frame, use `local_offset_minutes()`. Every window reads the same sample.
+The next sample includes any time zone or daylight saving change.
+
+On Linux and macOS, `local_offset_read()` calls `localtime_r`, which can open the time zone file.
+On Windows it calls `GetTimeZoneInformation`. Other targets use UTC.
+This call leaves the shared sample unchanged.
 
 ## Formatting
 

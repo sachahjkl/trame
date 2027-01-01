@@ -86,11 +86,12 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
   If the dialog is too short for the wrapped controls and one file row, scroll its body.
 - **An explicit remote start folder wins on the first visit in each dialog.** When the user returns to that source
   in the same dialog, use the last folder left on it. Load the remote shortcuts through `File_Source.places`.
-- **The local time's offset is the toolkit's, not the picker's** (`timefmt.local_offset_minutes`). It is the
-  machine's, one per process: a global of class `process`, read by one thread `ui.init` starts, again each minute (a
-  zone or a daylight saving change during a run). The picker, the scroll marks and every program read the same value.
-  Refused: an offset per State or per widget (each one read it, and they disagreed after a change), and
-  `std:temporal` (it loads and parses the zone's file at each reading; libc and Win32 answer the same question).
+- **All windows use the same local time.** The picker and the scroll marks read `timefmt.local_offset_minutes` from
+  the process cache. A worker samples the system time zone at `ui.init` and once a minute after that.
+  Separate caches per widget disagreed at a daylight saving change. Reading the zone can open a file.
+  A startup worker that needs a date before `ui.init` calls `timefmt.local_offset_read` directly.
+  The cache starts at zero. Using that value for a saved date can put the date on the wrong side of midnight.
+  Linux and macOS share the POSIX conversion through Formula. Windows supplies the current bias through Win32.
 - **Search in subfolders is a call of the source** (`File_Source.find`), not a walk of the picker over `list`. A
   server walks its own disk in one request; the picker asking a listing per folder would be thousands of requests.
   The answer is ranked by the source, best first, at most `limit`: the picker shows it as it is (no re-sort, no
@@ -180,6 +181,11 @@ modal loop) or depend on the desktop (portal, zenity, kdialog). They stay one se
   the thumbnail lookup and the reply. Clear outstanding requests when the picker stops.
 - **A picture's texture is made at the first draw.** The build has no renderer; the draw callback has it.
 - **`dialog_test_hook` still answers for the computer's files.** The end-to-end tests of programs set it.
+- A dialog can borrow a callback target with a shorter lifetime than its State. Its optional task slot owns one
+  reference to a ticket. The picker, the AppKit job or the system task owns another until it delivers or drops the answer.
+  The request never holds the slot address. Cancel the slot before releasing the callback target.
+  A picker replacement can call back into the owner. Check the new ticket again before opening the replacement.
+  After a selection or close, detach the answer and check the ticket before calling the target.
 - **The memory is in memory for the run; a file only when the program gives one** (`file_dialog_memory`). The toolkit
   does not know where a program keeps its state.
 - Closing a dialog copies its changed entry to the save worker. The worker keeps the file's other entries and applies

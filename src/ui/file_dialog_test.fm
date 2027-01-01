@@ -1,0 +1,178 @@
+#module ui
+
+#import "../platform"
+#import "std:sync"
+#import "std:testing"
+time :: #import "std:temporal"
+
+@(private = "file")
+File_Choice_Probe :: struct {
+	calls:  int,
+	status: platform.Dialog_Status,
+}
+
+@(private = "file")
+file_choice_record :: proc(result: platform.Dialog_Result, data: rawptr) {
+	probe       := (^File_Choice_Probe)(data)
+	probe.calls += 1
+	probe.status = result.status
+}
+
+@(test)
+file_dialog_picker_slot_checks_selection_and_close :: proc(t: ^testing.T) {
+	state: State
+	post_configure(&state)
+	defer destroy(&state)
+
+	for status in [platform.Dialog_Status.Chosen, .Cancelled] {
+		for mode in 0..<3 {
+			slot: Task_Slot
+			defer task_cancel(&slot)
+			probe: File_Choice_Probe
+			file_dialog(&state, .Open, {}, file_choice_record, &probe, slot = mode == 0 ? nil: &slot)
+			testing.expect_value(t, task_pending(&slot), mode != 0)
+			picker := file_dialog_picker(&state)
+			if !testing.expect(t, picker != nil && file_dialog_shown(&state)) do return
+			if mode == 2 {
+				ticket := slot.ticket
+				task_cancel(&slot)
+				testing.expect(t, ticket.user == nil && state.files.dialog.reply.user == nil)
+			}
+			if status == .Chosen {
+				file_picker_answer(picker, .Chosen, {"/chosen"})
+			} else {
+				host   := &state.files.dialog
+				record := view_record_find(host.views, FILE_DIALOG_VIEW, host.instance)
+				if !testing.expect(t, record != nil) do return
+				record.kind.on_end(host, VIEW_CANCELLED)
+			}
+			testing.expect_value(t, probe.calls, mode == 2 ?0: 1)
+			if mode != 2 { testing.expect_value(t, probe.status, status) }
+			testing.expect(t, !task_pending(&slot) && !file_dialog_shown(&state))
+		}
+	}
+}
+
+@(test)
+file_dialog_picker_slot_rechecks_after_reentrant_close :: proc(t: ^testing.T) {
+	state: State
+	post_configure(&state)
+	defer destroy(&state)
+	slot: Task_Slot
+	defer task_cancel(&slot)
+	prior: Task_Slot
+	defer task_cancel(&prior)
+	old, replaced, newest: File_Choice_Probe
+	Replace :: struct { state: ^State, next: ^Task_Slot, probe, newest: ^File_Choice_Probe }
+	probe := Replace {&state, &slot, &old, &newest}
+	file_dialog(&state, .Open, {}, proc(result: platform.Dialog_Result, data: rawptr) {
+			probe := (^Replace)(data)
+			file_choice_record(result, probe.probe)
+			// Reuse the slot of the dialog that caused this cancellation.
+			file_dialog(probe.state, .Save, {}, file_choice_record, probe.newest, slot = probe.next)
+		}, &probe, slot = &prior)
+
+	file_dialog(&state, .Open, {}, file_choice_record, &replaced, slot = &slot)
+	testing.expect_value(t, old.calls, 1)
+	testing.expect_value(t, old.status, platform.Dialog_Status.Cancelled)
+	testing.expect_value(t, replaced.calls, 0)
+	testing.expect(t, !task_pending(&prior) && task_pending(&slot))
+	picker := file_dialog_picker(&state)
+	if !testing.expect(t, picker != nil && picker.kind == .Save) do return
+	file_picker_answer(picker, .Chosen, {"/chosen"})
+	testing.expect_value(t, newest.calls, 1)
+	testing.expect_value(t, replaced.calls, 0)
+	testing.expect(t, !task_pending(&slot))
+}
+
+@(test)
+file_dialog_picker_slot_releases_on_state_destruction :: proc(t: ^testing.T) {
+	state: State
+	post_configure(&state)
+	slot: Task_Slot
+	defer task_cancel(&slot)
+	probe: File_Choice_Probe
+	file_dialog(&state, .Open, {}, file_choice_record, &probe, slot = &slot)
+	testing.expect(t, task_pending(&slot))
+	destroy(&state)
+	testing.expect(t, !task_pending(&slot))
+	testing.expect_value(t, probe.calls, 0)
+}
+
+@(test)
+file_dialog_picker_slot_releases_when_close_destroys_state :: proc(t: ^testing.T) {
+	state: State
+	post_configure(&state)
+	slot: Task_Slot
+	defer task_cancel(&slot)
+	file_dialog(&state, .Open, {}, proc(_: platform.Dialog_Result, data: rawptr) { destroy((^State)(data)) }, &state)
+	probe: File_Choice_Probe
+	file_dialog(&state, .Open, {}, file_choice_record, &probe, slot = &slot)
+	testing.expect(t, state.files == nil && !task_pending(&slot))
+	testing.expect_value(t, probe.calls, 0)
+}
+
+@(test)
+file_dialog_system_slot_checks_queued_answers :: proc(t: ^testing.T) {
+	old_hook := platform.dialog_test_hook
+	platform.dialog_test_hook = proc(_: int, _: platform.File_Dialog, allocator: Allocator) -> platform.Dialog_Result {
+		return platform.dialog_result_clone({status = .Chosen, paths = {"/chosen"}}, allocator)
+	}
+	defer platform.dialog_test_hook = old_hook
+	if !testing.expect(t, chores() != nil) do return
+	defer chores_stop()
+	Disposition :: enum { Without_Slot, Deliver, Cancel, Lose_State }
+
+	for disposition in [Disposition.Without_Slot, .Deliver, .Cancel, .Lose_State] {
+		state: State
+		post_configure(&state)
+		destroyed := false
+		defer if !destroyed { destroy(&state) }
+		wake: sync.Sema
+		set_post_wake(&state, proc(data: rawptr) { sync.sema_post((^sync.Sema)(data)) }, &wake)
+		slot: Task_Slot
+		defer task_cancel(&slot)
+		probe: File_Choice_Probe
+		file_dialog(&state, .Save, {}, file_choice_record, &probe, slot = disposition == .Without_Slot ? nil: &slot)
+		start := time.monotonic_now()
+
+		for post_stats(&state).posted == 0 {
+			left := 5 * time.Second - time.monotonic_since(start)
+			if !testing.expect(t, left > 0 && sync.sema_wait_with_timeout(&wake, left), "a system file choice is queued") do return
+		}
+
+		testing.expect_value(t, task_pending(&slot), disposition != .Without_Slot)
+		switch disposition {
+		case .Cancel: task_cancel(&slot)
+		case .Lose_State:
+			destroy(&state)
+			destroyed = true
+		case .Without_Slot, .Deliver:
+		}
+		if !destroyed { testing.expect_value(t, drain_posts(&state, 1), 1) }
+		delivered := disposition == .Without_Slot || disposition == .Deliver
+		testing.expect_value(t, probe.calls, delivered ?1: 0)
+		if delivered { testing.expect_value(t, probe.status, platform.Dialog_Status.Chosen) }
+		testing.expect(t, !task_pending(&slot))
+	}
+}
+
+@(test)
+file_dialog_system_slot_releases_on_refusal :: proc(t: ^testing.T) {
+	old_hook := platform.dialog_test_hook
+	platform.dialog_test_hook = proc(_: int, _: platform.File_Dialog, _: Allocator) -> platform.Dialog_Result {
+		return {status = .Failed}
+	}
+	defer platform.dialog_test_hook = old_hook
+	state: State
+	post_configure(&state)
+	defer destroy(&state)
+	slot: Task_Slot
+	defer task_cancel(&slot)
+	probe: File_Choice_Probe
+	testing.expect(t, chores_stop())
+	file_dialog(&state, .Open, {}, file_choice_record, &probe, slot = &slot)
+	file_dialog(&state, .Open, {}, file_choice_record, &probe)
+	testing.expect(t, slot.ticket == nil && !posts_pending(&state))
+	testing.expect_value(t, probe.calls, 0)
+}

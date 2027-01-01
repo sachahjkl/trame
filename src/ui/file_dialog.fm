@@ -27,6 +27,32 @@ FILE_DIALOG_VIEW :: "file_dialog"
 // what is kept) and the `user` given.
 File_Dialog_Done :: proc(r: platform.Dialog_Result, user: rawptr)
 
+@(private)
+File_Dialog_Reply :: struct {
+	done:   File_Dialog_Done,
+	user:   rawptr,
+	ticket: ^Task_Ticket,
+}
+
+@(private)
+file_dialog_reply :: proc(done: File_Dialog_Done, user: rawptr, ticket: ^Task_Ticket) -> File_Dialog_Reply {
+	if ticket == nil do return { .done, .user }
+	// Only the interface thread uses the target. Cancellation clears it in the ticket.
+	ticket.user = user
+	return {.done, .ticket}
+}
+
+@(private)
+file_dialog_deliver :: proc(reply: File_Dialog_Reply, result: platform.Dialog_Result) {
+	if reply.done == nil || !task_ticket_live(reply.ticket) do return
+	user := reply.user
+	if reply.ticket != nil {
+		user = reply.ticket.user
+		reply.ticket.user = nil
+	}
+	reply.done(result, user)
+}
+
 // Which file dialogs ui.file_dialog shows: the toolkit's own picker (the same in every program and every theme, the
 // program's sources too), or the system's (a preference of the person: general.file_dialog).
 File_Dialogs :: enum u8 { Toolkit, System }
@@ -48,8 +74,8 @@ file_dialogs :: proc(s: ^State) -> File_Dialogs { return s.file_dialogs }
 File_Dialog_Host :: struct {
 	picker:   File_Picker, // set up at the first dialog (picker.state), kept
 	open:     bool,
-	done:     File_Dialog_Done,
-	user:     rawptr,
+	reply:    File_Dialog_Reply,
+	sequence: u64,
 	views:    ^Views, // where its view is: its owner window's
 	instance: string, // its view's instance: its owner window's (heap)
 	local_options: platform.File_Dialog,
@@ -69,17 +95,38 @@ File_Dialog_Host :: struct {
 // shows another one cancels that one. With platform.dialog_test_hook set (a program's end-to-end test), the hook
 // answers for the computer's files in a single-source dialog. With sources.remote, the toolkit shows both sources.
 // The source descriptor and strings are copied. The remote source's user data must live until the dialog closes.
-file_dialog :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, done: File_Dialog_Done, user: rawptr = nil, source: ^File_Source = nil, sources: File_Dialog_Sources = {}) {
+// A slot replaces its previous request. Cancel it before releasing user data. Cancellation suppresses the answer
+// without closing the dialog. The slot belongs to the interface's thread.
+file_dialog :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, done: File_Dialog_Done, user: rawptr = nil, source: ^File_Source = nil, sources: File_Dialog_Sources = {}, slot: ^Task_Slot = nil) {
+	if s == nil || s.destroy_started {
+		if slot != nil { task_cancel(slot) }
+		return
+	}
+	a := os.heap_allocator()
+	ticket: ^Task_Ticket
+	if slot != nil {
+		ticket = task_slot_begin(slot, a)
+		if ticket == nil do return
+	}
 	if sources.remote != nil || source != nil || (s.file_dialogs == .Toolkit && platform.dialog_test_hook == nil) {
-		file_dialog_open(s, kind, d, done, user, source, sources)
+		file_dialog_open(s, kind, d, file_dialog_reply(done, user, ticket), source, sources)
 		return
 	}
 	#if target.OS == .Darwin {
-		if platform.dialog_test_hook == nil { file_dialog_native(s, kind, d, done, user); return }
+		if platform.dialog_test_hook == nil {
+			if slot == nil {
+				file_dialog_native(s, kind, d, done, user)
+			} else if !file_dialog_native_open(s, kind, d, file_dialog_reply(done, user, ticket)) {
+				task_cancel(slot)
+			}
+			return
+		}
 	}
-	a := os.heap_allocator()
-	j := (memory.new(File_Dialog_Job, a) or_else nil)
-	j^ = {.kind, d = platform.file_dialog_clone(d, a), .done, .user}
+	j := memory.new(File_Dialog_Job, a) or {
+		if slot != nil { task_cancel(slot) }
+		return
+	}
+	j^ = {.kind, d = platform.file_dialog_clone(d, a), reply = file_dialog_reply(done, user, ticket)}
 	work :: proc(data: rawptr) {
 		j := (^File_Dialog_Job)(data)
 		switch j.kind {
@@ -92,9 +139,9 @@ file_dialog :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform.File
 	back :: proc(data: rawptr, word: u64) {
 		j := (^File_Dialog_Job)(data)
 		defer file_dialog_job_free(data)
-		if j.done != nil { j.done(j.result, j.user) }
+		file_dialog_deliver(j.reply, j.result)
 	}
-	task(s, work, back, j, file_dialog_job_free)
+	_ = task_submit(s, work, back, j, file_dialog_job_free, slot, false)
 }
 
 // The system's dialog, on the chores.
@@ -103,8 +150,7 @@ File_Dialog_Job :: struct {
 	kind:   platform.File_Dialog_Kind,
 	d:      platform.File_Dialog,
 	result: platform.Dialog_Result,
-	done:   File_Dialog_Done,
-	user:   rawptr,
+	reply:  File_Dialog_Reply, // the system task retains the ticket
 }
 
 @(private = "file")
@@ -127,17 +173,33 @@ file_dialog_picker :: proc(s: ^State) -> ^File_Picker {
 }
 
 @(private = "file")
-file_dialog_open :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, done: File_Dialog_Done, user: rawptr, source: ^File_Source, sources: File_Dialog_Sources) {
+file_dialog_open :: proc(s: ^State, kind: platform.File_Dialog_Kind, d: platform.File_Dialog, reply: File_Dialog_Reply, source: ^File_Source, sources: File_Dialog_Sources) {
+	pending := reply.ticket
+	task_ticket_retain(pending)
+	defer task_ticket_release(pending)
 	dh := &file_pickers_of(s).dialog
 	fp := &dh.picker
 	if fp.state == nil {
 		file_picker_setup(fp, s)
 		fp.dialog = true
 	}
-	// (one dialog at a time: the one shown gives way, its `done` called)
-	if dh.open { file_picker_answer(fp, .Cancelled) }
-	dh.open = true
-	dh.done, dh.user = done, user
+	if dh.open {
+		// The old callback can cancel this request, open a newer picker or destroy the State.
+		link := task_link(s)
+		if link == nil do return
+		defer task_link_release(link)
+		sequence := dh.sequence
+		file_picker_answer(fp, .Cancelled)
+		if !task_ticket_live(reply.ticket) || link.s == nil || s.destroy_started do return
+		if dh.sequence != sequence {
+			file_dialog_deliver(reply, {status = .Cancelled})
+			return
+		}
+	}
+	dh.sequence += 1
+	dh.open      = true
+	dh.reply     = reply
+	pending      = nil
 	if sources.remote != nil {
 		a := os.heap_allocator()
 		dh.local_options = platform.file_dialog_clone(d, a)
@@ -187,9 +249,11 @@ file_dialog_answered :: proc(fp: ^File_Picker) {
 	a := os.heap_allocator()
 	r := fp.answer
 	fp.answer, fp.answered = {}, false
-	done, user := dh.done, dh.user
+	reply   := dh.reply
+	dh.reply = {}
+	defer task_ticket_release(reply.ticket)
 	file_dialog_close(dh)
-	if done != nil { done(r, user) }
+	file_dialog_deliver(reply, r)
 	platform.dialog_result_destroy(&r, a)
 }
 
@@ -198,6 +262,8 @@ file_dialog_answered :: proc(fp: ^File_Picker) {
 file_dialog_close :: proc(dh: ^File_Dialog_Host) {
 	if !dh.open do return
 	dh.open = false
+	task_ticket_release(dh.reply.ticket)
+	dh.reply = {}
 	file_picker_stop(&dh.picker)
 	a := os.heap_allocator()
 	platform.file_dialog_free(&dh.local_options, a)
