@@ -2,9 +2,16 @@
 
 Finder needs a file alias to the background on the final volume. An alias to the staging
 file has the wrong volume and file identifiers. Create the alias with CoreServices after
-mounting the writable HFS+ image. Convert the detached image without copying its files
-to a new filesystem. During the installation test, compare the saved store byte for byte
-and resolve its alias against the read-only volume.
+mounting the writable HFS+ image. Keep the volume and file identity from that record.
+Store the mount path under `/Volumes`, using the mounted volume's name in NFC.
+Use fixed-disk metadata and omit the enclosing disk image alias and home path hint.
+These fields otherwise tie the Finder background to the packaging machine.
+CoreFoundation bookmarks use a different format from the Alias Manager record in `icvp`.
+
+Convert the detached image without copying its files to a new filesystem. Resolve the
+exact alias before conversion and after remounting outside `/Volumes`. The volume and
+file identity must allow resolution when the mount path differs from the stored path.
+Compare the saved store byte for byte during the installation test.
 
 The root has only two visible items. A single B-tree leaf holds all six Finder records.
 Use the names from the mounted filesystem because HFS+ can decompose Unicode characters.

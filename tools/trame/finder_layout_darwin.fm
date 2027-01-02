@@ -9,6 +9,7 @@ fmt :: #import "std:format"
 
 // Finder stores an Alias Manager record in icvp.
 carbon_core :: #foreign "/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/CarbonCore.framework/Versions/A/CarbonCore"
+finder_foundation :: #foreign "/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation"
 Finder_Alias :: ^[^]u8
 Finder_FSRef :: [80]u8 // CarbonCore's opaque FSRef contains 80 bytes.
 #foreign carbon_core {
@@ -19,6 +20,21 @@ Finder_FSRef :: [80]u8 // CarbonCore's opaque FSRef contains 80 bytes.
 	FSResolveAliasWithMountFlags :: proc "c" (from: ^Finder_FSRef, handle: Finder_Alias, target: ^Finder_FSRef, changed: ^bool, flags: uint) -> i16 ---
 	FSPathMakeRef :: proc "c" (path: cstring, result: ^Finder_FSRef, directory: ^bool) -> i16 ---
 	FSCompareFSRefs :: proc "c" (left, right: ^Finder_FSRef) -> i16 ---
+}
+#foreign finder_foundation {
+	@(private = "file", link_name = "kCFURLVolumeNameKey") finder_volume_name_key: rawptr
+	@(private = "file", link_name = "CFURLCreateFromFileSystemRepresentation")
+	finder_url_create :: proc "c" (allocator: rawptr, path: [^]u8, length: int, directory: bool) -> rawptr ---
+	@(private = "file", link_name = "CFURLCopyResourcePropertyForKey")
+	finder_url_property :: proc "c" (url, key: rawptr, value: ^rawptr, error: ^rawptr) -> bool ---
+	@(private = "file", link_name = "CFStringCreateMutableCopy")
+	finder_string_copy :: proc "c" (allocator: rawptr, capacity: int, source: rawptr) -> rawptr ---
+	@(private = "file", link_name = "CFStringNormalize")
+	finder_string_normalize :: proc "c" (value: rawptr, form: int) ---
+	@(private = "file", link_name = "CFStringGetCString")
+	finder_string_utf8 :: proc "c" (value: rawptr, buffer: [^]u8, size: int, encoding: u32) -> bool ---
+	@(private = "file", link_name = "CFRelease")
+	finder_cf_release :: proc "c" (value: rawptr) ---
 }
 
 Finder_Layout :: struct {
@@ -37,6 +53,33 @@ finder_background :: proc(mount: string) -> (path: cstring, ok: bool) {
 	return path, true
 }
 
+finder_volume_mount_path :: proc(mount: string) -> string {
+	url := finder_url_create(nil, raw_data(mount), len(mount), true)
+	if url == nil do return ""
+	defer finder_cf_release(url)
+	name: rawptr
+	if !finder_url_property(url, finder_volume_name_key, &name, nil) || name == nil do return ""
+	defer finder_cf_release(name)
+	normalized := finder_string_copy(nil, 0, name)
+	if normalized == nil do return ""
+	defer finder_cf_release(normalized)
+	nfc :: 2 // kCFStringNormalizationFormC
+	utf8_encoding :: 0x0800_0100 // kCFStringEncodingUTF8
+	max_name_units :: 255 // HFS+ stores up to 255 UTF-16 code units.
+	buffer: [max_name_units * 4 + 1]u8
+	finder_string_normalize(normalized, nfc)
+	if !finder_string_utf8(normalized, raw_data(buffer[:]), len(buffer), utf8_encoding) do return ""
+	name_utf8 := string(cstring(raw_data(buffer[:])))
+	if name_utf8 == "" || name_utf8 == "." || name_utf8 == ".." do return ""
+
+	// Disk Arbitration replaces slashes in volume names with colons in the mount path.
+	for &byte in buffer[:len(name_utf8)] {
+		if byte == '/' do byte = ':'
+	}
+
+	return fmt.temp("/Volumes/{}", name_utf8)
+}
+
 finder_background_alias :: proc(mount: string) -> string {
 	target := finder_background(mount) or { return "" }
 	handle: Finder_Alias
@@ -46,9 +89,8 @@ finder_background_alias :: proc(mount: string) -> string {
 	defer DisposeHandle(handle)
 	if status != 0 do return ""
 	size := GetAliasSize(handle)
-	alias_size_limit :: 4096 // A single 4 KiB Finder leaf also has to hold the other records.
-	if size <= 0 || size > alias_size_limit do return ""
-	return strings.clone(string(handle^[:size]), context.temp_allocator) or { return "" }
+	if size <= 0 || size > FINDER_ALIAS_LIMIT || handle^ == nil do return ""
+	return finder_alias_at_mount(string(handle^[:size]), finder_volume_mount_path(mount))
 }
 
 finder_alias_matches :: proc(mount, alias: string) -> bool {

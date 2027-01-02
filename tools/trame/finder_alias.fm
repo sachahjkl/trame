@@ -1,0 +1,79 @@
+#module trame
+
+#import "std:bytes"
+#import "std:memory"
+#import "std:strings"
+
+FINDER_ALIAS_LIMIT :: 4096 // A single 4 KiB leaf must also hold the other Finder records.
+FINDER_BACKGROUND_RELATIVE :: "/.background/install.tiff"
+
+finder_alias_at_mount :: proc(alias, mount: string) -> string {
+	// Alias Manager v2 has a fixed header followed by word-aligned tag records.
+	header_size :: 150
+	size\      _offset :: 4
+	version\   _offset :: 6
+	volume_kind_offset :: 44
+	volume_attributes_offset :: 134
+	version_two :: "\x00\x02"
+	fixed_disk :: 0
+	tag_size :: 4
+	target_path\ _tag :: 18
+	mount_path\  _tag :: 19
+	disk_image_alias_tag :: 20
+	home_prefix\    _tag :: 21
+	end_tag :: 0xffff
+
+	if len(alias) < header_size + tag_size || len(alias) > FINDER_ALIAS_LIMIT do return ""
+	if len(mount) > FINDER_ALIAS_LIMIT || !strings.has_prefix(mount, "/") || strings.contains(mount, "\x00") do return ""
+	source        := transmute([]u8) alias
+	input_size, _ := bytes.get_u16(source[size_offset:], .Big)
+	if int(input_size) != len(alias) || alias[version_offset:version_offset + len(version_two)] != version_two do return ""
+
+	mount_size := (len(mount) + 1) & ~1
+	data       := memory.allocate_bytes(len(alias) + mount_size, align_of(u8), context.temp_allocator) or { return "" }
+	copy(data, source[:header_size])
+	_ = bytes.put_u16(data[volume_kind_offset:], fixed_disk, .Big)
+	_ = bytes.put_u32(data[volume_attributes_offset:], 0, .Big)
+
+	written := header_size
+	has_target, has_mount: bool
+	remaining := source[header_size:]
+
+	for len(remaining) >= tag_size {
+		tag, _      := bytes.get_u16(remaining, .Big)
+		count, _    := bytes.get_u16(remaining[size_of(u16):], .Big)
+		record_size := tag_size + ((int(count) + 1) & ~1)
+		if record_size > len(remaining) do return ""
+		record   := remaining[:record_size]
+		remaining = remaining[record_size:]
+
+		switch tag {
+		case end_tag:
+			if count != 0 || len(remaining) != 0 || !has_target || !has_mount do return ""
+			output_size := written + tag_size
+			if output_size > FINDER_ALIAS_LIMIT do return ""
+			copy(data[written:], record)
+			_ = bytes.put_u16(data[size_offset:], u16(output_size), .Big)
+			return string(data[:output_size])
+		case target_path_tag:
+			if has_target || string(record[tag_size:tag_size + int(count)]) != FINDER_BACKGROUND_RELATIVE do return ""
+			has_target = true
+		case mount_path_tag:
+			if has_mount do return ""
+			has_mount = true
+			field    := data[written:]
+			_         = bytes.put_u16(field, mount_path_tag, .Big)
+			_         = bytes.put_u16(field[size_of(u16):], u16(len(mount)), .Big)
+			copy(field[tag_size:], transmute([]u8) mount)
+			written += tag_size + mount_size
+			continue
+		case disk_image_alias_tag, home_prefix_tag:
+			continue
+		}
+
+		copy(data[written:], record)
+		written += record_size
+	}
+
+	return ""
+}

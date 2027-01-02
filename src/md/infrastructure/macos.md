@@ -1,5 +1,12 @@
 # Trame on Apple Silicon
 
+## Installed disk image
+
+Remove the writable disk image after conversion. The installation check must have only the
+downloadable image available. Resolve its saved background alias with both the Alias Manager
+and Core Foundation's bookmark API. Neither check can mount another volume or ask for help.
+The result must be the artwork on the newly mounted read-only volume.
+
 ## Shared application services
 
 Strip a LaunchServices process serial number only at the start of the arguments after the executable.

@@ -1,0 +1,86 @@
+#module trame
+
+tool :: #import "."
+#import "std:bytes"
+#import "std:testing"
+
+// Model the tags from the Tower 0.117.0 image with a short packaging path.
+finder_test_target :: "\x00\x12\x00\x19/.background/install.tiff\x00"
+finder_test_mount :: "\x00\x13\x00\x0f/private/volume\x00"
+finder_test_disk_image :: "\x00\x14\x00\x04\x00\x00\x00\x00"
+finder_test_home :: "\x00\x15\x00\x02\x00\x0d"
+finder_test_end :: "\xff\xff\x00\x00"
+
+finder_test_alias :: proc(data: []u8, tags: []string) -> []u8 {
+	// Set distinct identity fields to detect accidental changes to the header.
+	copy(data[6:], transmute([]u8) "\x00\x02\x00\x00\x05Tower")
+	copy(data[38:], transmute([]u8) "\xe7\x5e\xbc\x5fH+\x00\x05\x00\x00\x00\x1e")
+	copy(data[114:], transmute([]u8) "\x00\x00\x00\x1f\xe7\x5e\xbc\x5e")
+	copy(data[134:], transmute([]u8) "\x00\x00\x0d\x02")
+	written := 150
+
+	for tag in tags {
+		copy(data[written:], transmute([]u8) tag)
+		written += len(tag)
+	}
+
+	_ = bytes.put_u16(data[4:], u16(written), .Big)
+	return data[:written]
+}
+
+@(test)
+finder_alias_keeps_identity_and_removes_packaging_paths :: proc(t: ^testing.T) {
+	storage: [300]u8
+	cnid :: "\x00\x01\x00\x04\x00\x00\x00\x1e"
+	volume_name :: "\x00\x0f\x00\x0a\x00\x04\x00T\x00\xe9\xd8\x3d\xde\x00"
+	input := finder_test_alias(storage, {cnid, volume_name, finder_test_target, finder_test_mount,
+			finder_test_disk_image, finder_test_home, finder_test_end})
+	mount :: "/Volumes/Té😀"
+	expected_mount :: "\x00\x13\x00\x10/Volumes/Té😀"
+	output := tool.finder_alias_at_mount(string(input), mount)
+	if !testing.expect_value(t, len(output), 150 + len(cnid) + len(volume_name) + len(finder_test_target) + len(expected_mount) + len(finder_test_end)) do return
+	normalized_size, _ := bytes.get_u16(transmute([]u8) output[4:], .Big)
+	testing.expect_value(t, int(normalized_size), len(output))
+	testing.expect_value(t, output[42:46], "H+\x00\x00")
+	testing.expect_value(t, output[134:138], "\x00\x00\x00\x00")
+	testing.expect_value(t, output[6:44], string(input[6:44]))
+	testing.expect_value(t, output[46:134], string(input[46:134]))
+	testing.expect_value(t, output[138:150], string(input[138:150]))
+	testing.expect_value(t, output[150:], cnid + volume_name + finder_test_target + expected_mount + finder_test_end)
+
+	// An odd UTF-8 byte count needs a zero padding byte that does not count in the tag.
+	odd_mount :: "/Volumes/TéX"
+	odd_tag :: "\x00\x13\x00\x0d/Volumes/TéX\x00"
+	odd_output := tool.finder_alias_at_mount(string(input), odd_mount)
+	if !testing.expect(t, len(odd_output) > 150) do return
+	testing.expect_value(t, odd_output[150:], cnid + volume_name + finder_test_target + odd_tag + finder_test_end)
+	testing.expect_value(t, tool.finder_alias_at_mount(output, mount), output)
+}
+
+@(test)
+finder_alias_rejects_malformed_records :: proc(t: ^testing.T) {
+	storage: [300]u8
+	mount :: "/Volumes/Tower"
+	wrong_target :: "\x00\x12\x00\x04/who"
+	overlong_tag :: "\x00\x0f\xff\xff"
+
+	for tags in [[]string { finder_test_target, finder_test_mount }, { finder_test_target, finder_test_end },
+		{finder_test_mount, finder_test_end}, {finder_test_target, finder_test_mount, finder_test_mount, finder_test_end},
+		{wrong_target, finder_test_mount, finder_test_end}, {finder_test_target, finder_test_mount, overlong_tag, finder_test_end},
+		{finder_test_target, finder_test_mount, finder_test_end, finder_test_home}] {
+		input := finder_test_alias(storage, tags)
+		testing.expect_value(t, tool.finder_alias_at_mount(string(input), mount), "")
+	}
+
+	valid := finder_test_alias(storage, {finder_test_target, finder_test_mount, finder_test_end})
+
+	for size in 0..<len(valid) {
+		// Make the header length match each truncation to exercise the tag bounds.
+		_ = bytes.put_u16(valid[4:], u16(size), .Big)
+		testing.expect_value(t, tool.finder_alias_at_mount(string(valid[:size]), mount), "")
+	}
+
+	_ = bytes.put_u16(valid[4:], u16(len(valid)), .Big)
+	testing.expect_value(t, tool.finder_alias_at_mount(string(valid), "relative"), "")
+	testing.expect_value(t, tool.finder_alias_at_mount(string(valid), "/Volumes/\x00"), "")
+}
