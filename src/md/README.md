@@ -35,7 +35,11 @@ and its memory, the views, the texts in the user's language.
 - Only the program knows whether a licence is required. The Licence page uses its localized explanation verbatim.
   An empty explanation selects Trame's wording for free programs. A pricing link alone cannot distinguish the two.
   The standard page and custom licence screens share one queue for keys, files and removal.
-  The screen confirms removal. A refused task has no completion callback, so submission must clear the busy state.
+  Replacement keeps the current licence until verification and atomic rename succeed.
+  If the write reports failure after rename, the store checks which key is now on disk.
+  Removal requires a separate confirmation because it deletes the local copy. Leaving the page discards the prompt,
+  the draft key, and any unanswered file choice. A submitted write still completes, but its feedback belongs to that visit.
+  A refused task has no completion callback, so submission must clear the busy state.
 - A label a user must read is never cut: widgets grow or wrap; only data rows elide.
 - In a row that is too narrow, an empty `fill()` spacer gives its width before anything a user sees shrinks: it only
   pushes what follows it, and it often asks for the whole row. A grid of equal columns makes each cell an exact

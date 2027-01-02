@@ -478,7 +478,10 @@ prefs_page.licence_end(&app.licence)                       // at the end, the wi
 - The trial starts after a successful unregistered read and any queued licence file.
   A worker checks the trial even when settings are closed. It schedules the next check when the displayed day changes or the trial expires.
   A licence change discards outstanding trial replies. Removal resumes the original trial.
-- For a custom display, call `prefs_page.trial_text(&app.licence.trial)`.
+- The settings sidebar shows the trial status beside the version. Select the status to open Licence.
+  If the sidebar is folded, open More. The Licence page shows the status once in its body.
+- For a status bar, call `prefs_page.licence_trial_text(&app.licence)`.
+  Hide the control when the result is empty. A registered copy or a pending check returns an empty string.
   `Licence.trial.ready` tells you when `Licence.trial.status` is available.
   `.Trial` gives the remaining `days`, rounded up. `.Expired` and `.Invalid` stop updates.
   These states never register the program or block activation, saving or closing.
@@ -486,13 +489,17 @@ prefs_page.licence_end(&app.licence)                       // at the end, the wi
   By default, the trial page explains that all features remain available after expiry.
   Without a trial, the default text explains that a licence supports development.
   If a stored key is invalid, the page also shows the reason (`licence.error_text`).
-- The actions are **Buy a licence** (opens `pricing_url`; none
-  when it is ""), a field to paste a key and **Register**, **Choose a licence file…** (the system's dialog), **Remove the
-  licence** (a second click removes; Escape gives the question up). Under them, a line says the key is checked on this
-  computer with no network.
+- **Buy a licence** opens `pricing_url` when set. Paste a key and select **Register**, or select **Choose a licence file…**.
+- For a registered licence, select **Change licence**. Paste a key and select **Replace licence**, or choose a licence file.
+  The current licence stays active if verification or saving fails. The page shows the error below the actions.
+- Select **Remove licence**, then **Confirm removal** to delete the local copy. A stored invalid licence can also be removed.
+- Select **Cancel** or press Escape to discard the replacement draft or close the removal confirmation.
+  When settings or the Licence page closes, Trame discards the draft, confirmation, and unanswered file choice.
+  A submitted change still finishes. Its feedback does not follow the user to the next visit.
+  Call `leave` before hiding settings to reset the Licence page immediately.
 - A registered licence is shown as its card ([licence-card.md](licence-card.md), `ui.licence_card`): the program's name
   and logo, the edition's title (`licence.edition_title`), the holder, the e-mail, the date and the order are on it, so no
-  line under it says them again; a thank-you, **Remove the licence** and the line on the network follow. Its back says
+  line under it says them again. Its back says
   "`<NAME> · <VENDOR>`" in capitals (the name alone when `vendor` is "").
 - Every read and write of the key's file is a task of the `ui.State` given to `licence_init` (`ui.task`): the answer comes
   at its next build. One task at a time; a file given meanwhile waits for its turn (`Licence.pending`).

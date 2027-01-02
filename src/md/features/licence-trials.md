@@ -56,3 +56,8 @@ Programs without a licence store use the same timer directly for About. The time
 only its window and trial configuration. The Licence page owns the decision to start it.
 Both displays report the trial without restricting any command.
 About uses the shared explanation so that an expiry message never suggests a free feature will stop.
+
+The settings sidebar links the trial status to Licence. The folded sidebar puts that link in More.
+Hide the link on Licence, where the full status already appears. A pending store operation, an
+unreadable licence or a registered copy takes precedence over any previous timer result.
+While sales are closed, keep registration accessible without a purchase prompt.

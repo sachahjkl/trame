@@ -2,7 +2,7 @@
 
 // The Licence page, the same in every program that sells a licence (trame:licence): its state in one word (Unregistered,
 // Registered, a key that is not valid), what a licence is for, and what can be done: buy one (the site's pricing page),
-// paste a key, choose a licence file, remove it. A registered licence is shown as its card (ui.licence_card: the name, the
+// paste a key, choose a licence file, replace the licence, or remove it. A registered licence is shown as its card (ui.licence_card: the name, the
 // edition, the date and the order on it). The program gives its product, its name, its
 // pricing page, its logo and its vendor. Every read and write of the licence's file is a task's (ui.task), never the
 // interface's thread.
@@ -57,16 +57,20 @@ Licence :: struct {
 	options: Licence_Options,
 	// (on the heap: a task still on the chores when the program ends keeps it, never the Licence, which may go with the
 	// program's memory)
-	store:   ^licence.Store,
-	state:   ^ui.State, // where the tasks' answers come
-	status:  licence.Status, // the last read (heap)
-	read:    bool, // a status has come
-	busy:    bool, // a task on the store is on its way
-	key:     ui.Line_Edit, // the key being pasted
-	problem: string, // why the last change failed (owned; "": none)
-	notice:  string, // what the last change did (owned; "": nothing)
-	confirm: bool, // Remove was clicked once: the next click removes
-	pending: string, // a licence file given while a task was on its way (owned; "": none)
+	store:    ^licence.Store,
+	state:    ^ui.State, // where the tasks' answers come
+	status:   licence.Status, // the last read (heap)
+	read:     bool, // a status has come
+	busy:     bool, // a task on the store is on its way
+	key:      ui.Line_Edit, // the key being pasted
+	problem:  string, // why the last change failed (owned; "": none)
+	notice:   string, // what the last change did (owned; "": nothing)
+	confirm:  bool, // the explicit removal confirmation is open
+	changing: bool, // the registered licence's replacement form is open
+	choice:   ui.Task_Slot, // the page's unanswered file choice
+	shown_at: u64, // the last build that drew the page
+	edit_revision: u64, // revision of the page's draft and feedback
+	pending:       string, // a licence file given while a task was on its way (owned; "": none)
 }
 
 // The store and its first read (a task of `state`, the window the settings are built in).
@@ -107,6 +111,7 @@ licence_registered :: proc(l: ^Licence) -> bool { return l.read && l.status.regi
 // At the end, the window's State closed (its tasks' answers are refused from then). A task still on its way keeps the
 // store: it is left to the process's end.
 licence_end :: proc(l: ^Licence) {
+	ui.task_cancel(&l.choice)
 	trial_end(&l.trial)
 	licence.status_destroy(&l.status, os.heap_allocator())
 	if l.store != nil && !l.busy {
@@ -138,6 +143,7 @@ Licence_Job :: struct {
 	text:   string, // the key, or the file (heap)
 	err:    licence.Error,
 	status: licence.Status, // read after the change (heap)
+	edit_revision: u64,
 }
 
 @(private = "file")
@@ -146,7 +152,10 @@ licence_run :: proc(l: ^Licence, act: Licence_Do, text: string) {
 	a    := os.heap_allocator()
 	j, _ := memory.new(Licence_Job, a)
 	text_copy, _ := strings.clone(text, a)
-	j^ = {.l, store = l.store, .act, text = text_copy}
+	j^ = {.l, store = l.store, .act, text = text_copy, edit_revision = l.edit_revision}
+	memory.free(l.problem, context.allocator); l.problem = ""
+	memory.free(l.notice, context.allocator); l.notice = ""
+	l.confirm = false
 	work :: proc(d: rawptr) {
 		j := (^Licence_Job)(d)
 		s := j.store
@@ -164,8 +173,8 @@ licence_run :: proc(l: ^Licence, act: Licence_Do, text: string) {
 		defer licence_job_free(d)
 		l := j.l
 		licence.status_destroy(&l.status, os.heap_allocator())
-		l.status, j.status        = j.status, {}
-		l.read, l.busy, l.confirm = true, false, false
+		l.status, j.status = j.status, {}
+		l.read, l.busy     = true, false
 		if trial_allowed(l) { trial_begin(&l.trial, l.state, l.options.trial) }
 		// Submit last so a refusal is not overwritten by this job's result.
 		defer if l.pending != "" {
@@ -175,16 +184,15 @@ licence_run :: proc(l: ^Licence, act: Licence_Do, text: string) {
 			defer memory.free(path, context.allocator)
 			licence_run(l, .Install_File, path)
 		}
-		memory.free(l.problem, context.allocator); l.problem = ""
 		if j.act == .Read do return
-		memory.free(l.notice, context.allocator); l.notice = ""
+		if j.edit_revision != l.edit_revision || (l.shown_at != 0 && l.shown_at + 1 < l.state.build_index) do return
 		if j.err != .None {
 			l.problem, _ = strings.clone(licence.error_text(j.err), context.allocator)
 			return
 		}
+		licence_cancel_edit(l)
 		#partial switch j.act {
 		case .Install, .Install_File:
-			ui.line_edit_wipe(&l.key)
 			l.notice, _ = strings.clone(i18n.tr("Licence registered: thank you."), context.allocator)
 		case .Remove:
 			l.notice, _ = strings.clone(i18n.tr("Licence removed."), context.allocator)
@@ -193,9 +201,6 @@ licence_run :: proc(l: ^Licence, act: Licence_Do, text: string) {
 	l.busy = ui.task(l.state, work, done, j, licence_job_free)
 	if l.busy { trial_end(&l.trial) }
 	if !l.busy {
-		l.confirm = false
-		memory.free(l.notice, context.allocator); l.notice = ""
-		memory.free(l.problem, context.allocator)
 		l.problem, _ = strings.clone(licence.error_text(act == .Read ? .Not_Read: .Not_Written), context.allocator)
 	}
 }
@@ -217,7 +222,11 @@ licence_page_info :: proc(l: ^Licence) -> Page_Info {
 
 @(private = "file")
 licence_page_build :: proc(user: rawptr, em: f32) {
-	l    := (^Licence)(user)
+	l   := (^Licence)(user)
+	now := ui.current_state().build_index
+	if l.shown_at != 0 && l.shown_at + 1 < now { licence_page_leave(l) }
+	l.shown_at = now
+	_     = licence_edit_escape(l)
 	name := l.options.name != "" ?l.options.name: l.options.store.product.title
 	line :: proc(id, text: string, em: f32, size: f32 = 0) {
 		m := ui.Style_Mod {width = ui.fill(), text_pad = 0}
@@ -225,7 +234,6 @@ licence_page_build :: proc(user: rawptr, em: f32) {
 		ui.next(m)
 		ui.paragraph(fmt.temp("{}###{}", text, id))
 	}
-	h := ui.px(math.round(em * CONTROL_EM))
 	switch {
 	case !l.read:
 		if ui.tags("weak") { line("licence_state", i18n.tr("Reading the licence…"), em) }
@@ -234,7 +242,11 @@ licence_page_build :: proc(user: rawptr, em: f32) {
 		lic := l.status.licence
 		ui.licence_card("licence_card", licence_card_of(l, name, lic))
 		ui.space(ui.ITEM_GAP)
-		licence_remove_button(l, em)
+		if l.changing {
+			line("licence_change_help", i18n.tr("Your current licence stays active until the new one is verified."), em)
+		} else {
+			licence_manage_buttons(l, em)
+		}
 	case:
 		title := trial_text(&l.trial)
 		if l.status.err == .Not_Read { title = licence.error_text(.Not_Read) }
@@ -263,27 +275,17 @@ licence_page_build :: proc(user: rawptr, em: f32) {
 				ui.open(l.options.pricing_url, .Url)
 			}
 		}
+	}
+	if l.changing || (l.read && !l.status.registered && !l.confirm) {
 		ui.space(ui.ITEM_GAP)
-		ui.next({width = ui.fill(), height = ui.children_sum(), axis = .X, cross = .Center})
-		if ui.row(id = "###licence_key_row") {
-			ui.next({width = ui.fill(), height = h})
-			res := ui.line_edit("###licence_key", &l.key, {placeholder = i18n.tr("Paste a licence key")})
-			key := strings.trim_space(ui.line_edit_string(&l.key))
-			ui.space(ui.CONTROL_GAP)
-			register := ui.button("licence_register", i18n.tr("Register"), lucide.CHECK, {icon_font = ui.lucide_icons(), intent = .Success, disabled = l.busy || key == ""})
-			if (register.clicked || res.committed) && key != "" && !l.busy { licence_install_key(l, key) }
-		}
-		ui.space(ui.CONTROL_GAP)
-		if ui.button("licence_file", i18n.tr("Choose a licence file…"), lucide.FOLDER_OPEN, { icon_font = ui.lucide_icons(), disabled = l.busy }).clicked {
-			licence_choose_file(l, name)
-		}
-		if l.status.stored {
-			ui.space(ui.CONTROL_GAP)
-			licence_remove_button(l, em)
-		}
+		licence_entry(l, name, em)
+	}
+	if !l.status.registered && l.status.stored {
+		ui.space(ui.ITEM_GAP)
+		licence_manage_buttons(l, em)
 	}
 	if l.problem != "" {
-		ui.space(ui.LINE_GAP)
+		ui.space(ui.ITEM_GAP)
 		if ui.tags("bad") { line("licence_problem", l.problem, em) }
 	}
 	if l.notice != "" {
@@ -299,15 +301,84 @@ licence_page_build :: proc(user: rawptr, em: f32) {
 // The control's height, in font sizes (the page's other controls').
 @(private = "file") CONTROL_EM :: 2
 
-// Remove the licence: the first click asks, the second removes (a key removed is gone from this computer); Escape
-// gives the question up.
+// The same key and file inputs register or replace a licence.
 @(private = "file")
-licence_remove_button :: proc(l: ^Licence, _: f32) {
-	words := l.confirm ?i18n.tr("Confirm licence removal"): i18n.tr("Remove the licence")
-	if ui.button("licence_remove", words, lucide.TRASH_2, { icon_font = ui.lucide_icons(), intent = .Danger, face = .Ghost, disabled = l.busy }).clicked {
-		if l.confirm { licence_remove(l) } else { l.confirm = true }
+licence_entry :: proc(l: ^Licence, name: string, em: f32) {
+	blocked := l.busy || ui.task_pending(&l.choice)
+	res: ui.Edit_Result
+	if ui.disabled(blocked) {
+		ui.next({width = ui.fill(), height = ui.px(math.round(em * CONTROL_EM))})
+		res = ui.line_edit("###licence_key", &l.key, {placeholder = i18n.tr("Paste a licence key")})
 	}
-	if l.confirm && ui.key_press(.Escape) { l.confirm = false }
+	key := strings.trim_space(ui.line_edit_string(&l.key))
+	if res.changed { memory.free(l.problem, context.allocator); l.problem = "" }
+	ui.space(ui.CONTROL_GAP)
+	gap := em * ui.CONTROL_GAP
+	if ui.flow({ gap, gap }, "###licence_entry_actions") {
+		label  := l.changing ?i18n.tr("Replace licence"): i18n.tr("Register")
+		submit := ui.button("licence_register", label, lucide.CHECK, {icon_font = ui.lucide_icons(), intent = .Success, disabled = blocked || key == ""})
+		if (submit.clicked || res.committed) && key != "" && !blocked { licence_install_key(l, key) }
+		if ui.button("licence_file", i18n.tr("Choose a licence file…"), lucide.FOLDER_OPEN, { icon_font = ui.lucide_icons(), disabled = l.busy || blocked }).clicked {
+			licence_choose_file(l, name)
+		}
+		if l.changing && ui.button("licence_cancel_change", i18n.tr("Cancel"), o = { disabled = l.busy }).clicked { licence_cancel_edit(l) }
+	}
+}
+
+// Keep removal separate from the button that opens its confirmation.
+@(private = "file")
+licence_manage_buttons :: proc(l: ^Licence, em: f32) {
+	blocked := l.busy || ui.task_pending(&l.choice)
+	if l.confirm {
+		ui.next({width = ui.fill(), text_pad = 0})
+		ui.paragraph(fmt.temp("{}###licence_remove_help", i18n.tr("Remove this licence from this computer? You can register it again with your key or licence file.")))
+		ui.space(ui.CONTROL_GAP)
+	}
+	gap := em * ui.CONTROL_GAP
+	if ui.flow({ gap, gap }, "###licence_actions") {
+		if l.confirm {
+			if ui.button("licence_cancel_remove", i18n.tr("Cancel"), o = { disabled = blocked }).clicked { licence_cancel_edit(l) }
+			if ui.button("licence_confirm_remove", i18n.tr("Confirm removal"), lucide.TRASH_2, { icon_font = ui.lucide_icons(), intent = .Danger, disabled = blocked || !l.confirm }).clicked {
+				licence_remove(l)
+			}
+		} else {
+			if l.status.registered && ui.button("licence_change", i18n.tr("Change licence"), lucide.KEY_ROUND, { icon_font = ui.lucide_icons(), disabled = blocked }).clicked {
+				licence_cancel_edit(l)
+				l.changing = true
+			}
+			if ui.button("licence_remove", i18n.tr("Remove licence"), lucide.TRASH_2, { icon_font = ui.lucide_icons(), intent = .Danger, face = .Ghost, disabled = blocked || l.changing }).clicked {
+				licence_cancel_edit(l)
+				l.confirm = true
+			}
+		}
+	}
+}
+
+// Cancel a draft and detach its file choice. A submitted write still completes.
+@(private = "file")
+licence_cancel_edit :: proc(l: ^Licence) {
+	l.confirm, l.changing = false, false
+	l.edit_revision      += 1
+	ui.task_cancel(&l.choice)
+	ui.line_edit_wipe(&l.key)
+	memory.free(l.problem, context.allocator); l.problem = ""
+	memory.free(l.notice, context.allocator); l.notice = ""
+}
+
+// A visit ends when the settings hide, switch pages, or show search results.
+@(private)
+licence_page_leave :: proc(l: ^Licence) {
+	licence_cancel_edit(l)
+	l.shown_at = 0
+}
+
+// Escape belongs to the active licence action before the settings or the key field can use it.
+@(private)
+licence_edit_escape :: proc(l: ^Licence) -> bool {
+	if l == nil || l.shown_at == 0 || l.shown_at + 1 < ui.current_state().build_index do return false
+	if (!l.changing && !l.confirm) || !ui.key_press(.Escape) do return false
+	if !l.busy { licence_cancel_edit(l) }
+	return true
 }
 
 // `text` as a sentence starts: its first letter in capitals when it is an ASCII letter (a name written in lower case,
@@ -347,11 +418,14 @@ ascii_upper :: proc(text: string) -> string {
 // The system's Open dialog, then the file installed: both off the interface's thread.
 @(private = "file")
 licence_choose_file :: proc(l: ^Licence, name: string) {
+	memory.free(l.problem, context.allocator); l.problem = ""
 	d      := licence.file_dialog(l.options.store.product, i18n.tr("Choose a licence file"), fmt.temp(i18n.tr("{} licence"), name))
 	d.owner = l.options.owner
 	ui.file_dialog(l.state, .Open, d, proc(r: platform.Dialog_Result, user: rawptr) {
+			l := (^Licence)(user)
+			if l.shown_at == 0 || l.shown_at + 1 < l.state.build_index do return
 			if r.status != .Chosen || len(r.paths) == 0 do return
 			// (licence_run copies the path: the result's are freed after this call)
-			licence_install_file((^Licence)(user), r.paths[0])
-		}, l)
+			licence_install_file(l, r.paths[0])
+		}, l, slot = &l.choice)
 }
