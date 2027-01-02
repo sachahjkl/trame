@@ -259,11 +259,8 @@ testing.expect_value(t, debug.set(&s, "Drone/speed", "2.5"), "")
 
 ## Cost
 
-- Every build has the window and its panels, a release too (`TRAME_DEBUG_WINDOW`, default true): about 1.6 MB of
-  the executable. The devtools' endpoint is another define, `TRAME_DEVTOOLS` ([devtools.md](devtools.md)): a release
-  has the window without the endpoint.
-- A build with `-define:TRAME_DEBUG_WINDOW=false`: every call is empty or returns false (`debug.ENABLED`); no key is
-  read. The curves' model (`curve_eval`, `playback_step`, `curve_text`...) stays: it plays its curves.
-  The numbers and the decision are in the intent ([debug-panel.md](../src/md/features/debug-panel.md), "In every build").
+- Debug builds, tests and Toolbox Dev builds include the window by default. It adds about 1.6 MB to the executable.
+- Release builds exclude the window and its shortcuts. The curve model stays available for playback.
+- Set `TRAME_DEBUG_WINDOW` for an explicit override. The CDP endpoint has its own define ([devtools.md](devtools.md)).
 - The window closed: nothing runs.
 - The window open: the tab shown builds its rows, as any view.

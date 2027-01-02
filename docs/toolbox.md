@@ -584,7 +584,7 @@ with `crate` and either `file` or `text`. The file lists each name and version o
 ### Features
 
 A program declares once what it takes of the toolkit beyond its core: `Project.features`, a `Features`
-(`bit_set[Feature]`). The defines (`feature_defines(features, target, lucide)`), the native builds (`build_native`) and
+(`bit_set[Feature]`). The defines (`feature_defines(features, target, lucide, release = false)`), the native builds (`build_native`) and
 the crates of the notices (`native_parts(p, system)`) follow from it. What each one gives (sizes: [builds.md](builds.md)):
 
 | `Feature` | Define | Native build | Crates of the notices |
@@ -592,7 +592,7 @@ the crates of the notices (`native_parts(p, system)`) follow from it. What each 
 | `Native_Text` | Windows: `FONT_BACKEND=native` (the default elsewhere) | `trame build_native`, part `text` (Linux and macOS: always) | `native/text` when linked |
 | `Accessibility` | Windows: `A11Y_ACCESSKIT=true` | Windows: `trame build_native`, part `a11y` | `native/a11y` on Windows |
 | `Mermaid` | | `trame build_native`, part `mermaid` | `native/mermaid` |
-| `Devtools` | `TRAME_DEVTOOLS=true`: the CDP endpoint in a release build ([devtools.md](devtools.md)) | | |
+| `Devtools` | `TRAME_DEVTOOLS=true` outside release builds ([devtools.md](devtools.md)) | | |
 | `Lucide_Subset` | `LUCIDE_SUBSET=<path>`, once the file is made, but for `check` | `lucide_subset(p)` | |
 | `No_Fallback_Fonts` | `FONT_EMBED_FALLBACK=false` | | |
 | `Webp` | `IMAGE_WEBP=true` | `trame build_native`, part `webp`: libwebp inside the program, every system | `native/webp` (libwebp, BSD) |

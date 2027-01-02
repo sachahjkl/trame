@@ -50,12 +50,11 @@ nil if the endpoint is disabled or startup fails. `start(win, port, title)` list
 The endpoint is in a build when `TRAME_DEVTOOLS` (the define, `#config(TRAME_DEVTOOLS, #config(DEBUG, false) || #config(TEST, false))`) is
 true: a `-debug` build and a test have it; a release build does not, unless it is built with
 `-define:TRAME_DEVTOOLS=true`. Without it `start_prepare` and `start_from_env` return nil whatever the environment says,
-and `service` does nothing. A tool that
-drives a release build over CDP builds it with the define: `trame build` does for the examples (`trame cdp`, `trame screenshots`),
-a program's tool with `toolbox.Feature.Devtools` in its `Project.features` ([toolbox.md](toolbox.md)). `start` and
-`start_local` are not gated: a program that calls them has the server. The debug window ([debug.md](debug.md)) is not
-the endpoint's: it has its own define, `TRAME_DEBUG_WINDOW`, true in every build, a release too. A release has the
-window and its key without the endpoint. A program that goes on after the server ends says so with `stop(srv, &ui_state)`:
+and `service` does nothing. For an inspection build, use `trame build <example> -devtools` or add
+`toolbox.Feature.Devtools` to a non-release Toolbox build ([toolbox.md](toolbox.md)).
+`trame screenshots -build` enables the endpoint for its own builds.
+`start` and `start_local` bypass the define. The debug window has its own define, `TRAME_DEBUG_WINDOW` ([debug.md](debug.md)).
+A program that goes on after the server ends says so with `stop(srv, &ui_state)`:
 the clients' edits, highlight and accessibility tree end with it. What a client held down goes up when it goes, or at `stop`.
 
 ### Shut down on a worker
@@ -241,6 +240,7 @@ picture ([cdp.md](cdp.md)). In a script or a timeline the step is `demo vault.un
 The client for the command line is a command of the toolkit's tool, on the client of `src/cdp` ([cdp.md](cdp.md)):
 
 ```
+./build/trame build whatsnew -devtools
 $env:TRAME_DEVTOOLS=9222; build\whatsnew.exe   # PowerShell; in bash: TRAME_DEVTOOLS=9222 build/whatsnew
 ./build/trame cdp tree
 ./build/trame cdp layout --name nav3

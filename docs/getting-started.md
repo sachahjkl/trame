@@ -331,7 +331,12 @@ See [AppKit windows](macos-appkit.md) for batch ownership.
 
 ## 3. Building toolkit examples with `trame build`
 
-Run `./build/trame build <example> [-debug]` (or `./build.sh` / `build.bat`) inside the toolkit repository to compile `examples/<example>` into `build/<example>`. Release builds pass `--release` unless `-debug` or `-fast` is set. On Windows, `trame build` links `/SUBSYSTEM:WINDOWS` and passes `data/icon.ico` to Formula's `--icon` flag when present so Formula embeds Windows resources directly via `pe.Program_Identity`. On Linux, it ensures the native text library is built first.
+Run `./build/trame build <example>` (or `./build.sh` or `build.bat`) to compile an example into `build/<example>`.
+The default build uses `--release` and excludes the debug window and the CDP endpoint.
+Use `-debug` for both diagnostics or `-fast` for a faster build with the debug window.
+Add `-devtools` to enable CDP for a local inspection build.
+On Windows, Trame links `/SUBSYSTEM:WINDOWS` and passes `data/icon.ico` to Formula's `--icon` flag when present.
+On Linux, Trame builds the native text library first.
 
 ## 4. Compile-time `--define` options
 
@@ -341,7 +346,8 @@ Run `./build/trame build <example> [-debug]` (or `./build.sh` / `build.bat`) ins
 | `FONT_BACKEND` | `dwrite` (Windows default), `native` (required on Linux) | `native` requires `./build/trame build_native -features:text`, producing `ext/trame/build/native/trame_native.lib` or `libtrame_native.a`. |
 | `A11Y_ACCESSKIT` | `false` (default), `true` | `true` requires `./build/trame build_native -features:a11y`. |
 | `FONT_TEXT_RENDERER` | `atlas` (Windows default), `slug` (Linux default and optional on Windows) | No external dependency; Slug renders glyph outlines directly on the GPU. |
-| `TRAME_DEVTOOLS` | `true` in `-debug` builds and tests, `false` in release builds | Enables the CDP endpoint of `devtools.start_from_env` in release builds ([devtools.md](devtools.md)). |
+| `TRAME_DEVTOOLS` | `true` in debug builds and tests, `false` in release builds | Controls the CDP endpoint of `devtools.start_from_env` ([devtools.md](devtools.md)). |
+| `TRAME_DEBUG_WINDOW` | `true` in debug builds and tests, `false` in release builds | Controls the debug window and its shortcuts ([debug.md](debug.md)). |
 | `LUCIDE_SUBSET` | `""` (full Lucide font) or an absolute path | Restricts the embedded icon font to icons used in your code via `toolbox.lucide_subset` ([lucide.md](lucide.md)). |
 | `FONT_EMBED_FALLBACK` | `true` (default), `false` | Set `false` only when your application loads all fonts itself. |
 
