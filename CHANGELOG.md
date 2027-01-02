@@ -5,6 +5,15 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.440.1] - 2027-01-02 18:58
+
+### Added
+- **Download version**: See the release version on the download button and beside the download links on the classic page.
+
+### Fixed
+- **Finder disk image backgrounds.** Finder can locate the installation artwork after the image moves to another Mac.
+- **Release builds**: Trame demos, Designer and the file picker ship without the debug window or the DevTools endpoint. Toolbox release builds no longer enable the endpoint through the Devtools feature.
+
 ## [0.440.0] - 2027-01-02 12:29
 
 ### Added
@@ -6898,6 +6907,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.440.1]: https://github.com/sachahjkl/trame/releases/tag/v0.440.1
 [0.440.0]: https://github.com/sachahjkl/trame/releases/tag/v0.440.0
 [0.439.0]: https://github.com/sachahjkl/trame/releases/tag/v0.439.0
 [0.438.0]: https://github.com/sachahjkl/trame/releases/tag/v0.438.0
