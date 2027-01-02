@@ -26,6 +26,9 @@ Keep the input stable until preparation returns. Submit the result on the window
 Pass the real window. Only a successful `.Clipboard_Data` reply with the same ID and `write = true` confirms publication.
 If submission returns zero, destroy the prepared write on a worker. See [ownership and format rules](platform.md).
 
+On Modus, the display driver does not confirm publication. Preparation returns nil and submission returns zero.
+Destruction has no effect. Use `set_clipboard` for plain text without confirmation.
+
 On Windows, the clipboard worker stages `CF_UNICODETEXT`, `HTML Format`, `PNG`, `CF_DIBV5` and `CF_DIB` as applicable.
 On Linux, X11 and Wayland retain the offered bytes while another application reads them, even after a replacement.
 One process worker frees replaced selections and offers. A reader or transfer can finish after the last window closes.

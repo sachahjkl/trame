@@ -7,6 +7,9 @@ part of one revision at each build and transfer only owned bytes. Stop if that r
 The worker prepares the publication and the replacement buffer for Cut. Keep the original text until the
 window reports success. A callback without a result cannot authorize deletion.
 
+The Modus display driver accepts plain text without reporting publication. Keep the confirmed write API
+available to the shared editor, but refuse preparation and submission on Modus. A cut cannot delete the selection.
+
 The field must present itself again. Check its identity, revision, owner key, window, focus and both selection
 endpoints before changing it. Never dereference a stored field address from a completion. Detaching a field
 or closing a window invalidates a pending cut. Transfer the prepared replacement and undo bytes on success.
@@ -23,7 +26,7 @@ The worker owns the text, HTML fragment, source URL and PNG before admission. On
 against the real window. A refusal leaves the prepared data with the caller. File transfers use the separate file offer.
 Windows stages all native formats before emptying the clipboard. A partial write cannot confirm success.
 Linux selection ownership confirms the offer. Keep the HTML and PNG alive for outstanding sends after replacement.
-Offscreen windows use the private store on every system. They never publish to the desktop.
+On Linux, Windows and macOS, offscreen windows use the private store. They never publish to the desktop.
 
 On Linux, readers can pause inside an allocator or an image decoder. Keep one immutable snapshot for all
 formats of a publication. Pin it before calling the reader's allocator. Publication must not wait for a reader.

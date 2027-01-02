@@ -115,6 +115,10 @@ Automated checks use synthetic images and callbacks. They never request permissi
 
 ## Rendering and packaging
 
+Metal returns command status, texture dimensions and flags as unsigned integers.
+Use Formula's `get_unsigned` binding for each of these queries. The Objective-C selector still names the property.
+In particular, command buffers answer `status`.
+
 AppKit tests share one runner with a fixed time budget. Within a run, build each package once for each
 ordered set of compiler definitions. A different set can change the test list or the renderer.
 Keep a separate process, log and deadline for every filter. AppKit state must not leak between tests.
