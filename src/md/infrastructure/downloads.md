@@ -8,7 +8,8 @@ An iPad can identify itself as a Mac. Check for touch input before offering a Ma
 
 The Apple Silicon label identifies the only Mac build. Desktop Safari can report an Intel platform on Apple Silicon.
 The label and file type remain visible when the browser suggests the Mac link. Put the release version in the chooser
-summary and move it to the shortcut when the script adds one. Use the same changelog version that resolves the file URLs.
+summary beside the name. When the script adds a shortcut, keep the version on the file format line.
+The version must not add another row to the button. Use the same changelog version that resolves the file URLs.
 The classic page shows the version once beside the plain links. The download section gives the minimum system,
 checksums and first-launch warning. A download must never imply that Apple notarized the application.
 

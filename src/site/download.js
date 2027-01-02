@@ -20,7 +20,11 @@
       const label = primary.querySelector("span");
       label.prepend(split.dataset.prefix ?? "Download for ");
       const version = summary.querySelector(".download-version");
-      if (version) label.append(version);
+      if (version) {
+        const detail = label.querySelector("small");
+        const line = detail?.textContent ? detail : label;
+        line.append(" · ", version);
+      }
       split.prepend(primary);
       current.setAttribute("aria-current", "true");
       summary.setAttribute("aria-label", split.dataset.choose || "Choose your platform");
