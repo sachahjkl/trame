@@ -5,6 +5,14 @@ project follows [semantic versioning](https://semver.org); while the version is 
 is also available in code as `ui.VERSION`. What is not released yet is in `changelog.d/`, not under "Unreleased": two branches never
 conflict on this file.
 
+## [0.440.0] - 2027-01-02 12:29
+
+### Added
+- **Open Licence from the trial status.** Settings shows the remaining days or the end of the trial beside the version. In the folded sidebar, open More.
+
+### Changed
+- **Manage a registered licence.** Replace it with a key or licence file. If replacement fails, the current licence stays active. Confirm removal before deleting the local copy.
+
 ## [0.439.0] - 2027-01-02 08:27
 
 ### Changed
@@ -6890,6 +6898,7 @@ First release.
 - `build.bat`, embedded exe icons, scripted interaction tests (`tools/fidget_test.ps1`, `tools/ui_test.ps1`),
   screenshot generator (`tools/screenshots.ps1`), icon generator (`tools/make_icon.ps1`).
 
+[0.440.0]: https://github.com/sachahjkl/trame/releases/tag/v0.440.0
 [0.439.0]: https://github.com/sachahjkl/trame/releases/tag/v0.439.0
 [0.438.0]: https://github.com/sachahjkl/trame/releases/tag/v0.438.0
 [0.437.0]: https://github.com/sachahjkl/trame/releases/tag/v0.437.0
