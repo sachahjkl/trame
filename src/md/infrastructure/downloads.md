@@ -7,8 +7,10 @@ No script, a mobile browser, an unknown system or a system without a published f
 An iPad can identify itself as a Mac. Check for touch input before offering a Mac download.
 
 The Apple Silicon label identifies the only Mac build. Desktop Safari can report an Intel platform on Apple Silicon.
-The label and file type remain visible when the browser suggests the Mac link. The download section gives the version,
-minimum system, checksums and first-launch warning. A download must never imply that Apple notarized the application.
+The label and file type remain visible when the browser suggests the Mac link. Put the release version in the chooser
+summary and move it to the shortcut when the script adds one. Use the same changelog version that resolves the file URLs.
+The classic page shows the version once beside the plain links. The download section gives the minimum system,
+checksums and first-launch warning. A download must never imply that Apple notarized the application.
 
 Keep the summary and links in normal keyboard order. Escape restores focus to the summary.
 Moving focus outside, choosing a file or clicking elsewhere closes the disclosure. Each instance has its own state.

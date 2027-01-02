@@ -83,9 +83,13 @@ On a phone, on an unknown system or without a matching file, the visitor chooses
 The chooser also works without JavaScript.
 The generator puts the shared style and script once on the modern home page, even if the template has more than one mark.
 It uses `Meta.name` for the summary and resolves the version mark in each link and detail.
-The classic home page shows plain links to the same files.
+The summary shows the same release version. On a matching desktop, the version moves to the direct link.
+The classic home page shows the version once beside the plain links to the same files.
+If you use the shared script with a custom generator, put `<small class="download-version">v1.2.3</small>` inside
+the summary's label. Use the same version as the file URLs on each translated page.
 
-Give the release version, system requirements, checksum and any first-launch instructions in the download section.
+Give the system requirements, checksum and any first-launch instructions in the download section.
+Remove any duplicate version from the file details or from a label beside the chooser.
 Remove any `<!-- download-others -->` mark and old `.get` rules when migrating a template.
 
 ## Prepare the macOS release download
@@ -280,8 +284,8 @@ The standard site command checks `Project_Site.pages.downloads` before running `
 If you use a custom generator, call `site.check_downloads(s, entries)` from `extra`.
 Pass the same `[]Download` as the page generator. The optional third argument selects the version mark (`{{version}}` by default).
 The check reads the latest version from the generated changelog and compares each complete URL.
-It opens the local chooser under desktop and mobile profiles. It verifies the links, icons and focus after Escape.
-It also checks the links on the classic home page. It does not open the download URLs.
+It opens the local chooser under desktop and mobile profiles. It checks the visible version, links, icons and focus after Escape.
+It also checks the version and links on the classic home page. It does not open the download URLs.
 
 `check_arguments` reads `--site folder` (the site source folder), `--shot file.png` and `--browser program`. What the browser leaves (its processes,
 its profile) is removed, and a run that cannot remove it fails.

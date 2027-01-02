@@ -17,7 +17,10 @@
     const current = choices.find(link => link.dataset.os === system);
     if (system && current) {
       const primary = current.cloneNode(true);
-      primary.querySelector("span").prepend(split.dataset.prefix ?? "Download for ");
+      const label = primary.querySelector("span");
+      label.prepend(split.dataset.prefix ?? "Download for ");
+      const version = summary.querySelector(".download-version");
+      if (version) label.append(version);
       split.prepend(primary);
       current.setAttribute("aria-current", "true");
       summary.setAttribute("aria-label", split.dataset.choose || "Choose your platform");
